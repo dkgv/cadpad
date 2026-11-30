@@ -931,6 +931,11 @@ pub enum StreamEvent {
         error: bool,
     },
     Usage(crate::provider::TokenUsage),
+    /// One model request's prompt size and/or the model's context window.
+    Context {
+        tokens: Option<u64>,
+        window: Option<u64>,
+    },
     Done,
 }
 
@@ -942,6 +947,16 @@ fn usage_then_done(value: &Value) -> Vec<StreamEvent> {
         .and_then(crate::provider::TokenUsage::from_json)
     {
         events.push(StreamEvent::Usage(usage));
+    }
+    // Claude reports each model's window; take the largest model used.
+    let window = value["modelUsage"]
+        .as_object()
+        .into_iter()
+        .flat_map(|models| models.values())
+        .filter_map(|model| model["contextWindow"].as_u64())
+        .max();
+    if window.is_some() {
+        events.push(StreamEvent::Context { tokens: None, window });
     }
     events.push(StreamEvent::Done);
     events
@@ -1046,6 +1061,13 @@ impl StreamParser {
             }
             "assistant" => {
                 let mut events = vec![];
+                // Each assistant message is one model request; its prompt is the context now.
+                if let Some(usage) = crate::provider::TokenUsage::from_json(&value["message"]["usage"]) {
+                    events.push(StreamEvent::Context {
+                        tokens: Some(usage.input_tokens).filter(|tokens| *tokens > 0),
+                        window: None,
+                    });
+                }
                 for block in value["message"]["content"].as_array().into_iter().flatten() {
                     match block["type"].as_str().unwrap_or("") {
                         // Partial streaming already delivered this text.

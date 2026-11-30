@@ -1232,6 +1232,16 @@ impl AgentService {
                             record_usage.lock().unwrap().add(usage);
                             return;
                         }
+                        StreamEvent::Context { tokens, window } => {
+                            let mut recorded = record_usage.lock().unwrap();
+                            if let Some(tokens) = tokens {
+                                recorded.context_tokens = tokens;
+                            }
+                            if window.is_some() {
+                                recorded.context_window = window;
+                            }
+                            return;
+                        }
                         StreamEvent::Done => return,
                     };
                     service.progress(&id, progress);

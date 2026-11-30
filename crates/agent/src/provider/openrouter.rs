@@ -283,6 +283,9 @@ impl MessageAccumulator {
             if usage.output_tokens > 0 {
                 self.usage.output_tokens = usage.output_tokens;
             }
+            if usage.cached_input_tokens > 0 {
+                self.usage.cached_input_tokens = usage.cached_input_tokens;
+            }
         }
         if event.get("error").is_some() {
             let kind = event["error"]["type"]

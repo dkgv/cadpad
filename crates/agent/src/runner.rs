@@ -315,7 +315,7 @@ pub async fn run(
                 .sum();
             TokenUsage::estimate(SYSTEM.len() + request_bytes, out_chars)
         });
-        usage.add(round_usage);
+        usage.add(round_usage.as_request());
         core.ensure_actor_active(&actor)?;
         match reply.stop {
             StopReason::MaxTokens => {

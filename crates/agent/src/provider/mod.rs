@@ -70,6 +70,18 @@ pub struct TokenUsage {
     pub input_tokens: u64,
     #[serde(default)]
     pub output_tokens: u64,
+    /// Part of `input_tokens` read from the provider's prompt cache (billed at a fraction).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cached_input_tokens: u64,
+    /// Prompt size of the latest model request: how full the context is. Not summed.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub context_tokens: u64,
+    /// The model's context window, when the backend reports it. Not summed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+}
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 impl TokenUsage {
     pub fn total(&self) -> u64 {
@@ -78,6 +90,19 @@ impl TokenUsage {
     pub fn add(&mut self, other: Self) {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.cached_input_tokens = self.cached_input_tokens.saturating_add(other.cached_input_tokens);
+        // Context is a level, not a sum: the latest request that reported one wins.
+        if other.context_tokens > 0 {
+            self.context_tokens = other.context_tokens;
+        }
+        if other.context_window.is_some() {
+            self.context_window = other.context_window;
+        }
+    }
+    /// This usage as one request's: its whole prompt is the context.
+    pub fn as_request(mut self) -> Self {
+        self.context_tokens = self.input_tokens;
+        self
     }
     pub fn is_zero(&self) -> bool {
         self.input_tokens == 0 && self.output_tokens == 0
@@ -87,6 +112,7 @@ impl TokenUsage {
         Self {
             input_tokens: if input_chars == 0 { 0 } else { (input_chars as u64).div_ceil(4) },
             output_tokens: if output_chars == 0 { 0 } else { (output_chars as u64).div_ceil(4) },
+            ..Self::default()
         }
     }
     /// Parse token usage from Anthropic, OpenAI/OpenRouter, or CLI JSON usage objects.
@@ -108,6 +134,13 @@ impl TokenUsage {
         let input_tokens = base_in
             .saturating_add(cache_create)
             .saturating_add(cache_read);
+        // OpenAI-style prompts already include their cached part in `prompt_tokens`.
+        let cache_read = cache_read.max(
+            obj.get("prompt_tokens_details")
+                .and_then(|details| details.get("cached_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
         let output_tokens = obj
             .get("output_tokens")
             .or_else(|| obj.get("completion_tokens"))
@@ -116,6 +149,8 @@ impl TokenUsage {
         let usage = Self {
             input_tokens,
             output_tokens,
+            cached_input_tokens: cache_read,
+            ..Self::default()
         };
         (!usage.is_zero()).then_some(usage)
     }
@@ -504,6 +539,9 @@ impl MessageAccumulator {
                     }
                     if usage.output_tokens > 0 {
                         self.usage.output_tokens = usage.output_tokens;
+                    }
+                    if usage.cached_input_tokens > 0 {
+                        self.usage.cached_input_tokens = usage.cached_input_tokens;
                     }
                 }
                 if let Some(stop) = event["delta"]["stop_reason"].as_str() {

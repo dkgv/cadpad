@@ -790,3 +790,22 @@ fn model_catalogs_keep_selectable_ids_and_drop_hidden_or_unsafe_values() {
     assert_eq!(selected_model("Cursor CLI"), "");
     assert_eq!(selected_model("--model"), "");
 }
+
+#[test]
+fn claude_reports_each_request_context_and_the_model_window() {
+    let events = run(Backend::ClaudeCli, &[
+        json!({"type":"assistant","message":{"content":[{"type":"text","text":"hi"}],
+            "usage":{"input_tokens":3,"cache_creation_input_tokens":2000,"cache_read_input_tokens":40000,"output_tokens":5}}}),
+        json!({"type":"result","usage":{"input_tokens":9,"cache_creation_input_tokens":4000,"cache_read_input_tokens":120000,"output_tokens":300},
+            "modelUsage":{"claude-sonnet-5-5":{"inputTokens":9,"contextWindow":1000000}}}),
+    ]);
+    assert!(events.contains(&StreamEvent::Context { tokens: Some(42003), window: None }));
+    assert!(events.contains(&StreamEvent::Context { tokens: None, window: Some(1_000_000) }));
+    let usage = events.iter().find_map(|event| match event { StreamEvent::Usage(usage) => Some(*usage), _ => None }).unwrap();
+    // The turn total sums every request; only the context is a level.
+    assert_eq!((usage.input_tokens, usage.cached_input_tokens, usage.output_tokens), (124009, 120000, 300));
+    let mut total = usage;
+    total.add(cadpad_agent::provider::TokenUsage { context_tokens: 42003, context_window: Some(1_000_000), ..Default::default() });
+    total.add(usage);
+    assert_eq!((total.input_tokens, total.context_tokens, total.context_window), (248018, 42003, Some(1_000_000)));
+}
