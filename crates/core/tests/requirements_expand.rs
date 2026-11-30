@@ -78,7 +78,7 @@ fn v1_reference_cases_expand_to_the_golden_primitive_claims() {
             expansion(requirement),
             expected,
             "{name}: expansion changed; if intended, regenerate with \
-             cargo test -p cadpad-core --test requirements_expand -- --ignored regenerate_golden"
+             cargo test -p cadpad-core --test integration -- --ignored requirements_expand::regenerate_golden"
         );
     }
 }

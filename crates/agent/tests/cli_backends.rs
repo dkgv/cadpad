@@ -384,7 +384,7 @@ printf '%s\n' '{"type":"text","part":{"text":"Project checked."}}' '{"type":"ste
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "opencode_launch_connects_mcp_and_passes_default_or_explicit_models",
+                "cli_backends::opencode_launch_connects_mcp_and_passes_default_or_explicit_models",
             ])
             .env(FLAG, "1")
             .env("PATH", directory.path())
@@ -514,7 +514,7 @@ printf '%s\n' \
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "antigravity_launch_uses_a_private_workspace_mcp_config",
+                "cli_backends::antigravity_launch_uses_a_private_workspace_mcp_config",
             ])
             .env(FLAG, "1")
             .env("PATH", directory.path())

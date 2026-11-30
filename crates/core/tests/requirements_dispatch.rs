@@ -1,7 +1,7 @@
 //! Live wiring: snapshot from a real project, compile an E3-like requirement
 //! against it, dispatch plan chunks to the worker and check the raw replies
 //! are stable. Needs the project virtual environment (`.venv`), so it is
-//! ignored by default: `cargo test -p cadpad-core --test requirements_dispatch -- --ignored`.
+//! ignored by default: `cargo test -p cadpad-core --test integration -- --ignored requirements_dispatch::`.
 use cadpad_core::{
     Core, portable,
     requirements::{

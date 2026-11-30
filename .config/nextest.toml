@@ -8,5 +8,6 @@ fail-fast = false
 # Cache/construction tests pin several CAD interpreters. Lifecycle/quota tests deliberately
 # stop or busy-loop native processes and assert tight shutdown deadlines.
 # Reserve the entire budget so these cannot overlap even with ordinary tests.
-filter = 'binary(construction) | binary(worker_cache) | binary(worker_lifecycle) | binary(worker_limits)'
+# Integration tests share one binary per crate; match these suites by module.
+filter = 'binary_id(cadpad-core::integration) & test(/^(construction|worker_cache|worker_lifecycle|worker_limits)::/)'
 threads-required = "num-test-threads"

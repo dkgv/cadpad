@@ -1,6 +1,5 @@
 #![cfg(target_os = "macos")]
-#[path = "../examples/support/pendulum.rs"]
-mod pendulum;
+use crate::pendulum;
 
 #[tokio::test]
 async fn offset_pendulum_matches_gravity_parallel_axis_period_energy_and_exact_pose() {

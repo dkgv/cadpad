@@ -1415,7 +1415,7 @@ printf '%s\n' '{"type":"tool_call","subtype":"started","call_id":"inspect","tool
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "cli_clarification_finishes_persists_and_accepts_another_message",
+                "agent_loop::cli_clarification_finishes_persists_and_accepts_another_message",
                 "--nocapture",
             ])
             .env(FLAG, "1")

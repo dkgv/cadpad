@@ -1,6 +1,5 @@
 #![cfg(target_os = "macos")]
-#[path = "../examples/support/friction.rs"]
-mod friction;
+use crate::friction;
 #[tokio::test]
 async fn applied_loads_obey_predeclared_friction_contact_stopping_and_long_run_tolerances() {
     let repository = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))

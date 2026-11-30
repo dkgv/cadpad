@@ -1,0 +1,77 @@
+//! All cadpad-core integration tests, compiled as one binary.
+//! Each file in this directory is a module; test names are `<file>::<test>`.
+
+// Shared helpers, declared once here so every module can `use crate::…`.
+#[path = "support/published_fixture.rs"]
+mod published_fixture;
+#[cfg(target_os = "macos")]
+#[path = "../examples/support/friction.rs"]
+mod friction;
+#[cfg(target_os = "macos")]
+#[path = "../examples/support/hinge.rs"]
+mod hinge;
+#[cfg(target_os = "macos")]
+#[path = "../examples/support/linkage.rs"]
+mod linkage;
+#[cfg(target_os = "macos")]
+#[path = "../examples/support/pendulum.rs"]
+mod pendulum;
+#[cfg(target_os = "macos")]
+#[path = "../examples/support/physics.rs"]
+mod physics;
+#[cfg(target_os = "macos")]
+#[path = "../examples/support/stack.rs"]
+mod stack;
+
+mod annotations;
+mod artifacts;
+mod cache;
+mod cache_buffers;
+mod closure_dynamics;
+mod collision;
+mod collision_integration;
+mod constraint_integration;
+mod constraints;
+mod construction;
+mod containment;
+mod display_reuse;
+mod dynamics;
+mod dynamics_integration;
+mod friction_reference;
+mod geometry_cache;
+mod geometry_contracts;
+mod hinge_reference;
+mod kinematics;
+mod linkage_reference;
+mod motion;
+mod motion_tests;
+mod origins;
+mod output_contracts;
+mod path_integration;
+mod paths;
+mod pendulum_reference;
+mod physics_reference;
+mod playback;
+mod project_contracts;
+mod project_entry;
+mod projects;
+mod published_fixtures;
+mod recovery;
+mod requirements_compile;
+mod requirements_diagnostics;
+mod requirements_dispatch;
+mod requirements_evaluate;
+mod requirements_expand;
+mod requirements_ir;
+mod requirements_provenance_approval;
+mod requirements_runs;
+mod requirements_tool;
+mod runtime;
+mod stack_reference;
+mod stl_quality;
+mod tools;
+mod transactions;
+mod views;
+mod worker_cache;
+mod worker_lifecycle;
+mod worker_limits;

@@ -23,8 +23,8 @@ fn ir_schema_matches_snapshot() {
         locked,
         ir_schema(),
         "the requirement IR schema changed: bump ir_version if it is breaking, then regenerate \
-         tests/fixtures/requirements-ir-schema-v1.json (cargo test -p cadpad-core --test requirements_ir \
-         -- --ignored regenerate_schema_snapshot)"
+         tests/fixtures/requirements-ir-schema-v1.json (cargo test -p cadpad-core --test integration \
+         -- --ignored requirements_ir::regenerate_schema_snapshot)"
     );
     assert_eq!(locked["additionalProperties"], false);
 }

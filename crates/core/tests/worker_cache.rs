@@ -482,7 +482,7 @@ async fn native_admission_lease_releases_after_owner_sigkill_cleans_up_a_stopped
         .args([
             "--ignored",
             "--exact",
-            "native_admission_owner_helper",
+            "worker_cache::native_admission_owner_helper",
             "--nocapture",
         ])
         .env("CADPAD_ADMISSION_HOST_ROOT", &root)

@@ -2,6 +2,9 @@
 name = "cadpad-core"
 version.workspace = true
 edition.workspace = true
+# Integration tests are modules of one binary (tests/main.rs): one link step
+# instead of one per file. Add new test files there.
+autotests = false
 
 [dependencies]
 serde.workspace = true
@@ -30,3 +33,7 @@ libc = "0.2"
 [target.'cfg(all(target_arch = "aarch64", target_os = "macos"))'.dependencies]
 # Use runtime-detected SHA instructions for content-addressed mesh buffers.
 sha2 = { workspace = true, features = ["asm"] }
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"

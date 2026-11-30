@@ -1,5 +1,4 @@
-#[path = "support/published_fixture.rs"]
-mod published_fixture;
+use crate::published_fixture;
 
 use cadpad_core::{Core, Job, JobState, portable, worker::WorkerConfig};
 use serde_json::json;

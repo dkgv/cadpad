@@ -2,6 +2,9 @@
 name = "cadpad-agent"
 version.workspace = true
 edition.workspace = true
+# Integration tests are modules of one binary (tests/main.rs): one link step
+# instead of one per file. Add new test files there.
+autotests = false
 
 [dependencies]
 cadpad-core = { path = "../core" }
@@ -22,3 +25,7 @@ tempfile = "3"
 
 [dev-dependencies.cadpad-mcp]
 path = "../mcp"
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"

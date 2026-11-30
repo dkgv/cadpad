@@ -67,7 +67,7 @@ fn canonical_print_matches_golden() {
         assert_eq!(
             printed, golden,
             "{name}: print changed; if intended, regenerate with \
-             cargo test -p cadpad-core --test requirements_compile -- --ignored regenerate_golden"
+             cargo test -p cadpad-core --test integration -- --ignored requirements_compile::regenerate_golden"
         );
     }
 }

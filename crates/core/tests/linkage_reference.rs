@@ -1,6 +1,5 @@
 #![cfg(target_os = "macos")]
-#[path = "../examples/support/linkage.rs"]
-mod linkage;
+use crate::linkage;
 
 #[tokio::test]
 async fn contained_linkage_matches_declared_closure_gravity_limit_and_exact_pose_tolerances() {

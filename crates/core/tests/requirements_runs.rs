@@ -4,7 +4,7 @@
 //! runs; the run queue; the auto-run policy; determinism across pool sizes.
 //!
 //! Needs the project virtualenv (`.venv`). Run with
-//! `cargo test -p cadpad-core --test requirements_runs`.
+//! `cargo test -p cadpad-core --test integration requirements_runs::`.
 use cadpad_core::{
     Core, JobState, kinematics, portable,
     requirements::{

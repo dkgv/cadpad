@@ -1,6 +1,5 @@
 #![cfg(target_os = "macos")]
-#[path = "../examples/support/physics.rs"]
-mod physics;
+use crate::physics;
 #[tokio::test]
 async fn motorized_slider_meets_predeclared_gravity_contact_and_joint_limit_tolerances() {
     let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))

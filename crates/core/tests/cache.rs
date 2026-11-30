@@ -323,7 +323,7 @@ async fn abrupt_parent_exit_reaps_native_execution_and_recovers_the_original_job
         .args([
             "--ignored",
             "--exact",
-            "orphan_worker_helper",
+            "cache::orphan_worker_helper",
             "--nocapture",
         ])
         .env("CADPAD_CACHE_LEASE_TEST", root)

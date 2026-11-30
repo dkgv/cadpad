@@ -1,6 +1,5 @@
 #![cfg(target_os = "macos")]
-#[path = "../examples/support/stack.rs"]
-mod stack;
+use crate::stack;
 #[tokio::test]
 async fn stacked_blocks_obey_predeclared_settle_hold_slide_and_long_run_tolerances() {
     let repository = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))

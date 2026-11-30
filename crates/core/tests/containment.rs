@@ -248,7 +248,7 @@ fn worker_does_not_inherit_host_credentials() {
     let result = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "credential_environment_host",
+            "containment::credential_environment_host",
             "--ignored",
             "--nocapture",
         ])

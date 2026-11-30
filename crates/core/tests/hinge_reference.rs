@@ -1,6 +1,5 @@
 #![cfg(target_os = "macos")]
-#[path = "../examples/support/hinge.rs"]
-mod hinge;
+use crate::hinge;
 
 #[tokio::test]
 async fn contained_hinge_matches_declared_inertia_torque_limit_and_exact_pose_tolerances() {
