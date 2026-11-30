@@ -226,6 +226,31 @@ pub struct ShapeSignature {
     pub edges: EdgeHistogram,
 }
 
+/// Round to 9 significant digits: meshing and mass properties differ in the
+/// last bits between rebuilds of the same geometry, and those bits must not
+/// change a manifest hash.
+fn settle(value: f64) -> f64 {
+    if value == 0.0 || !value.is_finite() {
+        return value;
+    }
+    let scale = 10f64.powi(8 - value.abs().log10().floor() as i32);
+    (value * scale).round() / scale
+}
+
+impl ShapeSignature {
+    /// This signature with its measurements rounded (see [`settle`]), for
+    /// hashed records such as the manifest.
+    pub fn settled(&self) -> Self {
+        Self {
+            volume_mm3: self.volume_mm3.map(settle),
+            area_mm2: self.area_mm2.map(settle),
+            extents_mm: self.extents_mm.map(|e| e.map(settle)),
+            radius_mm: self.radius_mm.map(settle),
+            ..self.clone()
+        }
+    }
+}
+
 /// Orders-of-magnitude distance for positive quantities: `|ln(a/b)| / ln 10`,
 /// saturated at 1. Two values differing by a factor of 10 score 1.
 fn magnitude_distance(a: f64, b: f64) -> Option<f64> {
@@ -735,6 +760,16 @@ pub fn suggest_features(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn settled_signatures_ignore_last_bit_noise() {
+        let a = sig(178125.70468577623, 130413.06415102373, FaceHistogram::default());
+        let b = sig(178125.70468577621, 130413.06415102372, FaceHistogram::default());
+        assert_ne!(a, b);
+        assert_eq!(a.settled(), b.settled());
+        assert_eq!(a.settled().area_mm2, Some(130413.064));
+        assert_ne!(sig(1.0, 2.0, FaceHistogram::default()).settled(), sig(1.0, 2.001, FaceHistogram::default()).settled());
+    }
 
     fn sig(volume: f64, area: f64, faces: FaceHistogram) -> ShapeSignature {
         ShapeSignature {

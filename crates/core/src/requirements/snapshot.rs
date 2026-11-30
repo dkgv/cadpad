@@ -166,7 +166,9 @@ pub struct PlacementInfo {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BuiltModel {
-    /// Input fingerprint of the build (sources, parameters, assets).
+    /// Input fingerprint of the build (sources, parameters, assets): the
+    /// content hash when the snapshot came from a model view, else the
+    /// revision id.
     pub fingerprint: String,
     #[serde(default)]
     pub parts: Vec<PartInfo>,
@@ -305,8 +307,9 @@ pub fn built_from_project(project: &Value) -> Result<BuiltModel, String> {
         return Err("project reply has no built model".into());
     }
     let mut built = BuiltModel {
-        fingerprint: model["revision"]
+        fingerprint: project["input_fingerprint"]
             .as_str()
+            .or_else(|| model["revision"].as_str())
             .or_else(|| project["revision"].as_str())
             .unwrap_or_default()
             .to_string(),
