@@ -270,12 +270,18 @@ impl Core {
             .map_err(|_| Error::domain("IO_ERROR", "Could not list project STL files"))??;
         Ok(json!({"files": files}))
     }
-    /// Triangle count and bounds for one project STL. The file is not imported.
-    pub async fn inspect_project_mesh(&self, workspace: &str, path: &str) -> Result<Value> {
+    /// Read one STL inside the project folder, refusing paths that escape it.
+    async fn read_project_mesh(
+        &self,
+        workspace: &str,
+        path: &str,
+        action: &str,
+    ) -> Result<Vec<u8>> {
         portable::mesh_path(path)?;
         let directory = self.project_directory(workspace).await?;
         let relative = path.to_owned();
-        let (bytes, summary) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let action = action.to_owned();
+        tokio::task::spawn_blocking(move || -> Result<_> {
             let root = directory.canonicalize()?;
             let file = portable::checked_path(&root, &relative)?;
             let canonical = file.canonicalize()?;
@@ -285,9 +291,16 @@ impl Core {
                     "Choose an STL file inside this project",
                 ));
             }
-            let bytes = portable::read_bounded(&canonical, portable::ASSET_LIMIT)?;
-            let summary = portable::summarize_stl(&bytes)?;
-            Ok((bytes.len(), summary))
+            portable::read_bounded(&canonical, portable::ASSET_LIMIT)
+        })
+        .await
+        .map_err(move |_| Error::domain("IO_ERROR", format!("Could not {action} the STL file")))?
+    }
+    /// Triangle count and bounds for one project STL. The file is not imported.
+    pub async fn inspect_project_mesh(&self, workspace: &str, path: &str) -> Result<Value> {
+        let bytes = self.read_project_mesh(workspace, path, "inspect").await?;
+        let (bytes, summary) = tokio::task::spawn_blocking(move || -> Result<_> {
+            Ok((bytes.len(), portable::summarize_stl(&bytes)?))
         })
         .await
         .map_err(|_| Error::domain("IO_ERROR", "Could not inspect the STL file"))??;
@@ -299,6 +312,131 @@ impl Core {
             "min": summary.min,
             "max": summary.max,
             "size": summary.size,
+        }))
+    }
+    /// Small shaded preview of one project STL or built CAD model/part, as base64 (shade, alpha) pairs.
+    pub async fn project_mesh_thumbnail(
+        &self,
+        workspace: &str,
+        path: &str,
+        size: u32,
+    ) -> Result<Value> {
+        use base64::Engine;
+        let (entry, rest) = path.split_once('#').unwrap_or((path, ""));
+        let root_ws = {
+            let all = self.workspaces.lock().await;
+            all.get(workspace)
+                .and_then(|ws| ws.stored.model_parent.clone())
+                .unwrap_or_else(|| workspace.to_owned())
+        };
+        let thumb = if entry.to_ascii_lowercase().ends_with(".stl") {
+            let entry_path = entry.to_owned();
+            let _pin = self.pin_workspace(&root_ws).await?;
+            let bytes = self.read_project_mesh(&root_ws, &entry_path, "preview").await?;
+            tokio::task::spawn_blocking(move || {
+                crate::mesh_thumbnail::render_stl_thumbnail(&bytes, size)
+            })
+            .await
+            .map_err(|_| Error::domain("IO_ERROR", "Could not preview the STL file"))??
+        } else {
+            let (builder, part_name) = rest
+                .split_once('/')
+                .map(|(b, p)| (Some(b).filter(|s| !s.is_empty()), Some(p).filter(|s| !s.is_empty())))
+                .unwrap_or((Some(rest).filter(|s| !s.is_empty()), None));
+            let candidate_ids = {
+                let all = self.workspaces.lock().await;
+                let base_dir = all
+                    .get(&root_ws)
+                    .and_then(|ws| ws.stored.project.as_ref().map(|p| p.directory.clone()));
+                let mut ids: Vec<String> = all
+                    .iter()
+                    .filter(|(ws_id, ws)| {
+                        ws_id.as_str() == workspace
+                            || ws_id.as_str() == root_ws
+                            || ws.stored.model_parent.as_deref() == Some(root_ws.as_str())
+                            || base_dir.as_ref().is_some_and(|dir| {
+                                ws.stored.project.as_ref().is_some_and(|p| &p.directory == dir)
+                            })
+                    })
+                    .map(|(ws_id, _)| ws_id.clone())
+                    .collect();
+                ids.sort_by_key(|id| if id == workspace { 0 } else { 1 });
+                ids
+            };
+            let mut handles: Vec<(String, String, String, String)> = Vec::new();
+            for ws_id in candidate_ids {
+                let Ok(_pin) = self.pin_workspace(&ws_id).await else {
+                    continue;
+                };
+                let Ok(all) = self.workspace(&ws_id).await else {
+                    continue;
+                };
+                let Some(ws) = all.get(&ws_id) else {
+                    continue;
+                };
+                let rev = ws.stored.current_revision();
+                let Some(parts) = rev.model["parts"].as_array() else {
+                    continue;
+                };
+                let generated = generated_model_entry(
+                    rev.inputs
+                        .files
+                        .get(&rev.inputs.entry_point)
+                        .map(String::as_str)
+                        .unwrap_or(""),
+                );
+                let adapter_match = generated.as_ref().is_some_and(|(e, gb)| {
+                    e == entry && builder.is_none_or(|b| b == "$file" || gb == b)
+                });
+                for part in parts {
+                    let file_match = adapter_match
+                        || part["source"]["file"].as_str() == Some(entry)
+                        || rev.inputs.entry_point == entry;
+                    let builder_match = adapter_match
+                        || builder.is_none_or(|b| {
+                            b == "$file" || part["builder_function"].as_str() == Some(b)
+                        });
+                    let name_match =
+                        part_name.is_none_or(|n| part["name"].as_str() == Some(n));
+                    if file_match && builder_match && name_match {
+                        let buffers = &part["mesh"]["buffers"];
+                        let handle = |name: &str| {
+                            buffers[name]["handle"]
+                                .as_str()
+                                .or_else(|| buffers[name].as_str())
+                        };
+                        if let (Some(v), Some(t)) = (handle("vertices"), handle("triangles")) {
+                            handles.push((ws_id.clone(), rev.id.clone(), v.to_owned(), t.to_owned()));
+                        }
+                    }
+                }
+                if !handles.is_empty() {
+                    break;
+                }
+            }
+            if handles.is_empty() {
+                return Err(Error::domain("NOT_FOUND", "No built mesh for preview"));
+            }
+            let mut buffers = Vec::with_capacity(handles.len());
+            for (ws_id, rev_id, v_handle, t_handle) in handles {
+                let verts = self.read_artifact(&ws_id, &rev_id, &v_handle).await?;
+                let tris = self.read_artifact(&ws_id, &rev_id, &t_handle).await?;
+                buffers.push((verts, tris));
+            }
+            tokio::task::spawn_blocking(move || {
+                let refs: Vec<(&[u8], &[u8])> = buffers
+                    .iter()
+                    .map(|(v, t)| (v.as_slice(), t.as_slice()))
+                    .collect();
+                crate::mesh_thumbnail::render_indexed_mesh_thumbnail(&refs, size)
+            })
+            .await
+            .map_err(|_| Error::domain("IO_ERROR", "Could not preview the model"))??
+        };
+        Ok(json!({
+            "path": path,
+            "size": thumb.size,
+            "pixels": base64::engine::general_purpose::STANDARD.encode(&thumb.pixels),
         }))
     }
     pub(crate) async fn unsaved_source_overrides(

@@ -1383,7 +1383,10 @@ async fn external_reload_in_a_model_tab_keeps_building_that_model() {
         )
         .await
         .unwrap();
-    let job = core.build(&plate, &revision, &draft.id, "user").await.unwrap();
+    let job = core
+        .build(&plate, &revision, &draft.id, "user")
+        .await
+        .unwrap();
     assert_eq!(done(&core, &plate, job).await.state, JobState::Succeeded);
     let model = core.get_project(&plate).await.unwrap();
     assert_eq!(model["model_entry"]["builder"], "plate");
@@ -1391,4 +1394,50 @@ async fn external_reload_in_a_model_tab_keeps_building_that_model() {
         model["model"]["parts"][0]["bounds"]["size"],
         serde_json::json!([5.0, 3.0, 4.0])
     );
+}
+
+#[tokio::test]
+async fn project_mesh_thumbnail_renders_stl_and_built_model_from_either_workspace() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("design");
+    let sub = root.join("parts/tensioner/crank_screw/v1");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(
+        sub.join("mount.py"),
+        "import cadquery as cq\ndef frame(context):\n    context.show(cq.Workplane().box(20, 10, 5), name='frame')\n",
+    )
+    .unwrap();
+    let stl_src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/requirements/mounting/beam.stl");
+    std::fs::copy(stl_src, sub.join("beam_far.stl")).unwrap();
+    portable::initialize_project_browser(&root).unwrap();
+    let core = Core::open(temp.path().join("app"), config()).await.unwrap();
+    let project = core.open_project(root.clone(), "user").await.unwrap();
+    let (frame_ws, job) = core
+        .open_project_model(
+            &project.workspace_id,
+            &project.base_revision,
+            "parts/tensioner/crank_screw/v1/mount.py",
+            "frame",
+            "user",
+        )
+        .await
+        .unwrap();
+    assert_eq!(done(&core, &frame_ws, job).await.state, JobState::Succeeded);
+
+    for ws in [&project.workspace_id, &frame_ws] {
+        for path in [
+            "parts/tensioner/crank_screw/v1/mount.py#frame",
+            "parts/tensioner/crank_screw/v1/mount.py#frame/frame",
+            "parts/tensioner/crank_screw/v1/beam_far.stl",
+            "parts/tensioner/crank_screw/v1/beam_far.stl#$file/beam_far.stl",
+        ] {
+            let reply = core
+                .project_mesh_thumbnail(ws, path, 64)
+                .await
+                .unwrap_or_else(|e| panic!("failed for ws={ws} path={path}: {e}"));
+            assert_eq!(reply["size"], 64, "ws={ws} path={path}");
+            assert!(!reply["pixels"].as_str().unwrap().is_empty(), "ws={ws} path={path}");
+        }
+    }
 }

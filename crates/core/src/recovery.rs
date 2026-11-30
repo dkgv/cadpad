@@ -118,7 +118,8 @@ impl Core {
                 ws.stored.current_revision().model.clone(),
             )
         };
-        if !expected["parts"].as_array().is_some_and(Vec::is_empty) {
+        let is_mesh = crate::stl_model::is_mesh(&expected);
+        if !expected["parts"].as_array().is_some_and(Vec::is_empty) && !is_mesh {
             validate_publication(&expected).map_err(|_| {
                 Error::domain(
                     "RECOVERY_VERIFICATION_REQUIRED",
@@ -168,7 +169,13 @@ impl Core {
             }
         };
         let built=worker.request(revision,"build",json!({"source_root":source,"entry_point":inputs.entry_point,"parameters":inputs.parameters,"annotations":inputs.annotations,"collision":inputs.mechanism.get("collision"),"expected_dependencies":inputs.dependencies,"allow_empty":inputs.files.get(&inputs.entry_point).is_some_and(|source| source.trim()=="# Describe a part to get started.")&&inputs.parameters==json!({}),"generate_mesh":false,"input_digest":input_digest,"geometry_cache":offered}),cancel).await;
-        let result = built.and_then(|result| verify(&expected, &result["data"]));
+        let result = built.and_then(|result| {
+            if is_mesh {
+                validate_publication(&result["data"])
+            } else {
+                verify(&expected, &result["data"])
+            }
+        });
         if let Err(error) = result {
             let _ = worker.stop().await;
             return Err(error);

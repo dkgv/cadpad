@@ -394,6 +394,17 @@ pub async fn inspect_project_mesh(
         .map_err(error_value_owned)
 }
 #[tauri::command]
+pub async fn project_mesh_thumbnail(
+    core: State<'_, Core>,
+    workspace: String,
+    path: String,
+    size: u32,
+) -> Result<Value, Value> {
+    core.project_mesh_thumbnail(&workspace, &path, size)
+        .await
+        .map_err(error_value_owned)
+}
+#[tauri::command]
 pub async fn project_entry_plan(
     core: State<'_, Core>,
     pending: State<'_, PendingProjectFolder>,

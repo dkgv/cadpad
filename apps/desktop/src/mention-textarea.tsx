@@ -3,6 +3,7 @@ import {createPortal} from 'react-dom';
 import {Icon} from './ui';
 import {MentionList,clampIndex,filterMentions,matchesMention,mentionPopupPosition,orderMentions,useMentionSelection,type MentionChoice} from './mention-list';
 import {PART_FORMAT_ORDER,parsePartFile,partFileKey,partFileRank} from './part-files';
+import {StlThumbnail} from './stl-thumbnail';
 
 const byName=new Intl.Collator(undefined,{sensitivity:'base'}).compare;
 
@@ -68,12 +69,14 @@ type Props=Omit<React.TextareaHTMLAttributes<HTMLTextAreaElement>,'value'|'onCha
   onMention?:(item:MentionItem)=>void;
   /** Project-relative entries open in model tabs; they list first until a filter is typed. */
   openModels?:string[];
+  /** When set, STL rows show a quick-render of the mesh from this workspace. */
+  workspace?:string;
 };
 
 type Mention={start:number;end:number;query:string};
 
 /** A textarea that opens a file/folder picker when the user types `@`. */
-export function MentionTextarea({value,onValueChange,items,onMention,openModels=[],onKeyDown,onPaste,onBlur,onFocus,onClick,...props}:Props){
+export function MentionTextarea({value,onValueChange,items,onMention,openModels=[],workspace,onKeyDown,onPaste,onBlur,onFocus,onClick,...props}:Props){
   const [mention,setMention]=useState<Mention|null>(null);
   const [position,setPosition]=useState<React.CSSProperties>({left:0,top:0,width:320,maxHeight:300});
   const area=useRef<HTMLTextAreaElement>(null),popup=useRef<HTMLDivElement>(null),dismissed=useRef<{start:number}|null>(null),choosing=useRef(false);
@@ -89,7 +92,12 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
   };
   const baseChoice=(item:MentionItem):MentionChoice=>({key:`${item.kind}:${item.path}`,label:item.label??item.path,detail:item.detail??item.kind,title:(item.paths??[item.path]).join(' · '),search:[...new Set([item.path,...(item.paths??[])])].join(' ')});
   // Only build rows while the picker is open; a large project index stays untouched otherwise.
-  const sources=open?items.map(item=>({choice:{...baseChoice(item),rank:openRank(item),icon:<Icon name={item.kind==='folder'?'folder':'file'} size={14}/>},item})):[];
+  const icon=(item:MentionItem)=>{
+    const fallback=<Icon name={item.kind==='folder'?'folder':'file'} size={14}/>;
+    const stl=item.kind==='file'&&workspace?(item.paths??[item.path]).find(path=>parsePartFile(path)?.extension==='stl'):undefined;
+    return stl?<span className="mention-thumb"><StlThumbnail workspace={workspace!} path={stl} fallback={fallback}/></span>:fallback;
+  };
+  const sources=open?items.map(item=>({choice:{...baseChoice(item),rank:openRank(item),icon:icon(item)},item})):[];
   const filtered=filterMentions(sources.map(source=>source.choice),query);
   const choices=orderMentions(filtered,query).slice(0,50);
   const {active,selected,move,hover,reset}=useMentionSelection(choices.length,0);
