@@ -3,7 +3,7 @@ import {MentionTextarea,type MentionItem} from './mention-textarea';
 import {parseTokens} from './requirement-tokens';
 import {
   STATUS_TEXT,FINDING_TEXT,allowancePrompt,answersPrompt,approveBlock,canAccept,errorsOf,findingStates,formatDiagnosticMessage,formatQuantity,headlinePrimitive,highlightSegments,needsApproval,notRun,
-  numbersAlreadyShown,TEST_STATE_TEXT,testState,testSummary,type TestState,pairText,partNames,printDiff,pruneSelection,questionsOf,readResult,removeRulePrompt,resultIsPrevious,sliceScalars,stateStrip,statusOf,statusTone,toggleSelection,
+  numbersAlreadyShown,TEST_STATE_TEXT,testState,testSummary,timeAgo,type TestState,pairText,partNames,printDiff,pruneSelection,questionsOf,readResult,removeRulePrompt,resultIsPrevious,sliceScalars,stateStrip,statusOf,statusTone,toggleSelection,
   type Diagnostic,type Finding,type PrimitiveResult,type ProsePrintAdvisory,type Question,type RequirementInfo,type RequirementRun,type ResultView,type Worst,
 } from './requirement-review';
 
@@ -471,6 +471,7 @@ function TestRow({info,result,actions}:{info:RequirementInfo;result:ResultView|n
   // A fresh failure opens itself, like a failing test's message in the editor.
   useEffect(()=>{if(failed||runFailed)setOpen(true);},[failed,runFailed,result?.finishedAt]);
   const summary=runFailed&&!failed?`Run did not finish: ${mine?.error?.message??'it failed'}`:testSummary(state,result,mine);
+  const lastRun=!active&&!queued&&state!=='not_run'?result?.finishedAt??null:null;
   const stop=()=>{if(queued)actions.dequeue?.(info.id);else if(mine)actions.cancel(mine.id);};
   return <article className={`rq-card rq-test is-${state}${open&&hasDetails?' is-open':''}`} aria-label={`Requirement ${info.name}: ${TEST_STATE_TEXT[state]}`}>
     <div className="rq-test-row">
@@ -479,7 +480,7 @@ function TestRow({info,result,actions}:{info:RequirementInfo;result:ResultView|n
         <StatusIcon state={state}/>
         <span className="rq-test-text">
           <span className="rq-test-name">{info.name}</span>
-          <span className={`rq-test-sub${failed||runFailed?' bad':''}`}>{summary}</span>
+          <span className={`rq-test-sub${failed||runFailed?' bad':''}`}>{summary}{lastRun&&<time className="rq-test-when" dateTime={lastRun} title={`Last run ${new Date(lastRun).toLocaleString()}`}> · {timeAgo(lastRun)}</time>}</span>
         </span>
       </button>
       <div className="rq-test-tools">

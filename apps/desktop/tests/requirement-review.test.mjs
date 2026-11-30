@@ -428,6 +428,9 @@ test('cards: needs-review diff + Re-approve, results, inconclusive, findings acc
   assert.equal(host().querySelector('.rq-badge'),null,'Approve already says it needs your OK');
   assert.equal(host().querySelector('.rq-numbers'),null,'M8 is already in the sentence');
   assert.ok(m.numbersAlreadyShown('size M8','mounts with M8 bolts.'));assert.ok(!m.numbersAlreadyShown('step 2°','opens to 110 degrees'));
+  const now=Date.parse('2026-11-30T12:00:00Z');
+  assert.equal(m.timeAgo('2026-11-30T11:59:40Z',now),'just now');assert.equal(m.timeAgo('2026-11-30T11:55:00Z',now),'5 min ago');
+  assert.equal(m.timeAgo('2026-11-30T09:00:00Z',now),'3 h ago');assert.equal(m.timeAgo('2026-11-29T10:00:00Z',now),'yesterday');assert.equal(m.timeAgo('2026-11-26T12:00:00Z',now),'4 days ago');assert.equal(m.timeAgo('nonsense',now),'');
   await act(async()=>root.unmount());
  }finally{try{await act(async()=>root.unmount());}catch{}console.error=error;window.window.close();await cleanup();}
 });
