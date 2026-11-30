@@ -3,7 +3,7 @@
 //! no `approve` command: approval is a user action
 //! ([`Core::approve_requirement`]), which `tools::dispatch` cannot reach.
 use super::compile::{Compiled, compile};
-use super::diagnostics::{Diagnostic, DiagnosticCode};
+use super::diagnostics::Diagnostic;
 use super::dispatch::LiveSnapshot;
 use super::ir::{FeatureRef, ModelRef, PartName, Requirement};
 use super::library::{library, library_version, vague_table};
@@ -483,12 +483,7 @@ impl Core {
                 let mut expected = crate::motion_tests::fingerprint(&current)?;
                 let mut refreshed = false;
                 for entry in current.values().filter_map(Saved::requirement) {
-                    if entry.approval() == Approval::Approved
-                        || !entry
-                            .draft_diagnostics
-                            .iter()
-                            .any(|d| d.code == DiagnosticCode::EBuild)
-                    {
+                    if entry.approval() == Approval::Approved {
                         continue;
                     }
                     if let Ok(snapshot) =
@@ -498,6 +493,7 @@ impl Core {
                         let next_hashes = compiled.hashes.as_ref().map(StoredHashes::from);
                         if compiled.diagnostics != entry.draft_diagnostics
                             || next_hashes != entry.draft_hashes
+                            || compiled.print != entry.draft_print
                         {
                             let stored = self
                                 .store_requirement_draft(

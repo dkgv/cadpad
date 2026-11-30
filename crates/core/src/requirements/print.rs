@@ -195,10 +195,39 @@ impl Ctx<'_> {
         }
     }
 
+    fn chip_label(&self, model: &super::ir::ModelRef, part: Option<&str>) -> Option<String> {
+        if let Some(p) = part
+            && let Some(c) = self
+                .b
+                .chips
+                .iter()
+                .find(|c| &c.model == model && c.part.as_deref() == Some(p))
+        {
+            return Some(c.label.clone());
+        }
+        self.b
+            .chips
+            .iter()
+            .find(|c| &c.model == model && c.part.is_none())
+            .map(|c| c.label.clone())
+    }
+
     fn part(&self, p: &super::ir::PartRef) -> String {
+        let generic = |name: &str| name == "model" || name.starts_with("model/");
         match &p.part {
+            PartName::Name(n) if generic(n) => {
+                self.chip_label(&p.model, Some(n)).unwrap_or_else(|| n.clone())
+            }
             PartName::Name(n) => n.clone(),
             PartName::Glob(g) => match self.b.parts.get(&part_ref_key(p)) {
+                Some(m) if g == "*" && m.len() == 1 => {
+                    let name = &m[0].name;
+                    if generic(name) {
+                        self.chip_label(&p.model, Some(name)).unwrap_or_else(|| name.clone())
+                    } else {
+                        name.clone()
+                    }
+                }
                 Some(m) => format!("{g} {}", self.members(g, m)),
                 None => g.clone(),
             },
@@ -735,7 +764,8 @@ pub fn print_requirement(
     };
     let mut details = Vec::new();
     if let Some(p) = plan {
-        details.push(format!("{} checks", p.job_count()));
+        let jobs = p.job_count();
+        details.push(format!("{jobs} {}", if jobs == 1 { "check" } else { "checks" }));
     }
     let lib = library();
     let uses_eps = req.claims.iter().any(|c| {
