@@ -82,6 +82,17 @@ export function useRequirementCatalog(project?:string){
     running.current=true;return next;
   });
   const cancelRun=(runId:string)=>perform(runId,()=>call('requirements',{expected_catalog:null,command:{action:'cancel_run',run_id:runId}}));
+  /** The core runs one requirement per project at a time; the rest wait here, in order, and start as the previous run ends. */
+  const [queue,setQueue]=useState<{id:string;workspace?:string}[]>([]);
+  useEffect(()=>{setQueue([]);},[project]);
+  const enqueue=(items:{id:string;workspace?:string}[])=>setQueue(current=>[...current,...items.filter(item=>!current.some(queued=>queued.id===item.id)&&!(activeState(reply?.run)&&reply?.run?.requirement_id===item.id))]);
+  const dequeue=(id?:string)=>setQueue(current=>id?current.filter(item=>item.id!==id):[]);
+  useEffect(()=>{
+    if(!reply||!queue.length||activeState(reply.run)||busy)return;
+    const [next,...rest]=queue;
+    setQueue(rest);
+    void startRun(next.id,next.workspace);
+  },[reply,queue,busy]);
   const crossCheck=(info:RequirementInfo,workspace=project??'')=>requestAdvisory(workspace,info);
-  return {requirements:reply?.requirements??[],run:reply?.run??null,loaded:!!reply,error,busy,approve,remove,startRun,cancelRun,crossCheck,clearError:()=>setError('')};
+  return {requirements:reply?.requirements??[],run:reply?.run??null,loaded:!!reply,error,busy,approve,remove,startRun,cancelRun,crossCheck,clearError:()=>setError(''),queued:queue.map(item=>item.id),enqueue,dequeue};
 }

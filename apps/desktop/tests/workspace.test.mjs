@@ -325,6 +325,7 @@ test('new requirement accepts free text and sends the user requirement to the ag
   assert.equal(document.querySelector('.test-simulation-limits'),null);
   assert.equal(document.querySelector('#panel-motion .motion-state'),null);
   await click(button('New requirement…'));
+  await click([...document.querySelectorAll('.rq-kinds button')].find(b=>b.textContent.startsWith('Describe it yourself')));
   assert.equal(button('Prepare requirement').disabled,true);
   await setValue(document.getElementById('test-intent'),'The cam must lift the follower at least 8 mm without losing contact.');
   await click(button('Prepare requirement'));
@@ -335,6 +336,11 @@ test('new requirement accepts free text and sends the user requirement to the ag
   assert.match(prompt,/control_requirements/);
   assert.match(prompt,/Never invent numbers/);
   assert.match(prompt,/Do not run it and do not approve it/);
+  // The chat shows only what the user wrote; the instructions stay out of view.
+  assert.equal(harness.calls.findLast(([name])=>name==='agent_start')[1].display,'The cam must lift the follower at least 8 mm without losing contact.');
+  assert.equal(harness.calls.findLast(([name])=>name==='agent_start')[1].origin,'requirement');
+  const shown=[...document.querySelectorAll('.chat-message.user p')].map(node=>node.textContent).join('\n');
+  assert.doesNotMatch(shown,/control_requirements/);
   assert.equal(harness.calls.some(([name,args])=>name==='requirements'&&args.request?.command?.action==='start_run'),false);
 });
 test('new requirement for a standalone file model omits $file from target and mentions',async()=>{
@@ -351,12 +357,42 @@ test('new requirement for a standalone file model omits $file from target and me
   await act(async()=>{root.render(React.createElement(App));});await flush(30);
   await openMotion();await chooseMotionTask('Requirements');
   await click(button('New requirement…'));
+  await click([...document.querySelectorAll('.rq-kinds button')].find(b=>b.textContent.startsWith('Describe it yourself')));
   await setValue(document.getElementById('test-intent'),'@[carriage.stl](cad/carriage.stl#$file) must attach to @[frame](mount.py#frame)');
   await click(button('Prepare requirement'));
   const prompt=harness.calls.findLast(([name])=>name==='agent_start')[1].prompt;
   assert.match(prompt,/Create a requirement for the project model cad\/carriage\.stl from this free-text requirement:/);
   assert.match(prompt,/cad\/carriage\.stl; frame in mount\.py\./);
   assert.doesNotMatch(prompt,/\$file in /);
+});
+test('a guided requirement fills a sentence from part pickers and tells the assistant its kind',async()=>{
+  const original=harness.invoke.bind(harness);
+  harness.invoke=async(command,args)=>{
+    if(command==='project_source_index')return {files:[
+      {path:'cad/carriage.stl',builders:[{id:'$file',label:'carriage.stl',kind:'model_file',available:true,line:1}]},
+      {path:'mount.py',builders:[{id:'frame',label:'frame',kind:'part',available:true,line:1}]},
+    ]};
+    return original(command,args);
+  };
+  await act(async()=>root.unmount());
+  root=createRoot(document.getElementById('root'));
+  await act(async()=>{root.render(React.createElement(App));});await flush(30);
+  await openMotion();await chooseMotionTask('Requirements');
+  await click(button('New requirement…'));
+  await click([...document.querySelectorAll('.rq-kinds button')].find(b=>b.textContent.startsWith('Clearance')));
+  assert.equal(button('Prepare requirement').disabled,true,'blanks must be filled first');
+  const [a,b]=[...document.querySelectorAll('.rq-sentence button[aria-label="Part"]')];
+  const pick=async(trigger,label)=>{
+    await click(trigger);
+    await click([...document.querySelectorAll('[role=option]')].find(option=>option.querySelector('span').textContent===label));
+  };
+  await pick(a,'carriage.stl');
+  await pick(b,'Frame');
+  await setValue(document.querySelector('.rq-sentence input[type=number]'),'2');
+  await click(button('Prepare requirement'));
+  const start=harness.calls.findLast(([name])=>name==='agent_start')[1];
+  assert.equal(start.display,'@[carriage.stl](cad/carriage.stl#$file) keeps at least 2 mm from @[Frame](mount.py#frame).');
+  assert.match(start.prompt,/Kind: clearance\. Check it with min_clearance/);
 });
 test('pending requirement shows its description with chips and live status instead of a generic placeholder',async()=>{
   const original=harness.invoke.bind(harness);
@@ -372,6 +408,7 @@ test('pending requirement shows its description with chips and live status inste
   await act(async()=>{root.render(React.createElement(App));});await flush(30);
   await openMotion();await chooseMotionTask('Requirements');
   await click(button('New requirement…'));
+  await click([...document.querySelectorAll('.rq-kinds button')].find(b=>b.textContent.startsWith('Describe it yourself')));
   await setValue(document.getElementById('test-intent'),'@[carriage.stl](cad/carriage.stl#$file) must attach to @[frame](mount.py#frame)');
   await click(button('Prepare requirement'));await flush();
   const group=document.querySelector('.requirement-group');
@@ -403,6 +440,7 @@ test('creating a requirement opens a new conversation instead of reusing the ope
   await act(async()=>{root.render(React.createElement(App));});await flush(30);
   await openMotion();await chooseMotionTask('Requirements');
   await click(button('New requirement…'));
+  await click([...document.querySelectorAll('.rq-kinds button')].find(b=>b.textContent.startsWith('Describe it yourself')));
   await setValue(document.getElementById('test-intent'),'Keep the door under 90 degrees.');
   await click(button('Prepare requirement'));await flush();
   assert.ok(harness.calls.some(([name,args])=>name==='agent_chat'&&args.action==='new'),'The open chat is not reused');
@@ -2678,7 +2716,7 @@ test('activity rail and assistant stay mounted when switching model canvas tabs'
     if(command==='project_source_index'){harness.calls.push([command,args]);return {files};}
     if(command==='workspaces')return [{workspace_id:'workspace-1',name:'Rail assembly',running:0},...[...views.values()].map(project=>({workspace_id:project.workspace_id,name:project.name,running:0,model_parent:'workspace-1'}))];
     if(command==='open_project_model'){
-      const project=fixture();project.workspace_id='view-'+args.builder;project.revision=args.builder+'-r';project.saved_revision='r1';project.model_parent='workspace-1';project.model_source_dirty=false;
+      const project=fixture();project.workspace_id='view-'+args.builder;project.model_entry={entry:args.entry,builder:args.builder};project.revision=args.builder+'-r';project.saved_revision='r1';project.model_parent='workspace-1';project.model_source_dirty=false;
       project.motion={...project.motion,workspace_id:project.workspace_id,revision:project.revision};
       project.model.parts=[{...project.model.parts[0],id:args.builder,instance_id:args.builder,name:args.builder}];
       project.activity=[{id:'build-'+args.builder,state:'succeeded',diagnostics:{}}];
@@ -2746,7 +2784,7 @@ test('focused canvas selections attach to the shared Assistant and send the mode
   harness.invoke=async(command,args)=>{
     if(command==='project_source_index')return {files};
     if(command==='open_project_model'){
-      const project=fixture();project.workspace_id='view-'+args.builder;project.revision=args.builder+'-r';project.model_parent='workspace-1';
+      const project=fixture();project.workspace_id='view-'+args.builder;project.model_entry={entry:args.entry,builder:args.builder};project.revision=args.builder+'-r';project.model_parent='workspace-1';
       project.motion={...project.motion,workspace_id:project.workspace_id,revision:project.revision};
       project.model.parts=[{...project.model.parts[0],id:args.builder,instance_id:args.builder,name:args.builder,features:{top:['face:2']},source:{file:'cad/widgets.py',line:3}}];
       project.activity=[{id:'build-'+args.builder,state:'succeeded',diagnostics:{}}];
@@ -2860,7 +2898,7 @@ test('sidebar models open independent project tabs and clicking again focuses th
     if(command==='workspaces')return [{workspace_id:'workspace-1',name:'Rail assembly',running:0},...[...views.values()].map(project=>({workspace_id:project.workspace_id,name:project.name,running:0,model_parent:'workspace-1'}))];
     if(command==='open_project_model'){
       harness.calls.push([command,args]);
-      const project=fixture();project.workspace_id='view-'+args.builder;project.revision=args.builder+'-r';project.saved_revision='r1';project.model_parent='workspace-1';project.model_source_dirty=false;
+      const project=fixture();project.workspace_id='view-'+args.builder;project.model_entry={entry:args.entry,builder:args.builder};project.revision=args.builder+'-r';project.saved_revision='r1';project.model_parent='workspace-1';project.model_source_dirty=false;
       project.external_tracking=true;
       project.motion={...project.motion,workspace_id:project.workspace_id,revision:project.revision};
       // Adapters publish a root object named "model"; the tab should keep the selected entry name.
@@ -2946,7 +2984,7 @@ test('boot resolves a focused model-view workspace back to the project and resto
     if(command==='project_source_index')return {files};
     if(command==='workspaces')return [{workspace_id:'workspace-1',name:'stringer',running:0},...[...views.values()].map(project=>({workspace_id:project.workspace_id,name:project.name,running:0,model_parent:'workspace-1'}))];
     if(command==='open_project_model'){
-      const project=fixture();project.workspace_id='view-'+args.builder;project.revision=args.builder+'-r';project.saved_revision='r1';project.model_parent='workspace-1';project.name='stringer';project.model_source_dirty=false;
+      const project=fixture();project.workspace_id='view-'+args.builder;project.model_entry={entry:args.entry,builder:args.builder};project.revision=args.builder+'-r';project.saved_revision='r1';project.model_parent='workspace-1';project.name='stringer';project.model_source_dirty=false;
       project.motion={...project.motion,workspace_id:project.workspace_id,revision:project.revision};
       project.model.parts=[{...project.model.parts[0],id:'model',instance_id:'model',name:'model'}];
       project.activity=[{id:'build-'+args.builder,state:'succeeded',diagnostics:{}}];
@@ -2986,7 +3024,7 @@ test('Cmd+Shift+O opens a quick model selector from the current project',async()
     if(command==='workspaces')return [{workspace_id:'workspace-1',name:'Rail assembly',running:0},...[...views.values()].map(project=>({workspace_id:project.workspace_id,name:project.name,running:0,model_parent:'workspace-1'}))];
     if(command==='open_project_model'){
       harness.calls.push([command,args]);
-      const project=fixture();project.workspace_id='view-'+args.builder;project.revision=args.builder+'-r';project.saved_revision='r1';project.model_parent='workspace-1';project.model_source_dirty=false;
+      const project=fixture();project.workspace_id='view-'+args.builder;project.model_entry={entry:args.entry,builder:args.builder};project.revision=args.builder+'-r';project.saved_revision='r1';project.model_parent='workspace-1';project.model_source_dirty=false;
       project.motion={...project.motion,workspace_id:project.workspace_id,revision:project.revision};
       project.model.parts=[{...project.model.parts[0],id:args.builder,instance_id:args.builder,name:args.builder}];
       project.activity=[{id:'build-'+args.builder,state:'succeeded',diagnostics:{}}];
@@ -3013,7 +3051,7 @@ test('Cmd+Shift+O opens a quick model selector from the current project',async()
 test('opening an Explorer model shows progress until its geometry finishes building',async()=>{
   const original=harness.invoke.bind(harness);
   let accept,allocations=0;
-  const project=fixture();project.workspace_id='view-stringer';project.model_parent='workspace-1';project.model.parts=[];
+  const project=fixture();project.workspace_id='view-stringer';project.model_parent='workspace-1';project.model_entry={entry:'cad/models.py',builder:'stringer'};project.model.parts=[];
   project.dirty=true;project.model_source_dirty=false;
   project.activity=[{id:'build-stringer',state:'queued',diagnostics:{}}];
   harness.invoke=async(command,args)=>{
@@ -3373,7 +3411,7 @@ test('a new requirement defaults to the focused canvas model',async()=>{
   harness.invoke=async(command,args)=>{
     if(command==='project_source_index')return {files};
     if(command==='open_project_model'){
-      const project=fixture();project.workspace_id='view-'+args.builder;project.revision=args.builder+'-r';project.saved_revision='r1';project.model_parent='workspace-1';project.model_source_dirty=false;project.external_tracking=true;
+      const project=fixture();project.workspace_id='view-'+args.builder;project.model_entry={entry:args.entry,builder:args.builder};project.revision=args.builder+'-r';project.saved_revision='r1';project.model_parent='workspace-1';project.model_source_dirty=false;project.external_tracking=true;
       project.motion={...project.motion,workspace_id:project.workspace_id,revision:project.revision};
       const partName=args.builder;project.model.parts=[{...project.model.parts[0],id:partName,instance_id:partName,name:partName}];
       project.activity=[{id:'build-'+args.builder,state:'succeeded',diagnostics:{}}];
@@ -3391,6 +3429,7 @@ test('a new requirement defaults to the focused canvas model',async()=>{
   assert.equal(canvasTabs().find(tab=>tab.getAttribute('aria-selected')==='true').textContent,'Pin');
   await click(document.getElementById('tab-tests'));await flush();
   await click(button('New requirement…'));
+  await click([...document.querySelectorAll('.rq-kinds button')].find(b=>b.textContent.startsWith('Describe it yourself')));
   await setValue(document.getElementById('test-intent'),'The pin must stay seated.');
   await click(button('Prepare requirement'));await flush(30);
   assert.equal(harness.calls.findLast(([name])=>name==='agent_start')[1].modelWorkspace,'view-pin','the focused model is prepared, not the first catalog model');
@@ -3517,4 +3556,45 @@ test('restore confirmation dialog opens in hosted chrome even when the chrome se
   const rewind=harness.calls.find(([name,args])=>name==='agent_chat'&&args.action==='rewind:0');
   assert.ok(rewind,'Confirm rewinds chat history from hosted chrome');
   assistantHost.remove();
+});
+
+test('a restored model tab whose view lost its model entry reopens that model',async()=>{
+  const original=harness.invoke.bind(harness),views=new Map();
+  let opened=0;
+  const files=[{path:'cad/widgets.py',description:'Widgets',diagnostic:null,builders:[{id:'wheel',label:'wheel()',kind:'geometry_candidate',available:true,reason:'',line:1}]}];
+  harness.invoke=async(command,args)=>{
+    if(command==='project_source_index')return {files};
+    if(command==='workspaces')return [{workspace_id:'workspace-1',name:'Rail assembly',running:0},...[...views.values()].map(project=>({workspace_id:project.workspace_id,name:project.name,running:0,model_parent:'workspace-1'}))];
+    if(command==='open_project_model'){
+      harness.calls.push([command,args]);
+      const project=fixture();project.workspace_id=`view-wheel-${++opened}`;project.revision='wheel-r'+opened;project.saved_revision='r1';project.model_parent='workspace-1';project.model_source_dirty=false;
+      project.model_entry={entry:args.entry,builder:args.builder};
+      project.motion={...project.motion,workspace_id:project.workspace_id,revision:project.revision};
+      project.activity=[{id:'build-'+opened,state:'succeeded',diagnostics:{}}];
+      views.set(project.workspace_id,project);
+      return {project:structuredClone(project),job:project.activity[0]};
+    }
+    if(command==='project'&&views.has(args.workspace))return structuredClone(views.get(args.workspace));
+    return original(command,args);
+  };
+  await mountWorkbench();await flush(20);
+  await expandModelFolders('cad');
+  await click([...document.querySelectorAll('#panel-model .library-part-link')].find(button=>button.querySelector('.library-model-name')?.textContent==='Wheel'));
+  await flush(25);
+  assert.equal(harness.calls.filter(([name])=>name==='open_project_model').length,1);
+  // An older external reload rebuilt this view from the project's own entry.
+  views.get('view-wheel-1').model_entry=null;
+  await flush(300);
+  await mountWorkbench();await flush(40);
+  const reopened=harness.calls.filter(([name])=>name==='open_project_model');
+  assert.equal(reopened.length,2,'the broken view is reopened once');
+  assert.equal(reopened[1][1].builder,'wheel');
+  assert.equal(reopened[1][1].cachedView,'view-wheel-1');
+  assert.deepEqual(canvasTabs().map(tab=>tab.textContent),['Rail assembly','Wheel']);
+  await flush(40);
+  assert.equal(harness.calls.filter(([name])=>name==='open_project_model').length,2,'a repaired view is not reopened again');
+  await flush(300);
+  const saved=JSON.parse(localStorage.getItem('cadpad.dock-layout.v2'));
+  assert.equal(saved.documents.find(doc=>doc.modelEntry?.builder==='wheel').workspace,'view-wheel-2');
+  harness.invoke=original;
 });

@@ -350,8 +350,10 @@ details.step-summary[open]>.agent-steps{margin-top:6px}
 .test-status{font-size:10px;padding:3px 6px;border-radius:4px}.test-status.ready{color:#28649e;background:#edf4fc}.test-status.stale{color:#86611e;background:var(--surface)3da}
 .test-original-requirement{margin:8px 0;color:var(--muted);font-size:11px}.test-original-requirement summary{cursor:pointer}.test-intent{font-size:12px;margin:8px 0}
 .requirement-group{margin:0}.requirement-group+.requirement-group{margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}
-.requirement-group-heading{display:flex;align-items:center;gap:6px;padding:0 0 8px;font-size:11px;color:var(--muted);min-width:0}.requirement-group-heading strong{color:var(--text-strong);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.requirement-group-heading small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}.requirement-group-count{margin-left:auto;flex:none;font-size:10.5px;color:var(--muted);font-variant-numeric:tabular-nums}
-.requirement-group .rq-card{margin:0 0 6px}.requirement-group .rq-card:last-child{margin-bottom:0}
+.requirement-group-heading{display:flex;align-items:center;gap:6px;padding:0 2px 8px;font-size:11px;color:var(--muted);min-width:0}.requirement-group-heading svg{flex:none;color:var(--muted)}.requirement-group-heading strong{color:var(--text);font-size:11px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.requirement-group-heading small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}.requirement-group-count{margin-left:auto;flex:none;font-size:10.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+.requirement-group .rq-card{margin:0 0 8px}.requirement-group .rq-card:last-child{margin-bottom:0}
+.requirement-group .rq-card:not(.rq-pending){border:0;border-radius:0;background:none;box-shadow:none;padding:2px 0 4px;margin:0}
+.requirement-group .rq-card:not(.rq-pending)+.rq-card{border-top:1px solid var(--line);margin-top:10px;padding-top:12px}
 .requirement-assign{display:flex;align-items:center;gap:8px;margin:8px 0;font-size:11px}.requirement-assign select{flex:1;min-width:0}
 .test-composer select{width:100%;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--surface)}
 .test-definition{margin:10px 0;font-size:12px}.test-checks-heading{display:block;margin-bottom:8px}.test-checks-heading>span{display:block;font-size:11px;margin-top:4px}
@@ -692,6 +694,8 @@ textarea,
 .mention-option.highlighted{background:var(--hover)}
 .mention-option:hover:not(.highlighted){background:transparent}
 .mention-option svg{flex:none;color:var(--muted)}
+.mention-thumb{flex:none;display:grid;place-items:center;width:32px;height:32px;margin:-2px 0;border-radius:4px;background:var(--hover)}
+.stl-thumbnail{width:32px;height:32px;color:var(--muted)}
 .mention-picker-empty{margin:0;padding:12px 8px;color:var(--muted);font-size:11px;text-align:center}
 .mention-picker-hint{flex:none;margin:0;padding:7px 10px;border-top:1px solid var(--line);color:var(--muted);font-size:10px;line-height:1.45}
 .reference-chip.folder-chip>svg{flex:none}
@@ -785,3 +789,9 @@ textarea,
 .review-error{color:var(--danger-text)}
 .chat-message .message-review{font-size:11px;min-height:25px;padding:3px 8px;margin-top:6px;border-radius:6px;color:var(--muted)}
 .chat-message .message-review:hover:not(:disabled){color:var(--text)}
+
+.app-toast{position:fixed;right:14px;bottom:14px;z-index:81;display:flex;align-items:flex-start;gap:6px;width:max-content;max-width:min(360px,calc(100vw - 28px));padding:9px 8px 9px 13px;background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:8px;box-shadow:0 4px 18px #17203418;animation:app-toast-in .16s ease-out}
+.app-toast>.notice{margin:2px 0;padding:0;border:0;background:none;color:var(--text);font-size:12px;line-height:1.5;overflow-wrap:anywhere}
+.app-toast>.icon-button{flex:none;border:0;background:transparent;min-height:22px;min-width:22px;width:22px;height:22px;padding:3px;color:var(--muted)}.app-toast>.icon-button:hover{color:var(--text-strong);background:var(--hover)}
+.app-alert-toast~.app-toast{bottom:84px}
+@keyframes app-toast-in{from{opacity:0;transform:translateY(6px)}}
