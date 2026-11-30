@@ -23,6 +23,7 @@ pub mod iso286;
 pub mod library;
 pub mod lifecycle;
 pub mod manifest;
+pub mod mounts;
 pub mod parse;
 pub mod plan;
 pub mod print;

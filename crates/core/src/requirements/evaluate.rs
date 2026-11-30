@@ -104,6 +104,9 @@ pub struct Worst {
     /// Index of the allowance the pair was measured under.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowance: Option<usize>,
+    /// Solver summary when available (e.g. which faces `mount_fit` seated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -462,6 +465,7 @@ fn eval_primitive(
             value: e.value.map(|v| quantity(v, unit)),
             margin: e.margin.map(|m| Quantity::new(m, unit)),
             allowance: e.allowance,
+            reason: raw.jobs.get(&(ci, s.job)).and_then(|o| o.reason.clone()),
         }
     };
 

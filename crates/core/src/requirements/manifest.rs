@@ -138,10 +138,10 @@ pub fn signature_links(
         let Some(built) = &m.built else { continue };
         let mk = model_key(&m.model);
         for (name, sig) in &built.part_signatures {
-            parts.insert(format!("{mk}/{name}"), sig.clone());
+            parts.insert(format!("{mk}/{name}"), sig.settled());
         }
         for (key, sig) in &built.feature_signatures {
-            features.insert(format!("{mk}/{key}"), sig.clone());
+            features.insert(format!("{mk}/{key}"), sig.settled());
         }
     }
     (parts, features)
@@ -198,9 +198,17 @@ pub fn link(
     settings: &ProjectSettings,
     snap: &WorkspaceSnapshot,
 ) -> Manifest {
+    // Claims that span models (`mounts`) have no single subject; every model
+    // they read is a subject too, so a rebuild of either makes the result stale.
+    let spanning: Vec<super::ir::ModelRef> = (0..req.claims.len())
+        .map(|i| super::refs::claim_models(req, i))
+        .filter(|models| models.len() > 1)
+        .flatten()
+        .collect();
     let mut subjects: Vec<SubjectLink> = bindings
         .subjects
         .values()
+        .chain(spanning.iter())
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .map(|m| SubjectLink {

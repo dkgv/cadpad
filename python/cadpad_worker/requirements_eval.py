@@ -61,6 +61,9 @@ Set semantics (all deterministic, member pairs in sorted order):
   of ``env``; summed.
 * ``valid_solid_count``: number of ``isValid()`` solids over members of ``a``;
   ``solids`` is the total number of solids.
+* ``mount_features``: mounting faces of the union of ``a`` (planar faces with
+  the round holes and slots cut into them, each in the face's own 2D frame;
+  see ``mounting.py``), returned as ``features``; ``value`` = opening count.
 
 Response ``result``::
 
@@ -142,7 +145,7 @@ PRIMITIVES = (
     "interference", "contact_area", "min_clearance", "distance", "extent", "outside_volume", "valid_solid_count",
     "diameter", "radius", "length", "area", "volume", "gap", "clearance_along",
     "overlap_depth", "axis_offset", "axis_angle", "profile_centre", "profile_size",
-    "diameter_difference", "thread_protrusion",
+    "diameter_difference", "thread_protrusion", "mount_features",
 )
 # Primitives whose ``a``/``b`` may name bound features: a part name or
 # ``{"part": name, "feature": {"kind": ..., ...}}``.
@@ -1249,7 +1252,7 @@ def _parse_request(args):
             elif primitive == "outside_volume":
                 spec["a"] = _names(m.get("a"), "a")
                 spec["env"] = _names(m.get("env"), "env")
-            elif primitive == "valid_solid_count":
+            elif primitive in ("valid_solid_count", "mount_features"):
                 spec["a"] = _names(m.get("a"), "a")
             elif primitive == "extent":
                 spec["a"] = _names(m.get("a"), "a")
@@ -1763,6 +1766,16 @@ def _plan_measurement(spec, scene, planner, label):
             items.append(dict(a=x, job=job, source=source))
     elif primitive in _ENTITY_PRIMITIVES:
         return _plan_entities(spec, scene, planner, label)
+    elif primitive == "mount_features":
+        # Mesh analysis at plan time, in each part's placed geometry; the
+        # requirements engine seats the two sides, so nothing here compares.
+        from .mounting import mount_features
+        total = len(spec["a"])
+        def _shape(name):
+            if name not in scene.parts and list(scene.parts) == ["model"]:
+                return scene.get("model").shape
+            return scene.get(name).shape
+        items.append(dict(features=mount_features([(x, _shape(x)) for x in spec["a"]])))
     else:  # extent: bounds only, no job
         total = len(spec["a"])
         lows, highs = [], []
@@ -1787,6 +1800,10 @@ def _reduce(spec, planned):
     if primitive == "extent":
         low, high = planned["items"][0]["extent"]
         out.update(value=high - low, min=low, max=high, axis=spec["axis"])
+        return out
+    if primitive == "mount_features":
+        features = planned["items"][0]["features"]
+        out.update(value=float(sum(len(f["openings"]) for f in features["faces"])), features=features)
         return out
     status, reason = "ok", None
     values = []

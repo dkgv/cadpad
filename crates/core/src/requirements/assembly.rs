@@ -497,9 +497,19 @@ pub fn cross_model_fix(req: &Requirement, claim: usize, snap: &WorkspaceSnapshot
     skeleton.push_str(
         "# 3. Point the claim at the assembly's parts (@[Label](assembly.py#builder/part)).\n",
     );
+    let attachment_hint = if matches!(
+        req.claims.get(claim).map(|c| c.rule.as_str()),
+        Some("bolted" | "seated" | "aligned" | "press_fit" | "fit" | "mated")
+    ) {
+        "If this claim is about attaching or bolting these parts together, switch the claim to \
+         mounts(p1, p2, size?, clearance?) instead—mounts works across separate models without \
+         an assembly. Otherwise, this "
+    } else {
+        "This "
+    };
     Some(Fix::EditSource {
         description: format!(
-            "This claim refers to more than one model, so it needs an assembly that places them \
+            "{attachment_hint}claim refers to more than one model, so it needs an assembly that places them \
              together. Create a model entry that publishes the parts of {listing}, each with \
              origin=\"entry.py#builder\", positions the interacting parts with \
              place(part, on=\"<other part>#<feature>\", align=\"center\", origin=\"entry.py#builder\") \

@@ -1417,3 +1417,46 @@ async fn unsaved_source_in_child_view_is_visible_to_compile() {
         .unwrap();
     assert_eq!(reply["compiled"]["ok"], json!(true), "{reply}");
 }
+
+/// `mounts` across two models with unrelated coordinates: `mount.py` builds a
+/// rotated, offset frame plate with four 9 mm holes; `beam.stl` is a mesh bar
+/// with four 9 mm slots on the same pattern, in its own pose. The worker reads
+/// each part's mounting faces from its mesh; the engine seats them.
+fn mount_ir(size: &str) -> String {
+    let text = format!(
+        "@[frame](mount.py#frame) attaches to @[beam.stl](beam.stl#$file) with {size} bolts"
+    );
+    json!({
+        "ir_version": 1, "id": format!("mount-{size}"), "name": "Frame attaches to beam", "text": text,
+        "claims": [{"id": "c1", "rule": "mounts", "span": [0, text.chars().count()], "args": {
+            "p1": {"part": {"model": {"entry": "mount.py", "builder": "frame"}, "part": {"name": "frame"}}},
+            "p2": {"part": {"model": {"entry": "beam.stl", "builder": "$file"}, "part": {"name": "beam.stl"}}},
+            "size": {"token": {"text": size, "source": "text"}}
+        }}]
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn mounts_seats_a_mesh_on_a_model_through_matching_openings() {
+    let p = open("mounting").await;
+    let id = p.approve(&mount_ir("M8")).await;
+    let result = p.run(&id).await;
+    assert_eq!(result["status"], "met", "{result}");
+    let worst = &result["body"]["primitives"][0]["worst"];
+    assert_eq!(result["body"]["primitives"][0]["primitive"], "mount_fit");
+    // 9 mm openings, 8 mm bolts: 0.5 mm of play, up to mesh facets.
+    let value = worst["value"]["value"].as_f64().unwrap();
+    assert!((value - 0.5).abs() < 0.05, "{value}");
+    let reason = worst["reason"].as_str().expect("solver description");
+    assert!(reason.contains("seated on") && reason.contains("4 bolts"), "{reason}");
+
+    // M10 bolts do not pass 9 mm openings.
+    let id = p.approve(&mount_ir("M10")).await;
+    let result = p.run(&id).await;
+    assert_eq!(result["status"], "not_met", "{result}");
+    let value = result["body"]["primitives"][0]["worst"]["value"]["value"]
+        .as_f64()
+        .unwrap();
+    assert!((value + 0.5).abs() < 0.05, "{value}");
+}

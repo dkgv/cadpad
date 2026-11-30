@@ -225,14 +225,29 @@ pub fn typecheck(
             }
         }
         let models = claim_models(req, i);
-        if models.len() > 1 {
-            let names: Vec<_> = models.iter().map(model_key).collect();
+        // `mounts` solves its own seat from mounting openings, so it may
+        // span models; every other claim needs one scene.
+        let spans_models = claim.rule == "mounts"
+            || (claim.rule == "measure"
+                && matches!(claim.args.get("fn"), Some(Arg::Text(name)) if name == "mount_fit"));
+        if models.len() > 1 && !spans_models {
+            let names: Vec<_> = models
+                .iter()
+                .map(|m| {
+                    let file = m.entry.rsplit('/').next().unwrap_or(&m.entry);
+                    if m.builder == "$file" {
+                        file.to_string()
+                    } else {
+                        format!("{} ({file})", m.builder)
+                    }
+                })
+                .collect();
             out.push(
                 Diagnostic::new(
                     DiagnosticCode::ETypeKind,
                     &at,
                     format!(
-                        "a claim is checked in one model, but this one refers to {}; check them in an assembly model",
+                        "{} are in different models, so they need an assembly that places them together",
                         names.join(" and ")
                     ),
                 )
@@ -507,7 +522,7 @@ mod tests {
             json!([{"id": "c1", "rule": "no_overlap", "args": {"a": part("c", "door"), "b": part("d", "frame")}}]),
         );
         assert_eq!(at(&d), [(DiagnosticCode::ETypeKind, "claims[0]")]);
-        assert!(d[0].message.contains("c.py#c and d.py#d"));
+        assert!(d[0].message.contains("c (c.py) and d (d.py) are in different models"));
     }
 
     #[test]

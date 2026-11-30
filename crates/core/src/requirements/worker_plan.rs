@@ -76,6 +76,9 @@ pub struct MeasurementRef {
     pub claim: usize,
     /// Index into that claim's `jobs`.
     pub job: usize,
+    /// For `mount_fit`: which side's `mount_features` this is (0 = `a`,
+    /// 1 = `b`). The two sides may live in different models' chunks.
+    pub side: Option<u8>,
 }
 
 /// One `evaluate_plan_chunk` call.
@@ -462,6 +465,41 @@ pub fn build_requests(
         }
         let states = manifest.states.get(&claim.id);
         for (ji, job) in claim.jobs.iter().enumerate() {
+            if claim.primitive == "mount_fit" {
+                // Each side is read in its own model, at rest; the seat is
+                // solved here from the two feature reports.
+                for (side, keys) in [(0u8, &job.a), (1u8, &job.b)] {
+                    let mut model: Option<String> = None;
+                    let names = names_of(&claim.id, keys, &mut model)?;
+                    let list = by_model.entry(model.unwrap_or_default()).or_default();
+                    let key = serde_json::to_string(&json!({"p": {}, "m": []}))
+                        .expect("state key serializes");
+                    let at = match list.iter().position(|s| s.key == key) {
+                        Some(i) => i,
+                        None => {
+                            list.push(PendingState {
+                                key,
+                                params: BTreeMap::new(),
+                                moves: vec![],
+                                measurements: vec![],
+                            });
+                            list.len() - 1
+                        }
+                    };
+                    next_m += 1;
+                    list[at].measurements.push((
+                        MeasurementRef {
+                            id: format!("m{next_m}"),
+                            state_id: String::new(),
+                            claim: ci,
+                            job: ji,
+                            side: Some(side),
+                        },
+                        json!({"primitive": "mount_features", "a": names}),
+                    ));
+                }
+                continue;
+            }
             let mut model: Option<String> = None;
             let a = names_of(&claim.id, &job.a, &mut model)?;
             let b = names_of(&claim.id, &job.b, &mut model)?;
@@ -553,6 +591,7 @@ pub fn build_requests(
                     state_id: String::new(),
                     claim: ci,
                     job: ji,
+                    side: None,
                 },
                 spec,
             ));
@@ -650,6 +689,9 @@ pub struct RawMeasurement {
     pub min: Option<f64>,
     #[serde(default)]
     pub max: Option<f64>,
+    /// `mount_features`: the part's mounting faces and openings.
+    #[serde(default)]
+    pub features: Option<Value>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -810,6 +852,9 @@ pub struct RawResults {
 /// an error outcome, never a silent pass.
 pub fn collect_results(plan: &Plan, chunks: &[(&ChunkRequest, RawChunk)]) -> RawResults {
     let mut out = RawResults::default();
+    // `mount_fit` sides, keyed by (claim, job): (side, features or error).
+    let mut mount_sides: BTreeMap<(usize, usize), Vec<(u8, Result<Value, String>)>> =
+        BTreeMap::new();
     for (req, chunk) in chunks {
         out.total_s += chunk.timings.total_s;
         let mut answered: BTreeMap<(&str, &str), (&RawState, Option<&RawMeasurement>)> =
@@ -825,6 +870,28 @@ pub fn collect_results(plan: &Plan, chunks: &[(&ChunkRequest, RawChunk)]) -> Raw
         let state_by_id: BTreeMap<&str, &RawState> =
             chunk.states.iter().map(|s| (s.id.as_str(), s)).collect();
         for r in &req.measurements {
+            if let Some(side) = r.side {
+                let answer = match answered.get(&(r.state_id.as_str(), r.id.as_str())) {
+                    Some((s, Some(m))) if s.status != "error" && m.status == MeasStatus::Ok => m
+                        .features
+                        .clone()
+                        .ok_or_else(|| "worker returned no mounting features".to_string()),
+                    Some((s, Some(m))) if s.status != "error" => Err(m
+                        .reason
+                        .clone()
+                        .unwrap_or_else(|| "mounting features could not be read".into())),
+                    _ => Err(state_by_id
+                        .get(r.state_id.as_str())
+                        .and_then(|s| s.error.as_ref())
+                        .map(|e| format!("{}: {}", e.code, e.message))
+                        .unwrap_or_else(|| "worker returned no result".to_string())),
+                };
+                mount_sides
+                    .entry((r.claim, r.job))
+                    .or_default()
+                    .push((side, answer));
+                continue;
+            }
             let outcome = match answered.get(&(r.state_id.as_str(), r.id.as_str())) {
                 Some((s, Some(m))) if s.status != "error" => JobOutcome {
                     status: m.status,
@@ -878,7 +945,74 @@ pub fn collect_results(plan: &Plan, chunks: &[(&ChunkRequest, RawChunk)]) -> Raw
             }
         }
     }
+    for ((ci, ji), mut sides) in mount_sides {
+        sides.sort_by_key(|(side, _)| *side);
+        out.jobs.insert((ci, ji), mount_outcome(&plan.claims[ci], sides));
+    }
     out
+}
+
+/// Solve one `mount_fit` job from its two `mount_features` answers.
+fn mount_outcome(
+    claim: &super::plan::ClaimPlan,
+    sides: Vec<(u8, Result<Value, String>)>,
+) -> JobOutcome {
+    use super::mounts::{MountFeatures, solve};
+    let error = |reason: String| JobOutcome {
+        status: MeasStatus::Error,
+        value: None,
+        max: None,
+        witness: None,
+        reason: Some(reason),
+        slow: vec![],
+    };
+    let mut features: [Option<MountFeatures>; 2] = [None, None];
+    for (side, answer) in sides {
+        let value = match answer {
+            Ok(v) => v,
+            Err(e) => return error(e),
+        };
+        match serde_json::from_value::<MountFeatures>(value) {
+            Ok(f) => features[usize::from(side.min(1))] = Some(f),
+            Err(e) => return error(format!("bad mounting features: {e}")),
+        }
+    }
+    let [Some(a), Some(b)] = features else {
+        return error("a side of the mount was not measured".into());
+    };
+    let bolt = match claim.args.get("size") {
+        Some(Arg::Token(t)) => match super::fasteners::parse_size_label(&t.text) {
+            Some(d) => d,
+            None => return error(format!("unknown bolt size {:?}", t.text)),
+        },
+        Some(Arg::Text(t)) => match super::fasteners::parse_size_label(t) {
+            Some(d) => d,
+            None => return error(format!("unknown bolt size {t:?}")),
+        },
+        _ => 0.0,
+    };
+    let empty = |f: &MountFeatures| f.faces.iter().all(|f| f.openings.is_empty());
+    if empty(&a) || empty(&b) {
+        let which = if empty(&a) { "first" } else { "second" };
+        return error(format!(
+            "no holes or slots were found on a flat face of the {which} part"
+        ));
+    }
+    match solve(&a, &b, bolt) {
+        Some(fit) if fit.interferes => error(format!(
+            "parts interfere in the best seated pose ({})",
+            fit.describe(&a, &b)
+        )),
+        Some(fit) => JobOutcome {
+            status: MeasStatus::Ok,
+            value: Some(fit.margin),
+            max: None,
+            witness: None,
+            reason: Some(fit.describe(&a, &b)),
+            slow: vec![],
+        },
+        None => error("no pair of mounting faces could be seated".into()),
+    }
 }
 
 // ------------------------------------------------------------------- executor

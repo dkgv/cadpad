@@ -334,6 +334,23 @@ impl Library {
                 template: "volume of {a}",
             },
             PrimitiveDef {
+                name: "mount_fit",
+                summary: "Worst bolt clearance (mm) when B is seated on A through their mounting openings: a planar face of each is put flat against the other and the in-plane pose is solved so every opening of the smaller pattern (round holes, slots) takes a bolt of `size` through a distinct opening of the other. Positive is play, negative is how far the patterns miss. A and B may come from different models: each is read in its own coordinates.",
+                args: vec![
+                    parts("a", false, "first part(s)"),
+                    parts("b", false, "part(s) mounted on A"),
+                    spec(
+                        "size",
+                        ArgKind::Token { allowed: vec![] },
+                        false,
+                        "bolt thread size as written, e.g. M8; without it the openings only have to overlap",
+                    ),
+                ],
+                result: len,
+                accuracy: Accuracy::Sampled,
+                template: "worst bolt clearance seating {b} on {a}[ with {size} bolts]",
+            },
+            PrimitiveDef {
                 name: "gap",
                 summary: "Gap between two features: the exact minimum distance, and a maximum sampled over the surfaces every `spacing` (default derived from the bounding box). `in [lo, hi]` requires min >= lo and max <= hi; `<=` bounds the max, `>=` bounds the min.",
                 args: vec![
@@ -680,6 +697,37 @@ impl Library {
                 available: true,
                 settings: vec![],
                 expands_to: vec!["extent"],
+            },
+            RuleDef {
+                name: "mounts",
+                summary: "P2 mounts on P1 through their mounting openings: some planar face of each seats against the other and every opening of the smaller pattern lines up with one of the other's, with room for a `size` bolt. Works across models without an assembly: each part is read in its own coordinates and the seat is solved, so holes against slots, pockets or other holes all work.",
+                args: vec![
+                    parts("p1", false, "base part(s)"),
+                    parts("p2", false, "part(s) mounted on P1"),
+                    spec(
+                        "size",
+                        ArgKind::Token { allowed: vec![] },
+                        false,
+                        "bolt thread size as written, e.g. M8",
+                    ),
+                    spec(
+                        "clearance",
+                        ArgKind::Compare {
+                            dimension: Some(len),
+                        },
+                        false,
+                        "worst bolt clearance; defaults to >= 0 mm",
+                    ),
+                ],
+                template: "{p2} mounts on {p1}[ with {size} bolts][, bolt clearance {clearance}]",
+                covers: vec![CoveredContact {
+                    between: ["p1", "p2"],
+                    kind: AllowKind::Touch,
+                    reason: "mounting faces seat on each other",
+                }],
+                available: true,
+                settings: vec![],
+                expands_to: vec!["mount_fit"],
             },
             RuleDef {
                 name: "bolted",
@@ -1373,7 +1421,7 @@ mod tests {
                 assert!(
                     a.required
                         || a.default.is_some()
-                        || ["clearance", "plane", "area"].contains(&a.name),
+                        || ["clearance", "plane", "area", "size"].contains(&a.name),
                     "{}.{} optional without default",
                     r.name,
                     a.name

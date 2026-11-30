@@ -187,6 +187,15 @@ impl Core {
     ) -> std::result::Result<(ModelView, Value), String> {
         let mut project = self.get_project(view).await.map_err(|e| e.to_string())?;
         name_adapter_builders(&mut project, model);
+        // Every view of a model gets its own revision id; what it was built
+        // from is the same. Requirement hashes key on the latter, so the
+        // project and an open model tab compile to the same manifest.
+        if let Ok(all) = self.workspace(view).await
+            && let Some(ws) = all.get(view)
+            && let Ok(inputs) = crate::portable::fingerprint(&ws.stored.current_revision().inputs)
+        {
+            project["input_fingerprint"] = Value::String(inputs);
+        }
         let revision = project["revision"].as_str().unwrap_or_default().to_string();
         Ok((
             ModelView {
@@ -315,6 +324,18 @@ pub(super) async fn execute_compiled_chunk(
     plan_chunk(core, &view.workspace, Some(&view.revision), args, cancel).await
 }
 
+fn is_mesh_compatible_chunk(args: &Value) -> bool {
+    let Some(states) = args["states"].as_array() else {
+        return false;
+    };
+    !states.is_empty()
+        && states.iter().all(|state| {
+            state["measurements"].as_array().is_some_and(|ms| {
+                !ms.is_empty() && ms.iter().all(|m| m["primitive"] == "mount_features")
+            })
+        })
+}
+
 async fn plan_chunk(
     core: &Core,
     view: &str,
@@ -337,7 +358,7 @@ async fn plan_chunk(
                 "The model changed after preparing the requirement",
             ));
         }
-        if crate::stl_model::is_mesh(&current.model) {
+        if crate::stl_model::is_mesh(&current.model) && !is_mesh_compatible_chunk(&args) {
             return Err(Error::domain(
                 "UNSUPPORTED_OPERATION",
                 "Plan chunks need native CAD geometry, not a mesh model",

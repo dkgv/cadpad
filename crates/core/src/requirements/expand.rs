@@ -287,6 +287,35 @@ fn expand_rule(e: &mut Emit, at: &str) -> Result<(), Vec<Diagnostic>> {
                 );
             }
         }
+        "mounts" => {
+            let cmp = match claim.args.get("clearance") {
+                Some(Arg::Compare(c)) => c.clone(),
+                _ => Comparator::Ge {
+                    value: Literal {
+                        value: 0.0,
+                        unit: Unit::Mm,
+                        source: Source::Library,
+                        note: Some("bolts pass (library default)".into()),
+                    },
+                },
+            };
+            let mut args = vec![
+                ("a", arg(claim, "p1").clone()),
+                ("b", arg(claim, "p2").clone()),
+            ];
+            if let Some(size) = claim.args.get("size") {
+                args.push(("size", size.clone()));
+            }
+            e.push(
+                "mount_fit",
+                args,
+                Some(Pairing::Whole),
+                StateSpace::Rest {},
+                cmp,
+                false,
+                None,
+            );
+        }
         "fits_bed" => {
             let bed = bed_limits(arg(claim, "bed"));
             for (axis, limit) in [
