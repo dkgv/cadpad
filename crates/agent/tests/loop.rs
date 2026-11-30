@@ -951,6 +951,8 @@ async fn viewport_references_reach_the_model_with_component_source_exact_propert
         references,
         image: Some("iVBORw0KGgo=".into()),
         folders: vec![],
+        display: None,
+        origin: Default::default(),
     };
     assert_eq!(
         service

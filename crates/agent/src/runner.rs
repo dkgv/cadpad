@@ -44,6 +44,9 @@ pub struct ChatMessage {
     pub checkpoint_revision: Option<String>,
     pub role: String,
     pub text: String,
+    /// The user's own words when `text` wraps them in app instructions; the chat shows this instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
     /// Viewport geometry attached to a user message, in letter order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub references: Vec<crate::references::ChatReference>,

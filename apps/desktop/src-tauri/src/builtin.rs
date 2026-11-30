@@ -51,6 +51,8 @@ pub async fn agent_start(
     folders: Option<Vec<String>>,
     chat_id: Option<String>,
     model_workspace: Option<String>,
+    display: Option<String>,
+    origin: Option<cadpad_agent::service::ChatOrigin>,
 ) -> Result<Value, Value> {
     agent
         .start_in_chat_for_model(
@@ -60,6 +62,8 @@ pub async fn agent_start(
                 references: references.unwrap_or_default(),
                 image,
                 folders: folders.unwrap_or_default(),
+                display,
+                origin: origin.unwrap_or_default(),
             },
             chat_id,
             model_workspace,

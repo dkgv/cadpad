@@ -67,6 +67,16 @@ pub struct AgentEvent {
     pub delta: Option<String>,
     pub turn: Option<Turn>,
 }
+/// Where a chat was started from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatOrigin {
+    /// Typed in the Assistant composer.
+    #[default]
+    Assistant,
+    /// Started from the Requirements section.
+    Requirement,
+}
 #[derive(Clone, Serialize, Deserialize)]
 struct Chat {
     id: String,
@@ -79,6 +89,8 @@ struct Chat {
     usage: TokenUsage,
     #[serde(default)]
     archived: bool,
+    #[serde(default)]
+    origin: ChatOrigin,
 }
 impl Default for Chat {
     fn default() -> Self {
@@ -91,6 +103,7 @@ impl Default for Chat {
             last_turn: None,
             usage: TokenUsage::default(),
             archived: false,
+            origin: ChatOrigin::Assistant,
         }
     }
 }
@@ -622,11 +635,11 @@ impl AgentService {
             .into_iter()
             .find(|turn| turn.chat_id == chat.id)
             .or_else(|| chat.last_turn.clone());
-        let mut chats = book.chats.iter().filter(|chat| !chat.archived && !chat.messages.is_empty()).map(|chat| json!({"id": chat.id, "title": chat.title, "created_at": chat.created_at, "updated_at": chat.updated_at, "message_count": chat.messages.len(), "usage": chat.usage})).collect::<Vec<_>>();
+        let mut chats = book.chats.iter().filter(|chat| !chat.archived && !chat.messages.is_empty()).map(|chat| json!({"id": chat.id, "title": chat.title, "created_at": chat.created_at, "updated_at": chat.updated_at, "message_count": chat.messages.len(), "usage": chat.usage, "origin": chat.origin})).collect::<Vec<_>>();
         chats
             .sort_by_key(|chat| std::cmp::Reverse(chat["updated_at"].as_u64().unwrap_or_default()));
         Ok(
-            json!({"messages": chat.messages, "turn": turn, "active_chat_id": book.active_id, "usage": chat.usage, "chats": chats}),
+            json!({"messages": chat.messages, "turn": turn, "active_chat_id": book.active_id, "usage": chat.usage, "origin": chat.origin, "chats": chats}),
         )
     }
     /// Switch history only while idle. Publish the selection after the file is saved.
@@ -958,6 +971,11 @@ impl AgentService {
                 image: attachments.image.clone(),
                 role: "user".into(),
                 text: prompt.clone(),
+                display: attachments
+                    .display
+                    .as_ref()
+                    .map(|text| text.trim().to_string())
+                    .filter(|text| !text.is_empty()),
                 references: chips.clone(),
                 folders: folders.clone(),
                 steps: vec![],
@@ -965,6 +983,7 @@ impl AgentService {
             trim_history(&mut chat.messages);
             if history.is_empty() {
                 chat.title = chat_title(&chat.messages);
+                chat.origin = attachments.origin;
             }
             chat.updated_at = now();
             state.active.insert(id.clone(), id.clone());
@@ -1367,6 +1386,7 @@ impl AgentService {
                 image: None,
                 role: "assistant".into(),
                 text,
+                display: None,
                 references: vec![],
                 folders: vec![],
                 steps: history_steps(&finished.steps),
@@ -1632,7 +1652,9 @@ fn chat_title(messages: &[ChatMessage]) -> String {
         .find(|message| message.role == "user")
         .map(|message| {
             message
-                .text
+                .display
+                .as_ref()
+                .unwrap_or(&message.text)
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ")

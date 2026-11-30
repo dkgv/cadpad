@@ -32,6 +32,12 @@ pub struct Attachments {
     /// Project-relative folders the user referenced from the Explorer.
     #[serde(default)]
     pub folders: Vec<String>,
+    /// What the chat shows for this prompt when the app wrapped the user's words in instructions.
+    #[serde(default)]
+    pub display: Option<String>,
+    /// Where a new chat was started from; ignored once the chat has messages.
+    #[serde(default)]
+    pub origin: crate::service::ChatOrigin,
 }
 
 /// The chip stored with a user chat message, so history shows what was referenced.
