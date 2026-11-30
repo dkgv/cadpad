@@ -15,7 +15,7 @@ async function load(){
  const directory=await mkdtemp(path.join(process.cwd(),'target/review-unit-'));
  const stub={name:'tauri-stub',setup(b){
   b.onResolve({filter:/^@tauri-apps\/api\/core$/},()=>({path:'tauri-stub',namespace:'stub'}));
-  b.onLoad({filter:/.*/,namespace:'stub'},()=>({contents:'export const invoke=(...args)=>globalThis.__invoke(...args);',loader:'js'}));
+  b.onLoad({filter:/.*/,namespace:'stub'},()=>({contents:'export const invoke=(...args)=>globalThis.__invoke(...args);export class Channel{};',loader:'js'}));
  }};
  const viewer={name:'viewer-stub',setup(b){
   b.onLoad({filter:/requirements\.css$/},()=>({contents:'',loader:'js'}));
@@ -221,7 +221,7 @@ test('review card: highlight, inferred marker, disabled Approve with reason, app
   assert.equal(root_.querySelector('.rq-prose .unc').textContent.trim(),'😀 and looks nice');
   assert.match(root_.querySelector('.rq-callout.warn').textContent,/won’t be checked/);
   assert.ok(root_.querySelector('.rq-print .rq-src.inf'),'inferred rule is marked inline');
-  assert.match(root_.textContent,/Numbers I chose:\s*door_angle step 2°/);
+  assert.match(root_.textContent,/Assumed\s*door_angle step 2°/);
   assert.match(root_.textContent,/Approving also confirms the inferred rule/);
   assert.equal(root_.querySelectorAll('.rq-prose .req-chip').length,1);
   const approve=[...root_.querySelectorAll('button')].find(b=>b.textContent==='Approve');
@@ -233,6 +233,12 @@ test('review card: highlight, inferred marker, disabled Approve with reason, app
   assert.equal(blocked.disabled,true);assert.match(root_.querySelector('#block-req-1').textContent,/Part frame not found/);
   assert.equal(blocked.getAttribute('aria-describedby'),'block-req-1');
   assert.equal(m.approveBlock(info({draft_hashes:null})).startsWith('The reviewed version is not available'),true);
+  // An error with a fix offers Fix instead of a dead Approve, and sends the fix to the assistant.
+  current={...current,diagnostics:[{code:'E_TYPE_KIND',severity:'error',at:'claims[0]',message:'frame (mount.py) and beam.stl are in different models',fix:{kind:'edit_source',description:'Create an assembly.',path:null,proposed:'# skeleton'}}]};
+  await act(async()=>{await new Promise(r=>setTimeout(r,2100));});
+  assert.ok(![...root_.querySelectorAll('button')].some(b=>b.textContent==='Approve'));
+  await act(async()=>{[...root_.querySelectorAll('button')].find(b=>b.textContent==='Fix').click();});
+  assert.match(asks.at(-1),/ID req-1[\s\S]*Create an assembly\.[\s\S]*# skeleton/);
   // Approve sends exactly the reviewed hashes and the catalog fingerprint.
   current={...current,diagnostics:[]};
   await act(async()=>{await new Promise(r=>setTimeout(r,2100));});
@@ -242,8 +248,8 @@ test('review card: highlight, inferred marker, disabled Approve with reason, app
   assert.deepEqual(approval[1],{request:{workspace_id:'proj',expected_catalog:'cat-1',id:'req-1',hashes}});
   // Approved with no result yet: null last_result renders without throwing.
   assert.ok(root_.querySelector('.rq-card'));assert.doesNotMatch(root_.textContent,/Approve$/);
-  assert.match(root_.textContent,/No result yet|Not checked yet/);
-  assert.ok([...root_.querySelectorAll('button')].some(b=>b.textContent==='Check now'));
+  assert.match(root_.textContent,/Not run yet/);
+  assert.ok(root_.querySelector('button[aria-label^="Run "]'));
   await act(async()=>root.unmount());
  }finally{try{await act(async()=>root.unmount());}catch{}console.error=error;window.window.close();await cleanup();}
 });
@@ -333,19 +339,29 @@ test('cards: needs-review diff + Re-approve, results, inconclusive, findings acc
   const result=(status,extra={})=>({status,unsupported:0,claims:[],findings:[],primitives:[{id:'p',claim:'c1',primitive:'overlap',status,margin:{value:status==='not_met'?-1.4:0.8,unit:'mm'},worst:{state:2,state_label:'door_angle = 88 deg',pair:{a:['a.py#a/handle'],b:['a.py#a/frame']},margin:{value:status==='not_met'?-1.4:0.8,unit:'mm'}},states:10,jobs:20,failing_states:status==='not_met'?[8,9]:[],inconclusive:[],errors:[]}],...extra});
   const done=(status,extra,over={})=>info({status,approval:'approved',approved:{hashes,rendered:'x',print:old},last_result:{...result(status,extra),timings:{total_s:1.8,claims:{c1:1.8}}},...over});
   await render(React.createElement(m.RequirementCard,{info:done('met'),actions}));
+  // Test-runner row: status icon and one-line verdict; a pass stays collapsed until opened.
+  assert.ok(host().querySelector('.rq-status-icon.is-met'));
+  assert.equal(host().querySelector('.rq-test-sub').textContent,'0.8 mm spare · 1.8 s');
+  assert.equal(host().querySelector('.rq-meter'),null);
+  await act(async()=>host().querySelector('.rq-test-main').click());
   assert.match(host().querySelector('.rq-meter').textContent,/0\.8 mm\s*spare at the tightest point/);assert.match(host().textContent,/Tightest at door_angle = 88 deg/);
   assert.match(host().querySelector('details.rq-fine').textContent,/1\.8 s/);
   await render(React.createElement(m.RequirementCard,{info:done('not_met'),actions}));
+  // A failure opens by itself and says how it failed on the row.
+  assert.ok(host().querySelector('.rq-status-icon.is-not_met'));
+  assert.equal(host().querySelector('.rq-test-sub').textContent,'Fails at 2 of 10 positions · short by 1.4 mm · 1.8 s');
   assert.match(host().textContent,/Fails at 2 of 10 positions, missing by 1\.4 mm/);assert.equal(host().querySelectorAll('.rq-strip i.f').length,2);assert.ok(button('Show in viewer'));
   await render(React.createElement(m.RequirementCard,{info:done('inconclusive',{primitives:[{...result('inconclusive').primitives[0],inconclusive:[{state:3,state_label:'angle = 9 deg',pair:{a:['a.py#a/lid'],b:['a.py#a/box']},reason:'time limit'}]}]}),actions}));
   assert.match(host().textContent,/could not decide/);assert.match(host().textContent,/nothing is claimed/);assert.match(host().textContent,/lid and box at angle = 9 deg/);
   await render(React.createElement(m.RequirementCard,{info:done('met',{},{status:'pending'}),actions:{...actions,run:{id:'run-1',state:'queued'}}}));
-  assert.match(host().querySelector('.rq-run').textContent,/Queued/);assert.match(host().textContent,/Previous result/);assert.ok(host().querySelector('.rq-previous'));assert.equal(button('Check now'),undefined);
-  assert.ok(host().querySelector('[role=status] .spin'));
+  assert.ok(host().querySelector('.rq-status-icon.is-queued'));assert.ok(host().querySelector('button[aria-label^="Stop "]'));assert.equal(host().querySelector('button[aria-label^="Run "]'),null);
+  // Still open from the inconclusive run above: rerunning keeps the details in view.
+  assert.equal(host().querySelector('.rq-test-main').getAttribute('aria-expanded'),'true');
+  assert.match(host().textContent,/Previous result/);assert.ok(host().querySelector('.rq-previous'));
   const overBudget=done('met',{reasons:['This requirement is over the automatic run budget; check it on demand.']},{status:'pending'});
   await render(React.createElement(m.RequirementCard,{info:overBudget,actions:{...actions,run:null}}));
-  assert.equal(host().querySelector('.rq-run'),null);assert.equal(host().querySelector('[role=status] .spin'),null);
-  assert.match(host().textContent,/over the automatic run budget/);assert.equal(button('Check now').disabled,false);
+  assert.ok(host().querySelector('.rq-status-icon.is-stale'));assert.equal(host().querySelector('button[aria-label^="Stop "]'),null);
+  assert.match(host().querySelector('.rq-test-sub').textContent,/over the automatic run budget/);assert.equal(host().querySelector('button[aria-label^="Run "]').disabled,false);
 
   // Findings: select two, accept as allowances in one batch request.
   const finding=(id,label,b)=>({id,claim:'c1',a:['m#b/clamp'],b:[`m#b/${b}`],first_state:0,last_state:0,states:[{index:0,label:'angle = 48 deg'}],state_count:5,worst_value:{value:2.1,unit:'mm3'},label});
@@ -401,6 +417,35 @@ test('cards: needs-review diff + Re-approve, results, inconclusive, findings acc
   assert.match(host().querySelector('.rq-callout.bad').textContent,/carriage_frame_assembly\.py failed to build: name 'import_stl' is not defined/);
   assert.doesNotMatch(host().querySelector('.rq-callout.bad').textContent,/parts\/tensioner/);
   assert.equal(host().querySelectorAll('#block-req-1').length,1,'error is not duplicated below the buttons');
+
+  // Legacy saved single-check print with `model/item_1` and `* (beam_far.stl)` normalizes to clean chips.
+  const legacyText='@[Frame](mount.py#frame/model/item_1) attaches to @[beam_far.stl](parts/beam_far.stl#$file).';
+  const legacyDraft=info({name:'Frame attaches to beam_far.stl',text:legacyText,print:{title:'Frame attaches to beam_far.stl',sets:[],lines:[line({text:'model/item_1 mounts on * (beam_far.stl) with M8 bolts.',span:[0,legacyText.length]})],numbers_chosen:'size M8',details:['1 check']}});
+  await render(React.createElement(m.RequirementCard,{info:legacyDraft,actions}));
+  assert.ok(host().querySelector('.rq-card.is-single-unified'));
+  assert.equal(host().querySelector('.rq-head>strong')?.textContent,'Frame mounts on beam_far.stl with M8 bolts.');
+  assert.deepEqual([...host().querySelectorAll('.rq-head .req-chip')].map(el=>el.textContent),['Frame','beam_far.stl']);
+  assert.equal(host().querySelector('.rq-badge'),null,'Approve already says it needs your OK');
+  assert.equal(host().querySelector('.rq-numbers'),null,'M8 is already in the sentence');
+  assert.ok(m.numbersAlreadyShown('size M8','mounts with M8 bolts.'));assert.ok(!m.numbersAlreadyShown('step 2°','opens to 110 degrees'));
   await act(async()=>root.unmount());
  }finally{try{await act(async()=>root.unmount());}catch{}console.error=error;window.window.close();await cleanup();}
+});
+
+test('test rows: live run beats the last verdict and failures say how they failed',async()=>{
+ const {module:m,cleanup}=await load();
+ try{
+  const approved=over=>info({approval:'approved',status:null,...over});
+  assert.equal(m.testState(approved(),null),'not_run');
+  assert.equal(m.testState(approved({status:'not_met'}),{id:'r',state:'running'}),'running');
+  assert.equal(m.testState(approved({status:'met'}),null,true),'queued');
+  assert.equal(m.testState(approved({status:'pending'}),null),'stale');
+  assert.equal(m.testState(approved({status:'error'}),null),'error');
+  const view={status:'not_met',unsupported:0,claims:[],findings:[],changes:[],reasons:[],finishedAt:null,timings:{total_s:12.4,claims:{}},
+   primitives:[{id:'p',claim:'c1',primitive:'overlap',status:'not_met',states:1,failing_states:[0],inconclusive:[],errors:[],margin:{value:-0.25,unit:'mm'}}]};
+  assert.equal(m.testSummary('not_met',view),'Fails · short by 0.25 mm · 12 s');
+  assert.equal(m.testSummary('error',{...view,primitives:[{...view.primitives[0],errors:['frame failed to build']}]}),'Error: frame failed to build');
+  assert.equal(m.testSummary('error',null,{id:'r',state:'failed',error:{message:'worker crashed'}}),'Error: worker crashed');
+  assert.equal(m.testSummary('not_run',null),'Not run yet');
+ }finally{await cleanup();}
 });

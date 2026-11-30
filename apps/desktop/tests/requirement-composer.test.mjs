@@ -363,3 +363,103 @@ test('composer: STL and STEP models of one part share a suggestion row',async()=
   await act(async()=>root.unmount());dom.window.close();await cleanup();
  }
 });
+
+test('wizard part blank is a searchable picker that fills the sentence with tokens',async()=>{
+ const {module:{RequirementWizard},cleanup}=await load('../src/requirement-wizard.tsx');
+ const dom=new JSDOM('<div id="root"></div>',{url:'https://tauri.localhost'});
+ dom.window.__TAURI_INTERNALS__=globalThis.__TAURI_INTERNALS__;
+ for(const key of ['window','document','navigator','HTMLElement','HTMLBRElement','Node','Event','KeyboardEvent','MouseEvent','PointerEvent'])Object.defineProperty(globalThis,key,{value:dom.window[key]??dom.window.MouseEvent,configurable:true});
+ globalThis.requestAnimationFrame=callback=>setTimeout(callback,0);
+ globalThis.IS_REACT_ACT_ENVIRONMENT=true;
+ const {createRoot}=await import('react-dom/client');
+ const root=createRoot(document.getElementById('root'));
+ const models=[
+  {model:{entry:'cabinet.py',builder:'cabinet'},label:'Cabinet'},
+  {model:{entry:'door.py',builder:'door'},label:'Door'},
+ ];
+ const parts=[{model:{entry:'cabinet.py',builder:'cabinet'},modelLabel:'Cabinet',name:'hinge'}];
+ const prepared=[];
+ const error=console.error;console.error=()=>{};
+ const click=async element=>act(async()=>{element.dispatchEvent(new window.MouseEvent('click',{bubbles:true}));});
+ const options=()=>[...document.querySelectorAll('[role=option]')].map(item=>item.querySelector('span').textContent);
+ const search=()=>document.querySelector('input[type=search]');
+ const typeSearch=async text=>act(async()=>{
+  const input=search();
+  Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value').set.call(input,text);
+  input.dispatchEvent(new window.Event('input',{bubbles:true}));
+ });
+ const key=async name=>act(async()=>{search().dispatchEvent(new window.KeyboardEvent('keydown',{key:name,bubbles:true,cancelable:true}));});
+ try{
+  await act(async()=>root.render(React.createElement(RequirementWizard,{models,parts,busy:false,onPrepare:(text)=>prepared.push(text),onWriteText:()=>{},onCancel:()=>{}})));
+  await click([...document.querySelectorAll('.rq-kinds button')].find(button=>button.textContent.startsWith('Attach')));
+  assert.equal(document.querySelector('select[aria-label=Part]'),null);
+  const [first,second]=document.querySelectorAll('button[aria-label=Part]');
+  assert.equal(first.textContent,'Pick a part');
+
+  // Opening lists every model and part; typing narrows with the shared matcher.
+  await click(first);
+  assert.deepEqual(options(),['Cabinet','Door','Cabinet / hinge']);
+  await typeSearch('hinge');
+  assert.deepEqual(options(),['Cabinet / hinge']);
+  await key('Enter');
+  assert.equal(document.querySelector('[role=listbox]'),null);
+  assert.equal(first.textContent,'Cabinet / hinge');
+
+  await click(second);
+  await typeSearch('dor');
+  assert.deepEqual(options(),['Door']);
+  await click(document.querySelector('[role=option]'));
+  assert.equal(second.textContent,'Door');
+
+  await act(async()=>{document.querySelector('form').dispatchEvent(new window.Event('submit',{bubbles:true,cancelable:true}));});
+  assert.deepEqual(prepared,['@[Cabinet / hinge](cabinet.py#cabinet/hinge) attaches to @[Door](door.py#door).']);
+ }finally{
+  await act(async()=>root.unmount());
+  console.error=error;
+  await cleanup();
+ }
+});
+
+test('wizard renders StlThumbnail previews for selected models when workspace is set',async()=>{
+ const calls=[];
+ globalThis.__TAURI_INTERNALS__={
+  invoke:async(command,args)=>{
+   calls.push({command,args});
+   if(command==='project_mesh_thumbnail')return {size:2,pixels:btoa('\xff\xff\xff\xff\xff\xff\xff\xff')};
+   return ()=>{};
+  },
+  transformCallback:()=>0,
+ };
+ const {module:{RequirementWizard},cleanup}=await load('../src/requirement-wizard.tsx');
+ const dom=new JSDOM('<div id="root"></div>',{url:'https://tauri.localhost'});
+ dom.window.__TAURI_INTERNALS__=globalThis.__TAURI_INTERNALS__;
+ for(const key of ['window','document','navigator','HTMLElement','HTMLBRElement','Node','Event','KeyboardEvent','MouseEvent','PointerEvent'])Object.defineProperty(globalThis,key,{value:dom.window[key]??dom.window.MouseEvent,configurable:true});
+ globalThis.requestAnimationFrame=callback=>setTimeout(callback,0);
+ globalThis.IS_REACT_ACT_ENVIRONMENT=true;
+ const {createRoot}=await import('react-dom/client');
+ const root=createRoot(document.getElementById('root'));
+ const models=[
+  {model:{entry:'mount.py',builder:'frame'},label:'Frame'},
+  {model:{entry:'parts/beam_far.stl',builder:'$file'},label:'beam_far.stl',detail:'parts/beam_far.stl'},
+ ];
+ const error=console.error;console.error=()=>{};
+ try{
+  await act(async()=>root.render(React.createElement(RequirementWizard,{models,parts:[],workspace:'ws-root',focusedModel:models[0].model,busy:false,onPrepare:()=>{},onWriteText:()=>{},onCancel:()=>{}})));
+  await act(async()=>document.querySelector('.rq-kinds button').dispatchEvent(new window.MouseEvent('click',{bubbles:true})));
+  await new Promise(resolve=>setTimeout(resolve,30));
+  assert.ok(calls.some(c=>c.command==='project_mesh_thumbnail'&&c.args.workspace==='ws-root'&&c.args.path==='mount.py#frame'),JSON.stringify(calls));
+  assert.equal(document.querySelectorAll('.rq-part-preview canvas.stl-thumbnail').length,1,'expected Frame thumbnail canvas');
+  const [,second]=document.querySelectorAll('button[aria-label=Part]');
+  await act(async()=>second.dispatchEvent(new window.MouseEvent('click',{bubbles:true})));
+  const stlOption=[...document.querySelectorAll('[role=option]')].find(el=>el.textContent.includes('beam_far.stl'));
+  await act(async()=>stlOption.dispatchEvent(new window.MouseEvent('click',{bubbles:true})));
+  await new Promise(resolve=>setTimeout(resolve,30));
+  assert.ok(calls.some(c=>c.command==='project_mesh_thumbnail'&&c.args.workspace==='ws-root'&&c.args.path==='parts/beam_far.stl'),JSON.stringify(calls));
+  assert.equal(document.querySelectorAll('.rq-part-preview canvas.stl-thumbnail').length,2,'expected both Frame and beam_far.stl thumbnail canvases');
+ }finally{
+  await act(async()=>root.unmount());
+  delete globalThis.__TAURI_INTERNALS__;
+  console.error=error;
+  await cleanup();
+ }
+});

@@ -172,7 +172,7 @@ export function printDiff(approved?:Print|null,draft?:Print|null):DiffRow[]{
     else rows.push({sign:'+',text:`Added: ${lineText(line)}`});
   }
   before.forEach((old,index)=>{if(!used.has(index))rows.push({sign:'-',text:`Removed: ${lineText(old)}`});});
-  if((approved.numbers_chosen??'')!==(draft.numbers_chosen??''))rows.push({sign:'~',text:`Numbers I chose: ${draft.numbers_chosen||'none'} (was ${approved.numbers_chosen||'none'})`});
+  if((approved.numbers_chosen??'')!==(draft.numbers_chosen??''))rows.push({sign:'~',text:`Assumed: ${draft.numbers_chosen||'none'} (was ${approved.numbers_chosen||'none'})`});
   return rows;
 }
 
@@ -183,7 +183,7 @@ export type Finding={
   states:{index:number;label:string;state?:unknown}[];state_count:number;worst_value?:Quantity|null;worst_margin?:Quantity|null;
   label?:'new'|'still_failing'|'resolved'|null;
 };
-export type Worst={state:number;state_label:string;pair:{a:string[];b:string[]};witness?:string[]|null;value?:Quantity|null;margin?:Quantity|null};
+export type Worst={state:number;state_label:string;pair:{a:string[];b:string[]};witness?:string[]|null;value?:Quantity|null;margin?:Quantity|null;reason?:string|null};
 export type SlowPair={state:number;state_label:string;pair:{a:string[];b:string[]};reason?:string|null};
 export type PrimitiveResult={
   id:string;claim:string;primitive:string;accuracy?:'exact'|'sampled'|'proxy';quantifier?:string;status:string;met?:boolean|null;margin?:Quantity|null;worst?:Worst|null;witness?:Worst|null;
@@ -323,4 +323,56 @@ export function allowancePrompt(info:Pick<RequirementInfo,'id'|'name'>,findings:
 }
 export function removeRulePrompt(info:Pick<RequirementInfo,'id'|'name'>,line:PrintLine):string{
   return `In the requirement "${info.name}" (ID ${info.id}), remove the inferred rule "${line.text}" (claim ${line.claim}). Use control_requirements: list first, edit the IR, compile, and save it as a draft. Do not approve it: I review the print myself.`;
+}
+
+/** True when every number in `numbers_chosen` (e.g. "size M8") already appears in the shown text, so repeating it adds nothing. */
+export function numbersAlreadyShown(numbers:string|null|undefined,shown:string){
+  const tokens=(numbers??'').match(/[^\s,;:()]*\d[^\s,;:()]*/g);
+  if(!tokens?.length)return false;
+  const hay=shown.toLowerCase();
+  return tokens.every(token=>hay.includes(token.toLowerCase().replace(/[.]+$/,'')));
+}
+
+// ------------------------------------------------------------ test rows
+
+/** What a requirement's row shows, test-runner style: the live run first, then the last verdict. */
+export type TestState='not_run'|'queued'|'running'|'stale'|'met'|'met_partial'|'not_met'|'inconclusive'|'error';
+export const TEST_STATE_TEXT:Record<TestState,string>={not_run:'Not run',queued:'Queued',running:'Running',stale:'Needs rerun',met:'Passed',met_partial:'Passed, not fully',not_met:'Failed',inconclusive:'Inconclusive',error:'Error'};
+
+export function testState(info:RequirementInfo,run:RequirementRun|null|undefined,queued=false):TestState{
+  if(run&&['running','cancelling'].includes(run.state))return 'running';
+  if(queued||run?.state==='queued')return 'queued';
+  if(notRun(info))return 'not_run';
+  const status=statusOf(info);
+  if(status==='met'||status==='met_partial'||status==='not_met'||status==='inconclusive'||status==='error')return status;
+  return 'stale';
+}
+
+const seconds=(value:number)=>value<10?`${value.toFixed(1)} s`:`${Math.round(value)} s`;
+
+/** One line under the name: why it failed, how much spare it has, or what it is waiting for. */
+export function testSummary(state:TestState,result:ResultView|null,run?:RequirementRun|null):string{
+  const primitive=result?headlinePrimitive(result):null;
+  const worst=primitive?.worst??primitive?.witness??null;
+  const margin=worst?.margin??primitive?.margin;
+  const took=result?.timings?` · ${seconds(result.timings.total_s)}`:'';
+  if(state==='running')return run?.state==='cancelling'?'Stopping…':'Running…';
+  if(state==='queued')return 'Waiting for the current run';
+  if(state==='not_run')return 'Not run yet';
+  if(state==='stale')return result?.reasons[0]??'Changed since the last run';
+  if(state==='met')return `${margin?`${formatQuantity(margin)} spare`:'All checks passed'}${took}`;
+  if(state==='met_partial')return `Some phrases not checked${margin?` · ${formatQuantity(margin)} spare`:''}${took}`;
+  if(state==='not_met'){
+    if(!primitive)return `Failed${took}`;
+    const failing=primitive.failing_state_count??primitive.failing_states.length;
+    const where=primitive.states<=1?'Fails':failing===1?'Fails at 1 position':`Fails at ${failing} of ${primitive.states} positions`;
+    const missing=margin&&margin.value<0?` · short by ${formatQuantity({...margin,value:-margin.value})}`:'';
+    return `${where}${missing}${took}`;
+  }
+  if(state==='inconclusive'){
+    const slow=result?.primitives.reduce((sum,item)=>sum+(item.inconclusive_count??item.inconclusive.length),0)??0;
+    return slow?`${slow} ${slow===1?'check':'checks'} ran out of time`:'Could not decide';
+  }
+  const issue=result?.primitives.flatMap(item=>item.errors)[0]??run?.error?.message;
+  return issue?`Error: ${issue}`:'The check hit an error';
 }

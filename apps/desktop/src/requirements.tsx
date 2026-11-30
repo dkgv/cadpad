@@ -1,29 +1,41 @@
 import React,{useEffect,useRef,useState} from 'react';
+import {createPortal} from 'react-dom';
 import {invoke} from '@tauri-apps/api/core';
 import {Icon} from './ui';
+import {ConfirmDialog} from './confirm-dialog';
 import {indexedModels,loadSourceIndex,modelCaption,useSourceCatalogEpoch} from './source-catalog';
 import {RequirementComposer,type RequirementPart} from './requirement-composer';
 import {mentionedModels} from './requirement-tokens';
+import {RequirementWizard} from './requirement-wizard';
 import './requirements.css';
 import {useRequirementCatalog} from './requirement-catalog';
-import {ChipText,RequirementCard,type CardActions} from './requirement-cards';
+import {ChipText,RequirementCard,RunButton,StatusIcon,type CardActions} from './requirement-cards';
 import {RequirementReplayPanel,type RequirementReplay} from './requirement-replay';
-import {groupByModel,groupKeyForModels,modelsOfGroupKey,pairText,questionsOf,statusRank,statusOf,summaryOf,type RequirementInfo} from './requirement-review';
+import {groupByModel,groupKeyForModels,modelsOfGroupKey,pairText,questionsOf,statusRank,statusOf,testState,TEST_STATE_TEXT,type RequirementInfo,type TestState} from './requirement-review';
 
 export type RequirementModel={model:ModelRef;label:string;detail?:string};
 export type ModelRef={entry:string;builder:string};
 type ProjectPartsReply={model?:{parts?:{name?:string;source?:{file?:string};builder_function?:string}[]}};
 const sameModel=(a?:ModelRef|null,b?:ModelRef|null)=>{const key=(model?:ModelRef|null)=>model?JSON.stringify([model.entry,model.builder]):'';return key(a)===key(b);};
-/** A pending entry where the requirement will appear once the assistant saves it. */
+/**
+ * Placeholder card where the requirement will appear once the assistant saves
+ * it. Same frame as a real card: the sentence the user wrote leads, a badge
+ * says what is happening, and a progress line shows work is underway.
+ */
 function PendingRequirement({text,agentBusy,onOpenAssistant}:{text:string;agentBusy:boolean;onOpenAssistant?:()=>void}){
   const status=agentBusy?'Preparing checks…':'Waiting for your reply';
-  return <article className="rq-card rq-pending" aria-busy={agentBusy} aria-label={`Pending requirement: ${status}`}>
-    <div className="rq-pending-status" role="status">
-      {agentBusy?<span className="cloud-spinner" aria-hidden="true"/>:<span className="rq-pending-dot" aria-hidden="true"/>}
-      <span className={agentBusy?'thinking-label':'rq-pending-wait'}>{status}</span>
-      {!agentBusy&&onOpenAssistant&&<button type="button" className="rq-pending-open" onClick={onOpenAssistant} title="Open Assistant to reply">Reply</button>}
+  return <article className={`rq-card rq-pending${agentBusy?' is-busy':' is-waiting'}`} aria-busy={agentBusy} aria-label={`Pending requirement: ${status}`}>
+    <div className="rq-head">
+      <p className="rq-pending-text"><ChipText raw={text}/></p>
+      <div className="rq-head-end"><span className={`rq-badge ${agentBusy?'blue':'warn'}`}>{agentBusy?'Drafting':'Needs reply'}</span></div>
     </div>
-    <p className="rq-pending-text"><ChipText raw={text}/></p>
+    {agentBusy&&<div className="rq-pending-bar" aria-hidden="true"><span/></div>}
+    <div className="rq-pending-status" role="status">
+      <span>{agentBusy
+        ?<><span className="thinking-label">{status}</span> You’ll review them before anything runs.</>
+        :<><span className="rq-pending-wait">{status}</span> The assistant has a question.</>}</span>
+      {!agentBusy&&onOpenAssistant&&<button type="button" className="rq-mini rq-pending-open" onClick={onOpenAssistant} title="Open Assistant to reply">Reply</button>}
+    </div>
   </article>;
 }
 const errorText=(value:unknown)=>value instanceof Error?value.message:typeof value==='object'&&value&&'message' in value?String((value as {message:unknown}).message):String(value);
@@ -59,7 +71,8 @@ export function Requirements({project,projectRunnable,models,focusedModel,modelV
   focusedModel?:ModelRef|null;
   modelViews:()=>{entry:string;builder:string;workspace:string}[];
   /** `model` is the single target for now (first mention, else the focused model); `mentioned` lists every model the text mentions. */
-  onCreate:(intent:string,model:ModelRef|null,mentioned:ModelRef[])=>Promise<void>|void;
+  /** `guide` carries the chosen preset's instructions for the assistant. */
+  onCreate:(intent:string,model:ModelRef|null,mentioned:ModelRef[],guide?:string)=>Promise<void>|void;
   onEdit?:(id:string,intent:string,model:ModelRef|null,mentioned:ModelRef[])=>Promise<void>|void;
   onChanged:()=>void;
   /** Send a message to the assistant (answers, allowance drafts, rule removal). `mentioned` models are prepared first. */
@@ -73,9 +86,12 @@ export function Requirements({project,projectRunnable,models,focusedModel,modelV
   const sourceCatalogEpoch=useSourceCatalogEpoch();
   const [partSuggestions,setPartSuggestions]=useState<RequirementPart[]>([]);
   const [error,setError]=useState('');
+  const [pendingDelete,setPendingDelete]=useState<RequirementInfo|null>(null);
   const [requirementReplay,setRequirementReplay]=useState<RequirementReplay|null>(null);
   const [creating,setCreating]=useState(false),[intent,setIntent]=useState(''),[target,setTarget]=useState(''),[drafting,setDrafting]=useState(false),[editing,setEditing]=useState<string|null>(null);
   const [pending,setPending]=useState<{key:string;label:string;text:string}|null>(null);
+  /** New requirements start guided; free text when the user asks for it. */
+  const [guided,setGuided]=useState(true),[guide,setGuide]=useState<string|undefined>();
   const [prepareOpen,setPrepareOpen]=useState(true),[existingOpen,setExistingOpen]=useState(true);
   const replayRequest=useRef(0);
   useEffect(()=>{setRequirementReplay(null);return()=>{replayRequest.current++;};},[project]);
@@ -116,8 +132,9 @@ export function Requirements({project,projectRunnable,models,focusedModel,modelV
   const cardActions:CardActions={
     busy:catalog.busy,agentBusy,run:catalog.run,
     approve:info=>void catalog.approve(info,requirementWorkspace(info)).then(ok=>{if(ok)latest.current.onChanged();}),
-    remove:info=>void catalog.remove(info),
-    start:info=>void catalog.startRun(info.id,requirementWorkspace(info)),
+    remove:info=>setPendingDelete(info),
+    start:info=>catalog.enqueue([{id:info.id,workspace:requirementWorkspace(info)}]),
+    queued:catalog.queued,dequeue:id=>catalog.dequeue(id),
     cancel:runId=>void catalog.cancelRun(runId),
     crossCheck:info=>catalog.crossCheck(info,requirementWorkspace(info)),
     ask:async(prompt,info)=>{if(!onAsk)throw new Error('The assistant is not available here.');await onAsk(prompt,mentionedRefs(info.text));},
@@ -136,11 +153,23 @@ export function Requirements({project,projectRunnable,models,focusedModel,modelV
       setRequirementReplay({...replay,stateLabel:worst.state_label,pairLabel:pairText(worst.pair)});
     },
   };
+  // Test-runner view of the approved requirements: what Run all starts and the counts in the header.
+  const runnable=reqs.filter(item=>item.approval==='approved'&&statusOf(item)!=='needs_review');
+  const liveRun=catalog.run&&['queued','running','cancelling'].includes(catalog.run.state)?catalog.run:null;
+  const anyRunning=!!liveRun||catalog.queued.length>0;
+  const runAll=()=>catalog.enqueue(runnable.map(item=>({id:item.id,workspace:requirementWorkspace(item)})));
+  const stopAll=()=>{catalog.dequeue();if(liveRun)void catalog.cancelRun(liveRun.id);};
+  const tally=new Map<TestState,number>();
+  for(const item of runnable){
+    const state=testState(item,liveRun?.requirement_id===item.id?liveRun:null,catalog.queued.includes(item.id));
+    tally.set(state,(tally.get(state)??0)+1);
+  }
+  const tallyOrder:TestState[]=['running','queued','not_met','error','inconclusive','met','met_partial','stale','not_run'];
   /** Edit wording of a requirement: the composer, seeded with its text (chips included), goes to the assistant as an edit. */
   function composeRequirement(info:RequirementInfo){
     const model=mentionedRefs(info.text)[0]??focusedModel??null;
     const fallback=choices.find(choice=>sameModel(choice.model,model))??choices[0];
-    setPrepareOpen(true);setEditing(info.id);setIntent(info.text);setTarget(fallback?.key??'');setCreating(true);
+    setPrepareOpen(true);setEditing(info.id);setGuided(false);setGuide(undefined);setIntent(info.text);setTarget(fallback?.key??'');setCreating(true);
   }
   /** The focused canvas model is the default target; otherwise the first project model. */
   function preferredChoice(){
@@ -149,12 +178,15 @@ export function Requirements({project,projectRunnable,models,focusedModel,modelV
   function compose(){
     const fallback=preferredChoice();
     setPrepareOpen(true);
-    setEditing(null);setIntent('');setTarget(fallback?.key??'');setCreating(true);
+    setEditing(null);setGuided(true);setGuide(undefined);setIntent('');setTarget(fallback?.key??'');setCreating(true);
   }
   const canSubmit=!!intent.trim()&&!agentBusy&&intent.length<=4096&&!!pickTarget(intent);
   async function submit(event:React.FormEvent){
     event.preventDefault();
-    const text=intent.trim(),pick=pickTarget(text);
+    await prepare(intent.trim(),editing?undefined:guide);
+  }
+  async function prepare(text:string,guide?:string){
+    const pick=pickTarget(text);
     if(!text||agentBusy||!pick)return;
     const {choice,mentioned}=pick;
     draftCount.current=count;setCreating(false);setDrafting(true);setError('');
@@ -162,7 +194,7 @@ export function Requirements({project,projectRunnable,models,focusedModel,modelV
     const pendingModels=mentioned.length?mentioned:choice.model?[choice.model]:[];
     setPending(editing?null:{key:groupKeyForModels(pendingModels),label:pendingModels.length?pendingModels.map(m=>labelOf(m)).join(' + '):choice.label,text});
     try{
-      if(editing&&onEdit)await onEdit(editing,text,choice.model,mentioned);else await onCreate(text,choice.model,mentioned);
+      if(editing&&onEdit)await onEdit(editing,text,choice.model,mentioned);else await onCreate(text,choice.model,mentioned,guide);
     }catch(value){setDrafting(false);setPending(null);setError(errorText(value));}
   }
   /** Today's single-model flow: the first mentioned model that is still in the project, else the focused one. */
@@ -175,6 +207,12 @@ export function Requirements({project,projectRunnable,models,focusedModel,modelV
   const draftCount=useRef(0);
   useEffect(()=>{if(drafting&&count!==draftCount.current){setDrafting(false);setPending(null);}},[count]);
   useEffect(()=>{setCreating(false);setDrafting(false);setIntent('');setEditing(null);setPending(null);setRequirementReplay(null);},[project]);
+  useEffect(()=>{
+    if(!creating)return;
+    const onKey=(event:KeyboardEvent)=>{if(event.key==='Escape'&&!event.defaultPrevented)setCreating(false);};
+    window.addEventListener('keydown',onKey);
+    return()=>window.removeEventListener('keydown',onKey);
+  },[creating]);
   // Group by model in the order the project lists them; multi-model, unknown and unassigned follow.
   const groups=new Map<string,{label:string;detail?:string;detailTitle?:string;models:ModelRef[];reqs:RequirementInfo[]}>();
   for(const item of models){
@@ -207,23 +245,21 @@ export function Requirements({project,projectRunnable,models,focusedModel,modelV
       <section className="test-section">
         <header className="test-section-heading"><button type="button" aria-expanded={prepareOpen} aria-controls="test-prepare-body" onClick={()=>setPrepareOpen(open=>!open)}><Icon name="chevron" size={11}/><span className="test-section-title">Preparation</span></button></header>
         {prepareOpen&&<div id="test-prepare-body" className="test-section-body">
-          {creating
-            ?<form className="test-composer" onSubmit={event=>void submit(event)}>
-              <RequirementComposer id="test-intent" label="What should the model do?" value={intent} onChange={setIntent} models={models} parts={partSuggestions} openModels={modelViews().map(view=>({entry:view.entry,builder:view.builder}))} autoFocus onSubmit={()=>{if(canSubmit)void submit({preventDefault(){}} as React.FormEvent);}} placeholder="@ a model or part: it should move at least 50 mm."/>
-              <div className="test-composer-actions"><button className="primary-button" type="submit" disabled={!canSubmit}>{editing?'Update checks':'Prepare requirement'}</button><button type="button" onClick={()=>setCreating(false)}>Cancel</button></div>
-            </form>
-            :<button className="primary-button" disabled={agentBusy||!choices.length} onClick={compose}><Icon name="plus" size={13}/>New requirement…</button>}
+          <button className="primary-button" disabled={agentBusy||!choices.length} onClick={compose}><Icon name="plus" size={13}/>New requirement…</button>
           {drafting&&!creating&&!pending&&<p className="muted" role="status">{agentBusy?'The assistant is updating checks…':'Waiting for your reply in the Assistant panel.'}</p>}
         </div>}
       </section>
       <section className="test-section">
-        <header className="test-section-heading"><button type="button" aria-expanded={existingOpen} aria-controls="test-existing-body" onClick={()=>setExistingOpen(open=>!open)}><Icon name="chevron" size={11}/><span className="test-section-title">Existing requirements</span>{(count>0||pending)&&<span className="test-section-count">{count+(pending?1:0)}</span>}</button></header>
+        <header className="test-section-heading"><button type="button" aria-expanded={existingOpen} aria-controls="test-existing-body" onClick={()=>setExistingOpen(open=>!open)}><Icon name="chevron" size={11}/><span className="test-section-title">Existing requirements</span>{(count>0||pending)&&<span className="test-section-count">{count+(pending?1:0)}</span>}</button>{runnable.length>0&&<RunButton all running={anyRunning} label="all requirements" onRun={runAll} onStop={stopAll}/>}</header>
         {existingOpen&&<div id="test-existing-body" className="test-section-body">
-          {reqs.length>1&&<div className="rq-summary" role="status" aria-label="Requirement summary">{summaryOf(reqs).map(({key,label,count:n})=><span key={key} className="rq-badge">{n} {label}</span>)}</div>}
+          {(runnable.length>1||runnable.length<count)&&<div className="rq-tally" role="status" aria-label="Requirement results">{runnable.length>1&&tallyOrder.filter(state=>tally.get(state)).map(state=><span key={state} title={TEST_STATE_TEXT[state]}><StatusIcon state={state} size={13}/>{tally.get(state)}</span>)}{runnable.length<count&&<span className="muted">{count-runnable.length} to review</span>}</div>}
           {[...groups.entries()].filter(([key,group])=>group.reqs.length||pending?.key===key).map(([key,group])=>{
             const groupCount=group.reqs.length+(pending?.key===key?1:0);
+            // A lone requirement whose @ chips already name every model of its group doesn't need the heading repeated above it.
+            const chips=groupCount===1&&group.reqs.length===1?new Set([...group.reqs[0].text.matchAll(/@\[([^\]]+)\]/g)].map(match=>match[1].toLowerCase())):null;
+            const redundantHeading=!!chips&&group.models.length>0&&group.models.every(model=>chips.has(labelOf(model).toLowerCase()));
             return <section className="requirement-group" key={key||'unassigned'} aria-label={`Requirements for ${group.label}`}>
-              <header className="requirement-group-heading" title={group.detailTitle}><Icon name={group.models.length?'cube':'tests'} size={13}/><strong>{group.label}</strong>{group.detail&&<small>{group.detail}</small>}{groupCount>1&&<span className="requirement-group-count">{groupCount}</span>}</header>
+              {!redundantHeading&&<header className="requirement-group-heading" title={group.detailTitle}><Icon name={group.models.length?'cube':'tests'} size={13}/><strong>{group.label}</strong>{group.detail&&<small>{group.detail}</small>}{groupCount>1&&<span className="requirement-group-count">{groupCount}</span>}</header>}
               {pending?.key===key&&<PendingRequirement text={pending.text} agentBusy={agentBusy} onOpenAssistant={onOpenAssistant}/>}
               {group.reqs.map(item=><RequirementCard key={`${key}:${item.id}`} info={item} actions={cardActions}/>)}
             </section>;
@@ -234,5 +270,21 @@ export function Requirements({project,projectRunnable,models,focusedModel,modelV
     </div>
     {error&&<p role="alert" className="error test-alert">{error}</p>}
     {catalog.error&&catalog.error!==error&&<p role="alert" className="error test-alert">{catalog.error}</p>}
-  </section>{requirementReplay&&<RequirementReplayPanel replay={requirementReplay} onClose={()=>setRequirementReplay(null)}/>}</>;
+  </section>{creating&&createPortal(<div className="rq-setup-backdrop" onMouseDown={event=>{if(event.target===event.currentTarget)setCreating(false);}}>
+    <section className="rq-setup" role="dialog" aria-modal="true" aria-labelledby="rq-setup-title">
+      <header className="rq-setup-head">
+        <h2 id="rq-setup-title">{editing?'Edit requirement':'New requirement'}</h2>
+        <button type="button" className="icon-button" aria-label="Close requirement setup" onClick={()=>setCreating(false)}><Icon name="close" size={15}/></button>
+      </header>
+      <div className="rq-setup-body">
+        {guided&&!editing
+          ?<RequirementWizard models={models} parts={partSuggestions} workspace={project} openModels={modelViews().map(view=>({entry:view.entry,builder:view.builder}))} focusedModel={focusedModel} busy={agentBusy}
+            onPrepare={(text,guide)=>void prepare(text,guide)} onWriteText={(text,kind)=>{setIntent(text);setGuide(kind);setGuided(false);}} onCancel={()=>setCreating(false)}/>
+          :<form className="test-composer" onSubmit={event=>void submit(event)}>
+            <RequirementComposer id="test-intent" label="What should the model do?" value={intent} onChange={setIntent} models={models} parts={partSuggestions} openModels={modelViews().map(view=>({entry:view.entry,builder:view.builder}))} autoFocus onSubmit={()=>{if(canSubmit)void submit({preventDefault(){}} as React.FormEvent);}} placeholder="@ a model or part: it should move at least 50 mm."/>
+            <div className="test-composer-actions"><button className="primary-button" type="submit" disabled={!canSubmit}>{editing?'Update checks':'Prepare requirement'}</button><button type="button" onClick={()=>setCreating(false)}>Cancel</button></div>
+          </form>}
+      </div>
+    </section>
+  </div>,document.body)}{pendingDelete&&<ConfirmDialog title="Delete requirement?" message={`“${pendingDelete.name}” and its results will be removed. This can’t be undone.`} confirmLabel={catalog.busy===pendingDelete.id?'Deleting…':'Delete'} busy={catalog.busy===pendingDelete.id} onConfirm={()=>{const info=pendingDelete;void catalog.remove(info).then(()=>setPendingDelete(null));}} onCancel={()=>setPendingDelete(null)}/>}{requirementReplay&&<RequirementReplayPanel replay={requirementReplay} onClose={()=>setRequirementReplay(null)}/>}</>;
 }

@@ -23,7 +23,7 @@ type Props={
 };
 type Mention={node:Text;start:number;end:number;query:string};
 export type RequirementPart={model:RequirementModel['model'];modelLabel:string;name:string;detail?:string};
-type PickItem={kind:'model';item:RequirementModel}|{kind:'part';item:RequirementPart};
+export type PickItem={kind:'model';item:RequirementModel}|{kind:'part';item:RequirementPart};
 type ModelRow={model:RequirementModel;label?:string;detail?:string;members?:RequirementModel['model'][]};
 const exactRank=(path:string)=>{const parsed=parsePartFile(path);return parsed?.extension==='stl'?1:0;};
 
@@ -58,6 +58,36 @@ function groupModelRows(models:RequirementModel[]):ModelRow[]{
 }
 
 const keyOf=(entry:string,builder:string)=>JSON.stringify([entry,builder]);
+
+/** What a picked model or part becomes in requirement text. */
+export function pickTarget(pick:PickItem){
+  return pick.kind==='part'
+    ?{label:`${pick.item.modelLabel} / ${pick.item.name}`,entry:pick.item.model.entry,builder:pick.item.model.builder,part:pick.item.name}
+    :{label:pick.item.label,entry:pick.item.model.entry,builder:pick.item.model.builder};
+}
+
+/**
+ * Every model (STL/STEP twins folded together) and published part as picker
+ * rows. Models open in tabs carry a lower rank so they list first until the
+ * user types. Shared by the `@` composer and the guided requirement wizard.
+ */
+export function requirementChoices(models:RequirementModel[],parts:RequirementPart[],openModels:RequirementModel['model'][]=[]):{choice:MentionChoice;item:PickItem}[]{
+  const openRank=(model:RequirementModel['model'])=>{
+    let best=Number.MAX_SAFE_INTEGER;
+    openModels.forEach((open,index)=>{if(keyOf(open.entry,open.builder)===keyOf(model.entry,model.builder))best=Math.min(best,index);});
+    return best;
+  };
+  return [
+    ...groupModelRows(models).map(row=>({
+      choice:{key:`${keyOf(row.model.model.entry,row.model.model.builder)}:model`,label:row.label??row.model.label,detail:row.detail??row.model.detail,rank:Math.min(...(row.members??[row.model.model]).map(openRank))},
+      item:{kind:'model' as const,item:row.model},
+    })),
+    ...parts.map(item=>({
+      choice:{key:`${keyOf(item.model.entry,item.model.builder)}:part:${item.name}`,label:`${item.modelLabel} / ${item.name}`,detail:`Part in ${item.modelLabel}${item.detail?` · ${item.detail}`:''}`,rank:openRank(item.model)},
+      item:{kind:'part' as const,item},
+    })),
+  ];
+}
 const isChip=(node:Node|null|undefined):node is HTMLElement=>node?.nodeType===1&&(node as HTMLElement).classList.contains('req-chip');
 const isPad=(node:Node)=>(node as HTMLElement).dataset?.pad==='1';
 
@@ -123,21 +153,10 @@ export function RequirementComposer({id,value,onChange,models,parts=[],openModel
   const [position,setPosition]=useState<React.CSSProperties>({});
 
   const query=mention?.query??'';
-  const openRank=(model:RequirementModel['model']) => {
-    let best=Number.MAX_SAFE_INTEGER;
-    openModels.forEach((open,index)=>{if(keyOf(open.entry,open.builder)===keyOf(model.entry,model.builder))best=Math.min(best,index);});
-    return best;
-  };
-  const modelRows=groupModelRows(models);
-  const modelChoice=(row:ModelRow):MentionChoice=>({key:`${keyOf(row.model.model.entry,row.model.model.builder)}:model`,label:row.label??row.model.label,detail:row.detail??row.model.detail});
-  const partChoice=(item:RequirementPart):MentionChoice=>({key:`${keyOf(item.model.entry,item.model.builder)}:part:${item.name}`,label:`${item.modelLabel} / ${item.name}`,detail:`Part in ${item.modelLabel}${item.detail?` · ${item.detail}`:''}`});
   // Each row keeps its source item so the list can render labels while selection
-  // still yields the model or part that produced it. Open tabs rank first until
-  // the user types; then orderMentions puts the closest match on top.
-  const sources:{choice:MentionChoice;item:PickItem}[]=mention?[
-    ...modelRows.map(row=>({choice:{...modelChoice(row),rank:Math.min(...(row.members??[row.model.model]).map(openRank))},item:{kind:'model' as const,item:row.model}})),
-    ...parts.map(item=>({choice:{...partChoice(item),rank:openRank(item.model)},item:{kind:'part' as const,item}})),
-  ]:[];
+  // still yields the model or part that produced it.
+  const all=requirementChoices(models,parts,openModels);
+  const sources=mention?all:[];
   const filtered=filterMentions(sources.map(source=>source.choice),query);
   const choices=orderMentions(filtered,query);
   const {active,selected,move,hover,reset}=useMentionSelection(choices.length);
@@ -149,7 +168,7 @@ export function RequirementComposer({id,value,onChange,models,parts=[],openModel
   function chooseChoice(choice:MentionChoice){const item=pick(choice);if(item)chooseMany([item]);}
   function chooseChoices(list:MentionChoice[]){chooseMany(list.map(pick).filter((item):item is PickItem=>!!item));}
   function mentionMatches(query:string){
-    return modelRows.some(row=>matchesMention(modelChoice(row),query))||parts.some(item=>matchesMention(partChoice(item),query));
+    return all.some(source=>matchesMention(source.choice,query));
   }
 
   /** Keep a spare <br> after a trailing newline: browsers do not draw an empty last line otherwise. */
@@ -237,12 +256,7 @@ export function RequirementComposer({id,value,onChange,models,parts=[],openModel
     const range=document.createRange();
     range.setStart(current.node,current.start);range.setEnd(current.node,current.end);
     // The space after each chip gives the caret a text position to rest in.
-    const nodes=picks.flatMap(choice=>{
-      const target=choice.kind==='part'
-        ?{label:`${choice.item.modelLabel} / ${choice.item.name}`,entry:choice.item.model.entry,builder:choice.item.model.builder,part:choice.item.name}
-        :{label:choice.item.label,entry:choice.item.model.entry,builder:choice.item.model.builder};
-      return [makeChip(target,models),document.createTextNode(' ')];
-    });
+    const nodes=picks.flatMap(choice=>[makeChip(pickTarget(choice),models),document.createTextNode(' ')]);
     insertAt(range,nodes);
     setMention(null);dismissed.current=null;emit();
   }

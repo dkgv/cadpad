@@ -3,8 +3,8 @@ import {MentionTextarea,type MentionItem} from './mention-textarea';
 import {parseTokens} from './requirement-tokens';
 import {
   STATUS_TEXT,FINDING_TEXT,allowancePrompt,answersPrompt,approveBlock,canAccept,errorsOf,findingStates,formatDiagnosticMessage,formatQuantity,headlinePrimitive,highlightSegments,needsApproval,notRun,
-  pairText,partNames,printDiff,pruneSelection,questionsOf,readResult,removeRulePrompt,resultIsPrevious,sliceScalars,stateStrip,statusOf,statusTone,toggleSelection,
-  type Finding,type PrimitiveResult,type ProsePrintAdvisory,type Question,type RequirementInfo,type RequirementRun,type ResultView,type Worst,
+  numbersAlreadyShown,TEST_STATE_TEXT,testState,testSummary,type TestState,pairText,partNames,printDiff,pruneSelection,questionsOf,readResult,removeRulePrompt,resultIsPrevious,sliceScalars,stateStrip,statusOf,statusTone,toggleSelection,
+  type Diagnostic,type Finding,type PrimitiveResult,type ProsePrintAdvisory,type Question,type RequirementInfo,type RequirementRun,type ResultView,type Worst,
 } from './requirement-review';
 
 export type CardActions={
@@ -16,6 +16,8 @@ export type CardActions={
   editWording:(info:RequirementInfo)=>void;
   replay:(info:RequirementInfo,primitiveId:string,sample:Worst)=>Promise<void>;
   openAssistant?:()=>void;
+  /** Requirements waiting in the frontend run queue, and taking one out of it. */
+  queued?:string[];dequeue?:(id:string)=>void;
 };
 
 type ModelTarget={entry:string;builder:string};
@@ -94,7 +96,7 @@ function formatOption(option:string):{title:string;detail?:string}{
  * One question at a time (P1.75). Answers go to the assistant as a single message; the user never edits the IR.
  * `E_VAGUE` / `ask_user` diagnostics supply the question and options; the first option is the suggestion.
  */
-export function QuestionFlow({info,questions,agentBusy,onSend,mentionItems,openModels}:{info:RequirementInfo;questions:Question[];agentBusy:boolean;onSend:(prompt:string)=>Promise<void>|void;mentionItems?:MentionItem[];openModels?:string[]}){
+export function QuestionFlow({info,questions,agentBusy,onSend,mentionItems,mentionWorkspace,openModels}:{info:RequirementInfo;questions:Question[];agentBusy:boolean;onSend:(prompt:string)=>Promise<void>|void;mentionItems?:MentionItem[];mentionWorkspace?:string;openModels?:string[]}){
   const signature=questions.map(item=>item.key).join('\n');
   const [answers,setAnswers]=useState<Record<string,{answer:string;suggested:boolean}>>({});
   const [reopened,setReopened]=useState<string|null>(null),[choice,setChoice]=useState(''),[isOther,setIsOther]=useState(false),[otherText,setOtherText]=useState(''),[sent,setSent]=useState(''),[error,setError]=useState('');
@@ -144,7 +146,7 @@ export function QuestionFlow({info,questions,agentBusy,onSend,mentionItems,openM
         })}
         {open.options.length>0&&<label className={isOther?'on':''}><input type="radio" name={`q-${open.key}`} value="__other__" checked={isOther} onChange={()=>setIsOther(true)}/><span>Other…</span></label>}
         {(isOther||!open.options.length)&&(mentionItems
-          ?<MentionTextarea className="rq-answer-text" rows={2} aria-label="Your answer" value={isOther?otherText:choice} onValueChange={value=>isOther?setOtherText(value):setChoice(value)} items={mentionItems} openModels={openModels} placeholder="Type your answer… Type @ to tag files or folders" autoFocus={isOther||!open.options.length} onKeyDown={event=>{if(!event.defaultPrevented&&event.key==='Enter'&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();if(effective&&!agentBusy)answer(open,effective,!isOther&&!!open.options.length&&choice===open.options[0]);}}}/>
+          ?<MentionTextarea className="rq-answer-text" rows={2} aria-label="Your answer" value={isOther?otherText:choice} onValueChange={value=>isOther?setOtherText(value):setChoice(value)} items={mentionItems} workspace={mentionWorkspace} openModels={openModels} placeholder="Type your answer… Type @ to tag files or folders" autoFocus={isOther||!open.options.length} onKeyDown={event=>{if(!event.defaultPrevented&&event.key==='Enter'&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();if(effective&&!agentBusy)answer(open,effective,!isOther&&!!open.options.length&&choice===open.options[0]);}}}/>
           :<input type="text" className="rq-answer-text" aria-label="Your answer" value={isOther?otherText:choice} onChange={event=>isOther?setOtherText(event.target.value):setChoice(event.target.value)} placeholder="Type your answer…" autoFocus={isOther||!open.options.length}/>)}
       </fieldset>
       <div className="rq-actions"><button type="submit" className="primary-button" disabled={!effective||agentBusy}>{remaining.length>1||reopened?'Next':'Send answers'}</button>
@@ -156,7 +158,41 @@ export function QuestionFlow({info,questions,agentBusy,onSend,mentionItems,openM
 
 // ------------------------------------------------------------------ review
 
-function ReviewBody({info,actions,previous}:{info:RequirementInfo;actions:CardActions;previous?:ResultView|null}){
+const plainProse=(raw:string)=>parseTokens(raw).map(seg=>seg.kind==='text'?seg.text:seg.label).join('').trim().replace(/\.+$/,'').toLowerCase();
+const isDuplicateTitle=(name:string,text:string)=>!!name.trim()&&name.trim().replace(/\.+$/,'').toLowerCase()===plainProse(text);
+
+/** Normalize a saved print sentence before display: collapse single-member `* (part)` globs and replace generic `model/item_N` names with the matching chip label when unambiguous. */
+export function cleanCheckText(text:string,rawText:string):string{
+  let cleaned=text.replace(/(^|[\s,;(])\* \(([^(),]+)\)/g,'$1$2');
+  const chips=parseTokens(rawText).filter((seg):seg is Extract<ReturnType<typeof parseTokens>[number],{kind:'token'}>=>seg.kind==='token'&&!!seg.label);
+  if(chips.length){
+    const unmentioned=chips.filter(chip=>!cleaned.toLowerCase().includes(chip.label.toLowerCase()));
+    if(unmentioned.length===1){
+      cleaned=cleaned.replace(/\bmodel(?:\/item_\d+)?\b/g,unmentioned[0].label);
+    }
+  }
+  return cleaned;
+}
+
+/** Render a compiled check line with `@` chips from `rawText` embedded wherever their label appears. */
+export function CheckTextWithChips({text,rawText}:{text:string;rawText:string}){
+  const normalized=cleanCheckText(text,rawText);
+  const chips=parseTokens(rawText).filter((seg):seg is Extract<ReturnType<typeof parseTokens>[number],{kind:'token'}>=>seg.kind==='token');
+  if(!chips.length)return <>{normalized}</>;
+  const byLower=new Map<string,typeof chips[number]>();
+  for(const chip of chips)if(chip.label)byLower.set(chip.label.toLowerCase(),chip);
+  const labels=[...new Set(chips.map(c=>c.label).filter(Boolean))].sort((a,b)=>b.length-a.length);
+  if(!labels.length)return <>{normalized}</>;
+  const escaped=labels.map(l=>l.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'));
+  const re=new RegExp(`(${escaped.join('|')})`,'gi');
+  const parts=normalized.split(re);
+  return <>{parts.map((part,index)=>{
+    const chip=byLower.get(part.toLowerCase());
+    return chip?<span key={index} className="req-chip" title={chip.part?`${chip.entry} / ${chip.part}`:chip.entry}>{chip.label}</span>:<React.Fragment key={index}>{part}</React.Fragment>;
+  })}</>;
+}
+
+function ReviewBody({info,actions,previous,hideTitleProse}:{info:RequirementInfo;actions:CardActions;previous?:ResultView|null;hideTitleProse?:boolean}){
   const [linked,setLinked]=useState<string|null>(null);
   const print=info.print,lines=[...(print?.sets??[]),...(print?.lines??[])];
   const segments=useMemo(()=>highlightSegments(info.text,print,info.diagnostics),[info.text,print,info.diagnostics]);
@@ -166,28 +202,38 @@ function ReviewBody({info,actions,previous}:{info:RequirementInfo;actions:CardAc
   const edited=info.approval==='edited_since_approval';
   const diff=edited?printDiff(info.approved?.print,print):[];
   const numbered=(print?.lines??[]);
+  const hasInferred=segments.some(item=>item.kind==='inferred');
+  const hasUncovered=uncovered.length>0;
+  const singleUnified=!!print&&numbered.length===1&&!print.sets.length&&!hasInferred&&!hasUncovered&&!edited&&!errors.length&&!warnings.length;
+  const showNumbers=!!print?.numbers_chosen&&!numbersAlreadyShown(print.numbers_chosen,[info.text,...lines.map(line=>line.text)].join(' '));
   return <>
-    {print&&<span className="rq-label">You wrote</span>}
-    <p className="rq-prose" aria-label="Your requirement with what was understood">{segments.map((item,index)=>{
-      const on=!!item.claim&&linked===item.claim;
-      if(item.kind==='covered'||item.kind==='inferred')return <span key={index} className={`cov${item.kind==='inferred'?' inf':''}${on?' on':''}`} tabIndex={0} data-claim={item.claim} aria-label={item.kind==='inferred'?'Read between the lines':'Understood'} onMouseEnter={()=>setLinked(item.claim??null)} onMouseLeave={()=>setLinked(null)} onFocus={()=>setLinked(item.claim??null)} onBlur={()=>setLinked(null)}><ChipText raw={item.raw}/></span>;
-      if(item.kind==='uncovered')return <span key={index} className="unc" title="Not checked: Cadpad can't measure this"><ChipText raw={item.raw}/></span>;
-      return <span key={index}><ChipText raw={item.raw}/></span>;
-    })}</p>
-    {print&&<div className="rq-legend" aria-hidden="true"><span><i className="l-cov"/>understood</span><span><i className="l-inf"/>read between the lines</span><span><i className="l-unc"/>not checked</span></div>}
+    {!hideTitleProse&&!singleUnified&&<>
+      {print&&(hasInferred||hasUncovered)&&<span className="rq-label">Your wording</span>}
+      <p className="rq-prose" aria-label="Your requirement with what was understood">{segments.map((item,index)=>{
+        const on=!!item.claim&&linked===item.claim;
+        if(item.kind==='covered'||item.kind==='inferred')return <span key={index} className={`cov${item.kind==='inferred'?' inf':''}${on?' on':''}`} tabIndex={0} data-claim={item.claim} aria-label={item.kind==='inferred'?'Read between the lines':'Understood'} onMouseEnter={()=>setLinked(item.claim??null)} onMouseLeave={()=>setLinked(null)} onFocus={()=>setLinked(item.claim??null)} onBlur={()=>setLinked(null)}><ChipText raw={item.raw}/></span>;
+        if(item.kind==='uncovered')return <span key={index} className="unc" title="Not checked: Cadpad can't measure this"><ChipText raw={item.raw}/></span>;
+        return <span key={index}><ChipText raw={item.raw}/></span>;
+      })}</p>
+      {print&&(hasInferred||hasUncovered)&&<div className="rq-legend" aria-hidden="true"><span><i className="l-cov"/>understood</span>{hasInferred&&<span><i className="l-inf"/>read between the lines</span>}{hasUncovered&&<span><i className="l-unc"/>not checked</span>}</div>}
+    </>}
     {uncovered.length>0&&<div className="rq-callout warn" role="note"><div><b>{uncovered.map((item,index)=><React.Fragment key={index}>{index>0&&' and '}“<ChipText raw={item.raw.replace(/^[\s,.;:]+|[\s,.;:]+$/g,'')}/>”</React.Fragment>)} won’t be checked.</b> Cadpad can’t measure {uncovered.length===1?'it':'them'}, so the result will say so.</div></div>}
     {errors.length===1&&<div className="rq-callout bad" role="alert" id={`block-${info.id}`} title={errors[0].message}>{formatDiagnosticMessage(errors[0].message)}</div>}
     {errors.length>1&&<div className="rq-callout bad" role="alert" id={`block-${info.id}`}><ul>{errors.map((item,index)=><li key={index} title={item.message}>{formatDiagnosticMessage(item.message)}</li>)}</ul></div>}
     {warnings.map((item,index)=><div key={index} className="rq-callout warn" role="note"><div title={item.message}>{formatDiagnosticMessage(item.message)}</div></div>)}
     {edited&&diff.length>0&&<><span className="rq-label">What changed since you approved</span><DiffTable rows={diff}/></>}
-    {print&&<><span className="rq-label">Cadpad will check</span>
+    {print&&<>
+      {!singleUnified&&<span className="rq-label">Checks</span>}
       {print.sets.length>0&&<ul className="rq-sets">{print.sets.map((line,index)=><li key={index}>{line.text}</li>)}</ul>}
-      <ol className="rq-print">{numbered.map((line,index)=><li key={`${line.claim}-${index}`} className={linked&&linked===line.claim?'on':''} data-claim={line.claim} onMouseEnter={()=>setLinked(line.claim)} onMouseLeave={()=>setLinked(null)}>
-        <details><summary><span>{line.inferred?line.text:sentence(line.text)}{line.inferred&&<> <span className="rq-src inf">inferred</span>{line.because&&<span className="rq-why">Not in your words. Reason: {line.because}.</span>}</>}</span></summary>
+      {!singleUnified&&<ol className="rq-print">{numbered.map((line,index)=><li key={`${line.claim}-${index}`} className={linked&&linked===line.claim?'on':''} data-claim={line.claim} onMouseEnter={()=>setLinked(line.claim)} onMouseLeave={()=>setLinked(null)}>
+        <details><summary><span><CheckTextWithChips text={line.inferred?line.text:sentence(line.text)} rawText={info.text}/>{line.inferred&&<> <span className="rq-src inf">inferred</span>{line.because&&<span className="rq-why">Not in your words. Reason: {line.because}.</span>}</>}</span></summary>
           {line.inferred&&<div className="rq-detail"><button type="button" className="rq-link" disabled={actions.agentBusy} onClick={()=>void actions.ask(removeRulePrompt(info,line),info)}>Ask the assistant to remove this rule</button></div>}
-        </details></li>)}</ol>
-      {print.numbers_chosen&&<p className="rq-numbers"><b>Numbers I chose:</b> {print.numbers_chosen}</p>}
-      {print.details.length>0&&<details className="rq-fine"><summary>Details <span className="muted">(automatic, nothing to do)</span></summary><ul className="rq-detail">{print.details.map((item,index)=><li key={index}>{item}</li>)}</ul></details>}
+        </details></li>)}</ol>}
+      {(showNumbers||print.details.length===1)&&<p className="rq-meta">
+        {[showNumbers&&<span key="n" className="rq-numbers"><b>Assumed</b> {print.numbers_chosen}</span>,print.details.length===1&&<span key="d">{print.details[0]}</span>]
+          .filter(Boolean).map((item,index)=><React.Fragment key={index}>{index>0&&<span className="rq-dot" aria-hidden="true">·</span>}{item}</React.Fragment>)}
+      </p>}
+      {print.details.length>1&&<details className="rq-how"><summary>How it’s checked</summary><ul>{print.details.map((item,index)=><li key={index}>{item}</li>)}</ul></details>}
     </>}
     {previous&&edited&&<PreviousLine result={previous} info={info}/>}
   </>;
@@ -199,16 +245,30 @@ function PreviousLine({result,info}:{result:ResultView;info:RequirementInfo}){
   return <p className="rq-prev">Last result (approved version): <b>{STATUS_TEXT[result.status as keyof typeof STATUS_TEXT]??result.status}</b>{margin?`, margin ${formatQuantity(margin)}`:''}{info.rerun_required?' · from an imported file':''}</p>;
 }
 
+/** Ask the assistant to apply the fixes the checker attached to blocking errors. */
+function fixPrompt(info:RequirementInfo,errors:Diagnostic[]){
+  const steps=errors.map(item=>{
+    const fix=item.fix;
+    if(fix?.kind==='edit_source')return `- ${item.message}\n  Fix: ${fix.description}${fix.path?`\n  File: ${fix.path}`:''}${fix.proposed?`\n  Starting point:\n${fix.proposed}`:''}`;
+    if(fix?.kind==='edit_ir')return `- ${item.message}\n  Fix: ${fix.description}`;
+    return `- ${item.message}`;
+  }).join('\n');
+  return `Fix the requirement with ID ${info.id} so it can be approved. Use control_requirements: list first and read it, apply these fixes, compile again and save the draft for review. Keep my wording and @ chips. Do not run or approve it.\n${steps}`;
+}
+
 /** Review of a draft (never approved, or edited since) and the single Approve (P1.76, P1.79). */
-function ReviewCard({info,actions,previous}:{info:RequirementInfo;actions:CardActions;previous:ResultView|null}){
+function ReviewCard({info,actions,previous,hideTitleProse}:{info:RequirementInfo;actions:CardActions;previous:ResultView|null;hideTitleProse?:boolean}){
   const block=approveBlock(info),edited=info.approval==='edited_since_approval',hasErrors=errorsOf(info.diagnostics).length>0;
+  const fixable=errorsOf(info.diagnostics).filter(item=>item.fix?.kind==='edit_source'||item.fix?.kind==='edit_ir');
   const advisoryKey=JSON.stringify([info.id,info.draft_hash,info.draft_hashes,info.rendered]);
   return <>
-    <ReviewBody info={info} actions={actions} previous={previous}/>
+    <ReviewBody info={info} actions={actions} previous={previous} hideTitleProse={hideTitleProse}/>
     <ProsePrintReview key={advisoryKey} info={info} actions={actions}/>
     <div className="rq-actions">
-      <button type="button" className="primary-button" disabled={!!block||actions.busy===info.id} title={block??undefined} aria-describedby={block?`block-${info.id}`:undefined} onClick={()=>actions.approve(info)}>{actions.busy===info.id?'Approving…':edited?'Re-approve':'Approve'}</button>
-      <button type="button" disabled={actions.agentBusy} onClick={()=>actions.editWording(info)}>Edit wording</button>
+      {fixable.length>0
+        ?<button type="button" className="primary-button" disabled={actions.agentBusy} onClick={()=>void actions.ask(fixPrompt(info,fixable),info)}>Fix</button>
+        :<button type="button" className="primary-button" disabled={!!block||actions.busy===info.id} title={block??undefined} aria-describedby={block?`block-${info.id}`:undefined} onClick={()=>actions.approve(info)}>{actions.busy===info.id?'Approving…':edited?'Re-approve':'Approve'}</button>}
+      <button type="button" className="subtle-button rq-ghost" disabled={actions.agentBusy} onClick={()=>actions.editWording(info)}>Edit wording</button>
     </div>
     {block&&!hasErrors&&<p className="rq-hint" id={`block-${info.id}`}>{block}</p>}
     {!block&&(info.print?.lines??[]).some(line=>line.inferred)&&<p className="rq-hint">Approving also confirms the inferred {(info.print?.lines??[]).filter(line=>line.inferred).length===1?'rule':'rules'} above.</p>}
@@ -252,9 +312,8 @@ function ProsePrintReview({info,actions}:{info:RequirementInfo;actions:CardActio
   },[enabled,advisoryKey]);
   return <section ref={element=>{root.current=element;}} className="rq-advisory" aria-label="Independent prose cross-check" style={{minHeight:1}}>
     {pending&&<p className="rq-hint" role="status">Independent cross-check in progress…</p>}
-    {(error||(advisory&&!advisory.available))&&<div className="rq-actions">
-      {error&&<p className="rq-hint" role="status">Advisory unavailable: {error}</p>}
-      {advisory&&!advisory.available&&<p className="rq-hint" role="status">Independent cross-check unavailable.</p>}
+    {error&&<div className="rq-actions">
+      <p className="rq-hint" role="status">Advisory unavailable: {error}</p>
       <button type="button" className="rq-mini" disabled={!enabled||pending} onClick={()=>void check()}>Retry cross-check</button>
     </div>}
     {advisory?.available&&<div className="rq-callout warn" role="note"><b>Independent cross-check (advisory only)</b>
@@ -345,9 +404,11 @@ function ResultBody({info,result,previous,actions}:{info:RequirementInfo;result:
     {!previous&&changes.length>0&&<details className="rq-fine"><summary>Changed since approval</summary><ul>{changes.map((change,index)=><li key={index}>{change.message}</li>)}</ul></details>}
     {(shown==='met'||shown==='met_partial')&&<><div className="rq-meter"><span className="big">{margin?formatQuantity(margin):'Met'}</span><span className="muted">{margin?'spare at the tightest point':'every check passed'}</span></div>
       {worst&&<p className="rq-kv">Tightest at <b>{worst.state_label}</b>, {pairText(worst.pair)}{primitive?` · ${primitive.states} ${primitive.states===1?'state':'states'} checked`:''}</p>}
+      {worst?.reason&&<p className="rq-kv">{worst.reason}</p>}
       {result.unsupported>0&&<div className="rq-callout warn" role="note"><div>{result.unsupported} {result.unsupported===1?'phrase':'phrases'} not checked. See “not checked” in the review.</div></div>}</>}
     {shown==='not_met'&&primitive&&<><p className="rq-headline">{failing===1?'Fails at 1 position':`Fails at ${failing} of ${primitive.states} positions`}{margin&&margin.value<0?`, missing by ${formatQuantity({...margin,value:-margin.value})}`:''}.</p>
       {worst&&<p className="rq-kv">Worst: <b>{worst.state_label}</b>, {pairText(worst.pair)}{worst.value?` (${formatQuantity(worst.value)})`:''}</p>}
+      {worst?.reason&&<p className="rq-kv">{worst.reason}</p>}
       <Strip primitive={primitive}/>
       {!previous&&worst&&<div className="rq-actions"><ShowInViewer worst={worst} actions={actions} info={info} primitiveId={primitive.id}/></div>}</>}
     {shown==='inconclusive'&&<><p className="rq-headline">Cadpad could not decide.</p>
@@ -365,21 +426,72 @@ function ResultBody({info,result,previous,actions}:{info:RequirementInfo;result:
   </div>;
 }
 
-function ResultCard({info,result,actions}:{info:RequirementInfo;result:ResultView|null;actions:CardActions}){
-  const status=statusOf(info),run=actions.run;
+/** Test-runner status glyph: hollow while there is no verdict, spinning while running, filled once decided. */
+export function StatusIcon({state,size=16}:{state:TestState;size?:number}){
+  const label=TEST_STATE_TEXT[state];
+  const ring=(extra='')=><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" strokeWidth="1.5" strokeDasharray={extra||undefined}/>;
+  const disc=<circle cx="8" cy="8" r="7" fill="currentColor"/>;
+  const glyph={
+    not_run:ring(),
+    stale:ring('2.4 2'),
+    queued:<>{ring()}<path d="M8 5v3.2l2 1.3" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"/></>,
+    running:<path d="M8 2a6 6 0 1 1-6 6" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"/>,
+    met:<>{disc}<path d="M4.8 8.2l2.1 2.1 4.3-4.4" fill="none" stroke="#fff" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"/></>,
+    met_partial:<>{ring()}<path d="M4.8 8.2l2.1 2.1 4.3-4.4" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"/></>,
+    not_met:<>{disc}<path d="M5.5 5.5l5 5m0-5l-5 5" stroke="#fff" strokeWidth="1.7" strokeLinecap="round"/></>,
+    error:<>{disc}<path d="M8 4.5v4.2" stroke="#fff" strokeWidth="1.8" strokeLinecap="round"/><circle cx="8" cy="11.2" r="1" fill="#fff"/></>,
+    inconclusive:<>{ring()}<path d="M6.3 6.4a1.8 1.8 0 1 1 2.4 1.7c-.5.2-.7.5-.7 1v.3" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"/><circle cx="8" cy="11.4" r=".9" fill="currentColor"/></>,
+  }[state];
+  return <svg className={`rq-status-icon is-${state}`} width={size} height={size} viewBox="0 0 16 16" role="img" aria-label={label}><title>{label}</title>{glyph}</svg>;
+}
+
+const PlayGlyph=()=><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 1.8v8.4a.6.6 0 0 0 .9.5l6.6-4.2a.6.6 0 0 0 0-1L3.9 1.3a.6.6 0 0 0-.9.5z" fill="currentColor"/></svg>;
+const StopGlyph=()=><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><rect x="2.5" y="2.5" width="7" height="7" rx="1.2" fill="currentColor"/></svg>;
+
+/** Play or stop one requirement, or (with `all`) a set of them. */
+const PlayAllGlyph=()=><svg width="14" height="12" viewBox="0 0 14 12" aria-hidden="true"><path d="M1.5 1.8v8.4a.6.6 0 0 0 .9.5l6.2-4.2a.6.6 0 0 0 0-1L2.4 1.3a.6.6 0 0 0-.9.5z" fill="currentColor"/><path d="M7 2.4l5.1 3.1a.6.6 0 0 1 0 1L7 9.6" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round"/></svg>;
+const StopAllGlyph=()=><svg width="14" height="12" viewBox="0 0 14 12" aria-hidden="true"><rect x="1" y="3" width="5.5" height="6" rx="1" fill="currentColor"/><rect x="7.5" y="3" width="5.5" height="6" rx="1" fill="currentColor"/></svg>;
+export function RunButton({running,onRun,onStop,disabled,label,all=false}:{running:boolean;onRun:()=>void;onStop:()=>void;disabled?:boolean;label:string;all?:boolean}){
+  return running
+    ?<button type="button" className="icon-button rq-run-button is-stop" aria-label={`Stop ${label}`} title={all?'Stop all':'Stop'} onClick={onStop}>{all?<StopAllGlyph/>:<StopGlyph/>}</button>
+    :<button type="button" className="icon-button rq-run-button" aria-label={`Run ${label}`} title={all?'Run all':'Run'} disabled={disabled} onClick={onRun}>{all?<PlayAllGlyph/>:<PlayGlyph/>}</button>;
+}
+
+/** An approved requirement as a test: status, one-line verdict, run/stop, and the failure (or result) details below. */
+function TestRow({info,result,actions}:{info:RequirementInfo;result:ResultView|null;actions:CardActions}){
+  const run=actions.run;
   const mine=run&&(!run.requirement_id||run.requirement_id===info.id)?run:info.run;
   const active=!!mine&&['queued','running','cancelling'].includes(mine.state);
-  const previous=resultIsPrevious(status)||active;
-  return <>
-    {active&&mine&&<div className="rq-run" role="status"><span className="spin" aria-hidden="true"/><strong>{mine.state==='queued'?'Queued':mine.state==='cancelling'?'Stopping':'Checking…'}</strong><button type="button" className="rq-link" onClick={()=>actions.cancel(mine.id)}>Cancel</button></div>}
-    {status==='pending'&&!notRun(info)&&!active&&result?.reasons[0]&&<p className="rq-hint">{result.reasons[0]}</p>}
-    {status==='error'&&!result&&<p className="rq-lede">Cadpad couldn’t check this requirement. Fix the model, then try again.</p>}
-    <ResultBody info={info} result={result} previous={previous} actions={actions}/>
-    {mine&&!active&&mine.state!=='completed'&&<p className="rq-hint" role="status">{mine.state==='cancelled'?'Check stopped. The previous result is kept.':`Check could not finish: ${mine.error?.message??'it failed'}`}</p>}
-    <div className="rq-actions">
-      {!active&&<button type="button" className="rq-mini" disabled={actions.busy===info.id} onClick={()=>actions.start(info)}>{status==='error'?'Try again':result&&!previous?'Check again':'Check now'}</button>}
+  const queued=!active&&!!actions.queued?.includes(info.id);
+  const state=testState(info,active?mine:null,queued);
+  const failed=state==='not_met'||state==='error'||state==='inconclusive';
+  const runFailed=!!mine&&!active&&mine.state!=='completed'&&mine.state!=='cancelled';
+  const hasDetails=!!result||state==='error'||runFailed;
+  const [open,setOpen]=useState(failed||runFailed);
+  // A fresh failure opens itself, like a failing test's message in the editor.
+  useEffect(()=>{if(failed||runFailed)setOpen(true);},[failed,runFailed,result?.finishedAt]);
+  const summary=runFailed&&!failed?`Run did not finish: ${mine?.error?.message??'it failed'}`:testSummary(state,result,mine);
+  const stop=()=>{if(queued)actions.dequeue?.(info.id);else if(mine)actions.cancel(mine.id);};
+  return <article className={`rq-card rq-test is-${state}${open&&hasDetails?' is-open':''}`} aria-label={`Requirement ${info.name}: ${TEST_STATE_TEXT[state]}`}>
+    <div className="rq-test-row">
+      <button type="button" className="rq-test-main" aria-expanded={hasDetails?open:undefined} disabled={!hasDetails} title={hasDetails?(open?'Hide details':'Show details'):undefined} onClick={()=>setOpen(value=>!value)}>
+        <span className="rq-twisty" aria-hidden="true">{hasDetails&&<svg width="10" height="10" viewBox="0 0 10 10"><path d="M3.5 2l3 3-3 3" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/></svg>}</span>
+        <StatusIcon state={state}/>
+        <span className="rq-test-text">
+          <span className="rq-test-name">{info.name}</span>
+          <span className={`rq-test-sub${failed||runFailed?' bad':''}`}>{summary}</span>
+        </span>
+      </button>
+      <div className="rq-test-tools">
+        <RunButton running={active||queued} label={info.name} disabled={actions.busy===info.id} onRun={()=>actions.start(info)} onStop={stop}/>
+        <button type="button" className="icon-button rq-remove" aria-label={`Delete requirement ${info.name}`} title="Delete requirement" disabled={actions.busy===info.id} onClick={()=>actions.remove(info)}>×</button>
+      </div>
     </div>
-  </>;
+    {open&&hasDetails&&<div className="rq-test-body">
+      {state==='error'&&!result&&<p className="rq-lede">Cadpad couldn’t check this requirement. Fix the model, then run it again.</p>}
+      {result&&<ResultBody info={info} result={result} previous={state==='stale'||active} actions={actions}/>}
+    </div>}
+  </article>;
 }
 
 // -------------------------------------------------------------------- card
@@ -394,11 +506,21 @@ export function RequirementCard({info,actions}:{info:RequirementInfo;actions:Car
   const hasErrors=review&&errorsOf(info.diagnostics).length>0;
   const badgeStatus=hasErrors?'error':status;
   const badgeLabel=notRun(info)?'Not checked':questions.length>0?'Needs answer':hasErrors?'Needs fix':undefined;
-  return <article className="rq-card" aria-label={`Requirement ${info.name}`}>
-    <div className="rq-head"><strong>{info.name}</strong><div className="rq-head-end"><Badge status={badgeStatus}>{badgeLabel}</Badge><button type="button" className="icon-button rq-remove" aria-label={`Delete requirement ${info.name}`} title="Delete requirement" disabled={actions.busy===info.id} onClick={()=>actions.remove(info)}>×</button></div></div>
+  const duplicateTitle=review&&isDuplicateTitle(info.name,info.text);
+  const singleUnified=review&&!!info.print&&info.print.lines.length===1&&!info.print.sets.length
+    &&info.approval!=='edited_since_approval'
+    &&!errorsOf(info.diagnostics).length
+    &&!(info.diagnostics??[]).some(item=>item.severity==='warning'&&item.code!=='W_COVER_TEXT')
+    &&!highlightSegments(info.text,info.print,info.diagnostics).some(item=>item.kind==='inferred'||item.kind==='uncovered');
+  // While reviewing, the Approve button already says it needs your OK; the badge only appears when it adds something.
+  const showBadge=!review||!!badgeLabel;
+  if(!unapproved&&!relink)return <TestRow info={info} result={result} actions={actions}/>;
+  return <article className={`rq-card${singleUnified?' is-single-unified':''}`} aria-label={`Requirement ${info.name}`}>
+    <div className="rq-head">{singleUnified
+      ?<strong className="rq-head-chips"><CheckTextWithChips text={sentence(info.print!.lines[0].text)} rawText={info.text}/></strong>
+      :duplicateTitle?<strong className="rq-head-chips"><ChipText raw={info.text}/></strong>:<strong>{info.name}</strong>}<div className="rq-head-end">{showBadge&&<Badge status={badgeStatus}>{badgeLabel}</Badge>}<button type="button" className="icon-button rq-remove" aria-label={`Delete requirement ${info.name}`} title="Delete requirement" disabled={actions.busy===info.id} onClick={()=>actions.remove(info)}>×</button></div></div>
     {questions.length>0&&<><p className="rq-lede">Waiting for your answer in the Assistant chat.</p>{actions.openAssistant&&<div className="rq-actions"><button type="button" className="rq-mini" onClick={actions.openAssistant}>Open Assistant chat</button></div>}</>}
-    {review&&<ReviewCard info={info} actions={actions} previous={result}/>}
+    {review&&<ReviewCard info={info} actions={actions} previous={result} hideTitleProse={duplicateTitle}/>}
     {relink&&<NeedsReviewCard info={info} result={result} actions={actions}/>}
-    {!unapproved&&!relink&&<ResultCard info={info} result={result} actions={actions}/>}
   </article>;
 }
