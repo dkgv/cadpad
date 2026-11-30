@@ -82,7 +82,7 @@
 .composer-options{display:flex;align-items:center;gap:4px;flex:1;min-width:0;margin-right:8px}
 .composer-options .composer-settings{flex:none}
 .composer-model{min-width:0;min-height:27px;max-width:100%;padding:3px 6px;border-color:transparent;background:transparent;color:var(--muted);font-size:12px;text-overflow:ellipsis}
-.composer-tokens{flex:none;margin-left:auto;padding-right:2px;font-size:11px;color:var(--muted);opacity:.75;white-space:nowrap;user-select:none;font-variant-numeric:tabular-nums}
+.composer-tokens{flex:none;margin-left:auto;padding-right:2px;font-size:11px;color:var(--muted);opacity:.75;white-space:nowrap;user-select:none;font-variant-numeric:tabular-nums}.composer-tokens.is-high{color:#c18a1f;opacity:1}.composer-tokens.is-full{color:var(--danger-text);opacity:1}
 .composer-actions .send-prompt{flex:none}
 .composer-hint{margin:6px 2px 0;font-size:11px}
 .assistant-welcome{padding:2px 0 12px}

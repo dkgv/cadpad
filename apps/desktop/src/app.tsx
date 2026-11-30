@@ -74,7 +74,26 @@ export function hasUnsavedChanges(project:Project){
   return project.unsaved_changes??(project.model_parent?!!project.model_source_dirty:project.dirty);
 }
 type Job = { id:string;state:string;diagnostics:unknown;actor?:string };
-type TokenUsage = {input_tokens:number;output_tokens:number};
+/** `context_tokens`/`context_window` are levels (latest request); the rest are sums over the chat. */
+type TokenUsage = {input_tokens:number;output_tokens:number;cached_input_tokens?:number;context_tokens?:number;context_window?:number};
+/** Composer label and tooltip: how full the context is, with what the chat has processed in the tooltip. */
+function tokenGauge(usage?:TokenUsage){
+  if(!usage)return null;
+  const n=(value:number)=>value.toLocaleString();
+  const cached=usage.cached_input_tokens??0;
+  const spent=`This chat so far: ${n(usage.input_tokens)} input${cached?` (${n(cached)} from cache)`:''} · ${n(usage.output_tokens)} output tokens, summed over every model request`;
+  const context=usage.context_tokens??0,window=usage.context_window??0;
+  if(!context){
+    const total=usage.input_tokens+usage.output_tokens;
+    return total>0?{label:`${formatTokenCount(total)} tok`,title:spent,level:''}:null;
+  }
+  const share=window?context/window:0;
+  return {
+    label:window?`${formatTokenCount(context)} / ${formatTokenCount(window)}`:`${formatTokenCount(context)} context`,
+    title:`Context: ${n(context)}${window?` of ${n(window)} tokens (${Math.round(share*100)}%)`:' tokens'} in the latest request\n${spent}`,
+    level:share>=0.9?' is-full':share>=0.7?' is-high':'',
+  };
+}
 function formatTokenCount(total:number){
   if(total<1000)return `${total}`;
   if(total<100_000)return `${(total/1000).toFixed(1).replace(/\.0$/,'')}k`;
@@ -1875,7 +1894,7 @@ export function App({host}:{host?:SessionHost}={}) {
             const draft=draftFor(chatId);
             const activePane=chatId===activeChatId||(!activeChatId&&chatId==='new');
             const usage=chatUsage[chatId];
-            const totalTokens=(usage?.input_tokens??0)+(usage?.output_tokens??0);
+            const gauge=tokenGauge(usage);
             const queued=queuedPrompts.filter(item=>item.workspace===chatWorkspace&&(item.chatId?item.chatId===chatId:chatId===(activeChatId||'new')));
             const showQuestion=!!(activePane&&askingRequirement&&(questionChatId&&openChatIds.includes(questionChatId)?chatId===questionChatId:!(questionDismissedInNew&&chatId==='new')));
             const emptyChat=!messages.length&&!live&&!queued.length&&!showQuestion;
@@ -1916,7 +1935,7 @@ export function App({host}:{host?:SessionHost}={}) {
 <div className="composer-actions"><div className="composer-options">
                 <button type="button" className="composer-settings" disabled={savingProvider} onClick={()=>setProviderOpen(true)}><Icon name="sliders" size={14}/>Settings</button>
                 <SearchableModelSelect className="composer-model" ariaLabel="Assistant model" value={savedModel} options={composerModelOptions} placeholder={savedBackendIsDirect?'Choose a model':'Provider default'} loading={!!savedBackend&&agentCatalog?.backend!==savedBackend} disabled={!savedBackend||savingProvider||agentSending||agentWorking} onChange={value=>void saveProvider(value)}/>
-                {totalTokens>0&&<span className="composer-tokens" title={`${usage.input_tokens.toLocaleString()} input · ${usage.output_tokens.toLocaleString()} output tokens`}>{formatTokenCount(totalTokens)} tok</span>}
+                {gauge&&<span className={`composer-tokens${gauge.level}`} title={gauge.title}>{gauge.label}</span>}
               </div>{agentWorking||agentSending?<div className="composer-send-actions">{!!draft.trim()&&<button className="send-prompt" title="Send message" aria-label="Send message" disabled={!project||chatBusy||savingProvider} type="submit"><Icon name="arrowUp" size={18}/></button>}<button className="send-prompt" title="Stop assistant" aria-label="Stop assistant" disabled={agentStartCancelling||agentTurn?.state==='cancelling'} type="button" onClick={()=>void stopAgent()}><span className="stop-glyph" aria-hidden="true"/></button></div>:<button className="send-prompt" title="Send message" aria-label="Send message" disabled={!project||!draft.trim()||chatBusy||savingProvider} type="submit"><Icon name="arrowUp" size={18}/></button>}</div></div></form>
             </div>;
           }}
