@@ -387,6 +387,13 @@ function FindingsList({info,findings,actions}:{info:RequirementInfo;findings:Fin
   </section>;
 }
 
+/** Label/value rows under a headline; empty values are left out. */
+function Facts({rows}:{rows:[string,string][]}){
+  const shown=rows.filter(([,value])=>value);
+  if(!shown.length)return null;
+  return <dl className="rq-facts">{shown.map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>;
+}
+
 function ResultBody({info,result,previous,actions}:{info:RequirementInfo;result:ResultView|null;previous:boolean;actions:CardActions}){
   const status=statusOf(info);
   if(!result)return <p className="rq-lede muted">{status==='pending'?'Not checked yet.':'No result yet.'}</p>;
@@ -399,16 +406,16 @@ function ResultBody({info,result,previous,actions}:{info:RequirementInfo;result:
   const proxy=result.primitives.some(item=>item.accuracy==='proxy');
   const shown=result.status;
   return <div className={previous?'rq-previous':''}>
-    {previous&&<p className="rq-prev-label">Previous result</p>}
+    {previous&&<p className="rq-prev-label">Previous result{result.finishedAt&&<time dateTime={result.finishedAt}> · {timeAgo(result.finishedAt)}</time>}</p>}
     {proxy&&<p className="rq-hint">Proxy simulation result. Joint and contact checks use approximate collision proxies.</p>}
     {!previous&&changes.length>0&&<details className="rq-fine"><summary>Changed since approval</summary><ul>{changes.map((change,index)=><li key={index}>{change.message}</li>)}</ul></details>}
     {(shown==='met'||shown==='met_partial')&&<><div className="rq-meter"><span className="big">{margin?formatQuantity(margin):'Met'}</span><span className="muted">{margin?'spare at the tightest point':'every check passed'}</span></div>
-      {worst&&<p className="rq-kv">Tightest at <b>{worst.state_label}</b>, {pairText(worst.pair)}{primitive?` · ${primitive.states} ${primitive.states===1?'state':'states'} checked`:''}</p>}
-      {worst?.reason&&<p className="rq-kv">{worst.reason}</p>}
+      {worst&&<Facts rows={[['Tightest at',worst.state_label],['Parts',pairText(worst.pair)],['Checked',primitive?`${primitive.states} ${primitive.states===1?'state':'states'}`:'']]}/>}
+      {worst?.reason&&<p className="rq-note">{worst.reason}</p>}
       {result.unsupported>0&&<div className="rq-callout warn" role="note"><div>{result.unsupported} {result.unsupported===1?'phrase':'phrases'} not checked. See “not checked” in the review.</div></div>}</>}
     {shown==='not_met'&&primitive&&<><p className="rq-headline">{failing===1?'Fails at 1 position':`Fails at ${failing} of ${primitive.states} positions`}{margin&&margin.value<0?`, missing by ${formatQuantity({...margin,value:-margin.value})}`:''}.</p>
-      {worst&&<p className="rq-kv">Worst: <b>{worst.state_label}</b>, {pairText(worst.pair)}{worst.value?` (${formatQuantity(worst.value)})`:''}</p>}
-      {worst?.reason&&<p className="rq-kv">{worst.reason}</p>}
+      {worst&&<Facts rows={[['Worst at',worst.state_label],['Parts',pairText(worst.pair)],['Overlap',worst.value?formatQuantity(worst.value):'']]}/>}
+      {worst?.reason&&<p className="rq-note">{worst.reason}</p>}
       <Strip primitive={primitive}/>
       {!previous&&worst&&<div className="rq-actions"><ShowInViewer worst={worst} actions={actions} info={info} primitiveId={primitive.id}/></div>}</>}
     {shown==='inconclusive'&&<><p className="rq-headline">Cadpad could not decide.</p>

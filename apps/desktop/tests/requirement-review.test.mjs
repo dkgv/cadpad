@@ -344,7 +344,7 @@ test('cards: needs-review diff + Re-approve, results, inconclusive, findings acc
   assert.equal(host().querySelector('.rq-test-sub').textContent,'0.8 mm spare · 1.8 s');
   assert.equal(host().querySelector('.rq-meter'),null);
   await act(async()=>host().querySelector('.rq-test-main').click());
-  assert.match(host().querySelector('.rq-meter').textContent,/0\.8 mm\s*spare at the tightest point/);assert.match(host().textContent,/Tightest at door_angle = 88 deg/);
+  assert.match(host().querySelector('.rq-meter').textContent,/0\.8 mm\s*spare at the tightest point/);assert.match(host().querySelector(".rq-facts").textContent,/Tightest atdoor_angle = 88 deg/);
   assert.match(host().querySelector('details.rq-fine').textContent,/1\.8 s/);
   await render(React.createElement(m.RequirementCard,{info:done('not_met'),actions}));
   // A failure opens by itself and says how it failed on the row.
