@@ -80,3 +80,6 @@ temp/
 
 # Internal design docs and evals
 /docs/
+
+# pnpm local store
+.pnpm-store/
