@@ -177,12 +177,16 @@ function useElapsed(since?: number) {
   return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
 }
 
-/** The in-progress reply: live steps plus a one-line hint of what is happening now. */
+/**
+ * The in-progress reply: live steps plus, at the bottom, a "Thinking" line when
+ * nothing above shows progress. A running tool row or an open thinking step
+ * already says what is happening, so the line never repeats it.
+ */
 export function LiveReply({ steps, activity, startedAt, stopping, resolveModel, onOpenModel }: { steps: AgentStep[]; activity: string; startedAt?: number; stopping?: boolean } & ModelLinkProps) {
   const elapsed = useElapsed(startedAt);
-  const last = steps[steps.length - 1];
-  // The open thinking step already says "Thinking"; avoid repeating it below.
-  const hint = stopping ? 'Stopping' : last?.kind === 'thinking' && !last.done ? '' : activity || 'Working';
+  const shown = steps.some(step => (step.kind === 'tool' && step.state === 'running') || (step.kind === 'thinking' && !step.done));
+  // Before the first step the activity (e.g. "Starting") is the only progress shown.
+  const hint = stopping ? 'Stopping' : shown ? '' : steps.length ? 'Thinking' : activity || 'Thinking';
   return <>
     <StepList steps={steps} live resolveModel={resolveModel} onOpenModel={onOpenModel} />
     {hint && <p className="agent-status" role="status"><i aria-hidden="true" />{hint.replace(/…$/, '')}…{elapsed && <span>{elapsed}</span>}</p>}

@@ -1596,7 +1596,10 @@ test('agent replies stream thinking, tool hints and markdown, then collapse into
   const tool=panel().querySelector('.step-tool.is-running');
   assert.match(tool.textContent,/Reading the source….*Find the cube/);
   assert.equal(panel().querySelector('.markdown code').textContent,'model.py','Inline code renders as code, not backticks');
-  assert.match(panel().querySelector('.agent-status').textContent,/Reading the source…/);
+  assert.equal(panel().querySelector('.agent-status'),null,'A running tool row is the only progress line; it is not repeated below');
+  await send('tool_finished',{...turn,activity:'Reading the source',steps:[{kind:'thinking',text:'Looking for the stop cube',done:true},
+    {kind:'text',text:"I'll open `model.py`."},{kind:'tool',id:'t1',name:'read_source',label:'Reading the source',detail:'Find the cube',state:'done'}]});
+  assert.match(panel().querySelector('.agent-status').textContent,/^Thinking…/,'Between steps the bottom line only says Thinking');
   // Finished: the reply text leads, and the work collapses into a summary.
   messages=[{role:'user',text:'Remove the floating cube'},{role:'assistant',text:"I'll open `model.py`.\n\nRemoved the **stop** cube.",
     steps:[{kind:'thinking',text:'Looking for the stop cube',done:true},{kind:'tool',name:'read_source',label:'Reading the source',state:'done'},{kind:'tool',name:'build',label:'Building geometry',state:'failed'}]}];
