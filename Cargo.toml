@@ -16,6 +16,14 @@ sha2 = "0.10"
 thiserror = "2"
 jsonschema = { version = "=0.30.0", default-features = false }
 
+# `false` (the default) is thin-local LTO. With opt-level > 0 that promotes
+# anonymous constants to external `anon.*.llvm.*` symbols. Incremental codegen
+# units then keep names from an earlier compile, and Apple ld reports them
+# missing (rustc #86049). `"off"` disables that promotion. Release stays
+# non-incremental, so it does not hit this.
+[profile.dev]
+lto = "off"
+
 # Development opens verify the same large source snapshots and meshes as release builds.
 [profile.dev.package.sha2]
 opt-level = 3
