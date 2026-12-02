@@ -1482,6 +1482,16 @@ test('resending an edited chat message keeps its image and geometry references',
   assert.deepEqual(start.references,[{revision:'restored',instance_id:'rail',entity_id:'face:2'}]);
   assert.equal(document.querySelector('.message-image')?.getAttribute('src'),`data:image/png;base64,${image}`);
   assert.match(document.querySelector('.message-references')?.textContent,/railTop/);
+  const expand=document.querySelector('button[aria-label="Expand attached image"]');
+  await click(expand);
+  const preview=document.querySelector('dialog[aria-label="Attached image preview"]');
+  assert.ok(preview?.open);
+  assert.equal(preview.querySelector('img')?.getAttribute('src'),`data:image/png;base64,${image}`);
+  await click(preview.querySelector('button[aria-label="Close image preview"]'));
+  assert.equal(document.querySelector('dialog[aria-label="Attached image preview"]'),null);
+  await click(expand);
+  await act(async()=>document.querySelector('.message-image-preview').dispatchEvent(new dom.window.Event('cancel',{cancelable:true})));
+  assert.equal(document.querySelector('dialog[aria-label="Attached image preview"]'),null);
 });
 
 test('dropping an image onto the assistant pane attaches it to the next prompt',async()=>{
