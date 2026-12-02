@@ -229,6 +229,21 @@ async fn equal_bounds_and_volume_do_not_allow_changed_geometry_under_a_committed
     drop(core);
     std::fs::write(flag, b"changed").unwrap();
     let core = Core::open(root.clone(), config()).await.unwrap();
+    let chunk = json!({
+        "chunk_id": "mount", "states": [{"id": "rest", "params": {},
+            "measurements": [{"id": "holes", "primitive": "mount_features", "a": ["part"]}]}]
+    });
+    let checked = cadpad_core::requirements::dispatch::execute_plan_chunks(&core, &ws, vec![chunk])
+        .await
+        .unwrap();
+    let measurement = &checked[0]["results"]["states"][0]["measurements"][0];
+    assert_eq!(measurement["status"], "ok", "{measurement}");
+    assert!(
+        !measurement["features"]["faces"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         inspect(&core, &ws, &rev).await.unwrap_err().code(),
         "RECOVERY_GEOMETRY_CHANGED"

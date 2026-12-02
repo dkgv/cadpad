@@ -53,6 +53,54 @@ pub(crate) fn validate_display_publication(model: &Value) -> Result<()> {
     }
     Ok(())
 }
+
+// Kernel measurements and JSON round trips can differ by a few representable
+// floats. Only use this for derived numbers, after retaining the exact BRep
+// fingerprints and all measurement inputs in the recovery contract.
+fn same_derived_value(expected: &Value, actual: &Value) -> bool {
+    if expected == actual {
+        return true;
+    }
+    match (expected, actual) {
+        (Value::Number(a), Value::Number(b)) if a.is_f64() && b.is_f64() => {
+            let (Some(a), Some(b)) = (a.as_f64(), b.as_f64()) else {
+                return false;
+            };
+            a.is_sign_negative() == b.is_sign_negative() && a.to_bits().abs_diff(b.to_bits()) <= 4
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_derived_value(a, b))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter().all(|(key, value)| {
+                    b.get(key)
+                        .is_some_and(|other| same_derived_value(value, other))
+                })
+        }
+        _ => false,
+    }
+}
+
+fn align_derived_field(expected: &Value, actual: &mut Value, field: &str) {
+    if let (Some(before), Some(after)) = (expected.get(field), actual.get_mut(field))
+        && same_derived_value(before, after)
+    {
+        *after = before.clone();
+    }
+}
+
+fn align_derived_rows(expected: &Value, actual: &mut Value, field: &str, value: &str) {
+    if let (Some(before), Some(after)) = (
+        expected.get(field).and_then(Value::as_array),
+        actual.get_mut(field).and_then(Value::as_array_mut),
+    ) {
+        for (before, after) in before.iter().zip(after) {
+            align_derived_field(before, after, value);
+        }
+    }
+}
+
 fn verify(expected: &Value, actual: &Value) -> Result<()> {
     let before = expected["parts"]
         .as_array()
@@ -67,7 +115,23 @@ fn verify(expected: &Value, actual: &Value) -> Result<()> {
         ));
     }
     validate_publication(actual)?;
-    if contract(expected) != contract(actual) {
+    let expected = contract(expected);
+    let mut actual = contract(actual);
+    if expected == actual {
+        return Ok(());
+    }
+    align_derived_rows(&expected, &mut actual, "constants", "values");
+    if let (Some(before), Some(after)) =
+        (expected["parts"].as_array(), actual["parts"].as_array_mut())
+    {
+        for (before, after) in before.iter().zip(after) {
+            for field in ["bounds", "volume", "area", "mass_kg"] {
+                align_derived_field(before, after, field);
+            }
+            align_derived_rows(before, after, "dimensions", "value");
+        }
+    }
+    if expected != actual {
         return Err(Error::domain(
             "RECOVERY_GEOMETRY_CHANGED",
             "Rebuilding the committed inputs produced different geometry or publication metadata. The committed model is unchanged; create a new build revision to accept the new result",
@@ -277,7 +341,18 @@ impl Core {
         }
         verify(&ws.stored.current_revision().model, &repaired["data"])?;
         let mut next = ws.stored.clone();
-        next.revisions.resident_mut(revision).unwrap().model = repaired["data"].clone();
+        {
+            // Repair only the display buffers, preserving the committed metadata.
+            let mut committed = next.revisions.resident_mut(revision).unwrap();
+            if let Some(parts) = committed.model["parts"].as_array_mut() {
+                for (part, rebuilt) in parts
+                    .iter_mut()
+                    .zip(repaired["data"]["parts"].as_array().unwrap())
+                {
+                    part["mesh"] = rebuilt["mesh"].clone();
+                }
+            }
+        }
         self.persist(&next).await?;
         ws.stored = next;
         ws.display_epoch = Arc::new(id());
