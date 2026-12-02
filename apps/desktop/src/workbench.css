@@ -24,7 +24,7 @@
 .dock-tabs{display:flex;flex:none;align-items:stretch;height:35px;min-height:35px;border-bottom:1px solid var(--line);background:var(--chrome-2);z-index:9}
 .dock-group.focused>.dock-tabs{background:var(--hover)}
 .dock-tab-list{display:flex;flex:1;overflow:auto;scrollbar-width:thin;min-width:0}
-.dock-tab{display:flex;align-items:stretch;flex:none;max-width:240px;border-right:1px solid var(--line);border-top:2px solid transparent;cursor:grab}
+.dock-tab{display:flex;align-items:stretch;flex:none;max-width:240px;border-right:1px solid var(--line);border-top:2px solid transparent;cursor:pointer}
 .dock-tab.active{background:var(--surface);border-top-color:#9ca8b9}
 .dock-group.focused>.dock-tabs .dock-tab.active{border-top-color:#087bf0}
 .dock-tab button{background:transparent;border:none;border-radius:0;min-height:0;padding:5px 8px;font-size:12px;gap:7px;color:var(--muted);box-shadow:none}
@@ -88,7 +88,7 @@
 .workbench-notices-slot:has(.workspace-notices:not(:has(*))){display:none}
 /* Pointer docking works from tabs and empty tab-bar space, including over WebGL portals. */
 .docked-main{position:relative}
-.dock-tab,.dock-tab button[role=tab]{touch-action:none;user-select:none;-webkit-user-select:none;cursor:grab}
+.dock-tab,.dock-tab button[role=tab]{touch-action:none;user-select:none;-webkit-user-select:none;cursor:pointer}
 body.dock-dragging,body.dock-dragging *{cursor:grabbing!important;user-select:none!important;-webkit-user-select:none!important}
 .dock-drag-ghost{position:fixed;pointer-events:none;z-index:10000;width:220px;max-width:calc(100vw - 16px);padding:10px 12px;border:1px solid #b6c9e3;border-radius:7px;background:var(--surface);box-shadow:0 8px 24px #17243b30;display:flex;flex-direction:column;gap:4px;font-size:12px}
 .dock-drag-ghost strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.dock-drag-ghost span{font-size:11px;color:#536a87}
