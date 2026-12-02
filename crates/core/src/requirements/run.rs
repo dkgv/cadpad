@@ -929,6 +929,7 @@ pub fn assemble(
         "queued": false,
         "plan_hash": if eval.is_some() { json!(plan_hash) } else { previous_field("plan_hash").unwrap_or(Value::Null) },
         "result_hash": body.map(ResultBody::hash),
+        "unchecked_phrases": if eval.is_some() { json!(p.approved.requirement.unchecked_phrases()) } else { previous_field("unchecked_phrases").unwrap_or(Value::Null) },
         "body": body,
         "findings": findings,
         "timings": timings,

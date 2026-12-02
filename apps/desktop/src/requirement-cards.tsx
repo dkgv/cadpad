@@ -1,6 +1,7 @@
 import React,{useCallback,useEffect,useMemo,useRef,useState} from 'react';
 import {MentionTextarea,type MentionItem} from './mention-textarea';
 import {parseTokens} from './requirement-tokens';
+import {useLengthUnit} from './units';
 import {
   STATUS_TEXT,FINDING_TEXT,allowancePrompt,answersPrompt,approveBlock,canAccept,errorsOf,findingStates,formatDiagnosticMessage,formatQuantity,headlinePrimitive,highlightSegments,needsApproval,notRun,
   numbersAlreadyShown,TEST_STATE_TEXT,testState,testSummary,timeAgo,type TestState,pairText,partNames,printDiff,pruneSelection,questionsOf,readResult,removeRulePrompt,resultIsPrevious,sliceScalars,stateStrip,statusOf,statusTone,toggleSelection,
@@ -241,8 +242,9 @@ function ReviewBody({info,actions,previous,hideTitleProse}:{info:RequirementInfo
 const DiffTable=({rows}:{rows:{sign:string;text:string}[]})=><table className="rq-diff" aria-label="What changed since you approved"><tbody>{rows.map((row,index)=><tr key={index}><td className={row.sign==='+'?'add':row.sign==='-'?'rem':''} aria-label={row.sign==='+'?'added':row.sign==='-'?'removed':'changed'}>{row.sign}</td><td>{row.text}</td></tr>)}</tbody></table>;
 
 function PreviousLine({result,info}:{result:ResultView;info:RequirementInfo}){
+  const length=useLengthUnit();
   const primitive=headlinePrimitive(result),margin=primitive?.worst?.margin??primitive?.margin;
-  return <p className="rq-prev">Last result (approved version): <b>{STATUS_TEXT[result.status as keyof typeof STATUS_TEXT]??result.status}</b>{margin?`, margin ${formatQuantity(margin)}`:''}{info.rerun_required?' · from an imported file':''}</p>;
+  return <p className="rq-prev">Last result (approved version): <b>{STATUS_TEXT[result.status as keyof typeof STATUS_TEXT]??result.status}</b>{margin?`, margin ${formatQuantity(margin,false,length)}`:''}{info.rerun_required?' · from an imported file':''}</p>;
 }
 
 /** Ask the assistant to apply the fixes the checker attached to blocking errors. */
@@ -363,6 +365,7 @@ function Strip({primitive}:{primitive:PrimitiveResult}){
 }
 
 function FindingsList({info,findings,actions}:{info:RequirementInfo;findings:Finding[];actions:CardActions}){
+  const length=useLengthUnit();
   const [selected,setSelected]=useState<string[]>([]),[requested,setRequested]=useState<string[]|null>(null),[error,setError]=useState('');
   const ids=findings.map(item=>item.id).join('|');
   useEffect(()=>{setSelected(current=>pruneSelection(current,findings));},[ids]);
@@ -378,7 +381,7 @@ function FindingsList({info,findings,actions}:{info:RequirementInfo;findings:Fin
     <ul>{findings.map(finding=><li key={finding.id} className={`rq-finding${finding.label==='resolved'?' resolved':''}`}>
       {canAccept(finding)?<input type="checkbox" aria-label={`Select ${pairText(finding)} to accept as allowance`} checked={selected.includes(finding.id)} onChange={()=>setSelected(current=>toggleSelection(current,finding.id))}/>:<span className="rq-check-space"/>}
       <div><span className={`rq-tag ${finding.label??'new'}`}>{FINDING_TEXT[finding.label??'new']}</span> <span className="rq-finding-title">{pairText(finding)}</span>
-        <div className="rq-kv">{finding.label==='resolved'?'was failing, fine now':`${finding.worst_value?`overlap ${formatQuantity(finding.worst_value)} `:''}at ${findingStates(finding)||'some states'}`}</div>
+        <div className="rq-kv">{finding.label==='resolved'?'was failing, fine now':`${finding.worst_value?`overlap ${formatQuantity(finding.worst_value,false,length)} `:''}at ${findingStates(finding)||'some states'}`}</div>
         {finding.label!=='resolved'&&<ShowInViewer worst={finding.states[0]?{state:finding.states[0].index,state_label:finding.states[0].label,pair:finding}:null} actions={actions} info={info} primitiveId={finding.claim}/>}
       </div></li>)}</ul>
     {chosen.length>0&&<div className="rq-actions"><button type="button" className="primary-button rq-mini" disabled={actions.agentBusy} onClick={()=>void accept()}>Accept {chosen.length} as allowance{chosen.length===1?'':'s'}</button><button type="button" className="rq-mini" onClick={()=>setSelected([])}>Clear</button></div>}
@@ -395,6 +398,7 @@ function Facts({rows}:{rows:[string,string][]}){
 }
 
 function ResultBody({info,result,previous,actions}:{info:RequirementInfo;result:ResultView|null;previous:boolean;actions:CardActions}){
+  const length=useLengthUnit();
   const status=statusOf(info);
   if(!result)return <p className="rq-lede muted">{status==='pending'?'Not checked yet.':'No result yet.'}</p>;
   const primitive=headlinePrimitive(result),worst=primitive?.worst??primitive?.witness??null;
@@ -409,12 +413,18 @@ function ResultBody({info,result,previous,actions}:{info:RequirementInfo;result:
     {previous&&<p className="rq-prev-label">Previous result{result.finishedAt&&<time dateTime={result.finishedAt}> · {timeAgo(result.finishedAt)}</time>}</p>}
     {proxy&&<p className="rq-hint">Proxy simulation result. Joint and contact checks use approximate collision proxies.</p>}
     {!previous&&changes.length>0&&<details className="rq-fine"><summary>Changed since approval</summary><ul>{changes.map((change,index)=><li key={index}>{change.message}</li>)}</ul></details>}
-    {(shown==='met'||shown==='met_partial')&&<><div className="rq-meter"><span className="big">{margin?formatQuantity(margin):'Met'}</span><span className="muted">{margin?'spare at the tightest point':'every check passed'}</span></div>
+    {(shown==='met'||shown==='met_partial')&&<><div className="rq-meter"><span className="big">{margin?formatQuantity(margin,false,length):'Met'}</span><span className="muted">{margin?'spare at the tightest point':'every check passed'}</span></div>
       {worst&&<Facts rows={[['Tightest at',worst.state_label],['Parts',pairText(worst.pair)],['Checked',primitive?`${primitive.states} ${primitive.states===1?'state':'states'}`:'']]}/>}
       {worst?.reason&&<p className="rq-note">{worst.reason}</p>}
-      {result.unsupported>0&&<div className="rq-callout warn" role="note"><div>{result.unsupported} {result.unsupported===1?'phrase':'phrases'} not checked. See “not checked” in the review.</div></div>}</>}
-    {shown==='not_met'&&primitive&&<><p className="rq-headline">{failing===1?'Fails at 1 position':`Fails at ${failing} of ${primitive.states} positions`}{margin&&margin.value<0?`, missing by ${formatQuantity({...margin,value:-margin.value})}`:''}.</p>
-      {worst&&<Facts rows={[['Worst at',worst.state_label],['Parts',pairText(worst.pair)],['Overlap',worst.value?formatQuantity(worst.value):'']]}/>}
+    </>}
+    {result.unsupported>0&&<div className="rq-callout warn" role="note"><div>
+      <strong>{result.unsupported} {result.unsupported===1?'phrase':'phrases'} not checked.</strong>
+      {result.uncheckedPhrases.length>0
+        ?<ul>{result.uncheckedPhrases.map((phrase,index)=><li key={index}>“<ChipText raw={phrase}/>”</li>)}</ul>
+        :<span> This result only recorded the count. Run the requirement again to see the wording.</span>}
+    </div></div>}
+    {shown==='not_met'&&primitive&&<><p className="rq-headline">{failing===1?'Fails at 1 position':`Fails at ${failing} of ${primitive.states} positions`}{margin&&margin.value<0?`, missing by ${formatQuantity({...margin,value:-margin.value},false,length)}`:''}.</p>
+      {worst&&<Facts rows={[['Worst at',worst.state_label],['Parts',pairText(worst.pair)],['Overlap',worst.value?formatQuantity(worst.value,false,length):'']]}/>}
       {worst?.reason&&<p className="rq-note">{worst.reason}</p>}
       <Strip primitive={primitive}/>
       {!previous&&worst&&<div className="rq-actions"><ShowInViewer worst={worst} actions={actions} info={info} primitiveId={primitive.id}/></div>}</>}
@@ -466,6 +476,7 @@ export function RunButton({running,onRun,onStop,disabled,label,all=false}:{runni
 
 /** An approved requirement as a test: status, one-line verdict, run/stop, and the failure (or result) details below. */
 function TestRow({info,result,actions}:{info:RequirementInfo;result:ResultView|null;actions:CardActions}){
+  const length=useLengthUnit();
   const run=actions.run;
   const mine=run&&(!run.requirement_id||run.requirement_id===info.id)?run:info.run;
   const active=!!mine&&['queued','running','cancelling'].includes(mine.state);
@@ -477,7 +488,7 @@ function TestRow({info,result,actions}:{info:RequirementInfo;result:ResultView|n
   const [open,setOpen]=useState(failed||runFailed);
   // A fresh failure opens itself, like a failing test's message in the editor.
   useEffect(()=>{if(failed||runFailed)setOpen(true);},[failed,runFailed,result?.finishedAt]);
-  const summary=runFailed&&!failed?`Run did not finish: ${mine?.error?.message??'it failed'}`:testSummary(state,result,mine);
+  const summary=runFailed&&!failed?`Run did not finish: ${mine?.error?.message??'it failed'}`:testSummary(state,result,mine,length);
   const lastRun=!active&&!queued&&state!=='not_run'?result?.finishedAt??null:null;
   const stop=()=>{if(queued)actions.dequeue?.(info.id);else if(mine)actions.cancel(mine.id);};
   return <article className={`rq-card rq-test is-${state}${open&&hasDetails?' is-open':''}`} aria-label={`Requirement ${info.name}: ${TEST_STATE_TEXT[state]}`}>

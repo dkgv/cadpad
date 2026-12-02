@@ -843,6 +843,20 @@ pub(crate) fn canonical(value: &Value, out: &mut String) {
 }
 
 impl Requirement {
+    pub(crate) fn unchecked_phrases(&self) -> Vec<String> {
+        self.unsupported
+            .iter()
+            .map(|item| {
+                let [start, end] = item.span;
+                self.text
+                    .chars()
+                    .skip(start)
+                    .take(end.saturating_sub(start))
+                    .collect()
+            })
+            .collect()
+    }
+
     /// Canonical JSON (sorted keys, no whitespace); the input to hashing.
     pub fn canonical_json(&self) -> String {
         let value = serde_json::to_value(self).expect("IR serializes");

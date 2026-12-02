@@ -158,9 +158,12 @@ test('results: null, malformed and wrapped last_result are all handled',async()=
    assert.equal(result.status,'not_met');assert.equal(result.primitives[0].failing_states.length,6);
    assert.equal(m.headlinePrimitive(result).id,'p1');
   }
+  assert.deepEqual(m.readResult(body).uncheckedPhrases,[]);
+  assert.deepEqual(m.readResult({body,unchecked_phrases:['sits flush','easy to remove']}).uncheckedPhrases,['sits flush','easy to remove']);
   assert.equal(m.readResult({body,timings:{total_s:1.84,claims:{}}}).timings.total_s,1.84);
   assert.equal(m.readResult({body,relink:{changes:[{message:'part renamed'}]}}).changes[0].message,'part renamed');
   assert.equal(m.formatQuantity({value:-1.4,unit:'mm'}),'-1.4 mm');assert.equal(m.formatQuantity({value:110,unit:'deg'}),'110°');assert.equal(m.formatQuantity({value:0.6,unit:'mm3'}),'0.6 mm³');assert.equal(m.formatQuantity(null),'');
+  assert.equal(m.formatQuantity({value:25.4,unit:'mm'},false,'in'),'1 in');assert.equal(m.formatQuantity({value:16387.064,unit:'mm3'},false,'in'),'1 in³');assert.equal(m.formatQuantity({value:110,unit:'deg'},false,'in'),'110°');
   const strip=m.stateStrip({...body.primitives[0]});
   assert.equal(strip.length,56);assert.equal(strip.filter(c=>c.failing).length,6);
   assert.equal(m.stateStrip({states:1000,failing_states:[999]}).length,120);
@@ -447,6 +450,7 @@ test('test rows: live run beats the last verdict and failures say how they faile
   const view={status:'not_met',unsupported:0,claims:[],findings:[],changes:[],reasons:[],finishedAt:null,timings:{total_s:12.4,claims:{}},
    primitives:[{id:'p',claim:'c1',primitive:'overlap',status:'not_met',states:1,failing_states:[0],inconclusive:[],errors:[],margin:{value:-0.25,unit:'mm'}}]};
   assert.equal(m.testSummary('not_met',view),'Fails · short by 0.25 mm · 12 s');
+  assert.equal(m.testSummary('not_met',view,null,'in'),'Fails · short by 0.00984 in · 12 s');
   assert.equal(m.testSummary('error',{...view,primitives:[{...view.primitives[0],errors:['frame failed to build']}]}),'Error: frame failed to build');
   assert.equal(m.testSummary('error',null,{id:'r',state:'failed',error:{message:'worker crashed'}}),'Error: worker crashed');
   assert.equal(m.testSummary('not_run',null),'Not run yet');

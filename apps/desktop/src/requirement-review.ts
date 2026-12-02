@@ -4,6 +4,7 @@
  * No React and no Tauri imports so tests can load it directly.
  */
 import {mentionedModels,parseTokens,type ModelTarget} from './requirement-tokens';
+import {fromMm,type LengthUnit} from './units';
 
 export type Quantity={value:number;unit:string};
 export type Span=[number,number];
@@ -191,7 +192,7 @@ export type PrimitiveResult={
 };
 export type Change={kind?:string;effect?:string;at?:string;message:string};
 export type ResultView={
-  status:string;unsupported:number;claims:{claim:string;rule:string;status:string}[];primitives:PrimitiveResult[];findings:Finding[];
+  status:string;unsupported:number;uncheckedPhrases:string[];claims:{claim:string;rule:string;status:string}[];primitives:PrimitiveResult[];findings:Finding[];
   timings:{total_s:number;claims:Record<string,number>}|null;changes:Change[];reasons:string[];finishedAt:string|null;
 };
 const array=<T,>(value:unknown):T[]=>Array.isArray(value)?value as T[]:[];
@@ -210,6 +211,7 @@ export function readResult(raw:unknown):ResultView|null{
   const labelled=array<Finding>(top.findings_labelled).length?array<Finding>(top.findings_labelled):array<Finding>(top.findings).length?array<Finding>(top.findings):array<Finding>(body.findings);
   return {
     status:body.status,unsupported:typeof body.unsupported==='number'?body.unsupported:0,
+    uncheckedPhrases:array<unknown>(top.unchecked_phrases).filter((phrase):phrase is string=>typeof phrase==='string'&&phrase.trim().length>0),
     claims:array(body.claims),primitives:array<PrimitiveResult>(body.primitives).map(item=>({...item,failing_states:array<number>(item.failing_states),inconclusive:array<SlowPair>(item.inconclusive),errors:array<string>(item.errors)})),
     findings:labelled.map(item=>({...item,a:array<string>(item.a),b:array<string>(item.b),states:array(item.states)})),
     timings:timings&&typeof timings.total_s==='number'?{total_s:timings.total_s,claims:(record(timings.claims) as Record<string,number>)??{}}:null,
@@ -219,9 +221,15 @@ export function readResult(raw:unknown):ResultView|null{
   };
 }
 
-const UNITS:Record<string,string>={mm:' mm',cm:' cm',m:' m',um:' µm',in:' in',deg:'°',rad:' rad',mm2:' mm²',cm2:' cm²',mm3:' mm³',cm3:' cm³',g:' g',kg:' kg',s:' s',N:' N',N_s:' N·s',one:''};
-export function formatQuantity(quantity?:Quantity|null,signed=false):string{
+const UNITS:Record<string,string>={mm:' mm',cm:' cm',m:' m',um:' µm',in:' in',in2:' in²',in3:' in³',deg:'°',rad:' rad',mm2:' mm²',cm2:' cm²',mm3:' mm³',cm3:' cm³',g:' g',kg:' kg',s:' s',N:' N',N_s:' N·s',one:''};
+/** Metric lengths, areas and volumes as millimetre powers, so an inch preference can convert them. */
+const METRIC:Record<string,[number,1|2|3]>={um:[0.001,1],mm:[1,1],cm:[10,1],m:[1000,1],mm2:[1,2],cm2:[100,2],mm3:[1,3],cm3:[1000,3]};
+const INCH_UNITS=['','in','in2','in3'];
+/** `length` is the display preference; prompts for the agent keep the default, metric. */
+export function formatQuantity(quantity?:Quantity|null,signed=false,length:LengthUnit='mm'):string{
   if(!quantity||!Number.isFinite(quantity.value))return '';
+  const metric=length==='in'?METRIC[quantity.unit]:undefined;
+  if(metric)quantity={value:fromMm(quantity.value*metric[0],'in',metric[1]),unit:INCH_UNITS[metric[1]]};
   const rounded=Number(quantity.value.toPrecision(3));
   const text=Math.abs(rounded)>=1000?String(Math.round(rounded)):String(rounded);
   return `${signed&&rounded>0?'+':''}${text}${UNITS[quantity.unit]??` ${quantity.unit}`}`;
@@ -366,7 +374,7 @@ export function timeAgo(iso:string,now=Date.now()):string{
   return new Date(then).toLocaleDateString(undefined,{month:'short',day:'numeric',...(new Date(then).getFullYear()!==new Date(now).getFullYear()?{year:'numeric'}:{})});
 }
 
-export function testSummary(state:TestState,result:ResultView|null,run?:RequirementRun|null):string{
+export function testSummary(state:TestState,result:ResultView|null,run?:RequirementRun|null,length:LengthUnit='mm'):string{
   const primitive=result?headlinePrimitive(result):null;
   const worst=primitive?.worst??primitive?.witness??null;
   const margin=worst?.margin??primitive?.margin;
@@ -375,13 +383,13 @@ export function testSummary(state:TestState,result:ResultView|null,run?:Requirem
   if(state==='queued')return 'Waiting for the current run';
   if(state==='not_run')return 'Not run yet';
   if(state==='stale')return result?.reasons[0]??'Changed since the last run';
-  if(state==='met')return `${margin?`${formatQuantity(margin)} spare`:'All checks passed'}${took}`;
-  if(state==='met_partial')return `Some phrases not checked${margin?` · ${formatQuantity(margin)} spare`:''}${took}`;
+  if(state==='met')return `${margin?`${formatQuantity(margin,false,length)} spare`:'All checks passed'}${took}`;
+  if(state==='met_partial')return `Some phrases not checked${margin?` · ${formatQuantity(margin,false,length)} spare`:''}${took}`;
   if(state==='not_met'){
     if(!primitive)return `Failed${took}`;
     const failing=primitive.failing_state_count??primitive.failing_states.length;
     const where=primitive.states<=1?'Fails':failing===1?'Fails at 1 position':`Fails at ${failing} of ${primitive.states} positions`;
-    const missing=margin&&margin.value<0?` · short by ${formatQuantity({...margin,value:-margin.value})}`:'';
+    const missing=margin&&margin.value<0?` · short by ${formatQuantity({...margin,value:-margin.value},false,length)}`:'';
     return `${where}${missing}${took}`;
   }
   if(state==='inconclusive'){

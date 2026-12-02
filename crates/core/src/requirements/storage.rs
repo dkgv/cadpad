@@ -308,6 +308,25 @@ pub struct RequirementInfo {
 
 impl RequirementInfo {
     pub fn from_entry(id: &str, entry: &RequirementEntry) -> Self {
+        let mut last_result = entry.last_result.clone();
+        // Older runs stored only a count. The current approval supplies their wording
+        // until a new approval or import marks that result as history.
+        if !entry.rerun_required
+            && let Some(result) = last_result.as_mut().and_then(Value::as_object_mut)
+            && !result.contains_key("unchecked_phrases")
+            && let Some(approved) = &entry.approved
+            && result
+                .get("body")
+                .and_then(|b| b["unsupported"].as_u64())
+                .is_some_and(|count| {
+                    count > 0 && count == approved.requirement.unsupported.len() as u64
+                })
+        {
+            result.insert(
+                "unchecked_phrases".into(),
+                serde_json::json!(approved.requirement.unchecked_phrases()),
+            );
+        }
         Self {
             id: id.to_owned(),
             name: entry.draft.name.clone(),
@@ -324,7 +343,7 @@ impl RequirementInfo {
                 rendered: a.print.render(),
                 print: a.print.clone(),
             }),
-            last_result: entry.last_result.clone(),
+            last_result,
             rerun_required: entry.rerun_required,
             run: None,
         }
