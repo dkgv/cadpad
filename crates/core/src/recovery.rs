@@ -139,12 +139,44 @@ fn verify(expected: &Value, actual: &Value) -> Result<()> {
     }
     Ok(())
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerPurpose {
+    CommittedGeometry,
+    Requirement,
+}
+
 impl Core {
     pub(crate) async fn verified_worker(
         &self,
         workspace: &str,
         revision: &str,
         cancel: watch::Receiver<bool>,
+    ) -> Result<crate::worker_cache::WorkerUse> {
+        self.worker_for_revision(
+            workspace,
+            revision,
+            cancel,
+            WorkerPurpose::CommittedGeometry,
+        )
+        .await
+    }
+
+    pub(crate) async fn requirement_worker(
+        &self,
+        workspace: &str,
+        revision: &str,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<crate::worker_cache::WorkerUse> {
+        self.worker_for_revision(workspace, revision, cancel, WorkerPurpose::Requirement)
+            .await
+    }
+
+    async fn worker_for_revision(
+        &self,
+        workspace: &str,
+        revision: &str,
+        cancel: watch::Receiver<bool>,
+        purpose: WorkerPurpose,
     ) -> Result<crate::worker_cache::WorkerUse> {
         let _memory = self.pin_workspace(workspace).await?;
         let recovery = {
@@ -183,7 +215,10 @@ impl Core {
             )
         };
         let is_mesh = crate::stl_model::is_mesh(&expected);
-        if !expected["parts"].as_array().is_some_and(Vec::is_empty) && !is_mesh {
+        if purpose == WorkerPurpose::CommittedGeometry
+            && !expected["parts"].as_array().is_some_and(Vec::is_empty)
+            && !is_mesh
+        {
             validate_publication(&expected).map_err(|_| {
                 Error::domain(
                     "RECOVERY_VERIFICATION_REQUIRED",
@@ -233,17 +268,27 @@ impl Core {
             }
         };
         let built=worker.request(revision,"build",json!({"source_root":source,"entry_point":inputs.entry_point,"parameters":inputs.parameters,"annotations":inputs.annotations,"collision":inputs.mechanism.get("collision"),"expected_dependencies":inputs.dependencies,"allow_empty":inputs.files.get(&inputs.entry_point).is_some_and(|source| source.trim()=="# Describe a part to get started.")&&inputs.parameters==json!({}),"generate_mesh":false,"input_digest":input_digest,"geometry_cache":offered}),cancel).await;
-        let result = built.and_then(|result| {
+        let share_worker = match built.and_then(|result| {
+            let model = &result["data"];
             if is_mesh {
-                validate_publication(&result["data"])
-            } else {
-                verify(&expected, &result["data"])
+                validate_publication(model)?;
+                return Ok(true);
             }
-        });
-        if let Err(error) = result {
-            let _ = worker.stop().await;
-            return Err(error);
-        }
+            if purpose == WorkerPurpose::Requirement {
+                validate_publication(model)?;
+                // A fresh build of the current inputs can serve the check.
+                // Only a verified match can also serve committed-model operations.
+                return Ok(verify(&expected, model).is_ok());
+            }
+            verify(&expected, model)?;
+            Ok(true)
+        }) {
+            Ok(share) => share,
+            Err(error) => {
+                let _ = worker.stop().await;
+                return Err(error);
+            }
+        };
         let mut workspaces = self.workspace(workspace).await?;
         let ws = workspaces.get_mut(workspace).unwrap();
         if ws.stored.current != revision {
@@ -253,6 +298,9 @@ impl Core {
                 "STALE_ENTITY",
                 "Revision changed during native recovery",
             ));
+        }
+        if !share_worker {
+            return Ok(self.worker_cache.private_use(worker));
         }
         ws.worker = Some(Arc::new(Mutex::new(worker)));
         Ok(self.worker_cache.acquire(ws).unwrap())

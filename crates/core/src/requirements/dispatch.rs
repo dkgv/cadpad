@@ -369,7 +369,7 @@ async fn plan_chunk(
     // The worker evaluates against the build it holds. Builds and native
     // recovery both pass the input digest, which keys its rebuild cache.
     let worker = core
-        .verified_worker(view, &revision, cancel.clone())
+        .requirement_worker(view, &revision, cancel.clone())
         .await?;
     let mut waiting = cancel.clone();
     if *waiting.borrow() {

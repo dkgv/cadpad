@@ -54,6 +54,12 @@ impl WorkerCache {
             cache: self.clone(),
         })
     }
+    pub(crate) fn private_use(self: &Arc<Self>, worker: Worker) -> WorkerUse {
+        WorkerUse {
+            worker: Some(Arc::new(Mutex::new(worker))),
+            cache: self.clone(),
+        }
+    }
     pub(crate) async fn retire_oldest(&self) -> Option<Worker> {
         let workspaces = self.workspaces.upgrade()?;
         let worker = {
