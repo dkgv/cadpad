@@ -135,7 +135,7 @@ export function formatDiagnosticMessage(message:string):string{
 /** The prompt that returns the user's answers to the assistant, which records them in the IR. */
 export function answersPrompt(info:Pick<RequirementInfo,'id'|'name'|'text'>,answers:{question:Question;answer:string;suggested:boolean}[]):string{
   const lines=answers.map(({question,answer,suggested},index)=>`${index+1}. ${question.quote?`About "${question.quote}" (${question.at}): `:`(${question.at}): `}${question.question}\n   My answer${suggested?' (your suggested answer)':''}: ${answer}`);
-  return `Here are my answers to your questions about the requirement "${info.name}" (ID ${info.id}).\n${lines.join('\n')}\nUse control_requirements: list first, then record each answer in the IR \`answers\` and compile. Mark numbers provided only in these answers as inferred and cite the answer in the note. If more questions remain, save the draft with its diagnostics so I can answer in Requirements. Save the compiled draft when all questions are resolved. Do not run it and do not approve it: I review the print and approve it myself.`;
+  return `Here are my answers to your questions about the requirement "${info.name}" (ID ${info.id}).\n${lines.join('\n')}\nCall list_requirements first, then record each answer in the IR \`answers\` and compile. Mark numbers provided only in these answers as inferred and cite the answer in the note. If more questions remain, save the draft with its diagnostics so I can answer in Requirements. Save the compiled draft when all questions are resolved. Do not run it and do not approve it: I review the print and approve it myself.`;
 }
 
 // ----------------------------------------------------------------- review
@@ -319,10 +319,10 @@ export function pruneSelection(selected:string[],findings:Finding[]):string[]{
 /** Batch request to the assistant: draft allowances for the selected clashes; the user then reviews one draft. */
 export function allowancePrompt(info:Pick<RequirementInfo,'id'|'name'>,findings:Finding[]):string{
   const lines=findings.map((finding,index)=>`${index+1}. finding ${finding.id}: ${pairText(finding)} (claim ${finding.claim}), failing ${findingStates(finding)||'at some states'}${finding.worst_value?`, worst ${formatQuantity(finding.worst_value)}`:''}`);
-  return `I accept ${findings.length===1?'this clash':'these clashes'} as intended in the requirement "${info.name}" (ID ${info.id}):\n${lines.join('\n')}\nUse control_requirements: list first, then draft ONE allowance per clash (all in a single edit of the IR \`allow\`, as narrow as the failing states and a limit just above the worst value; mark the numbers inferred and note why), compile, and save the result as a draft. Do not approve it and do not run it: I review the print with the new allowances once and approve it myself.`;
+  return `I accept ${findings.length===1?'this clash':'these clashes'} as intended in the requirement "${info.name}" (ID ${info.id}):\n${lines.join('\n')}\nCall list_requirements first, then draft ONE allowance per clash (all in a single edit of the IR \`allow\`, as narrow as the failing states and a limit just above the worst value; mark the numbers inferred and note why), compile, and save the result as a draft. Do not approve it and do not run it: I review the print with the new allowances once and approve it myself.`;
 }
 export function removeRulePrompt(info:Pick<RequirementInfo,'id'|'name'>,line:PrintLine):string{
-  return `In the requirement "${info.name}" (ID ${info.id}), remove the inferred rule "${line.text}" (claim ${line.claim}). Use control_requirements: list first, edit the IR, compile, and save it as a draft. Do not approve it: I review the print myself.`;
+  return `In the requirement "${info.name}" (ID ${info.id}), remove the inferred rule "${line.text}" (claim ${line.claim}). Call list_requirements first, edit the IR, compile_requirement, and save_requirement_draft. Do not approve it: I review the print myself.`;
 }
 
 /** True when every number in `numbers_chosen` (e.g. "size M8") already appears in the shown text, so repeating it adds nothing. */

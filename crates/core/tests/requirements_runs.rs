@@ -130,13 +130,8 @@ impl Project {
     }
 
     async fn call(&self, expected: Option<&str>, command: Value) -> cadpad_core::Result<Value> {
-        self.core
-            .dispatch(
-                &agent(),
-                "control_requirements",
-                json!({"workspace_id": self.workspace, "expected_catalog": expected, "command": command}),
-            )
-            .await
+        let (tool, args) = crate::requirement_tools::requirement_tool(&self.workspace, expected, command);
+        self.core.dispatch(&agent(), tool, args).await
     }
 
     async fn catalog(&self) -> String {
@@ -1407,11 +1402,8 @@ async fn unsaved_source_in_child_view_is_visible_to_compile() {
             &tools::ToolContext {
                 actor: "agent".into(),
             },
-            "control_requirements",
-            json!({
-                "workspace_id": tab,
-                "command": {"action": "compile", "ir": ir}
-            }),
+            "compile_requirement",
+            json!({"workspace_id": tab, "ir": ir}),
         )
         .await
         .unwrap();

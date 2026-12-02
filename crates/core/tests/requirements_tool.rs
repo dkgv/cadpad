@@ -1,4 +1,4 @@
-//! `control_requirements`: catalog storage, CAS, drafts, and the user-only
+//! The requirement tools: catalog storage, CAS, drafts, and the user-only
 //! approval boundary.
 use cadpad_core::requirements::settings::ProjectSettings;
 use cadpad_core::requirements::storage::{ApproveRequest, SettingsRequest, StoredHashes};
@@ -31,39 +31,38 @@ async fn call(
     expected: Option<&str>,
     command: Value,
 ) -> cadpad_core::Result<Value> {
-    core.dispatch(
-        &context(),
-        "control_requirements",
-        json!({"workspace_id": ws, "expected_catalog": expected, "command": command}),
-    )
-    .await
+    let (tool, args) = crate::requirement_tools::requirement_tool(ws, expected, command);
+    core.dispatch(&context(), tool, args).await
 }
 
 #[test]
-fn approve_is_not_an_agent_command() {
-    let tool = tools::definition("control_requirements").unwrap();
-    let schema = tool.input_schema.to_string();
-    for action in [
-        "list",
-        "compile",
-        "save",
-        "library",
-        "schema",
-        "run",
-        "start_run",
-        "cancel_run",
-    ] {
-        assert!(schema.contains(&format!("\"{action}\"")), "{action}");
-    }
-    assert!(
-        !schema.contains("\"approve\""),
-        "approve must not be a command"
+fn requirement_tools_are_named_explicitly_and_none_approves() {
+    let names: Vec<String> = tools::definitions()
+        .iter()
+        .map(|t| t.name.clone())
+        .filter(|name| name.contains("requirement"))
+        .collect();
+    assert_eq!(
+        names,
+        cadpad_core::requirements::tool::TOOL_NAMES.map(String::from)
     );
-    assert!(!tool.description.contains("approve command exists"));
+    assert!(tools::definition("control_requirements").is_none());
+    for tool in tools::definitions() {
+        assert!(!tool.name.contains("approve"), "{}", tool.name);
+    }
+    for name in &names {
+        let tool = tools::definition(name).unwrap();
+        assert!(
+            tool.input_schema["properties"].get("command").is_none(),
+            "{name} still multiplexes commands"
+        );
+    }
+    let save = tools::definition("save_requirement_draft").unwrap();
     assert!(
-        tools::definitions()
-            .iter()
-            .all(|t| !t.name.contains("approve"))
+        save.input_schema["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("expected_catalog"))
     );
 }
 
@@ -89,35 +88,44 @@ async fn schema_command_returns_the_ir_schema_alone() {
     assert_eq!(schema["title"], json!("Requirement"));
     assert_eq!(reply["library"]["ir_version"], json!(1));
     assert!(
-        reply["library"]["actions"]
+        reply["library"]["tools"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|a| a == "compile")
+            .any(|a| a == "compile_requirement")
     );
 }
 
 #[tokio::test]
-async fn dispatch_rejects_approve_and_unknown_commands() {
+async fn dispatch_rejects_approve_and_unknown_tools() {
     let (_temp, core, ws) = open().await;
-    for command in [
-        json!({"action": "approve", "id": "x"}),
-        json!({"action": "delete", "id": "x"}),
+    for tool in [
+        "approve_requirement",
+        "delete_requirement",
+        "control_requirements",
     ] {
-        let err = call(&core, &ws, None, command).await.unwrap_err();
-        assert_eq!(err.code(), "INVALID_REQUEST");
-    }
-    assert!(
-        core.dispatch(&context(), "approve_requirement", json!({}))
+        let err = core
+            .dispatch(&context(), tool, json!({"workspace_id": ws, "id": "x"}))
             .await
-            .is_err()
-    );
+            .unwrap_err();
+        assert_eq!(err.code(), "UNSUPPORTED_OPERATION", "{tool}");
+    }
+    // A requirement tool refuses fields it does not take.
+    let err = core
+        .dispatch(
+            &context(),
+            "list_requirements",
+            json!({"workspace_id": ws, "command": {"action": "list"}}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "INVALID_REQUEST");
 }
 
 #[tokio::test]
 async fn save_stores_a_draft_with_cas_and_replies_match_the_schema() {
     let (_temp, core, ws) = open().await;
-    let schema = tools::definition("control_requirements")
+    let schema = tools::definition("list_requirements")
         .unwrap()
         .output_schema
         .clone()
@@ -146,7 +154,7 @@ async fn save_stores_a_draft_with_cas_and_replies_match_the_schema() {
     let err = call(&core, &ws, None, json!({"action": "save", "ir": ir}))
         .await
         .unwrap_err();
-    assert_eq!(err.code(), "REVISION_CONFLICT");
+    assert_eq!(err.code(), "INVALID_REQUEST");
     let err = call(
         &core,
         &ws,

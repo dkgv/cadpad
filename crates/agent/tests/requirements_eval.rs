@@ -141,7 +141,7 @@ async fn run_case(
     wait_for_build(core, &workspace, &job.id).await?;
 
     let prompt = format!(
-        "Create a requirement draft for the current model using this exact user prose:\n{}\n\nUse control_requirements: list first, then compile and save the draft if its meaning is clear and compilation has no errors. Ask a concise clarification question and stop if meaning is unresolved; do not guess. Do not edit source or approve anything. State the canonical print or the clarification needed.",
+        "Create a requirement draft for the current model using this exact user prose:\n{}\n\nCall list_requirements first, then compile_requirement and save_requirement_draft if its meaning is clear and compilation has no errors. Ask a concise clarification question and stop if meaning is unresolved; do not guess. Do not edit source or approve anything. State the canonical print or the clarification needed.",
         case.prose
     );
     let started = agent.start(workspace.clone(), prompt).await?;
@@ -154,8 +154,8 @@ async fn run_case(
             &cadpad_core::tools::ToolContext {
                 actor: "requirements-eval-review".into(),
             },
-            "control_requirements",
-            json!({"workspace_id":workspace,"command":{"action":"list"}}),
+            "list_requirements",
+            json!({"workspace_id":workspace}),
         )
         .await?;
     let saved = listed["requirements"]

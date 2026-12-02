@@ -253,7 +253,7 @@ function fixPrompt(info:RequirementInfo,errors:Diagnostic[]){
     if(fix?.kind==='edit_ir')return `- ${item.message}\n  Fix: ${fix.description}`;
     return `- ${item.message}`;
   }).join('\n');
-  return `Fix the requirement with ID ${info.id} so it can be approved. Use control_requirements: list first and read it, apply these fixes, compile again and save the draft for review. Keep my wording and @ chips. Do not run or approve it.\n${steps}`;
+  return `Fix the requirement with ID ${info.id} so it can be approved. Call list_requirements first and read it, apply these fixes, compile_requirement again and save_requirement_draft for review. Keep my wording and @ chips. Do not run or approve it.\n${steps}`;
 }
 
 /** Review of a draft (never approved, or edited since) and the single Approve (P1.76, P1.79). */

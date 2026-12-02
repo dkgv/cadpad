@@ -4,6 +4,8 @@
 // Shared helpers, declared once here so every module can `use crate::…`.
 #[path = "support/published_fixture.rs"]
 mod published_fixture;
+#[path = "support/requirement_tools.rs"]
+mod requirement_tools;
 #[cfg(target_os = "macos")]
 #[path = "../examples/support/friction.rs"]
 mod friction;

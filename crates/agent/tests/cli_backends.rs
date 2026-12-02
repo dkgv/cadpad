@@ -152,12 +152,11 @@ fn antigravity_models_keep_ids_and_labels_and_drop_status_lines() {
 fn antigravity_streams_text_and_resolves_generic_mcp_tool_calls() {
     let parameters = json!({
         "ServerName": "cadpad",
-        "ToolName": "control_requirements",
+        "ToolName": "save_requirement_draft",
         "Arguments": {
-            "command": {
-                "action": "save",
-                "ir": {"name": "Frame attachment", "claims": [{}, {}]}
-            }
+            "workspace_id": "w",
+            "expected_catalog": "c",
+            "ir": {"name": "Frame attachment", "claims": [{}, {}]}
         }
     });
     let events = run(
@@ -166,7 +165,7 @@ fn antigravity_streams_text_and_resolves_generic_mcp_tool_calls() {
             json!({"event":"init","init":{"cwd":"/tmp"}}),
             json!({"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"user_input"}}),
             // The agent first reads the MCP tool schema from its cache.
-            json!({"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/Users/test/.gemini/antigravity-cli/mcp/cadpad/control_requirements.json"}}}}),
+            json!({"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/Users/test/.gemini/antigravity-cli/mcp/cadpad/save_requirement_draft.json"}}}}),
             json!({"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":parameters}}}),
             // Completion does not need to repeat the call parameters.
             json!({"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","output":"saved"}}}),
@@ -184,13 +183,13 @@ fn antigravity_streams_text_and_resolves_generic_mcp_tool_calls() {
     }));
     assert!(events.contains(&StreamEvent::ToolStarted {
         id: Some("2".into()),
-        name: "control_requirements".into(),
+        name: "save_requirement_draft".into(),
         label: Some("Saving a requirement draft".into()),
         detail: Some("Frame attachment · 2 claims".into()),
     }));
     assert!(events.contains(&StreamEvent::ToolFinished {
         id: Some("2".into()),
-        name: "control_requirements".into(),
+        name: "save_requirement_draft".into(),
         error: false,
     }));
     assert_eq!(events.last(), Some(&StreamEvent::Done));
@@ -235,7 +234,7 @@ fn codex_items_map_to_text_reasoning_and_tools() {
 }
 
 #[test]
-fn codex_requirement_calls_show_the_action_and_draft_name() {
+fn codex_requirement_calls_show_the_tool_and_draft_name() {
     let events = run(
         Backend::CodexCli,
         &[json!({
@@ -244,12 +243,11 @@ fn codex_requirement_calls_show_the_action_and_draft_name() {
                 "id": "m",
                 "type": "mcp_tool_call",
                 "server": "cadpad",
-                "tool": "control_requirements",
+                "tool": "save_requirement_draft",
                 "arguments": {
-                    "command": {
-                        "action": "save",
-                        "ir": {"name": "Frame attachment", "claims": [{}, {}]}
-                    }
+                    "workspace_id": "w",
+                    "expected_catalog": "c",
+                    "ir": {"name": "Frame attachment", "claims": [{}, {}]}
                 },
                 "status": "in_progress"
             }
@@ -257,7 +255,7 @@ fn codex_requirement_calls_show_the_action_and_draft_name() {
     );
     assert!(events.contains(&StreamEvent::ToolStarted {
         id: Some("m".into()),
-        name: "control_requirements".into(),
+        name: "save_requirement_draft".into(),
         label: Some("Saving a requirement draft".into()),
         detail: Some("Frame attachment · 2 claims".into()),
     }));

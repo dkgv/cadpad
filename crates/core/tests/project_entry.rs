@@ -1194,14 +1194,14 @@ async fn project_requirements_are_shared_by_model_tabs_and_bound_to_their_model(
     let (plate, pin) = (&views[0], &views[1]);
     let plate_project = core.get_project(plate).await.unwrap();
     let requirements = |workspace: &str, catalog: Option<&str>, command: Value| {
-        let request = serde_json::json!({"workspace_id":workspace,"expected_catalog":catalog,"command":command});
+        let (tool, request) = crate::requirement_tools::requirement_tool(workspace, catalog, command);
         let core = core.clone();
         async move {
             core.dispatch(
                 &cadpad_core::tools::ToolContext {
                     actor: "agent".into(),
                 },
-                "control_requirements",
+                tool,
                 request,
             )
             .await
@@ -1321,8 +1321,8 @@ async fn project_requirements_are_shared_by_model_tabs_and_bound_to_their_model(
     let imported = other
         .dispatch(
             &cadpad_core::tools::ToolContext { actor: "agent".into() },
-            "control_requirements",
-            serde_json::json!({"workspace_id":reopened.workspace_id,"expected_catalog":null,"command":{"action":"list"}}),
+            "list_requirements",
+            serde_json::json!({"workspace_id":reopened.workspace_id}),
         )
         .await
         .unwrap();

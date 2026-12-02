@@ -1,7 +1,11 @@
-//! The `control_requirements` agent tool (spec §8): `list`, `compile`,
-//! `save`, `library`, `run`, `start_run`, `cancel_run`. There is deliberately
-//! no `approve` command: approval is a user action
-//! ([`Core::approve_requirement`]), which `tools::dispatch` cannot reach.
+//! The requirement agent tools (spec §8), one explicitly named tool per
+//! command: `list_requirements`, `get_requirement_library`,
+//! `get_requirement_schema`, `compile_requirement`, `save_requirement_draft`,
+//! `run_requirement`, `start_requirement_run`, `cancel_requirement_run`. Each
+//! maps onto one [`Command`] of [`Core::control_requirements`], which the
+//! desktop app also calls directly. There is deliberately no approve tool:
+//! approval is a user action ([`Core::approve_requirement`]), which
+//! `tools::dispatch` cannot reach.
 use super::compile::{Compiled, compile};
 use super::diagnostics::Diagnostic;
 use super::dispatch::LiveSnapshot;
@@ -113,6 +117,116 @@ pub struct Reply {
     pub library: Option<Value>,
     /// Present for run and start_run.
     pub run: Option<Value>,
+}
+
+/// The explicitly named requirement tools, in catalog order.
+pub const TOOL_NAMES: [&str; 8] = [
+    "list_requirements",
+    "get_requirement_library",
+    "get_requirement_schema",
+    "compile_requirement",
+    "save_requirement_draft",
+    "run_requirement",
+    "start_requirement_run",
+    "cancel_requirement_run",
+];
+
+/// Arguments of the requirement tools that need only the project.
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectArgs {
+    /// Any workspace of the project: a model's workspace or the project's.
+    /// Requirements belong to the project.
+    pub workspace_id: String,
+}
+
+/// Arguments of `compile_requirement`.
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CompileArgs {
+    /// Any workspace of the project.
+    pub workspace_id: String,
+    /// The requirement IR (schema from get_requirement_schema).
+    pub ir: Box<Requirement>,
+}
+
+/// Arguments of `save_requirement_draft`.
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SaveArgs {
+    /// Any workspace of the project.
+    pub workspace_id: String,
+    /// The `catalog` from the latest list_requirements reply; prevents lost
+    /// updates.
+    pub expected_catalog: String,
+    /// The requirement IR (schema from get_requirement_schema).
+    pub ir: Box<Requirement>,
+}
+
+/// Arguments of `run_requirement` and `start_requirement_run`.
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunArgs {
+    /// Any workspace of the project.
+    pub workspace_id: String,
+    /// Id of an approved requirement, from list_requirements.
+    pub id: String,
+}
+
+/// Arguments of `cancel_requirement_run`.
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CancelArgs {
+    /// Any workspace of the project.
+    pub workspace_id: String,
+    /// The run id from start_requirement_run or list_requirements.
+    pub run_id: String,
+}
+
+/// The [`Control`] one requirement tool call stands for; `None` when `tool`
+/// is not a requirement tool.
+pub fn control_for(tool: &str, arguments: Value) -> Option<Result<Control>> {
+    fn parse<T: for<'de> Deserialize<'de>>(arguments: Value) -> Result<T> {
+        serde_json::from_value(arguments)
+            .map_err(|error| Error::domain("INVALID_REQUEST", error.to_string()))
+    }
+    let project = |arguments, command: fn() -> Command| {
+        parse::<ProjectArgs>(arguments).map(|a| Control {
+            workspace_id: a.workspace_id,
+            expected_catalog: None,
+            command: command(),
+        })
+    };
+    let run = |arguments, command: fn(String) -> Command| {
+        parse::<RunArgs>(arguments).map(|a| Control {
+            workspace_id: a.workspace_id,
+            expected_catalog: None,
+            command: command(a.id),
+        })
+    };
+    Some(match tool {
+        "list_requirements" => project(arguments, || Command::List),
+        "get_requirement_library" => project(arguments, || Command::Library),
+        "get_requirement_schema" => project(arguments, || Command::Schema),
+        "compile_requirement" => parse::<CompileArgs>(arguments).map(|a| Control {
+            workspace_id: a.workspace_id,
+            expected_catalog: None,
+            command: Command::Compile { ir: a.ir },
+        }),
+        "save_requirement_draft" => parse::<SaveArgs>(arguments).map(|a| Control {
+            workspace_id: a.workspace_id,
+            expected_catalog: Some(a.expected_catalog),
+            command: Command::Save { ir: a.ir },
+        }),
+        "run_requirement" => run(arguments, |id| Command::Run { id }),
+        "start_requirement_run" => run(arguments, |id| Command::StartRun { id }),
+        "cancel_requirement_run" => parse::<CancelArgs>(arguments).map(|a| Control {
+            workspace_id: a.workspace_id,
+            expected_catalog: None,
+            command: Command::CancelRun { run_id: a.run_id },
+        }),
+        _ => return None,
+    })
 }
 
 fn invalid(message: impl Into<String>) -> Error {
@@ -533,16 +647,7 @@ impl Core {
                 Some(json!({
                     "ir_version": super::IR_VERSION,
                     "ir_schema": super::ir_schema(),
-                    "actions": [
-                        "list",
-                        "schema",
-                        "compile",
-                        "save",
-                        "library",
-                        "run",
-                        "start_run",
-                        "cancel_run",
-                    ],
+                    "tools": TOOL_NAMES,
                 })),
                 None,
             ),

@@ -48,8 +48,8 @@ async fn approval_hashes_the_inferred_value_and_confirms_it() {
     let compiled = core
         .dispatch(
             &context,
-            "control_requirements",
-            json!({"workspace_id": workspace, "command": {"action": "compile", "ir": ir}}),
+            "compile_requirement",
+            json!({"workspace_id": workspace, "ir": ir}),
         )
         .await
         .unwrap();
@@ -71,15 +71,15 @@ async fn approval_hashes_the_inferred_value_and_confirms_it() {
     let listed = core
         .dispatch(
             &context,
-            "control_requirements",
-            json!({"workspace_id": workspace, "command": {"action": "list"}}),
+            "list_requirements",
+            json!({"workspace_id": workspace}),
         )
         .await
         .unwrap();
     let saved = core.dispatch(
         &context,
-        "control_requirements",
-        json!({"workspace_id": workspace, "expected_catalog": listed["catalog"], "command": {"action": "save", "ir": ir}}),
+        "save_requirement_draft",
+        json!({"workspace_id": workspace, "expected_catalog": listed["catalog"], "ir": ir}),
     ).await.unwrap();
     let approved = core
         .approve_requirement(ApproveRequest {

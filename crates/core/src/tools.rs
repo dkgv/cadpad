@@ -407,8 +407,20 @@ fn spec<T: JsonSchema>(name: &str, description: &str) -> ToolSpec {
         mcp_output_schema: None,
     }
 }
-/// Tool description of `control_requirements` (spec §8).
-const REQUIREMENTS_DESCRIPTION: &str = "Compiled, checkable design requirements for a project: statements like \"the lid never touches the base through its whole travel\" that are compiled into an exact plan of geometric checks, reviewed and approved by the user, and re-run as the design changes. Requirements belong to the project; any of its workspaces addresses the same catalog. Commands: list (catalog with status, print, diagnostics and results; returns the catalog CAS), compile {ir} (full compile, saves nothing), save {ir} (compile and store as a DRAFT; needs expected_catalog from list), library (rules, primitives, defaults, print templates, vague-word table and the IR JSON schema as ir_schema), schema (the IR JSON schema and actions; use this when the client hides this tool's input schema), run / start_run {id} / cancel_run {run_id} (evaluate an approved requirement). Each command is an object under `command` with an `action` field (for example `{\"action\":\"compile\",\"ir\":{...}}`) and the fields listed for it. There is no approve command: only the user approves, in the app. Loop: turn the user's prose into IR against the schema (if the client hides this tool's input schema, call schema and use ir_schema), keeping @[Label](entry#builder) chips as written, with `source` on every number (text, model, library or inferred); compile; fix every diagnostic whose fix is edit_ir by applying its edits; for ask_user and E_VAGUE save the draft with its diagnostics so the app can show each question and its suggested answers; record the user's answers in the IR; for edit_source propose the source change (a claim that names parts of more than one model gets an assembly skeleton: it lists each tagged model's parts and features, the origin= each part must record and the show(place(...), origin=...) form, so create that assembly and then retarget the claim to its parts); when compile is ok, save, then tell the user to review the print and approve it. Chips map to assembly parts and are verified on every build: the covered part must record the tagged entry#builder as its origin and agree on shared parameters, so a missing or wrong origin is E_BIND_CHIP_MISMATCH with the origin= argument to add. A referenced place()ment becomes an inferred seated claim in the print; a raw-transform placement that no contact claim verifies warns W_PLACEMENT_UNVERIFIED. Never invent numbers: a clearance, tolerance or size comes from the user's text, the model or the library, otherwise propose it marked inferred and say so. Explain a requirement only from its print and results, never from the IR or your own reading. A build job's diagnostics.auto_edit says whether the source edit was naming/metadata only: decision apply means every part's geometry hash is unchanged, so a renamed part, added features= name or fastener metadata may be kept without asking; needs_review names the part whose geometry moved, so present that edit as a normal code change. When a requirement fails or needs review during design work, report it plainly and propose fixes; do not change geometry just to make a requirement pass unless the user asks, and never edit, approve or weaken an approved requirement: saving over an approved requirement only creates a draft that stays needs_review until the user approves it, and the approved version keeps running. Results: run and start_run evaluate the approved version. Approval is required for the first run. Inconclusive means nothing is claimed for a check that hit its time limit. Up to 64 requirements, 1 MiB each, within the 8 MiB catalog; requirements travel with Save/Open and imported results must be re-run. Geometry only; this is not a certification.";
+/// What every requirement tool shares (spec §8).
+const REQUIREMENTS_INTRO: &str = "Requirements are compiled, checkable design statements for a project (for example \"the lid never touches the base through its whole travel\"): each compiles into an exact plan of geometric checks that the user reviews and approves in the app, and runs only when the user asks (never automatically after an edit or a new requirement). Requirements belong to the project; any of its workspaces addresses the same catalog. There is no approve tool: only the user approves, in the app.";
+/// How to draft a requirement (spec §8), on compile and save.
+const REQUIREMENTS_DRAFTING: &str = "Drafting loop: list_requirements first; turn the user's prose into IR against get_requirement_schema, keeping @[Label](entry#builder) chips as written, with `source` on every number (text, model, library or inferred); compile_requirement; fix every diagnostic whose fix is edit_ir by applying its edits; for ask_user and E_VAGUE save the draft with its diagnostics so the app can show each question and its suggested answers; record the user's answers in the IR; for edit_source propose the source change (a claim that names parts of more than one model gets an assembly skeleton: it lists each tagged model's parts and features, the origin= each part must record and the show(place(...), origin=...) form, so create that assembly and then retarget the claim to its parts); when compile is ok, save_requirement_draft, then tell the user to review the print and approve it. Chips map to assembly parts and are verified on every build: the covered part must record the tagged entry#builder as its origin and agree on shared parameters, so a missing or wrong origin is E_BIND_CHIP_MISMATCH with the origin= argument to add. A referenced place()ment becomes an inferred seated claim in the print; a raw-transform placement that no contact claim verifies warns W_PLACEMENT_UNVERIFIED. Never invent numbers: a clearance, tolerance or size comes from the user's text, the model or the library, otherwise propose it marked inferred and say so. Never edit, approve or weaken an approved requirement: saving over an approved requirement only creates a draft that stays needs_review until the user approves it, and the approved version keeps running. Up to 64 requirements, 1 MiB each, within the 8 MiB catalog.";
+/// How to run a requirement (spec §8), on the run tools.
+const REQUIREMENTS_RUNNING: &str = "Evaluates the approved version of one requirement; approval is required first. Call it only when the user asks for a run: after design edits, report that results are pending instead of running them. Inconclusive means nothing is claimed for a check that hit its time limit. Explain a result only from the requirement's print and the result. When a requirement fails, report it plainly and propose fixes; do not change geometry just to make it pass unless the user asks. Geometry only; this is not a certification.";
+fn requirement_spec<T: JsonSchema>(name: &str, description: &str, guide: &str) -> ToolSpec {
+    spec::<T>(
+        name,
+        &format!("{description} {REQUIREMENTS_INTRO} {guide}")
+            .trim_end()
+            .to_owned(),
+    )
+}
 fn build_definitions() -> Vec<ToolSpec> {
     let mut tools = vec![
         spec::<GetProject>(
@@ -519,9 +531,45 @@ fn build_definitions() -> Vec<ToolSpec> {
             "control_simulation",
             "Start/advance/motor/loads/stop fixed-step f64 Simulate mode at an explicit revision and expected pose version. Start requires explicit fixed/dynamic bodies, mass in kg or density in kg/m³, friction, restitution and gravity in m/s², plus BRep-verified collision proxies. Fixed/prismatic/revolute trees and closing hinge, coincident-point, fixed-distance and aligned-axis constraints are supported. Revolute and prismatic gear couplings are enforced as workless coordinate constraints, including parallel-axis inertia for offset hinges and optional backlash tooth contact. Prescribed paths are integrated along arc length using tangent mass and frame inertia; on-track contact impulses from the Rapier tick project onto the path speed. get_motion reports simulation_unavailable_reason when a mechanism cannot be simulated. Hinge limits must stay within −π..π. Closure residuals measure actual physical poses and never certify a geometric swept path. Passive joints cannot be motor targets. Advance takes 1..120 ticks at 1/120 s; returns adjacent authoritative frames for rendering. Motors use force-based bounded springs in N or N m and m/rad targets. Stop restores the pre-simulation manipulation pose. Simulated contacts and proxy inertias are approximate; exact pose-tagged CAD queries/exports remain available. The loads command atomically replaces all persistent world-space body loads: force_n (N) acts at the center of mass and torque_nm (N m) is an independent couple. Only dynamic bodies accept loads; each component must be finite and at most 1e9 in absolute value. Empty loads clears all external loads. Loads persist across ticks without accumulating on repeated replacement, and stop clears the simulation. Simulation never rewrites design geometry.",
         ),
-        spec::<crate::requirements::tool::Control>(
-            "control_requirements",
-            REQUIREMENTS_DESCRIPTION,
+        requirement_spec::<crate::requirements::tool::ProjectArgs>(
+            "list_requirements",
+            "List the project's requirements: each one's id, status, print (the checks in plain English), diagnostics, last result and active run, plus the catalog fingerprint that save_requirement_draft needs. Read-only; runs nothing. Requirements imported with Save/Open show their stored results as history until run again.",
+            "",
+        ),
+        requirement_spec::<crate::requirements::tool::ProjectArgs>(
+            "get_requirement_library",
+            "The requirement library: rules, primitives, defaults, print templates, the vague-word table and the IR JSON schema as ir_schema.",
+            "",
+        ),
+        requirement_spec::<crate::requirements::tool::ProjectArgs>(
+            "get_requirement_schema",
+            "The requirement IR JSON schema alone (ir_schema) and the requirement tool names. Use it when the client hides compile_requirement's input schema.",
+            "",
+        ),
+        requirement_spec::<crate::requirements::tool::CompileArgs>(
+            "compile_requirement",
+            "Fully compile one requirement IR against the current builds and return its diagnostics, print and planned check count. Saves nothing and runs nothing.",
+            REQUIREMENTS_DRAFTING,
+        ),
+        requirement_spec::<crate::requirements::tool::SaveArgs>(
+            "save_requirement_draft",
+            "Compile one requirement IR and store it as a DRAFT for the user to review and approve. Needs expected_catalog from list_requirements. Runs nothing.",
+            REQUIREMENTS_DRAFTING,
+        ),
+        requirement_spec::<crate::requirements::tool::RunArgs>(
+            "run_requirement",
+            "Run one approved requirement and wait for its result.",
+            REQUIREMENTS_RUNNING,
+        ),
+        requirement_spec::<crate::requirements::tool::RunArgs>(
+            "start_requirement_run",
+            "Start running one approved requirement and return at once with the run; follow it with list_requirements. One run per project at a time.",
+            REQUIREMENTS_RUNNING,
+        ),
+        requirement_spec::<crate::requirements::tool::CancelArgs>(
+            "cancel_requirement_run",
+            "Cancel an active requirement run; the previous result is kept.",
+            "",
         ),
         spec::<crate::motion::CheckInterference>(
             "check_interference",
@@ -553,7 +601,9 @@ fn build_definitions() -> Vec<ToolSpec> {
             "get_motion" | "control_simulation" => Some(result_schema::<crate::motion::Snapshot>()),
             "set_joint_coordinate" => Some(result_schema::<crate::motion::CoordinateResult>()),
             "control_playback" => Some(result_schema::<crate::playback::Reply>()),
-            "control_requirements" => Some(result_schema::<crate::requirements::tool::Reply>()),
+            name if crate::requirements::tool::TOOL_NAMES.contains(&name) => {
+                Some(result_schema::<crate::requirements::tool::Reply>())
+            }
             "read_source" => Some(result_schema::<SourceReply>()),
             "find_symbol" => Some(result_schema::<SymbolReply>()),
             "search_source" => Some(result_schema::<SourceMatches>()),
@@ -1191,10 +1241,11 @@ impl Core {
                 let args: crate::dynamics::Control = parse(arguments)?;
                 Ok(json!(self.control_simulation(&context.actor, args).await?))
             }
-            "control_requirements" => {
-                // No approve command exists here: approval is user-only
-                // (`Core::approve_requirement`, a desktop command).
-                let args: crate::requirements::tool::Control = parse(arguments)?;
+            // No approve tool exists here: approval is user-only
+            // (`Core::approve_requirement`, a desktop command).
+            name if crate::requirements::tool::TOOL_NAMES.contains(&name) => {
+                let args = crate::requirements::tool::control_for(name, arguments)
+                    .expect("a requirement tool")?;
                 Ok(json!(
                     self.control_requirements(&context.actor, args).await?
                 ))

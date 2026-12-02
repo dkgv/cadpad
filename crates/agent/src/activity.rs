@@ -13,7 +13,14 @@ pub struct Described {
 /// Describe one tool call. Unknown tools and inputs keep the default label.
 pub fn describe(tool: &str, input: Option<&Value>) -> Described {
     match tool {
-        "control_requirements" => requirement(input),
+        "list_requirements"
+        | "get_requirement_library"
+        | "get_requirement_schema"
+        | "compile_requirement"
+        | "save_requirement_draft"
+        | "run_requirement"
+        | "start_requirement_run"
+        | "cancel_requirement_run" => requirement(tool, input),
         "read_source" => read_source(input),
         "update_source" => update_source(input),
         "inspect" => inspect(input),
@@ -21,25 +28,24 @@ pub fn describe(tool: &str, input: Option<&Value>) -> Described {
     }
 }
 
-fn requirement(input: Option<&Value>) -> Described {
-    let command = input.and_then(|input| input.get("command"));
-    let action = command
-        .and_then(|command| command.get("action"))
-        .and_then(Value::as_str);
-    let label = match action {
-        Some("list") => "Reading requirements",
-        Some("library") => "Reading the requirement library",
-        Some("schema") => "Reading the requirement schema",
-        Some("compile") => "Compiling a requirement",
-        Some("save") => "Saving a requirement draft",
-        Some("run" | "start_run") => "Running a requirement",
-        Some("cancel_run") => "Cancelling a requirement run",
-        _ => "Working on requirements",
+fn requirement(tool: &str, input: Option<&Value>) -> Described {
+    let label = match tool {
+        "list_requirements" => "Reading requirements",
+        "get_requirement_library" => "Reading the requirement library",
+        "get_requirement_schema" => "Reading the requirement schema",
+        "compile_requirement" => "Compiling a requirement",
+        "save_requirement_draft" => "Saving a requirement draft",
+        "run_requirement" | "start_requirement_run" => "Running a requirement",
+        _ => "Cancelling a requirement run",
     };
-    let detail = match action {
-        Some("compile" | "save") => command
-            .and_then(|command| command.get("ir"))
+    let detail = match tool {
+        "compile_requirement" | "save_requirement_draft" => input
+            .and_then(|input| input.get("ir"))
             .and_then(requirement_summary),
+        "run_requirement" | "start_requirement_run" => input
+            .and_then(|input| input.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         _ => None,
     };
     Described {
@@ -144,33 +150,29 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn requirement_actions_become_specific_labels() {
-        let compile = json!({
-            "command": {
-                "action": "compile",
-                "ir": {"name": "Frame attachment", "claims": [{}, {}]}
-            }
-        });
-        let described = describe("control_requirements", Some(&compile));
+    fn requirement_tools_get_specific_labels() {
+        let compile = json!({"ir": {"name": "Frame attachment", "claims": [{}, {}]}});
+        let described = describe("compile_requirement", Some(&compile));
         assert_eq!(described.label.as_deref(), Some("Compiling a requirement"));
         assert_eq!(
             described.detail.as_deref(),
             Some("Frame attachment · 2 claims")
         );
-
-        let list = json!({"command": {"action": "list"}});
         assert_eq!(
-            describe("control_requirements", Some(&list))
+            describe("list_requirements", Some(&json!({})))
                 .label
                 .as_deref(),
             Some("Reading requirements")
         );
+        let run = describe("start_requirement_run", Some(&json!({"id": "lid-clear"})));
+        assert_eq!(run.label.as_deref(), Some("Running a requirement"));
+        assert_eq!(run.detail.as_deref(), Some("lid-clear"));
     }
 
     #[test]
-    fn malformed_or_unknown_commands_keep_the_default() {
-        let described = describe("control_requirements", Some(&json!({})));
-        assert_eq!(described.label.as_deref(), Some("Working on requirements"));
+    fn malformed_requirement_input_keeps_the_label_without_detail() {
+        let described = describe("save_requirement_draft", Some(&json!({})));
+        assert_eq!(described.label.as_deref(), Some("Saving a requirement draft"));
         assert!(described.detail.is_none());
     }
 

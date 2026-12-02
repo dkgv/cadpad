@@ -64,9 +64,8 @@ async fn saved_tests_migrate_to_requirement_drafts_and_orphans_are_dropped() {
             &tools::ToolContext {
                 actor: "agent".into(),
             },
-            "control_requirements",
-            json!({"workspace_id": ws, "expected_catalog": null,
-                   "command": {"action": "list"}}),
+            "list_requirements",
+            json!({"workspace_id": ws}),
         )
         .await
     }
@@ -107,9 +106,8 @@ async fn saved_tests_migrate_to_requirement_drafts_and_orphans_are_dropped() {
             &tools::ToolContext {
                 actor: "agent".into(),
             },
-            "control_requirements",
-            json!({"workspace_id": opened.workspace_id, "expected_catalog": null,
-                   "command": {"action": "list"}}),
+            "list_requirements",
+            json!({"workspace_id": opened.workspace_id}),
         )
         .await
         .unwrap();
@@ -140,9 +138,8 @@ async fn orphan_only_catalogs_are_still_cleaned_up() {
             &tools::ToolContext {
                 actor: "agent".into(),
             },
-            "control_requirements",
-            json!({"workspace_id": ws, "expected_catalog": null,
-                   "command": {"action": "list"}}),
+            "list_requirements",
+            json!({"workspace_id": ws}),
         )
         .await
         .unwrap();
@@ -175,9 +172,8 @@ async fn corrupt_catalog_archive_fails_portable_open() {
         &tools::ToolContext {
             actor: "agent".into(),
         },
-        "control_requirements",
-        json!({"workspace_id": ws, "expected_catalog": null,
-               "command": {"action":"list"}}),
+        "list_requirements",
+        json!({"workspace_id": ws}),
     )
     .await
     .unwrap();

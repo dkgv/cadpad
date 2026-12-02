@@ -61,18 +61,18 @@ async fn requirement_catalog_reply_matches_the_advertised_agent_contract() {
             &tools::ToolContext {
                 actor: "test".into(),
             },
-            "control_requirements",
-            json!({"workspace_id":ws,"expected_catalog":null,"command":{"action":"list"}}),
+            "list_requirements",
+            json!({"workspace_id":ws}),
         )
         .await
         .unwrap();
     assert!(
-        validator("control_requirements").is_valid(&reply),
+        validator("list_requirements").is_valid(&reply),
         "{reply}"
     );
     let mut invalid = reply;
     invalid["requirements"] = json!("not a requirement list");
-    assert!(!validator("control_requirements").is_valid(&invalid));
+    assert!(!validator("list_requirements").is_valid(&invalid));
 }
 #[test]
 fn job_schemas_match_serialized_fields_and_reject_invalid_states_and_types() {

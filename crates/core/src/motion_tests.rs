@@ -574,7 +574,7 @@ impl Core {
                     kind: "requirements_changed".into(),
                     job: None,
                     actor: Some(actor.into()),
-                    tool: Some("control_requirements".into()),
+                    tool: Some("save_requirement_draft".into()),
                 });
             }
         }
@@ -719,7 +719,7 @@ impl Core {
                 kind: "requirements_changed".into(),
                 job: None,
                 actor: Some(actor.into()),
-                tool: Some("control_requirements".into()),
+                tool: Some("save_requirement_draft".into()),
             });
         }
         Ok(())

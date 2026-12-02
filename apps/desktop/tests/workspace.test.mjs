@@ -333,14 +333,14 @@ test('new requirement accepts free text and sends the user requirement to the ag
   const prompt=harness.calls.findLast(([name])=>name==='agent_start')[1].prompt;
   assert.match(prompt,/Create a requirement/);
   assert.match(prompt,/The cam must lift the follower at least 8 mm without losing contact\./);
-  assert.match(prompt,/control_requirements/);
+  assert.match(prompt,/compile_requirement/);
   assert.match(prompt,/Never invent numbers/);
   assert.match(prompt,/Do not run it and do not approve it/);
   // The chat shows only what the user wrote; the instructions stay out of view.
   assert.equal(harness.calls.findLast(([name])=>name==='agent_start')[1].display,'The cam must lift the follower at least 8 mm without losing contact.');
   assert.equal(harness.calls.findLast(([name])=>name==='agent_start')[1].origin,'requirement');
   const shown=[...document.querySelectorAll('.chat-message.user p')].map(node=>node.textContent).join('\n');
-  assert.doesNotMatch(shown,/control_requirements/);
+  assert.doesNotMatch(shown,/compile_requirement/);
   assert.equal(harness.calls.some(([name,args])=>name==='requirements'&&args.request?.command?.action==='start_run'),false);
 });
 test('new requirement for a standalone file model omits $file from target and mentions',async()=>{
