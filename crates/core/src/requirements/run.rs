@@ -15,14 +15,13 @@
 //! ```text
 //! { format: "requirements-run-v1",
 //!   status, reasons[], show_previous, changed_since_approval[],   // StatusReport
-//!   ran, stale, queued,               // evaluated now / waiting for an on-demand run / queued
+//!   ran, queued,                      // evaluated now / queued
 //!   plan_hash, result_hash,           // of the plan that ran, of body (null when not run)
 //!   body,                             // ResultBody of the latest evaluation (maybe previous)
 //!   findings[],                       // labelled new / still_failing / resolved
 //!   timings, warnings[],              // RunTimings, W_SLOW diagnostics
 //!   relink, diff,                     // RelinkReport and its plain text
 //!   subjects { "entry#builder": fingerprint },
-//!   estimate_s, auto_run_budget_s,    // cost estimate when auto-run was considered
 //!   completed_at_ms, finished_at }   // finished_at: ISO 8601 UTC
 //!
 //! `relink.changes[]` carry `text` (the human-readable message) next to `message`.
@@ -30,7 +29,7 @@
 use super::bind::model_key;
 use super::compile::{Compiled, compile};
 use super::diagnostics::Diagnostic;
-use super::dispatch::{LiveSnapshot, ModelView, execute_compiled_chunk, pool_cap};
+use super::dispatch::{LiveSnapshot, ModelView, execute_compiled_chunk};
 use super::evaluate::{EvalResult, ResultBody, evaluate};
 use super::ir::{Arg, AxisRef, ModelRef, PartName, Requirement};
 use super::library::{Accuracy, library};
@@ -45,7 +44,7 @@ use super::status::RequirementStatus;
 use super::storage::{Approved, RequirementEntry};
 use super::worker_plan::{
     ChunkOptions, ChunkRequest, EvalError, JobOutcome, MeasStatus, PlanExecutor, RawChunk,
-    RawResults, build_requests, parse_chunk_response, run_plan,
+    RawResults, parse_chunk_response, run_plan,
 };
 use crate::motion_test_runs::{self as queue, Lease, State, Status};
 use crate::motion_tests::{Saved, SimulationState, fingerprint};
@@ -60,16 +59,7 @@ use std::{
 use tokio::sync::{Mutex, oneshot, watch};
 
 pub const RUN_FORMAT: &str = "requirements-run-v1";
-/// Seconds one uncached `param` rebuild costs (spec §6.4, phase 0).
-pub const REBUILD_S: f64 = 9.0;
-/// Seconds one uncached pair job costs on one process.
-pub const PAIR_JOB_S: f64 = 0.15;
-/// Fixed overhead of a run in the estimate.
-pub const BASE_S: f64 = 1.0;
-/// Longest an auto-run waits for a busy project before leaving the rest for
-/// an on-demand run.
-const AUTO_RUN_PATIENCE_S: u64 = 120;
-pub(crate) type AutoRunQueue = std::sync::Mutex<
+pub(crate) type StatusRefreshQueue = std::sync::Mutex<
     std::collections::HashMap<String, std::collections::VecDeque<(String, String)>>,
 >;
 pub(crate) type ModelViewCache =
@@ -443,79 +433,7 @@ pub fn prepare(
     out
 }
 
-// ------------------------------------------------------------------ estimating
-
-/// Evaluator processes per chunk that a run with these options would use.
-pub fn pool_size(core: &Core, workers: Option<usize>) -> usize {
-    let cap = pool_cap(&core.config).map(|c| c as usize);
-    let default = std::thread::available_parallelism()
-        .map_or(2, usize::from)
-        .saturating_sub(1)
-        .clamp(1, 4);
-    let wanted = workers.or(cap).unwrap_or(default);
-    cap.map_or(wanted, |c| wanted.min(c))
-}
-
-/// Distinct parameter rebuilds the run needs: one per distinct parameter set
-/// that differs from the current build's values, per model (spec §6.4).
-pub fn param_rebuilds(p: &Prepared, run: &RunPlan) -> usize {
-    let Ok(requests) = build_requests(&run.plan, &run.manifest, &ChunkOptions::default()) else {
-        return 0;
-    };
-    let mut sets: BTreeSet<(String, String)> = BTreeSet::new();
-    for r in &requests {
-        let built = p
-            .snapshot
-            .models
-            .iter()
-            .find(|m| model_key(&m.model) == r.model)
-            .and_then(|m| m.built.as_ref());
-        for state in r.params["states"].as_array().into_iter().flatten() {
-            let Some(params) = state["params"].as_object().filter(|o| !o.is_empty()) else {
-                continue;
-            };
-            let at_rest = params.iter().all(|(name, v)| {
-                built
-                    .and_then(|b| b.param(name))
-                    .is_some_and(|b| v.as_f64() == Some(b.value.value))
-            });
-            if !at_rest {
-                sets.insert((r.model.clone(), Value::Object(params.clone()).to_string()));
-            }
-        }
-    }
-    sets.len()
-}
-
-/// Estimated cost in seconds (spec §6.4): about 9 s per uncached rebuild plus
-/// about 0.15 s per uncached pair job over the pool, plus a second. A run on
-/// the same plan and builds as the previous one is fully cached.
-pub fn estimate_cost_s(p: &Prepared, previous: Option<&Value>, pool: usize) -> Option<f64> {
-    let run = p.run.as_ref()?;
-    let plan_hash = run.plan.content_hash();
-    let warm = previous.is_some_and(|v| {
-        v["ran"] == true && v["plan_hash"] == json!(plan_hash) && v["subjects"] == json!(p.subjects)
-    });
-    if warm {
-        return Some(BASE_S);
-    }
-    let jobs = run.plan.job_count() as f64;
-    Some(
-        param_rebuilds(p, run) as f64 * REBUILD_S + jobs * PAIR_JOB_S / pool.max(1) as f64 + BASE_S,
-    )
-}
-
 // ------------------------------------------------------------------ assembling
-
-/// How a stored result was produced when no evaluation ran.
-#[derive(Clone, Debug, Default)]
-pub struct Marks {
-    /// Waiting for an on-demand run: `(estimate, budget)` in seconds.
-    pub stale: Option<(f64, f64)>,
-    pub estimate_s: Option<f64>,
-    /// Proxy simulation has no supported automatic runtime estimate.
-    pub on_demand: bool,
-}
 
 fn previous_body(previous: Option<&Value>) -> Option<ResultBody> {
     previous.and_then(|v| serde_json::from_value(v.get("body")?.clone()).ok())
@@ -964,7 +882,6 @@ pub fn assemble(
     p: &Prepared,
     eval: Option<&EvalResult>,
     previous: Option<&Value>,
-    marks: &Marks,
 ) -> Value {
     let prev_body = previous_body(previous);
     let body: Option<&ResultBody> = eval.map(|e| &e.body).or(prev_body.as_ref());
@@ -988,30 +905,6 @@ pub fn assemble(
         report.reasons.clear();
         report.show_previous = false;
     }
-    if let Some((estimate, budget)) = marks.stale
-        && !matches!(
-            report.status,
-            RequirementStatus::NeedsReview | RequirementStatus::Error
-        )
-    {
-        report.status = RequirementStatus::Pending;
-        report.reasons = vec![format!(
-            "estimated {estimate:.0} s, over the {budget:.0} s auto-run budget; run it on demand"
-        )];
-        report.show_previous = body.is_some();
-    }
-    if marks.on_demand
-        && !matches!(
-            report.status,
-            RequirementStatus::NeedsReview | RequirementStatus::Error
-        )
-    {
-        report.status = RequirementStatus::Pending;
-        report.reasons = vec![
-            "proxy simulation runs on demand until a measured cost estimate is supported".into(),
-        ];
-        report.show_previous = body.is_some();
-    }
     report.reasons.extend(p.notes.iter().cloned());
     let previous_field = |key: &str| previous.and_then(|v| v.get(key).cloned());
     let findings = match eval {
@@ -1033,7 +926,6 @@ pub fn assemble(
         "show_previous": report.show_previous,
         "changed_since_approval": report.changed_since_approval,
         "ran": eval.is_some(),
-        "stale": marks.stale.is_some(),
         "queued": false,
         "plan_hash": if eval.is_some() { json!(plan_hash) } else { previous_field("plan_hash").unwrap_or(Value::Null) },
         "result_hash": body.map(ResultBody::hash),
@@ -1044,8 +936,6 @@ pub fn assemble(
         "relink": relink_json(p.relink.as_ref()),
         "diff": p.relink.as_ref().map(RelinkReport::diff_text),
         "subjects": p.subjects,
-        "estimate_s": marks.estimate_s,
-        "auto_run_budget_s": marks.stale.map(|(_, b)| b),
         "completed_at_ms": finished,
         "finished_at": iso(finished),
     })
@@ -1062,28 +952,16 @@ pub struct RunOutcome {
     pub eval: Option<EvalResult>,
 }
 
-/// What [`Core::auto_run_requirements`] did.
+/// What [`Core::refresh_requirement_statuses`] did. Nothing is evaluated:
+/// requirements run only when someone asks for a run.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
-pub struct AutoRunReport {
-    pub budget_s: u32,
-    /// Re-run now, within budget.
-    pub ran: Vec<String>,
-    /// Over budget: marked pending, run on demand.
-    pub stale: Vec<StaleRequirement>,
-    /// Simulation requirements wait for an explicit run until a measured
-    /// simulation cost estimator is available.
-    #[serde(default)]
-    pub on_demand: Vec<String>,
+pub struct StatusRefreshReport {
+    /// Stored with a fresh status (pending, or the still-current verdict).
+    pub refreshed: Vec<String>,
     /// Could not evaluate (needs review, error); that status was stored.
     pub blocked: Vec<String>,
-    /// Failed, was cancelled or timed out; the previous result was kept.
+    /// Could not be prepared or stored; the previous result was kept.
     pub failed: Vec<FailedRequirement>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-pub struct StaleRequirement {
-    pub id: String,
-    pub estimate_s: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -1363,7 +1241,6 @@ impl Core {
             opts,
             cancel,
             lease,
-            Marks::default(),
         )
         .await
     }
@@ -1377,7 +1254,6 @@ impl Core {
         opts: &RunOptions,
         cancel: watch::Receiver<bool>,
         lease: Option<Lease>,
-        marks: Marks,
     ) -> Result<RunOutcome> {
         if *cancel.borrow() {
             return Err(Error::domain("CANCELLED", "Requirement run cancelled"));
@@ -1403,7 +1279,7 @@ impl Core {
             prepared.bind_failed = true;
             prepared.notes.push(error.to_string());
         }
-        let make = |previous: Option<&Value>| assemble(&prepared, eval.as_ref(), previous, &marks);
+        let make = |previous: Option<&Value>| assemble(&prepared, eval.as_ref(), previous);
         let result = if opts.store {
             self.store_requirement_result(actor, workspace, &prepared, &cancel, make)
                 .await?
@@ -1415,7 +1291,7 @@ impl Core {
     }
 
     /// Evaluate an approved requirement without the run queue and wait for the
-    /// result. Embedders and tests use this; the agent tool goes through
+    /// result. Embedders and tests use this; the agent tools go through
     /// [`Core::control_requirements`].
     pub async fn evaluate_requirement(
         &self,
@@ -1437,7 +1313,7 @@ impl Core {
                 kind: "requirement_run_changed".into(),
                 job: None,
                 actor: Some(actor.into()),
-                tool: Some("control_requirements".into()),
+                tool: Some("run_requirement".into()),
             });
         }
     }
@@ -1546,9 +1422,11 @@ impl Core {
         Ok(self.requirement_run_status(&owner))
     }
 
-    /// Coalesce rebuilds of the same view while another build is being checked.
-    /// Private builds for snapshots and replay never enter this queue.
-    pub(crate) fn schedule_requirement_auto_run(
+    /// After a build, refresh the stored status of the affected requirements
+    /// in the background, coalescing rebuilds of the same view. Never runs a
+    /// requirement. Private builds for snapshots and replay never enter this
+    /// queue.
+    pub(crate) fn schedule_requirement_status_refresh(
         &self,
         owner: &str,
         workspace: &str,
@@ -1556,7 +1434,7 @@ impl Core {
     ) {
         {
             use std::collections::hash_map::Entry;
-            let mut pending = self.requirement_auto_runs.lock().unwrap();
+            let mut pending = self.requirement_status_refreshes.lock().unwrap();
             match pending.entry(owner.to_owned()) {
                 Entry::Occupied(mut entry) => {
                     let queue = entry.get_mut();
@@ -1574,7 +1452,7 @@ impl Core {
         tokio::spawn(async move {
             loop {
                 let next = {
-                    let mut pending = core.requirement_auto_runs.lock().unwrap();
+                    let mut pending = core.requirement_status_refreshes.lock().unwrap();
                     let next = pending.get_mut(&owner).and_then(|queue| queue.pop_front());
                     if next.is_none() {
                         pending.remove(&owner);
@@ -1590,31 +1468,29 @@ impl Core {
                     .ok()
                     .and_then(|all| all.get(&workspace).map(|ws| ws.stored.current.clone()));
                 if current.as_deref() == Some(&revision) {
-                    let _ = core.auto_run_requirements("local-user", &workspace).await;
+                    let _ = core
+                        .refresh_requirement_statuses("local-user", &workspace)
+                        .await;
                 }
             }
         });
     }
 
-    /// Backend of the background auto-run (spec §6.4, P1.82). Every affected approved requirement whose
-    /// estimated cost is within `auto_run_budget_secs` is re-run (one at a time,
-    /// through the run queue); the others are marked pending and keep their
-    /// previous result for an on-demand run. Requirements that cannot run
-    /// (needs review, error) get that status stored. Emits
-    /// `requirement_run_changed` and `requirements_changed` so the UI refreshes.
-    pub async fn auto_run_requirements(
+    /// Re-derive and store the status of every affected approved requirement
+    /// against the current build, without evaluating anything: a requirement
+    /// whose plan changed becomes pending (showing its previous result) until
+    /// someone runs it; one that cannot run stores needs review or error; one
+    /// whose plan is unchanged keeps its verdict. Emits `requirements_changed`
+    /// so the UI refreshes.
+    pub async fn refresh_requirement_statuses(
         &self,
         actor: &str,
         workspace_id: &str,
-    ) -> Result<AutoRunReport> {
+    ) -> Result<StatusRefreshReport> {
         self.ensure_actor_active(actor)?;
         let _memory = self.pin_workspace(workspace_id).await?;
-        let (owner, catalog) = self.requirement_catalog(actor, workspace_id).await?;
-        let settings = super::storage::settings_in(&catalog);
-        let mut report = AutoRunReport {
-            budget_s: settings.auto_run_budget_secs,
-            ..Default::default()
-        };
+        let (_owner, catalog) = self.requirement_catalog(actor, workspace_id).await?;
+        let mut report = StatusRefreshReport::default();
         let model = self.requirement_view_model(workspace_id).await?;
         let ids: Vec<String> = catalog
             .iter()
@@ -1632,143 +1508,29 @@ impl Core {
             .collect();
         let (_idle, idle_cancel) = watch::channel(false);
         for id in ids {
-            let (_, prepared, previous) = match self
+            let prepared = match self
                 .prepare_requirement(actor, workspace_id, &id, &idle_cancel)
                 .await
             {
-                Ok(p) => p,
+                Ok((_, prepared, _)) => prepared,
                 Err(error) => {
                     report.failed.push(failure(&id, &error));
                     continue;
                 }
             };
-            let budget = f64::from(prepared.settings.auto_run_budget_secs);
-            report.budget_s = prepared.settings.auto_run_budget_secs;
-            let has_simulation = prepared.run.as_ref().is_some_and(|run| {
-                run.manifest.states.values().flatten().any(|state| {
-                    state
-                        .values
-                        .iter()
-                        .any(|value| matches!(value, super::states::StateValue::Simulate { .. }))
+            let runnable = prepared.run.is_some();
+            let stored = self
+                .store_requirement_result(actor, workspace_id, &prepared, &idle_cancel, |p| {
+                    assemble(&prepared, None, p)
                 })
-            });
-            if has_simulation {
-                let marks = Marks {
-                    on_demand: true,
-                    ..Default::default()
-                };
-                let stored = self
-                    .store_requirement_result(actor, workspace_id, &prepared, &idle_cancel, |p| {
-                        assemble(&prepared, None, p, &marks)
-                    })
-                    .await;
-                match stored {
-                    Ok(_) => report.on_demand.push(id),
-                    Err(error) => report.failed.push(failure(&id, &error)),
-                }
-                continue;
-            }
-            let pool = pool_size(self, None);
-            let Some(estimate) = estimate_cost_s(&prepared, previous.as_ref(), pool) else {
-                // Cannot evaluate: store needs_review / error without a run.
-                let stored = self
-                    .store_requirement_result(actor, workspace_id, &prepared, &idle_cancel, |p| {
-                        assemble(&prepared, None, p, &Marks::default())
-                    })
-                    .await;
-                match stored {
-                    Ok(_) => report.blocked.push(id),
-                    Err(error) => report.failed.push(failure(&id, &error)),
-                }
-                continue;
-            };
-            if estimate > budget {
-                let marks = Marks {
-                    stale: Some((estimate, budget)),
-                    estimate_s: Some(estimate),
-                    ..Default::default()
-                };
-                let stored = self
-                    .store_requirement_result(actor, workspace_id, &prepared, &idle_cancel, |p| {
-                        assemble(&prepared, None, p, &marks)
-                    })
-                    .await;
-                match stored {
-                    Ok(_) => report.stale.push(StaleRequirement {
-                        id,
-                        estimate_s: estimate,
-                    }),
-                    Err(error) => report.failed.push(failure(&id, &error)),
-                }
-                continue;
-            }
-            // Queue state is transient. Preserve the previous result until
-            // the admitted run finishes and commits a replacement.
-            let marks = Marks {
-                estimate_s: Some(estimate),
-                ..Default::default()
-            };
-            match self
-                .auto_run_one(actor, &owner, workspace_id, prepared.clone(), marks)
-                .await
-            {
-                Ok(()) => report.ran.push(id),
+                .await;
+            match stored {
+                Ok(_) if runnable => report.refreshed.push(id),
+                Ok(_) => report.blocked.push(id),
                 Err(error) => report.failed.push(failure(&id, &error)),
             }
         }
         Ok(report)
-    }
-
-    async fn auto_run_one(
-        &self,
-        actor: &str,
-        owner: &str,
-        workspace: &str,
-        prepared: Prepared,
-        marks: Marks,
-    ) -> Result<()> {
-        let started = tokio::time::Instant::now();
-        loop {
-            let id = prepared.id.clone();
-            let workspace_owned = workspace.to_owned();
-            let actor_owned = actor.to_owned();
-            let attempt = self
-                .spawn_requirement_run(actor, owner, workspace, &id, {
-                    let prepared = prepared.clone();
-                    let marks = marks.clone();
-                    move |core, cancel, lease| async move {
-                        let outcome = core
-                            .finish_requirement(
-                                &actor_owned,
-                                &workspace_owned,
-                                prepared,
-                                &RunOptions::default(),
-                                cancel,
-                                Some(lease),
-                                marks,
-                            )
-                            .await?;
-                        Ok(outcome.result)
-                    }
-                })
-                .await;
-            match attempt {
-                Ok((lease, receive)) => {
-                    let _cancel = queue::CancelOnDrop(lease);
-                    return receive
-                        .await
-                        .map_err(|_| invalid("Requirement run task ended unexpectedly"))?
-                        .map(|_| ());
-                }
-                Err(error)
-                    if error.code() == "RESOURCE_LIMIT"
-                        && started.elapsed().as_secs() < AUTO_RUN_PATIENCE_S =>
-                {
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                }
-                Err(error) => return Err(error),
-            }
-        }
     }
 }
 

@@ -130,7 +130,7 @@ pub fn compute_status(i: &StatusInputs) -> StatusReport {
             changed_since_approval: changed,
             ..mk(
                 RequirementStatus::Pending,
-                vec!["not run on this plan yet".into()],
+                vec!["This requirement still needs to be checked.".into()],
             )
         },
     }

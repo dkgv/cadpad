@@ -1,7 +1,7 @@
 //! End-to-end requirement runs on real fixture projects (`fixtures/requirements/`):
 //! compile, approve (the user-only core API), run on the Python worker, and
 //! check status and margins; relink behaviour when sources change between
-//! runs; the run queue; the auto-run policy; determinism across pool sizes.
+//! runs; the run queue; post-build status refresh (never a run); determinism across pool sizes.
 //!
 //! Needs the project virtualenv (`.venv`). Run with
 //! `cargo test -p cadpad-core --test integration requirements_runs::`.
@@ -1058,7 +1058,7 @@ async fn agents_cannot_run_what_the_user_has_not_approved() {
     assert_eq!(err.code(), "REQUIREMENT_NOT_APPROVED");
 }
 
-// ----------------------------------------------------------------- auto-run
+// ------------------------------------------------- post-build status refresh
 
 #[tokio::test]
 async fn rebuilt_private_views_are_replaced_without_appearing_in_recents() {
@@ -1103,11 +1103,11 @@ async fn rebuilt_private_views_are_replaced_without_appearing_in_recents() {
 }
 
 #[tokio::test]
-async fn successful_model_build_checks_the_new_revision_before_save() {
+async fn model_builds_refresh_status_but_never_run_requirements() {
     let p = open("bracket").await;
     let id = p.approve(E5).await;
     let parent = p.core.get_project(&p.workspace).await.unwrap();
-    let (view, _) = p
+    let (view, opened) = p
         .core
         .open_project_model(
             &p.workspace,
@@ -1118,9 +1118,17 @@ async fn successful_model_build_checks_the_new_revision_before_save() {
         )
         .await
         .unwrap();
-    let first = wait_for_state(&p, &id, &["completed", "failed"]).await;
-    assert_eq!(first["state"], "completed", "{first}");
-    assert_eq!(entry(&p.list().await, &id)["status"], "met");
+    let opened = p.wait_for_job(&view, &opened.id).await;
+    assert_eq!(opened.state, JobState::Succeeded, "{}", opened.diagnostics);
+    // Give the background refresh time to act: it must not start a run.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let requirement = entry(&p.list().await, &id);
+    assert!(requirement["run"].is_null(), "{requirement}");
+    assert_eq!(requirement["status"], "pending", "{requirement}");
+
+    // Only an explicit run evaluates.
+    let first = p.run(&id).await;
+    assert_eq!(first["status"], "met", "{first}");
 
     let model = p.core.get_project(&view).await.unwrap();
     let revision = model["revision"].as_str().unwrap();
@@ -1141,29 +1149,24 @@ async fn successful_model_build_checks_the_new_revision_before_save() {
         .build(&view, revision, &draft.id, "user")
         .await
         .unwrap();
+    let job = p.wait_for_job(&view, &job.id).await;
+    assert_eq!(job.state, JobState::Succeeded, "{}", job.diagnostics);
+    // The new geometry makes the verdict previous; nothing re-runs it.
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
-            let job = p.core.get_job(&view, &job.id).await.unwrap();
-            assert!(
-                !matches!(
-                    job.state,
-                    cadpad_core::JobState::Cancelled | cadpad_core::JobState::Failed
-                ),
-                "{:?}",
-                job.diagnostics
-            );
             let requirement = entry(&p.list().await, &id);
-            if requirement["status"] == "not_met" {
-                assert_eq!(job.state, cadpad_core::JobState::Succeeded);
-                assert_eq!(requirement["last_result"]["ran"], true);
-                assert_ne!(requirement["run"]["id"], first["id"]);
+            assert!(requirement["run"]["state"] != "running", "{requirement}");
+            if requirement["status"] == "pending" {
+                assert_eq!(requirement["last_result"]["ran"], false);
+                assert_eq!(requirement["last_result"]["show_previous"], true);
+                assert_eq!(requirement["last_result"]["body"]["status"], "met");
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         }
     })
     .await
-    .expect("auto-run did not report the widened bracket");
+    .expect("the build did not mark the requirement pending");
     assert_eq!(
         std::fs::read_to_string(p.root.join("bracket.py")).unwrap(),
         source
@@ -1217,44 +1220,28 @@ async fn model_builds_record_whether_an_edit_was_naming_or_metadata_only() {
 }
 
 #[tokio::test]
-async fn auto_run_reruns_cheap_requirements_and_leaves_dear_ones_pending() {
+async fn status_refresh_never_runs_requirements() {
     let p = open("turntable").await;
-    let cheap = p.approve(&r1_step("cheap", 45.0)).await;
-    let dear = p.approve(&r1_step("dear", 1.0)).await;
+    let first = p.approve(&r1_step("first", 45.0)).await;
+    let second = p.approve(&r1_step("second", 1.0)).await;
     let mut events = p.core.subscribe_activity();
     let report = p
         .core
-        .auto_run_requirements("user", &p.workspace)
+        .refresh_requirement_statuses("user", &p.workspace)
         .await
         .unwrap();
-    assert_eq!(report.budget_s, 10);
-    assert_eq!(report.ran, std::slice::from_ref(&cheap));
-    assert_eq!(report.stale.len(), 1);
-    assert_eq!(report.stale[0].id, dear);
-    assert!(report.stale[0].estimate_s > 10.0);
+    assert_eq!(report.refreshed, [first.clone(), second.clone()]);
     assert!(
         report.failed.is_empty() && report.blocked.is_empty(),
         "{report:?}"
     );
-
     let listed = p.list().await;
-    let cheap_result = &entry(&listed, &cheap)["last_result"];
-    assert_eq!(cheap_result["status"], "met");
-    assert_eq!(cheap_result["ran"], true);
-    assert_eq!(cheap_result["queued"], false);
-    assert!(cheap_result["estimate_s"].as_f64().unwrap() <= 10.0);
-    let dear_entry = entry(&listed, &dear);
-    assert_eq!(dear_entry["status"], "pending");
-    let dear_result = &dear_entry["last_result"];
-    assert_eq!(dear_result["stale"], true);
-    assert_eq!(dear_result["ran"], false);
-    assert!(dear_result["body"].is_null());
-    assert!(
-        dear_result["reasons"][0]
-            .as_str()
-            .unwrap()
-            .contains("auto-run budget")
-    );
+    for id in [&first, &second] {
+        let entry = entry(&listed, id);
+        assert_eq!(entry["status"], "pending", "{entry}");
+        assert_eq!(entry["last_result"]["ran"], false, "{entry}");
+        assert!(entry["last_result"]["body"].is_null(), "{entry}");
+    }
     let mut kinds = Vec::new();
     while let Ok(event) = events.try_recv() {
         kinds.push(event.kind);
@@ -1264,48 +1251,43 @@ async fn auto_run_reruns_cheap_requirements_and_leaves_dear_ones_pending() {
         "{kinds:?}"
     );
     assert!(
-        kinds.iter().any(|k| k == "requirement_run_changed"),
+        !kinds.iter().any(|k| k == "requirement_run_changed"),
         "{kinds:?}"
     );
 
-    // On demand: the dear one runs, and the verdict replaces "pending".
-    let result = p.run(&dear).await;
+    // Only an explicit run evaluates; a refresh with nothing changed keeps
+    // the verdict.
+    let result = p.run(&first).await;
     assert_eq!(result["status"], "met");
-    assert_eq!(result["body"]["primitives"][0]["states"], 361);
+    p.core
+        .refresh_requirement_statuses("user", &p.workspace)
+        .await
+        .unwrap();
+    let listed = p.list().await;
+    assert_eq!(entry(&listed, &first)["status"], "met");
+    assert_eq!(entry(&listed, &second)["status"], "pending");
 
-    // A geometry change makes the dear one pending again, showing the
-    // previous verdict; the cheap one re-runs. Nothing is lost.
+    // A geometry change makes it pending again, showing the previous
+    // verdict, without re-running it.
     p.edit(
         "machine.py",
         "circle(50).extrude(6)",
         "circle(52).extrude(6)",
     );
-    let report = p
-        .core
-        .auto_run_requirements("user", &p.workspace)
+    p.core
+        .refresh_requirement_statuses("user", &p.workspace)
         .await
         .unwrap();
-    assert_eq!(report.ran, std::slice::from_ref(&cheap));
-    assert_eq!(report.stale[0].id, dear);
     let listed = p.list().await;
-    let dear_entry = entry(&listed, &dear);
-    assert_eq!(dear_entry["status"], "pending");
-    assert_eq!(dear_entry["last_result"]["show_previous"], true);
-    assert_eq!(dear_entry["last_result"]["body"]["status"], "met");
-
-    // Nothing changed since: a repeat of the cheap one is fully cached.
-    let report = p
-        .core
-        .auto_run_requirements("user", &p.workspace)
-        .await
-        .unwrap();
-    assert!(report.ran.contains(&cheap));
-    let listed = p.list().await;
-    assert_eq!(entry(&listed, &cheap)["last_result"]["estimate_s"], 1.0);
+    let first_entry = entry(&listed, &first);
+    assert_eq!(first_entry["status"], "pending", "{first_entry}");
+    assert_eq!(first_entry["last_result"]["ran"], false);
+    assert_eq!(first_entry["last_result"]["show_previous"], true);
+    assert_eq!(first_entry["last_result"]["body"]["status"], "met");
 }
 
 #[tokio::test]
-async fn auto_run_stores_needs_review_without_running() {
+async fn status_refresh_stores_needs_review_without_running() {
     let p = open("turntable").await;
     let id = p.approve(&r1_step("cheap", 45.0)).await;
     p.edit(
@@ -1315,11 +1297,11 @@ async fn auto_run_stores_needs_review_without_running() {
     );
     let report = p
         .core
-        .auto_run_requirements("user", &p.workspace)
+        .refresh_requirement_statuses("user", &p.workspace)
         .await
         .unwrap();
     assert_eq!(report.blocked, std::slice::from_ref(&id));
-    assert!(report.ran.is_empty());
+    assert!(report.refreshed.is_empty());
     let listed = p.list().await;
     assert_eq!(listed["requirements"][0]["status"], "needs_review");
 }

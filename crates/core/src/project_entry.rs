@@ -912,7 +912,7 @@ impl Core {
         if let Some(job) = completed {
             self.job_activity(&workspace_id, &job);
             if check_requirements && let Some(revision) = &job.resulting_revision {
-                self.schedule_requirement_auto_run(workspace, &workspace_id, revision);
+                self.schedule_requirement_status_refresh(workspace, &workspace_id, revision);
             }
             return Ok((workspace_id, job));
         }

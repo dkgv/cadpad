@@ -77,7 +77,7 @@ pub enum DiagnosticCode {
     /// Parts placed by raw transforms with no seated/contact claim.
     #[serde(rename = "W_PLACEMENT_UNVERIFIED")]
     WPlacementUnverified,
-    /// Over the auto-run time budget.
+    /// Over the run time budget.
     #[serde(rename = "W_SLOW")]
     WSlow,
     /// An allowance matches no pair at any state.

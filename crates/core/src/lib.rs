@@ -273,7 +273,7 @@ pub struct Core {
     native_admission_gate: Arc<Mutex<()>>,
     motion_test_runs: Arc<motion_test_runs::Runs>,
     requirement_runs: Arc<motion_test_runs::Runs>,
-    requirement_auto_runs: Arc<requirements::run::AutoRunQueue>,
+    requirement_status_refreshes: Arc<requirements::run::StatusRefreshQueue>,
     /// Built model views per project for requirement runs, reused while current.
     requirement_views: Arc<requirements::run::ModelViewCache>,
 }
@@ -408,7 +408,7 @@ impl Core {
             native_admission_gate: Arc::new(Mutex::new(())),
             motion_test_runs: Arc::new(motion_test_runs::Runs::default()),
             requirement_views: Arc::default(),
-            requirement_auto_runs: Arc::default(),
+            requirement_status_refreshes: Arc::default(),
             requirement_runs: Arc::new(motion_test_runs::Runs::new(
                 motion_test_runs::Kind::REQUIREMENT,
             )),
@@ -1247,7 +1247,7 @@ impl Core {
         drop(slot);
         self.worker_cache.schedule();
         if let Some(revision) = built_revision {
-            self.schedule_requirement_auto_run(
+            self.schedule_requirement_status_refresh(
                 owner.as_deref().unwrap_or(workspace_id),
                 workspace_id,
                 &revision,

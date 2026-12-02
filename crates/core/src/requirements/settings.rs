@@ -30,8 +30,8 @@ pub mod defaults {
     pub const OVERLAP_TOLERANCE_MM3: f64 = 1e-3;
     /// Most states one claim may expand to.
     pub const MAX_STATES: u32 = 512;
-    /// Requirements estimated to cost more than this run on demand, not
-    /// automatically after a build (spec §6.4).
+    /// A run that takes longer than this gets a `W_SLOW` warning.
+    /// Requirements never run automatically, whatever their cost.
     pub const AUTO_RUN_BUDGET_SECS: u32 = 10;
     /// Per-pair time limit; a pair over it makes its claim inconclusive.
     pub const PAIR_TIME_LIMIT_SECS: u32 = 20;
@@ -44,7 +44,8 @@ pub struct ProjectSettings {
     pub overlap_tolerance: Quantity,
     /// Most states per claim (`E_TYPE_STATES` above this).
     pub max_states: u32,
-    /// Auto-run time budget in seconds.
+    /// Run time budget in seconds; a slower run gets a `W_SLOW` warning.
+    /// (The name is kept for stored projects; nothing runs automatically.)
     pub auto_run_budget_secs: u32,
     /// Per-pair time limit in seconds.
     pub pair_time_limit_secs: u32,
@@ -87,7 +88,7 @@ impl ProjectSettings {
             out.push(Diagnostic::new(
                 DiagnosticCode::ETypeRange,
                 "time_budget",
-                "auto-run budget must be 0–120 seconds and pair time limit must be 1–120 seconds",
+                "run time budget must be 0–120 seconds and pair time limit must be 1–120 seconds",
             ));
         }
         out
