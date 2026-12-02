@@ -1,6 +1,7 @@
 import React,{useEffect,useState} from 'react';
 import {SearchableModelSelect,type ModelOption} from './model-select';
 import {Icon,type IconName} from './ui';
+import {LENGTH_UNIT_LABEL,setLengthUnit,useLengthUnit,type LengthUnit} from './units';
 
 export type CliDetection={backend:string;installed:boolean;authenticated:boolean;path?:string;detail:string};
 export type AgentSettings={provider:string;backend?:string;model:string;configured:boolean;credential_storage:string;cli?:CliDetection[];bridge_available?:boolean};
@@ -18,13 +19,13 @@ const providers:[string,string][]=[
   ['openrouter_api','OpenRouter API key'],
 ];
 
-type SettingsTab='agent'|'cloud'|'storage'|'external';
+type SettingsTab='agent'|'units'|'cloud'|'storage';
 
 const settingsTabs:{id:SettingsTab;label:string;icon:IconName}[]=[
   {id:'agent',label:'Agent',icon:'sliders'},
+  {id:'units',label:'Units',icon:'measure'},
   {id:'cloud',label:'Cloud',icon:'sparkles'},
   {id:'storage',label:'Storage',icon:'folder'},
-  {id:'external',label:'External agents',icon:'chat'},
 ];
 
 function StatusChip({tone,children}:{tone:'ok'|'warn'|'bad'|'neutral';children:React.ReactNode}){
@@ -80,6 +81,7 @@ export function SettingsDialog({
   const [copied,setCopied]=useState(false);
   const [customModel,setCustomModel]=useState(false);
   const [tab,setTab]=useState<SettingsTab>('agent');
+  const lengthUnit=useLengthUnit();
   const cli=providerSettings?.cli?.find(item=>item.backend===agentBackend);
   const api=agentBackend==='anthropic_api'||agentBackend==='openrouter_api';
   const apiLabel=agentBackend==='openrouter_api'?'OpenRouter':'Anthropic';
@@ -91,7 +93,7 @@ export function SettingsDialog({
   useEffect(()=>{setCustomModel(false);},[agentBackend]);
   // Each opening starts on the primary tab; leaving the dialog releases the live MCP session feed.
   useEffect(()=>{if(!open)setTab('agent');},[open]);
-  useEffect(()=>{onExternalOpen(open&&tab==='external');},[open,tab,onExternalOpen]);
+  useEffect(()=>{onExternalOpen(open&&tab==='agent');},[open,tab,onExternalOpen]);
   const catalog=models??[];
   const known=!!modelId&&catalog.some(model=>model.id===modelId);
   const showCustom=customModel||(!!modelId&&models!==null&&!known);
@@ -114,8 +116,8 @@ export function SettingsDialog({
 
   function handleTabKey(event:React.KeyboardEvent<HTMLButtonElement>,id:SettingsTab){
     const index=settingsTabs.findIndex(item=>item.id===id);
-    const next=event.key==='ArrowRight'?index+1:event.key==='ArrowLeft'?index-1:event.key==='Home'?0:event.key==='End'?settingsTabs.length-1:-1;
-    if(next<0)return;
+    const next=event.key==='ArrowRight'?index+1:event.key==='ArrowLeft'?index-1:event.key==='Home'?0:event.key==='End'?settingsTabs.length-1:null;
+    if(next===null)return;
     event.preventDefault();
     const target=settingsTabs[(next+settingsTabs.length)%settingsTabs.length];
     selectTab(target.id);
@@ -152,7 +154,7 @@ export function SettingsDialog({
         <div className="settings-panel" role="tabpanel" id="settings-panel-agent" aria-labelledby="settings-tab-agent" hidden={tab!=='agent'}>
           <section className="provider-settings settings-section">
             <header className="settings-section-header">
-              <strong>Agent</strong>
+              <strong>Assistant provider</strong>
               <p>Use Claude Code, Codex, Cursor, OpenCode, or Antigravity with its configured models and accounts, or an Anthropic or OpenRouter API key. CLIs talk to Cadpad through MCP.</p>
             </header>
             <label>Provider
@@ -188,6 +190,42 @@ export function SettingsDialog({
               </div>}
             </div>}
           </section>
+          <section className="settings-section">
+            <header className="settings-section-header">
+              <strong>External agents</strong>
+              <p>Launch Cadpad first, then add this configuration to your MCP client.</p>
+            </header>
+            {!mcpSettings&&<p className="muted">Loading connection details…</p>}
+            {mcpSettings&&<>
+              <div className="settings-code-panel">
+                <div className="settings-code-heading">
+                  <span>MCP client configuration</span>
+                  <button type="button" onClick={()=>void copyConfig()}>{copied?'Copied':'Copy'}</button>
+                </div>
+                <textarea readOnly aria-label="MCP client configuration" value={mcpJson}/>
+              </div>
+              {!mcpSettings.bridge_installed&&<p className="settings-warning">The MCP bridge executable is missing. Restart through the desktop launcher.</p>}
+              {!!mcpSettings.sessions.length&&<ul className="external-session-list">
+                {mcpSettings.sessions.map(session=><li className="external-session" key={session.id}>
+                  <span>{session.client_name}<small>{session.connected?'Connected':'Disconnected'}{session.calls?` · ${session.calls} calls`:''}</small></span>
+                  {session.connected&&<button type="button" onClick={()=>onDisconnect(session.id)}>Disconnect</button>}
+                </li>)}
+              </ul>}
+            </>}
+          </section>
+        </div>
+        <div className="settings-panel" role="tabpanel" id="settings-panel-units" aria-labelledby="settings-tab-units" hidden={tab!=='units'}>
+          <section className="provider-settings settings-section">
+            <header className="settings-section-header">
+              <strong>Units</strong>
+              <p>How lengths, areas and volumes are shown. Models are always stored in millimetres. You can also switch by clicking the unit at the bottom of the viewer.</p>
+            </header>
+            <label>Length
+              <select value={lengthUnit} onChange={event=>setLengthUnit(event.target.value as LengthUnit)}>
+                {(Object.keys(LENGTH_UNIT_LABEL) as LengthUnit[]).map(unit=><option key={unit} value={unit}>{LENGTH_UNIT_LABEL[unit]} ({unit})</option>)}
+              </select>
+            </label>
+          </section>
         </div>
         <div className="settings-panel" role="tabpanel" id="settings-panel-cloud" aria-labelledby="settings-tab-cloud" hidden={tab!=='cloud'}>
           <section className="provider-settings settings-section">
@@ -210,30 +248,6 @@ export function SettingsDialog({
             <div className="settings-row-action">
               <button type="button" disabled={cleaningCache} onClick={onCleanCache}>{cleaningCache?'Cleaning cache…':'Clean cache'}</button>
             </div>
-          </section>
-        </div>
-        <div className="settings-panel" role="tabpanel" id="settings-panel-external" aria-labelledby="settings-tab-external" hidden={tab!=='external'}>
-          <section className="settings-section">
-            <header className="settings-section-header">
-              <p>Launch Cadpad first, then add this configuration to your MCP client.</p>
-            </header>
-            {!mcpSettings&&<p className="muted">Loading connection details…</p>}
-            {mcpSettings&&<>
-              <div className="settings-code-panel">
-                <div className="settings-code-heading">
-                  <span>MCP client configuration</span>
-                  <button type="button" onClick={()=>void copyConfig()}>{copied?'Copied':'Copy'}</button>
-                </div>
-                <textarea readOnly aria-label="MCP client configuration" value={mcpJson}/>
-              </div>
-              {!mcpSettings.bridge_installed&&<p className="settings-warning">The MCP bridge executable is missing. Restart through the desktop launcher.</p>}
-              {!!mcpSettings.sessions.length&&<ul className="external-session-list">
-                {mcpSettings.sessions.map(session=><li className="external-session" key={session.id}>
-                  <span>{session.client_name}<small>{session.connected?'Connected':'Disconnected'}{session.calls?` · ${session.calls} calls`:''}</small></span>
-                  {session.connected&&<button type="button" onClick={()=>onDisconnect(session.id)}>Disconnect</button>}
-                </li>)}
-              </ul>}
-            </>}
           </section>
         </div>
       </div>

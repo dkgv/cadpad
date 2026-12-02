@@ -1,4 +1,5 @@
 import type {Inspection} from '@cadpad/viewer';
+import {fromMm,unitSymbol,useLengthUnit} from './units';
 
 export type IconName='chat'|'search'|'trash'|'cube'|'viewIso'|'viewFront'|'viewTop'|'viewRight'|'sparkles'|'measure'|'motion'|'settings'|'undo'|'export'|'save'|'eye'|'eyeOff'|'fit'|'chevron'|'close'|'arrowUp'|'plus'|'sliders'|'recordings'|'tests'|'folder'|'file'|'import'|'physics'|'history'|'edit'|'splitRight'|'splitDown'|'fill'|'image'|'scope';
 const cameraCube=['M12 2.5 22 8v9L12 22.5 2 17V8Z','M2 8l10 5.5L22 8','M12 13.5v9'];
@@ -54,15 +55,16 @@ export function ModelOpening(){
   return <div className="model-opening" role="status"><span className="model-opening-spinner" aria-hidden="true"/><strong>Opening model…</strong></div>;
 }
 export function PropertySummary({inspection}:{inspection:Inspection|null}){
+  const unit=useLengthUnit();
   if(!inspection)return <p className="muted">Reading geometry…</p>;
   const entity=(inspection.entities?.[0]||{}) as unknown as Record<string,unknown>;
-  const fields=[['volume','Volume','mm³'],['area','Surface area','mm²'],['length','Length','mm'],['radius','Radius','mm']] as const;
+  const fields=[['volume','Volume',3],['area','Surface area',2],['length','Length',1],['radius','Radius',1]] as const;
   const bounds=entity.bounds as {size?:number[]}|undefined;
   const type=entity.surface_type||entity.curve_type||entity.kind;
-  const format=(n:number)=>n.toLocaleString(undefined,{maximumFractionDigits:4});
+  const format=(n:number,power:1|2|3=1)=>fromMm(n,unit,power).toLocaleString(undefined,{maximumFractionDigits:unit==='in'?5:4});
   return <><dl className="property-grid">
     {typeof type==='string'&&<><dt>Geometry</dt><dd>{humanLabel(type.toLowerCase())}</dd></>}
-    {bounds?.size?.map((value,index)=><div className="property-pair" key={index}><dt>{['Width','Depth','Height'][index]}</dt><dd>{format(value)} <small>mm</small></dd></div>)}
-    {fields.map(([key,label,unit])=>typeof entity[key]==='number'&&<div className="property-pair" key={key}><dt>{label}</dt><dd>{format(entity[key])} <small>{unit}</small></dd></div>)}
+    {bounds?.size?.map((value,index)=><div className="property-pair" key={index}><dt>{['Width','Depth','Height'][index]}</dt><dd>{format(value)} <small>{unitSymbol(unit)}</small></dd></div>)}
+    {fields.map(([key,label,power])=>typeof entity[key]==='number'&&<div className="property-pair" key={key}><dt>{label}</dt><dd>{format(entity[key],power)} <small>{unitSymbol(unit,power)}</small></dd></div>)}
   </dl><details className="technical-details"><summary>All geometry properties</summary><pre className="properties">{JSON.stringify(inspection,null,2)}</pre></details></>;
 }

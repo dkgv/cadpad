@@ -1,9 +1,9 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {invoke} from '@tauri-apps/api/core';
 import {Icon,errorText} from './ui';
+import {formatLength,useLengthUnit} from './units';
 
 type MeshSummary={path:string;bytes:number;format:string;triangles:number;min:number[];max:number[];size:number[]};
-function measure(value:number){return `${Number.isFinite(value)?value.toLocaleString(undefined,{maximumFractionDigits:3}):'—'} mm`;}
 function fileSize(bytes:number){
   if(bytes<1024)return `${bytes} B`;
   if(bytes<1024*1024)return `${(bytes/1024).toFixed(1)} KB`;
@@ -14,6 +14,7 @@ export function MeshInspect({workspace,path,onClose}:{workspace:string;path:stri
   const dialog=useRef<HTMLDialogElement>(null);
   const [summary,setSummary]=useState<MeshSummary|null>(null);
   const [error,setError]=useState('');
+  const unit=useLengthUnit(),measure=(value:number)=>formatLength(value,unit);
   useEffect(()=>{const node=dialog.current;if(node&&!node.open)node.showModal();return()=>{if(node?.open)node.close();};},[]);
   useEffect(()=>{
     let active=true;

@@ -25,6 +25,7 @@ import {ProjectEntry,type EntrySelection} from './project-entry';
 import {ModelHistory} from './model-history';
 import {captureSurfaces,rememberSnapshot,reviewSnapshot,volumeChange} from './model-review';
 import {ExternalChangesPanel} from './external-changes';
+import {LENGTH_UNIT_LABEL,formatLength,setLengthUnit,useLengthUnit} from './units';
 import {AppAlert} from './app-alert';
 import {Toast} from './toast';
 import {ConfirmDialog} from './confirm-dialog';
@@ -171,7 +172,9 @@ export function App({host}:{host?:SessionHost}={}) {
   });
   const [panelSizes,resizePanel]=usePanelSizes();
   const hoverStatus=useRef<HTMLSpanElement>(null);
+  const lengthUnit=useLengthUnit(),lengthUnitRef=useRef(lengthUnit);lengthUnitRef.current=lengthUnit;
   const container = useRef<HTMLDivElement>(null), viewer = useRef<CadViewport|null>(null);
+  useEffect(()=>{viewer.current?.setLengthUnit(lengthUnit);},[lengthUnit]);
   const sessionAlive=useRef(true);
   useEffect(()=>{sessionAlive.current=true;return()=>{sessionAlive.current=false;};},[]);
   const [project,setProject] = useState<Project|null>(null), [job,setJob] = useState<Job|null>(null);
@@ -1214,7 +1217,7 @@ export function App({host}:{host?:SessionHost}={}) {
         }
         if(origin==='replacement'&&current&&intendedSelection(current))return;setSelection(entity,origin!=='replacement');},item=>{if(!active||!item.parameter)return;const current=currentProject.current;if(!current||!viewport.hasScene(current.workspace_id,current.revision))return;setPanel('model');requestAnimationFrame(()=>document.getElementById(`parameter:${item.parameter}`)?.focus());},state=>{if(!active)return;setGraphicsLost(state==='lost');if(state==='restored')setViewAttempt(attempt=>attempt+1);},()=>hostRef.current?.openTiming?.('pick'));
       hostRef.current?.openTiming?.('renderer');
-      viewer.current=viewport;if(hoverStatus.current)viewport.setStatusContainer(hoverStatus.current);setGraphicsLost(false);
+      viewer.current=viewport;viewport.setLengthUnit(lengthUnitRef.current);if(hoverStatus.current)viewport.setStatusContainer(hoverStatus.current);setGraphicsLost(false);
       return()=>{active=false;viewer.current=null;viewport.dispose();};
     }catch(error){viewer.current=null;setStartupError(message(error));return()=>{active=false;};}
   },[viewportAttempt]);
@@ -1833,7 +1836,7 @@ export function App({host}:{host?:SessionHost}={}) {
 
       </div>}
       <div hidden={task!=='move'&&task!=='simulate'}>
-      {task==='move'&&(project?.model.parts.length??0)>1&&<details className="motion-disclosure"><summary>Check for overlapping parts<small>Inspect the current position</small></summary><section className="motion-interference"><h3>Check for overlapping parts</h3><p className="muted">Check the exact geometry at the current position. Move the joints to check another position.</p><button disabled={checkingInterference} onClick={()=>void checkInterference()}>{checkingInterference?'Checking exact geometry…':'Check interference'}</button>{interferenceResult?.exact?.pairs.map(pair=><p key={pair.instances.join(':')}>{pair.instances.join(' ↔ ')}: {pair.interfering?`overlap ${pair.intersection_volume_mm3.toPrecision(4)} mm³`:`clearance ${pair.distance_mm.toPrecision(4)} mm`}<small className="muted"> · exact CAD at the settled pose</small></p>)}</section></details>}
+      {task==='move'&&(project?.model.parts.length??0)>1&&<details className="motion-disclosure"><summary>Check for overlapping parts<small>Inspect the current position</small></summary><section className="motion-interference"><h3>Check for overlapping parts</h3><p className="muted">Check the exact geometry at the current position. Move the joints to check another position.</p><button disabled={checkingInterference} onClick={()=>void checkInterference()}>{checkingInterference?'Checking exact geometry…':'Check interference'}</button>{interferenceResult?.exact?.pairs.map(pair=><p key={pair.instances.join(':')}>{pair.instances.join(' ↔ ')}: {pair.interfering?`overlap ${formatLength(pair.intersection_volume_mm3,lengthUnit,3,4)}`:`clearance ${formatLength(pair.distance_mm,lengthUnit,1,lengthUnit==='in'?4:3)}`}<small className="muted"> · exact CAD at the settled pose</small></p>)}</section></details>}
           </div>
           <div hidden={task!=='test'}>{!host&&task==='test'&&requirementsBody}</div>
         </div>
@@ -1852,7 +1855,7 @@ export function App({host}:{host?:SessionHost}={}) {
         {review.error?<span className="review-error">{review.error}</span>
           :!review.diff?<span className="muted">Comparing…</span>
           :review.diff.identical?<span className="muted">No geometry changes</span>
-          :<>{!!review.diff.added.length&&<span className="review-key added">Added</span>}{!!review.diff.removed.length&&<span className="review-key removed">Removed</span>}{volumeChange(review.diff.volumeBefore,review.diff.volumeAfter)&&<span className="muted">{volumeChange(review.diff.volumeBefore,review.diff.volumeAfter)}</span>}</>}
+          :<>{!!review.diff.added.length&&<span className="review-key added">Added</span>}{!!review.diff.removed.length&&<span className="review-key removed">Removed</span>}{volumeChange(review.diff.volumeBefore,review.diff.volumeAfter,lengthUnit)&&<span className="muted">{volumeChange(review.diff.volumeBefore,review.diff.volumeAfter,lengthUnit)}</span>}</>}
         <button onClick={endReview} title="Leave review (Esc)">Done</button>
       </div>}
       {!!makeover&&<div className="canvas-makeover" key={makeover} aria-hidden="true">
@@ -1880,7 +1883,7 @@ export function App({host}:{host?:SessionHost}={}) {
       {!project?.model.parts.length&&job?.state==='failed'&&<div className="build-empty"><strong>Model could not build</strong><p>Review the error below to continue.</p></div>}
       </div>
       {job?.state==='failed'&&!agentWorking&&!agentSending&&<BuildDiagnostics key={job.id} diagnostics={job.diagnostics} onRetry={()=>void run('rebuild')} onSetup={project?.external_tracking?()=>void setupProjectEntry():undefined}/>}
-      <footer><span>Millimetres <span className="footer-dot">·</span> {generatedProjectView?0:project?.model.parts.length||0} parts{openFrame?.previewMs!==undefined&&<> <span className="footer-dot">·</span> <span title="Click to first visible STL preview">Preview in {openFrame.previewMs.toLocaleString()} ms</span></>}{openFrame&&<> <span className="footer-dot">·</span> <span data-model-open-time title={openFrame.reusedWorkspace?'Click to first visible frame, reused workspace':'Click to first visible frame, new workspace'}>Opened in {openFrame.ms.toLocaleString()} ms</span></>}</span><span className="hover-status" aria-label="Hovered geometry" ref={hoverStatus}/><span>{manipulating&&motion?.mode==='manipulate'&&!motion.playback?'Drag a moving part to slide or rotate it':'Drag to orbit'} <span className="footer-dot">·</span> ⇧ drag to pan <span className="footer-dot">·</span> Scroll to zoom</span></footer>
+      <footer><span><button type="button" className="footer-unit" title={`Show lengths in ${lengthUnit==='mm'?'inches':'millimetres'}`} onClick={()=>setLengthUnit(lengthUnit==='mm'?'in':'mm')}>{LENGTH_UNIT_LABEL[lengthUnit]}</button> <span className="footer-dot">·</span> {generatedProjectView?0:project?.model.parts.length||0} parts{openFrame?.previewMs!==undefined&&<> <span className="footer-dot">·</span> <span title="Click to first visible STL preview">Preview in {openFrame.previewMs.toLocaleString()} ms</span></>}{openFrame&&<> <span className="footer-dot">·</span> <span data-model-open-time title={openFrame.reusedWorkspace?'Click to first visible frame, reused workspace':'Click to first visible frame, new workspace'}>Opened in {openFrame.ms.toLocaleString()} ms</span></>}</span><span className="hover-status" aria-label="Hovered geometry" ref={hoverStatus}/><span>{manipulating&&motion?.mode==='manipulate'&&!motion.playback?'Drag a moving part to slide or rotate it':'Drag to orbit'} <span className="footer-dot">·</span> ⇧ drag to pan <span className="footer-dot">·</span> Scroll to zoom</span></footer>
     </section>);
   const openChatIds=chatTabIds(chatList,activeChatId);
   const chatHostMap=Object.fromEntries(openChatIds.map(id=>[id,chatHost(id)]));

@@ -122,10 +122,11 @@ export function angleGeometry(start:THREE.Vector3,vertex:THREE.Vector3,end:THREE
   return {segments,anchor:point((value||0)/2),normal,value,valid};
 }
 
-export function dimensionText(annotation:{label:string;kind:string;value?:number;parameter?:string|null;format?:{unit:'mm'|'cm'|'m'|'in'|'deg'|'rad';precision:number}}){
+/** An authored format wins; otherwise lengths use the viewer's display unit. */
+export function dimensionText(annotation:{label:string;kind:string;value?:number;parameter?:string|null;format?:{unit:'mm'|'cm'|'m'|'in'|'deg'|'rad';precision:number}},lengthUnit:'mm'|'in'='mm'){
   if(!Number.isFinite(annotation.value))return `${annotation.label} · needs repair`;
   const angular=annotation.kind==='angle';
-  const format=annotation.format||{unit:angular?'deg':'mm',precision:2};
+  const format=annotation.format||(angular?{unit:'deg' as const,precision:2}:{unit:lengthUnit,precision:lengthUnit==='in'?3:2});
   if(angular!==(format.unit==='deg'||format.unit==='rad'))return `${annotation.label} · needs repair`;
   const factor={mm:1,cm:10,m:1000,in:25.4,deg:Math.PI/180,rad:1}[format.unit];
   const mark=annotation.kind==='diameter'?'⌀ ':annotation.kind==='radius'?'R ':'';

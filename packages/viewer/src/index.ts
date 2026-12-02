@@ -148,6 +148,7 @@ export class CadViewport {
   private revision = '';
   private model: SceneModel = { parts: [] };
   private labels: { element: HTMLElement; anchor: THREE.Vector3; offset:[number,number];leader:ReturnType<typeof dimensionStroke> }[] = [];
+  private lengthUnit:'mm'|'in'='mm';
   private visuals:{annotation:ResolvedAnnotation;line:ReturnType<typeof dimensionStroke>;leader:ReturnType<typeof dimensionStroke>;element:HTMLElement;anchor:THREE.Vector3;value:number|undefined}[]=[];
   private selected: string | null = null;
   private visible = new Set<string>();
@@ -258,6 +259,14 @@ export class CadViewport {
     // the viewer toolbar in normal flow, clips the model.
     if(!this.viewer.ready){this.display.setSizes({cadWidth:width,height,glass:true,tools:false});return;}
     this.viewer.resizeCadView(width,250,height,true);
+  }
+
+  /** Display unit for dimension labels that do not carry their own format. */
+  setLengthUnit(unit:'mm'|'in'){
+    if(unit===this.lengthUnit)return;
+    this.lengthUnit=unit;
+    for(const visual of this.visuals)if(visual.element.firstChild)visual.element.firstChild.textContent=dimensionText({...visual.annotation,value:visual.value},unit);
+    if(this.visuals.length)this.redraw();
   }
 
   /** Keep the dependency's full hover readout, but outside the drawing area. */
@@ -1095,7 +1104,7 @@ export class CadViewport {
           before.apply(line,args);
         };
         const element = document.createElement('span'); element.className = 'dimension-label';
-        element.textContent = dimensionText({...annotation,value});
+        element.textContent = dimensionText({...annotation,value},this.lengthUnit);
         element.title = annotation.parameter ? `Parameter: ${annotation.parameter}` : 'Exact reference dimension';
         // Only the deliberate inspect button receives pointer events. Ordinary
         // label text lets navigation gestures pass through to the canvas.
@@ -1123,7 +1132,7 @@ export class CadViewport {
       moveDimensionStroke(line,placement.segments);
       anchor.copy(placement.anchor);
       moveDimensionStroke(leader,[{start:anchor,end:anchor}]);
-      if(element.firstChild)element.firstChild.textContent=dimensionText({...annotation,value:visual.value});
+      if(element.firstChild)element.firstChild.textContent=dimensionText({...annotation,value:visual.value},this.lengthUnit);
     }
     this.projectLabels();
   }

@@ -91,6 +91,9 @@ test('angle presentation handles straight and coincident rays without NaNs and r
 test('angle display converts radians explicitly and cannot label angular values with length units',()=>{
   assert.equal(dimensionText({label:'Included',kind:'angle',value:Math.PI/2}),'Included 90.00 deg');
   assert.equal(dimensionText({label:'Included',kind:'angle',value:Math.PI/2,format:{unit:'rad',precision:4}}),'Included 1.5708 rad');
+  assert.equal(dimensionText({label:'Width',kind:'linear',value:50.8},'in'),'Width 2.000 in');
+  assert.equal(dimensionText({label:'Width',kind:'linear',value:50.8,format:{unit:'mm',precision:1}},'in'),'Width 50.8 mm');
+  assert.equal(dimensionText({label:'Included',kind:'angle',value:Math.PI/2},'in'),'Included 90.00 deg');
   assert.equal(dimensionText({label:'Included',kind:'angle',value:Math.PI/2,format:{unit:'mm',precision:2}}),'Included · needs repair');
   assert.equal(dimensionText({label:'Length',kind:'distance',value:25.4,format:{unit:'in',precision:3}}),'Length 1.000 in');
   assert.equal(dimensionText({label:'Bore',kind:'diameter',value:6}),'Bore ⌀ 6.00 mm');

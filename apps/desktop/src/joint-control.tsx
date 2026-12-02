@@ -1,11 +1,13 @@
 import React,{useEffect,useRef,useState} from 'react';
 import type {MotionSnapshot} from '@cadpad/viewer';
+import {useLengthUnit} from './units';
 
 type Joint=MotionSnapshot['joints'][number];
 export function JointControl({joint,name,coordinate,disabled,motor,onLocate,onPreview,onCommit}:{joint:Joint;name:string;coordinate:number;disabled:boolean;motor:boolean;onLocate?:()=>void;onPreview:(value:number)=>void;onCommit:(value:number)=>void}){
-  const factor=joint.unit==='m'?1000:joint.unit==='rad'?180/Math.PI:1;
-  const unit=joint.unit==='m'?'mm':joint.unit==='rad'?'°':joint.unit;
-  const format=(value:number)=>Number((value*factor).toFixed(3)).toString();
+  const length=useLengthUnit();
+  const factor=joint.unit==='m'?(length==='in'?1000/25.4:1000):joint.unit==='rad'?180/Math.PI:1;
+  const unit=joint.unit==='m'?length:joint.unit==='rad'?'°':joint.unit;
+  const format=(value:number)=>Number((value*factor).toFixed(length==='in'&&joint.unit==='m'?4:3)).toString();
   const [text,setText]=useState(format(coordinate)),[editing,setEditing]=useState(false);
   useEffect(()=>{if(!editing)setText(format(coordinate));},[coordinate,factor,editing]);
   const preview=useRef(coordinate);preview.current=coordinate;

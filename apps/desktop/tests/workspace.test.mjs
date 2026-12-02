@@ -638,23 +638,27 @@ test('model search filters OpenRouter catalogs and selects by label or id',async
   assert.equal(document.querySelector('.searchable-select-panel'),null);
 });
 
-test('settings sections open as tabs and only External agents starts the live MCP feed',async()=>{
+test('settings consolidate provider and MCP settings in the Agent tab',async()=>{
+  const mcpCalls=()=>harness.calls.filter(([name])=>name==='mcp_settings').length;
+  const beforeOpen=mcpCalls();
   await act(async()=>harness.menu.onmessage('settings'));await flush(30);
   const tabs=()=>[...document.querySelectorAll('.settings-tabs [role="tab"]')];
   const panel=id=>document.getElementById(`settings-panel-${id}`);
-  assert.deepEqual(tabs().map(tab=>tab.textContent),['Agent','Cloud','Storage','External agents']);
+  assert.deepEqual(tabs().map(tab=>tab.textContent),['Agent','Units','Cloud','Storage']);
   assert.equal(tabs()[0].getAttribute('aria-selected'),'true');
   assert.equal(panel('agent').hidden,false);assert.equal(panel('storage').hidden,true);
-  await click(tabs()[2]);
-  assert.equal(tabs()[2].getAttribute('aria-selected'),'true');assert.equal(tabs()[0].getAttribute('aria-selected'),'false');
+  assert.ok(mcpCalls()>beforeOpen,'Opening Agent starts the live MCP feed');
+  assert.equal(panel('agent').querySelector('[aria-label="MCP client configuration"]').value,'{}');
+  await act(async()=>{tabs()[0].dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'ArrowLeft',bubbles:true}));});
+  assert.equal(tabs()[3].getAttribute('aria-selected'),'true','Arrow keys wrap to the last tab');
   assert.equal(panel('storage').hidden,false);assert.equal(panel('agent').hidden,true);
-  const mcpCalls=harness.calls.filter(([name])=>name==='mcp_settings').length;
-  await click(tabs()[3]);await flush(30);
-  assert.equal(panel('external').hidden,false);assert.equal(panel('storage').hidden,true);
-  assert.ok(harness.calls.filter(([name])=>name==='mcp_settings').length>mcpCalls,'Selecting External agents starts the live MCP feed');
-  assert.equal(document.querySelector('[aria-label="MCP client configuration"]').value,'{}');
-  await act(async()=>{tabs()[3].dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'ArrowLeft',bubbles:true}));});
-  assert.equal(tabs()[2].getAttribute('aria-selected'),'true','Arrow keys move the active tab');
+  await click(tabs()[1]);
+  const lengthSelect=panel('units').querySelector('select'),footerUnit=document.querySelector('.footer-unit');
+  assert.equal(lengthSelect.value,'mm');assert.equal(footerUnit.textContent,'Millimetres');
+  await setValue(lengthSelect,'in','change');
+  assert.equal(footerUnit.textContent,'Inches','Settings and the footer share one length unit');
+  await click(footerUnit);
+  assert.equal(lengthSelect.value,'mm','The footer toggle updates Settings');
   await click(document.querySelector('[aria-label="Close settings"]'));
   await act(async()=>harness.menu.onmessage('settings'));await flush(30);
   assert.equal(tabs()[0].getAttribute('aria-selected'),'true','Reopening starts on the primary tab');

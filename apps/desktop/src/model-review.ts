@@ -1,4 +1,5 @@
 import type {ReviewPart,ReviewSnapshot,SceneModel} from '@cadpad/viewer';
+import {fromMm,type LengthUnit} from './units';
 
 type Loader=(handle:string)=>Promise<ArrayBuffer>;
 /** Display meshes of past revisions are collected, so the "before" side of a review is captured while it is still current. */
@@ -23,12 +24,13 @@ export function rememberSnapshot(snapshot:ReviewSnapshot){
 }
 export function reviewSnapshot(workspace:string,revision:string){return snapshots.get(key(workspace,revision))??null;}
 
-/** Signed volume change in model units, formatted for a cubic-millimetre model. */
-export function volumeChange(before:number|null,after:number|null){
+/** Signed volume change of a cubic-millimetre model, in the display unit. */
+export function volumeChange(before:number|null,after:number|null,unit:LengthUnit='mm'){
   if(before==null||after==null)return null;
   const delta=after-before;
   if(Math.abs(delta)<1e-6)return 'Volume unchanged';
   const sign=delta>0?'+':'−',size=Math.abs(delta);
+  if(unit==='in'){const cubic=fromMm(size,'in',3);return `Volume ${sign}${cubic.toFixed(cubic>=10?1:cubic>=0.01?3:5)} in³`;}
   const text=size>=1000?`${(size/1000).toFixed(size>=100_000?0:1)} cm³`:`${size.toFixed(size>=10?0:1)} mm³`;
   return `Volume ${sign}${text}`;
 }

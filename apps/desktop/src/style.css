@@ -522,9 +522,9 @@ details.step-summary[open]>.agent-steps{margin-top:6px}
 
 
 /* Preference sheet: clearer sections, status chips, pinned save footer. */
-.settings-dialog{width:min(540px,calc(100vw - 48px));max-height:calc(100dvh - 72px);border:1px solid var(--border);border-radius:14px;box-shadow:var(--shadow);padding:0;background:var(--surface-2);color:var(--text)}
+.settings-dialog{width:min(760px,calc(100vw - 48px));height:min(760px,calc(100dvh - 48px));max-height:none;border:1px solid var(--border);border-radius:14px;box-shadow:var(--shadow);padding:0;background:var(--surface-2);color:var(--text)}
 .settings-dialog::backdrop{background:var(--backdrop);backdrop-filter:blur(6px)}
-.settings-sheet{display:flex;flex-direction:column;height:min(600px,calc(100dvh - 80px));min-height:0}
+.settings-sheet{display:flex;flex-direction:column;height:100%;max-height:none;min-height:0}
 .settings-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:18px 20px 14px;border-bottom:1px solid var(--line);flex:none;background:var(--surface-2)}
 .settings-heading h2{font-size:18px;letter-spacing:-.4px;font-weight:650;margin:0}
 .settings-body{padding:16px 20px 8px;overflow:auto;min-height:0;flex:1}
@@ -557,7 +557,7 @@ details.step-summary[open]>.agent-steps{margin-top:6px}
 .settings-tabs button[aria-selected=true] svg{color:var(--blue)}
 .settings-tabs button:focus-visible{outline-offset:-3px}
 .settings-panel[hidden]{display:none}
-.settings-panel>.settings-section{border-bottom:0;margin-bottom:0;padding-bottom:0}
+.settings-panel>.settings-section:last-child{border-bottom:0;margin-bottom:0;padding-bottom:0}
 .settings-panel>p{line-height:1.55;margin:10px 0 12px}
 .settings-row-action{display:flex;justify-content:flex-start}
 .settings-code-panel{border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--surface);margin:0 0 12px}
@@ -795,3 +795,4 @@ textarea,
 .app-toast>.icon-button{flex:none;border:0;background:transparent;min-height:22px;min-width:22px;width:22px;height:22px;padding:3px;color:var(--muted)}.app-toast>.icon-button:hover{color:var(--text-strong);background:var(--hover)}
 .app-alert-toast~.app-toast{bottom:84px}
 @keyframes app-toast-in{from{opacity:0;transform:translateY(6px)}}
+.workspace>footer .footer-unit{min-height:0;padding:1px 5px;margin:0 -5px;border:0;border-radius:4px;background:transparent;color:inherit;font:inherit;font-weight:inherit}.workspace>footer .footer-unit:hover{background:var(--hover);color:var(--text)}
