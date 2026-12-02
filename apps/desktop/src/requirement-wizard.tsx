@@ -156,8 +156,8 @@ export function RequirementWizard({models,parts,workspace,openModels,focusedMode
 
   if(!preset)return <div className="rq-wizard">
     <ul className="rq-kinds" aria-label="What should be checked?">
-      {REQUIREMENT_PRESETS.map(item=><li key={item.id}><button type="button" onClick={()=>start(item)}><strong>{item.label}</strong><span>{item.example}</span></button></li>)}
       <li><button type="button" onClick={()=>onWriteText('')}><strong>Describe it yourself</strong><span>Write the requirement in your own words</span></button></li>
+      {REQUIREMENT_PRESETS.map(item=><li key={item.id}><button type="button" onClick={()=>start(item)}><strong>{item.label}</strong><span>{item.example}</span></button></li>)}
     </ul>
     <div className="test-composer-actions"><button type="button" onClick={onCancel}>Cancel</button></div>
   </div>;

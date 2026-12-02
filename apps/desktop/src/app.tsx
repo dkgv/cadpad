@@ -631,7 +631,7 @@ export function App({host}:{host?:SessionHost}={}) {
     }catch(error){setReview(state=>same(state)?{...target,diff:null,error:message(error)}:state);}
   }
   function endReview(){viewer.current?.setReview(null);setReview(null);}
-  async function sendPrompt(submission?:string,chatId?:string,edit?:MessageEdit,modelWorkspace?:string,queued?:QueuedPrompt,options:{display?:string;origin?:ChatOrigin;onTurn?:(turn:AgentTurn)=>void}={}):Promise<boolean>{
+  async function sendPrompt(submission?:string,chatId?:string,edit?:MessageEdit,modelWorkspace?:string,queued?:QueuedPrompt,options:{display?:string;image?:string;origin?:ChatOrigin;onTurn?:(turn:AgentTurn)=>void}={}):Promise<boolean>{
     const {display,origin}=queued??options;
     const latest=currentProject.current;
     const current=edit&&latest?.workspace_id===displayProject?.workspace_id?latest:displayProject||latest;
@@ -643,16 +643,17 @@ export function App({host}:{host?:SessionHost}={}) {
     if(agentConfigPending.current||chatChangePending.current||chatBusy||!current||!workspace||!submitted.trim())return false;
     if(!queued)queueBlocked.current.delete(workspace);
     const busy=!!pendingAgentStarts.current.has(workspace)||!!(liveTurn.current?.workspace_id===workspace&&['running','cancelling'].includes(liveTurn.current.state));
+    const foreign=!!modelWorkspace&&modelWorkspace!==current.workspace_id;
+    const referenceImage=options.image??(foreign?undefined:attachedImage?.data);
     if(busy){
       if(queued||edit)return false;
       // Queue the message without waiting for the active turn. The flush effect sends it when the turn settles.
-      const foreign=!!modelWorkspace&&modelWorkspace!==current.workspace_id;
       const candidates=foreign?[]:remoteSelection?focusedSelection?.entities??[]:referencesNow.current;
       const attached=current.revision===candidates[0]?.revision?candidates.filter(item=>!composerOmitted.has(entityKey(item))):[];
-      const image=foreign?null:attachedImage?.data??(attached.length?(remoteSelection?focusedSelection?.capture()??null:referenceView()):null);
+      const image=referenceImage??(attached.length?(remoteSelection?focusedSelection?.capture()??null:referenceView()):null);
       const folders=submission===undefined?folderReferences:[];
-      const optimistic:ChatMessage={role:'user',text:submitted,display,image:attachedImage?.data,folders};
-      updateQueued(list=>[...list,{id:++queuedPromptSeq.current,workspace,chatId:targetChat,submission:submitted,display,origin,modelWorkspace,message:optimistic,references:attached,image,imageIsReference:!!attachedImage&&!foreign,folders,revision:current.revision}]);
+      const optimistic:ChatMessage={role:'user',text:submitted,display,image:referenceImage,folders};
+      updateQueued(list=>[...list,{id:++queuedPromptSeq.current,workspace,chatId:targetChat,submission:submitted,display,origin,modelWorkspace,message:optimistic,references:attached,image,imageIsReference:!!referenceImage,folders,revision:current.revision}]);
       clearDraft(targetChat,submitted);
       if(chatScope()===workspace){clearComposerAttachments(folders,foreign);setScrollTrigger(n=>n+1);}
       return true;
@@ -661,8 +662,7 @@ export function App({host}:{host?:SessionHost}={}) {
     const pending:PendingAgentStart={workspace,cancelRequested:false};
     const pendingTab=targetChat&&targetChat!=='new'?targetChat:'new';
     pendingAgentStarts.current.set(workspace,pending);starting(workspace,'starting');notePendingChat(pendingTab);chatEpoch.current++;setError('');setNotice('');
-    // Geometry references belong to the shown model; a turn about another model starts without them.
-    const foreign=!!modelWorkspace&&modelWorkspace!==current.workspace_id;
+    // Geometry references belong to the shown model.
     const candidates=foreign?[]:remoteSelection?focusedSelection?.entities??[]:referencesNow.current;
     const attached=queued
       ?(current.revision===queued.revision?queued.references:[])
@@ -671,12 +671,12 @@ export function App({host}:{host?:SessionHost}={}) {
         :current.revision===candidates[0]?.revision?candidates.filter(item=>!composerOmitted.has(entityKey(item))):[];
     const image=queued
       ?(current.revision===queued.revision?queued.image:queued.imageIsReference?queued.image:null)
-      :edit?edit.image??null:foreign?null:attachedImage?.data??(attached.length?(remoteSelection?focusedSelection?.capture()??null:referenceView()):null);
+      :edit?edit.image??null:referenceImage??(attached.length?(remoteSelection?focusedSelection?.capture()??null:referenceView()):null);
     const folders=queued?queued.folders:edit?edit.folders??[]:submission===undefined?folderReferences:[];
     // Show the outbound message immediately; refreshChat reconciles with the server.
     // Only composer sends carry the attached folders; programmatic prompts start without them.
     if(chatScope()===workspace){
-      const optimistic=queued?queued.message:{role:'user',text:submitted,display,image:edit?edit.image:attachedImage?.data,references:edit?.references,folders};
+      const optimistic=queued?queued.message:{role:'user',text:submitted,display,image:edit?edit.image:referenceImage,references:edit?.references,folders};
       const base=!targetChat||targetChat===activeChatId?chat:chatMessages[targetChat]||[];
       const next=[...(edit?base.slice(0,edit.index):base),optimistic];
       if(!targetChat||targetChat===activeChatId)setChat(next);
@@ -1585,13 +1585,13 @@ export function App({host}:{host?:SessionHost}={}) {
   /** Ask the assistant to save a requirement for a project model, which need not be open. */
   /** Requirement requests start one after another: each new one needs its own chat, and only one chat change runs at a time. */
   const requirementStarts=useRef<Promise<unknown>>(Promise.resolve());
-  function prepareRequirement(intent:string,model:{entry:string;builder:string}|null,id?:string,mentioned:{entry:string;builder:string}[]=[],guide?:string):Promise<string|undefined>{
-    const next=requirementStarts.current.catch(()=>{}).then(()=>startRequirement(intent,model,id,mentioned,guide));
+  function prepareRequirement(intent:string,model:{entry:string;builder:string}|null,id?:string,mentioned:{entry:string;builder:string}[]=[],guide?:string,image?:string):Promise<string|undefined>{
+    const next=requirementStarts.current.catch(()=>{}).then(()=>startRequirement(intent,model,id,mentioned,guide,image));
     requirementStarts.current=next;
     return next;
   }
   /** Returns the chat the assistant drafts the requirement in. */
-  async function startRequirement(intent:string,model:{entry:string;builder:string}|null,id?:string,mentioned:{entry:string;builder:string}[]=[],guide?:string):Promise<string|undefined>{
+  async function startRequirement(intent:string,model:{entry:string;builder:string}|null,id?:string,mentioned:{entry:string;builder:string}[]=[],guide?:string,image?:string):Promise<string|undefined>{
     // Models without a tab get a background workspace so the assistant can inspect them.
     const view=model&&host?.ensureModelView?await host.ensureModelView(model.entry,model.builder):null;
     const describeModel=(item:{entry:string;builder:string})=>item.builder==='$file'?item.entry:`${item.builder} in ${item.entry}`;
@@ -1605,7 +1605,7 @@ export function App({host}:{host?:SessionHost}={}) {
     // The chat shows only the user's words; the instructions still reach the assistant.
     let chatId:string|undefined;
     setPanel('assistant');setPrompt(request);
-    const sent=await sendPrompt(request,undefined,undefined,view?.workspace,undefined,{display:intent.trim()||undefined,origin:'requirement',onTurn:turn=>{chatId=turn.chat_id||undefined;}});
+    const sent=await sendPrompt(request,undefined,undefined,view?.workspace,undefined,{display:intent.trim()||undefined,origin:'requirement',image,onTurn:turn=>{chatId=turn.chat_id||undefined;}});
     if(!sent)throw new Error('The assistant didn’t accept the requirement. Try again.');
     return chatId;
   }
@@ -1779,7 +1779,7 @@ export function App({host}:{host?:SessionHost}={}) {
     models={requirementModels} focusedModel={host?host.focusModelEntry??null:null}
     modelViews={()=>host?.modelViews?.()??[]}
     onChanged={()=>{const workspace=project.workspace_id;void invoke<Project>('project',{workspace}).then(next=>{if(activeWorkspace.current===workspace&&currentProject.current?.revision===next.revision){currentProject.current=next;setProject(next);}}).catch(e=>setError(message(e)));}}
-    agentBusy={agentWorking||agentSending} busyChats={pendingChatIds} catalog={requirementCatalog} onOpenAssistant={chatId=>{setQuestionDismissedInNew(false);setPanel('assistant');const targetChat=chatId&&chatList.some(c=>c.id===chatId)?chatId:questionChatId&&chatList.some(c=>c.id===questionChatId)?questionChatId:activeChatId;if(targetChat&&targetChat!=='new'&&targetChat!==activeChatId)void changeChat('select',targetChat);requestAnimationFrame(()=>document.querySelector('#panel-assistant .rq-question')?.scrollIntoView({behavior:'smooth',block:'nearest'}));}} onCreate={(intent,model,mentioned,guide)=>prepareRequirement(intent,model,undefined,mentioned,guide)} onEdit={(id,intent,model,mentioned)=>prepareRequirement(intent,model,id,mentioned)} onAsk={askAboutRequirement}/>;
+    agentBusy={agentWorking||agentSending} busyChats={pendingChatIds} catalog={requirementCatalog} onOpenAssistant={chatId=>{setQuestionDismissedInNew(false);setPanel('assistant');const targetChat=chatId&&chatList.some(c=>c.id===chatId)?chatId:questionChatId&&chatList.some(c=>c.id===questionChatId)?questionChatId:activeChatId;if(targetChat&&targetChat!=='new'&&targetChat!==activeChatId)void changeChat('select',targetChat);requestAnimationFrame(()=>document.querySelector('#panel-assistant .rq-question')?.scrollIntoView({behavior:'smooth',block:'nearest'}));}} onCreate={(intent,model,mentioned,guide,image)=>prepareRequirement(intent,model,undefined,mentioned,guide,image)} onEdit={(id,intent,model,mentioned)=>prepareRequirement(intent,model,id,mentioned)} onAsk={askAboutRequirement}/>;
   const requirementsPanel=(<aside className="motion-sidebar inspector-page" id="panel-test" aria-label="Requirements"><div className="motion-sidebar-content requirements-content">{requirementsBody}</div></aside>);
   const explorer=displayProject||project;
   const projectPaths=projectFiles([...(explorer?.files??[]),...requirementModels.map(item=>item.model.entry)]);

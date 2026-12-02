@@ -407,19 +407,70 @@ test('pending requirement shows its description with chips and live status inste
   root=createRoot(document.getElementById('root'));
   await act(async()=>{root.render(React.createElement(App));});await flush(30);
   await openMotion();await chooseMotionTask('Requirements');
+  const drafts=document.querySelector('.rq-drafts');
+  assert.equal(drafts.querySelector('.test-section-count').textContent,'0');
+  assert.match(drafts.querySelector('#rq-drafts-body').textContent,/No drafts yet/);
   await click(button('New requirement…'));
   await click([...document.querySelectorAll('.rq-kinds button')].find(b=>b.textContent.startsWith('Describe it yourself')));
   await setValue(document.getElementById('test-intent'),'@[carriage.stl](cad/carriage.stl#$file) must attach to @[frame](mount.py#frame)');
   await click(button('Prepare requirement'));await flush();
-  const group=document.querySelector('.requirement-group');
-  assert.equal(group.querySelector('.requirement-group-heading strong')?.textContent,'carriage.stl + Frame');
-  assert.equal(group.querySelector('.requirement-group-heading small'),null);
-  assert.equal(group.querySelector('.requirement-group-count'),null);
-  const card=group.querySelector('.rq-card.rq-pending');
+  assert.equal(document.querySelector('.rq-drafts'),drafts);
+  const toggle=drafts.querySelector('[aria-controls="rq-drafts-body"]');
+  assert.equal(toggle.querySelector('.test-section-title').textContent,'Drafts');
+  assert.equal(toggle.getAttribute('aria-expanded'),'true');
+  assert.equal(drafts.querySelector('.test-section-count').textContent,'1');
+  const existing=document.getElementById('test-existing-body');
+  assert.equal(drafts.nextElementSibling,existing.parentElement);
+  assert.equal(existing.parentElement.querySelector('.test-section-count'),null);
+  assert.equal(existing.querySelector('.rq-pending'),null);
+  const card=drafts.querySelector('.requirement-list > .rq-card.rq-pending');
   assert.ok(card);
   assert.match(card.textContent,/Preparing checks…|Waiting for your reply/);
   assert.match(card.querySelector('.rq-pending-text')?.textContent??'',/carriage\.stl must attach to frame/);
   assert.equal(card.querySelectorAll('.rq-pending-text .req-chip').length,2);
+  await click(toggle);
+  assert.equal(toggle.getAttribute('aria-expanded'),'false');
+  assert.equal(drafts.querySelector('.rq-pending'),null);
+  assert.equal(drafts.querySelector('.test-section-count').textContent,'1');
+  assert.equal(document.getElementById('test-existing-body'),existing);
+  await click(toggle);
+  const reopened=drafts.querySelector('.rq-pending');
+  assert.equal(toggle.getAttribute('aria-expanded'),'true');
+  assert.equal(reopened.textContent,card.textContent);
+  await click(existing.parentElement.querySelector('[aria-controls="test-existing-body"]'));
+  assert.equal(document.getElementById('test-existing-body'),null);
+  assert.equal(document.querySelector('.rq-drafts .rq-pending'),reopened);
+});
+test('a saved draft moves from Drafts to Existing after approval',async()=>{
+  const name='Bushing seating';
+  const draft={
+    id:'bushing',name,status:'draft',approval:'draft',text:'The bushing seats in the frame.',
+    draft_hash:'draft',draft_hashes:{requirement:'requirement',manifest:'manifest',plan:'plan'},
+    diagnostics:[],print:{title:name,sets:[],lines:[{text:'The bushing mounts on the frame.',claim:'seating',inferred:false}],details:[]},
+  };
+  let requirements=[draft];
+  const reply=()=>({catalog:'fixture-catalog',requirements,run:null});
+  const original=harness.invoke.bind(harness);
+  harness.invoke=async(command,args)=>{
+    if(command==='requirements')return reply();
+    if(command==='approve_requirement'){
+      assert.equal(args.request.id,draft.id);
+      requirements=[{...draft,approval:'approved',status:'pending'}];
+      return reply();
+    }
+    return original(command,args);
+  };
+  await act(async()=>root.unmount());
+  root=createRoot(document.getElementById('root'));
+  await act(async()=>{root.render(React.createElement(App));});await flush();
+  await openMotion();await chooseMotionTask('Requirements');
+  const drafts=document.getElementById('rq-drafts-body');
+  const existing=document.getElementById('test-existing-body');
+  assert.ok(drafts.querySelector('[aria-label="Requirement Bushing seating"]'));
+  assert.doesNotMatch(existing.textContent,/Bushing seating/);
+  await click(button('Approve'));await flush();
+  assert.match(drafts.textContent,/No drafts yet/);
+  assert.match(existing.textContent,/Bushing seating/);
 });
 test('creating a requirement opens a new conversation instead of reusing the open chat',async()=>{
   let activeId='chat-1';
@@ -3421,7 +3472,7 @@ test('failed automatic reload offers an explicit retry without a build loop',asy
 });
 
 
-test('a new requirement defaults to the focused canvas model',async()=>{
+test('a free-text requirement sends its dropped image to the focused canvas model',async()=>{
   const original=harness.invoke.bind(harness),views=new Map();
   harness.project.external_tracking=true;
   const files=[{path:'cad/widgets.py',description:'Widgets',diagnostic:null,builders:['wheel','pin'].map(id=>({id,label:id+'()',kind:'geometry_candidate',available:true,reason:'',line:1}))}];
@@ -3447,10 +3498,39 @@ test('a new requirement defaults to the focused canvas model',async()=>{
   await click(document.getElementById('tab-tests'));await flush();
   await click(button('New requirement…'));
   await click([...document.querySelectorAll('.rq-kinds button')].find(b=>b.textContent.startsWith('Describe it yourself')));
-  await setValue(document.getElementById('test-intent'),'The pin must stay seated.');
-  await click(button('Prepare requirement'));await flush(30);
-  assert.equal(harness.calls.findLast(([name])=>name==='agent_start')[1].modelWorkspace,'view-pin','the focused model is prepared, not the first catalog model');
-  assert.match(harness.calls.findLast(([name])=>name==='agent_start')[1].prompt,/the project model pin in cad\/widgets\.py/);
+  const originalCreate=globalThis.createImageBitmap;
+  const canvas=dom.window.HTMLCanvasElement.prototype;
+  const {getContext,toDataURL}=canvas;
+  globalThis.createImageBitmap=async()=>({width:8,height:8,close(){}});
+  canvas.getContext=()=>({clearRect(){},drawImage(){}});
+  canvas.toDataURL=()=>'data:image/png;base64,iVBORw0KGgo=';
+  try{
+    const input=document.getElementById('test-intent');
+    const file=new dom.window.File([Uint8Array.of(1,2,3)],'pin.png',{type:'image/png'});
+    const fire=type=>{
+      const event=new dom.window.Event(type,{bubbles:true,cancelable:true});
+      Object.defineProperty(event,'dataTransfer',{value:{types:['Files'],files:[file]}});
+      input.dispatchEvent(event);
+    };
+    await act(async()=>fire('dragenter'));
+    assert.equal(document.querySelector('.rq-setup .assistant-image-drop')?.textContent,'Drop image to attach');
+    await act(async()=>fire('drop'));
+    assert.equal(document.querySelector('.rq-setup .composer-image span')?.textContent,'pin.png');
+    assert.equal(document.querySelector('#panel-assistant-dock .composer-image'),null);
+    await click(document.querySelector('.rq-setup [aria-label="Remove attached image"]'));
+    assert.equal(document.querySelector('.rq-setup .composer-image'),null);
+    await act(async()=>fire('drop'));
+    await setValue(input,'The pin must stay seated.');
+    await click(button('Prepare requirement'));await flush(30);
+    const start=harness.calls.findLast(([name])=>name==='agent_start')[1];
+    assert.equal(start.modelWorkspace,'view-pin','the focused model is prepared, not the first catalog model');
+    assert.match(start.prompt,/the project model pin in cad\/widgets\.py/);
+    assert.equal(start.image,'iVBORw0KGgo=');
+  }finally{
+    if(originalCreate)globalThis.createImageBitmap=originalCreate;else delete globalThis.createImageBitmap;
+    canvas.getContext=getContext;
+    canvas.toDataURL=toDataURL;
+  }
 });
 
 test('a finished agent turn can be reviewed as a red/green geometry diff',async()=>{

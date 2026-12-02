@@ -186,11 +186,6 @@ test('needs-review diff is plain language and finding selection tracks live ids'
   assert.equal(m.findingStates(finding('a','new')),'angle = 126 deg to angle = 132 deg');
   const prompt=m.allowancePrompt({id:'req-1',name:'Clamps'},[finding('a','new'),finding('c','still_failing')]);
   assert.match(prompt,/finding a:/);assert.match(prompt,/finding c:/);assert.match(prompt,/clamp_2 and rotor/);assert.match(prompt,/Do not approve/);
-  const grouped=m.groupByModel([{text:'@[A](a.py#a) next to @[B](b.py#b) and @[A](a.py#a)'},{text:'@[A](a.py#a) alone'},{text:'no chips'}]);
-  assert.deepEqual([...grouped.keys()],[JSON.stringify([['a.py','a'],['b.py','b']]),JSON.stringify(['a.py','a']),'']);
-  assert.deepEqual(m.modelsOfGroupKey(JSON.stringify([['a.py','a'],['b.py','b']])),[{entry:'a.py',builder:'a'},{entry:'b.py',builder:'b'}]);
-  assert.deepEqual(m.modelsOfGroupKey(JSON.stringify(['a.py','a'])),[{entry:'a.py',builder:'a'}]);
-  assert.deepEqual(m.modelsOfGroupKey(''),[]);
  }finally{await cleanup();}
 });
 

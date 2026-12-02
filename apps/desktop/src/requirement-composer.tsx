@@ -78,10 +78,15 @@ export function requirementChoices(models:RequirementModel[],parts:RequirementPa
     return best;
   };
   return [
-    ...groupModelRows(models).map(row=>({
-      choice:{key:`${keyOf(row.model.model.entry,row.model.model.builder)}:model`,label:row.label??row.model.label,detail:row.detail??row.model.detail,rank:Math.min(...(row.members??[row.model.model]).map(openRank))},
-      item:{kind:'model' as const,item:row.model},
-    })),
+    ...groupModelRows(models).map(row=>{
+      const label=row.label??row.model.label,detail=row.detail??row.model.detail;
+      const members=row.members??[row.model.model];
+      const search=[label,detail,...members.map(member=>member.entry)].join(' ');
+      return {
+        choice:{key:`${keyOf(row.model.model.entry,row.model.model.builder)}:model`,label,detail,search,rank:Math.min(...members.map(openRank))},
+        item:{kind:'model' as const,item:row.model},
+      };
+    }),
     ...parts.map(item=>({
       choice:{key:`${keyOf(item.model.entry,item.model.builder)}:part:${item.name}`,label:`${item.modelLabel} / ${item.name}`,detail:`Part in ${item.modelLabel}${item.detail?` · ${item.detail}`:''}`,rank:openRank(item.model)},
       item:{kind:'part' as const,item},
@@ -230,13 +235,14 @@ export function RequirementComposer({id,value,onChange,models,parts=[],openModel
     const closes=!trimmed?nextQuery.length>0:trimmed.includes(' ')&&!mentionMatches(trimmed);
     if(closes){setMention(null);dismissed.current=null;return;}
     if(dismissed.current&&dismissed.current.node===node&&dismissed.current.start===start){setMention(null);return;}
-    setMention(current=>current&&current.node===node&&current.start===start&&current.end===offset?current:{node:node as Text,start,end:offset,query:nextQuery});
+    if(mention?.node===node&&mention.start===start&&mention.end===offset&&mention.query===nextQuery)return;
+    setMention({node:node as Text,start,end:offset,query:nextQuery});
     reset();
   }
   useEffect(()=>{
     document.addEventListener('selectionchange',detect);
     return()=>document.removeEventListener('selectionchange',detect);
-  },[]);
+  },[detect]);
 
   /** Replace `range` with `nodes`, leaving the caret after them. */
   function insertAt(range:Range,nodes:Node[]){

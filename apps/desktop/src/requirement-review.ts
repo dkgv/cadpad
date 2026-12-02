@@ -3,7 +3,7 @@
  * questions, review hashes, result and finding summaries, needs-review diffs and assistant prompts.
  * No React and no Tauri imports so tests can load it directly.
  */
-import {mentionedModels,parseTokens,type ModelTarget} from './requirement-tokens';
+import {parseTokens,type ModelTarget} from './requirement-tokens';
 import {fromMm,type LengthUnit} from './units';
 
 export type Quantity={value:number;unit:string};
@@ -284,33 +284,6 @@ export const summaryOf=(infos:RequirementInfo[])=>{
   }
   return [...counts.entries()].sort((a,b)=>a[1].rank-b[1].rank).map(([key,{label,count}])=>({key,label,count}));
 };
-
-// --------------------------------------------------------------- grouping
-
-const modelId=(model:ModelTarget)=>JSON.stringify([model.entry,model.builder]);
-/** Parse a `groupByModel` key back into its referenced models (empty for unassigned). */
-export function modelsOfGroupKey(key:string):ModelTarget[]{
-  if(!key)return [];
-  const parsed=JSON.parse(key) as unknown;
-  if(Array.isArray(parsed)&&typeof parsed[0]==='string')return [{entry:parsed[0],builder:String(parsed[1]??'')}];
-  if(Array.isArray(parsed))return (parsed as [string,string][]).map(([entry,builder])=>({entry,builder}));
-  return [];
-}
-export function groupKeyForModels(models:ModelTarget[]):string{
-  if(!models.length)return '';
-  if(models.length===1)return modelId(models[0]);
-  return JSON.stringify(models.map(m=>[m.entry,m.builder]));
-}
-/** Requirements keyed by all models their text mentions (single combined group when >1); those with no chip go under the empty key. */
-export function groupByModel<T extends {text:string}>(items:T[]):Map<string,T[]>{
-  const groups=new Map<string,T[]>();
-  for(const item of items){
-    const key=groupKeyForModels(mentionedModels(item.text));
-    const list=groups.get(key)??[];list.push(item);groups.set(key,list);
-  }
-  return groups;
-}
-export const groupKey=modelId;
 
 // --------------------------------------------------------------- findings
 

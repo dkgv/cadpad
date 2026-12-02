@@ -7,11 +7,12 @@ import {indexedModels,loadSourceIndex,modelCaption,useSourceCatalogEpoch} from '
 import {RequirementComposer,type RequirementPart} from './requirement-composer';
 import {mentionedModels} from './requirement-tokens';
 import {RequirementWizard} from './requirement-wizard';
+import {encodeReferenceImage,type AttachedImage} from './reference-image';
 import './requirements.css';
 import {useRequirementCatalog} from './requirement-catalog';
-import {ChipText,RequirementCard,RunButton,StatusIcon,type CardActions} from './requirement-cards';
+import {ChipText,RequirementCard,RunButton,type CardActions} from './requirement-cards';
 import {RequirementReplayPanel,type RequirementReplay} from './requirement-replay';
-import {groupByModel,groupKeyForModels,modelsOfGroupKey,pairText,questionsOf,statusRank,statusOf,testState,TEST_STATE_TEXT,type RequirementInfo,type TestState} from './requirement-review';
+import {pairText,statusRank,statusOf,type RequirementInfo} from './requirement-review';
 
 export type RequirementModel={model:ModelRef;label:string;detail?:string};
 export type ModelRef={entry:string;builder:string};
@@ -38,7 +39,7 @@ function PendingRequirement({text,agentBusy,onOpenAssistant}:{text:string;agentB
     </div>
   </article>;
 }
-type PendingDraft={id:number;key:string;label:string;text:string;
+type PendingDraft={id:number;text:string;
   /** Set once the assistant accepted the request; `chatId` may be empty if the reply named no chat. */
   started?:boolean;chatId?:string};
 const errorText=(value:unknown)=>value instanceof Error?value.message:typeof value==='object'&&value&&'message' in value?String((value as {message:unknown}).message):String(value);
@@ -76,7 +77,7 @@ export function Requirements({project,projectRunnable,models,focusedModel,modelV
   /** `model` is the single target for now (first mention, else the focused model); `mentioned` lists every model the text mentions. */
   /** `guide` carries the chosen preset's instructions for the assistant. */
   /** Resolves with the chat the assistant drafts it in, so several can be drafted at once. */
-  onCreate:(intent:string,model:ModelRef|null,mentioned:ModelRef[],guide?:string)=>Promise<string|undefined|void>|void;
+  onCreate:(intent:string,model:ModelRef|null,mentioned:ModelRef[],guide?:string,image?:string)=>Promise<string|undefined|void>|void;
   onEdit?:(id:string,intent:string,model:ModelRef|null,mentioned:ModelRef[])=>Promise<unknown>|void;
   onChanged:()=>void;
   /** Send a message to the assistant (answers, allowance drafts, rule removal). `mentioned` models are prepared first. */
@@ -97,12 +98,52 @@ export function Requirements({project,projectRunnable,models,focusedModel,modelV
   const [pendingDelete,setPendingDelete]=useState<RequirementInfo|null>(null);
   const [requirementReplay,setRequirementReplay]=useState<RequirementReplay|null>(null);
   const [creating,setCreating]=useState(false),[intent,setIntent]=useState(''),[target,setTarget]=useState(''),[drafting,setDrafting]=useState(false),[editing,setEditing]=useState<string|null>(null);
-  /** New requirements the assistant is drafting, each in its own chat, shown in their model's group until saved. */
+  /** New requirements the assistant is drafting, each in its own chat. */
   const [pendings,setPendings]=useState<PendingDraft[]>([]);
   const pendingSeq=useRef(0);
   /** New requirements start guided; free text when the user asks for it. */
   const [guided,setGuided]=useState(true),[guide,setGuide]=useState<string|undefined>();
+  const [image,setImage]=useState<AttachedImage|null>(null);
+  const [imageError,setImageError]=useState('');
+  const [encodingImage,setEncodingImage]=useState(false);
+  const [imageDropDepth,setImageDropDepth]=useState(0);
+  const imageRequest=useRef(0);
+
+  function closeSetup(){
+    imageRequest.current++;
+    setImage(null);
+    setImageError('');
+    setEncodingImage(false);
+    setImageDropDepth(0);
+    setCreating(false);
+  }
+
+  async function imageDrag(event:React.DragEvent,phase:'enter'|'over'|'leave'|'drop'){
+    if(editing||!event.dataTransfer.types.includes('Files'))return;
+    event.preventDefault();
+    event.stopPropagation();
+    if(phase==='over'){event.dataTransfer.dropEffect='copy';return;}
+    if(phase==='enter'){setImageDropDepth(depth=>depth+1);return;}
+    if(phase==='leave'){setImageDropDepth(depth=>Math.max(0,depth-1));return;}
+    setImageDropDepth(0);
+
+    const request=++imageRequest.current;
+    const file=[...event.dataTransfer.files].find(item=>item.type.startsWith('image/'));
+    if(!file){setEncodingImage(false);setImageError('Drop an image file to attach it to the requirement.');return;}
+    setImageError('');
+    setEncodingImage(true);
+    try{
+      const attachment=await encodeReferenceImage(file);
+      if(request===imageRequest.current)setImage(attachment);
+    }catch(error){
+      if(request===imageRequest.current)setImageError(errorText(error));
+    }finally{
+      if(request===imageRequest.current)setEncodingImage(false);
+    }
+  }
+
   const [prepareOpen,setPrepareOpen]=useState(true),[existingOpen,setExistingOpen]=useState(true);
+  const [draftsOpen,setDraftsOpen]=useState(true);
   const replayRequest=useRef(0);
   useEffect(()=>{setRequirementReplay(null);return()=>{replayRequest.current++;};},[project]);
   useEffect(()=>{
@@ -129,9 +170,9 @@ export function Requirements({project,projectRunnable,models,focusedModel,modelV
   const latest=useRef({modelViews,onChanged,project});latest.current={modelViews,onChanged,project};
   const reqs=catalog.requirements;
   const count=reqs.length;
-  const choices:{key:string;label:string;model:ModelRef|null}[]=[
-    ...models.map(item=>({key:JSON.stringify([item.model.entry,item.model.builder]),label:item.label,model:item.model as ModelRef|null})),
-    ...(projectRunnable?[{key:'',label:'This design',model:null}]:[]),
+  const choices:{key:string;model:ModelRef|null}[]=[
+    ...models.map(item=>({key:JSON.stringify([item.model.entry,item.model.builder]),model:item.model})),
+    ...(projectRunnable?[{key:'',model:null}]:[]),
   ];
   const mentionedRefs=(text:string)=>mentionedModels(text).filter(ref=>models.some(item=>sameModel(item.model,ref))) as ModelRef[];
   const requirementWorkspace=(info:RequirementInfo)=>{
@@ -169,12 +210,6 @@ export function Requirements({project,projectRunnable,models,focusedModel,modelV
   const anyRunning=!!liveRun||catalog.queued.length>0;
   const runAll=()=>catalog.enqueue(runnable.map(item=>({id:item.id,workspace:requirementWorkspace(item)})));
   const stopAll=()=>{catalog.dequeue();if(liveRun)void catalog.cancelRun(liveRun.id);};
-  const tally=new Map<TestState,number>();
-  for(const item of runnable){
-    const state=testState(item,liveRun?.requirement_id===item.id?liveRun:null,catalog.queued.includes(item.id));
-    tally.set(state,(tally.get(state)??0)+1);
-  }
-  const tallyOrder:TestState[]=['running','queued','not_met','error','inconclusive','met','met_partial','stale','not_run'];
   /** Edit wording of a requirement: the composer, seeded with its text (chips included), goes to the assistant as an edit. */
   function composeRequirement(info:RequirementInfo){
     const model=mentionedRefs(info.text)[0]??focusedModel??null;
@@ -190,28 +225,26 @@ export function Requirements({project,projectRunnable,models,focusedModel,modelV
     setPrepareOpen(true);
     setEditing(null);setGuided(true);setGuide(undefined);setIntent('');setTarget(fallback?.key??'');setCreating(true);
   }
-  const canSubmit=!!intent.trim()&&!(editing&&agentBusy)&&intent.length<=4096&&!!pickTarget(intent);
+  const canSubmit=!encodingImage&&!!intent.trim()&&!(editing&&agentBusy)&&intent.length<=4096&&!!pickTarget(intent);
   async function submit(event:React.FormEvent){
     event.preventDefault();
-    await prepare(intent.trim(),editing?undefined:guide);
+    if(canSubmit)await prepare(intent.trim(),editing?undefined:guide,image?.data);
   }
-  async function prepare(text:string,guide?:string){
+  async function prepare(text:string,guide?:string,image?:string){
     const pick=pickTarget(text);
     if(!text||(editing&&agentBusy)||!pick)return;
     const {choice,mentioned}=pick;
-    setCreating(false);setError('');
+    closeSetup();setError('');
     if(editing){
       draftCount.current=count;setDrafting(true);
       try{if(onEdit)await onEdit(editing,text,choice.model,mentioned);}
       catch(value){setDrafting(false);setError(errorText(value));}
       return;
     }
-    // A new requirement shows as a pending entry in its model(s)' group until the assistant saves it.
-    const pendingModels=mentioned.length?mentioned:choice.model?[choice.model]:[];
     const id=++pendingSeq.current;
-    setPendings(list=>[...list,{id,key:groupKeyForModels(pendingModels),label:pendingModels.length?pendingModels.map(m=>labelOf(m)).join(' + '):choice.label,text}]);
+    setPendings(list=>[...list,{id,text}]);
     try{
-      const chatId=await onCreate(text,choice.model,mentioned,guide);
+      const chatId=await onCreate(text,choice.model,mentioned,guide,image);
       setPendings(list=>list.map(item=>item.id===id?{...item,chatId:chatId||'',started:true}:item));
     }catch(value){setPendings(list=>list.filter(item=>item.id!==id));setError(errorText(value));}
   }
@@ -238,38 +271,17 @@ export function Requirements({project,projectRunnable,models,focusedModel,modelV
     if(pendings.length===done.size)savedCredit.current=0;
     if(done.size)setPendings(list=>list.filter(item=>!done.has(item.id)));
   },[count,busyChats.join('|'),pendings]);
-  useEffect(()=>{setCreating(false);setDrafting(false);setIntent('');setEditing(null);setPendings([]);savedCredit.current=0;setRequirementReplay(null);},[project]);
+  useEffect(()=>{closeSetup();setDrafting(false);setIntent('');setEditing(null);setPendings([]);savedCredit.current=0;setRequirementReplay(null);},[project]);
   useEffect(()=>{
     if(!creating)return;
-    const onKey=(event:KeyboardEvent)=>{if(event.key==='Escape'&&!event.defaultPrevented)setCreating(false);};
+    const onKey=(event:KeyboardEvent)=>{if(event.key==='Escape'&&!event.defaultPrevented)closeSetup();};
     window.addEventListener('keydown',onKey);
     return()=>window.removeEventListener('keydown',onKey);
   },[creating]);
-  // Group by model in the order the project lists them; multi-model, unknown and unassigned follow.
-  const groups=new Map<string,{label:string;detail?:string;detailTitle?:string;models:ModelRef[];reqs:RequirementInfo[]}>();
-  for(const item of models){
-    const file=item.detail?.split('/').at(-1);
-    groups.set(JSON.stringify([item.model.entry,item.model.builder]),{label:item.label,detail:file&&file!==item.label?file:undefined,detailTitle:item.detail,models:[item.model],reqs:[]});
-  }
-  const ensureGroup=(key:string,fallbackLabel?:string)=>{
-    if(groups.has(key))return groups.get(key)!;
-    const list=modelsOfGroupKey(key);
-    const label=list.length?list.map(m=>labelOf(m)).join(' + '):(fallbackLabel??(projectRunnable?'This design':'Unassigned'));
-    const file=list.length===1?(list[0].entry.split('/').at(-1)||list[0].entry):undefined;
-    const detail=file&&file!==label?file:undefined;
-    const detailTitle=list.length?list.map(m=>m.entry).join(', '):undefined;
-    const group={label,detail,detailTitle,models:list,reqs:[]};
-    groups.set(key,group);
-    return group;
-  };
-  for(const [key,list] of groupByModel(reqs))ensureGroup(key).reqs.push(...list);
-  for(const item of pendings)ensureGroup(item.key,item.label);
-  for(const group of groups.values())group.reqs.sort((a,b)=>statusRank(statusOf(a))-statusRank(statusOf(b)));
-  const unassigned=groups.get('');if(unassigned){groups.delete('');groups.set('',unassigned);}
-  function labelOf(model?:ModelRef|null){
-    if(!model)return projectRunnable?'This design':'Unassigned';
-    return models.find(item=>sameModel(item.model,model))?.label??model.entry.split('/').at(-1)??model.entry;
-  }
+  const sortedRequirements=[...reqs].sort((a,b)=>statusRank(statusOf(a))-statusRank(statusOf(b)));
+  const drafts=sortedRequirements.filter(item=>item.approval!=='approved');
+  const existing=sortedRequirements.filter(item=>item.approval==='approved');
+  const draftCountTotal=pendings.length+drafts.length;
 
   return <><section className="requirements">
     {!catalog.loaded&&!catalog.error&&<p className="muted test-loading">Loading requirements…</p>}
@@ -281,40 +293,56 @@ export function Requirements({project,projectRunnable,models,focusedModel,modelV
           {drafting&&!creating&&<p className="muted" role="status">{agentBusy?'The assistant is updating checks…':'Waiting for your reply in the Assistant panel.'}</p>}
         </div>}
       </section>
+      <section className="test-section rq-drafts" aria-labelledby="rq-drafts-title">
+        <header className="test-section-heading">
+          <button type="button" aria-expanded={draftsOpen} aria-controls="rq-drafts-body" onClick={()=>setDraftsOpen(open=>!open)}>
+            <Icon name="chevron" size={11}/>
+            <span id="rq-drafts-title" className="test-section-title">Drafts</span>
+            <span className="test-section-count">{draftCountTotal}</span>
+          </button>
+        </header>
+        {draftsOpen&&<div id="rq-drafts-body" className="test-section-body">
+          {draftCountTotal>0?<div className="requirement-list">
+            {pendings.map(item=>{
+              const busy=!item.started||!!item.chatId&&busyChats.includes(item.chatId);
+              return <PendingRequirement key={`pending:${item.id}`} text={item.text} agentBusy={busy} onOpenAssistant={onOpenAssistant?()=>onOpenAssistant(item.chatId||undefined):undefined}/>;
+            })}
+            {drafts.map(item=><RequirementCard key={`requirement:${item.id}`} info={item} actions={cardActions}/>)}
+          </div>:<p className="muted">No drafts yet.</p>}
+        </div>}
+      </section>
       <section className="test-section">
-        <header className="test-section-heading"><button type="button" aria-expanded={existingOpen} aria-controls="test-existing-body" onClick={()=>setExistingOpen(open=>!open)}><Icon name="chevron" size={11}/><span className="test-section-title">Existing requirements</span>{(count>0||pendings.length>0)&&<span className="test-section-count">{count+pendings.length}</span>}</button>{runnable.length>0&&<RunButton all running={anyRunning} label="all requirements" onRun={runAll} onStop={stopAll}/>}</header>
+        <header className="test-section-heading"><button type="button" aria-expanded={existingOpen} aria-controls="test-existing-body" onClick={()=>setExistingOpen(open=>!open)}><Icon name="chevron" size={11}/><span className="test-section-title">Existing</span>{existing.length>0&&<span className="test-section-count">{existing.length}</span>}</button>{runnable.length>0&&<RunButton all running={anyRunning} label="all requirements" onRun={runAll} onStop={stopAll}/>}</header>
         {existingOpen&&<div id="test-existing-body" className="test-section-body">
-          {(runnable.length>1||runnable.length<count)&&<div className="rq-tally" role="status" aria-label="Requirement results">{runnable.length>1&&tallyOrder.filter(state=>tally.get(state)).map(state=><span key={state} title={TEST_STATE_TEXT[state]}><StatusIcon state={state} size={13}/>{tally.get(state)}</span>)}{runnable.length<count&&<span className="muted">{count-runnable.length} to review</span>}</div>}
-          {[...groups.entries()].filter(([key,group])=>group.reqs.length||pendings.some(item=>item.key===key)).map(([key,group])=>{
-            const drafts=pendings.filter(item=>item.key===key),groupCount=group.reqs.length+drafts.length;
-            // A lone requirement whose @ chips already name every model of its group doesn't need the heading repeated above it.
-            const chips=groupCount===1&&group.reqs.length===1?new Set([...group.reqs[0].text.matchAll(/@\[([^\]]+)\]/g)].map(match=>match[1].toLowerCase())):null;
-            const redundantHeading=!!chips&&group.models.length>0&&group.models.every(model=>chips.has(labelOf(model).toLowerCase()));
-            return <section className="requirement-group" key={key||'unassigned'} aria-label={`Requirements for ${group.label}`}>
-              {!redundantHeading&&<header className="requirement-group-heading" title={group.detailTitle}><Icon name={group.models.length?'cube':'tests'} size={13}/><strong>{group.label}</strong>{group.detail&&<small>{group.detail}</small>}{groupCount>1&&<span className="requirement-group-count">{groupCount}</span>}</header>}
-              {drafts.map(item=>{const busy=!item.started||!!item.chatId&&busyChats.includes(item.chatId);return <PendingRequirement key={`pending:${item.id}`} text={item.text} agentBusy={busy} onOpenAssistant={onOpenAssistant?()=>onOpenAssistant(item.chatId||undefined):undefined}/>;})}
-              {group.reqs.map(item=><RequirementCard key={`${key}:${item.id}`} info={item} actions={cardActions}/>)}
-            </section>;
-          })}
-          {catalog.loaded&&!count&&!pendings.length&&<div className="test-empty"><Icon name="tests" size={20}/><h3>No requirements yet</h3><p>{choices.length?'Describe a requirement for any model in this project. Review the checks, then check the requirement.':'Add a model to this project to define requirements for it.'}</p></div>}
+          {existing.length>0&&<div className="requirement-list">
+            {existing.map(item=><RequirementCard key={`requirement:${item.id}`} info={item} actions={cardActions}/>)}
+          </div>}
+          {catalog.loaded&&!existing.length&&draftCountTotal>0&&<p className="muted">No approved requirements yet.</p>}
+          {catalog.loaded&&!existing.length&&!draftCountTotal&&<div className="test-empty"><Icon name="tests" size={20}/><h3>No requirements yet</h3><p>{choices.length?'Describe a requirement for any model in this project. Review the checks, then check the requirement.':'Add a model to this project to define requirements for it.'}</p></div>}
         </div>}
       </section>
     </div>
     {error&&<p role="alert" className="error test-alert">{error}</p>}
     {catalog.error&&catalog.error!==error&&<p role="alert" className="error test-alert">{catalog.error}</p>}
-  </section>{creating&&createPortal(<div className="rq-setup-backdrop" onMouseDown={event=>{if(event.target===event.currentTarget)setCreating(false);}}>
+  </section>{creating&&createPortal(<div className="rq-setup-backdrop" onMouseDown={event=>{if(event.target===event.currentTarget)closeSetup();}}>
     <section className="rq-setup" role="dialog" aria-modal="true" aria-labelledby="rq-setup-title">
       <header className="rq-setup-head">
         <h2 id="rq-setup-title">{editing?'Edit requirement':'New requirement'}</h2>
-        <button type="button" className="icon-button" aria-label="Close requirement setup" onClick={()=>setCreating(false)}><Icon name="close" size={15}/></button>
+        <button type="button" className="icon-button" aria-label="Close requirement setup" onClick={()=>closeSetup()}><Icon name="close" size={15}/></button>
       </header>
       <div className="rq-setup-body">
         {guided&&!editing
           ?<RequirementWizard models={models} parts={partSuggestions} workspace={project} openModels={modelViews().map(view=>({entry:view.entry,builder:view.builder}))} focusedModel={focusedModel} busy={false}
-            onPrepare={(text,guide)=>void prepare(text,guide)} onWriteText={(text,kind)=>{setIntent(text);setGuide(kind);setGuided(false);}} onCancel={()=>setCreating(false)}/>
-          :<form className="test-composer" onSubmit={event=>void submit(event)}>
+            onPrepare={(text,guide)=>void prepare(text,guide)} onWriteText={(text,kind)=>{setIntent(text);setGuide(kind);setGuided(false);}} onCancel={()=>closeSetup()}/>
+          :<form className="test-composer rq-text-composer" onSubmit={event=>void submit(event)}
+            onDragEnter={event=>void imageDrag(event,'enter')} onDragOver={event=>void imageDrag(event,'over')}
+            onDragLeave={event=>void imageDrag(event,'leave')} onDrop={event=>void imageDrag(event,'drop')}>
+            {image&&<div className="composer-image" aria-label="Attached reference image"><img src={image.preview} alt=""/><span title={image.name}>{image.name}</span><button type="button" className="reference-remove" aria-label="Remove attached image" disabled={encodingImage} onClick={()=>setImage(null)}><Icon name="close" size={11}/></button></div>}
+            {imageError&&<p role="alert" className="error">{imageError}</p>}
+            {encodingImage&&<p role="status">Attaching image…</p>}
+            {!!imageDropDepth&&<div className="assistant-image-drop" aria-hidden="true">Drop image to attach</div>}
             <RequirementComposer id="test-intent" label="What should the model do?" value={intent} onChange={setIntent} models={models} parts={partSuggestions} openModels={modelViews().map(view=>({entry:view.entry,builder:view.builder}))} autoFocus onSubmit={()=>{if(canSubmit)void submit({preventDefault(){}} as React.FormEvent);}} placeholder="@ a model or part: it should move at least 50 mm."/>
-            <div className="test-composer-actions"><button className="primary-button" type="submit" disabled={!canSubmit}>{editing?'Update checks':'Prepare requirement'}</button><button type="button" onClick={()=>setCreating(false)}>Cancel</button></div>
+            <div className="test-composer-actions"><button className="primary-button" type="submit" disabled={!canSubmit}>{editing?'Update checks':'Prepare requirement'}</button><button type="button" onClick={()=>closeSetup()}>Cancel</button></div>
           </form>}
       </div>
     </section>

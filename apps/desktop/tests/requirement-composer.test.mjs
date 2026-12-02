@@ -336,7 +336,7 @@ test('composer: STL and STEP models of one part share a suggestion row',async()=
  const root=createRoot(document.getElementById('root'));
  const models=[
   {model:{entry:'parts/bracket.stl',builder:'$file'},label:'bracket.stl',detail:'parts/bracket.stl'},
-  {model:{entry:'parts/bracket.step',builder:'$file'},label:'bracket.step',detail:'parts/bracket.step'},
+  {model:{entry:'parts/bracket.stp',builder:'$file'},label:'bracket.stp',detail:'parts/bracket.stp'},
  ];
  let value='';
  const view=()=>React.createElement(RequirementComposer,{value,onChange:next=>{value=next;},models,label:'What should the model do?',placeholder:'Describe it'});
@@ -353,11 +353,14 @@ test('composer: STL and STEP models of one part share a suggestion row',async()=
   assert.equal(options.length,1,'STL and STEP collapse into one suggestion');
   assert.equal(options[0].querySelector('span').textContent,'parts/bracket');
   assert.equal(options[0].querySelector('small').textContent,'STL + STEP');
+  // Search the original filename with an out-of-order extension and a fuzzy stem.
+  await type('stp brkt');
+  assert.equal(document.querySelectorAll('[role=option]').length,1);
   await key('ArrowDown');
   await key('Enter');
   // The requirement still targets one model: exact STEP wins over mesh STL.
-  assert.equal(value,'@[bracket.step](parts/bracket.step#$file) ');
-  assert.deepEqual([...document.querySelectorAll('.req-chip')].map(chip=>chip.textContent),['bracket.step']);
+  assert.equal(value,'@[bracket.stp](parts/bracket.stp#$file) ');
+  assert.deepEqual([...document.querySelectorAll('.req-chip')].map(chip=>chip.textContent),['bracket.stp']);
  }finally{
   console.error=error;
   await act(async()=>root.unmount());dom.window.close();await cleanup();
@@ -445,7 +448,9 @@ test('wizard renders StlThumbnail previews for selected models when workspace is
  const error=console.error;console.error=()=>{};
  try{
   await act(async()=>root.render(React.createElement(RequirementWizard,{models,parts:[],workspace:'ws-root',focusedModel:models[0].model,busy:false,onPrepare:()=>{},onWriteText:()=>{},onCancel:()=>{}})));
-  await act(async()=>document.querySelector('.rq-kinds button').dispatchEvent(new window.MouseEvent('click',{bubbles:true})));
+  const options=[...document.querySelectorAll('.rq-kinds button')];
+  assert.equal(options[0].querySelector('strong').textContent,'Describe it yourself');
+  await act(async()=>options.find(button=>button.textContent.startsWith('Attach')).dispatchEvent(new window.MouseEvent('click',{bubbles:true})));
   await new Promise(resolve=>setTimeout(resolve,30));
   assert.ok(calls.some(c=>c.command==='project_mesh_thumbnail'&&c.args.workspace==='ws-root'&&c.args.path==='mount.py#frame'),JSON.stringify(calls));
   assert.equal(document.querySelectorAll('.rq-part-preview canvas.stl-thumbnail').length,1,'expected Frame thumbnail canvas');
