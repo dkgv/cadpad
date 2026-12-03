@@ -4,7 +4,7 @@ import {Icon} from './ui';
 import {StlThumbnail} from './stl-thumbnail';
 import {tokenFor} from './requirement-tokens';
 import {REQUIREMENT_PRESETS,type PresetField,type RequirementPreset} from './requirement-presets';
-import {pickTarget,requirementChoices,type RequirementPart} from './requirement-composer';
+import {partThumbnail,pickTarget,requirementChoices,type RequirementPart} from './requirement-composer';
 import {MentionList,clampIndex,filterMentions,mentionPopupPosition,orderMentions,useMentionSelection,type MentionChoice} from './mention-list';
 import type {ModelRef,RequirementModel} from './requirements';
 
@@ -21,14 +21,6 @@ function PartPreviewThumb({source,workspace,onError}:{source:Source;workspace?:s
   useEffect(()=>{onError('');},[workspace,path]);
   const spinner=<span className="model-opening-spinner" role="status" aria-label="Loading preview"/>;
   return <span className="rq-part-thumb"><StlThumbnail workspace={workspace} path={path} fallback={fallback} loading={spinner} onError={onError}/></span>;
-}
-
-function partThumbnail(source:Source,workspace?:string,size=14){
-  const fallback=<Icon name="cube" size={size}/>;
-  const {entry,builder}=source.item.item.model;
-  if(!workspace||!entry.toLowerCase().endsWith('.stl'))return fallback;
-  const path=builder==='$file'?entry:`${entry}#${builder}`;
-  return <i className="mention-thumb" aria-hidden="true"><StlThumbnail workspace={workspace} path={path} fallback={fallback}/></i>;
 }
 
 /**

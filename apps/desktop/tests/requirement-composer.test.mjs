@@ -424,11 +424,12 @@ test('wizard part blank is a searchable picker that fills the sentence with toke
 });
 
 test('wizard renders StlThumbnail previews for selected models when workspace is set',async()=>{
+ globalThis.IntersectionObserver=class{observe(){} unobserve(){} disconnect(){}};
  const calls=[];
  globalThis.__TAURI_INTERNALS__={
   invoke:async(command,args)=>{
    calls.push({command,args});
-   if(command==='project_mesh_thumbnail')return {size:2,pixels:btoa('\xff\xff\xff\xff\xff\xff\xff\xff')};
+   if(command==='connect_mesh_thumbnail')queueMicrotask(()=>args.channel.onmessage({size:2,pixels:btoa('\xff\xff\xff\xff\xff\xff\xff\xff')}));
    return ()=>{};
   },
   transformCallback:()=>0,
@@ -452,19 +453,53 @@ test('wizard renders StlThumbnail previews for selected models when workspace is
   assert.equal(options[0].querySelector('strong').textContent,'Describe it yourself');
   await act(async()=>options.find(button=>button.textContent.startsWith('Attach')).dispatchEvent(new window.MouseEvent('click',{bubbles:true})));
   await new Promise(resolve=>setTimeout(resolve,30));
-  assert.ok(calls.some(c=>c.command==='project_mesh_thumbnail'&&c.args.workspace==='ws-root'&&c.args.path==='mount.py#frame'),JSON.stringify(calls));
+  assert.ok(calls.some(c=>c.command==='connect_mesh_thumbnail'&&c.args.workspace==='ws-root'&&c.args.path==='mount.py#frame'),JSON.stringify(calls));
   assert.equal(document.querySelectorAll('.rq-part-preview canvas.stl-thumbnail').length,1,'expected Frame thumbnail canvas');
   const [,second]=document.querySelectorAll('button[aria-label=Part]');
   await act(async()=>second.dispatchEvent(new window.MouseEvent('click',{bubbles:true})));
   const stlOption=[...document.querySelectorAll('[role=option]')].find(el=>el.textContent.includes('beam_far.stl'));
   await act(async()=>stlOption.dispatchEvent(new window.MouseEvent('click',{bubbles:true})));
   await new Promise(resolve=>setTimeout(resolve,30));
-  assert.ok(calls.some(c=>c.command==='project_mesh_thumbnail'&&c.args.workspace==='ws-root'&&c.args.path==='parts/beam_far.stl'),JSON.stringify(calls));
+  assert.ok(calls.some(c=>c.command==='connect_mesh_thumbnail'&&c.args.workspace==='ws-root'&&c.args.path==='parts/beam_far.stl'),JSON.stringify(calls));
   assert.equal(document.querySelectorAll('.rq-part-preview canvas.stl-thumbnail').length,2,'expected both Frame and beam_far.stl thumbnail canvases');
  }finally{
   await act(async()=>root.unmount());
+  delete globalThis.IntersectionObserver;
   delete globalThis.__TAURI_INTERNALS__;
   console.error=error;
   await cleanup();
  }
+});
+
+test('filtering releases native render slots and keeps previews with another consumer',async()=>{
+ const {module:{loadStlThumbnail},cleanup}=await load('../src/stl-thumbnail.tsx');
+ const previous=Object.getOwnPropertyDescriptor(globalThis,'window');
+ const started=new Map(),stopped=[];
+ let nextId=0;
+ Object.defineProperty(globalThis,'window',{configurable:true,value:{__TAURI_INTERNALS__:{
+  transformCallback:()=>++nextId,
+  invoke:async(command,args)=>{
+   if(command==='connect_mesh_thumbnail')started.set(args.path,args.channel);
+   if(command==='disconnect_stream')stopped.push(args.subscriptionId);
+  }
+ }}});
+ try{
+  const request=(path,controller)=>loadStlThumbnail('project',path,controller.signal);
+  const controllers=Array.from({length:7},()=>new AbortController());
+  const paths=['wheel','wheel','axle','frame','gear','queued','new match'];
+  const pending=paths.map((path,i)=>request(path,controllers[i]));
+  await Promise.resolve();
+  assert.equal(started.size,4);
+  controllers[0].abort();
+  controllers[5].abort();
+  assert.equal(started.size,4);
+  controllers[1].abort();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(stopped,[started.get('wheel').id]);
+  assert.ok(started.has('new match'));
+  assert.ok(!started.has('queued'));
+  started.get('wheel').onmessage({error:'late reply'});
+  for(const controller of controllers)controller.abort();
+  await Promise.all(pending);
+ }finally{if(previous)Object.defineProperty(globalThis,'window',previous);else delete globalThis.window;await cleanup();}
 });

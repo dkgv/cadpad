@@ -394,6 +394,38 @@ pub async fn inspect_project_mesh(
         .map_err(error_value_owned)
 }
 #[tauri::command]
+pub async fn prepare_thumbnail_runtime(
+    core: State<'_, Core>,
+    subscriptions: State<'_, crate::subscriptions::Subscriptions>,
+    channel: tauri::ipc::Channel<Value>,
+) -> Result<(), Value> {
+    let core = core.inner().clone();
+    subscriptions.spawn(channel.id(), async move {
+        core.prepare_thumbnail_runtime().await;
+        drop(channel);
+    });
+    Ok(())
+}
+#[tauri::command]
+pub async fn connect_mesh_thumbnail(
+    core: State<'_, Core>,
+    subscriptions: State<'_, crate::subscriptions::Subscriptions>,
+    workspace: String,
+    path: String,
+    size: u32,
+    channel: tauri::ipc::Channel<Value>,
+) -> Result<(), Value> {
+    let core = core.inner().clone();
+    subscriptions.spawn(channel.id(), async move {
+        let reply = match core.project_mesh_thumbnail(&workspace, &path, size).await {
+            Ok(preview) => preview,
+            Err(error) => json!({"error": error.to_string()}),
+        };
+        let _ = channel.send(reply);
+    });
+    Ok(())
+}
+#[tauri::command]
 pub async fn project_mesh_thumbnail(
     core: State<'_, Core>,
     workspace: String,

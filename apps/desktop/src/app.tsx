@@ -1,3 +1,4 @@
+import {updateThumbnailRevision} from './stl-thumbnail';
 import {ChatImage} from './chat-image';
 import {encodeReferenceImage,MAX_ATTACHED_IMAGE,type AttachedImage} from './reference-image';
 import type {ModelOpenFrame} from './model-open-timing';
@@ -930,6 +931,9 @@ export function App({host}:{host?:SessionHost}={}) {
   }
   function adopt(next:Project) { if(!sessionAlive.current)return; if(!next||typeof next.workspace_id!=='string'||typeof next.revision!=='string'||!Array.isArray(next.model?.parts)||!Array.isArray(next.activity)||!next.parameters||typeof next.parameters!=='object')throw new Error('The workspace reply is invalid. Open another project or rebuild this workspace; existing projects are unchanged.'); if(hostRef.current&&next.workspace_id!==hostRef.current.workspaceId)return; const switching=currentProject.current?.workspace_id!==next.workspace_id;const rebuilding=currentProject.current?.revision!==next.revision;activeWorkspace.current=next.workspace_id;currentProject.current=next;setProject(next);hostRef.current?.onProject(next);if(switching||rebuilding){for(const timer of settleTimers.current.values())window.clearTimeout(timer);settleTimers.current.clear();if(interactiveThrottle.current!==null){window.clearTimeout(interactiveThrottle.current);interactiveThrottle.current=null;}if(draftUiFrame.current!==null){cancelAnimationFrame(draftUiFrame.current);draftUiFrame.current=null;}if(motionUiFrame.current!==null){cancelAnimationFrame(motionUiFrame.current);motionUiFrame.current=null;}pendingTargets.current.clear();draftCoordinates.current.clear();currentMotion.current=null;setManipulating(false);setSimulationRunning(false);setSimulationDynamic({});setPlaybackRunning(false);timeline.current=null;}receiveMotion(next.motion);if(switching)setJob(next.activity.find(job=>['queued','running'].includes(job.state))||next.activity.at(-1)||null); }
   useEffect(()=>{invoke<{workspace_id:string;name:string;running:number;model_parent?:string}[]>('workspaces').then(setWorkspaces).catch(e=>setError(message(e)));},[project?.workspace_id,project?.name,job?.state]);
+  useEffect(()=>{
+    if(project)updateThumbnailRevision(project.workspace_id,project.revision);
+  },[project?.workspace_id,project?.revision]);
   async function switchWorkspace(workspace:string){
     if(hostRef.current){hostRef.current.onOpenWorkspace(workspace);return;}
     // Invalidate callbacks from the previous tab before awaiting IPC.

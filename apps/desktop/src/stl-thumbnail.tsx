@@ -1,22 +1,35 @@
 import {useEffect,useRef,useState,type ReactNode} from 'react';
-import {invoke} from '@tauri-apps/api/core';
+import {Channel} from '@tauri-apps/api/core';
+import {connectNativeStream} from './native-stream';
 import {watchProjectFiles} from './project-files';
 
 /** Rendered edge in device pixels; CSS shows it at half size for sharp HiDPI rows. */
-const THUMB_PIXELS=64;
-const CACHE_LIMIT=200;
+const THUMB_PIXELS=80;
 const CONCURRENCY=4;
 
 type Thumb={size:number;pixels:Uint8Array};
 type Result=Thumb|{error:string};
 
-const cache=new Map<string,Promise<Result>>();
-const watched=new Map<string,()=>void>();
-const queue:Array<()=>void>=[];
+const cache=new Map<string,{promise:Promise<Result>;subscribe:(signal?:AbortSignal)=>void}>();
+// Keep decoded pixels while the workspace watcher can invalidate them. This
+// avoids re-reading and hashing the entire project when a picker reopens.
+const decoded=new Map<string,Thumb>();
+const queue=new Set<()=>void>();
 let running=0;
 
+let pumpScheduled=false;
+function schedulePump(){
+  if(pumpScheduled)return;
+  pumpScheduled=true;
+  // React can remove many rows in one commit. Let every cleanup withdraw its
+  // request before assigning the newly available native slots.
+  queueMicrotask(()=>{pumpScheduled=false;pump();});
+}
+
 function pump(){
-  while(running<CONCURRENCY&&queue.length){running++;queue.shift()!();}
+  while(running<CONCURRENCY&&queue.size){
+    const next=queue.values().next().value!;queue.delete(next);running++;next();
+  }
 }
 
 function decode(base64:string){
@@ -25,11 +38,41 @@ function decode(base64:string){
   return bytes;
 }
 
-/** Forget a workspace's thumbnails whenever its files change on disk. */
-function watch(workspace:string){
-  if(watched.has(workspace))return;
-  const clear=()=>{for(const key of cache.keys())if(key.startsWith(`${workspace}\n`))cache.delete(key);};
-  watched.set(workspace,watchProjectFiles(workspace,clear));
+function invalidate(workspace:string){
+  const prefix=`${workspace}\n`;
+  for(const key of cache.keys())if(key.startsWith(prefix))cache.delete(key);
+  for(const key of decoded.keys())if(key.startsWith(prefix))decoded.delete(key);
+}
+
+const refreshes=new Map<string,{callbacks:Set<()=>void>;stop:()=>void;revision?:string;idle?:ReturnType<typeof setTimeout>}>();
+
+export function updateThumbnailRevision(workspace:string,revision:string){
+  const group=refreshes.get(workspace);
+  if(!group||group.revision===revision)return;
+  group.revision=revision;
+  invalidate(workspace);
+  for(const callback of group.callbacks)callback();
+}
+
+function watchThumbnails(workspace:string,refresh:()=>void){
+  let group=refreshes.get(workspace);
+  if(!group){
+    const callbacks=new Set<()=>void>();
+    const stop=watchProjectFiles(workspace,()=>{
+      invalidate(workspace);
+      for(const callback of callbacks)callback();
+    },()=>invalidate(workspace));
+    group={callbacks,stop};
+    refreshes.set(workspace,group);
+  }
+  clearTimeout(group.idle);
+  group.callbacks.add(refresh);
+  return ()=>{
+    group.callbacks.delete(refresh);
+    if(!group.callbacks.size)group.idle=setTimeout(()=>{
+      group.stop();refreshes.delete(workspace);invalidate(workspace);
+    },60_000);
+  };
 }
 
 function errorText(value:unknown){
@@ -39,32 +82,58 @@ function errorText(value:unknown){
 }
 
 /** Queue one backend render; concurrent rows share one request per file. */
-export function loadStlThumbnail(workspace:string,path:string):Promise<Result>{
+export function loadStlThumbnail(workspace:string,path:string,signal?:AbortSignal):Promise<Result>{
   const key=`${workspace}\n${path}`;
+  const pixels=decoded.get(key);
+  if(pixels){
+    decoded.delete(key);decoded.set(key,pixels);
+    return Promise.resolve(pixels);
+  }
+  const dismissed={error:'Preview dismissed'};
+  if(signal?.aborted)return Promise.resolve(dismissed);
   const hit=cache.get(key);
-  if(hit){cache.delete(key);cache.set(key,hit);return hit;}
-  watch(workspace);
-  const request=new Promise<Result>(resolve=>{
-    queue.push(()=>{
-      let settled=false;
-      const done=(result:Result)=>{
-        if(settled)return;
-        settled=true;
-        clearTimeout(timer);
-        running--;
-        pump();
-        resolve(result);
-      };
-      const timer=setTimeout(()=>{cache.delete(key);done({error:'Thumbnail timed out'});},5000);
-      invoke<{size:number;pixels:string}>('project_mesh_thumbnail',{workspace,path,size:THUMB_PIXELS})
-        .then(result=>done({size:result.size,pixels:decode(result.pixels)}))
-        .catch(error=>{cache.delete(key);done({error:errorText(error)});});
-    });
-    pump();
-  });
-  cache.set(key,request);
-  while(cache.size>CACHE_LIMIT)cache.delete(cache.keys().next().value!);
-  return request;
+  if(hit){hit.subscribe(signal);return hit.promise;}
+
+  let resolve!:(result:Result)=>void;
+  const promise=new Promise<Result>(done=>{resolve=done;});
+  let disconnect:(()=>void)|undefined;
+  const consumers=new Set<AbortSignal|undefined>();
+  let settled=false;
+  function finish(result:Result){
+    if(settled)return;
+    settled=true;
+    const queued=queue.delete(start);
+    if(!queued)running--;
+    disconnect?.();
+    for(const consumer of consumers)consumer?.removeEventListener('abort',release);
+    if(cache.get(key)?.promise===promise){
+      cache.delete(key);
+      if(refreshes.has(workspace)&&!("error" in result)){
+        decoded.set(key,result);
+        if(decoded.size>200)decoded.delete(decoded.keys().next().value!);
+      }
+    }
+    resolve(result);schedulePump();
+  }
+  function release(){
+    if([...consumers].every(consumer=>consumer?.aborted))finish(dismissed);
+  }
+  function subscribe(consumer?:AbortSignal){
+    consumers.add(consumer);
+    consumer?.addEventListener('abort',release,{once:true});
+  }
+  function start(){
+    const channel=new Channel<{size:number;pixels:string}|{error:string}>();
+    channel.onmessage=reply=>{
+      try{finish('error' in reply?reply:{size:reply.size,pixels:decode(reply.pixels)});}
+      catch(error){finish({error:errorText(error)});}
+    };
+    disconnect=connectNativeStream('connect_mesh_thumbnail',channel,error=>finish({error:errorText(error)}),
+      {workspace,path,size:THUMB_PIXELS});
+  }
+  cache.set(key,{promise,subscribe});
+  subscribe(signal);queue.add(start);schedulePump();
+  return promise;
 }
 
 /** Base tint comes from CSS (`--muted`, mid grey in both themes). */
@@ -79,13 +148,21 @@ export function StlThumbnail({workspace,path,fallback,loading,onError}:{workspac
   const [thumb,setThumb]=useState<Thumb|null>(null);
   const [failed,setFailed]=useState(false);
   useEffect(()=>{
-    let active=true;setThumb(null);setFailed(false);
-    void loadStlThumbnail(workspace,path).then(result=>{
-      if(!active)return;
-      if('error' in result){setFailed(true);onError?.(result.error);}
-      else setThumb(result);
-    });
-    return()=>{active=false;};
+    let pending:AbortController|undefined;
+    setThumb(null);setFailed(false);
+    function refresh(){
+      pending?.abort();
+      const controller=new AbortController();
+      pending=controller;
+      void loadStlThumbnail(workspace,path,controller.signal).then(result=>{
+        if(controller.signal.aborted)return;
+        if('error' in result){setThumb(null);setFailed(true);onError?.(result.error);}
+        else {setFailed(false);setThumb(result);}
+      });
+    }
+    const stop=watchThumbnails(workspace,refresh);
+    refresh();
+    return ()=>{pending?.abort();stop();};
   },[workspace,path]);
   useEffect(()=>{
     const node=canvas.current;if(!node||!thumb)return;

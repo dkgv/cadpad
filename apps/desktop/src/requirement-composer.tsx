@@ -1,11 +1,17 @@
-import React,{useEffect,useId,useLayoutEffect,useRef,useState} from 'react';
+import React,{useEffect,useId,useLayoutEffect,useMemo,useRef,useState} from 'react';
+import {Channel} from '@tauri-apps/api/core';
+import {connectNativeStream} from './native-stream';
 import {createPortal} from 'react-dom';
 import type {RequirementModel} from './requirements';
 import {parseTokens,tokenFor} from './requirement-tokens';
 import {MentionList,clampIndex,filterMentions,matchesMention,mentionPopupPosition,orderMentions,useMentionSelection,type MentionChoice} from './mention-list';
 import {PART_FORMAT_ORDER,parsePartFile,partFileKey} from './part-files';
 
+import {Icon} from './ui';
+import {StlThumbnail} from './stl-thumbnail';
+
 type Props={
+  workspace?:string;
   id?:string;
   /** Plain string with `@[Label](entry#builder)` tokens. */
   value:string;
@@ -147,7 +153,51 @@ function serialize(root:Node):string{
   return out;
 }
 
-export function RequirementComposer({id,value,onChange,models,parts=[],openModels=[],label,placeholder,autoFocus,onSubmit}:Props){
+function thumbnailPath(entry:string,builder:string,part?:string){
+  if(part)return `${entry}#${builder}/${part}`;
+  return entry.toLowerCase().endsWith('.stl')&&builder==='$file'?entry:`${entry}#${builder}`;
+}
+
+const thumbnailRows=new Map<Element,(visible:boolean)=>void>();
+let thumbnailObserver:IntersectionObserver|undefined;
+
+function PickerThumbnail({workspace,path}:{workspace:string;path:string}){
+  const row=useRef<HTMLElement>(null);
+  const [visible,setVisible]=useState(false);
+  useEffect(()=>{
+    const node=row.current;
+    if(!node)return;
+    thumbnailObserver??=new IntersectionObserver(entries=>{
+      for(const entry of entries)thumbnailRows.get(entry.target)?.(entry.isIntersecting);
+    });
+    thumbnailRows.set(node,setVisible);
+    thumbnailObserver.observe(node);
+    return ()=>{
+      thumbnailRows.delete(node);
+      thumbnailObserver?.unobserve(node);
+      if(!thumbnailRows.size){thumbnailObserver?.disconnect();thumbnailObserver=undefined;}
+    };
+  },[]);
+  const spinner=<span className="model-opening-spinner"/>;
+  return <i ref={row} className="mention-thumb" aria-hidden="true">{visible
+    ?<StlThumbnail workspace={workspace} path={path} fallback={<Icon name="cube" size={14}/>} loading={spinner}/>
+    :spinner}</i>;
+}
+
+export function partThumbnail(source:{item:PickItem},workspace?:string){
+  const fallback=<Icon name="cube" size={14}/>;
+  if(!workspace)return fallback;
+  const target=source.item;
+  const {entry,builder}=target.item.model;
+  const path=thumbnailPath(entry,builder,target.kind==='part'?target.item.name:undefined);
+  return <PickerThumbnail key={path} workspace={workspace} path={path}/>;
+}
+
+export function RequirementComposer({workspace,id,value,onChange,models,parts=[],openModels=[],label,placeholder,autoFocus,onSubmit}:Props){
+  const hasPython=models.some(item=>item.model.entry.endsWith('.py'));
+  useEffect(()=>{
+    if(workspace&&hasPython)return connectNativeStream('prepare_thumbnail_runtime',new Channel(),()=>{});
+  },[workspace,hasPython]);
   const base=useId().replace(/:/g,'');
   const inputId=id??`composer-${base}`,listId=`${inputId}-list`,hintId=`${inputId}-hint`;
   const editor=useRef<HTMLDivElement>(null);
@@ -157,16 +207,46 @@ export function RequirementComposer({id,value,onChange,models,parts=[],openModel
   const [empty,setEmpty]=useState(!value);
   const [position,setPosition]=useState<React.CSSProperties>({});
 
+  const [preview,setPreview]=useState<{path:string;left:number;top:number}|null>(null);
+  useEffect(()=>{
+    if(!preview)return;
+    const dismiss=()=>setPreview(null);
+    window.addEventListener('scroll',dismiss,true);
+    window.addEventListener('resize',dismiss);
+    return ()=>{
+      window.removeEventListener('scroll',dismiss,true);
+      window.removeEventListener('resize',dismiss);
+    };
+  },[preview]);
+  function hoverChip(event:React.MouseEvent){
+    const chip=event.target;
+    if(!workspace||!(chip instanceof HTMLElement)||!isChip(chip)||chip.dataset.state!=='ok'){
+      setPreview(null);
+      return;
+    }
+    const {entry,builder,part}=chip.dataset;
+    if(!entry||!builder)return;
+    const rect=chip.getBoundingClientRect();
+    const left=Math.max(4,Math.min(rect.left,window.innerWidth-100));
+    const top=rect.bottom+100<=window.innerHeight?rect.bottom+4:Math.max(4,rect.top-100);
+    setPreview({path:thumbnailPath(entry,builder,part),left,top});
+  }
+
   const query=mention?.query??'';
   // Each row keeps its source item so the list can render labels while selection
   // still yields the model or part that produced it.
-  const all=requirementChoices(models,parts,openModels);
-  const sources=mention?all:[];
-  const filtered=filterMentions(sources.map(source=>source.choice),query);
-  const choices=orderMentions(filtered,query);
-  const {active,selected,move,hover,reset}=useMentionSelection(choices.length);
-  const byKey=new Map(sources.map(source=>[source.choice.key,source.item]));
+  const all=useMemo(()=>requirementChoices(models,parts,openModels),[models,parts,openModels]);
+  const byKey=useMemo(()=>new Map(all.map(source=>[source.choice.key,source.item])),[all]);
   const open=!!mention;
+  const choices=useMemo<MentionChoice[]>(()=>{
+    if(!open)return [];
+    const filtered=filterMentions(all.map(source=>source.choice),query);
+    return orderMentions(filtered,query).map(choice=>({
+      ...choice,icon:partThumbnail({item:byKey.get(choice.key)!},workspace)
+    }));
+  },[open,all,byKey,query,workspace]);
+  const {active,selected,move,hover,reset}=useMentionSelection(choices.length);
+
   const activeIndex=clampIndex(active,choices.length);
   const optionId=(index:number)=>`${inputId}-option-${index}`;
   const pick=(choice:MentionChoice)=>byKey.get(choice.key);
@@ -188,7 +268,7 @@ export function RequirementComposer({id,value,onChange,models,parts=[],openModel
   // The DOM is the source of truth while typing; an outside change (reset, seed) rebuilds it.
   useLayoutEffect(()=>{
     const root=editor.current;if(!root||value===lastValue.current)return;
-    fill(root,value);lastValue.current=value;setEmpty(!value);
+    setPreview(null);fill(root,value);lastValue.current=value;setEmpty(!value);
   },[value]);
   useEffect(()=>{
     const root=editor.current;if(!root)return;
@@ -349,8 +429,12 @@ export function RequirementComposer({id,value,onChange,models,parts=[],openModel
         aria-haspopup="listbox" aria-expanded={open} aria-controls={open?listId:undefined} aria-autocomplete="list"
         aria-activedescendant={open&&choices.length&&activeIndex>=0?optionId(activeIndex):undefined}
         contentEditable suppressContentEditableWarning spellCheck data-empty={empty||undefined} data-placeholder={placeholder}
+        onMouseOver={hoverChip} onMouseLeave={()=>setPreview(null)} onKeyDownCapture={()=>setPreview(null)}
         tabIndex={0} onInput={()=>{emit();detect();}} onKeyDown={onKeyDown} onPaste={onPaste} onCopy={onCopy} onCut={onCut}
         onBlur={()=>{setMention(null);dismissed.current=null;}}/>
+      {preview&&workspace&&!open&&createPortal(<div className="req-chip-preview" aria-hidden="true" style={{left:preview.left,top:preview.top}}>
+        <StlThumbnail key={preview.path} workspace={workspace} path={preview.path} fallback={<Icon name="cube" size={28}/>} loading={<span className="model-opening-spinner"/>}/>
+      </div>,document.body)}
       {open&&createPortal(<MentionList id={listId} label="Models and parts in this project" choices={choices} activeIndex={activeIndex} optionId={optionId}
         className="req-picker" optionClass="req-option" activeClass="on" onMouseDown={event=>event.preventDefault()}
         style={position} selected={selected} onHover={hover} onChoose={chooseChoice}

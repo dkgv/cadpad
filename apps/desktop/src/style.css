@@ -717,6 +717,9 @@ textarea,
 .req-chip.is-link:hover{filter:brightness(.96)}
 .req-chip.is-link:focus-visible{outline:2px solid #1684f438;outline-offset:1px}
 .req-chip.unresolved{background:var(--warn-bg);border-color:var(--warn-border);color:var(--warn-text)}
+.mention-thumb .model-opening-spinner,.req-chip-preview .model-opening-spinner{width:12px;height:12px;border-width:1px;opacity:.55;animation-duration:3.6s}
+.req-chip-preview{position:fixed;z-index:1000;pointer-events:none;display:grid;place-items:center;box-sizing:border-box;width:96px;height:96px;padding:6px;color:var(--muted);background:var(--surface);border:1px solid var(--border);border-radius:10px;box-shadow:var(--shadow)}
+.req-chip-preview canvas{width:100%;height:100%}
 .req-picker{position:fixed;z-index:1000;padding:4px;max-height:220px;overflow-y:auto;overflow-x:hidden;background:var(--surface);border:1px solid var(--border);border-radius:10px;box-shadow:var(--shadow);font-size:12px;line-height:1.4}
 .req-option{display:flex;align-items:center;gap:7px;min-height:28px;padding:4px 8px;border-radius:6px;cursor:pointer;min-width:0}
 .req-option>span{flex:none;max-width:60%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

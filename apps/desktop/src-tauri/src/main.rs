@@ -311,6 +311,8 @@ fn main() {
             files::project_meshes,
             files::inspect_project_mesh,
             files::project_mesh_thumbnail,
+            files::connect_mesh_thumbnail,
+            files::prepare_thumbnail_runtime,
             files::work_on_project_builder,
             files::open_project_model,
             files::choose_image,
