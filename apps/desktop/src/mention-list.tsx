@@ -24,7 +24,8 @@ const MAX_SCORE=Number.MAX_SAFE_INTEGER;
 
 /**
  * Lowercase and treat path/word separators as word breaks, so `v1_frame_name`,
- * `v1-frame-name` and `v1 frame name` are all searched the same way.
+ * `v1-frame-name` and `v1 frame name` are all searched the same way. Matching
+ * also accepts the query with separators dropped (see `matchesCompact`).
  */
 export function normalizeMention(value:string){
   return value.toLocaleLowerCase().replace(/[\\/._-]+/g,' ').replace(/\s+/g,' ').trim();
@@ -72,8 +73,17 @@ function matchTokens(text:string,tokens:string[]){
   return score;
 }
 
+/**
+ * Separators are optional: `frontplate` finds `front_plate.py` and `front plate`
+ * finds `frontplate.py`. Short queries skip this so they don't match too much.
+ */
+function matchesCompact(text:string,needle:string){
+  const compact=needle.replaceAll(' ','');
+  return compact.length>=3&&text.replaceAll(' ','').includes(compact);
+}
+
 function matchesText(text:string,needle:string,tokens:string[]){
-  return text.includes(needle)||matchTokens(text,tokens)!==null;
+  return text.includes(needle)||matchTokens(text,tokens)!==null||matchesCompact(text,needle);
 }
 
 /** True when `choice` satisfies `query` (any word order, fuzzy longer tokens). */
@@ -91,7 +101,8 @@ export function matchesMention(choice:MentionChoice,query:string){
 export function filterMentions(choices:MentionChoice[],query:string):MentionChoice[]{
   const needle=normalizeMention(query);
   if(!needle)return choices;
-  return choices.filter(choice=>matchesMention(choice,query));
+  const tokens=needle.split(' ');
+  return choices.filter(choice=>matchesText(normalizeMention(choice.search??`${choice.label} ${choice.detail??''}`),needle,tokens));
 }
 
 /**
@@ -122,8 +133,10 @@ export function scoreMention(choice:MentionChoice,query:string):number{
       if(detailMatch!==null){band=5;fuzzy=detailMatch;}
       else{
         const haystackMatch=matchTokens(haystack,tokens);
-        if(haystackMatch===null)return MAX_SCORE;
-        band=6;fuzzy=haystackMatch;
+        if(haystackMatch!==null){band=6;fuzzy=haystackMatch;}
+        else if(matchesCompact(label,needle)){band=6;fuzzy=999_999;}
+        else if(matchesCompact(haystack,needle)){band=7;fuzzy=0;}
+        else return MAX_SCORE;
       }
     }
   }

@@ -240,6 +240,15 @@ test('mention ordering prefers open tabs, then best matches',async()=>{
   // Underscores/hyphens act as word breaks and words may be out of order.
   assert.deepEqual(filterMentions([{key:'frame',label:'v1_frame_name'}],'frame v1').map(item=>item.key),['frame']);
   assert.deepEqual(filterMentions([{key:'frame',label:'v1-frame-name'}],'name v1').map(item=>item.key),['frame']);
+  // A space, an underscore or no separator at all are interchangeable.
+  const plate=[{key:'plate',label:'front_plate.py',search:'parts/front_plate.py'}];
+  for(const query of ['front plate','front_plate','frontplate','front_pl','frontpl'])
+    assert.deepEqual(filterMentions(plate,query).map(item=>item.key),['plate'],query);
+  assert.deepEqual(filterMentions([{key:'plate',label:'frontplate.py'}],'front plate').map(item=>item.key),['plate']);
+  // Tokens still beat a separator-free match, which still beats nothing.
+  const joined=[{key:'joined',label:'frontplate_v2'},{key:'split',label:'front_plate'}];
+  assert.deepEqual(orderMentions(joined,'front plate').map(item=>item.key),['split','joined']);
+  assert.deepEqual(filterMentions([{key:'ab',label:'a_b'}],'ab').map(item=>item.key),[]);
   // File path segments count as separate words.
   assert.deepEqual(filterMentions([{key:'rail',label:'parts/rail.py'}],'rail py').map(item=>item.key),['rail']);
   // Longer tokens tolerate a typo via subsequence matching.
