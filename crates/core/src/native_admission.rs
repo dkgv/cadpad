@@ -165,6 +165,13 @@ impl Core {
         })
     }
 
+    pub(crate) async fn spare_preview_slot(&self) -> Option<(Slot, tokio::sync::OwnedSemaphorePermit)> {
+        let permit = self.construction_slots.clone().try_acquire_owned().ok()?;
+        let root = self.root.clone();
+        let lease = tokio::task::spawn_blocking(move || try_lease(&root)).await.ok()?.ok()??;
+        Some((self.admit_lease(lease).ok()?, permit))
+    }
+
     /// Reserve both resources without retaining either while waiting for the
     /// other. Queued construction must not evict a warm registry or reserve an
     /// interpreter slot until construction can actually start.
@@ -189,6 +196,7 @@ impl Core {
                 match self.admit_lease(lease) {
                     Ok(slot) => return Ok((slot, construction)),
                     Err(error) if error.code() == "RAM_QUOTA_EXCEEDED" => {
+                        self.preview_standby.lock().unwrap().take();
                         drop(construction);
                         if let Some(mut worker) = self.worker_cache.retire_oldest().await {
                             let mut stopped = tokio::spawn(async move { worker.stop().await });
@@ -203,6 +211,7 @@ impl Core {
                     Err(error) => return Err(error),
                 }
             }
+            self.preview_standby.lock().unwrap().take();
             drop(construction);
             // Wait/retire without holding construction capacity. A warm repair
             // may itself need that capacity before releasing its registry.

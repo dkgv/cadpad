@@ -268,6 +268,9 @@ pub struct Core {
     blob_publication: Arc<tokio::sync::RwLock<()>>,
     display_publication: Arc<tokio::sync::RwLock<()>>,
     cache_collection: Arc<Mutex<()>>,
+    thumbnail_cache: Arc<Mutex<project_entry::ThumbnailCache>>,
+    preview_standby: Arc<std::sync::Mutex<Option<project_entry::PreviewClaim>>>,
+    thumbnail_scans: Arc<Mutex<project_entry::ThumbnailScans>>,
     display_use: Arc<cache::DisplayUse>,
     construction_slots: Arc<tokio::sync::Semaphore>,
     worker_cache: Arc<worker_cache::WorkerCache>,
@@ -421,6 +424,9 @@ impl Core {
             blob_publication: Arc::new(tokio::sync::RwLock::new(())),
             display_publication: Arc::new(tokio::sync::RwLock::new(())),
             cache_collection: Arc::new(Mutex::new(())),
+            thumbnail_cache: Default::default(),
+            preview_standby: Default::default(),
+            thumbnail_scans: Default::default(),
             display_use: Arc::new(cache::DisplayUse::default()),
             construction_slots: Arc::new(tokio::sync::Semaphore::new(
                 construction::MAX_CONSTRUCTIONS,
@@ -838,7 +844,11 @@ impl Core {
             let _publication = self.display_publication.read().await;
             cache::Run::new(root)?
         };
-        let root = run.source.clone();
+        self.write_run_sources(&run.source, inputs).await?;
+        Ok(run)
+    }
+
+    async fn write_run_sources(&self, root: &std::path::Path, inputs: &Inputs) -> Result<()> {
         for (path, source) in &inputs.files {
             validate_path(path)?;
             let path = root.join(path);
@@ -861,7 +871,7 @@ impl Core {
             tokio::fs::create_dir_all(target.parent().unwrap()).await?;
             tokio::fs::write(target, blob).await?;
         }
-        Ok(run)
+        Ok(())
     }
     async fn run_build(
         &self,

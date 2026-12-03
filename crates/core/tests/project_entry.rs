@@ -1402,9 +1402,11 @@ async fn project_mesh_thumbnail_renders_stl_and_built_model_from_either_workspac
     let root = temp.path().join("design");
     let sub = root.join("parts/tensioner/crank_screw/v1");
     std::fs::create_dir_all(&sub).unwrap();
+    let builds = temp.path().join("thumbnail-builds");
+    let marker = serde_json::to_string(&builds).unwrap();
     std::fs::write(
         sub.join("mount.py"),
-        "import cadquery as cq\ndef frame(context):\n    context.show(cq.Workplane().box(20, 10, 5), name='frame')\n",
+        format!("import cadquery as cq\ndef frame(context):\n    with open({marker}, 'a') as log: log.write('1')\n    context.show(cq.Workplane().box(20, 10, 5), name='frame')\n"),
     )
     .unwrap();
     let stl_src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1413,6 +1415,18 @@ async fn project_mesh_thumbnail_renders_stl_and_built_model_from_either_workspac
     portable::initialize_project_browser(&root).unwrap();
     let core = Core::open(temp.path().join("app"), config()).await.unwrap();
     let project = core.open_project(root.clone(), "user").await.unwrap();
+    let cold = core.project_mesh_thumbnail(&project.workspace_id,
+        "parts/tensioner/crank_screw/v1/mount.py#frame/frame", 64).await.unwrap();
+    assert!(!cold["pixels"].as_str().unwrap().is_empty());
+    let count = std::fs::read(&builds).unwrap().len();
+    let warm = core.project_mesh_thumbnail(&project.workspace_id,
+        "parts/tensioner/crank_screw/v1/mount.py#frame/frame", 64).await.unwrap();
+    assert_eq!(cold, warm);
+    assert_eq!(std::fs::read(&builds).unwrap().len(), count);
+    // The model row and its part rows share one interpreter build.
+    core.project_mesh_thumbnail(&project.workspace_id,
+        "parts/tensioner/crank_screw/v1/mount.py#frame", 64).await.unwrap();
+    assert_eq!(std::fs::read(&builds).unwrap().len(), count);
     let (frame_ws, job) = core
         .open_project_model(
             &project.workspace_id,
@@ -1440,4 +1454,41 @@ async fn project_mesh_thumbnail_renders_stl_and_built_model_from_either_workspac
             assert!(!reply["pixels"].as_str().unwrap().is_empty(), "ws={ws} path={path}");
         }
     }
+    let entry = sub.join("mount.py");
+    let source = std::fs::read_to_string(&entry).unwrap();
+    std::fs::write(entry, source.replace("20, 10, 5", "2, 2, 20")).unwrap();
+    let changed = core.project_mesh_thumbnail(&frame_ws,
+        "parts/tensioner/crank_screw/v1/mount.py#frame/frame", 64).await.unwrap();
+    assert_ne!(cold["pixels"], changed["pixels"], "stale open views must not mask disk edits");
+
+}
+
+#[tokio::test]
+async fn dismissing_thumbnail_stops_running_builder() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("design");
+    std::fs::create_dir(&root).unwrap();
+    let started = temp.path().join("started");
+    let finished = temp.path().join("finished");
+    let source = format!(
+        "import cadquery as cq\nimport time\nfrom pathlib import Path\ndef frame(context):\n    Path({}).touch()\n    time.sleep(1)\n    Path({}).touch()\n    context.show(cq.Workplane().box(1,2,3), name='frame')\n",
+        serde_json::to_string(&started).unwrap(), serde_json::to_string(&finished).unwrap()
+    );
+    std::fs::write(root.join("mount.py"), source).unwrap();
+    portable::initialize_project_browser(&root).unwrap();
+    let core = Core::open(temp.path().join("app"), config()).await.unwrap();
+    let project = core.open_project(root, "user").await.unwrap();
+    let task = tokio::spawn(async move {
+        core.project_mesh_thumbnail(&project.workspace_id, "mount.py#frame", 64).await
+    });
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !started.exists() {
+            assert!(!task.is_finished(), "preview exited before running the builder");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(!finished.exists(), "dismissed preview kept executing Python");
 }

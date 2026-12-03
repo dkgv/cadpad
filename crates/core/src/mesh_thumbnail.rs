@@ -5,8 +5,8 @@ use crate::{Result, portable};
 
 /// Largest thumbnail edge the renderer accepts, in output pixels.
 pub const MAX_THUMBNAIL_SIZE: u32 = 256;
-const SUPERSAMPLE: usize = 2;
-const MAX_THUMBNAIL_TRIANGLES: usize = 4_000;
+const SUPERSAMPLE: usize = 3;
+const MAX_THUMBNAIL_TRIANGLES: usize = 6_000;
 
 /// Rendered thumbnail as `size × size` pairs of (shade, alpha) bytes. Shade 255 is
 /// a face turned straight at the light; alpha 0 is background.
@@ -110,23 +110,45 @@ fn binary_stl_sample(bytes: &[u8]) -> Option<(V3, V3, Vec<[V3; 3]>)> {
     Some((min, max, sampled))
 }
 
+/// Dropping the awaiting request closes the receiver, including while a blocking
+/// rasterizer is running on another thread.
+pub(crate) async fn background(
+    render: impl FnOnce(&dyn Fn() -> Result<()>) -> Result<Thumbnail> + Send + 'static,
+) -> Result<Thumbnail> {
+    let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
+    let result = tokio::task::spawn_blocking(move || {
+        let check = || if sender.is_closed() {
+            Err(crate::Error::domain("CANCELLED", "Thumbnail dismissed"))
+        } else { Ok(()) };
+        check()?;
+        render(&check)
+    }).await.map_err(|_| crate::Error::domain("IO_ERROR", "Could not render thumbnail"))?;
+    drop(receiver);
+    result
+}
+
 /// Render `bytes` (binary or ASCII STL) to a square shaded thumbnail.
 pub fn render_stl_thumbnail(bytes: &[u8], size: u32) -> Result<Thumbnail> {
+    render_stl_checked(bytes, size, &|| Ok(()))
+}
+
+pub(crate) fn render_stl_checked(bytes: &[u8], size: u32, check: &dyn Fn() -> Result<()>) -> Result<Thumbnail> {
     if let Some((min, max, sampled)) = binary_stl_sample(bytes) {
-        return render_triangles(min, max, size, |emit| {
+        return render_triangles(min, max, size, check, |emit| {
             for tri in sampled {
                 emit(tri)?;
             }
             Ok(())
         });
     }
-    let summary = portable::summarize_stl(bytes)?;
+    let summary = portable::visit_stl(bytes, |_| check())?;
     let stride = (summary.triangles as usize / MAX_THUMBNAIL_TRIANGLES).max(1);
-    render_triangles(summary.min, summary.max, size, |emit| {
+    render_triangles(summary.min, summary.max, size, check, |emit| {
         let mut world = [[0.0; 3]; 3];
         let mut filled = 0;
         let mut tri_index = 0usize;
         portable::visit_stl(bytes, |point| {
+            check()?;
             world[filled] = point;
             filled += 1;
             if filled == 3 {
@@ -145,6 +167,10 @@ pub fn render_stl_thumbnail(bytes: &[u8], size: u32) -> Result<Thumbnail> {
 /// Render one or more indexed triangle meshes (`(vertices_f32_le, triangles_u32_le)`)
 /// to a square shaded thumbnail.
 pub fn render_indexed_mesh_thumbnail(meshes: &[(&[u8], &[u8])], size: u32) -> Result<Thumbnail> {
+    render_indexed_checked(meshes, size, &|| Ok(()))
+}
+
+pub(crate) fn render_indexed_checked(meshes: &[(&[u8], &[u8])], size: u32, check: &dyn Fn() -> Result<()>) -> Result<Thumbnail> {
     let vertex = |bytes: &[u8], index: usize| -> Option<V3> {
         let off = index.checked_mul(12)?;
         let slice = bytes.get(off..off + 12)?;
@@ -155,36 +181,35 @@ pub fn render_indexed_mesh_thumbnail(meshes: &[(&[u8], &[u8])], size: u32) -> Re
         ])
     };
     let total_tris: usize = meshes.iter().map(|&(_, tris)| tris.len() / 12).sum();
-    let stride = (total_tris / MAX_THUMBNAIL_TRIANGLES).max(1);
+    let stride = total_tris.div_ceil(MAX_THUMBNAIL_TRIANGLES).max(1);
     let mut min = [f64::INFINITY; 3];
     let mut max = [f64::NEG_INFINITY; 3];
     let mut sampled = Vec::with_capacity(total_tris.min(MAX_THUMBNAIL_TRIANGLES));
     let mut tri_index = 0usize;
     for &(verts, tris) in meshes {
-        for chunk in tris.chunks_exact(12) {
-            if tri_index.is_multiple_of(stride) {
-                let i0 = u32::from_le_bytes(chunk[0..4].try_into().unwrap()) as usize;
-                let i1 = u32::from_le_bytes(chunk[4..8].try_into().unwrap()) as usize;
-                let i2 = u32::from_le_bytes(chunk[8..12].try_into().unwrap()) as usize;
-                if let (Some(a), Some(b), Some(c)) =
-                    (vertex(verts, i0), vertex(verts, i1), vertex(verts, i2))
-                {
-                    for p in [a, b, c] {
-                        for axis in 0..3 {
-                            min[axis] = min[axis].min(p[axis]);
-                            max[axis] = max[axis].max(p[axis]);
-                        }
+        let skip = (stride - tri_index % stride) % stride;
+        for chunk in tris.chunks_exact(12).skip(skip).step_by(stride) {
+            let i0 = u32::from_le_bytes(chunk[0..4].try_into().unwrap()) as usize;
+            let i1 = u32::from_le_bytes(chunk[4..8].try_into().unwrap()) as usize;
+            let i2 = u32::from_le_bytes(chunk[8..12].try_into().unwrap()) as usize;
+            if let (Some(a), Some(b), Some(c)) =
+                (vertex(verts, i0), vertex(verts, i1), vertex(verts, i2))
+            {
+                for p in [a, b, c] {
+                    for axis in 0..3 {
+                        min[axis] = min[axis].min(p[axis]);
+                        max[axis] = max[axis].max(p[axis]);
                     }
-                    sampled.push([a, b, c]);
                 }
+                sampled.push([a, b, c]);
             }
-            tri_index += 1;
         }
+        tri_index += tris.len() / 12;
     }
     if sampled.is_empty() {
         return Err(crate::Error::domain("INVALID_GEOMETRY", "Mesh has no triangles"));
     }
-    render_triangles(min, max, size, |emit| {
+    render_triangles(min, max, size, check, |emit| {
         for tri in sampled {
             emit(tri)?;
         }
@@ -196,6 +221,7 @@ fn render_triangles(
     min: V3,
     max: V3,
     size: u32,
+    check: &dyn Fn() -> Result<()>,
     visit: impl FnOnce(&mut dyn FnMut([V3; 3]) -> Result<()>) -> Result<()>,
 ) -> Result<Thumbnail> {
     let size = size.clamp(8, MAX_THUMBNAIL_SIZE);
@@ -238,6 +264,7 @@ fn render_triangles(
     let mut depth = vec![f64::NEG_INFINITY; render * render];
     let mut shade = vec![0u8; render * render];
     let mut emit = |world: [V3; 3]| -> Result<()> {
+        check()?;
         let triangle = [to_screen(world[0]), to_screen(world[1]), to_screen(world[2])];
         let normal = normalize(cross(sub(world[1], world[0]), sub(world[2], world[0])));
         // STL winding is unreliable, so light both sides of every face.

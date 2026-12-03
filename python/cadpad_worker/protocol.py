@@ -32,6 +32,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--generation", required=True)
+    parser.add_argument("--preload-thumbnail", action="store_true")
     options = parser.parse_args()
     # Keep a private protocol descriptor. Native libraries and generated scripts
     # writing fd 1 cannot corrupt newline framing on the private pipe.
@@ -39,6 +40,8 @@ def main():
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
     # Source analysis is AST-only. Loading the native CAD stack for these
     # short-lived workers costs seconds and hundreds of MB per request.
+    if options.preload_thumbnail:
+        from .model import Model
     model = None
     for line in sys.stdin:
         request = {}
@@ -59,7 +62,7 @@ def main():
             revision = request["revision"]
             method = request["method"]
             args = request.get("params", {})
-            if method not in ("build", "analyze_entry", "index_sources", "find_symbol") and (model is None or revision != model.revision):
+            if method not in ("build", "thumbnail", "analyze_entry", "index_sources", "find_symbol") and (model is None or revision != model.revision):
                 raise DomainError("STALE_ENTITY", "Worker retains a different revision")
             with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
                 if method == "index_sources":
@@ -71,11 +74,11 @@ def main():
                 elif method == "analyze_entry":
                     from .entrypoint import analyze
                     result = analyze(args)
-                elif method == "build":
+                elif method in ("build", "thumbnail"):
                     if model is None:
                         from .model import Model
                         model = Model(options.cache)
-                    result = model.build(args, revision)
+                    result = model.build(args, revision, thumbnail=method == "thumbnail")
                 elif method == "inspect":
                     result = model.inspect(args)
                 elif method == "resolve_features":

@@ -229,7 +229,7 @@ class Model:
             temporary.unlink(missing_ok=True)
         return {"handle": handle, "bytes": len(data), "sha256": digest}
 
-    def build(self, args, revision):
+    def build(self, args, revision, *, thumbnail=False):
         if self.built:
             raise DomainError("UNSUPPORTED_OPERATION", "Build requires a fresh candidate worker")
         self.built = True
@@ -423,7 +423,7 @@ class Model:
             else:
                 shape = obj
                 marks = [getattr(shape, "_cadpad_placement", None)] if isinstance(shape, cq.Shape) else []
-            if not isinstance(shape, cq.Shape) or shape.isNull() or not shape.isValid():
+            if not isinstance(shape, cq.Shape) or shape.isNull() or (not thumbnail and not shape.isValid()):
                 raise DomainError("INVALID_GEOMETRY", f"Invalid published shape: {name}")
             if kind is not None and (kind not in ("solid", "surface", "wire") or
                     kind == "solid" and not shape.Solids() or
@@ -642,9 +642,27 @@ class Model:
             if entry_path.parent != source_root:
                 sys.path.insert(0, str(entry_path.parent))
             os.chdir(source_root)
-            if old_profile is None:
+            if old_profile is None and not thumbnail:
                 sys.setprofile(profile)
-            namespace = runpy.run_path(str(entry_path), init_globals=dict(helpers), run_name="__main__")
+            if thumbnail and args.get("analysis"):
+                from .entrypoint import analyze, index_sources
+                analysis = dict(args["analysis"])
+                analysis["source"] = (source_root / analysis["entry"]).read_text(encoding="utf-8")
+                if analysis["builder"] == "$group":
+                    sources = {path: (source_root / path).read_text(encoding="utf-8") for path in analysis["source_paths"]}
+                    files = index_sources({"sources": sources})["files"]
+                    file = next(item for item in files if item["path"] == analysis["entry"])
+                    analysis["group_builders"] = [item["id"] for item in file["builders"]
+                                                  if item["available"] and item["id"].isidentifier()
+                                                  and item["kind"] in ("geometry_candidate", "part", "assembly")]
+                options = analyze(analysis)["options"]
+                adapter = next((o["source"] for o in options if o["available"] and o["id"] == analysis["builder"]), None)
+                if adapter is None:
+                    raise DomainError("INVALID_REQUEST", "Choose an available geometry builder")
+                namespace = dict(helpers, __name__="__main__", __file__=str(entry_path))
+                exec(compile(adapter, str(entry_path), "exec"), namespace)
+            else:
+                namespace = runpy.run_path(str(entry_path), init_globals=dict(helpers), run_name="__main__")
             if callable(namespace.get("build")):
                 namespace["build"](context)
             if not self.parts and isinstance(namespace.get("result"), (cq.Workplane, cq.Shape, cq.Assembly)):
@@ -660,6 +678,8 @@ class Model:
                 sys.setprofile(None)
             os.chdir(old_cwd)
             sys.path[:] = old_path
+        if thumbnail:
+            return self._thumbnail_mesh(args.get("part"))
         if history_names:
             self._history_names = {}
             for part in self.parts.values():
@@ -727,6 +747,52 @@ class Model:
         self._publication_result = finite(result)
         self._mesh_reuse = {}
         return self._publication_result
+
+    def _thumbnail_mesh(self, name):
+        """Coarse binary STL (at most 6,000 facets) per published part, for the
+        desktop isometric rasterizer. One build serves every part's preview, so
+        all parts are returned; `name` only checks the requested part exists.
+
+        Meshing and facet extraction stay native: cadquery's `tessellate()`
+        builds a Python `Vector` per node, which dominated preview time.
+        """
+        import base64
+        from OCP.Bnd import Bnd_Box
+        from OCP.BRepBndLib import BRepBndLib
+        from OCP.BRepMesh import BRepMesh_IncrementalMesh
+        from OCP.StlAPI import StlAPI_Writer
+
+        if not self.parts or (name is not None and name not in self.parts):
+            raise DomainError("NOT_FOUND", "No published geometry for this preview")
+        meshes = {}
+        with tempfile.TemporaryDirectory(dir=self.cache) as scratch:
+            target = str(Path(scratch) / "part.stl")
+            for part in self.parts.values():
+                shape = part.shape.moved(cq.Location(cq.Vector(*part.position)))
+                # A 64 px preview resolves ~1/64 of the model; finer meshing is wasted.
+                # The loose geometric box is enough here; cadquery's precise
+                # BoundingBox() can cost more than the meshing itself.
+                box = Bnd_Box()
+                BRepBndLib.Add_s(shape.wrapped, box, False)
+                diagonal = math.sqrt(box.SquareExtent()) if not box.IsVoid() else math.inf
+                tolerance = max(0.05, min(diagonal / 300, 5.0)) if math.isfinite(diagonal) else 0.5
+                BRepMesh_IncrementalMesh(shape.wrapped, tolerance, False, 0.5, True)
+                writer = StlAPI_Writer()
+                writer.ASCIIMode = False
+                if not writer.Write(shape.wrapped, target):
+                    continue
+                data = Path(target).read_bytes()
+                count = int.from_bytes(data[80:84], "little") if len(data) >= 84 else 0
+                if count == 0:
+                    continue
+                stride = max(1, math.ceil(count / 6000))
+                records = memoryview(data)[84:84 + 50 * count]
+                sampled = [records[50 * index:50 * index + 50] for index in range(0, count, stride)]
+                payload = bytes(80) + len(sampled).to_bytes(4, "little") + b"".join(sampled)
+                meshes[part.name] = base64.b64encode(payload).decode("ascii")
+        if not meshes or (name is not None and name not in meshes):
+            raise DomainError("INVALID_GEOMETRY", "Preview mesh has no faces")
+        return {"parts": meshes}
 
     def remesh(self, args=None):
         if self._publication_result is None:

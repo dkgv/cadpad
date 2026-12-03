@@ -6,6 +6,21 @@ use std::path::{Path, PathBuf};
 const MODEL_FILE_BUILDER: &str = "$file";
 const MODEL_FILE_COMMENT: &str = "# Project model file: ";
 
+// A cell shares one in-flight render across windows and model views. Successful
+// renders stay in a bounded LRU. A failed initialization can be retried.
+type ThumbnailCell = std::sync::Arc<tokio::sync::OnceCell<Value>>;
+pub(crate) type ThumbnailCache = std::collections::VecDeque<(String, ThumbnailCell)>;
+
+type ScanCell = tokio::sync::OnceCell<portable::Loaded>;
+pub(crate) type ThumbnailScans = std::collections::HashMap<PathBuf, std::sync::Weak<ScanCell>>;
+
+pub(crate) struct PreviewRuntime {
+    worker: Worker,
+    source: PathBuf,
+    _scratch: tempfile::TempDir,
+}
+pub(crate) type PreviewClaim = tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<PreviewRuntime>>;
+
 fn model_file_asset(entry: &str) -> String {
     if let Some(asset) = entry.strip_prefix("assets/") {
         return asset.into();
@@ -321,6 +336,307 @@ impl Core {
         path: &str,
         size: u32,
     ) -> Result<Value> {
+        let root = self.requirement_owner(workspace).await?;
+        let entry = path.split('#').next().unwrap_or(path);
+        if entry.to_ascii_lowercase().ends_with(".stl") {
+            let bytes = self.read_project_mesh(&root, entry, "preview").await?;
+            let key = format!("stl:{}:{size}", portable::bytes_hash(&bytes));
+            let cell = self.thumbnail_cell(key).await;
+            let result = cell.get_or_try_init(|| async move {
+                use base64::Engine;
+                let thumb = crate::mesh_thumbnail::background(move |check|
+                    crate::mesh_thumbnail::render_stl_checked(&bytes, size, check)
+                ).await?;
+                Ok::<_, Error>(json!({"size":thumb.size, "pixels":base64::engine::general_purpose::STANDARD.encode(thumb.pixels)}))
+            }).await?;
+            let mut reply = result.clone();
+            reply["path"] = json!(path);
+            return Ok(reply);
+        }
+        if self.workspace_metadata(&root).await?[&root]
+            .stored
+            .project
+            .is_none()
+        {
+            return self
+                .render_project_thumbnail(workspace, path, size, None, None)
+                .await;
+        }
+        let directory = self.project_directory(&root).await?;
+        let scan = {
+            let mut scans = self.thumbnail_scans.lock().await;
+            scans.retain(|_, cell| cell.strong_count() > 0);
+            let cell = scans
+                .get(&directory)
+                .and_then(|cell| cell.upgrade())
+                .filter(|cell| cell.get().is_none())
+                .unwrap_or_default();
+            scans.insert(directory.clone(), std::sync::Arc::downgrade(&cell));
+            cell
+        };
+        let disk = scan
+            .get_or_try_init(|| async {
+                let directory = directory.clone();
+                tokio::task::spawn_blocking(move || portable::read_project_metadata(&directory))
+                    .await
+                    .map_err(|_| {
+                        Error::domain("IO_ERROR", "Could not fingerprint preview inputs")
+                    })?
+            })
+            .await?;
+        let asset = if portable::model_file_format(entry).is_some() && !entry.starts_with("assets/")
+        {
+            Some(portable::bytes_hash(
+                &read_project_model_file(directory.clone(), entry).await?,
+            ))
+        } else {
+            None
+        };
+        let overrides = self.unsaved_source_overrides(workspace).await?;
+        let edited = if overrides.is_empty() {
+            None
+        } else {
+            let mut inputs = disk.inputs.clone();
+            inputs.files.extend(overrides.clone());
+            Some(inputs)
+        };
+        let inputs = edited.as_ref().unwrap_or(&disk.inputs);
+        let fingerprint = if edited.is_some() {
+            portable::fingerprint(inputs)?
+        } else {
+            disk.fingerprint.clone()
+        };
+        let key = portable::bytes_hash(&serde_json::to_vec(&(&fingerprint, &asset, path, size))?);
+        let cell = self.thumbnail_cell(key).await;
+        cell.get_or_try_init(|| {
+            self.build_thumbnail(
+                workspace,
+                path,
+                size,
+                &fingerprint,
+                asset.as_deref(),
+                &overrides,
+                inputs.clone(),
+                directory,
+            )
+        })
+        .await
+        .cloned()
+    }
+
+    async fn thumbnail_cell(&self, key: String) -> ThumbnailCell {
+        let mut cache = self.thumbnail_cache.lock().await;
+        let cell = cache
+            .iter()
+            .position(|(existing, _)| existing == &key)
+            .and_then(|index| cache.remove(index))
+            .map(|(_, cell)| cell)
+            .unwrap_or_default();
+        cache.push_back((key, cell.clone()));
+        if cache.len() > 200 {
+            cache.pop_front();
+        }
+        cell
+    }
+
+    async fn preview_runtime(&self, slot: crate::native_admission::Slot) -> Result<PreviewRuntime> {
+        let scratch = tempfile::tempdir_in(&self.root)?;
+        let run = crate::cache::Run::new(scratch.path().join("run"))?;
+        let source = run.source.clone();
+        let mut config = self.config.clone();
+        config.args.push("--preload-thumbnail".into());
+        let worker = Worker::spawn_admitted(&config, scratch.path().join("cache"), Some(run), slot).await?;
+        Ok(PreviewRuntime { worker, source, _scratch: scratch })
+    }
+
+    /// Hold a clean interpreter for one request. Dropping the editor subscription
+    /// releases the runtime even if no thumbnail was requested.
+    pub async fn prepare_thumbnail_runtime(&self) {
+        let (offer, claim) = tokio::sync::oneshot::channel();
+        {
+            let mut standby = self.preview_standby.lock().unwrap();
+            if standby.as_ref().is_some_and(|s| !s.is_closed()) { return; }
+            *standby = Some(offer);
+        }
+        let Some((slot, permit)) = self.spare_preview_slot().await else { return };
+        let Ok(runtime) = self.preview_runtime(slot).await else { return };
+        drop(permit);
+        if let Ok(Ok(reply)) = tokio::time::timeout(std::time::Duration::from_secs(30), claim).await {
+            let _ = reply.send(runtime);
+        }
+    }
+
+    async fn build_thumbnail(
+        &self,
+        workspace: &str,
+        path: &str,
+        size: u32,
+        fingerprint: &str,
+        asset: Option<&str>,
+        overrides: &std::collections::BTreeMap<String, String>,
+        inputs: crate::Inputs,
+        directory: PathBuf,
+    ) -> Result<Value> {
+        let cached = if overrides.is_empty() {
+            self.render_project_thumbnail(workspace, path, size, Some(fingerprint), asset)
+                .await
+        } else {
+            Err(Error::domain(
+                "NO_BUILT_MESH",
+                "Preview uses edited sources",
+            ))
+        };
+        if !matches!(&cached, Err(error) if error.code() == "NO_BUILT_MESH") {
+            return cached;
+        }
+        let Some((entry, target)) = path.split_once('#') else {
+            return cached;
+        };
+        let (builder, part) = target
+            .split_once('/')
+            .map_or((target, None), |(b, p)| (b, Some(p)));
+        // One build publishes every part of a builder, so the model row and each
+        // of its part rows share a single interpreter and build.
+        let key = portable::bytes_hash(&serde_json::to_vec(&(fingerprint, asset, entry, builder, "meshes"))?);
+        let meshes = self
+            .thumbnail_cell(key)
+            .await
+            .get_or_try_init(|| self.build_thumbnail_meshes(entry, builder, asset, inputs, directory))
+            .await?
+            .clone();
+        use base64::Engine;
+        let decode = |encoded: &Value| {
+            encoded
+                .as_str()
+                .and_then(|text| base64::engine::general_purpose::STANDARD.decode(text).ok())
+                .filter(|bytes| bytes.len() >= 84)
+                .ok_or_else(|| Error::domain("INVALID_GEOMETRY", "Invalid preview mesh"))
+        };
+        let parts = meshes["parts"]
+            .as_object()
+            .ok_or_else(|| Error::domain("INVALID_GEOMETRY", "Missing preview mesh"))?;
+        let bytes = match part {
+            Some(name) => decode(parts.get(name).ok_or_else(|| {
+                Error::domain("NOT_FOUND", "No published geometry for this preview")
+            })?)?,
+            None => {
+                // Concatenate binary STL facet records into one mesh.
+                let mut records = Vec::new();
+                for encoded in parts.values() {
+                    records.extend_from_slice(&decode(encoded)?[84..]);
+                }
+                let mut combined = vec![0u8; 80];
+                combined.extend_from_slice(&((records.len() / 50) as u32).to_le_bytes());
+                combined.extend_from_slice(&records);
+                combined
+            }
+        };
+        let thumb = crate::mesh_thumbnail::background(move |check|
+            crate::mesh_thumbnail::render_stl_checked(&bytes, size, check)).await?;
+        Ok(
+            json!({"path":path, "size":thumb.size, "pixels":base64::engine::general_purpose::STANDARD.encode(thumb.pixels)}),
+        )
+    }
+
+    /// Build one builder in a clean interpreter and return `{"parts": {name: base64 STL}}`.
+    async fn build_thumbnail_meshes(
+        &self,
+        entry: &str,
+        builder: &str,
+        asset: Option<&str>,
+        inputs: crate::Inputs,
+        directory: PathBuf,
+    ) -> Result<Value> {
+        let (_sender, cancel) = tokio::sync::watch::channel(false);
+        let offer = self.preview_standby.lock().unwrap().take();
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let prepared = if offer.is_some_and(|offer| offer.send(reply).is_ok()) {
+            receive.await.ok()
+        } else { None };
+        let (mut runtime, _construction) = match prepared {
+            Some(runtime) => (runtime, self.construction_slot(cancel.clone()).await?),
+            None => {
+                let (slot, permit) = self.native_construction(cancel.clone()).await?;
+                (self.preview_runtime(slot).await?, permit)
+            }
+        };
+        let mut inputs = inputs;
+        let publication = self.blob_publication.read().await;
+        let analysis = if builder == MODEL_FILE_BUILDER {
+            let format = portable::model_file_format(entry)
+                .ok_or_else(|| Error::domain("INVALID_REQUEST", "Choose a model file"))?;
+            let name = model_file_asset(entry);
+            if let Some(expected) = asset {
+                let bytes = read_project_model_file(directory.clone(), entry).await?;
+                if portable::bytes_hash(&bytes) != expected {
+                    return Err(Error::domain("REVISION_CONFLICT", "Preview asset changed"));
+                }
+                self.publish_asset_blob(expected.to_string(), bytes).await?;
+                inputs.assets.insert(name.clone(), expected.to_string());
+            }
+            set_builder_entry(&mut inputs, model_file_adapter(entry, &name, format)?);
+            Value::Null
+        } else {
+            if !inputs.files.contains_key(entry) {
+                return Err(Error::domain("NOT_FOUND", "Missing preview source"));
+            }
+            let mut analysis = json!({"entry":entry,"builder":builder});
+            if builder == "$group" {
+                let paths: Vec<_> = inputs
+                    .files
+                    .iter()
+                    .filter(|(_, source)| {
+                        !source.starts_with("# Generated Cadpad entry point.")
+                            && source.as_str() != portable::PROJECT_BROWSER_SOURCE
+                    })
+                    .map(|(path, _)| path)
+                    .collect();
+                analysis["source_paths"] = json!(paths);
+            }
+            set_builder_entry(
+                &mut inputs,
+                "# Generated Cadpad entry point. Thumbnail only.".into(),
+            );
+            analysis
+        };
+        for (name, digest) in &inputs.assets {
+            if !self.root.join("blobs").join(digest).is_file() {
+                let bytes =
+                    read_project_model_file(directory.clone(), &format!("assets/{name}")).await?;
+                if portable::bytes_hash(&bytes) != *digest {
+                    return Err(Error::domain("REVISION_CONFLICT", "Preview asset changed"));
+                }
+                self.publish_asset_blob(digest.clone(), bytes).await?;
+            }
+        }
+        let id = crate::id();
+        portable::validate_inputs(&inputs)?;
+        self.validate_asset_budget(&inputs).await?;
+        self.write_run_sources(&runtime.source, &inputs).await?;
+        drop(publication);
+        let source = &runtime.source;
+        let response = runtime.worker.request(&id, "thumbnail", json!({
+            "source_root":source, "entry_point":inputs.entry_point, "parameters":inputs.parameters,
+            "expected_dependencies":inputs.dependencies, "analysis":analysis, "part":Value::Null
+        }), cancel).await;
+        runtime.worker.stop().await?;
+        drop(runtime);
+        let mut response = response?;
+        let meshes = response["data"].take();
+        if !meshes["parts"].is_object() {
+            return Err(Error::domain("INVALID_GEOMETRY", "Missing preview mesh"));
+        }
+        Ok(meshes)
+    }
+
+    async fn render_project_thumbnail(
+        &self,
+        workspace: &str,
+        path: &str,
+        size: u32,
+        fingerprint: Option<&str>,
+        asset: Option<&str>,
+    ) -> Result<Value> {
         use base64::Engine;
         let (entry, rest) = path.split_once('#').unwrap_or((path, ""));
         let root_ws = {
@@ -329,19 +645,15 @@ impl Core {
                 .and_then(|ws| ws.stored.model_parent.clone())
                 .unwrap_or_else(|| workspace.to_owned())
         };
-        let thumb = if entry.to_ascii_lowercase().ends_with(".stl") {
-            let entry_path = entry.to_owned();
-            let _pin = self.pin_workspace(&root_ws).await?;
-            let bytes = self.read_project_mesh(&root_ws, &entry_path, "preview").await?;
-            tokio::task::spawn_blocking(move || {
-                crate::mesh_thumbnail::render_stl_thumbnail(&bytes, size)
-            })
-            .await
-            .map_err(|_| Error::domain("IO_ERROR", "Could not preview the STL file"))??
-        } else {
+        let thumb = {
             let (builder, part_name) = rest
                 .split_once('/')
-                .map(|(b, p)| (Some(b).filter(|s| !s.is_empty()), Some(p).filter(|s| !s.is_empty())))
+                .map(|(b, p)| {
+                    (
+                        Some(b).filter(|s| !s.is_empty()),
+                        Some(p).filter(|s| !s.is_empty()),
+                    )
+                })
                 .unwrap_or((Some(rest).filter(|s| !s.is_empty()), None));
             let candidate_ids = {
                 let all = self.workspaces.lock().await;
@@ -355,7 +667,10 @@ impl Core {
                             || ws_id.as_str() == root_ws
                             || ws.stored.model_parent.as_deref() == Some(root_ws.as_str())
                             || base_dir.as_ref().is_some_and(|dir| {
-                                ws.stored.project.as_ref().is_some_and(|p| &p.directory == dir)
+                                ws.stored
+                                    .project
+                                    .as_ref()
+                                    .is_some_and(|p| &p.directory == dir)
                             })
                     })
                     .map(|(ws_id, _)| ws_id.clone())
@@ -375,6 +690,24 @@ impl Core {
                     continue;
                 };
                 let rev = ws.stored.current_revision();
+                if let Some(expected) = fingerprint {
+                    let Some(binding) = ws.stored.project.as_ref() else {
+                        continue;
+                    };
+                    if binding.fingerprint != expected
+                        || !(rev.id == binding.saved_revision
+                            || rev.parent.as_ref() == Some(&binding.saved_revision))
+                        || asset.is_some_and(|hash| {
+                            rev.inputs
+                                .assets
+                                .get(&model_file_asset(entry))
+                                .map(String::as_str)
+                                != Some(hash)
+                        })
+                    {
+                        continue;
+                    }
+                }
                 let Some(parts) = rev.model["parts"].as_array() else {
                     continue;
                 };
@@ -396,8 +729,7 @@ impl Core {
                         || builder.is_none_or(|b| {
                             b == "$file" || part["builder_function"].as_str() == Some(b)
                         });
-                    let name_match =
-                        part_name.is_none_or(|n| part["name"].as_str() == Some(n));
+                    let name_match = part_name.is_none_or(|n| part["name"].as_str() == Some(n));
                     if file_match && builder_match && name_match {
                         let buffers = &part["mesh"]["buffers"];
                         let handle = |name: &str| {
@@ -406,7 +738,12 @@ impl Core {
                                 .or_else(|| buffers[name].as_str())
                         };
                         if let (Some(v), Some(t)) = (handle("vertices"), handle("triangles")) {
-                            handles.push((ws_id.clone(), rev.id.clone(), v.to_owned(), t.to_owned()));
+                            handles.push((
+                                ws_id.clone(),
+                                rev.id.clone(),
+                                v.to_owned(),
+                                t.to_owned(),
+                            ));
                         }
                     }
                 }
@@ -415,7 +752,7 @@ impl Core {
                 }
             }
             if handles.is_empty() {
-                return Err(Error::domain("NOT_FOUND", "No built mesh for preview"));
+                return Err(Error::domain("NO_BUILT_MESH", "No built mesh for preview"));
             }
             let mut buffers = Vec::with_capacity(handles.len());
             for (ws_id, rev_id, v_handle, t_handle) in handles {
@@ -423,15 +760,14 @@ impl Core {
                 let tris = self.read_artifact(&ws_id, &rev_id, &t_handle).await?;
                 buffers.push((verts, tris));
             }
-            tokio::task::spawn_blocking(move || {
+            crate::mesh_thumbnail::background(move |check| {
                 let refs: Vec<(&[u8], &[u8])> = buffers
                     .iter()
                     .map(|(v, t)| (v.as_slice(), t.as_slice()))
                     .collect();
-                crate::mesh_thumbnail::render_indexed_mesh_thumbnail(&refs, size)
+                crate::mesh_thumbnail::render_indexed_checked(&refs, size, check)
             })
-            .await
-            .map_err(|_| Error::domain("IO_ERROR", "Could not preview the model"))??
+            .await?
         };
         Ok(json!({
             "path": path,
