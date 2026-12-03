@@ -14,6 +14,7 @@ pub mod events;
 pub mod geometry;
 mod geometry_cache;
 pub mod kinematics;
+pub mod mates;
 pub mod mesh_ops;
 pub mod mesh_thumbnail;
 pub mod motion;

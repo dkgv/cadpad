@@ -1,0 +1,1219 @@
+//! Exact measurements on posed triangle meshes: minimum clearance, overlap
+//! and contact area, plus a [`PoseScorer`] for the mate solver.
+//!
+//! An imported STL is a hollow surface shell, so a BRep volume check sees
+//! nothing. Everything here works on the triangles instead.
+//!
+//! # Conventions
+//!
+//! * A [`Pose`] moves a mesh from its own coordinates into a common frame.
+//!   Queries take one pose per mesh and work in B's local frame internally.
+//! * **Tolerance.** `eps = 1e-6 * max(diagonal of A's box, diagonal of B's
+//!   box)`, with a floor of `1e-12` mm. It is deterministic, scale-aware,
+//!   above `f32` STL rounding after a rigid motion, yet far below any real
+//!   clearance. A triangle pair counts as *crossing* only when each triangle
+//!   has vertices more than `eps` on both sides of the other's plane and the
+//!   two intersection segments overlap. Coplanar faces, edge-on-face and
+//!   vertex-on-face contact therefore read as touching. A vertex counts as
+//!   *inside* the other mesh only when it is more than `eps` below its
+//!   surface.
+//! * **Closedness.** A mesh is *closed* when every undirected edge is shared
+//!   by exactly two triangles and the triangles can be oriented consistently
+//!   (no Moebius strips). [`PreparedMesh::new`] orients each connected
+//!   component by flood fill and flips it so its signed volume is positive
+//!   (outward normals), so inconsistent winding in the input is harmless.
+//!   Nested shells (an inner cavity as a separate component) are not
+//!   supported: every component is treated as solid.
+//! * Inside/outside uses parry's pseudo-normal test on the oriented mesh
+//!   (exact for closed manifold meshes; no ray casting, no special cases on
+//!   edges or vertices).
+use super::types::{Clearance, Mesh, Overlap, Pose, PoseScorer};
+use glam::DVec3;
+use parry3d_f64::{
+    bounding_volume::Aabb,
+    math::Pose as ParryPose,
+    query::{self, ClosestPoints, PointQuery},
+    shape::{TriMesh, TriMeshFlags},
+};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum MeasureError {
+    #[error("mesh has no triangles")]
+    EmptyMesh,
+    #[error(
+        "mesh {which} is not a closed, orientable surface ({open_edges} open or non-manifold edges); inside tests are not trustworthy"
+    )]
+    NotClosed {
+        /// `"a"` or `"b"`.
+        which: &'static str,
+        open_edges: usize,
+    },
+    #[error("invalid mesh: {0}")]
+    InvalidMesh(String),
+    #[error("distance query failed")]
+    QueryFailed,
+}
+
+/// A mesh prepared once for repeated queries: oriented triangles, BVH,
+/// pseudo-normals and closedness information.
+pub struct PreparedMesh {
+    tri: TriMesh,
+    closed: bool,
+    open_edges: usize,
+    aabb: Aabb,
+    diagonal: f64,
+}
+
+impl PreparedMesh {
+    pub fn new(mesh: &Mesh) -> Result<Self, MeasureError> {
+        if mesh.triangles.is_empty() || mesh.vertices.is_empty() {
+            return Err(MeasureError::EmptyMesh);
+        }
+        if mesh.vertices.iter().any(|v| !v.is_finite()) {
+            return Err(MeasureError::InvalidMesh("non-finite vertex".into()));
+        }
+        let count = mesh.vertices.len() as u32;
+        if mesh.triangles.iter().flatten().any(|&i| i >= count) {
+            return Err(MeasureError::InvalidMesh(
+                "triangle index out of range".into(),
+            ));
+        }
+        let (triangles, open_edges, orientable) = orient(mesh);
+        let tri = TriMesh::with_flags(mesh.vertices.clone(), triangles, TriMeshFlags::ORIENTED)
+            .map_err(|e| MeasureError::InvalidMesh(format!("{e:?}")))?;
+        let aabb = tri.local_aabb();
+        let diagonal = (aabb.maxs - aabb.mins).length();
+        Ok(Self {
+            tri,
+            closed: open_edges == 0 && orientable,
+            open_edges,
+            aabb,
+            diagonal,
+        })
+    }
+
+    /// Every edge is shared by exactly two triangles and the surface is
+    /// orientable.
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub fn triangle_count(&self) -> usize {
+        self.tri.num_triangles()
+    }
+
+    fn require_closed(&self, which: &'static str) -> Result<(), MeasureError> {
+        if self.closed {
+            Ok(())
+        } else {
+            Err(MeasureError::NotClosed {
+                which,
+                open_edges: self.open_edges,
+            })
+        }
+    }
+
+    fn corners_in(&self, index: usize, to: &Pose) -> [DVec3; 3] {
+        self.tri.indices()[index].map(|i| to.apply(self.tri.vertices()[i as usize]))
+    }
+}
+
+/// Orient triangles consistently. Returns `(triangles, bad edge count,
+/// orientable)`. Edges with other than two triangles are not used for
+/// orientation, so open meshes are oriented as far as possible.
+fn orient(mesh: &Mesh) -> (Vec<[u32; 3]>, usize, bool) {
+    let n = mesh.triangles.len();
+    // (low, high, triangle, winding runs low->high)
+    let mut edges: Vec<(u32, u32, u32, bool)> = Vec::with_capacity(n * 3);
+    for (t, tri) in mesh.triangles.iter().enumerate() {
+        for k in 0..3 {
+            let (a, b) = (tri[k], tri[(k + 1) % 3]);
+            edges.push((a.min(b), a.max(b), t as u32, a < b));
+        }
+    }
+    edges.sort_unstable();
+    // neighbour lists: (other triangle, flipping one forces flipping the other)
+    let mut adjacency: Vec<Vec<(u32, bool)>> = vec![Vec::new(); n];
+    let mut bad = 0;
+    let mut i = 0;
+    while i < edges.len() {
+        let mut j = i;
+        while j < edges.len() && edges[j].0 == edges[i].0 && edges[j].1 == edges[i].1 {
+            j += 1;
+        }
+        if j - i == 2 && edges[i].0 != edges[i].1 && edges[i].2 != edges[i + 1].2 {
+            let (x, y) = (edges[i], edges[i + 1]);
+            // Consistent neighbours traverse a shared edge in opposite directions.
+            let same = x.3 == y.3;
+            adjacency[x.2 as usize].push((y.2, same));
+            adjacency[y.2 as usize].push((x.2, same));
+        } else {
+            bad += 1;
+        }
+        i = j;
+    }
+    let mut flip: Vec<Option<bool>> = vec![None; n];
+    let mut orientable = true;
+    let mut order: Vec<u32> = Vec::new();
+    for start in 0..n {
+        if flip[start].is_some() {
+            continue;
+        }
+        flip[start] = Some(false);
+        let from = order.len();
+        order.push(start as u32);
+        let mut head = from;
+        while head < order.len() {
+            let t = order[head] as usize;
+            head += 1;
+            let f = flip[t].unwrap_or(false);
+            for &(u, relation) in &adjacency[t] {
+                let want = f ^ relation;
+                match flip[u as usize] {
+                    None => {
+                        flip[u as usize] = Some(want);
+                        order.push(u);
+                    }
+                    Some(have) if have != want => orientable = false,
+                    Some(_) => {}
+                }
+            }
+        }
+        // Outward normals: positive signed volume.
+        let origin = mesh.vertices[mesh.triangles[start][0] as usize];
+        let volume: f64 = order[from..]
+            .iter()
+            .map(|&t| {
+                let [a, b, c] =
+                    mesh.triangles[t as usize].map(|v| mesh.vertices[v as usize] - origin);
+                let sign = if flip[t as usize] == Some(true) {
+                    -1.0
+                } else {
+                    1.0
+                };
+                sign * a.dot(b.cross(c))
+            })
+            .sum();
+        if volume < 0.0 {
+            for &t in &order[from..] {
+                flip[t as usize] = Some(flip[t as usize] != Some(true));
+            }
+        }
+    }
+    let triangles = mesh
+        .triangles
+        .iter()
+        .zip(&flip)
+        .map(|(t, f)| {
+            if *f == Some(true) {
+                [t[0], t[2], t[1]]
+            } else {
+                *t
+            }
+        })
+        .collect();
+    (triangles, bad, orientable)
+}
+
+fn tolerance(a: &PreparedMesh, b: &PreparedMesh) -> f64 {
+    (1e-6 * a.diagonal.max(b.diagonal)).max(1e-12)
+}
+
+fn parry_pose(p: &Pose) -> ParryPose {
+    ParryPose {
+        translation: p.offset(),
+        rotation: p.quat(),
+    }
+}
+
+/// Transform taking A-local coordinates into B-local coordinates.
+fn relative(pose_a: &Pose, pose_b: &Pose) -> Pose {
+    pose_b.inverse().then_after(pose_a)
+}
+
+fn point_in_box(aabb: &Aabb, p: DVec3, margin: f64) -> bool {
+    p.cmpge(aabb.mins - DVec3::splat(margin)).all()
+        && p.cmple(aabb.maxs + DVec3::splat(margin)).all()
+}
+
+fn boxes_meet(a: &Aabb, b: &Aabb, margin: f64) -> bool {
+    a.mins.cmple(b.maxs + DVec3::splat(margin)).all()
+        && b.mins.cmple(a.maxs + DVec3::splat(margin)).all()
+}
+
+/// Box of A in B-local space.
+fn moved_box(a: &PreparedMesh, rel: &Pose) -> Aabb {
+    a.aabb.transform_by(&parry_pose(rel))
+}
+
+/// Signed distances of `t`'s corners to the plane of `u`, and `u`'s unit
+/// normal; `None` if `u` is degenerate.
+fn plane_distances(t: &[DVec3; 3], u: &[DVec3; 3]) -> Option<([f64; 3], DVec3)> {
+    let n = (u[1] - u[0]).cross(u[2] - u[0]);
+    let len = n.length();
+    if len < 1e-300 {
+        return None;
+    }
+    let n = n / len;
+    Some((t.map(|p| n.dot(p - u[0])), n))
+}
+
+fn straddles(d: &[f64; 3], eps: f64) -> bool {
+    d.iter().cloned().fold(f64::INFINITY, f64::min) < -eps
+        && d.iter().cloned().fold(f64::NEG_INFINITY, f64::max) > eps
+}
+
+/// Interval of the triangle's intersection with a plane, projected on `dir`.
+fn interval(t: &[DVec3; 3], d: &[f64; 3], dir: DVec3) -> (f64, f64) {
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    let mut add = |s: f64| {
+        lo = lo.min(s);
+        hi = hi.max(s);
+    };
+    for i in 0..3 {
+        if d[i] == 0.0 {
+            add(dir.dot(t[i]));
+        }
+        let j = (i + 1) % 3;
+        if (d[i] < 0.0 && d[j] > 0.0) || (d[i] > 0.0 && d[j] < 0.0) {
+            let s = d[i] / (d[i] - d[j]);
+            add(dir.dot(t[i] + (t[j] - t[i]) * s));
+        }
+    }
+    (lo, hi)
+}
+
+struct Crossing {
+    /// The smaller of how far `t` reaches behind `u`'s plane and how far `u`
+    /// reaches behind `t`'s plane (outward normals: behind = inside).
+    depth: f64,
+    /// Midpoint of the common segment, on both surfaces.
+    point: DVec3,
+}
+
+/// Whether triangles `t` and `u` cross (see the module docs).
+fn crossing(t: &[DVec3; 3], u: &[DVec3; 3], eps: f64) -> Option<Crossing> {
+    let (dt, nu) = plane_distances(t, u)?;
+    if !straddles(&dt, eps) {
+        return None;
+    }
+    let (du, nt) = plane_distances(u, t)?;
+    if !straddles(&du, eps) {
+        return None;
+    }
+    let dir = nt.cross(nu);
+    let norm2 = dir.length_squared();
+    if norm2 < 1e-300 {
+        return None;
+    }
+    let unit = dir / norm2.sqrt();
+    let (a0, a1) = interval(t, &dt, unit);
+    let (b0, b1) = interval(u, &du, unit);
+    let (lo, hi) = (a0.max(b0), a1.min(b1));
+    // Segments that meet in a point (or within `eps`) only touch.
+    if hi - lo <= eps {
+        return None;
+    }
+    // A point on the intersection line of the two planes.
+    let (h1, h2) = (nt.dot(t[0]), nu.dot(u[0]));
+    let origin = (nu.cross(dir) * h1 + dir.cross(nt) * h2) / norm2;
+    let point = origin + unit * ((lo + hi) / 2.0 - unit.dot(origin));
+    let behind = |d: &[f64; 3]| d.iter().map(|x| (-x).max(0.0)).fold(0.0, f64::max);
+    Some(Crossing {
+        depth: behind(&dt).min(behind(&du)),
+        point,
+    })
+}
+
+/// Visit every crossing triangle pair, A in B-local space. `visit` returns
+/// `false` to stop early.
+fn each_crossing(
+    a: &PreparedMesh,
+    b: &PreparedMesh,
+    rel: &Pose,
+    eps: f64,
+    mut visit: impl FnMut(Crossing) -> bool,
+) {
+    if !boxes_meet(&moved_box(a, rel), &b.aabb, eps) {
+        return;
+    }
+    let pad = DVec3::splat(eps);
+    for ia in 0..a.tri.num_triangles() {
+        let corners = a.corners_in(ia, rel);
+        let bounds = Aabb::new(
+            corners[0].min(corners[1]).min(corners[2]) - pad,
+            corners[0].max(corners[1]).max(corners[2]) + pad,
+        );
+        if !boxes_meet(&bounds, &b.aabb, 0.0) {
+            continue;
+        }
+        for ib in b.tri.bvh().intersect_aabb(&bounds) {
+            let u = b.tri.triangle(ib);
+            let found = crossing(&corners, &[u.a, u.b, u.c], eps);
+            if found.is_some_and(|f| !visit(f)) {
+                return;
+            }
+        }
+    }
+}
+
+/// How deep `p` lies inside `b` (distance to its surface; 0 if not more than
+/// `eps` inside) and whether it is on `b`'s surface within `eps`.
+fn probe(b: &PreparedMesh, p: DVec3, eps: f64) -> (f64, bool) {
+    if !point_in_box(&b.aabb, p, eps) {
+        return (0.0, false);
+    }
+    let projection = b.tri.project_local_point(p, false);
+    let distance = (p - projection.point).length();
+    let depth = if projection.is_inside && distance > eps {
+        distance
+    } else {
+        0.0
+    };
+    (depth, distance <= eps)
+}
+
+/// Deepest sample of `a` below the surface of `b`, 0 when none lies more
+/// than `eps` inside. Samples are the vertices and the centroid of every
+/// triangle; a centroid that lies on `b`'s surface is also tried nudged
+/// `10 eps` into `a` along the inward normal. Vertices alone would miss
+/// overlaps whose surfaces only touch or coincide (a box slid half over an
+/// identical box has every vertex on the other's surface), and the nudge
+/// catches fully coincident surfaces. Meaningful when `b` is closed (for an
+/// open `b` the sign comes from the nearest surface normal, which is right
+/// away from the holes). For coincident surfaces the depth is only a lower
+/// bound.
+fn deepest_inside(a: &PreparedMesh, b: &PreparedMesh, rel: &Pose, eps: f64) -> f64 {
+    let mut deepest = 0.0f64;
+    for v in a.tri.vertices() {
+        deepest = deepest.max(probe(b, rel.apply(*v), eps).0);
+    }
+    for ia in 0..a.tri.num_triangles() {
+        let c = a.corners_in(ia, rel);
+        let centroid = (c[0] + c[1] + c[2]) / 3.0;
+        let (depth, on_surface) = probe(b, centroid, eps);
+        deepest = deepest.max(depth);
+        if on_surface {
+            // Oriented outward, so the inward normal is minus the cross product.
+            let normal = (c[1] - c[0]).cross(c[2] - c[0]);
+            if let Some(unit) = normal.try_normalize() {
+                deepest = deepest.max(probe(b, centroid - unit * (10.0 * eps), eps).0);
+            }
+        }
+    }
+    deepest
+}
+
+fn any_vertex_inside(a: &PreparedMesh, b: &PreparedMesh, rel: &Pose, eps: f64) -> Option<DVec3> {
+    a.tri.vertices().iter().find_map(|v| {
+        let p = rel.apply(*v);
+        if !point_in_box(&b.aabb, p, 0.0) {
+            return None;
+        }
+        let projection = b.tri.project_local_point(p, false);
+        (projection.is_inside && (p - projection.point).length() > eps).then_some(p)
+    })
+}
+
+/// The pair `(vertex of A in B-local space, nearest point on B)` with the
+/// smallest distance, over A's vertices.
+fn nearest_vertex(a: &PreparedMesh, b: &PreparedMesh, rel: &Pose) -> Option<(DVec3, DVec3)> {
+    let mut best: Option<(f64, DVec3, DVec3)> = None;
+    for v in a.tri.vertices() {
+        let p = rel.apply(*v);
+        let q = b.tri.project_local_point(p, false).point;
+        let d = (p - q).length();
+        if best.is_none_or(|(bd, _, _)| d < bd) {
+            best = Some((d, p, q));
+        }
+    }
+    best.map(|(_, p, q)| (p, q))
+}
+
+/// Exact minimum distance between the two posed meshes, with witness points
+/// in the common frame. 0 when they touch or overlap, including when one lies
+/// inside the other (that last check needs the enclosing mesh to be closed;
+/// otherwise the answer is the surface distance). When the distance is 0 both
+/// witness points are the same point on both surfaces (or inside, for
+/// containment).
+pub fn min_clearance(
+    a: &PreparedMesh,
+    pose_a: &Pose,
+    b: &PreparedMesh,
+    pose_b: &Pose,
+) -> Result<Clearance, MeasureError> {
+    let eps = tolerance(a, b);
+    let rel_ab = relative(pose_a, pose_b); // A-local -> B-local
+    let result = query::closest_points(
+        &parry_pose(pose_a),
+        &a.tri,
+        &parry_pose(pose_b),
+        &b.tri,
+        1e30,
+    )
+    .map_err(|_| MeasureError::QueryFailed)?;
+    let meet = |p: DVec3| Clearance {
+        distance: 0.0,
+        point_a: p.to_array(),
+        point_b: p.to_array(),
+    };
+    // Surface distance, if the surfaces are apart.
+    let surface = match result {
+        ClosestPoints::WithinMargin(pa, pb) => {
+            let (ca, cb) = (pa, pb); // already in the common frame
+            let distance = (ca - cb).length();
+            if distance <= eps {
+                return Ok(meet((ca + cb) / 2.0));
+            }
+            Clearance {
+                distance,
+                point_a: ca.to_array(),
+                point_b: cb.to_array(),
+            }
+        }
+        ClosestPoints::Intersecting => {
+            let mut point = None;
+            each_crossing(a, b, &rel_ab, eps, |found| {
+                point = Some(found.point);
+                false
+            });
+            let point = point
+                .or_else(|| nearest_vertex(a, b, &rel_ab).map(|(p, q)| (p + q) / 2.0))
+                .unwrap_or_else(|| b.aabb.center());
+            return Ok(meet(pose_b.apply(point)));
+        }
+        ClosestPoints::Disjoint => return Err(MeasureError::QueryFailed),
+    };
+    // Apart surfaces can still be nested.
+    let in_b = b.closed.then(|| any_vertex_inside(a, b, &rel_ab, eps));
+    if let Some(Some(p)) = in_b {
+        return Ok(meet(pose_b.apply(p)));
+    }
+    let in_a = a
+        .closed
+        .then(|| any_vertex_inside(b, a, &relative(pose_b, pose_a), eps));
+    if let Some(Some(p)) = in_a {
+        return Ok(meet(pose_a.apply(p)));
+    }
+    Ok(surface)
+}
+
+/// Overlap of two posed closed meshes: `surfaces_cross` (exact
+/// triangle-triangle tests behind a BVH), `contained` (no crossing but a
+/// vertex strictly inside the other mesh) and `depth` (the deepest vertex of
+/// either mesh inside the other; when surfaces cross but no vertex is
+/// inside, as with two crossing bars, the largest local per-triangle-pair
+/// estimate is used instead, which can overestimate). `volume` is `None`:
+/// it is not computed.
+///
+/// Returns [`MeasureError::NotClosed`] when either mesh is open: an open
+/// mesh has no inside, so "no overlap" could be false. Use
+/// [`min_clearance`] or [`contact_area`] for those.
+pub fn overlap(
+    a: &PreparedMesh,
+    pose_a: &Pose,
+    b: &PreparedMesh,
+    pose_b: &Pose,
+) -> Result<Overlap, MeasureError> {
+    a.require_closed("a")?;
+    b.require_closed("b")?;
+    Ok(overlap_unchecked(a, pose_a, b, pose_b))
+}
+
+fn overlap_unchecked(a: &PreparedMesh, pose_a: &Pose, b: &PreparedMesh, pose_b: &Pose) -> Overlap {
+    let eps = tolerance(a, b);
+    let rel_ab = relative(pose_a, pose_b);
+    let rel_ba = relative(pose_b, pose_a);
+    let mut surfaces_cross = false;
+    let mut local_depth = 0.0f64;
+    each_crossing(a, b, &rel_ab, eps, |found| {
+        surfaces_cross = true;
+        local_depth = local_depth.max(found.depth);
+        true
+    });
+    let sample_depth = deepest_inside(a, b, &rel_ab, eps).max(deepest_inside(b, a, &rel_ba, eps));
+    let contained = !surfaces_cross && sample_depth > 0.0;
+    let depth = if sample_depth > 0.0 {
+        sample_depth
+    } else if surfaces_cross {
+        local_depth
+    } else {
+        0.0
+    };
+    Overlap {
+        surfaces_cross,
+        contained,
+        depth,
+        volume: None,
+    }
+}
+
+/// Approximate area of triangles in contact. A triangle counts, with its full
+/// area, when its centroid and all three corners lie within `tolerance` of the
+/// other mesh's surface. The result is the larger of A-against-B and
+/// B-against-A, so it does not matter which mesh has the finer tessellation
+/// (a big coarse plate under a small part still reports the part's footprint).
+/// Deterministic; cost is one BVH point query per sample.
+pub fn contact_area(
+    a: &PreparedMesh,
+    pose_a: &Pose,
+    b: &PreparedMesh,
+    pose_b: &Pose,
+    tolerance: f64,
+) -> f64 {
+    let ab = one_sided_contact(a, b, &relative(pose_a, pose_b), tolerance);
+    let ba = one_sided_contact(b, a, &relative(pose_b, pose_a), tolerance);
+    ab.max(ba)
+}
+
+fn one_sided_contact(a: &PreparedMesh, b: &PreparedMesh, rel: &Pose, tolerance: f64) -> f64 {
+    if !boxes_meet(&moved_box(a, rel), &b.aabb, tolerance) {
+        return 0.0;
+    }
+    let mut area = 0.0;
+    for ia in 0..a.tri.num_triangles() {
+        let c = a.corners_in(ia, rel);
+        let centroid = (c[0] + c[1] + c[2]) / 3.0;
+        let near = |p: DVec3| {
+            point_in_box(&b.aabb, p, tolerance)
+                && b.tri
+                    .project_local_point_with_max_dist(p, false, tolerance)
+                    .is_some()
+        };
+        if near(centroid) && c.iter().all(|p| near(*p)) {
+            area += (c[1] - c[0]).cross(c[2] - c[0]).length() / 2.0;
+        }
+    }
+    area
+}
+
+/// [`PoseScorer`] backed by this module, caching [`PreparedMesh`] per input
+/// mesh so a solver can call it thousands of times.
+///
+/// `score` returns `(penetration depth, contact area)` with the moving mesh
+/// at `pose` and the fixed mesh at the identity. Penetration is the depth from
+/// [`overlap`], computed even for open meshes: there the inside test uses the
+/// pseudo-normal of the nearest surface point, which is right for a nearly
+/// closed shell and may miss or invent penetration right at a hole, so treat
+/// it as an estimate. Contact area is [`contact_area`] with
+/// `contact_tolerance`. A mesh that cannot be prepared (empty or invalid)
+/// scores `(0.0, 0.0)`.
+///
+/// The cache key is the buffer address, the lengths and a hash of a sample of
+/// vertices and triangles; mutate a mesh in place without changing those and
+/// you may get a stale entry. Create a new scorer per solve.
+type CacheKey = (usize, usize, usize, u64);
+
+pub struct MeshScorer {
+    pub contact_tolerance: f64,
+    cache: Mutex<HashMap<CacheKey, Option<Arc<PreparedMesh>>>>,
+}
+
+impl MeshScorer {
+    pub fn new(contact_tolerance: f64) -> Self {
+        Self {
+            contact_tolerance,
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn prepared(&self, mesh: &Mesh) -> Option<Arc<PreparedMesh>> {
+        let key = (
+            mesh.vertices.as_ptr() as usize,
+            mesh.vertices.len(),
+            mesh.triangles.len(),
+            sample_hash(mesh),
+        );
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() > 16 && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        cache
+            .entry(key)
+            .or_insert_with(|| PreparedMesh::new(mesh).ok().map(Arc::new))
+            .clone()
+    }
+}
+
+impl Default for MeshScorer {
+    fn default() -> Self {
+        Self::new(0.05)
+    }
+}
+
+fn sample_hash(mesh: &Mesh) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut mix = |x: u64| {
+        h ^= x;
+        h = h.wrapping_mul(0x100000001b3);
+    };
+    let step = (mesh.vertices.len() / 64).max(1);
+    for v in mesh.vertices.iter().step_by(step) {
+        v.to_array().iter().for_each(|c| mix(c.to_bits()));
+    }
+    let step = (mesh.triangles.len() / 64).max(1);
+    for t in mesh.triangles.iter().step_by(step) {
+        t.iter().for_each(|i| mix(u64::from(*i)));
+    }
+    h
+}
+
+impl PoseScorer for MeshScorer {
+    fn score(&self, moving: &Mesh, pose: &Pose, fixed: &Mesh) -> (f64, f64) {
+        let (Some(a), Some(b)) = (self.prepared(moving), self.prepared(fixed)) else {
+            return (0.0, 0.0);
+        };
+        let overlap = overlap_unchecked(&a, pose, &b, &Pose::IDENTITY);
+        let area = contact_area(&a, pose, &b, &Pose::IDENTITY, self.contact_tolerance);
+        (overlap.depth, area)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::DQuat;
+
+    /// Tessellated axis-aligned box, 12 triangles, outward winding.
+    fn cuboid(min: DVec3, max: DVec3) -> Mesh {
+        let v = |x: usize, y: usize, z: usize| {
+            DVec3::new(
+                if x == 0 { min.x } else { max.x },
+                if y == 0 { min.y } else { max.y },
+                if z == 0 { min.z } else { max.z },
+            )
+        };
+        let vertices = vec![
+            v(0, 0, 0),
+            v(1, 0, 0),
+            v(1, 1, 0),
+            v(0, 1, 0),
+            v(0, 0, 1),
+            v(1, 0, 1),
+            v(1, 1, 1),
+            v(0, 1, 1),
+        ];
+        let triangles = vec![
+            [0, 2, 1],
+            [0, 3, 2], // bottom (-z)
+            [4, 5, 6],
+            [4, 6, 7], // top
+            [0, 1, 5],
+            [0, 5, 4], // -y
+            [2, 3, 7],
+            [2, 7, 6], // +y
+            [1, 2, 6],
+            [1, 6, 5], // +x
+            [3, 0, 4],
+            [3, 4, 7], // -x
+        ];
+        Mesh {
+            vertices,
+            triangles,
+        }
+    }
+
+    fn unit_box(x: f64, y: f64, z: f64, size: f64) -> Mesh {
+        cuboid(
+            DVec3::new(x, y, z),
+            DVec3::new(x + size, y + size, z + size),
+        )
+    }
+
+    /// UV sphere with `n` rings and `2n` segments.
+    fn sphere(radius: f64, n: usize) -> Mesh {
+        let mut mesh = Mesh::default();
+        mesh.vertices.push(DVec3::new(0.0, 0.0, radius));
+        let segments = 2 * n;
+        for i in 1..n {
+            let phi = std::f64::consts::PI * i as f64 / n as f64;
+            for j in 0..segments {
+                let theta = std::f64::consts::TAU * j as f64 / segments as f64;
+                mesh.vertices.push(DVec3::new(
+                    radius * phi.sin() * theta.cos(),
+                    radius * phi.sin() * theta.sin(),
+                    radius * phi.cos(),
+                ));
+            }
+        }
+        mesh.vertices.push(DVec3::new(0.0, 0.0, -radius));
+        let ring = |i: usize, j: usize| (1 + (i - 1) * segments + j % segments) as u32;
+        for j in 0..segments {
+            mesh.triangles.push([0, ring(1, j), ring(1, j + 1)]);
+        }
+        for i in 1..n - 1 {
+            for j in 0..segments {
+                mesh.triangles
+                    .push([ring(i, j), ring(i + 1, j), ring(i + 1, j + 1)]);
+                mesh.triangles
+                    .push([ring(i, j), ring(i + 1, j + 1), ring(i, j + 1)]);
+            }
+        }
+        let last = (mesh.vertices.len() - 1) as u32;
+        for j in 0..segments {
+            mesh.triangles
+                .push([ring(n - 1, j + 1), ring(n - 1, j), last]);
+        }
+        mesh
+    }
+
+    /// Tube along z from `z0` to `z1` with outer radius `outer` and bore
+    /// radius `inner` (0 for a solid capped cylinder).
+    fn tube(inner: f64, outer: f64, z0: f64, z1: f64, segments: usize) -> Mesh {
+        let mut m = Mesh::default();
+        let rings: Vec<(f64, f64)> = if inner > 0.0 {
+            vec![(outer, z0), (outer, z1), (inner, z1), (inner, z0)]
+        } else {
+            vec![(outer, z0), (outer, z1)]
+        };
+        for (r, z) in &rings {
+            for j in 0..segments {
+                let t = std::f64::consts::TAU * j as f64 / segments as f64;
+                m.vertices.push(DVec3::new(r * t.cos(), r * t.sin(), *z));
+            }
+        }
+        let at = |ring: usize, j: usize| (ring * segments + j % segments) as u32;
+        let count = rings.len();
+        for ring in 0..count {
+            let next = (ring + 1) % count;
+            if inner == 0.0 && ring == 1 {
+                continue;
+            }
+            for j in 0..segments {
+                // Wall between consecutive rings (outer side, top annulus,
+                // bore, bottom annulus), wound outward for the outer wall.
+                let (a, b, c, d) = (at(ring, j), at(ring, j + 1), at(next, j + 1), at(next, j));
+                m.triangles.push([a, b, c]);
+                m.triangles.push([a, c, d]);
+            }
+        }
+        if inner == 0.0 {
+            // Cap centres.
+            let bottom = m.vertices.len() as u32;
+            m.vertices.push(DVec3::new(0.0, 0.0, z0));
+            let top = bottom + 1;
+            m.vertices.push(DVec3::new(0.0, 0.0, z1));
+            for j in 0..segments {
+                m.triangles.push([bottom, at(0, j + 1), at(0, j)]);
+                m.triangles.push([top, at(1, j), at(1, j + 1)]);
+            }
+        }
+        // Winding is fixed up by PreparedMesh::new (flood fill + volume sign),
+        // but the generator's walls are consistently wound by construction.
+        m
+    }
+
+    fn pose(t: [f64; 3]) -> Pose {
+        Pose::new(DQuat::IDENTITY, DVec3::from_array(t))
+    }
+
+    fn prepared(mesh: &Mesh) -> PreparedMesh {
+        PreparedMesh::new(mesh).unwrap()
+    }
+
+    #[test]
+    fn closedness() {
+        assert!(prepared(&unit_box(0.0, 0.0, 0.0, 1.0)).is_closed());
+        assert!(prepared(&sphere(5.0, 12)).is_closed());
+        assert!(prepared(&tube(0.0, 4.0, 0.0, 10.0, 24)).is_closed());
+        assert!(prepared(&tube(3.0, 4.0, 0.0, 10.0, 24)).is_closed());
+        let mut open = unit_box(0.0, 0.0, 0.0, 1.0);
+        open.triangles.pop();
+        assert!(!prepared(&open).is_closed());
+        assert_eq!(
+            PreparedMesh::new(&Mesh::default()).err(),
+            Some(MeasureError::EmptyMesh)
+        );
+    }
+
+    #[test]
+    fn boxes_apart_exact_distance_and_witness() {
+        let a = prepared(&unit_box(0.0, 0.0, 0.0, 10.0));
+        let b = prepared(&unit_box(0.0, 0.0, 0.0, 10.0));
+        let c = min_clearance(&a, &Pose::IDENTITY, &b, &pose([13.0, 0.0, 0.0])).unwrap();
+        assert!((c.distance - 3.0).abs() < 1e-9, "{c:?}");
+        assert!((c.point_a[0] - 10.0).abs() < 1e-9);
+        assert!((c.point_b[0] - 13.0).abs() < 1e-9);
+        // Diagonal gap: corner to corner.
+        let c = min_clearance(&a, &Pose::IDENTITY, &b, &pose([13.0, 14.0, 10.0])).unwrap();
+        assert!((c.distance - 5.0).abs() < 1e-9, "{c:?}");
+        assert!((DVec3::from_array(c.point_a) - DVec3::new(10.0, 10.0, 10.0)).length() < 1e-9);
+        assert!((DVec3::from_array(c.point_b) - DVec3::new(13.0, 14.0, 10.0)).length() < 1e-9);
+        let o = overlap(&a, &Pose::IDENTITY, &b, &pose([13.0, 0.0, 0.0])).unwrap();
+        assert!(!o.overlaps());
+        assert_eq!(o.depth, 0.0);
+    }
+
+    #[test]
+    fn touching_face_to_face_is_not_overlap() {
+        let a = prepared(&unit_box(0.0, 0.0, 0.0, 10.0));
+        let b = prepared(&unit_box(0.0, 0.0, 0.0, 10.0));
+        for offset in [[10.0, 0.0, 0.0], [0.0, 0.0, 10.0], [10.0, 3.0, 4.0]] {
+            let o = overlap(&a, &Pose::IDENTITY, &b, &pose(offset)).unwrap();
+            assert!(!o.overlaps(), "{offset:?} {o:?}");
+            assert_eq!(o.depth, 0.0);
+            let c = min_clearance(&a, &Pose::IDENTITY, &b, &pose(offset)).unwrap();
+            assert_eq!(c.distance, 0.0, "{offset:?}");
+            assert_eq!(c.point_a, c.point_b);
+        }
+        // Edge on edge and corner on corner.
+        for offset in [[10.0, 10.0, 0.0], [10.0, 10.0, 10.0]] {
+            let o = overlap(&a, &Pose::IDENTITY, &b, &pose(offset)).unwrap();
+            assert!(!o.overlaps(), "{offset:?} {o:?}");
+        }
+        // Rest a plate on a larger plate exactly, with the fp noise of a pose.
+        let plate = prepared(&cuboid(
+            DVec3::new(-20.0, -20.0, 0.0),
+            DVec3::new(20.0, 20.0, 2.0),
+        ));
+        let small = prepared(&cuboid(
+            DVec3::new(-3.0, -3.0, 0.0),
+            DVec3::new(3.0, 3.0, 1.0),
+        ));
+        let rotated = Pose::new(
+            DQuat::from_rotation_z(0.7),
+            DVec3::new(1.0, 2.0, 2.0 + 1e-12),
+        );
+        let o = overlap(&small, &rotated, &plate, &Pose::IDENTITY).unwrap();
+        assert!(!o.overlaps(), "{o:?}");
+        let area = contact_area(&small, &rotated, &plate, &Pose::IDENTITY, 1e-3);
+        assert!((area - 36.0).abs() < 1e-6, "{area}");
+    }
+
+    #[test]
+    fn interpenetrating_boxes() {
+        let a = prepared(&unit_box(0.0, 0.0, 0.0, 10.0));
+        let b = prepared(&unit_box(0.0, 0.0, 0.0, 10.0));
+        let p = pose([9.0, 2.0, 3.0]);
+        let o = overlap(&a, &Pose::IDENTITY, &b, &p).unwrap();
+        assert!(o.surfaces_cross && !o.contained && o.overlaps());
+        assert!((o.depth - 1.0).abs() < 1e-9, "{o:?}");
+        assert!(o.volume.is_none());
+        let c = min_clearance(&a, &Pose::IDENTITY, &b, &p).unwrap();
+        assert_eq!(c.distance, 0.0);
+        // Symmetric.
+        let o2 = overlap(&b, &p, &a, &Pose::IDENTITY).unwrap();
+        assert!(o2.surfaces_cross);
+        assert!((o2.depth - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn overlap_with_coincident_surfaces_is_not_missed() {
+        let a = prepared(&unit_box(0.0, 0.0, 0.0, 10.0));
+        let b = prepared(&unit_box(0.0, 0.0, 0.0, 10.0));
+        // Slid halfway over: side faces coplanar, no vertex strictly inside.
+        let o = overlap(&a, &Pose::IDENTITY, &b, &pose([5.0, 0.0, 0.0])).unwrap();
+        assert!(o.overlaps(), "{o:?}");
+        // Identical meshes in the identical pose.
+        let o = overlap(&a, &Pose::IDENTITY, &b, &Pose::IDENTITY).unwrap();
+        assert!(o.overlaps(), "{o:?}");
+        // Small box on the floor of a big one, inside.
+        let big = prepared(&unit_box(0.0, 0.0, 0.0, 100.0));
+        let o = overlap(&a, &pose([20.0, 20.0, 0.0]), &big, &Pose::IDENTITY).unwrap();
+        assert!(o.overlaps(), "{o:?}");
+    }
+
+    #[test]
+    fn crossing_bars_have_no_vertex_inside_but_still_cross() {
+        let a = prepared(&cuboid(
+            DVec3::new(-10.0, -1.0, -1.0),
+            DVec3::new(10.0, 1.0, 1.0),
+        ));
+        let b = prepared(&cuboid(
+            DVec3::new(-1.0, -10.0, -1.0),
+            DVec3::new(1.0, 10.0, 1.0),
+        ));
+        let o = overlap(&a, &Pose::IDENTITY, &b, &Pose::IDENTITY).unwrap();
+        assert!(o.surfaces_cross && !o.contained);
+        assert!(o.depth > 0.0);
+    }
+
+    #[test]
+    fn small_box_inside_big_box_is_contained() {
+        let big = prepared(&unit_box(0.0, 0.0, 0.0, 100.0));
+        let small = prepared(&unit_box(0.0, 0.0, 0.0, 10.0));
+        let p = pose([40.0, 40.0, 40.0]);
+        let o = overlap(&small, &p, &big, &Pose::IDENTITY).unwrap();
+        assert!(o.contained && !o.surfaces_cross && o.overlaps(), "{o:?}");
+        assert!((o.depth - 50.0).abs() < 1e-9, "{o:?}");
+        let c = min_clearance(&small, &p, &big, &Pose::IDENTITY).unwrap();
+        assert_eq!(c.distance, 0.0);
+        let c = min_clearance(&big, &Pose::IDENTITY, &small, &p).unwrap();
+        assert_eq!(c.distance, 0.0);
+        let o = overlap(&big, &Pose::IDENTITY, &small, &p).unwrap();
+        assert!(o.contained);
+    }
+
+    #[test]
+    fn shaft_in_bore_clearance_and_interference() {
+        let segments = 96;
+        let bore = prepared(&tube(4.0, 8.0, 0.0, 20.0, segments));
+        let shaft = prepared(&tube(0.0, 3.8, 2.0, 18.0, segments));
+        let c = min_clearance(&shaft, &Pose::IDENTITY, &bore, &Pose::IDENTITY).unwrap();
+        // Polygons with the same vertex phase: the gap is the radial gap
+        // up to chord sagitta (r (1 - cos(pi/n)) ~ 0.002).
+        assert!((c.distance - 0.2).abs() < 0.01, "{c:?}");
+        let o = overlap(&shaft, &Pose::IDENTITY, &bore, &Pose::IDENTITY).unwrap();
+        assert!(!o.overlaps(), "{o:?}");
+        // Oversized shaft: radius 4.3 vs bore 4.0.
+        let big = prepared(&tube(0.0, 4.3, 2.0, 18.0, segments));
+        let o = overlap(&big, &Pose::IDENTITY, &bore, &Pose::IDENTITY).unwrap();
+        assert!(o.surfaces_cross, "{o:?}");
+        assert!((o.depth - 0.3).abs() < 0.02, "{o:?}");
+        // Exactly matching shaft touches without overlapping.
+        let exact = prepared(&tube(0.0, 4.0, 2.0, 18.0, segments));
+        let o = overlap(&exact, &Pose::IDENTITY, &bore, &Pose::IDENTITY).unwrap();
+        assert!(!o.overlaps(), "{o:?}");
+        let c = min_clearance(&exact, &Pose::IDENTITY, &bore, &Pose::IDENTITY).unwrap();
+        assert_eq!(c.distance, 0.0);
+        // A shaft translated sideways until it bites.
+        let off = min_clearance(&shaft, &pose([0.1, 0.0, 0.0]), &bore, &Pose::IDENTITY).unwrap();
+        assert!((off.distance - 0.1).abs() < 0.01, "{off:?}");
+    }
+
+    #[test]
+    fn poses_are_applied() {
+        let a = prepared(&cuboid(
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(10.0, 2.0, 2.0),
+        ));
+        let b = prepared(&unit_box(0.0, 0.0, 0.0, 2.0));
+        let quarter = DQuat::from_rotation_z(std::f64::consts::FRAC_PI_2);
+        // Rotate A about z: its long side now runs along +y from x = 0 to -2.
+        let pa = Pose::new(quarter, DVec3::new(20.0, 0.0, 0.0));
+        let c = min_clearance(&a, &pa, &b, &Pose::IDENTITY).unwrap();
+        // A spans x in [18, 20]; B spans [0, 2].
+        assert!((c.distance - 16.0).abs() < 1e-9, "{c:?}");
+        // Same relative placement expressed by moving both.
+        let shift = Pose::new(DQuat::from_rotation_x(0.4), DVec3::new(5.0, -3.0, 7.0));
+        let c2 = min_clearance(
+            &a,
+            &shift.then_after(&pa),
+            &b,
+            &shift.then_after(&Pose::IDENTITY),
+        )
+        .unwrap();
+        assert!((c2.distance - 16.0).abs() < 1e-9, "{c2:?}");
+        // Witness points are in the common frame.
+        assert!(
+            (shift.apply(DVec3::from_array(c.point_a)) - DVec3::from_array(c2.point_a)).length()
+                < 1e-9
+        );
+        // Overlap check agrees with an explicitly transformed mesh.
+        let probe = pose([0.0, 1.0, 0.0]);
+        let o1 = overlap(
+            &a,
+            &Pose::new(DQuat::from_rotation_z(0.3), DVec3::ZERO),
+            &b,
+            &probe,
+        )
+        .unwrap();
+        let o2 = overlap(
+            &prepared(
+                &cuboid(DVec3::new(0.0, 0.0, 0.0), DVec3::new(10.0, 2.0, 2.0))
+                    .transformed(&Pose::new(DQuat::from_rotation_z(0.3), DVec3::ZERO)),
+            ),
+            &Pose::IDENTITY,
+            &b,
+            &probe,
+        )
+        .unwrap();
+        assert_eq!(o1.surfaces_cross, o2.surfaces_cross);
+        assert!((o1.depth - o2.depth).abs() < 1e-9);
+    }
+
+    fn flipped(mesh: &Mesh, every: usize) -> Mesh {
+        let mut m = mesh.clone();
+        for (i, t) in m.triangles.iter_mut().enumerate() {
+            if i % every == 0 {
+                t.swap(1, 2);
+            }
+        }
+        m
+    }
+
+    #[test]
+    fn inconsistent_winding_gives_the_same_answers() {
+        let a = unit_box(0.0, 0.0, 0.0, 10.0);
+        let b = unit_box(0.0, 0.0, 0.0, 10.0);
+        let p = pose([9.0, 2.0, 3.0]);
+        let good = overlap(&prepared(&a), &Pose::IDENTITY, &prepared(&b), &p).unwrap();
+        let mut inverted = a.clone();
+        inverted.triangles.iter_mut().for_each(|t| t.swap(1, 2));
+        for bad in [flipped(&a, 2), flipped(&a, 3), inverted] {
+            let pb = prepared(&bad);
+            assert!(pb.is_closed());
+            let o = overlap(&pb, &Pose::IDENTITY, &prepared(&b), &p).unwrap();
+            assert_eq!(o.surfaces_cross, good.surfaces_cross);
+            assert!((o.depth - good.depth).abs() < 1e-9);
+        }
+        let big = prepared(&flipped(&unit_box(0.0, 0.0, 0.0, 100.0), 2));
+        let o = overlap(
+            &prepared(&flipped(&b, 3)),
+            &pose([40.0; 3]),
+            &big,
+            &Pose::IDENTITY,
+        )
+        .unwrap();
+        assert!(o.contained);
+        let s = prepared(&flipped(&sphere(5.0, 10), 4));
+        assert!(s.is_closed());
+        let o = overlap(
+            &s,
+            &pose([0.0, 0.0, 9.0]),
+            &prepared(&sphere(5.0, 10)),
+            &Pose::IDENTITY,
+        )
+        .unwrap();
+        assert!(o.surfaces_cross && o.depth > 0.5);
+    }
+
+    #[test]
+    fn open_mesh_refuses_overlap_but_measures_distance() {
+        let mut open = unit_box(0.0, 0.0, 0.0, 10.0);
+        open.triangles.truncate(10); // remove the -x face
+        let open = prepared(&open);
+        assert!(!open.is_closed());
+        let closed = prepared(&unit_box(0.0, 0.0, 0.0, 10.0));
+        let p = pose([15.0, 0.0, 0.0]);
+        assert!(matches!(
+            overlap(&open, &Pose::IDENTITY, &closed, &p),
+            Err(MeasureError::NotClosed { which: "a", .. })
+        ));
+        assert!(matches!(
+            overlap(&closed, &p, &open, &Pose::IDENTITY),
+            Err(MeasureError::NotClosed { which: "b", .. })
+        ));
+        let c = min_clearance(&open, &Pose::IDENTITY, &closed, &p).unwrap();
+        assert!((c.distance - 5.0).abs() < 1e-9, "{c:?}");
+        // Crossing is still found with an open mesh.
+        let c = min_clearance(&open, &Pose::IDENTITY, &closed, &pose([8.0, 2.0, 2.0])).unwrap();
+        assert_eq!(c.distance, 0.0);
+    }
+
+    #[test]
+    fn scorer_touching_boxes() {
+        let scorer = MeshScorer::new(0.01);
+        let a = unit_box(0.0, 0.0, 0.0, 10.0);
+        let b = unit_box(0.0, 0.0, 0.0, 10.0);
+        let (pen, area) = scorer.score(&a, &pose([10.0, 0.0, 0.0]), &b);
+        assert_eq!(pen, 0.0);
+        assert!((area - 100.0).abs() < 1e-9, "{area}");
+        let (pen, _) = scorer.score(&a, &pose([9.0, 0.0, 0.0]), &b);
+        assert!((pen - 1.0).abs() < 1e-9);
+        let (pen, area) = scorer.score(&a, &pose([30.0, 0.0, 0.0]), &b);
+        assert_eq!((pen, area), (0.0, 0.0));
+        // Open fixed mesh still scores (estimate).
+        let mut open = b.clone();
+        open.triangles.truncate(10);
+        let (pen, _) = scorer.score(&a, &pose([9.0, 0.0, 0.0]), &open);
+        assert!(pen > 0.0);
+        assert_eq!(scorer.cache.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn deterministic() {
+        let a = sphere(6.0, 16);
+        let b = tube(0.0, 3.0, -4.0, 4.0, 40);
+        let p = Pose::new(DQuat::from_rotation_x(0.3), DVec3::new(2.0, 1.0, 5.5));
+        let run = || {
+            let (pa, pb) = (prepared(&a), prepared(&b));
+            (
+                min_clearance(&pa, &Pose::IDENTITY, &pb, &p).unwrap(),
+                overlap(&pa, &Pose::IDENTITY, &pb, &p).unwrap(),
+                contact_area(&pa, &Pose::IDENTITY, &pb, &p, 0.5),
+            )
+        };
+        let first = run();
+        for _ in 0..3 {
+            assert_eq!(run(), first);
+        }
+        assert!(first.1.surfaces_cross);
+    }
+
+    #[test]
+    fn sphere_sphere_distance() {
+        let a = prepared(&sphere(5.0, 24));
+        let c = min_clearance(&a, &Pose::IDENTITY, &a, &pose([0.0, 0.0, 12.0])).unwrap();
+        assert!((c.distance - 2.0).abs() < 1e-9, "{c:?}");
+    }
+
+    #[test]
+    fn beam_fixture() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/requirements/mounting/beam.stl"
+        );
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        let mesh = Mesh::from_binary_stl(&bytes).expect("binary stl");
+        let beam = prepared(&mesh);
+        eprintln!(
+            "beam.stl: {} triangles, closed = {}",
+            beam.triangle_count(),
+            beam.is_closed()
+        );
+        let size = beam.aabb.maxs - beam.aabb.mins;
+        // Translated copy 10 mm clear of the end along the longest axis.
+        let axis = if size.x >= size.y && size.x >= size.z {
+            DVec3::X
+        } else if size.y >= size.z {
+            DVec3::Y
+        } else {
+            DVec3::Z
+        };
+        let gap = 10.0;
+        let apart = Pose::new(DQuat::IDENTITY, axis * (size.dot(axis) + gap));
+        let c = min_clearance(&beam, &Pose::IDENTITY, &beam, &apart).unwrap();
+        assert!((c.distance - gap).abs() < 1e-6, "{c:?}");
+        let touching = Pose::new(DQuat::IDENTITY, axis * size.dot(axis));
+        let c = min_clearance(&beam, &Pose::IDENTITY, &beam, &touching).unwrap();
+        assert!(c.distance < 1e-6, "{c:?}");
+        // Same pose: identical copy.
+        let c = min_clearance(&beam, &Pose::IDENTITY, &beam, &Pose::IDENTITY).unwrap();
+        assert_eq!(c.distance, 0.0);
+        if beam.is_closed() {
+            let shifted = Pose::new(DQuat::IDENTITY, axis * (size.dot(axis) * 0.5));
+            let o = overlap(&beam, &Pose::IDENTITY, &beam, &shifted).unwrap();
+            assert!(o.overlaps(), "{o:?}");
+            let o = overlap(&beam, &Pose::IDENTITY, &beam, &apart).unwrap();
+            assert!(!o.overlaps(), "{o:?}");
+            let o = overlap(&beam, &Pose::IDENTITY, &beam, &touching).unwrap();
+            assert!(!o.overlaps(), "{o:?}");
+        } else {
+            assert!(overlap(&beam, &Pose::IDENTITY, &beam, &apart).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "timing; run with --release -- --ignored --nocapture"]
+    fn large_meshes_are_fast() {
+        let a = sphere(50.0, 160); // ~51k triangles
+        let b = sphere(50.0, 160);
+        let t0 = std::time::Instant::now();
+        let (pa, pb) = (prepared(&a), prepared(&b));
+        let built = t0.elapsed();
+        let p = pose([103.0, 0.0, 0.0]);
+        let t1 = std::time::Instant::now();
+        let c = min_clearance(&pa, &Pose::IDENTITY, &pb, &p).unwrap();
+        let t_clear = t1.elapsed();
+        let t2 = std::time::Instant::now();
+        let o = overlap(&pa, &Pose::IDENTITY, &pb, &pose([90.0, 0.0, 0.0])).unwrap();
+        let t_over = t2.elapsed();
+        let t3 = std::time::Instant::now();
+        let area = contact_area(&pa, &Pose::IDENTITY, &pb, &pose([100.0, 0.0, 0.0]), 0.5);
+        let t_area = t3.elapsed();
+        eprintln!(
+            "tris {} build {built:?} clearance {t_clear:?} ({}) overlap {t_over:?} ({}) area {t_area:?} ({area})",
+            pa.triangle_count(),
+            c.distance,
+            o.depth
+        );
+    }
+}
