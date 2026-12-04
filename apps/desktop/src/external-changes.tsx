@@ -1,5 +1,6 @@
 import React,{useId,useState} from 'react';
 import {Icon} from './ui';
+import {fuzzyMatch} from './fuzzy-match';
 
 const statusLabels={added:'Added',modified:'Modified',deleted:'Deleted',conflict:'Needs review',other:'Changed'};
 type Status=keyof typeof statusLabels;
@@ -11,7 +12,7 @@ export function ExternalChangesPanel({changes,conflicts=[],resolutions,reloadFai
   const [filter,setFilter]=useState<Status|'all'>('all'),[query,setQuery]=useState('');
   const entries=Object.entries(changes).sort(([a],[b])=>Number(conflicts.includes(b))-Number(conflicts.includes(a))||a.localeCompare(b)),unresolved=conflicts.some(path=>!resolutions[path]);
   const counts=entries.reduce<Partial<Record<Status,number>>>((counts,[path,state])=>{const status=fileStatus(state,conflicts.includes(path));counts[status]=(counts[status]||0)+1;return counts;},{});
-  const visible=entries.filter(([path,state])=>(filter==='all'||fileStatus(state,conflicts.includes(path))===filter)&&path.toLowerCase().includes(query.trim().toLowerCase()));
+  const visible=entries.filter(([path,state])=>(filter==='all'||fileStatus(state,conflicts.includes(path))===filter)&&fuzzyMatch(query,path));
   return <section className="external-changes-panel" aria-labelledby={title}>
     <header><div><h2 id={title}>Files changed</h2><p>{entries.length?`${entries.length} ${entries.length===1?'file has':'files have'} changed on disk.`:'All files are up to date.'}</p></div><button type="button" className="icon-button" aria-label="Close file change review" onClick={onClose}><Icon name="close" size={17}/></button></header>
     <div className="external-review-body"><div className="external-review-summary" aria-label="Change summary"><button type="button" className="external-review-stat external-status-other" aria-pressed={filter==='all'} onClick={()=>setFilter('all')}><strong>{entries.length}</strong><span>All files</span></button>{(Object.keys(statusLabels) as Status[]).filter(status=>counts[status]).map(status=><button type="button" key={status} className={`external-review-stat external-status-${status}`} aria-pressed={filter===status} onClick={()=>setFilter(filter===status?'all':status)}><strong>{counts[status]}</strong><span>{statusLabels[status]}</span></button>)}</div><p>{conflicts.length?'Choose which version to keep for conflicting files.':reloadFailed?'Automatic reload did not complete. You can retry below.':'Disk changes reload automatically when Cadpad is idle.'} Your current model stays available until the new build succeeds.</p>

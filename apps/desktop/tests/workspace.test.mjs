@@ -3106,14 +3106,14 @@ test('Cmd+Shift+O opens a quick model selector from the current project',async()
   await act(async()=>window.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'O',code:'KeyO',metaKey:true,shiftKey:true,bubbles:true})));await flush();
   const dialog=document.querySelector('[aria-label="Quick model selector"]');
   assert.ok(dialog);
-  assert.deepEqual([...dialog.querySelectorAll('.quick-model-row strong')].map(node=>node.textContent),['Wheel','Pin']);
+  assert.deepEqual([...dialog.querySelectorAll('.quick-model-row strong')].map(node=>node.textContent),['Wheel','Pin','Axle']);
   await act(async()=>[...dialog.querySelectorAll('.quick-model-row')].find(button=>button.textContent.includes('Pin')).click());await flush(25);
   assert.equal(document.querySelector('[aria-label="Quick model selector"]'),null);
   assert.deepEqual(canvasTabs().map(tab=>tab.textContent),['Rail assembly','Pin']);
   assert.deepEqual(harness.calls.filter(([name])=>name==='open_project_model').map(([,args])=>[args.entry,args.builder]),[['cad/widgets.py','pin']]);
   await click(document.querySelector('[aria-label="Close Pin tab"]'));await flush();
   await act(async()=>window.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'O',code:'KeyO',metaKey:true,shiftKey:true,bubbles:true})));await flush();
-  assert.deepEqual([...document.querySelectorAll('.quick-model-row strong')].map(node=>node.textContent),['Pin','Wheel']);
+  assert.deepEqual([...document.querySelectorAll('.quick-model-row strong')].map(node=>node.textContent),['Pin','Wheel','Axle']);
 });
 
 test('opening an Explorer model shows progress until its geometry finishes building',async()=>{

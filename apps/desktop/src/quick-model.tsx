@@ -1,6 +1,10 @@
 import React,{useEffect,useId,useMemo,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
+import {Channel} from '@tauri-apps/api/core';
 import {Icon,errorText} from './ui';
+import {connectNativeStream} from './native-stream';
+import {modelThumbnail} from './model-thumbnail';
+import {fuzzyScoreBest,normalizeFuzzy} from './fuzzy-match';
 import {indexedModels,loadSourceIndex,modelCaption,useSourceCatalogEpoch,type IndexedModel} from './source-catalog';
 
 const recentKey=(workspace:string)=>`cadpad.recent-models.v1:${workspace}`;
@@ -19,33 +23,6 @@ export function rememberRecentModel(workspace:string,entry:string,builder:string
   try{window.localStorage.setItem(recentKey(workspace),JSON.stringify(recent));}catch{}
 }
 
-function normalizeSearch(value:string){
-  return value.toLowerCase().replace(/[_\s]+/g,' ');
-}
-
-function fuzzyGap(query:string,value:string){
-  let end=0,gap=0;
-  for(const character of query){
-    const index=value.indexOf(character,end);
-    if(index===-1)return Infinity;
-    if(end>0)gap+=index-end;
-    end=index+character.length;
-  }
-  return gap;
-}
-
-function searchRank(query:string,value:string){
-  const field=normalizeSearch(value);
-  if(field===query)return {tier:0,gap:0};
-  if(field.startsWith(query))return {tier:1,gap:0};
-  if(field.includes(query))return {tier:2,gap:0};
-  return {tier:3,gap:fuzzyGap(query,field)};
-}
-
-function compareRank(a:{tier:number;gap:number},b:{tier:number;gap:number}){
-  return a.tier-b.tier||a.gap-b.gap;
-}
-
 export function QuickModelSelector({open,workspace,revision,historyWorkspace=workspace,activeEntry,activeBuilder,busy,onClose,onChoose}:{
   open:boolean;workspace:string;revision:string;historyWorkspace?:string;activeEntry?:string;activeBuilder?:string;busy?:boolean;onClose:()=>void;onChoose:(path:string,builder:string)=>void;
 }){
@@ -56,7 +33,12 @@ export function QuickModelSelector({open,workspace,revision,historyWorkspace=wor
   const choose=useRef(onChoose);choose.current=onChoose;
   const id=useId();
   const catalogEpoch=useSourceCatalogEpoch();
-  const search=normalizeSearch(query.trim());
+  const hasPython=open&&models.some(({file})=>file.path.endsWith('.py'));
+  useEffect(()=>{
+    if(!hasPython)return;
+    return connectNativeStream('prepare_thumbnail_runtime',new Channel(),()=>{});
+  },[hasPython]);
+  const search=normalizeFuzzy(query);
   const recentRanks=useMemo(()=>new Map((open?recentModels(historyWorkspace):[]).map((key,index)=>[key,index])),[open,historyWorkspace]);
   const matches=useMemo(()=>{
     if(!search){
@@ -64,19 +46,14 @@ export function QuickModelSelector({open,workspace,revision,historyWorkspace=wor
       const rank=({file,builder}:IndexedModel)=>recentRanks.get(modelKey(file.path,builder.id))??recentRanks.size;
       return [...models].sort((a,b)=>rank(a)-rank(b));
     }
-    const ranked:{model:IndexedModel;tier:number;gap:number}[]=[];
+    const ranked:{model:IndexedModel;score:number}[]=[];
     for(const model of models){
       const {file,builder}=model;
-      let rank=searchRank(search,modelCaption(builder));
-      for(const field of [builder.label,file.path,file.description]){
-        const candidate=searchRank(search,field);
-        // A shared file match should rank below a match in the displayed model name.
-        candidate.tier+=4;
-        if(Number.isFinite(candidate.gap)&&(!Number.isFinite(rank.gap)||compareRank(candidate,rank)<0))rank=candidate;
-      }
-      if(Number.isFinite(rank.gap))ranked.push({model,...rank});
+      const caption=modelCaption(builder);
+      const score=fuzzyScoreBest(search,[caption,builder.label,file.path,file.description]);
+      if(score!==null)ranked.push({model,score});
     }
-    return ranked.sort(compareRank).map(({model})=>model);
+    return ranked.sort((a,b)=>a.score-b.score).map(({model})=>model);
   },[models,search,recentRanks]);
   useEffect(()=>{
     if(!open)return;
@@ -114,7 +91,7 @@ export function QuickModelSelector({open,workspace,revision,historyWorkspace=wor
         {!loading&&!error&&matches.map(({file,builder},index)=>{
           const current=activeEntry===file.path&&activeBuilder===builder.id;
           return <button key={`${file.path}:${builder.id}`} id={`${id}-option-${index}`} data-result-index={index} type="button" role="option" aria-selected={current} disabled={busy} className={`quick-model-row ${index===highlight?'highlighted':''}`} title={`${file.path}:${builder.line} · ${builder.label}`} onPointerMove={()=>setHighlight(index)} onClick={()=>select(file.path,builder.id)}>
-            <Icon name="cube" size={15}/>
+            {modelThumbnail(file.path,builder.id,workspace)}
             <span className="quick-model-copy"><strong>{modelCaption(builder)}</strong><small>{file.path}</small></span>
             {current&&<span className="quick-model-current">Open</span>}
           </button>;

@@ -1,6 +1,7 @@
 import React,{useEffect,useId,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
 import {Icon} from './ui';
+import {fuzzyMatch} from './fuzzy-match';
 import type {ChatSummary} from './assistant-chats';
 
 export function chatDateGroup(timestamp:number,now=new Date()){
@@ -15,7 +16,7 @@ export function ChatHistory({chats,activeId,busy,onSelect}:{chats:ChatSummary[];
   const [position,setPosition]=useState<React.CSSProperties>({left:0,top:0,width:320,maxHeight:480});
   const trigger=useRef<HTMLButtonElement>(null),popup=useRef<HTMLDivElement>(null),input=useRef<HTMLInputElement>(null);
   const id=useId();
-  const matches=chats.filter(chat=>chat.message_count>0&&chat.title.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())).sort((a,b)=>b.updated_at-a.updated_at||a.id.localeCompare(b.id));
+  const matches=chats.filter(chat=>chat.message_count>0&&fuzzyMatch(query,chat.title)).sort((a,b)=>b.updated_at-a.updated_at||a.id.localeCompare(b.id));
   const indices=new Map(matches.map((chat,index)=>[chat.id,index]));
   const sections=['Today','Yesterday','Previous 7 days','Older'].map(label=>({label,chats:matches.filter(chat=>chatDateGroup(chat.updated_at)===label)})).filter(section=>section.chats.length);
   function close(restoreFocus=false){setOpen(false);if(restoreFocus)trigger.current?.focus();}

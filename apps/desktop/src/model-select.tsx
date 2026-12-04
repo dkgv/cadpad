@@ -1,5 +1,6 @@
 import React,{useEffect,useId,useLayoutEffect,useMemo,useRef,useState} from 'react';
 import {Icon} from './ui';
+import {fuzzyScore} from './fuzzy-match';
 
 export type ModelOption={value:string;label:string;detail?:string};
 
@@ -31,16 +32,13 @@ export function SearchableModelSelect({ariaLabel,value,options,placeholder,class
   const normalized=query.trim().toLowerCase();
   const matches=useMemo(()=>{
     if(!normalized)return options;
-    const ranked:{option:ModelOption;tier:number;index:number}[]=[];
+    const ranked:{option:ModelOption;score:number;index:number}[]=[];
     options.forEach((option,index)=>{
-      const label=option.label.toLowerCase();
-      const model=option.value.toLowerCase();
-      const tier=label===normalized||model===normalized?0
-        :model.startsWith(normalized)||label.startsWith(normalized)?1
-        :label.includes(normalized)||model.includes(normalized)?2:3;
-      if(tier<3)ranked.push({option,tier,index});
+      const scores=[fuzzyScore(normalized,option.label),fuzzyScore(normalized,option.value),option.detail?fuzzyScore(normalized,option.detail):null];
+      const score=scores.reduce<number|null>((best,item)=>item!==null&&(best===null||item<best)?item:best,null);
+      if(score!==null)ranked.push({option,score,index});
     });
-    return ranked.sort((left,right)=>left.tier-right.tier||left.index-right.index).map(item=>item.option);
+    return ranked.sort((left,right)=>left.score-right.score||left.index-right.index).map(item=>item.option);
   },[options,normalized]);
 
   function close(refocus:boolean){

@@ -3,6 +3,7 @@ import {invoke} from '@tauri-apps/api/core';
 import {Icon,errorText} from './ui';
 import {SourcePreview} from './source-preview';
 import {watchProjectFiles} from './project-files';
+import {fuzzyMatch} from './fuzzy-match';
 
 export type Builder={id:string;label:string;available:boolean;reason:string;line:number;kind?:'geometry_candidate'|'part'|'assembly'|'function'|'model_file'};
 export type SourceFile={path:string;description:string;builders:Builder[];diagnostic:string|null;recommended?:string|null;source?:string};
@@ -234,8 +235,8 @@ export function SourceCatalog({requestId,workspace,revision,disabled,onChoose,co
     }
     scrollToHighlighted(true);
   },[revealToken]);
-  const matching=useMemo(()=>search?files.map(file=>({...file,builders:file.builders.filter(builder=>`${file.path} ${builder.label} ${file.description}`.toLowerCase().includes(search))}))
-    .filter(file=>file.builders.length||file.path.toLowerCase().includes(search)):files,[files,search]);
+  const matching=useMemo(()=>search?files.map(file=>({...file,builders:file.builders.filter(builder=>fuzzyMatch(search,`${file.path} ${builder.label} ${file.description}`))}))
+    .filter(file=>file.builders.length||fuzzyMatch(search,file.path)):files,[files,search]);
   const groups=useMemo(()=>compact&&showGit?[]:matching.map(file=>({...file,builders:indexedModels([file]).map(item=>item.builder)})).filter(file=>file.builders.length),[matching,compact,showGit]);
   const selected=groups.find(file=>'file:'+file.path===location||location.startsWith('entry:'+file.path+'#'));
   const activeFolder=compact&&highlighted?highlighted.entry.split('/').slice(0,-1).join('/'):'';

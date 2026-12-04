@@ -205,6 +205,10 @@ test('source candidates use generic labels and shared Explorer sections',async()
   await act(async()=>undefined);
   assert.equal(document.querySelector('[aria-label="Quick model selector"]').getAttribute('role'),'dialog');
   assert.deepEqual([...document.querySelectorAll('.quick-model-row strong')].map(node=>node.textContent),['Yoke','Pin','Brake body','Axle']);
+  assert.equal(document.querySelectorAll('.quick-model-row .mention-thumb').length,4);
+  assert.deepEqual(calls.filter(([command])=>command==='connect_mesh_thumbnail').map(([,args])=>args.path).sort(),['cad/axle.py#axle','cad/brake.py#brake_body','cad/brake.py#pin','zoo/nested/yoke.py#yoke']);
+  assert.ok(calls.some(([command,args])=>command==='connect_mesh_thumbnail'&&args.workspace==='ws'&&args.size===80));
+  assert.ok(calls.some(([command])=>command==='prepare_thumbnail_runtime'));
   assert.equal(document.querySelector('.quick-model-current').textContent,'Open');
   const modelSearch=document.querySelector('[aria-label="Search models"]');
   const searchModels=value=>act(async()=>{
@@ -219,6 +223,12 @@ test('source candidates use generic labels and shared Explorer sections',async()
   assert.deepEqual([...document.querySelectorAll('.quick-model-row strong')].map(node=>node.textContent),['Pin','Brake body']);
   await searchModels('z/n/y.py');
   assert.deepEqual([...document.querySelectorAll('.quick-model-row strong')].map(node=>node.textContent),['Yoke']);
+  await searchModels('nested yoke');
+  assert.deepEqual([...document.querySelectorAll('.quick-model-row strong')].map(node=>node.textContent),['Yoke'],'fuzzy search matches the directory path, not only the file name');
+  await searchModels('yoke nested');
+  assert.deepEqual([...document.querySelectorAll('.quick-model-row strong')].map(node=>node.textContent),['Yoke'],'path words match in any order');
+  await searchModels('cad brake');
+  assert.deepEqual([...document.querySelectorAll('.quick-model-row strong')].map(node=>node.textContent),['Pin','Brake body']);
   await searchModels('pin');
   assert.deepEqual([...document.querySelectorAll('.quick-model-row strong')].map(node=>node.textContent),['Pin']);
   await act(async()=>document.querySelector('.quick-model-row').click());
@@ -242,6 +252,30 @@ test('source candidates use generic labels and shared Explorer sections',async()
   await setQuickQuery('');
   assert.deepEqual(quickNames(),['Pin','Axle','Yoke','Brake body']);
   assert.equal(calls.filter(([command,args])=>command==='project_source_index'&&args.workspace==='ws').length,1,'quick open reuses the shared source index');
+
+  globalThis.__indexInvoke=async(command,args)=>{
+    calls.push([command,args]);
+    if(command==='project_source_index')return {files:[
+      {path:'a/b/v5/slab.stl',description:'Slab',diagnostic:null,builders:[{id:'$file',kind:'model_file',label:'slab.stl',available:true,reason:'',line:1}]},
+      {path:'a/b/v5/other.stl',description:'Other',diagnostic:null,builders:[{id:'$file',kind:'model_file',label:'other.stl',available:true,reason:'',line:1}]},
+      {path:'c/slab/panel.stl',description:'Panel',diagnostic:null,builders:[{id:'$file',kind:'model_file',label:'panel.stl',available:true,reason:'',line:1}]},
+    ]};
+    return {files:[]};
+  };
+  await act(async()=>root.render(React.createElement(QuickModelSelector,{open:true,workspace:'ws',revision:'slab',onClose:()=>{},onChoose:()=>{}})));
+  await act(async()=>undefined);
+  const slabNames=()=>[...document.querySelectorAll('.quick-model-row strong')].map(node=>node.textContent);
+  const slabInput=document.querySelector('[aria-label="Search models"]');
+  const searchSlab=value=>act(async()=>{
+    Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype,'value').set.call(slabInput,value);
+    slabInput.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+  });
+  await searchSlab('slab v5');
+  assert.deepEqual(slabNames(),['slab.stl'],'a filename and an earlier directory match together');
+  await searchSlab('v5 slab');
+  assert.deepEqual(slabNames(),['slab.stl']);
+  await searchSlab('slb v5');
+  assert.deepEqual(slabNames(),['slab.stl']);
 
   // The same revision must follow disk changes in the Models section.
   const diskFile={path:'new/nested/added.py',source:'# fresh disk source\n',description:'New',diagnostic:null,builders:[{id:'added',kind:'geometry_candidate',label:'added()',available:true,reason:'',line:1}]};

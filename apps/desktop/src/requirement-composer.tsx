@@ -9,6 +9,7 @@ import {PART_FORMAT_ORDER,parsePartFile,partFileKey} from './part-files';
 
 import {Icon} from './ui';
 import {StlThumbnail} from './stl-thumbnail';
+import {modelThumbnail,thumbnailPath} from './model-thumbnail';
 
 type Props={
   workspace?:string;
@@ -153,44 +154,10 @@ function serialize(root:Node):string{
   return out;
 }
 
-function thumbnailPath(entry:string,builder:string,part?:string){
-  if(part)return `${entry}#${builder}/${part}`;
-  return entry.toLowerCase().endsWith('.stl')&&builder==='$file'?entry:`${entry}#${builder}`;
-}
-
-const thumbnailRows=new Map<Element,(visible:boolean)=>void>();
-let thumbnailObserver:IntersectionObserver|undefined;
-
-function PickerThumbnail({workspace,path}:{workspace:string;path:string}){
-  const row=useRef<HTMLElement>(null);
-  const [visible,setVisible]=useState(false);
-  useEffect(()=>{
-    const node=row.current;
-    if(!node)return;
-    thumbnailObserver??=new IntersectionObserver(entries=>{
-      for(const entry of entries)thumbnailRows.get(entry.target)?.(entry.isIntersecting);
-    });
-    thumbnailRows.set(node,setVisible);
-    thumbnailObserver.observe(node);
-    return ()=>{
-      thumbnailRows.delete(node);
-      thumbnailObserver?.unobserve(node);
-      if(!thumbnailRows.size){thumbnailObserver?.disconnect();thumbnailObserver=undefined;}
-    };
-  },[]);
-  const spinner=<span className="model-opening-spinner"/>;
-  return <i ref={row} className="mention-thumb" aria-hidden="true">{visible
-    ?<StlThumbnail workspace={workspace} path={path} fallback={<Icon name="cube" size={14}/>} loading={spinner}/>
-    :spinner}</i>;
-}
-
 export function partThumbnail(source:{item:PickItem},workspace?:string){
-  const fallback=<Icon name="cube" size={14}/>;
-  if(!workspace)return fallback;
   const target=source.item;
   const {entry,builder}=target.item.model;
-  const path=thumbnailPath(entry,builder,target.kind==='part'?target.item.name:undefined);
-  return <PickerThumbnail key={path} workspace={workspace} path={path}/>;
+  return modelThumbnail(entry,builder,workspace,target.kind==='part'?target.item.name:undefined);
 }
 
 export function RequirementComposer({workspace,id,value,onChange,models,parts=[],openModels=[],label,placeholder,autoFocus,onSubmit}:Props){

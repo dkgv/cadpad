@@ -2,6 +2,7 @@ import React,{useEffect,useId,useLayoutEffect,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
 import {Icon} from './ui';
 import {StlThumbnail} from './stl-thumbnail';
+import {thumbnailPath} from './model-thumbnail';
 import {tokenFor} from './requirement-tokens';
 import {REQUIREMENT_PRESETS,type PresetField,type RequirementPreset} from './requirement-presets';
 import {partThumbnail,pickTarget,requirementChoices,type RequirementPart} from './requirement-composer';
@@ -15,9 +16,7 @@ function PartPreviewThumb({source,workspace,onError}:{source:Source;workspace?:s
   const fallback=<Icon name="cube" size={26}/>;
   if(!workspace)return <span className="rq-part-thumb" title="No workspace">{fallback}</span>;
   const {entry,builder}=source.item.item.model;
-  const path=source.item.kind==='part'
-    ?`${entry}#${builder}/${source.item.item.name}`
-    :entry.toLowerCase().endsWith('.stl')&&builder==='$file'?entry:`${entry}#${builder}`;
+  const path=thumbnailPath(entry,builder,source.item.kind==='part'?source.item.item.name:undefined);
   useEffect(()=>{onError('');},[workspace,path]);
   const spinner=<span className="model-opening-spinner" role="status" aria-label="Loading preview"/>;
   return <span className="rq-part-thumb"><StlThumbnail workspace={workspace} path={path} fallback={fallback} loading={spinner} onError={onError}/></span>;

@@ -1,6 +1,7 @@
 import React,{useEffect,useId,useMemo,useRef,useState} from 'react';
 import type {SceneModel} from '@cadpad/viewer';
 import {Icon} from './ui';
+import {fuzzyMatch} from './fuzzy-match';
 import {SourceCatalog} from './source-catalog';
 import {SidebarSections} from './sidebar-sections';
 import {createPortal} from 'react-dom';
@@ -57,7 +58,7 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
     setSections(current=>current.expanded.includes('components')?current:{...current,expanded:[...current.expanded,'components']});
   },[activeKey]);
   const search=query.trim().toLocaleLowerCase();
-  const matches=(name:string)=>name.toLocaleLowerCase().includes(search);
+  const matches=(name:string)=>fuzzyMatch(search,name);
   const visibleParts=parts.filter(part=>matches(part.name));
   const contents:Record<string,React.ReactNode>={};
   const tabs:Record<string,DockTab>={};

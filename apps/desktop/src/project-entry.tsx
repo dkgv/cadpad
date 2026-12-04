@@ -2,6 +2,7 @@ import React,{useEffect,useRef,useState} from 'react';
 import {invoke} from '@tauri-apps/api/core';
 import {Icon,errorText} from './ui';
 import {SourceCatalog} from './source-catalog';
+import {fuzzyMatch} from './fuzzy-match';
 
 export type EntrySelection={request_id:string;folder:string;entries:string[];current_entry?:string|null};
 type EntryPlan={direct:boolean;has_main:boolean;recommended:string|null;source_hash:string;diagnostic?:string|null;options:{id:string;label:string;available:boolean;reason:string;source:string|null}[]};
@@ -21,7 +22,7 @@ export function ProjectEntry({selection,busy,error,onOpen,onCancel}:{selection:E
     }).catch(error=>{if(active)setAnalysisError(errorText(error));}).finally(()=>{if(active)setLoading(false);});
     return()=>{active=false;};
   },[entry,selection.request_id,attempt]);
-  const entries=selection.entries.filter(path=>path.toLowerCase().includes(query.toLowerCase()));
+  const entries=selection.entries.filter(path=>fuzzyMatch(query,path));
   const selected=plan?.options.find(option=>option.id===builder&&option.available);
   const available=plan?.options.some(option=>option.available);
   return <dialog ref={dialog} className="project-entry-dialog" aria-labelledby="project-entry-title" onCancel={event=>{event.preventDefault();if(!busy)onCancel();}}>
