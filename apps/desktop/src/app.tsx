@@ -268,6 +268,7 @@ export function App({host}:{host?:SessionHost}={}) {
   const menuAction=useRef<(action:string)=>void>(()=>{});
   const settingsDialog=useRef<HTMLDialogElement>(null);
   const [dimensions,setDimensions] = useState(false), [scope,setScope] = useState<Scope>('selected');
+  const [seeThrough,setSeeThrough] = useState(false);
   const [motion,setMotion]=useState<MotionSnapshot|null>(null),[manipulating,setManipulating]=useState(false);
   const [interferenceResult,setInterferenceResult]=useState<InterferenceResult|null>(null),[checkingInterference,setCheckingInterference]=useState(false);
   const [playbackBusy,setPlaybackBusy]=useState(false),[playbackRunning,setPlaybackRunning]=useState(false);
@@ -298,7 +299,7 @@ export function App({host}:{host?:SessionHost}={}) {
   function flashCanvas(){
     setMakeover(value=>value+1);
     if(makeoverTimer.current!==null)window.clearTimeout(makeoverTimer.current);
-    makeoverTimer.current=window.setTimeout(()=>{makeoverTimer.current=null;setMakeover(0);},1250);
+    makeoverTimer.current=window.setTimeout(()=>{makeoverTimer.current=null;setMakeover(0);},1700);
   }
   const [selectionNotice,setSelectionNotice]=useState('');
   useEffect(()=>{
@@ -1349,6 +1350,7 @@ export function App({host}:{host?:SessionHost}={}) {
     return()=>window.removeEventListener('keydown',leave);
   },[!!review]);
   useEffect(() => { viewer.current?.setDimensions(dimensions,scope); },[dimensions,scope,viewportAttempt]);
+  useEffect(() => { viewer.current?.setTransparent(seeThrough); },[seeThrough,viewportAttempt]);
   useEffect(()=>{viewer.current?.setSelectionMode(selectionMode);},[selectionMode,viewportAttempt]);
   useEffect(()=>{viewer.current?.setFillSelection(fillSelection);},[fillSelection,viewportAttempt]);
   useEffect(()=>{viewer.current?.setAdvancedTools(advancedView);},[advancedView,viewportAttempt]);
@@ -2017,7 +2019,8 @@ export function App({host}:{host?:SessionHost}={}) {
       <div className="workspace-stage">
       {modelInCanvas&&<nav className="viewport-tools" aria-label="Model tools">
         <div className="tool-group"><Icon name="cube" size={16}/><button className="native-picker" aria-label="Selection kind" title={`Click picks one item. Shift-drag selects by rectangle. ⌘/Ctrl-click adds or removes.`} aria-haspopup="menu" onClick={event=>nativePopup('selection',event.currentTarget)}>Pick {({face:'faces',edge:'edges',part:'objects'})[selectionMode]}<Icon name="chevron" size={10}/></button>{selectionMode==='face'&&<button className={fillSelection?'active':''} aria-pressed={fillSelection} title="Fill to edges: clicking a face also selects every face around it, up to the drawn edges" onClick={()=>setFillSelection(!fillSelection)}><Icon name="fill" size={16}/>Fill</button>}</div><span className="tool-divider"/>
-        <button className={dimensions?'active':''} aria-pressed={dimensions} onClick={()=>setDimensions(!dimensions)}><Icon name="measure" size={16}/>Dimensions</button>
+        <button className={dimensions?'active':''} aria-pressed={dimensions} onClick={()=>setDimensions(!dimensions)}><Icon name="measure" size={16}/>Dimensions</button><span className="tool-divider"/>
+        <button className={seeThrough?'active':''} aria-pressed={seeThrough} title="See through: make components translucent so you can look inside" onClick={()=>setSeeThrough(!seeThrough)}><Icon name="seeThrough" size={16}/>See through</button>
 
       </nav>}
       <div className="viewport" ref={container} aria-busy={managedOpening||localModelOpening||scenePhase==='loading'||scenePhase==='lost'}/>

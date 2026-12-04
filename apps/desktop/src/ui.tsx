@@ -1,7 +1,7 @@
 import type {Inspection} from '@cadpad/viewer';
 import {fromMm,unitSymbol,useLengthUnit} from './units';
 
-export type IconName='chat'|'search'|'trash'|'cube'|'viewIso'|'viewFront'|'viewTop'|'viewRight'|'sparkles'|'measure'|'motion'|'settings'|'undo'|'export'|'save'|'eye'|'eyeOff'|'fit'|'chevron'|'close'|'arrowUp'|'plus'|'sliders'|'recordings'|'tests'|'folder'|'file'|'import'|'physics'|'history'|'edit'|'splitRight'|'splitDown'|'fill'|'image'|'scope';
+export type IconName='chat'|'search'|'trash'|'cube'|'viewIso'|'viewFront'|'viewTop'|'viewRight'|'sparkles'|'measure'|'seeThrough'|'motion'|'settings'|'undo'|'export'|'save'|'eye'|'eyeOff'|'fit'|'chevron'|'close'|'arrowUp'|'plus'|'sliders'|'recordings'|'tests'|'folder'|'file'|'import'|'physics'|'history'|'edit'|'splitRight'|'splitDown'|'fill'|'image'|'scope';
 const cameraCube=['M12 2.5 22 8v9L12 22.5 2 17V8Z','M2 8l10 5.5L22 8','M12 13.5v9'];
 const cameraFaces:Partial<Record<IconName,string>>={
   viewIso:'M12 2.5 22 8v9L12 22.5 2 17V8Z',
@@ -21,6 +21,7 @@ const paths:Record<IconName,string[]>={
   viewIso:cameraCube,viewFront:cameraCube,viewTop:cameraCube,viewRight:cameraCube,
   sparkles:['m12 3 2.3 6.7L21 12l-6.7 2.3L12 21l-2.3-6.7L3 12l6.7-2.3Z','m20 2 .6 1.4L22 4l-1.4.6L20 6l-.6-1.4L18 4l1.4-.6Z'],
   measure:['m4 16 12-12 4 4L8 20Z','m8 12 2 2','m12 8 2 2','m6 14 2 2'],
+  seeThrough:['M4 4h11v11H4Z','M9 9h11v11H9Z'],
   motion:['M2 21h6','M5 19v2','M7 17a2 2 0 1 0-4 0 2 2 0 0 0 4 0','M14 6a2 2 0 1 0-4 0 2 2 0 0 0 4 0','M21 11a2 2 0 1 0-4 0 2 2 0 0 0 4 0','m6.1 15.3 4.8-7.6','m13.7 7.2 3.6 2.6','M19 13v4m-2 0h4'],
   settings:['M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8','m10 3-.5 2-2 1L5.5 5 3 9l1.5 1.5v3L3 15l2.5 4 2-1 2 1 .5 2h5l.5-2 2-1 2 1 2.5-4-1.5-1.5v-3L22 9l-2.5-4-2 1-2-1L15 3Z'],
   undo:['M4 9h10a6 6 0 0 1 0 12h-3','m8 5-4 4 4 4'],

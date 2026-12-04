@@ -764,30 +764,30 @@ textarea,
 .chat-message .message-action{width:22px;min-width:22px;height:22px;min-height:22px;padding:3px;border:0;border-radius:5px;background:transparent;color:var(--muted)}
 .chat-message .message-action:hover:not(:disabled){background:var(--hover);color:var(--text)}
 
-/* Makeover: a brief shimmer when the agent re-presents the canvas, so a
+/* Makeover: a visible shimmer when the agent re-presents the canvas, so a
    finished turn reads as "the model changed" without moving the camera. */
-.canvas-makeover{position:absolute;inset:0;z-index:5;overflow:hidden;pointer-events:none;animation:canvas-makeover-glow 1.2s ease-out both}
-.canvas-makeover::before{content:"";position:absolute;inset:-25% -10%;background:linear-gradient(105deg,transparent 34%,#cfe4ff4d 45%,#ffffffa6 50%,#bcdcff4d 55%,transparent 66%);transform:translate3d(-120%,0,0) skewX(-12deg);mix-blend-mode:screen;animation:canvas-makeover-sheen 1.2s cubic-bezier(.32,.12,.2,1) both}
-.canvas-makeover::after{content:"";position:absolute;inset:0;background:radial-gradient(circle at 50% 46%,#ffffff00 30%,#e6f2ff5c 100%);animation:canvas-makeover-tint 1.2s ease-out both}
-.canvas-makeover-pill{position:absolute;left:50%;bottom:96px;display:flex;align-items:center;gap:6px;padding:5px 11px;border-radius:999px;font-size:11px;font-weight:600;letter-spacing:.01em;color:#0b63c5;background:#ffffffe6;border:1px solid #bcd9f8;box-shadow:0 4px 18px #1d5fa21f;animation:canvas-makeover-pill 1.2s cubic-bezier(.2,.8,.3,1) both}
-.canvas-sparkle{position:absolute;font-size:15px;line-height:1;color:#7db9ff;opacity:0;text-shadow:0 0 10px #a7d4ff;animation:canvas-sparkle 1s ease-out both}
+.canvas-makeover{position:absolute;inset:0;z-index:5;overflow:hidden;pointer-events:none;animation:canvas-makeover-glow 1.6s ease-out both}
+.canvas-makeover::before{content:"";position:absolute;inset:-25% -10%;background:linear-gradient(108deg,transparent 28%,#087bf038 42%,#38bdf878 49%,#ffffffd9 51%,#6366f14d 56%,transparent 70%);transform:translate3d(-120%,0,0) skewX(-12deg);animation:canvas-makeover-sheen 1.5s cubic-bezier(.26,.1,.2,1) both}
+.canvas-makeover::after{content:"";position:absolute;inset:0;background:radial-gradient(circle at 50% 48%,#087bf00f 15%,#087bf038 100%);animation:canvas-makeover-tint 1.6s ease-out both}
+.canvas-makeover-pill{position:absolute;left:50%;bottom:96px;display:flex;align-items:center;gap:6px;padding:6px 14px;border-radius:999px;font-size:12px;font-weight:600;letter-spacing:.01em;color:#fff;background:#087bf0;border:1px solid #3b9cff;box-shadow:0 6px 24px #087bf04d,0 2px 6px #0000001a;animation:canvas-makeover-pill 1.6s cubic-bezier(.2,.8,.3,1) both}
+.canvas-sparkle{position:absolute;font-size:20px;line-height:1;color:#087bf0;opacity:0;text-shadow:0 0 12px #38bdf8cc,0 0 4px #fff;animation:canvas-sparkle 1.4s ease-out both}
 .canvas-sparkle::before{content:"✦"}
-.canvas-sparkle.sparkle-1{left:16%;top:24%;font-size:13px;color:#a7d4ff;animation-delay:.04s}
-.canvas-sparkle.sparkle-2{left:74%;top:18%;font-size:17px;animation-delay:.16s}
-.canvas-sparkle.sparkle-3{left:86%;top:58%;font-size:12px;color:#a7d4ff;animation-delay:.26s}
-.canvas-sparkle.sparkle-4{left:12%;top:64%;font-size:16px;animation-delay:.1s}
-.canvas-sparkle.sparkle-5{left:44%;top:12%;font-size:11px;color:#c6e2ff;animation-delay:.3s}
-.canvas-sparkle.sparkle-6{left:63%;top:78%;font-size:14px;color:#c6e2ff;animation-delay:.2s}
-@keyframes canvas-makeover-glow{0%{box-shadow:inset 0 0 0 0 #7fc0ff00}22%{box-shadow:inset 0 0 48px 6px #7fc0ff38,inset 0 0 0 2px #7fc0ff5c}100%{box-shadow:inset 0 0 80px 0 #7fc0ff00,inset 0 0 0 2px #7fc0ff00}}
+.canvas-sparkle.sparkle-1{left:16%;top:24%;font-size:18px;color:#3b82f6;animation-delay:.05s}
+.canvas-sparkle.sparkle-2{left:74%;top:18%;font-size:24px;color:#087bf0;animation-delay:.18s}
+.canvas-sparkle.sparkle-3{left:86%;top:58%;font-size:16px;color:#6366f1;animation-delay:.3s}
+.canvas-sparkle.sparkle-4{left:12%;top:64%;font-size:22px;color:#087bf0;animation-delay:.12s}
+.canvas-sparkle.sparkle-5{left:44%;top:12%;font-size:16px;color:#38bdf8;animation-delay:.34s}
+.canvas-sparkle.sparkle-6{left:63%;top:78%;font-size:20px;color:#6366f1;animation-delay:.22s}
+@keyframes canvas-makeover-glow{0%{box-shadow:inset 0 0 0 0 #087bf000}20%{box-shadow:inset 0 0 90px 14px #087bf042,inset 0 0 0 3px #087bf0b8}65%{box-shadow:inset 0 0 56px 6px #087bf022,inset 0 0 0 2px #087bf05c}100%{box-shadow:inset 0 0 96px 0 #087bf000,inset 0 0 0 2px #087bf000}}
 @keyframes canvas-makeover-sheen{0%{transform:translate3d(-120%,0,0) skewX(-12deg)}100%{transform:translate3d(120%,0,0) skewX(-12deg)}}
-@keyframes canvas-makeover-tint{0%{opacity:0}25%{opacity:1}100%{opacity:0}}
-@keyframes canvas-makeover-pill{0%{opacity:0;transform:translate(-50%,8px) scale(.94)}18%,70%{opacity:1;transform:translate(-50%,0) scale(1)}100%{opacity:0;transform:translate(-50%,-5px) scale(.98)}}
-@keyframes canvas-sparkle{0%{opacity:0;transform:translateY(5px) scale(.2) rotate(-12deg)}30%{opacity:1}60%{opacity:.85;transform:translateY(-3px) scale(1) rotate(6deg)}100%{opacity:0;transform:translateY(-12px) scale(.4) rotate(14deg)}}
+@keyframes canvas-makeover-tint{0%{opacity:0}22%{opacity:1}100%{opacity:0}}
+@keyframes canvas-makeover-pill{0%{opacity:0;transform:translate(-50%,10px) scale(.9)}16%,74%{opacity:1;transform:translate(-50%,0) scale(1)}100%{opacity:0;transform:translate(-50%,-6px) scale(.97)}}
+@keyframes canvas-sparkle{0%{opacity:0;transform:translateY(6px) scale(.2) rotate(-18deg)}28%{opacity:1;transform:translateY(-2px) scale(1.15) rotate(4deg)}62%{opacity:.9;transform:translateY(-6px) scale(1) rotate(10deg)}100%{opacity:0;transform:translateY(-16px) scale(.35) rotate(20deg)}}
 @media(prefers-reduced-motion:reduce){
-  .canvas-makeover{animation:canvas-makeover-fade 1.2s ease-out both;box-shadow:inset 0 0 0 2px #7fc0ff4d}
+  .canvas-makeover{animation:canvas-makeover-fade 1.6s ease-out both;box-shadow:inset 0 0 0 3px #087bf099}
   .canvas-makeover::before,.canvas-makeover::after,.canvas-sparkle{display:none}
-  .canvas-makeover-pill{animation:canvas-makeover-fade 1.2s ease-out both}
-  @keyframes canvas-makeover-fade{0%{opacity:0}25%,75%{opacity:1}100%{opacity:0}}
+  .canvas-makeover-pill{animation:canvas-makeover-fade 1.6s ease-out both}
+  @keyframes canvas-makeover-fade{0%{opacity:0}20%,75%{opacity:1}100%{opacity:0}}
 }
 /* Geometry review: colors match the viewport overlay (added #2fa84f, removed #e5484d). */
 .review-banner{position:absolute;top:20px;right:22px;z-index:9;display:flex;align-items:center;gap:12px;padding:6px 6px 6px 14px;font-size:11px;color:var(--text);background:color-mix(in srgb,var(--surface) 94%,transparent);backdrop-filter:blur(20px);border:1px solid var(--border);border-radius:11px;box-shadow:var(--shadow)}

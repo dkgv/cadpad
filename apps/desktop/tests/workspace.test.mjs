@@ -223,6 +223,19 @@ test('dimension overlays toggle without a Measure inspector',async()=>{
   });
   assert.ok(harness.viewer.some(call=>call[0]==='dimensions'&&call[1]===false&&call[2]==='pinned'));
 });
+test('see through mode sits next to dimensions with a vertical divider and toggles transparency',async()=>{
+  const seeThrough=button('See through');
+  assert.ok(seeThrough);
+  assert.equal(seeThrough.getAttribute('aria-pressed'),'false');
+  assert.equal(seeThrough.previousElementSibling?.className,'tool-divider');
+  assert.equal(seeThrough.previousElementSibling?.previousElementSibling,button('Dimensions'));
+  await click(seeThrough);
+  assert.equal(seeThrough.getAttribute('aria-pressed'),'true');
+  assert.ok(harness.viewer.some(([name,enabled])=>name==='transparent'&&enabled===true));
+  await click(seeThrough);
+  assert.equal(seeThrough.getAttribute('aria-pressed'),'false');
+  assert.ok(harness.viewer.some(([name,enabled])=>name==='transparent'&&enabled===false));
+});
 test('a viewport redraw re-presents the scene and re-checks files changed on disk',async()=>{
   const original=harness.invoke.bind(harness);
   harness.project.external_tracking=true;harness.project.saved_revision='r1';

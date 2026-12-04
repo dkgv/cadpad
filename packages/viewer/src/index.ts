@@ -159,6 +159,7 @@ export class CadViewport {
   private selected: string | null = null;
   private visible = new Set<string>();
   private dimensions = false;
+  private transparent = false;
   private advancedTools=false;
   private labelRenderFrame = -1;
   private localAngleLayouts=new WeakMap<ResolvedAnnotation,ReturnType<typeof angleGeometry>>();
@@ -416,6 +417,7 @@ export class CadViewport {
     else this.viewer.presetCamera('iso');
     this.viewer.glassMode(true);
     this.setAdvancedTools(this.advancedTools);
+    if(this.transparent)this.viewer.setTransparent(true,false);
     for(const [path,part] of this.paths)if(!this.visible.has(part.instance_id))setRenderedVisibility(this.viewer,path,false);
     if(!this.repairCamera)this.frameVisible();
     this.highlight(this.selectedEntity,false);
@@ -940,6 +942,13 @@ export class CadViewport {
     if (this.presented) this.viewer.update(true);
   }
   setDimensions(visible: boolean, scope: Scope) { this.dimensions = visible; this.scope = scope; this.refreshAnnotations(); if (this.presented) this.viewer.update(true); }
+  setTransparent(transparent: boolean) {
+    this.transparent = transparent;
+    if (this.presented && !this.disposed && !this.contextLost) {
+      this.viewer.setTransparent(transparent || this.reviewing, false);
+      this.viewer.update(true);
+    }
+  }
   setVisible(instance: string, visible: boolean) {
     // Opening an assembly replays visibility for every object. Most are already
     // visible: avoid N full scene redraws and N scans of the assembly on load.
@@ -1141,7 +1150,7 @@ export class CadViewport {
       this.reviewGroup.remove(object);
     }
     this.reviewGroup.removeFromParent();
-    if(active&&!this.disposed&&!this.contextLost){try{this.viewer.setTransparent(false,false);if(this.presented)this.viewer.update(true);}catch{/* The scene is being replaced. */}}
+    if(active&&!this.disposed&&!this.contextLost){try{this.viewer.setTransparent(this.transparent,false);if(this.presented)this.viewer.update(true);}catch{/* The scene is being replaced. */}}
   }
   private clearAnnotations() {
     this.annotationGroup.traverse(object => {
