@@ -38,6 +38,7 @@ async function requestAdvisory(workspace:string,info:RequirementInfo):Promise<Pr
  */
 export function useRequirementCatalog(project?:string){
   const [reply,setReply]=useState<RequirementsReply|null>(null),[error,setError]=useState(''),[busy,setBusy]=useState<string|null>(null);
+  const refreshNow=useRef<()=>void>(()=>{});
   const epoch=useRef(0),order=useRef(0),pending=useRef(false),lastRead=useRef(0),running=useRef(false),current=useRef<RequirementsReply|null>(null);
   function adopt(next:RequirementsReply,token:number){
     if(token!==epoch.current||!next||!Array.isArray(next.requirements))return;
@@ -58,6 +59,7 @@ export function useRequirementCatalog(project?:string){
         .catch(value=>{if(active&&token===epoch.current)setError(errorText(value));})
         .finally(()=>{reading=false;});
     };
+    refreshNow.current=()=>{lastRead.current=0;refresh();};
     refresh();const timer=setInterval(refresh,250);
     return()=>{active=false;clearInterval(timer);epoch.current++;};
   },[project]);
@@ -94,5 +96,5 @@ export function useRequirementCatalog(project?:string){
     void startRun(next.id,next.workspace);
   },[reply,queue,busy]);
   const crossCheck=(info:RequirementInfo,workspace=project??'')=>requestAdvisory(workspace,info);
-  return {requirements:reply?.requirements??[],run:reply?.run??null,loaded:!!reply,error,busy,approve,remove,startRun,cancelRun,crossCheck,clearError:()=>setError(''),queued:queue.map(item=>item.id),enqueue,dequeue};
+  return {requirements:reply?.requirements??[],run:reply?.run??null,loaded:!!reply,error,busy,approve,remove,startRun,cancelRun,crossCheck,clearError:()=>setError(''),refresh:()=>refreshNow.current(),queued:queue.map(item=>item.id),enqueue,dequeue};
 }

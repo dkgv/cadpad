@@ -20,12 +20,20 @@ async function load(){
  const viewer={name:'viewer-stub',setup(b){
   b.onLoad({filter:/requirements\.css$/},()=>({contents:'',loader:'js'}));
   b.onResolve({filter:/^@cadpad\/viewer$/},()=>({path:'viewer-stub',namespace:'viewer-stub'}));
-  b.onLoad({filter:/.*/,namespace:'viewer-stub'},()=>({contents:`export class CadViewport {
+  b.onLoad({filter:/^viewer-stub$/,namespace:'viewer-stub'},()=>({contents:`export const MOUNT_COLORS={holeA:'#00f',holeB:'#f80',fits:'#0a0',misses:'#f00'};
+  export class CadViewport {
    load(model, revision, artifact, workspace) { return globalThis.__replayViewer.load(model, revision, artifact, workspace); }
    applyRequirementMoves(moves) { globalThis.__replayViewer.apply(moves); }
    applyRequirementPoses(poses) { globalThis.__replayViewer.applyPoses(poses); }
+   setReferences(entities, unlettered, labels) { globalThis.__replayViewer.references?.(entities, labels); }
+   showMount(seat, moved) { globalThis.__replayViewer.mount?.(seat, moved); }
+   resetView() {}
+   setTransparent() {}
    dispose() { globalThis.__replayViewer.dispose(); }
   }`,loader:'js'}));
+  b.onResolve({filter:/^@cadpad\/viewer\/placed-replay$/},()=>({path:'placed-stub',namespace:'viewer-stub'}));
+  b.onLoad({filter:/^placed-stub$/,namespace:'viewer-stub'},()=>({contents:`export function placedReplayViewport(container, scene) { return globalThis.__placedViewer(container, scene); }
+  export function decodeBase64(text) { return Uint8Array.from(Buffer.from(text, 'base64')).buffer; }`,loader:'js'}));
  }};
  const result=await build({stdin:{contents:`export * from './requirement-review.ts';export * from './requirement-cards.tsx';export * from './requirement-catalog.ts';export * from './requirement-replay.tsx';`,resolveDir:src,loader:'ts'},bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom'],plugins:[stub,viewer]});
  const file=path.join(directory,'module.mjs');await writeFile(file,result.outputFiles[0].text);
@@ -115,6 +123,91 @@ test('simulation replay applies the selected sampled poses',async()=>{
   await act(async()=>root.unmount());
   window.window.close();
   await cleanup();
+ }
+});
+
+test('placed replay shows both posed meshes, the contact and what failed',async()=>{
+ const {module:m,cleanup}=await load();
+ const window=dom();
+ const {createRoot}=await import('react-dom/client');
+ const root=createRoot(document.getElementById('root'));
+ const calls=[];
+ globalThis.__invoke=async(command,args)=>{calls.push([command,args]);};
+ globalThis.__placedViewer=(container,scene)=>{calls.push(['placed',scene]);return {fit(){},focus(){calls.push(['focus']);},setXray(on){calls.push(['xray',on]);},dispose(){calls.push(['dispose']);}};};
+ const mesh=(values,Type)=>Buffer.from(new Type(values).buffer).toString('base64');
+ const side=(path)=>({instance:path.replace('.stl','-1'),path:`cad/${path}`,pose:{rotation:[0,0,0,1],translation:[0,0,5]},positions:mesh([0,0,0,1,0,0,0,1,0],Float32Array),indices:mesh([0,1,2],Uint32Array)});
+ try{
+  await act(async()=>root.render(React.createElement(m.RequirementReplayPanel,{
+   replay:{requirement_id:'req-1',primitive_id:'c1',state_index:0,mode:'placed',moves:[],view:null,title:'Slab clears the bracket',
+    worst:{state:0,state_label:'rest',pair:{a:['cad/slab.stl#$file/slab.stl'],b:['bracket.py#build/model']},margin:{value:-2.5,unit:'mm'}},
+    placed:{check:'overlap',value_mm:2.5,position:'the placed pose (no free motion)',positions:1,point_a:[1,2,3],point_b:[1,2,3],sides:[side('slab.stl'),side('bracket.stl')]}},
+   onClose:()=>root.render(null),
+  })));
+  await act(async()=>{await new Promise(resolve=>setTimeout(resolve,0));});
+  const placed=calls.find(call=>call[0]==='placed')[1];
+  assert.equal(placed.kind,'overlap');
+  assert.deepEqual(placed.pointA,[1,2,3]);
+  assert.deepEqual([...placed.sides[0].positions],[0,0,0,1,0,0,0,1,0]);
+  assert.deepEqual([...placed.sides[1].indices],[0,1,2]);
+  assert.ok(calls.some(call=>call[0]==='focus'),'opens on the contact');
+  assert.ok(!calls.some(call=>call[0]==='project'),'no model view is loaded');
+  const dialog=document.querySelector('[role="dialog"]');
+  assert.match(dialog.querySelector('h2').textContent,/Slab clears the bracket/);
+  assert.match(dialog.querySelector('.rq-replay-verdict').textContent,/Deepest overlap2\.5 mmThe parts run into each other by 2\.5 mm\./);
+  assert.ok(dialog.querySelector('.rq-replay-verdict.fail'));
+  assert.deepEqual([...dialog.querySelectorAll('.rq-replay-parts strong')].map(n=>n.textContent),['slab.stl','bracket.stl']);
+  const xray=[...dialog.querySelectorAll('.rq-replay-tools button')].find(b=>b.textContent==='X-ray');
+  await act(async()=>xray.click());
+  assert.deepEqual(calls.filter(call=>call[0]==='xray').at(-1),['xray',true]);
+ }finally{
+  await act(async()=>root.unmount());
+  window.window.close();
+  await cleanup();
+  delete globalThis.__placedViewer;
+  delete globalThis.__invoke;
+ }
+});
+
+test('mount replay loads both models into one viewer and seats B on A',async()=>{
+ const {module:m,cleanup}=await load();
+ const window=dom();
+ const {createRoot}=await import('react-dom/client');
+ const root=createRoot(document.getElementById('root'));
+ const calls=[];
+ const part=(id)=>({id,instance_id:id,name:'model',position:[0,0,0],bounds:{min:[0,0,0],max:[1,1,1],size:[1,1,1]},volume:1,area:1,mesh:{buffers:{triangles:{handle:'h-'+id,bytes:0,sha256:'x'}},face_ids:[],edge_ids:[]}});
+ globalThis.__invoke=async(command,args)=>{
+  calls.push([command,args]);
+  if(command==='project')return {workspace_id:args.workspace,revision:args.workspace+'-r',model:{parts:[part(args.workspace==='wa'?'slab':'beam')]}};
+  if(command==='artifact')return new ArrayBuffer(0);
+ };
+ const seat={rotation:[[1,0,0],[0,1,0],[0,0,1]],translation:[0,0,0],normal:[0,0,1],face_a:'top',face_b:'bottom',holes_a:[],holes_b:[],bolts:[{at:[0,0,0],clearance:-5.16},{at:[1,0,0],clearance:0.4}],bolt_diameter:8};
+ globalThis.__replayViewer={
+  load:async(model,revision,artifact,workspace)=>{calls.push(['load',{ids:model.parts.map(p=>p.instance_id),revision,workspace}]);for(const p of model.parts)await artifact(p.mesh.buffers.triangles.handle);},
+  mount:(s,moved)=>calls.push(['mount',moved]),
+  references:(entities,labels)=>calls.push(['refs',labels]),
+  dispose:()=>calls.push(['dispose']),
+ };
+ try{
+  await act(async()=>root.render(React.createElement(m.RequirementReplayPanel,{
+   replay:{requirement_id:'req-1',primitive_id:'c1',state_index:0,mode:'mount',moves:[],view:null,title:'beam attaches to slab',primitive:'mount_fit',
+    worst:{state:0,state_label:'rest',pair:{a:['cad/slab.stl#$file/slab.stl'],b:['beam_near.step#$file/model']},value:{value:-5.16,unit:'mm'},margin:{value:-5.16,unit:'mm'}},
+    mount:{views:[{workspace:'wa',revision:'wa-r',temporary:false},{workspace:'wb',revision:'wb-r',temporary:false}],parts:[['slab.stl'],['model']],seat}},
+   onClose:()=>root.render(null),
+  })));
+  await act(async()=>{await new Promise(resolve=>setTimeout(resolve,0));});
+  assert.deepEqual(calls.find(c=>c[0]==='load')[1],{ids:['a:slab','b:beam'],revision:'wa-r+wb-r',workspace:null});
+  assert.deepEqual(calls.filter(c=>c[0]==='artifact').map(c=>c[1]),[{workspace:'wa',revision:'wa-r',handle:'h-slab'},{workspace:'wb',revision:'wb-r',handle:'h-beam'}]);
+  assert.deepEqual(calls.find(c=>c[0]==='mount')[1],['b:beam']);
+  const dialog=document.querySelector('[role="dialog"]');
+  assert.deepEqual([...dialog.querySelectorAll('.rq-replay-bolts li')].map(li=>li.textContent),['Bolt 1misses by 5.16 mm','Bolt 2 0.4 mm play'.replace(' 0.4','0.4')]);
+  assert.match(dialog.querySelector('.rq-replay-verdict').textContent,/misses by 5\.16 mm/);
+  assert.match(dialog.querySelector('.rq-replay-parts').textContent,/beam_near\.stepseated on A/);
+ }finally{
+  await act(async()=>root.unmount());
+  window.window.close();
+  await cleanup();
+  delete globalThis.__replayViewer;
+  delete globalThis.__invoke;
  }
 });
 
@@ -316,7 +409,8 @@ test('cards: needs-review diff + Re-approve, results, inconclusive, findings acc
  const {createRoot}=await import('react-dom/client');
  const root=createRoot(document.getElementById('root'));
  const asks=[],approved=[],started=[],replayed=[];
- const actions={busy:null,agentBusy:false,run:null,approve:i=>approved.push(i.id),remove:()=>{},start:i=>started.push(i.id),cancel:()=>{},ask:async p=>{asks.push(p);},editWording:()=>{},show:async()=>{},replay:async(...args)=>{replayed.push(args);}};
+ const editedIds=[];
+ const actions={busy:null,agentBusy:false,run:null,approve:i=>approved.push(i.id),remove:()=>{},start:i=>started.push(i.id),cancel:()=>{},ask:async p=>{asks.push(p);},editWording:i=>editedIds.push(i.id),show:async()=>{},replay:async(...args)=>{replayed.push(args);}};
  const render=async(node)=>act(async()=>root.render(node));
  const host=()=>document.getElementById('root');
  const button=(label)=>[...host().querySelectorAll('button')].find(b=>b.textContent.startsWith(label));
@@ -333,6 +427,12 @@ test('cards: needs-review diff + Re-approve, results, inconclusive, findings acc
   await render(React.createElement(m.RequirementCard,{info:relinked,actions}));
   assert.match(host().textContent,/New part tower_arm_6/);assert.match(host().textContent,/did not re-check/);assert.match(host().textContent,/Last result \(approved version\): Met, margin 1\.2 mm/);
 
+  // The status reasons repeat the relink's needs-review changes: each text appears once.
+  const libraryText="the definition of the no_overlap rule changed since approval";
+  const twice=info({status:'needs_review',approval:'approved',approved:{hashes,rendered:'x',print:old},last_result:{status:'met',reasons:[libraryText],changes:[{kind:'library_version',effect:'needs_review',at:'rule:no_overlap',message:libraryText}],primitives:[]}});
+  await render(React.createElement(m.RequirementCard,{info:twice,actions}));
+  assert.equal(host().textContent.split(libraryText).length-1,1);
+
   // Met, not met, inconclusive, pending (previous result stays visible).
   const result=(status,extra={})=>({status,unsupported:0,claims:[],findings:[],primitives:[{id:'p',claim:'c1',primitive:'overlap',status,margin:{value:status==='not_met'?-1.4:0.8,unit:'mm'},worst:{state:2,state_label:'door_angle = 88 deg',pair:{a:['a.py#a/handle'],b:['a.py#a/frame']},margin:{value:status==='not_met'?-1.4:0.8,unit:'mm'}},states:10,jobs:20,failing_states:status==='not_met'?[8,9]:[],inconclusive:[],errors:[]}],...extra});
   const done=(status,extra,over={})=>info({status,approval:'approved',approved:{hashes,rendered:'x',print:old},last_result:{...result(status,extra),timings:{total_s:1.8,claims:{c1:1.8}}},...over});
@@ -348,7 +448,8 @@ test('cards: needs-review diff + Re-approve, results, inconclusive, findings acc
   // A failure opens by itself and says how it failed on the row.
   assert.ok(host().querySelector('.rq-status-icon.is-not_met'));
   assert.equal(host().querySelector('.rq-test-sub').textContent,'Fails at 2 of 10 positions · short by 1.4 mm · 1.8 s');
-  assert.match(host().textContent,/Fails at 2 of 10 positions, missing by 1\.4 mm/);assert.equal(host().querySelectorAll('.rq-strip i.f').length,2);assert.ok(button('Show in viewer'));
+  assert.match(host().textContent,/missing the requirement by 1\.4 mm\.Fails at 2 of 10 checked positions, worst at door_angle = 88 deg/);assert.equal(host().querySelectorAll('.rq-strip i.f').length,2);assert.ok(button('Show in viewer'));
+  await act(async()=>host().querySelector('button.rq-edit').click());assert.equal(editedIds.length,1);assert.equal(button('Edit requirement'),undefined);
   await render(React.createElement(m.RequirementCard,{info:done('inconclusive',{primitives:[{...result('inconclusive').primitives[0],inconclusive:[{state:3,state_label:'angle = 9 deg',pair:{a:['a.py#a/lid'],b:['a.py#a/box']},reason:'time limit'}]}]}),actions}));
   assert.match(host().textContent,/could not decide/);assert.match(host().textContent,/nothing is claimed/);assert.match(host().textContent,/lid and box at angle = 9 deg/);
   await render(React.createElement(m.RequirementCard,{info:done('met',{},{status:'pending'}),actions:{...actions,run:{id:'run-1',state:'queued'}}}));
@@ -449,5 +550,19 @@ test('test rows: live run beats the last verdict and failures say how they faile
   assert.equal(m.testSummary('error',{...view,primitives:[{...view.primitives[0],errors:['frame failed to build']}]}),'Error: frame failed to build');
   assert.equal(m.testSummary('error',null,{id:'r',state:'failed',error:{message:'worker crashed'}}),'Error: worker crashed');
   assert.equal(m.testSummary('not_run',null),'Not run yet');
+ }finally{await cleanup();}
+});
+
+test('result wording: a bolt pattern that misses reads as holes not lining up, file parts read as their files',async()=>{
+ const {module:m,cleanup}=await load();
+ try{
+  const w=m.resultWording('mount_fit',{value:-5.16,unit:'mm'},{value:-5.16,unit:'mm'});
+  assert.equal(w.fail,'The bolt holes don’t line up: the worst bolt misses its hole by 5.16 mm.');
+  assert.equal(w.measure,'Worst bolt');assert.equal(w.value,'misses by 5.16 mm');
+  assert.equal(m.resultWording('interference',{value:2.1,unit:'mm'},{value:-2.1,unit:'mm'}).fail,'The parts run into each other by 2.1 mm.');
+  assert.equal(m.pairText({a:['cad/slab.stl#$file/slab.stl'],b:['beam_near.step#$file/model']}),'slab.stl and beam_near.step');
+  assert.equal(m.pairText({a:['cabinet.py#cabinet/door'],b:['cabinet.py#cabinet/frame']}),'door and frame');
+  assert.equal(m.canAccept({label:'new',primitive:'mount_fit'}),false);
+  assert.equal(m.canAccept({label:'new',primitive:'interference'}),true);
  }finally{await cleanup();}
 });

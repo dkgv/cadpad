@@ -18,6 +18,7 @@ import {PhysicsSettings} from './physics-settings';
 import {Requirements,useProjectModels} from './requirements';
 import {ChipText,QuestionFlow} from './requirement-cards';
 import {useRequirementCatalog} from './requirement-catalog';
+import {placementAffected,placementNotice,type PlacementsScan} from './placement-review';
 import {questionsOf} from './requirement-review';
 import {mentionedModels} from './requirement-tokens';
 import {JointControl} from './joint-control';
@@ -1670,12 +1671,15 @@ export function App({host}:{host?:SessionHost}={}) {
       do{
         again=false;
         try {
-          const next=await invoke<{revision?:string;changed:boolean;fingerprint:string;changes:Record<string,string>;conflicts?:string[];source_kind?:string}>('check_external',{workspace});
+          const next=await invoke<{revision?:string;changed:boolean;fingerprint:string;changes:Record<string,string>;conflicts?:string[];source_kind?:string;placements?:PlacementsScan}>('check_external',{workspace});
           const current=currentProject.current;
           if(active&&activeWorkspace.current===workspace&&current?.workspace_id===workspace&&current.revision===revision&&current.saved_revision===savedRevision&&(!next.revision||next.revision===revision)){
             if(reviewFingerprint.current!==next.fingerprint){reviewFingerprint.current=next.fingerprint;setExternalResolutions({});setExternalReloadFailed(false);}
             if(!next.changed)externalReloadAttempt.current='';
             setExternal({...next,workspace,revision,savedRevision});
+            // Placements carried over (or not) by the change: refresh the requirements that depend on them, and say which need a look.
+            if(placementAffected(next.placements).length)requirementCatalog.refresh();
+            const placementText=placementNotice(next.placements);if(placementText)setNotice(placementText);
           }
         }catch(e){if(active)setError(message(e));}
       }while(active&&again);
@@ -1722,27 +1726,29 @@ export function App({host}:{host?:SessionHost}={}) {
   /** Ask the assistant to save a requirement for a project model, which need not be open. */
   /** Requirement requests start one after another: each new one needs its own chat, and only one chat change runs at a time. */
   const requirementStarts=useRef<Promise<unknown>>(Promise.resolve());
-  function prepareRequirement(intent:string,model:{entry:string;builder:string}|null,id?:string,mentioned:{entry:string;builder:string}[]=[],guide?:string,image?:string):Promise<string|undefined>{
-    const next=requirementStarts.current.catch(()=>{}).then(()=>startRequirement(intent,model,id,mentioned,guide,image));
+  function prepareRequirement(intent:string,model:{entry:string;builder:string}|null,id?:string,mentioned:{entry:string;builder:string}[]=[],guide?:string,image?:string,faces:RequirementFace[]=[]):Promise<string|undefined>{
+    const next=requirementStarts.current.catch(()=>{}).then(()=>startRequirement(intent,model,id,mentioned,guide,image,faces));
     requirementStarts.current=next;
     return next;
   }
   /** Returns the chat the assistant drafts the requirement in. */
-  async function startRequirement(intent:string,model:{entry:string;builder:string}|null,id?:string,mentioned:{entry:string;builder:string}[]=[],guide?:string,image?:string):Promise<string|undefined>{
+  async function startRequirement(intent:string,model:{entry:string;builder:string}|null,id:string|undefined,mentioned:{entry:string;builder:string}[],guide:string|undefined,image:string|undefined,faces:RequirementFace[]):Promise<string|undefined>{
     // Models without a tab get a background workspace so the assistant can inspect them.
     const view=model&&host?.ensureModelView?await host.ensureModelView(model.entry,model.builder):null;
     const describeModel=(item:{entry:string;builder:string})=>item.builder==='$file'?item.entry:`${item.builder} in ${item.entry}`;
     const target=model?`the project model ${describeModel(model)}`:'this design';
     const others=mentioned.filter(item=>!model||item.entry!==model.entry||item.builder!==model.builder);
     const mentions=mentioned.length>1||others.length?`\nThe requirement mentions these project models (as @[Label](entry#builder) tokens): ${mentioned.map(describeModel).join('; ')}. Consider every one of them when inspecting and writing checks.`:'';
-    const request=(id?`Edit the requirement with ID ${id} for ${target}. Call list_requirements first and read its print, then compile_requirement with the changed IR.\n`:`Create a requirement for ${target} from this free-text requirement:\n`)+intent+mentions+(guide?`\n${guide}`:'')+'\nUse compile_requirement on the IR (keep @[Label](entry#builder) chips as written and give every number a source), apply edit_ir fixes and propose edit_source changes (for attachments across models, use mounts directly; any other claim that names parts of several models needs an assembly: follow its skeleton, publishing each part with origin="entry.py#builder" and placing it with place(), then retarget the claim). If ask_user or E_VAGUE remains, save_requirement_draft with its diagnostics so I can answer in Requirements. When compilation succeeds, save_requirement_draft for review. Never invent numbers: take them from my text, the model or the library, or propose them marked inferred. Do not run it and do not approve it: I review the print and approve it myself. Explain the requirement only from its print. Geometry only.';
+    const references=faces.map(({revision,instance_id,entity_id,workspace_id})=>({revision,instance_id,entity_id,workspace_id}));
+    const faceContext=faces.length?`\nThese editor labels identify the attached geometry references. Use the resolved geometry to bind the intended faces:\n${faces.map((face,index)=>`Face ${face.number} = ${JSON.stringify(references[index])}`).join('\n')}`:'';
+    const request=(id?`Edit the requirement with ID ${id} for ${target}. Call list_requirements first and read its print, then compile_requirement with the changed IR.\n`:`Create a requirement for ${target} from this free-text requirement:\n`)+intent+mentions+faceContext+(guide?`\n${guide}`:'')+'\nUse compile_requirement on the IR (keep @[Label](entry#builder) chips as written and give every number a source), apply edit_ir fixes and propose edit_source changes (for attachments across models, use mounts directly; any other claim that names parts of several models needs an assembly: follow its skeleton, publishing each part with origin="entry.py#builder" and placing it with place(), then retarget the claim). If ask_user or E_VAGUE remains, save_requirement_draft with its diagnostics so I can answer in Requirements. When compilation succeeds, save_requirement_draft for review. Never invent numbers: take them from my text, the model or the library, or propose them marked inferred. Do not run it and do not approve it: I review the print and approve it myself. Explain the requirement only from its print. Geometry only.';
     // A new requirement opens its own chat so it is not mixed with an open conversation.
     // Several can be drafted at once, each in its own chat.
     if(!id&&selectedChat.current?.id&&!await changeChat('new'))throw new Error('Couldn’t open a new chat for this requirement. Try again.');
     // The chat shows only the user's words; the instructions still reach the assistant.
     let chatId:string|undefined;
     setPanel('assistant');setPrompt(request);
-    const sent=await sendPrompt(request,undefined,undefined,view?.workspace,undefined,{display:intent.trim()||undefined,origin:'requirement',image,onTurn:turn=>{chatId=turn.chat_id||undefined;}});
+    const sent=await sendPrompt(request,undefined,undefined,view?.workspace,undefined,{display:intent.trim()||undefined,origin:'requirement',image,references,onTurn:turn=>{chatId=turn.chat_id||undefined;}});
     if(!sent)throw new Error('The assistant didn’t accept the requirement. Try again.');
     return chatId;
   }
@@ -1949,9 +1955,10 @@ export function App({host}:{host?:SessionHost}={}) {
   useEffect(()=>{if(askingRequirement&&!questionChatId&&activeChatId&&activeChatId!=='new')setQuestionChatId(activeChatId);},[askingRequirement?.id,questionChatId,activeChatId]);
   const requirementsBody=project&&<Requirements project={project.workspace_id} projectRunnable={project.model.parts.length>0}
     models={requirementModels} focusedModel={host?host.focusModelEntry??null:null}
+    faceCanvas={remoteSelection?host?.focusSelection?.faceCanvas:faceCanvas}
     modelViews={()=>host?.modelViews?.()??[]}
     onChanged={()=>{const workspace=project.workspace_id;void invoke<Project>('project',{workspace}).then(next=>{if(activeWorkspace.current===workspace&&currentProject.current?.revision===next.revision){currentProject.current=next;setProject(next);}}).catch(e=>setError(message(e)));}}
-    agentBusy={agentWorking||agentSending} busyChats={pendingChatIds} catalog={requirementCatalog} onOpenAssistant={chatId=>{setQuestionDismissedInNew(false);setPanel('assistant');const targetChat=chatId&&chatList.some(c=>c.id===chatId)?chatId:questionChatId&&chatList.some(c=>c.id===questionChatId)?questionChatId:activeChatId;if(targetChat&&targetChat!=='new'&&targetChat!==activeChatId)void changeChat('select',targetChat);requestAnimationFrame(()=>document.querySelector('#panel-assistant .rq-question')?.scrollIntoView({behavior:'smooth',block:'nearest'}));}} onCreate={(intent,model,mentioned,guide,image)=>prepareRequirement(intent,model,undefined,mentioned,guide,image)} onEdit={(id,intent,model,mentioned)=>prepareRequirement(intent,model,id,mentioned)} onAsk={askAboutRequirement}/>;
+    agentBusy={agentWorking||agentSending} busyChats={pendingChatIds} catalog={requirementCatalog} onOpenAssistant={chatId=>{setQuestionDismissedInNew(false);setPanel('assistant');const targetChat=chatId&&chatList.some(c=>c.id===chatId)?chatId:questionChatId&&chatList.some(c=>c.id===questionChatId)?questionChatId:activeChatId;if(targetChat&&targetChat!=='new'&&targetChat!==activeChatId)void changeChat('select',targetChat);requestAnimationFrame(()=>document.querySelector('#panel-assistant .rq-question')?.scrollIntoView({behavior:'smooth',block:'nearest'}));}} onCreate={(intent,model,mentioned,guide,image,faces)=>prepareRequirement(intent,model,undefined,mentioned,guide,image,faces)} onEdit={(id,intent,model,mentioned,faces)=>prepareRequirement(intent,model,id,mentioned,undefined,undefined,faces)} onAsk={askAboutRequirement}/>;
   const requirementsPanel=(<aside className="motion-sidebar inspector-page" id="panel-test" aria-label="Requirements"><div className="motion-sidebar-content requirements-content">{requirementsBody}</div></aside>);
   const explorer=displayProject||project;
   const projectPaths=projectFiles([...(explorer?.files??[]),...requirementModels.map(item=>item.model.entry)]);

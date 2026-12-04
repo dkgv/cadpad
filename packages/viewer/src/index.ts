@@ -18,6 +18,9 @@ export {recordedFrameAt,partMotion} from './motion';
 export {selectedAnchor,selectedCircle} from './references';
 export type {Inspection} from './references';
 import {framedZoom,projectedHalfExtent} from './fit-zoom';
+import {mountOverlay,seatMatrix,type MountSeat} from './mount-overlay';
+export type {MountSeat} from './mount-overlay';
+export {MOUNT_COLORS} from './mount-overlay';
 import type {ReviewDiff} from './review-diff';
 export {diffSurfaces} from './review-diff';
 export type {ReviewDiff,ReviewPart,ReviewSnapshot} from './review-diff';
@@ -120,6 +123,7 @@ export class CadViewport {
   private reviewGroup = new THREE.Group();
   private resize: ResizeObserver;
   private parts: Part[] = [];
+  private mountDrawing:{group:THREE.Group;dispose():void}|null=null;
   private paths = new Map<string, Part>();
   private instancePaths = new Map<string,string>();
   private pickGeometry = new Map<string, PickGeometry>();
@@ -895,6 +899,28 @@ export class CadViewport {
     this.applyPoses(applyRequirementMoves(poses,names,moves));
   }
 
+  /**
+   * Seat the `moved` parts (side B of a `mount_fit` check) on A as the solver
+   * found best, and draw both opening patterns and the bolts. This viewer only.
+   */
+  showMount(seat:MountSeat,moved:string[]){
+    const matrix=seatMatrix(seat),quaternion=new THREE.Quaternion().setFromRotationMatrix(matrix);
+    const poses:Record<string,Pose>={};
+    for(const part of this.parts){
+      if(!moved.includes(part.instance_id))continue;
+      poses[part.instance_id]={position:new THREE.Vector3(...part.position).applyMatrix4(matrix).toArray() as Vec3,quaternion:quaternion.toArray() as [number,number,number,number]};
+    }
+    this.applyPoses(poses);
+    this.clearMount();
+    this.mountDrawing=mountOverlay(seat);
+    this.viewer.scene.add(this.mountDrawing.group);
+    if(this.presented){this.frameVisible();this.viewer.update(true);}
+  }
+  private clearMount(){
+    if(!this.mountDrawing)return;
+    this.mountDrawing.group.removeFromParent();this.mountDrawing.dispose();this.mountDrawing=null;
+  }
+
   /** Apply one Rust dynamics sample, keyed by the published body names. */
   applyRequirementPoses(poses:Record<string,Pose>){
     const byInstance:Record<string,Pose>={};
@@ -1224,6 +1250,7 @@ export class CadViewport {
   }
 
   dispose() {
+    this.clearMount();
     this.cancelLoad();this.cancelCameraFrame();this.revisionBytes.clear();
     this.renderStorage?.dispose();this.renderStorage=null;
     this.disposed = true;this.presented=false;this.repairCamera=null; this.loadSequence++;this.cancelSimulationFrame();this.cancelHover();

@@ -5,15 +5,16 @@
  */
 import {parseTokens,type ModelTarget} from './requirement-tokens';
 import {fromMm,type LengthUnit} from './units';
+import type {ChooseInstanceFix,ChoosePlacementFix} from './placement-review';
 
 export type Quantity={value:number;unit:string};
 export type Span=[number,number];
 export type PrintLine={text:string;claim:string;span?:Span|null;inferred:boolean;because?:string|null};
 export type Print={title:string;sets:PrintLine[];lines:PrintLine[];numbers_chosen?:string|null;details:string[]};
-export type Fix={kind:'ask_user';options?:string[];question?:string|null}|{kind:'edit_source';description:string;path?:string|null;proposed?:string|null}|{kind:'edit_ir';description:string;edits:{at:string;value?:unknown}[]};
+export type Fix={kind:'ask_user';options?:string[];question?:string|null}|{kind:'edit_source';description:string;path?:string|null;proposed?:string|null}|{kind:'edit_ir';description:string;edits:{at:string;value?:unknown}[]}|ChoosePlacementFix|ChooseInstanceFix;
 export type Diagnostic={code:string;severity:'error'|'warning';at:string;span?:Span|null;message:string;fix?:Fix|null};
 export type Hashes={requirement:string;manifest:string;plan:string};
-export type RequirementStatus='draft'|'needs_review'|'error'|'pending'|'inconclusive'|'not_met'|'met_partial'|'met';
+export type RequirementStatus='draft'|'needs_review'|'needs_placement'|'error'|'pending'|'inconclusive'|'not_met'|'met_partial'|'met';
 export type Approval='draft'|'approved'|'edited_since_approval';
 export type RequirementInfo={
   id:string;name:string;status?:RequirementStatus|null;approval:Approval;text:string;draft_hash:string;
@@ -159,6 +160,12 @@ export const needsApproval=(info:RequirementInfo)=>info.approval!=='approved'&&!
 
 export type DiffRow={sign:'+'|'-'|'~';text:string};
 const lineText=(line:PrintLine)=>(line.inferred?'Inferred: ':'')+line.text;
+/** Rows of a needs-review card: print diff, relink changes and reasons. The status reasons repeat the relink's needs-review changes, so each text is shown once. */
+export function reviewRows(approved:Print|null|undefined,draft:Print|null|undefined,result:ResultView|null):DiffRow[]{
+  const seen=new Set<string>();
+  return [...printDiff(approved,draft),...(result?.changes??[]).map(change=>({sign:'~' as const,text:change.message})),...(result?.reasons??[]).map(text=>({sign:'~' as const,text}))]
+    .filter(row=>{const key=`${row.sign}|${row.text}`;if(seen.has(key))return false;seen.add(key);return true;});
+}
 /** Plain-language difference between the approved print and the current draft print (§6.3). */
 export function printDiff(approved?:Print|null,draft?:Print|null):DiffRow[]{
   if(!approved||!draft)return [];
@@ -235,7 +242,13 @@ export function formatQuantity(quantity?:Quantity|null,signed=false,length:Lengt
   return `${signed&&rounded>0?'+':''}${text}${UNITS[quantity.unit]??` ${quantity.unit}`}`;
 }
 export const pairText=(pair?:{a:string[];b:string[]}|null)=>pair?[partNames(pair.a),partNames(pair.b)].filter(Boolean).join(' and '):'';
-const partName=(key:string)=>{const slash=key.indexOf('/',key.indexOf('#')+1);return slash<0?key:key.slice(slash+1);};
+/** A part of a model file (`slab.stl#$file/slab.stl`) reads as the file; a part of a builder as its own name. */
+const partName=(key:string)=>{
+  const hash=key.indexOf('#'),slash=key.indexOf('/',hash+1);
+  if(slash<0)return key;
+  if(key.slice(hash+1,slash)==='$file')return key.slice(0,hash).split('/').pop()||key.slice(slash+1);
+  return key.slice(slash+1);
+};
 export const partNames=(keys:string[])=>keys.length>3?`${keys.slice(0,2).map(partName).join(', ')} and ${keys.length-2} more`:keys.map(partName).join(', ');
 /** The model (`entry#builder`) a part key belongs to. */
 export function modelOfPart(key:string):ModelTarget|null{
@@ -264,14 +277,14 @@ export function stateStrip(primitive:PrimitiveResult,limit=120):StripCell[]{
   return out;
 }
 
-export const STATUS_TEXT:Record<RequirementStatus,string>={draft:'Needs your OK',needs_review:'Needs review',error:"Couldn't check",pending:'Needs recheck',inconclusive:'Inconclusive',not_met:'Not met',met_partial:'Met, not fully',met:'Met'};
+export const STATUS_TEXT:Record<RequirementStatus,string>={draft:'Needs your OK',needs_review:'Needs review',needs_placement:'Needs placement',error:"Couldn't check",pending:'Needs recheck',inconclusive:'Inconclusive',not_met:'Not met',met_partial:'Met, not fully',met:'Met'};
 /** Sidebar sort: things that need action first, then waiting, then fine (results mock). */
-const RANK:Record<string,number>={not_met:0,inconclusive:1,error:2,needs_review:3,draft:4,pending:5,met_partial:6,met:7};
+const RANK:Record<string,number>={not_met:0,inconclusive:1,error:2,needs_placement:2.5,needs_review:3,draft:4,pending:5,met_partial:6,met:7};
 export const statusRank=(status?:string|null)=>RANK[status??'']??5;
 export const statusOf=(info:RequirementInfo):RequirementStatus=>(info.status??(info.approval==='draft'?'draft':'pending')) as RequirementStatus;
-export const statusTone=(status:RequirementStatus)=>status==='met'||status==='met_partial'?'ok':status==='not_met'||status==='error'?'bad':status==='draft'||status==='needs_review'||status==='inconclusive'?'warn':'blue';
+export const statusTone=(status:RequirementStatus)=>status==='met'||status==='met_partial'?'ok':status==='not_met'||status==='error'?'bad':status==='draft'||status==='needs_review'||status==='needs_placement'||status==='inconclusive'?'warn':'blue';
 /** The shown result is a previous one, not about the current state. */
-export const resultIsPrevious=(status:RequirementStatus)=>status==='draft'||status==='needs_review'||status==='error'||status==='pending';
+export const resultIsPrevious=(status:RequirementStatus)=>status==='draft'||status==='needs_review'||status==='needs_placement'||status==='error'||status==='pending';
 
 /** Approved, current, and never run: there is no status to show yet. */
 export const notRun=(info:RequirementInfo)=>info.approval==='approved'&&!info.status&&!info.rerun_required;
@@ -289,7 +302,11 @@ export const summaryOf=(infos:RequirementInfo[])=>{
 
 export const FINDING_TEXT={new:'new',still_failing:'still failing',resolved:'resolved'} as const;
 export const findingStates=(finding:Finding)=>finding.states.length?finding.first_state===finding.last_state||finding.states.length===1?finding.states[0].label:`${finding.states[0].label} to ${finding.states[finding.states.length-1].label}`:'';
-export const canAccept=(finding:Finding)=>finding.label!=='resolved';
+/** Checks whose failures are parts running into each other. */
+export const CLASH_PRIMITIVES=new Set(['interference','placed_overlap','overlap_depth']);
+export const isClash=(primitive?:string)=>!primitive||CLASH_PRIMITIVES.has(primitive);
+/** Only an overlap between two single parts can be accepted as an allowance. */
+export const canAccept=(finding:Finding)=>finding.label!=='resolved'&&(!finding.primitive||finding.primitive==='interference');
 /** Toggle one id in a selection; resolved findings and unknown ids cannot be selected. */
 export function toggleSelection(selected:string[],id:string):string[]{return selected.includes(id)?selected.filter(item=>item!==id):[...selected,id];}
 export function pruneSelection(selected:string[],findings:Finding[]):string[]{
@@ -317,14 +334,15 @@ export function numbersAlreadyShown(numbers:string|null|undefined,shown:string){
 // ------------------------------------------------------------ test rows
 
 /** What a requirement's row shows, test-runner style: the live run first, then the last verdict. */
-export type TestState='not_run'|'queued'|'running'|'stale'|'met'|'met_partial'|'not_met'|'inconclusive'|'error';
-export const TEST_STATE_TEXT:Record<TestState,string>={not_run:'Not run',queued:'Queued',running:'Running',stale:'Needs rerun',met:'Passed',met_partial:'Passed, not fully',not_met:'Failed',inconclusive:'Inconclusive',error:'Error'};
+export type TestState='not_run'|'needs_placement'|'queued'|'running'|'stale'|'met'|'met_partial'|'not_met'|'inconclusive'|'error';
+export const TEST_STATE_TEXT:Record<TestState,string>={not_run:'Not run',needs_placement:'Needs placement',queued:'Queued',running:'Running',stale:'Needs rerun',met:'Passed',met_partial:'Passed, not fully',not_met:'Failed',inconclusive:'Inconclusive',error:'Error'};
 
 export function testState(info:RequirementInfo,run:RequirementRun|null|undefined,queued=false):TestState{
   if(run&&['running','cancelling'].includes(run.state))return 'running';
   if(queued||run?.state==='queued')return 'queued';
   if(notRun(info))return 'not_run';
   const status=statusOf(info);
+  if(status==='needs_placement')return 'needs_placement';
   if(status==='met'||status==='met_partial'||status==='not_met'||status==='inconclusive'||status==='error')return status;
   return 'stale';
 }
@@ -355,6 +373,7 @@ export function testSummary(state:TestState,result:ResultView|null,run?:Requirem
   if(state==='running')return run?.state==='cancelling'?'Stopping…':'Running…';
   if(state==='queued')return 'Waiting for the current run';
   if(state==='not_run')return 'Not run yet';
+  if(state==='needs_placement')return result?.reasons[0]??'The models are not placed together';
   if(state==='stale')return result?.reasons[0]??'Changed since the last run';
   if(state==='met')return `${margin?`${formatQuantity(margin,false,length)} spare`:'All checks passed'}${took}`;
   if(state==='met_partial')return `Some phrases not checked${margin?` · ${formatQuantity(margin,false,length)} spare`:''}${took}`;
@@ -371,4 +390,23 @@ export function testSummary(state:TestState,result:ResultView|null,run?:Requirem
   }
   const issue=result?.primitives.flatMap(item=>item.errors)[0]??run?.error?.message;
   return issue?`Error: ${issue}`:'The check hit an error';
+}
+
+/** Plain wording for a check's result: what was measured, and one sentence on how it failed or passed. */
+export function resultWording(primitive:string|undefined,value:Quantity|null|undefined,margin:Quantity|null|undefined,length:LengthUnit='mm'){
+  const v=value?formatQuantity({...value,value:Math.abs(value.value)},false,length):'';
+  const miss=margin&&margin.value<0?formatQuantity({...margin,value:-margin.value},false,length):'';
+  const spare=margin&&margin.value>=0?formatQuantity(margin,false,length):'';
+  switch(primitive){
+    case 'mount_fit':return {measure:'Worst bolt',value:miss?`misses by ${miss}`:spare?`${spare} play`:v,
+      fail:`The bolt holes don’t line up${miss?`: the worst bolt misses its hole by ${miss}`:''}.`,
+      pass:`Every bolt fits${spare?` with at least ${spare} of play`:''}.`};
+    case 'interference':case 'placed_overlap':case 'overlap_depth':return {measure:'Overlap',value:v,
+      fail:`The parts run into each other${v?` by ${v}`:''}.`,pass:`The parts don’t touch${spare?` (${spare} below the limit)`:''}.`};
+    case 'placed_clearance':case 'min_clearance':case 'gap':case 'clearance_along':return {measure:'Gap',value:v,
+      fail:`The gap is ${v||'too small'}${miss?`, ${miss} short of what is required`:''}.`,pass:`The gap is ${v||'large enough'}${spare?`, ${spare} more than required`:''}.`};
+    default:return {measure:'Measured',value:value?formatQuantity(value,false,length):'',
+      fail:`${value?`Measured ${formatQuantity(value,false,length)}`:'The check fails'}${miss?`, missing the requirement by ${miss}`:''}.`,
+      pass:`Met${spare?` with ${spare} to spare`:''}.`};
+  }
 }

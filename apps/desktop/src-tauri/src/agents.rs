@@ -376,3 +376,105 @@ pub async fn rebuild(
         .map(|job| json!(job))
         .map_err(error)
 }
+
+/// The user's choice of a placement among the engine's candidates. Only this
+/// command passes `ChosenBy::User`; the agent's tool cannot.
+#[tauri::command]
+pub async fn place_model(
+    core: State<'_, Core>,
+    workspace: String,
+    candidate_id: String,
+    moving: cadpad_core::requirements::ir::ModelRef,
+    fixed: cadpad_core::requirements::placed::candidates::FixedRef,
+    ask: Option<cadpad_core::requirements::placed::candidates::PlacementAsk>,
+) -> Result<Value, Value> {
+    core.place_model(
+        "local-user",
+        &workspace,
+        candidate_id,
+        moving,
+        fixed,
+        ask.unwrap_or_default(),
+        cadpad_core::placements::ChosenBy::User,
+    )
+    .await
+    .map(|reply| json!(reply))
+    .map_err(error)
+}
+
+#[tauri::command]
+pub async fn suggest_placements(
+    core: State<'_, Core>,
+    workspace: String,
+    moving: cadpad_core::requirements::ir::ModelRef,
+    fixed: cadpad_core::requirements::placed::candidates::FixedRef,
+    ask: Option<cadpad_core::requirements::placed::candidates::PlacementAsk>,
+) -> Result<Value, Value> {
+    core.suggest_placements("local-user", &workspace, moving, fixed, ask.unwrap_or_default())
+        .await
+        .map(|reply| json!(reply))
+        .map_err(error)
+}
+
+#[tauri::command]
+pub async fn list_placements(core: State<'_, Core>, workspace: String) -> Result<Value, Value> {
+    core.list_placements(&workspace)
+        .await
+        .map(|reply| json!(reply))
+        .map_err(error)
+}
+
+#[tauri::command]
+pub async fn remove_placement(
+    core: State<'_, Core>,
+    workspace: String,
+    instance: String,
+) -> Result<Value, Value> {
+    core.remove_placement("local-user", &workspace, instance)
+        .await
+        .map(|reply| json!(reply))
+        .map_err(error)
+}
+
+/// Two or more model files drawn at the poses of one placement candidate.
+#[tauri::command]
+pub async fn placement_preview(
+    core: State<'_, Core>,
+    workspace: String,
+    parts: Vec<cadpad_core::requirements::placed::candidates::PosedPart>,
+    size: u32,
+) -> Result<Value, Value> {
+    core.placement_preview(&workspace, parts, size)
+        .await
+        .map_err(error)
+}
+
+/// The user's choice of one placed copy for an ambiguous reference: the app
+/// applies the offered edit to the saved draft, compiles and saves it. An
+/// approved requirement keeps its approved version; the new draft needs review.
+#[tauri::command]
+pub async fn apply_requirement_fix(
+    core: State<'_, Core>,
+    workspace: String,
+    requirement_id: String,
+    edit: cadpad_core::requirements::IrEdit,
+) -> Result<Value, Value> {
+    core.apply_requirement_fix("local-user", &workspace, &requirement_id, edit)
+        .await
+        .map(|reply| json!(reply))
+        .map_err(error)
+}
+
+/// The `choose_placement` payloads of a requirement whose claims between
+/// separate models are not placed together, computed by the compile path.
+#[tauri::command]
+pub async fn placement_choices_for_requirement(
+    core: State<'_, Core>,
+    workspace: String,
+    requirement_id: String,
+) -> Result<Value, Value> {
+    core.placement_choices_for_requirement("local-user", &workspace, &requirement_id)
+        .await
+        .map(|reply| json!(reply))
+        .map_err(error)
+}

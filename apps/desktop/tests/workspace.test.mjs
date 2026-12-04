@@ -75,6 +75,7 @@ before(async()=>{
          export {dimensionText} from ${JSON.stringify(path.join(repo,'packages/viewer/src/dimension-display.ts'))};
          export {diffSurfaces} from ${JSON.stringify(path.join(repo,'packages/viewer/src/review-diff.ts'))};
          export const modelDimensions=model=>model.annotations||[];
+         export {MOUNT_COLORS} from ${JSON.stringify(path.join(repo,'packages/viewer/src/mount-overlay.ts'))};
          export class CadViewport{constructor(container,onSelect,onAnnotation,onGraphics){const host=globalThis.__cadpadUiHarness;host.constructions=(host.constructions||0)+1;(host.viewports??=[]).push(this);if(host.startupFailures){host.startupFailures--;throw new Error('Synthetic WebGL initialization failure');}globalThis.__cadpadUiHarness.graphics=state=>{if(state==='lost'){this.presented=null;this.cancelLoad();}onGraphics(state);};this.onSelect=onSelect;this.hidden=new Set();this.selection=null;globalThis.__cadpadUiHarness.viewport=this;globalThis.__cadpadUiHarness.select=entity=>{this.selection=entity;onSelect(entity);};globalThis.__cadpadUiHarness.annotation=onAnnotation;}
            async load(...args){const sequence=this.sequence=(this.sequence||0)+1;this.call('load',...args);await globalThis.__cadpadUiHarness.load?.(...args);if(sequence===this.sequence){if(!args[0].parts.length||!this.sceneState(args[3],args[1])){this.hidden.clear();this.selection=null;this.onSelect(null,'replacement');}this.logical=args[0].parts.length?{workspace:args[3],revision:args[1]}:null;this.presented=this.logical;}}
            hasScene(workspace,revision){return this.presented?.workspace===workspace&&this.presented?.revision===revision;} sceneState(workspace,revision){return this.logical?.workspace===workspace&&this.logical?.revision===revision?{hidden:[...this.hidden],selection:this.selection}:null;} cancelLoad(){this.sequence=(this.sequence||0)+1;} suspend(){this.cancelLoad();this.presented=null;this.call('suspend');} call(name,...args){globalThis.__cadpadUiHarness.viewer.push([name,...args]);}
@@ -347,6 +348,43 @@ test('new requirement accepts free text and sends the user requirement to the ag
   assert.doesNotMatch(shown,/compile_requirement/);
   assert.equal(harness.calls.some(([name,args])=>name==='requirements'&&args.request?.command?.action==='start_run'),false);
 });
+test('free-text requirements attach numbered canvas faces and preserve the Assistant selection',async()=>{
+  const unrelated={revision:'r1',instance_id:'rail',entity_id:'part:0'};
+  await act(async()=>harness.select(unrelated));
+  await openMotion();await chooseMotionTask('Requirements');
+  await click(button('New requirement…'));
+  await click([...document.querySelectorAll('.rq-kinds button')].find(b=>b.textContent.startsWith('Describe it yourself')));
+  const intent='Face 2 must stay clear of the rail.';
+  const editor=document.getElementById('test-intent');
+  await setValue(editor,intent);
+  editor.focus();
+  const selection=window.getSelection();
+  selection.collapse(editor.firstChild,6);
+  await click(button('Pick face from canvas'));
+  assert.equal(active(editor),false);
+  const first={revision:'r1',instance_id:'rail',entity_id:'face:0'};
+  const second={revision:'r1',instance_id:'carriage',entity_id:'face:2'};
+  await act(async()=>{harness.viewport.pickFace(first,true);harness.viewport.pickFace(second,true);});
+  assert.deepEqual(harness.viewport.faceBadges,[{entity:first,label:'1'},{entity:second,label:'2'}]);
+  await act(async()=>window.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Escape',cancelable:true})));
+  assert.equal(harness.viewport.pickFace,null);
+  assert.equal(editor.textContent,intent);
+  assert.equal(document.activeElement,editor);
+  assert.equal(selection.anchorOffset,6);
+  await click(document.querySelector('[aria-label="Remove Face 1 from rail"]'));
+  await click(button('Pick face from canvas'));
+  assert.deepEqual(harness.viewport.faceBadges,[{entity:second,label:'2'}]);
+  const third={revision:'r1',instance_id:'rail',entity_id:'face:3'};
+  await act(async()=>harness.viewport.pickFace(third));
+  assert.equal(active(editor),true,'a plain click returns to the editor without Done');
+  assert.equal(document.activeElement,editor);
+  await click(button('Prepare requirement'));
+  const request=harness.calls.findLast(([name])=>name==='agent_start')[1];
+  assert.equal(request.display,intent);
+  assert.deepEqual(request.references,[{...second,workspace_id:'workspace-1'},{...third,workspace_id:'workspace-1'}]);
+  assert.match(request.prompt,/Face 2 = .*"entity_id":"face:2"/);
+  assert.deepEqual(harness.viewport.selection,unrelated);
+});
 test('new requirement for a standalone file model omits $file from target and mentions',async()=>{
   const original=harness.invoke.bind(harness);
   harness.invoke=async(command,args)=>{
@@ -475,6 +513,49 @@ test('a saved draft moves from Drafts to Existing after approval',async()=>{
   await click(button('Approve'));await flush();
   assert.match(drafts.textContent,/No drafts yet/);
   assert.match(existing.textContent,/Bushing seating/);
+});
+test('editing a failed requirement shows it as a pending draft until the assistant saves the new wording',async()=>{
+  const name='Beam attaches';
+  const approved={
+    id:'beam',name,status:'not_met',approval:'approved',text:'The beam attaches to the slab.',
+    draft_hash:'v1',draft_hashes:{requirement:'v1',manifest:'m',plan:'p'},diagnostics:[],
+    print:{title:name,sets:[],lines:[{text:'Beam bolts to slab.',claim:'c',inferred:false}],details:[]},
+    approved:{hashes:{requirement:'v1',manifest:'m',plan:'p'},rendered:'x'},
+    last_result:{ran:true,status:'not_met',body:{status:'not_met',primitives:[],claims:[],findings:[]}},
+  };
+  let requirements=[approved];
+  const original=harness.invoke.bind(harness);
+  harness.invoke=async(command,args)=>{
+    if(command==='requirements')return {catalog:'fixture-catalog',requirements,run:null};
+    return original(command,args);
+  };
+  await act(async()=>root.unmount());
+  root=createRoot(document.getElementById('root'));
+  await act(async()=>{root.render(React.createElement(App));});await flush(30);
+  await openMotion();await chooseMotionTask('Requirements');
+  const existing=()=>document.getElementById('test-existing-body');
+  const drafts=()=>document.getElementById('rq-drafts-body');
+  assert.match(existing().textContent,/Beam attaches/);
+  await click(document.querySelector('button[aria-label="Edit requirement Beam attaches"]'));
+  assert.equal(document.getElementById('rq-setup-title').textContent,'Edit requirement');
+  await setValue(document.getElementById('test-intent'),'The beam attaches to the slab with M6 bolts.');
+  await click(button('Pick face from canvas'));
+  const face={revision:'r1',instance_id:'rail',entity_id:'face:0'};
+  await act(async()=>harness.viewport.pickFace(face));
+  await click(button('Update checks'));await flush();
+  assert.deepEqual(harness.calls.findLast(([name])=>name==='agent_start')[1].references,[{...face,workspace_id:'workspace-1'}]);
+  // The failed result is gone: the requirement is back in Drafts as a pending edit.
+  assert.doesNotMatch(existing().textContent,/Beam attaches/);
+  const pending=drafts().querySelector('.rq-pending');
+  assert.ok(pending);
+  assert.match(pending.querySelector('.rq-pending-text').textContent,/M6 bolts/);
+  assert.equal(drafts().querySelector('[aria-label="Requirement Beam attaches"]'),null);
+  // The assistant saved the new draft: the pending card gives way to the review card.
+  requirements=[{...approved,status:'needs_review',approval:'edited_since_approval',text:'The beam attaches to the slab with M6 bolts.',draft_hash:'v2'}];
+  await flush(2300);
+  assert.equal(drafts().querySelector('.rq-pending'),null);
+  assert.ok(drafts().querySelector('[aria-label="Requirement Beam attaches"]'));
+  assert.doesNotMatch(existing().textContent,/Beam attaches/);
 });
 test('creating a requirement opens a new conversation instead of reusing the open chat',async()=>{
   let activeId='chat-1';
@@ -2952,6 +3033,36 @@ test('activity rail and assistant stay mounted when switching model canvas tabs'
   await choose('Axle');
   assert.equal(canvasTabs().find(tab=>tab.getAttribute('aria-selected')==='true').textContent,'Axle','global Explorer can open another model after the root canvas closes');
   assert.equal(document.querySelector('[aria-label="Indexed models"]'),models);
+});
+
+test('the project requirement editor picks from the focused model tab',async()=>{
+  const original=harness.invoke.bind(harness);
+  const model=fixture();
+  model.workspace_id='view-axle';model.revision='axle-r';model.model_parent='workspace-1';
+  model.model_entry={entry:'cad/axle.py',builder:'axle'};
+  model.motion={...model.motion,workspace_id:model.workspace_id,revision:model.revision};
+  harness.invoke=async(command,args)=>{
+    if(command==='project_source_index')return {files:[{path:'cad/axle.py',builders:[{id:'axle',label:'axle()',kind:'geometry_candidate',available:true,line:1}]}]};
+    if(command==='open_project_model')return {project:structuredClone(model)};
+    if(command==='project'&&args.workspace===model.workspace_id)return structuredClone(model);
+    return original(command,args);
+  };
+  await mountWorkbench();
+  await expandModelFolders('cad');
+  await click(document.querySelector('#panel-model .library-part-link'));await flush(25);
+  const axle=harness.viewports.find(viewport=>viewport.presented?.workspace===model.workspace_id);
+  assert.ok(axle);
+  await chooseMotionTask('Requirements');
+  await click(button('New requirement…'));
+  await click([...document.querySelectorAll('.rq-kinds button')].find(b=>b.textContent.startsWith('Describe it yourself')));
+  await setValue(document.getElementById('test-intent'),'Face 1 must stay level.');
+  await click(button('Pick face from canvas'));
+  const face={revision:'axle-r',instance_id:'rail',entity_id:'face:1'};
+  await act(async()=>axle.pickFace(face));
+  await click(button('Prepare requirement'));
+  const request=harness.calls.findLast(([name])=>name==='agent_start')[1];
+  assert.equal(request.modelWorkspace,'view-axle');
+  assert.deepEqual(request.references,[{...face,workspace_id:'view-axle'}]);
 });
 
 test('focused canvas selections attach to the shared Assistant and send the model context',async()=>{
