@@ -702,6 +702,43 @@ async fn nested_step_and_stl_exports_are_discovered_and_open_in_model_tabs() {
     assert!(source_trace["publication"]["line"].is_u64());
     assert!(source_trace["asset_path"].is_null());
 
+    let publication = &source_trace["publication"];
+    let file = core
+        .read_source(&source, revision, publication["file"].as_str().unwrap())
+        .await
+        .unwrap();
+    let line = publication["line"].as_u64().unwrap() as usize;
+    let query = file["source"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .nth(line - 1)
+        .unwrap()
+        .trim();
+    let hits = core
+        .dispatch(
+            &context,
+            "search_source",
+            serde_json::json!({"workspace_id":source,"version":revision,"query":query}),
+        )
+        .await
+        .unwrap();
+    let hit = hits["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|hit| hit["path"] == publication["file"] && hit["line"] == publication["line"])
+        .unwrap();
+    let entity = &hit["entities"][0];
+    assert_eq!(entity["instance_id"], native_part["instance_id"]);
+    core.dispatch(
+        &context,
+        "inspect",
+        serde_json::json!({"workspace_id":source,"revision":revision,"entities":[entity]}),
+    )
+    .await
+    .unwrap();
+
     for (format, extension) in [("STEP", "step"), ("STL", "STL")] {
         let export = core
             .query(

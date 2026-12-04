@@ -4780,7 +4780,7 @@
       }
     },
     {
-      "description": "Capture PNGs from the connected viewport at the explicit workspace, revision and pose. By default capture one to four preset views (default iso/front/right/top, 640×480) and save a temporary baseline. Returns labeled images, camera/pose context and capture_id for compare_views; only the last eight sets are retained across the app. Set single=true for a standalone PNG with numeric context and no baseline. In single mode omit views, optionally pass camera or camera_preset, or use the current camera; default size is 1024×768. Both modes accept width, height and dimension visibility options. Images are not authoritative measurements.",
+      "description": "Capture PNGs from the connected viewport at the explicit workspace, revision and pose. By default capture one to four preset views (default iso/front/right/top, 640×480) and save a temporary baseline. Returns labeled images, camera/pose context and capture_id for compare_views; only the last eight sets are retained across the app. Set single=true for a standalone PNG with numeric context and no baseline. In single mode omit views, optionally pass camera or camera_preset, or use the current camera; default size is 1024×768. Both modes accept width, height, dimension visibility and optional entities from search_source or get_selection to highlight in the PNG. Highlights are revision-scoped; comparisons across revisions retain them only in the baseline image. Images are not authoritative measurements.",
       "input_schema": {
         "$defs": {
           "Camera": {
@@ -4830,6 +4830,26 @@
             ],
             "type": "object"
           },
+          "Entity": {
+            "additionalProperties": false,
+            "properties": {
+              "entity_id": {
+                "type": "string"
+              },
+              "instance_id": {
+                "type": "string"
+              },
+              "revision": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "revision",
+              "instance_id",
+              "entity_id"
+            ],
+            "type": "object"
+          },
           "Preset": {
             "enum": [
               "iso",
@@ -4874,6 +4894,14 @@
               "boolean",
               "null"
             ]
+          },
+          "entities": {
+            "description": "Highlight these revision-scoped parts, faces or edges in the image.",
+            "items": {
+              "$ref": "#/$defs/Entity"
+            },
+            "maxItems": 64,
+            "type": "array"
           },
           "height": {
             "format": "uint32",
@@ -5038,6 +5066,12 @@
                 "minimum": 1,
                 "type": "integer"
               },
+              "highlighted_entities": {
+                "items": {
+                  "$ref": "#/$defs/Entity"
+                },
+                "type": "array"
+              },
               "joint_states": {
                 "items": {
                   "$ref": "#/$defs/JointState"
@@ -5164,6 +5198,26 @@
               "part_local"
             ],
             "type": "string"
+          },
+          "Entity": {
+            "additionalProperties": false,
+            "properties": {
+              "entity_id": {
+                "type": "string"
+              },
+              "instance_id": {
+                "type": "string"
+              },
+              "revision": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "revision",
+              "instance_id",
+              "entity_id"
+            ],
+            "type": "object"
           },
           "JointState": {
             "properties": {
@@ -5527,6 +5581,12 @@
                 "minimum": 1,
                 "type": "integer"
               },
+              "highlighted_entities": {
+                "items": {
+                  "$ref": "#/$defs/Entity"
+                },
+                "type": "array"
+              },
               "joint_states": {
                 "items": {
                   "$ref": "#/$defs/JointState"
@@ -5626,6 +5686,12 @@
                 "maximum": 1200,
                 "minimum": 1,
                 "type": "integer"
+              },
+              "highlighted_entities": {
+                "items": {
+                  "$ref": "#/$defs/Entity"
+                },
+                "type": "array"
               },
               "image": {
                 "$ref": "#/$defs/CaptureImage"
@@ -5730,6 +5796,26 @@
               "part_local"
             ],
             "type": "string"
+          },
+          "Entity": {
+            "additionalProperties": false,
+            "properties": {
+              "entity_id": {
+                "type": "string"
+              },
+              "instance_id": {
+                "type": "string"
+              },
+              "revision": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "revision",
+              "instance_id",
+              "entity_id"
+            ],
+            "type": "object"
           },
           "ImageMime": {
             "enum": [
@@ -6142,6 +6228,12 @@
                 "minimum": 1,
                 "type": "integer"
               },
+              "highlighted_entities": {
+                "items": {
+                  "$ref": "#/$defs/Entity"
+                },
+                "type": "array"
+              },
               "joint_states": {
                 "items": {
                   "$ref": "#/$defs/JointState"
@@ -6258,6 +6350,26 @@
               "part_local"
             ],
             "type": "string"
+          },
+          "Entity": {
+            "additionalProperties": false,
+            "properties": {
+              "entity_id": {
+                "type": "string"
+              },
+              "instance_id": {
+                "type": "string"
+              },
+              "revision": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "revision",
+              "instance_id",
+              "entity_id"
+            ],
+            "type": "object"
           },
           "JointState": {
             "properties": {
@@ -6606,6 +6718,12 @@
                 "minimum": 1,
                 "type": "integer"
               },
+              "highlighted_entities": {
+                "items": {
+                  "$ref": "#/$defs/Entity"
+                },
+                "type": "array"
+              },
               "joint_states": {
                 "items": {
                   "$ref": "#/$defs/JointState"
@@ -6722,6 +6840,26 @@
               "part_local"
             ],
             "type": "string"
+          },
+          "Entity": {
+            "additionalProperties": false,
+            "properties": {
+              "entity_id": {
+                "type": "string"
+              },
+              "instance_id": {
+                "type": "string"
+              },
+              "revision": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "revision",
+              "instance_id",
+              "entity_id"
+            ],
+            "type": "object"
           },
           "ImageMime": {
             "enum": [
@@ -7331,11 +7469,41 @@
       }
     },
     {
-      "description": "Find a part name, builder name, or other case-sensitive literal in one project-relative Python file. Use the revision, draft ID, or job snapshot ID as version. Returns one hit per matching line with a short excerpt. Pass next_line as start_line to continue, or use read_source with start_line to inspect a hit in context.",
+      "description": "Search project Python sources for case-sensitive literal text. Optionally restrict to one path. Pass next_cursor as cursor to continue. File-scoped searches also support next_line. For current-revision hits at known publication sites, entities contains whole-part references usable directly with inspect.",
       "input_schema": {
+        "$defs": {
+          "SearchCursor": {
+            "additionalProperties": false,
+            "properties": {
+              "line": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "line"
+            ],
+            "type": "object"
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
+          "cursor": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SearchCursor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "max_matches": {
             "description": "Maximum matching lines (1–50). Defaults to 20.",
             "format": "uint",
@@ -7346,7 +7514,10 @@
             ]
           },
           "path": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "query": {
             "description": "Case-sensitive literal text within a single line.",
@@ -7371,7 +7542,6 @@
         "required": [
           "workspace_id",
           "version",
-          "path",
           "query"
         ],
         "title": "SearchSource",
@@ -7380,6 +7550,44 @@
       "name": "search_source",
       "output_schema": {
         "$defs": {
+          "Entity": {
+            "additionalProperties": false,
+            "properties": {
+              "entity_id": {
+                "type": "string"
+              },
+              "instance_id": {
+                "type": "string"
+              },
+              "revision": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "revision",
+              "instance_id",
+              "entity_id"
+            ],
+            "type": "object"
+          },
+          "SearchCursor": {
+            "additionalProperties": false,
+            "properties": {
+              "line": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "line"
+            ],
+            "type": "object"
+          },
           "SourceMatch": {
             "properties": {
               "byte_offset": {
@@ -7388,10 +7596,20 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "entities": {
+                "description": "Whole-part references published at this exact source location in the current revision.",
+                "items": {
+                  "$ref": "#/$defs/Entity"
+                },
+                "type": "array"
+              },
               "line": {
                 "format": "uint",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "path": {
+                "type": "string"
               },
               "preview": {
                 "description": "Bounded excerpt around the first match.",
@@ -7399,6 +7617,8 @@
               }
             },
             "required": [
+              "path",
+              "entities",
               "line",
               "byte_offset",
               "preview"
@@ -7408,13 +7628,26 @@
           "SourceMatches": {
             "properties": {
               "hash": {
-                "type": "string"
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "matches": {
                 "items": {
                   "$ref": "#/$defs/SourceMatch"
                 },
                 "type": "array"
+              },
+              "next_cursor": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SearchCursor"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "next_line": {
                 "format": "uint",
@@ -7425,12 +7658,16 @@
                 ]
               },
               "path": {
-                "type": "string"
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [
               "path",
               "hash",
+              "next_cursor",
               "matches",
               "next_line"
             ],

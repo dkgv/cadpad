@@ -37,6 +37,10 @@ pub enum Preset {
 pub struct Capture {
     pub workspace_id: String,
     pub revision: String,
+    /// Highlight these revision-scoped parts, faces or edges in the image.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 64))]
+    pub entities: Vec<Entity>,
     pub pose_version: Option<u64>,
     pub camera_preset: Option<Preset>,
     pub camera: Option<Camera>,
@@ -69,6 +73,8 @@ pub struct CaptureMetadata {
     pub camera: Camera,
     pub poses: std::collections::BTreeMap<String, crate::kinematics::Pose>,
     pub joint_states: Vec<crate::kinematics::JointState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub highlighted_entities: Vec<Entity>,
     pub visible_part_ids: Vec<String>,
     #[schemars(range(min = 1, max = 1600))]
     pub width: u32,
@@ -90,6 +96,10 @@ pub struct CaptureReply {
 pub struct CaptureViews {
     pub workspace_id: String,
     pub revision: String,
+    /// Highlight these revision-scoped parts, faces or edges in the image.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 64))]
+    pub entities: Vec<Entity>,
     pub pose_version: Option<u64>,
     /// Standalone single capture without saving a baseline.
     pub single: Option<bool>,
@@ -347,6 +357,42 @@ fn validate_camera(camera: &Camera) -> Result<()> {
     }
     Ok(())
 }
+fn validate_view_entities(project: &Value, revision: &str, entities: &[Entity]) -> Result<()> {
+    if entities.len() > 64 {
+        return Err(Error::domain(
+            "INVALID_REQUEST",
+            "Select at most 64 entities",
+        ));
+    }
+    for entity in entities {
+        let part = project["model"]["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|part| part["instance_id"] == entity.instance_id)
+            .ok_or_else(|| Error::domain("STALE_ENTITY", "Unknown selected instance"))?;
+        let (kind, index) = entity
+            .entity_id
+            .split_once(':')
+            .ok_or_else(|| Error::domain("STALE_ENTITY", "Invalid selected entity"))?;
+        let index = index
+            .parse::<u64>()
+            .map_err(|_| Error::domain("STALE_ENTITY", "Invalid selected topology index"))?;
+        let valid = match kind {
+            "part" => index == 0,
+            "face" => index < part["face_count"].as_u64().unwrap_or(0),
+            "edge" => index < part["edge_count"].as_u64().unwrap_or(0),
+            _ => false,
+        };
+        if entity.revision != revision || !valid {
+            return Err(Error::domain(
+                "STALE_ENTITY",
+                "Selection does not belong to this revision",
+            ));
+        }
+    }
+    Ok(())
+}
 impl Core {
     pub fn attach_view(&self) -> (String, mpsc::Receiver<ViewRequest>) {
         self.views.attach()
@@ -367,39 +413,7 @@ impl Core {
                 "Selection revision is no longer committed",
             ));
         }
-        if entities.len() > 32 {
-            return Err(Error::domain(
-                "INVALID_REQUEST",
-                "Select at most 32 entities",
-            ));
-        }
-        for entity in &entities {
-            let part = project["model"]["parts"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|part| part["instance_id"] == entity.instance_id)
-                .ok_or_else(|| Error::domain("STALE_ENTITY", "Unknown selected instance"))?;
-            let (kind, index) = entity
-                .entity_id
-                .split_once(':')
-                .ok_or_else(|| Error::domain("STALE_ENTITY", "Invalid selected entity"))?;
-            let index = index
-                .parse::<u64>()
-                .map_err(|_| Error::domain("STALE_ENTITY", "Invalid selected topology index"))?;
-            let valid = match kind {
-                "part" => index == 0,
-                "face" => index < part["face_count"].as_u64().unwrap_or(0),
-                "edge" => index < part["edge_count"].as_u64().unwrap_or(0),
-                _ => false,
-            };
-            if entity.revision != revision || !valid {
-                return Err(Error::domain(
-                    "STALE_ENTITY",
-                    "Selection does not belong to this revision",
-                ));
-            }
-        }
+        validate_view_entities(&project, revision, &entities)?;
         self.views
             .state
             .lock()
@@ -477,6 +491,7 @@ impl Core {
                 "Capture revision is no longer committed",
             ));
         }
+        validate_view_entities(&project, &args.revision, &args.entities)?;
         let motion = self.get_motion(&args.workspace_id, &args.revision).await?;
         if args.pose_version.unwrap_or(0) != motion.pose_version {
             return Err(Error::domain(
@@ -499,6 +514,12 @@ impl Core {
                 self.actor_signal(actor),
             )
             .await?;
+        if !args.entities.is_empty() && data["highlighted_entities"] != json!(args.entities) {
+            return Err(Error::domain(
+                "VIEW_NOT_READY",
+                "Viewport did not confirm the requested highlights",
+            ));
+        }
         let camera: Camera = serde_json::from_value(data["camera"].clone())
             .map_err(|_| Error::domain("INVALID_REQUEST", "Viewport returned an invalid camera"))?;
         validate_camera(&camera)?;
@@ -581,6 +602,7 @@ impl Core {
                 camera,
                 poses: motion.evaluation.poses,
                 joint_states: motion.evaluation.joints,
+                highlighted_entities: args.entities,
                 visible_part_ids: serde_json::from_value(json!(visible))?,
                 width: actual_width,
                 height: actual_height,
@@ -608,6 +630,7 @@ impl Core {
                         workspace_id: args.workspace_id,
                         revision: args.revision,
                         pose_version: args.pose_version,
+                        entities: args.entities,
                         camera_preset: args.camera_preset,
                         camera: args.camera,
                         dimensions: args.dimensions,
@@ -649,6 +672,7 @@ impl Core {
                         workspace_id: args.workspace_id.clone(),
                         revision: args.revision.clone(),
                         pose_version: args.pose_version,
+                        entities: args.entities.clone(),
                         camera_preset: Some(view.clone()),
                         camera: None,
                         dimensions: Some(dimensions),
@@ -694,6 +718,11 @@ impl Core {
                         revision: args.revision.clone(),
                         pose_version: args.pose_version,
                         camera_preset: None,
+                        entities: if before.metadata.context.revision == args.revision {
+                            before.metadata.highlighted_entities.clone()
+                        } else {
+                            Vec::new()
+                        },
                         camera: Some(before.metadata.camera.clone()),
                         dimensions: Some(baseline.dimensions),
                         width: Some(before.metadata.width),

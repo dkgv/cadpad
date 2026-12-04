@@ -43,12 +43,20 @@ struct SourceLines {
     next_byte_offset: usize,
 }
 
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SearchCursor {
+    path: String,
+    line: usize,
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SearchSource {
     workspace_id: String,
     version: String,
-    path: String,
+    path: Option<String>,
+    cursor: Option<SearchCursor>,
     /// Case-sensitive literal text within a single line.
     query: String,
     /// One-based first line to search. Defaults to 1.
@@ -59,6 +67,9 @@ struct SearchSource {
 
 #[derive(Serialize, JsonSchema)]
 struct SourceMatch {
+    path: String,
+    /// Whole-part references published at this exact source location in the current revision.
+    entities: Vec<Entity>,
     line: usize,
     /// Zero-based UTF-8 byte offset of the first match on this line.
     byte_offset: usize,
@@ -68,8 +79,9 @@ struct SourceMatch {
 
 #[derive(Serialize, JsonSchema)]
 struct SourceMatches {
-    path: String,
-    hash: String,
+    path: Option<String>,
+    hash: Option<String>,
+    next_cursor: Option<SearchCursor>,
     matches: Vec<SourceMatch>,
     next_line: Option<usize>,
 }
@@ -433,7 +445,7 @@ fn build_definitions() -> Vec<ToolSpec> {
         ),
         spec::<crate::views::CaptureViews>(
             "capture_views",
-            "Capture PNGs from the connected viewport at the explicit workspace, revision and pose. By default capture one to four preset views (default iso/front/right/top, 640×480) and save a temporary baseline. Returns labeled images, camera/pose context and capture_id for compare_views; only the last eight sets are retained across the app. Set single=true for a standalone PNG with numeric context and no baseline. In single mode omit views, optionally pass camera or camera_preset, or use the current camera; default size is 1024×768. Both modes accept width, height and dimension visibility options. Images are not authoritative measurements.",
+            "Capture PNGs from the connected viewport at the explicit workspace, revision and pose. By default capture one to four preset views (default iso/front/right/top, 640×480) and save a temporary baseline. Returns labeled images, camera/pose context and capture_id for compare_views; only the last eight sets are retained across the app. Set single=true for a standalone PNG with numeric context and no baseline. In single mode omit views, optionally pass camera or camera_preset, or use the current camera; default size is 1024×768. Both modes accept width, height, dimension visibility and optional entities from search_source or get_selection to highlight in the PNG. Highlights are revision-scoped; comparisons across revisions retain them only in the baseline image. Images are not authoritative measurements.",
         ),
         spec::<crate::views::CompareViews>(
             "compare_views",
@@ -453,7 +465,7 @@ fn build_definitions() -> Vec<ToolSpec> {
         ),
         spec::<SearchSource>(
             "search_source",
-            "Find a part name, builder name, or other case-sensitive literal in one project-relative Python file. Use the revision, draft ID, or job snapshot ID as version. Returns one hit per matching line with a short excerpt. Pass next_line as start_line to continue, or use read_source with start_line to inspect a hit in context.",
+            "Search project Python sources for case-sensitive literal text. Optionally restrict to one path. Pass next_cursor as cursor to continue. File-scoped searches also support next_line. For current-revision hits at known publication sites, entities contains whole-part references usable directly with inspect.",
         ),
         spec::<FindSymbol>(
             "find_symbol",
@@ -974,36 +986,98 @@ impl Core {
                         "query must be 1–256 UTF-8 bytes on one line",
                     ));
                 }
-                let file = self
-                    .source_content(&args.workspace_id, &args.version, &args.path)
+                let files = self
+                    .source_files_at(&args.workspace_id, &args.version)
                     .await?;
-                let mut hits =
-                    file.source
-                        .lines()
-                        .enumerate()
-                        .skip(start - 1)
-                        .filter_map(|(index, line)| {
-                            line.find(&args.query)
-                                .map(|offset| (index + 1, offset, line))
-                        });
-                let matches = hits
-                    .by_ref()
-                    .take(limit)
-                    .map(|(line, byte_offset, text)| {
-                        let start = text.ceil_char_boundary(byte_offset.saturating_sub(96));
-                        let end = text.floor_char_boundary((start + 384).min(text.len()));
-                        SourceMatch {
+                for path in args.path.iter().chain(args.cursor.iter().map(|c| &c.path)) {
+                    crate::validate_path(path)?;
+                    if !files.contains_key(path) {
+                        return Err(Error::domain("INVALID_REQUEST", "Unknown source file"));
+                    }
+                }
+                if args.cursor.as_ref().is_some_and(|c| {
+                    c.line == 0
+                        || args.start_line.is_some()
+                        || args.path.as_ref().is_some_and(|p| p != &c.path)
+                }) {
+                    return Err(Error::domain("INVALID_REQUEST", "Invalid search cursor"));
+                }
+                let mut matches = Vec::new();
+                let mut next_cursor = None;
+                'files: for (path, source) in &files {
+                    if args.path.as_ref().is_some_and(|p| p != path)
+                        || args.cursor.as_ref().is_some_and(|c| path < &c.path)
+                    {
+                        continue;
+                    }
+                    let first = args
+                        .cursor
+                        .as_ref()
+                        .filter(|c| &c.path == path)
+                        .map_or(start, |c| c.line);
+                    for (index, text) in source.lines().enumerate().skip(first - 1) {
+                        let Some(byte_offset) = text.find(&args.query) else {
+                            continue;
+                        };
+                        let line = index + 1;
+                        if matches.len() == limit {
+                            next_cursor = Some(SearchCursor {
+                                path: path.clone(),
+                                line,
+                            });
+                            break 'files;
+                        }
+                        let begin = text.ceil_char_boundary(byte_offset.saturating_sub(96));
+                        let end = text.floor_char_boundary((begin + 384).min(text.len()));
+                        matches.push(SourceMatch {
+                            path: path.clone(),
                             line,
                             byte_offset,
-                            preview: text[start..end].into(),
+                            preview: text[begin..end].into(),
+                            entities: Vec::new(),
+                        });
+                    }
+                }
+                if !matches.is_empty() {
+                    let _memory = self.pin_workspace(&args.workspace_id).await?;
+                    let workspaces = self.workspace_metadata(&args.workspace_id).await?;
+                    let stored = &workspaces[&args.workspace_id].stored;
+                    if stored.current == args.version {
+                        let current = stored.revisions.load(&args.version).await?;
+                        let mut locations: BTreeMap<_, _> = matches
+                            .iter_mut()
+                            .map(|hit| ((hit.path.as_str(), hit.line as u64), &mut hit.entities))
+                            .collect();
+                        for part in current.model["parts"].as_array().into_iter().flatten() {
+                            let (Some(id), Some(file), Some(line)) = (
+                                part["instance_id"].as_str(),
+                                part["source"]["file"].as_str(),
+                                part["source"]["line"].as_u64(),
+                            ) else {
+                                continue;
+                            };
+                            if id == "model"
+                                && crate::project_entry::model_entry_asset(&current.inputs)
+                                    .is_some()
+                            {
+                                continue;
+                            }
+                            if let Some(entities) = locations.get_mut(&(file, line)) {
+                                entities.push(Entity {
+                                    revision: args.version.clone(),
+                                    instance_id: id.into(),
+                                    entity_id: "part:0".into(),
+                                });
+                            }
                         }
-                    })
-                    .collect();
+                    }
+                }
                 Ok(json!(SourceMatches {
-                    path: file.path,
-                    hash: file.hash,
+                    hash: args.path.as_ref().map(|p| crate::hash(&files[p])),
+                    next_line: args.path.as_ref().and(next_cursor.as_ref().map(|c| c.line)),
+                    path: args.path,
                     matches,
-                    next_line: hits.next().map(|(line, _, _)| line),
+                    next_cursor,
                 }))
             }
             "read_source" | "read_source_lines" => {

@@ -27,7 +27,7 @@ export interface Entity { revision: string; instance_id: string; entity_id: stri
 /** `additive` is a ⌘/Ctrl click that adds or removes a reference; `marquee` is Shift+drag rectangle selection (Bambu-style); `fill` is a face click with fill-to-edges on, batching every face up to the drawn edges; `mode` is a pick-mode change. */
 export type SelectOrigin='replacement'|'additive'|'mode'|'marquee'|'marquee-add'|'fill'|'fill-add';
 export type SelectHandler=(entity:Entity|null,origin?:SelectOrigin,batch?:Entity[])=>void;
-type HighlightKind='hover'|'selected'|'reference'|'motion';
+type HighlightKind='capture'|'hover'|'selected'|'reference'|'motion';
 export interface Part {
   accuracy?:string;
   id: string; instance_id: string; name: string; position: Vec3;
@@ -949,16 +949,28 @@ export class CadViewport {
     }
     this.updateAnnotationPoses(); this.viewer.update(true);
   }
-  capture(options: {width?:number;height?:number;dimensions?:boolean;trimTransparentMargins?:boolean;camera_preset?:'iso'|'front'|'rear'|'top'|'bottom'|'left'|'right';camera?:{position:Vec3;quaternion:[number,number,number,number];target:Vec3;zoom:number;orthographic:boolean}} = {}) {
+  capture(options: {entities?:Entity[];width?:number;height?:number;dimensions?:boolean;trimTransparentMargins?:boolean;camera_preset?:'iso'|'front'|'rear'|'top'|'bottom'|'left'|'right';camera?:{position:Vec3;quaternion:[number,number,number,number];target:Vec3;zoom:number;orthographic:boolean}} = {}) {
     if (!this.presented) throw Object.assign(new Error('No committed geometry is displayed'),{code:'VIEW_NOT_READY'});
     const savedCamera=this.viewer.getCameraLocationSettings(), savedOrtho=this.viewer.ortho;
     const savedDimensions=this.dimensions, savedScope=this.scope;
+    const targets=options.entities??[];
+    const hidden:THREE.Object3D[]=[];
     try {
       // Captures are tagged with the canonical pose version, never an
       // intermediate display interpolation or an unvalidated drag preview.
       this.cancelSimulationFrame();if(this.motion)this.applyPoses(this.motion.poses);
       if(options.camera){const camera=options.camera;this.viewer.switchCamera(camera.orthographic);this.viewer.setCameraLocationSettings(camera.position,camera.quaternion,camera.target,camera.zoom);}
       else if(options.camera_preset)this.viewer.presetCamera(options.camera_preset);
+      if(targets.length){
+        const overlays=this.highlights.map(item=>item.object);
+        if(this.hoverMesh)overlays.push(this.hoverMesh);
+        for(const overlay of overlays){
+          if(overlay.visible){hidden.push(overlay);overlay.visible=false;}
+        }
+        for(const entity of targets){
+          if(!this.drawEntity(entity,'capture'))throw Object.assign(new Error('Requested geometry is unavailable in this view'),{code:'VIEW_NOT_READY'});
+        }
+      }
       this.setDimensions(options.dimensions??false,'all');this.viewer.update(true);
       if(this.contextLost)throw Object.assign(new Error('The graphics connection was interrupted during capture. Retry when the view returns.'),{code:'VIEW_NOT_READY'});
       const source=this.viewer.renderer.domElement;
@@ -981,12 +993,13 @@ export class CadViewport {
       }
       // Reference badges use the capture camera, not the live DOM positions.
       const pixelScale=output.width/Math.max(1,rect.width);
-      for(const badge of this.badges){
+      for(const badge of targets.length?[]:this.badges){
         const point=this.badgePoint(badge.anchor,badge.parent,output.width,output.height);if(!point)continue;
-        const radius=10*pixelScale;
-        context.beginPath();context.arc(point.x,point.y,radius,0,Math.PI*2);context.fillStyle='#1f6fb5';context.fill();
+        context.font=`700 ${12*pixelScale}px -apple-system,BlinkMacSystemFont,sans-serif`;
+        const h=20*pixelScale,w=Math.max(h,context.measureText(badge.letter).width+10*pixelScale);
+        context.beginPath();context.roundRect(point.x-w/2,point.y-h/2,w,h,h/2);context.fillStyle='#1f6fb5';context.fill();
         context.lineWidth=2*pixelScale;context.strokeStyle='#ffffff';context.stroke();
-        context.font=`700 ${12*pixelScale}px -apple-system,BlinkMacSystemFont,sans-serif`;context.fillStyle='#ffffff';context.textAlign='center';context.textBaseline='middle';
+        context.fillStyle='#ffffff';context.textAlign='center';context.textBaseline='middle';
         context.fillText(badge.letter,point.x,point.y+.5*pixelScale);context.textAlign='start';
       }
       let imageCanvas=output;
@@ -1017,8 +1030,12 @@ export class CadViewport {
           }
         }
       }
-      return {image:imageCanvas.toDataURL('image/png').split(',')[1],camera:{...this.viewer.getCameraLocationSettings(),orthographic:this.viewer.ortho},revision:this.revision,pose_version:this.motion?.pose_version||0,visible_part_ids:[...this.visible]};
+      return {...(targets.length?{highlighted_entities:targets}:{}),image:imageCanvas.toDataURL('image/png').split(',')[1],camera:{...this.viewer.getCameraLocationSettings(),orthographic:this.viewer.ortho},revision:this.revision,pose_version:this.motion?.pose_version||0,visible_part_ids:[...this.visible]};
     }finally{
+      if(targets.length){
+        this.clearHighlights('capture');
+        for(const overlay of hidden)overlay.visible=true;
+      }
       if(this.contextLost){
         // A capture's temporary camera must not become the user's recovery view.
         this.repairCamera={position:[...savedCamera.position] as Vec3,quaternion:[...savedCamera.quaternion] as [number,number,number,number],target:[...savedCamera.target] as Vec3,zoom:savedCamera.zoom,orthographic:savedOrtho};

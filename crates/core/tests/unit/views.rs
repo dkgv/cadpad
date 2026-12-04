@@ -39,25 +39,33 @@ async fn selection_capture_and_dimension_requests_keep_explicit_revision_scope()
     let task_core = core.clone();
     let ws_copy = ws.clone();
     let rev = revision.clone();
-    let task = tokio::spawn(async move {
-        task_core
-            .capture_view("agent", capture(&ws_copy, &rev))
-            .await
-    });
+    let targets = json!([{"revision":revision,"instance_id":"plate","entity_id":"part:0"}]);
+    let requested = targets.clone();
+    let task =
+        tokio::spawn(async move {
+            task_core.dispatch(&ToolContext {actor:"agent".into()}, "capture_views",
+            json!({"workspace_id":ws_copy,"revision":rev,"single":true,"entities":requested})).await
+        });
     let request = requests.recv().await.unwrap();
-    assert_eq!(request.workspace_id, ws);
-    assert_eq!(request.revision, revision);
+    assert_eq!(request.arguments["entities"], targets);
+    let mut rendered = image(&revision);
+    rendered["highlighted_entities"] = targets.clone();
     core.complete_view(
         &token,
         &request.id,
         ViewReply {
-            data: Some(image(&revision)),
+            data: Some(rendered),
             error: None,
         },
     )
     .unwrap();
     let snapshot = task.await.unwrap().unwrap();
     assert_eq!(snapshot["numeric_context"][0]["volume"], 6000.0);
+    assert_eq!(snapshot["highlighted_entities"], targets);
+    assert_eq!(
+        core.get_selection(&ws).await.unwrap()["entities"],
+        selected["entities"]
+    );
     assert_eq!(snapshot["width"], 1);
     assert_eq!(snapshot["image"]["mime_type"], "image/png");
     let definition = crate::tools::definition("capture_views").unwrap();

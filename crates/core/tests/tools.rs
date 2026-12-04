@@ -102,7 +102,7 @@ async fn large_source_can_be_searched_and_read_in_bounded_pages() {
             "update_source",
             json!({
                 "workspace_id": ws, "expected_base_revision": project["revision"],
-                "changes": {"model.py": format!("{first}{tail}")}
+                "changes": {"model.py": format!("{first}{tail}"), "other.py": "# Slab elsewhere"}
             }),
         )
         .await
@@ -128,6 +128,21 @@ async fn large_source_can_be_searched_and_read_in_bounded_pages() {
         .unwrap();
     assert_eq!(next["matches"][0]["line"], 3);
     assert!(next["next_line"].is_null());
+
+    let mut project_search =
+        json!({"workspace_id": ws, "version": draft["id"], "query": "Slab", "max_matches": 2});
+    let first_page = core
+        .dispatch(&context, "search_source", project_search.clone())
+        .await
+        .unwrap();
+    assert_eq!(first_page["matches"][0]["entities"], json!([]));
+    project_search["cursor"] = first_page["next_cursor"].clone();
+    let last_page = core
+        .dispatch(&context, "search_source", project_search)
+        .await
+        .unwrap();
+    assert_eq!(last_page["matches"][0]["path"], "other.py");
+    assert!(last_page["next_cursor"].is_null());
 
     let mut paged = args.clone();
     paged["paged"] = json!(true);
