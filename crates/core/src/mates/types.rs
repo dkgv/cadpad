@@ -28,8 +28,11 @@ impl Mesh {
             let ids = triangle.map(|p| {
                 let key = p.map(|c| if c == 0.0 { 0 } else { c.to_bits() });
                 *index.entry(key).or_insert_with(|| {
-                    mesh.vertices
-                        .push(DVec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2])));
+                    mesh.vertices.push(DVec3::new(
+                        f64::from(p[0]),
+                        f64::from(p[1]),
+                        f64::from(p[2]),
+                    ));
                     (mesh.vertices.len() - 1) as u32
                 })
             });
@@ -53,11 +56,7 @@ impl Mesh {
                 let o = at + k * 4;
                 f32::from_le_bytes(bytes[o..o + 4].try_into().unwrap())
             };
-            soup.push([
-                [f(0), f(1), f(2)],
-                [f(3), f(4), f(5)],
-                [f(6), f(7), f(8)],
-            ]);
+            soup.push([[f(0), f(1), f(2)], [f(3), f(4), f(5)], [f(6), f(7), f(8)]]);
         }
         Some(Self::from_soup(&soup))
     }
@@ -262,6 +261,10 @@ pub enum Mate {
     Tangent { moving: String, fixed: String },
     /// Sphere centres made identical.
     Centered { moving: String, fixed: String },
+    /// Planes made one plane, normals the same way: side faces flush with
+    /// each other, as on two beams joined end to end. Never proposed by
+    /// the open search (`suggest`); asked for by an intent (`end_to_end`).
+    Flush { moving: String, fixed: String },
 }
 
 /// A motion of the moving model that no mate removes, in the fixed model's frame.

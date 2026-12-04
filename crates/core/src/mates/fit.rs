@@ -496,11 +496,7 @@ impl<'a> Ctx<'a> {
         let farthest = |from: DVec3| {
             used.iter().fold((0.0, from), |best, v| {
                 let d = (*v - from).length();
-                if d > best.0 {
-                    (d, *v)
-                } else {
-                    best
-                }
+                if d > best.0 { (d, *v) } else { best }
             })
         };
         let (_, a) = farthest(centre);
@@ -2504,7 +2500,9 @@ mod tests {
         let ids: Vec<&str> = f.iter().map(|x| x.id.as_str()).collect();
         assert_eq!(
             ids,
-            ["plane_0", "plane_1", "plane_2", "plane_3", "plane_4", "plane_5"]
+            [
+                "plane_0", "plane_1", "plane_2", "plane_3", "plane_4", "plane_5"
+            ]
         );
         assert!(f.windows(2).all(|w| w[0].area >= w[1].area - 1e-9));
     }

@@ -33,7 +33,7 @@ use parry3d_f64::{
     bounding_volume::Aabb,
     math::Pose as ParryPose,
     query::{self, ClosestPoints, PointQuery},
-    shape::{TriMesh, TriMeshFlags},
+    shape::{TriMesh, TriMeshFlags, Triangle},
 };
 use std::{
     collections::HashMap,
@@ -66,6 +66,39 @@ pub struct PreparedMesh {
     open_edges: usize,
     aabb: Aabb,
     diagonal: f64,
+    /// One vertex of every connected component of the surface: components
+    /// that do not touch are each wholly inside or outside another closed
+    /// surface, so one vertex per component decides nesting.
+    seeds: Vec<u32>,
+}
+
+/// One vertex of each connected component of the triangles.
+fn component_seeds(vertex_count: usize, triangles: &[[u32; 3]]) -> Vec<u32> {
+    let mut parent: Vec<u32> = (0..vertex_count as u32).collect();
+    fn find(parent: &mut [u32], mut x: u32) -> u32 {
+        while parent[x as usize] != x {
+            parent[x as usize] = parent[parent[x as usize] as usize];
+            x = parent[x as usize];
+        }
+        x
+    }
+    for t in triangles {
+        for k in 1..3 {
+            let (a, b) = (find(&mut parent, t[0]), find(&mut parent, t[k]));
+            if a != b {
+                parent[a.max(b) as usize] = a.min(b);
+            }
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut seeds = Vec::new();
+    for t in triangles {
+        let root = find(&mut parent, t[0]);
+        if seen.insert(root) {
+            seeds.push(t[0]);
+        }
+    }
+    seeds
 }
 
 impl PreparedMesh {
@@ -83,6 +116,7 @@ impl PreparedMesh {
             ));
         }
         let (triangles, open_edges, orientable) = orient(mesh);
+        let seeds = component_seeds(mesh.vertices.len(), &triangles);
         let tri = TriMesh::with_flags(mesh.vertices.clone(), triangles, TriMeshFlags::ORIENTED)
             .map_err(|e| MeasureError::InvalidMesh(format!("{e:?}")))?;
         let aabb = tri.local_aabb();
@@ -93,6 +127,7 @@ impl PreparedMesh {
             open_edges,
             aabb,
             diagonal,
+            seeds,
         })
     }
 
@@ -525,6 +560,99 @@ pub fn overlap(
     Ok(overlap_unchecked(a, pose_a, b, pose_b))
 }
 
+/// Whether every corner of `t` lies more than `eps` to one side of the plane
+/// of `u` (a degenerate `u` has no plane and rejects nothing).
+fn clear_of_plane(t: &[DVec3; 3], u: &[DVec3; 3], eps: f64) -> bool {
+    let n = (u[1] - u[0]).cross(u[2] - u[0]);
+    let len = n.length();
+    if len <= 1e-300 {
+        return false;
+    }
+    let n = n / len;
+    let d: [f64; 3] = std::array::from_fn(|k| n.dot(t[k] - u[0]));
+    d.iter().all(|&x| x > eps) || d.iter().all(|&x| x < -eps)
+}
+
+/// Whether any triangle of `a` (in B-local space through `rel`) comes within
+/// `eps` of a triangle of `b`: crossing, touching, coplanar or coincident
+/// faces all count. Candidate pairs come from the BVH of `b` with each
+/// triangle's box padded by `eps`; only those pairs get an exact
+/// triangle-triangle distance, so apart parts cost one cheap box query per
+/// triangle. Stops at the first pair.
+fn triangles_within(a: &PreparedMesh, b: &PreparedMesh, rel: &Pose, eps: f64) -> bool {
+    if !boxes_meet(&moved_box(a, rel), &b.aabb, eps) {
+        return false;
+    }
+    let pad = DVec3::splat(eps);
+    for ia in 0..a.tri.num_triangles() {
+        let c = a.corners_in(ia, rel);
+        let bounds = Aabb::new(
+            c[0].min(c[1]).min(c[2]) - pad,
+            c[0].max(c[1]).max(c[2]) + pad,
+        );
+        if !boxes_meet(&bounds, &b.aabb, 0.0) {
+            continue;
+        }
+        let mut mine = None;
+        for ib in b.tri.bvh().intersect_aabb(&bounds) {
+            let theirs = b.tri.triangle(ib);
+            // Cheap exact rejection: all corners of one triangle more than
+            // `eps` on one side of the other's plane means it is farther
+            // than `eps` from the whole triangle.
+            let other = [theirs.a, theirs.b, theirs.c];
+            if clear_of_plane(&c, &other, eps) || clear_of_plane(&other, &c, eps) {
+                continue;
+            }
+            let mine = mine.get_or_insert_with(|| Triangle::new(c[0], c[1], c[2]));
+            if let Ok(d) =
+                query::distance(&ParryPose::IDENTITY, mine, &ParryPose::IDENTITY, &theirs)
+                && d.distance <= eps
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Deepest overlap (mm) of two posed closed meshes, 0 when they do not
+/// overlap: the same answer as [`overlap`] (`depth` when `overlaps()`, else
+/// 0), found cheaply for the common case of parts that do not meet.
+///
+/// If no triangle of one mesh is within the tolerance of a triangle of the
+/// other, the surfaces neither cross, touch nor coincide, so [`overlap`]
+/// can only find nesting, one closed surface wholly inside the other. Then
+/// every vertex of the inner one is inside the outer one, and since the
+/// surfaces never meet a connected component does not switch sides, so one
+/// vertex per component of each mesh decides it. The full [`overlap`] (which
+/// probes every vertex and every triangle centroid, and is what costs) runs
+/// only when the surfaces meet or nesting holds. Meant for sweeps with many
+/// positions, almost all of them apart.
+pub fn overlap_depth(
+    a: &PreparedMesh,
+    pose_a: &Pose,
+    b: &PreparedMesh,
+    pose_b: &Pose,
+) -> Result<f64, MeasureError> {
+    a.require_closed("a")?;
+    b.require_closed("b")?;
+    let eps = tolerance(a, b);
+    let rel_ab = relative(pose_a, pose_b);
+    if !triangles_within(a, b, &rel_ab, eps) {
+        let inside = |from: &PreparedMesh, into: &PreparedMesh, rel: &Pose| {
+            from.seeds.iter().any(|&i| {
+                let p = rel.apply(from.tri.vertices()[i as usize]);
+                point_in_box(&into.aabb, p, 0.0) && probe(into, p, eps).0 > 0.0
+            })
+        };
+        if !inside(a, b, &rel_ab) && !inside(b, a, &relative(pose_b, pose_a)) {
+            return Ok(0.0);
+        }
+    }
+    let o = overlap_unchecked(a, pose_a, b, pose_b);
+    Ok(if o.overlaps() { o.depth } else { 0.0 })
+}
+
 fn overlap_unchecked(a: &PreparedMesh, pose_a: &Pose, b: &PreparedMesh, pose_b: &Pose) -> Overlap {
     let eps = tolerance(a, b);
     let rel_ab = relative(pose_a, pose_b);
@@ -553,12 +681,46 @@ fn overlap_unchecked(a: &PreparedMesh, pose_a: &Pose, b: &PreparedMesh, pose_b: 
     }
 }
 
-/// Approximate area of triangles in contact. A triangle counts, with its full
-/// area, when its centroid and all three corners lie within `tolerance` of the
-/// other mesh's surface. The result is the larger of A-against-B and
-/// B-against-A, so it does not matter which mesh has the finer tessellation
-/// (a big coarse plate under a small part still reports the part's footprint).
-/// Deterministic; cost is one BVH point query per sample.
+/// How far two posed meshes are from being the same surface: the largest
+/// distance from any vertex of either mesh to the surface of the other
+/// (0 for identical shells, whatever their triangulation or vertex order).
+/// Exact up to the BVH queries; vertices only, so two shells that differ
+/// only between their vertices read as equal.
+pub fn surface_deviation(a: &PreparedMesh, pose_a: &Pose, b: &PreparedMesh, pose_b: &Pose) -> f64 {
+    let one_way = |a: &PreparedMesh, b: &PreparedMesh, rel: &Pose| {
+        a.tri
+            .vertices()
+            .iter()
+            .map(|v| {
+                let p = rel.apply(*v);
+                (p - b.tri.project_local_point(p, false).point).length()
+            })
+            .fold(0.0_f64, f64::max)
+    };
+    one_way(a, b, &relative(pose_a, pose_b)).max(one_way(b, a, &relative(pose_b, pose_a)))
+}
+
+/// The largest distance from any of `points` (in the common frame) to the
+/// surface of `mesh` posed at `pose`; 0 for no points.
+pub fn max_distance_to_surface(mesh: &PreparedMesh, pose: &Pose, points: &[DVec3]) -> f64 {
+    let back = pose.inverse();
+    points
+        .iter()
+        .map(|p| {
+            let local = back.apply(*p);
+            (local - mesh.tri.project_local_point(local, false).point).length()
+        })
+        .fold(0.0_f64, f64::max)
+}
+
+/// Approximate area in contact. Each side's triangles are tested against the
+/// other mesh: a triangle whose centroid and corners all lie within
+/// `tolerance` counts in full; one that only partly touches is split into
+/// sub-triangles and each piece whose centroid is near counts. Both
+/// directions are measured and the one sampled more finely where it was split
+/// wins (exact beats sampled; ties take the larger), so a small part on a big
+/// coarse plate reports the part's footprint, and a washer overhanging a hex
+/// head reports the part that touches. Deterministic.
 pub fn contact_area(
     a: &PreparedMesh,
     pose_a: &Pose,
@@ -566,31 +728,81 @@ pub fn contact_area(
     pose_b: &Pose,
     tolerance: f64,
 ) -> f64 {
-    let ab = one_sided_contact(a, b, &relative(pose_a, pose_b), tolerance);
-    let ba = one_sided_contact(b, a, &relative(pose_b, pose_a), tolerance);
-    ab.max(ba)
+    let (ab, res_ab) = one_sided_contact(a, b, &relative(pose_a, pose_b), tolerance);
+    let (ba, res_ba) = one_sided_contact(b, a, &relative(pose_b, pose_a), tolerance);
+    match res_ab.total_cmp(&res_ba) {
+        std::cmp::Ordering::Less => ab,
+        std::cmp::Ordering::Greater => ba,
+        std::cmp::Ordering::Equal => ab.max(ba),
+    }
 }
 
-fn one_sided_contact(a: &PreparedMesh, b: &PreparedMesh, rel: &Pose, tolerance: f64) -> f64 {
+/// `(area, resolution)`: the contact area of `a`'s triangles against `b`, and
+/// the longest edge of a sampled piece that was counted (0 when every counted
+/// triangle touched in full, so the area is exact up to `tolerance`).
+fn one_sided_contact(a: &PreparedMesh, b: &PreparedMesh, rel: &Pose, tolerance: f64) -> (f64, f64) {
     if !boxes_meet(&moved_box(a, rel), &b.aabb, tolerance) {
-        return 0.0;
+        return (0.0, 0.0);
     }
+    let near = |p: DVec3| {
+        point_in_box(&b.aabb, p, tolerance)
+            && b.tri
+                .project_local_point_with_max_dist(p, false, tolerance)
+                .is_some()
+    };
+    // Large triangles are split into an n×n grid of sub-triangles so a face
+    // that only partly touches (a washer overhanging a hex head) still counts
+    // the part that does. Sample spacing is 1/50 of the larger diagonal.
+    let spacing = (a.diagonal.max(b.diagonal) / 50.0).max(1e-9);
     let mut area = 0.0;
+    let mut resolution = 0.0f64;
     for ia in 0..a.tri.num_triangles() {
         let c = a.corners_in(ia, rel);
+        let total = (c[1] - c[0]).cross(c[2] - c[0]).length() / 2.0;
         let centroid = (c[0] + c[1] + c[2]) / 3.0;
-        let near = |p: DVec3| {
-            point_in_box(&b.aabb, p, tolerance)
-                && b.tri
-                    .project_local_point_with_max_dist(p, false, tolerance)
-                    .is_some()
-        };
-        if near(centroid) && c.iter().all(|p| near(*p)) {
-            area += (c[1] - c[0]).cross(c[2] - c[0]).length() / 2.0;
+        let corners_near = c.iter().filter(|p| near(**p)).count();
+        if corners_near == 3 && near(centroid) {
+            area += total;
+            continue;
+        }
+        let longest = (c[1] - c[0])
+            .length()
+            .max((c[2] - c[1]).length())
+            .max((c[0] - c[2]).length());
+        let n = ((longest / spacing).ceil() as usize).clamp(1, MAX_CONTACT_SPLIT);
+        if n == 1 && corners_near == 0 && !near(centroid) {
+            continue;
+        }
+        let edge = longest / n as f64;
+        let before = area;
+        let piece = total / (n * n) as f64;
+        let at =
+            |i: f64, j: f64| c[0] + (c[1] - c[0]) * (i / n as f64) + (c[2] - c[0]) * (j / n as f64);
+        for i in 0..n {
+            for j in 0..n - i {
+                let (fi, fj) = (i as f64, j as f64);
+                // Upright sub-triangle, then the inverted one beside it.
+                let up = (at(fi, fj) + at(fi + 1.0, fj) + at(fi, fj + 1.0)) / 3.0;
+                if near(up) {
+                    area += piece;
+                }
+                if j + 1 < n - i {
+                    let down = (at(fi + 1.0, fj) + at(fi + 1.0, fj + 1.0) + at(fi, fj + 1.0)) / 3.0;
+                    if near(down) {
+                        area += piece;
+                    }
+                }
+            }
+        }
+        if area > before {
+            resolution = resolution.max(edge);
         }
     }
-    area
+    (area, resolution)
 }
+
+/// Most sub-triangles per edge when sampling contact (`n²` per triangle).
+const MAX_CONTACT_SPLIT: usize = 8;
 
 /// [`PoseScorer`] backed by this module, caching [`PreparedMesh`] per input
 /// mesh so a solver can call it thousands of times.

@@ -77,16 +77,26 @@
 //! # Score
 //!
 //! ```text
-//! score = 2.0 * (6 - dof)            fewer degrees of freedom
-//!       + 1.0 * mates                more mates
-//!       + 3.0 * mean(fit)            fit = 1 / (1 + |radial gap| / 0.5 mm); 1 for planes
+//! score = 2.0 * (6 - dof) * credit   constrained freedom; credit 0.4 when
+//!                                    every mate is a tangent (line contact)
+//!       + 3.0 * mean(fit)            fit = 1 / (1 + |radial gap| / 0.5 mm) for
+//!                                    surface mates, 1 for planes, 0.15 for tangents
 //!       + 0.75 * matching threads
-//!       + 2.0 * min(1, mated area / moving area)
-//!       + 2.0 * min(1, contact area / mated area)   (from the scorer)
+//!       + 2.0 * min(1, mated area / moving area)   tangents count 5% of their area
+//!       + 4.0 * min(1, contact area / moving area) (from the scorer)
+//!       - 3.0 * min(1, (miss - fit_tolerance) / 2 mm)   mated axial extents that
+//!                                    do not overlap (a nut beyond the thread end)
 //!       - 10.0 * penetration (mm)
 //!       - 1.0 * min(1, (worst position residual / fit_tolerance
 //!                       + worst angle residual / 0.02 rad) / 2)
 //! ```
+//!
+//! The number of mates is not rewarded: the mean fit means adding a weak mate
+//! lowers the score, and only constrained freedom and real contact raise it.
+//! Tangent mates are only combined with each other, and primary slots are
+//! reserved per mate kind so strong surface mates are never starved by the
+//! many weak tangent links. A less constrained placement is never dropped
+//! because a seated variant of it exists: it stands for the whole free range.
 //!
 //! The last term makes exact fits rank above loose ones: features fitted
 //! from real meshes are noisy, so mates are combined by least squares and
@@ -154,12 +164,20 @@ impl Default for SuggestOptions {
     }
 }
 
-const ANGLE_TOLERANCE: f64 = 0.02;
+/// Largest angular residual (radians) a mate may leave.
+pub const ANGLE_TOLERANCE: f64 = 0.02;
 /// Spin angles tried when settling a penetrating candidate, then refined by
 /// this many ternary-search steps (two scorer calls each) around the best.
 const SETTLE_SAMPLES: usize = 24;
 const SETTLE_REFINE: usize = 10;
 const GAP_SCALE: f64 = 0.5;
+/// Quality of a tangent mate (line or point contact) against 1.0 for a
+/// surface mate, and the share of the smaller feature's area it counts.
+const TANGENT_FIT: f64 = 0.15;
+const TANGENT_AREA: f64 = 0.05;
+/// Share of the constrained-freedom score kept by candidates made only of
+/// tangent mates.
+const TANGENT_CREDIT: f64 = 0.4;
 /// Singular values of the constraint Jacobian (twists about the mates'
 /// centre, so rows and columns are of unit size) below this are treated as
 /// free: a mate that only resists a motion by less than the angle tolerance
@@ -193,6 +211,8 @@ enum Kind {
     Concentric,
     Tangent,
     Centered,
+    /// Same plane, same normal. Only from explicit mates (never searched).
+    Flush,
 }
 
 /// Something worth saying in the evidence about how a link was formed.
@@ -403,8 +423,11 @@ fn links_for(mi: usize, fi: usize, m: &Feature, f: &Feature, o: &SuggestOptions)
         )
     };
     if (rolls(m) && plane_of(f).is_some()) || (plane_of(m).is_some() && rolls(f)) {
+        // A line or point contact: a weak mate, with a small area term.
         out.push(Link {
             kind: Kind::Tangent,
+            fit: TANGENT_FIT,
+            area: TANGENT_AREA * area,
             ..base
         });
     }
@@ -576,6 +599,14 @@ fn residual(l: &Link, m: &Feature, f: &Feature, pose: &Pose, out: &mut Vec<f64>)
             out.extend((n + k).to_array());
             out.push((p - q).dot(k));
         }
+        Kind::Flush => {
+            let (Some((p, n)), Some((q, k))) = (plane_of(m), plane_of(f)) else {
+                return;
+            };
+            let (p, n) = (pose.apply(p), pose.apply_vector(n));
+            out.extend((n - k).to_array());
+            out.push((p - q).dot(k));
+        }
         Kind::Centered => {
             if let (Surface::Sphere { center: a, .. }, Surface::Sphere { center: b, .. }) =
                 (&m.surface, &f.surface)
@@ -625,7 +656,7 @@ fn angular_rows(l: &Link, m: &Feature, f: &Feature) -> Vec<bool> {
     match l.kind {
         Kind::Concentric if l.helical => vec![true, true, true, false, false, false, false],
         Kind::Concentric => vec![true, true, true, false, false, false],
-        Kind::Coincident => vec![true, true, true, false],
+        Kind::Coincident | Kind::Flush => vec![true, true, true, false],
         Kind::Centered => vec![false; 3],
         Kind::Tangent => match (&m.surface, &f.surface) {
             (Surface::Cylinder { .. }, Surface::Plane { .. })
@@ -711,15 +742,43 @@ fn jacobian(
     jm
 }
 
+/// The length that makes angles and millimetres comparable for the rank
+/// test: the longest lever from `centre` to a mated feature (at least 1 mm).
+fn lever_of(links: &[Link], ms: &Part, fs: &Part, pose: &Pose, centre: DVec3) -> f64 {
+    links
+        .iter()
+        .flat_map(|l| {
+            [
+                middle_of(fs.feats[l.f]),
+                pose.apply(middle_of(ms.feats[l.m])),
+            ]
+        })
+        .map(|p| (p - centre).length())
+        .fold(1.0, f64::max)
+}
+
 /// Directions in twist space no link constrains: the remaining freedom.
 /// Returned as twists about the origin, orthonormalised.
-fn null_space(jm: &DMatrix<f64>, centre: DVec3) -> Vec<[f64; 6]> {
+///
+/// The rank test is made unit-consistent first: angular rows (`angular`)
+/// are read as millimetres at `lever` and rotations as the millimetres they
+/// move a point `lever` away. Otherwise a plane constrained far from the
+/// centre (a flush side at the end of a long beam) couples rotation and
+/// translation so strongly that a real constraint looks free.
+fn null_space(jm: &DMatrix<f64>, centre: DVec3, angular: &[bool], lever: f64) -> Vec<[f64; 6]> {
     let rows = jm.nrows().max(6);
-    let padded = DMatrix::from_fn(
-        rows,
-        6,
-        |i, c| if i < jm.nrows() { jm[(i, c)] } else { 0.0 },
-    );
+    let padded = DMatrix::from_fn(rows, 6, |i, c| {
+        if i >= jm.nrows() {
+            return 0.0;
+        }
+        let row = if angular.get(i).copied().unwrap_or(false) {
+            lever
+        } else {
+            1.0
+        };
+        let col = if c >= 3 { 1.0 / lever } else { 1.0 };
+        jm[(i, c)] * row * col
+    });
     let svd = padded.svd(false, true);
     let Some(vt) = svd.v_t.as_ref() else {
         return Vec::new();
@@ -727,9 +786,10 @@ fn null_space(jm: &DMatrix<f64>, centre: DVec3) -> Vec<[f64; 6]> {
     let mut out: Vec<[f64; 6]> = Vec::new();
     for i in 0..6 {
         if svd.singular_values[i] < RANK_TOLERANCE {
-            // Twist about `centre` -> twist about the origin.
+            // Back from scaled twist coordinates, then about `centre` ->
+            // about the origin.
             let v = DVec3::new(vt[(i, 0)], vt[(i, 1)], vt[(i, 2)]);
-            let w = DVec3::new(vt[(i, 3)], vt[(i, 4)], vt[(i, 5)]);
+            let w = DVec3::new(vt[(i, 3)], vt[(i, 4)], vt[(i, 5)]) / lever;
             let v = v + centre.cross(w);
             let mut row = [v.x, v.y, v.z, w.x, w.y, w.z];
             for k in &out {
@@ -754,13 +814,16 @@ struct Solved {
     worst: (f64, f64),
 }
 
-/// Gauss-Newton (least squares) on all links from `start`. `None` when the
-/// least-squares pose leaves any residual beyond `tol`: positional rows above
-/// `tol.pos` mm or angular rows above `tol.ang` rad. Noisy fitted features
-/// therefore combine as long as they agree within tolerance. The null space
-/// comes from the Jacobian there and does not depend on the residual size.
-fn solve_pose(links: &[Link], ms: &Part, fs: &Part, start: Pose, tol: Tol) -> Option<Solved> {
-    let centre = centre_of(links, fs);
+/// Gauss-Newton (least squares) on all links from `start`, whether or not
+/// the result satisfies them: the pose, its residual rows and the worst
+/// positional and angular residuals. `None` when the linear solve fails.
+fn least_squares(
+    links: &[Link],
+    ms: &Part,
+    fs: &Part,
+    start: Pose,
+    centre: DVec3,
+) -> Option<(Pose, Vec<f64>, (f64, f64))> {
     let mut pose = start;
     let mut r = residuals(links, ms, fs, &pose);
     for _ in 0..MAX_ITERATIONS {
@@ -787,13 +850,29 @@ fn solve_pose(links: &[Link], ms: &Part, fs: &Part, start: Pose, tol: Tol) -> Op
         r = residuals(links, ms, fs, &pose);
     }
     let worst = worst_residual(links, ms, fs, &pose);
+    Some((pose, r, worst))
+}
+
+/// `None` when the least-squares pose leaves any residual beyond `tol`:
+/// positional rows above `tol.pos` mm or angular rows above `tol.ang` rad.
+/// Noisy fitted features therefore combine as long as they agree within
+/// tolerance. The null space comes from the Jacobian there and does not
+/// depend on the residual size.
+fn solve_pose(links: &[Link], ms: &Part, fs: &Part, start: Pose, tol: Tol) -> Option<Solved> {
+    let centre = centre_of(links, fs);
+    let (pose, r, worst) = least_squares(links, ms, fs, start, centre)?;
     if !within(worst, tol) {
         return None;
     }
     let jm = jacobian(links, ms, fs, &pose, r.len(), centre);
+    let angular: Vec<bool> = links
+        .iter()
+        .flat_map(|l| angular_rows(l, ms.feats[l.m], fs.feats[l.f]))
+        .collect();
+    let lever = lever_of(links, ms, fs, &pose, centre);
     Some(Solved {
         pose,
-        kernel: null_space(&jm, centre),
+        kernel: null_space(&jm, centre, &angular, lever),
         worst,
     })
 }
@@ -1123,6 +1202,10 @@ fn primary_seeds(l: &Link, m: &Feature, f: &Feature) -> Vec<Pose> {
             (Some((_, n)), Some((_, k))) => vec![rot(arc(n, -k))],
             _ => Vec::new(),
         },
+        Kind::Flush => match (plane_of(m), plane_of(f)) {
+            (Some((_, n)), Some((_, k))) => vec![rot(arc(n, k))],
+            _ => Vec::new(),
+        },
         Kind::Tangent => match (&m.surface, &f.surface) {
             (Surface::Cylinder { .. }, Surface::Plane { .. }) => match (axis_of(m), plane_of(f)) {
                 (Some((_, d)), Some((_, k))) => vec![rot(arc(d, flat(d, k)))],
@@ -1210,7 +1293,17 @@ fn search(ms: &Part, fs: &Part, o: &SuggestOptions) -> Vec<State> {
             .total_cmp(&quality(a, total_area))
             .then_with(|| a.key().cmp(&b.key()))
     });
-    let primaries: Vec<Link> = links.iter().take(o.max_primaries).copied().collect();
+    // Primary slots are reserved per kind so strong surface mates are never
+    // starved by the many weak tangent links.
+    let mut primaries: Vec<Link> = Vec::new();
+    for (kind, cap) in [
+        (Kind::Concentric, o.max_primaries),
+        (Kind::Centered, o.max_primaries),
+        (Kind::Coincident, o.max_primaries / 2),
+        (Kind::Tangent, o.max_primaries / 4),
+    ] {
+        primaries.extend(links.iter().filter(|l| l.kind == kind).take(cap).copied());
+    }
     let mut secondaries: Vec<Link> = Vec::new();
     for kind in [
         Kind::Coincident,
@@ -1222,7 +1315,11 @@ fn search(ms: &Part, fs: &Part, o: &SuggestOptions) -> Vec<State> {
             links
                 .iter()
                 .filter(|l| l.kind == kind)
-                .take(o.max_secondaries)
+                .take(if kind == Kind::Tangent {
+                    o.max_secondaries / 3
+                } else {
+                    o.max_secondaries
+                })
                 .copied(),
         );
     }
@@ -1260,6 +1357,11 @@ fn search(ms: &Part, fs: &Part, o: &SuggestOptions) -> Vec<State> {
             let parent = states[si].clone();
             for l in &secondaries {
                 if parent.links.iter().any(|p| p.key() == l.key()) {
+                    continue;
+                }
+                // Tangents (line contacts) are only combined with each other.
+                if (l.kind == Kind::Tangent) != parent.links.iter().all(|p| p.kind == Kind::Tangent)
+                {
                     continue;
                 }
                 let mut set = parent.links.clone();
@@ -1328,6 +1430,8 @@ struct Cand {
     mated_area: f64,
     fit_terms: f64,
     worst: (f64, f64),
+    /// How far (mm) the mated axial extents are from overlapping.
+    miss: f64,
 }
 
 fn trim(x: f64) -> String {
@@ -1412,6 +1516,7 @@ fn mate_of(l: &Link, ms: &Part, fs: &Part) -> Mate {
         Kind::Concentric => Mate::Concentric { moving, fixed },
         Kind::Tangent => Mate::Tangent { moving, fixed },
         Kind::Centered => Mate::Centered { moving, fixed },
+        Kind::Flush => Mate::Flush { moving, fixed },
     }
 }
 
@@ -1439,6 +1544,7 @@ fn mate_sentence(l: &Link, ms: &Part, fs: &Part) -> String {
             s
         }
         Kind::Coincident => format!("{a} lies flat against {b}"),
+        Kind::Flush => format!("{a} is flush with {b}"),
         Kind::Tangent => format!("{a} rests tangent on {b}"),
         Kind::Centered => {
             let g = l
@@ -1526,7 +1632,7 @@ fn build(state: &State, ms: &Part, fs: &Part) -> Cand {
                     names.push((e, "the axis"));
                 }
             }
-            Kind::Coincident | Kind::Tangent => {
+            Kind::Coincident | Kind::Tangent | Kind::Flush => {
                 if let Some((_, n)) = plane_of(fs.feats[l.f]) {
                     names.push((n, "the plane normal"));
                 } else if let Some((_, n)) = plane_of(ms.feats[l.m]) {
@@ -1624,7 +1730,37 @@ fn build(state: &State, ms: &Part, fs: &Part) -> Cand {
         mated_area,
         fit_terms: state.links.iter().map(|l| l.fit).sum::<f64>(),
         worst: state.worst,
+        miss: engagement_miss(&state.links, ms, fs, &pose),
     }
+}
+
+/// How far, along each shared axis, the mated features' extents are from
+/// being nested (a nut beyond the end of the thread): the worst miss in mm.
+fn engagement_miss(links: &[Link], ms: &Part, fs: &Part, pose: &Pose) -> f64 {
+    let mut worst = 0.0_f64;
+    for l in links.iter().filter(|l| l.kind == Kind::Concentric) {
+        if l.seat != Seat::Free {
+            continue;
+        }
+        let Some((_, e)) = axis_of(fs.feats[l.f]) else {
+            continue;
+        };
+        let em = extent(ms.mesh, ms.feats[l.m], Some(pose), e);
+        let ef = extent(fs.mesh, fs.feats[l.f], None, e);
+        if let (Some(em), Some(ef)) = (em, ef) {
+            let (d1, d2) = (ef[0] - em[0], ef[1] - em[1]);
+            let (lo, hi) = (d1.min(d2), d1.max(d2));
+            let miss = if lo > 0.0 {
+                lo
+            } else if hi < 0.0 {
+                -hi
+            } else {
+                0.0
+            };
+            worst = worst.max(miss);
+        }
+    }
+    worst
 }
 
 fn join_and(parts: &[String]) -> String {
@@ -1646,12 +1782,19 @@ fn static_score(c: &Cand, threads: usize, total_area: f64, tol: Tol) -> f64 {
         (0.5 * (quant(c.worst.0) / tol.pos.max(1e-9) + quant(c.worst.1) / tol.ang)).min(1.0);
     let dof = c.kernel.len() as f64;
     let n = c.candidate.mates.len() as f64;
-    2.0 * (6.0 - dof)
-        + n
+    let off = ((c.miss - tol.pos).max(0.0) / 2.0).min(1.0);
+    // Freedom removed by line contacts alone counts for less.
+    let credit = if c.keys.iter().all(|k| k.0 == Kind::Tangent) {
+        TANGENT_CREDIT
+    } else {
+        1.0
+    };
+    2.0 * (6.0 - dof) * credit
         + 3.0 * c.fit_terms / n.max(1.0)
         + 0.75 * threads as f64
         + 2.0 * (c.mated_area / total_area.max(1e-9)).min(1.0)
         - loose
+        - 3.0 * off
 }
 
 fn compare_pose(a: &Pose, b: &Pose) -> Ordering {
@@ -1822,37 +1965,388 @@ pub fn suggest(
         if pen > options.max_penetration {
             continue;
         }
-        let contact_term = (contact / c.mated_area.max(1e-9)).clamp(0.0, 1.0);
+        let contact_term = (contact / total_area.max(1e-9)).clamp(0.0, 1.0);
         c.candidate.penetration = pen.max(0.0);
         c.candidate.contact_area = contact.max(0.0);
-        c.candidate.score += 2.0 * contact_term - 10.0 * pen.max(0.0);
+        c.candidate.score += 4.0 * contact_term - 10.0 * pen.max(0.0);
         c.candidate
             .evidence
             .push(format!("penetration {} mm", trim(pen.max(0.0))));
         scored.push(c);
     }
     scored.sort_by(rank);
-    // A candidate refined by another surviving one (more mates, same
-    // placement within its freedom) is redundant.
-    let drop: Vec<bool> = scored
-        .iter()
-        .map(|a| {
-            scored.iter().any(|b| {
-                b.keys.len() > a.keys.len()
-                    && a.keys.iter().all(|k| b.keys.contains(k))
-                    && b.kernel.len() < a.kernel.len()
-                    && in_orbit(&a.candidate.pose, &b.candidate.pose, &a.kernel, tol)
-            })
-        })
-        .collect();
-    let mut out: Vec<Candidate> = scored
-        .into_iter()
-        .zip(drop)
-        .filter(|(_, d)| !d)
-        .map(|(c, _)| c.candidate)
-        .collect();
+    // A less constrained placement is a different answer from a seated
+    // variant of it (it stands for the whole free range), so both are kept;
+    // only identical placements under the same freedom were merged above.
+    let mut out: Vec<Candidate> = scored.into_iter().map(|c| c.candidate).collect();
     out.truncate(options.max_candidates);
     out
+}
+
+/// Why a given list of mates could not be placed.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MateMiss {
+    /// A mate names a feature that is not in its model.
+    UnknownFeature { mate: usize, id: String },
+    /// The two features cannot be joined by that kind of mate (wrong
+    /// surface kinds, facing the same way, or a radial gap beyond
+    /// `max_radial_gap`).
+    NotMateable { mate: usize },
+    /// No pose satisfies all mates within tolerance. `residuals` are those
+    /// of the least-squares compromise, one entry per mate in input order.
+    Unsatisfied { residuals: Vec<MateResidual> },
+}
+
+/// How far one mate is from holding at a pose: millimetres and radians.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MateResidual {
+    pub mate: usize,
+    pub position: f64,
+    pub angle: f64,
+}
+
+/// Re-solve a pose from a GIVEN list of mates, without searching for mates.
+///
+/// Mates are solved in a fixed order (concentric, centered, coincident,
+/// tangent, then input order), each added to the previous solution with the
+/// same seeding `suggest` uses, so the same mates reproduce the same pose.
+/// `candidate.mates` is `mates` unchanged; `free` and `evidence` are built as
+/// for `suggest`. The pose is the representative one (middle of every
+/// bounded slide). Penetration and contact are measured with `scorer`, and
+/// a free spin is turned to clear a penetration over `max_penetration`, but
+/// a penetrating result is still returned: the caller judges it.
+///
+/// Every feature of both models is available (`max_features` does not apply).
+pub fn solve_mates(
+    moving: &Model,
+    fixed: &Model,
+    mates: &[Mate],
+    scorer: &dyn PoseScorer,
+    options: &SuggestOptions,
+) -> Result<Candidate, MateMiss> {
+    let ms = side(moving, usize::MAX);
+    let fs = side(fixed, usize::MAX);
+    let tol = Tol::of(options);
+    let links = links_of(&ms, &fs, mates, options)?;
+    if links.is_empty() {
+        return Err(MateMiss::Unsatisfied {
+            residuals: Vec::new(),
+        });
+    }
+    let (order, ordered) = solving_order(&links);
+
+    let mut deepest: Option<Pose> = None;
+    let Some(state) = grow(&ordered, 0, None, &ms, &fs, options, tol, &mut deepest) else {
+        let centre = centre_of(&ordered, &fs);
+        let start = deepest.unwrap_or(Pose::IDENTITY);
+        let pose = least_squares(&ordered, &ms, &fs, start, centre).map_or(start, |r| r.0);
+        return Err(MateMiss::Unsatisfied {
+            residuals: residuals_at(&ordered, &order, &ms, &fs, &pose),
+        });
+    };
+
+    let total_area: f64 = ms.feats.iter().map(|f| f.area).sum();
+    let mut cand = build(&state, &ms, &fs);
+    cand.candidate.mates = mates.to_vec();
+    cand.candidate.score = static_score(&cand, threads_of(&state), total_area, tol);
+    let (mut pen, mut contact) = scorer.score(moving.mesh, &cand.candidate.pose, fixed.mesh);
+    if pen > options.max_penetration
+        && let Some(spin) = settle_axis(&cand.candidate)
+        && let Some((pose, p, k, turned)) = settle(
+            scorer,
+            moving.mesh,
+            fixed.mesh,
+            &cand.candidate.pose,
+            spin,
+            options.max_penetration,
+        )
+    {
+        cand.candidate.pose = pose;
+        pen = p;
+        contact = k;
+        cand.candidate.evidence.push(format!(
+            "turned {:.0}° about the free axis to clear the penetration",
+            turned.to_degrees().rem_euclid(360.0)
+        ));
+    }
+    cand.candidate.penetration = pen.max(0.0);
+    cand.candidate.contact_area = contact.max(0.0);
+    cand.candidate
+        .evidence
+        .push(format!("penetration {} mm", trim(pen.max(0.0))));
+    Ok(cand.candidate)
+}
+
+/// One link per mate, in input order.
+fn links_of(
+    ms: &Part,
+    fs: &Part,
+    mates: &[Mate],
+    options: &SuggestOptions,
+) -> Result<Vec<Link>, MateMiss> {
+    let mut links: Vec<Link> = Vec::with_capacity(mates.len());
+    for (i, mate) in mates.iter().enumerate() {
+        let (kind, mid, fid) = match mate {
+            Mate::Coincident { moving, fixed } => (Kind::Coincident, moving, fixed),
+            Mate::Concentric { moving, fixed } => (Kind::Concentric, moving, fixed),
+            Mate::Tangent { moving, fixed } => (Kind::Tangent, moving, fixed),
+            Mate::Centered { moving, fixed } => (Kind::Centered, moving, fixed),
+            Mate::Flush { moving, fixed } => (Kind::Flush, moving, fixed),
+        };
+        let find = |part: &Part, id: &String| part.feats.iter().position(|f| &f.id == id);
+        let (Some(mi), Some(fi)) = (find(ms, mid), find(fs, fid)) else {
+            let id = if find(ms, mid).is_none() { mid } else { fid };
+            return Err(MateMiss::UnknownFeature {
+                mate: i,
+                id: id.clone(),
+            });
+        };
+        let link = if kind == Kind::Flush {
+            // Not one of the searched links: any two planes can be flush.
+            (plane_of(ms.feats[mi]).is_some() && plane_of(fs.feats[fi]).is_some()).then(|| Link {
+                kind: Kind::Flush,
+                ..links_for(mi, fi, ms.feats[mi], fs.feats[fi], options)
+                    .into_iter()
+                    .find(|l| l.kind == Kind::Coincident)
+                    .expect("two planes always make a coincident link")
+            })
+        } else {
+            links_for(mi, fi, ms.feats[mi], fs.feats[fi], options)
+                .into_iter()
+                .find(|l| l.kind == kind)
+        }
+        .ok_or(MateMiss::NotMateable { mate: i })?;
+        links.push(link);
+    }
+    Ok(links)
+}
+
+/// Solving order; `order[k]` is the input index of the k-th solved link.
+fn solving_order(links: &[Link]) -> (Vec<usize>, Vec<Link>) {
+    let mut order: Vec<usize> = (0..links.len()).collect();
+    order.sort_by_key(|&i| (links[i].kind, i));
+    let ordered = order.iter().map(|&i| links[i]).collect();
+    (order, ordered)
+}
+
+fn residuals_at(
+    ordered: &[Link],
+    order: &[usize],
+    ms: &Part,
+    fs: &Part,
+    pose: &Pose,
+) -> Vec<MateResidual> {
+    let mut out: Vec<MateResidual> = ordered
+        .iter()
+        .zip(order)
+        .map(|(l, &mate)| {
+            let (position, angle) = worst_residual(std::slice::from_ref(l), ms, fs, pose);
+            MateResidual {
+                mate,
+                position,
+                angle,
+            }
+        })
+        .collect();
+    out.sort_by_key(|r| r.mate);
+    out
+}
+
+/// Whether every mate holds at `pose` (within the solver's tolerances), else
+/// the residuals of each mate there.
+pub fn mates_hold_at(
+    moving: &Model,
+    fixed: &Model,
+    mates: &[Mate],
+    pose: &Pose,
+    options: &SuggestOptions,
+) -> Result<(), MateMiss> {
+    let ms = side(moving, usize::MAX);
+    let fs = side(fixed, usize::MAX);
+    let links = links_of(&ms, &fs, mates, options)?;
+    let (order, ordered) = solving_order(&links);
+    if within(worst_residual(&ordered, &ms, &fs, pose), Tol::of(options)) {
+        Ok(())
+    } else {
+        Err(MateMiss::Unsatisfied {
+            residuals: residuals_at(&ordered, &order, &ms, &fs, pose),
+        })
+    }
+}
+
+/// Every pose family that satisfies `mates`, not just the first: discrete
+/// alternatives (an axis flip, a seated or an unseated position against
+/// another feature) each with its own free motion. Candidates are in the
+/// deterministic order of the search, deduplicated by the free-motion
+/// equivalence `suggest` uses, at most `limit` of them. Each candidate's
+/// pose is its representative one (see `solve_mates`) and its penetration is
+/// measured, but no spin is settled and nothing is rejected for penetrating.
+pub fn solve_mates_all(
+    moving: &Model,
+    fixed: &Model,
+    mates: &[Mate],
+    scorer: &dyn PoseScorer,
+    options: &SuggestOptions,
+    limit: usize,
+) -> Result<Vec<Candidate>, MateMiss> {
+    let ms = side(moving, usize::MAX);
+    let fs = side(fixed, usize::MAX);
+    let tol = Tol::of(options);
+    let links = links_of(&ms, &fs, mates, options)?;
+    if links.is_empty() {
+        return Err(MateMiss::Unsatisfied {
+            residuals: Vec::new(),
+        });
+    }
+    let (order, ordered) = solving_order(&links);
+    let mut found: Vec<State> = Vec::new();
+    let mut deepest: Option<Pose> = None;
+    let mut budget = ENUMERATION_BUDGET;
+    grow_all(
+        &ordered,
+        0,
+        None,
+        &ms,
+        &fs,
+        options,
+        tol,
+        &mut deepest,
+        &mut found,
+        limit.max(1),
+        &mut budget,
+    );
+    if found.is_empty() {
+        let centre = centre_of(&ordered, &fs);
+        let start = deepest.unwrap_or(Pose::IDENTITY);
+        let pose = least_squares(&ordered, &ms, &fs, start, centre).map_or(start, |r| r.0);
+        return Err(MateMiss::Unsatisfied {
+            residuals: residuals_at(&ordered, &order, &ms, &fs, &pose),
+        });
+    }
+    let total_area: f64 = ms.feats.iter().map(|f| f.area).sum();
+    Ok(found
+        .iter()
+        .map(|state| {
+            let mut cand = build(state, &ms, &fs);
+            cand.candidate.mates = mates.to_vec();
+            cand.candidate.score = static_score(&cand, threads_of(state), total_area, tol);
+            let (pen, contact) = scorer.score(moving.mesh, &cand.candidate.pose, fixed.mesh);
+            cand.candidate.penetration = pen.max(0.0);
+            cand.candidate.contact_area = contact.max(0.0);
+            cand.candidate
+        })
+        .collect())
+}
+
+/// Most `solve_pose` calls one enumeration may make.
+const ENUMERATION_BUDGET: usize = 600;
+
+/// Like `grow`, but collects every complete solution (distinct up to the
+/// free motion) until `limit` or the budget of solves is spent.
+#[allow(clippy::too_many_arguments)]
+fn grow_all(
+    links: &[Link],
+    depth: usize,
+    parent: Option<&State>,
+    ms: &Part,
+    fs: &Part,
+    o: &SuggestOptions,
+    tol: Tol,
+    deepest: &mut Option<Pose>,
+    found: &mut Vec<State>,
+    limit: usize,
+    budget: &mut usize,
+) {
+    let set = &links[..=depth];
+    let l = &links[depth];
+    let seeds = match parent {
+        None => primary_seeds(l, ms.feats[l.m], fs.feats[l.f]),
+        Some(p) if within(worst_residual(set, ms, fs, &p.pose), tol) => vec![p.pose],
+        Some(p) => spin_seeds(p, set, ms, fs, o.spin_samples),
+    };
+    let mut here: Vec<State> = Vec::new();
+    for seed in seeds {
+        if found.len() >= limit || *budget == 0 {
+            return;
+        }
+        *budget -= 1;
+        let Some(s) = solve_pose(set, ms, fs, seed, tol) else {
+            continue;
+        };
+        // Seeds that converge to the same family at this depth are one branch.
+        if here
+            .iter()
+            .any(|h| h.kernel.len() == s.kernel.len() && in_orbit(&h.pose, &s.pose, &h.kernel, tol))
+        {
+            continue;
+        }
+        let state = State {
+            links: set.to_vec(),
+            pose: s.pose,
+            kernel: s.kernel,
+            worst: s.worst,
+        };
+        here.push(state.clone());
+        if depth + 1 == links.len() {
+            found.push(state);
+            continue;
+        }
+        *deepest = Some(state.pose);
+        grow_all(
+            links,
+            depth + 1,
+            Some(&state),
+            ms,
+            fs,
+            o,
+            tol,
+            deepest,
+            found,
+            limit,
+            budget,
+        );
+    }
+}
+
+/// Depth-first: solve link `depth` on top of `parent` (every seed in turn),
+/// then the rest. `deepest` keeps the pose of the deepest partial solution.
+#[allow(clippy::too_many_arguments)]
+fn grow(
+    links: &[Link],
+    depth: usize,
+    parent: Option<&State>,
+    ms: &Part,
+    fs: &Part,
+    o: &SuggestOptions,
+    tol: Tol,
+    deepest: &mut Option<Pose>,
+) -> Option<State> {
+    let set = &links[..=depth];
+    let l = &links[depth];
+    let seeds = match parent {
+        None => primary_seeds(l, ms.feats[l.m], fs.feats[l.f]),
+        Some(p) if within(worst_residual(set, ms, fs, &p.pose), tol) => vec![p.pose],
+        Some(p) => spin_seeds(p, set, ms, fs, o.spin_samples),
+    };
+    for seed in seeds {
+        let Some(s) = solve_pose(set, ms, fs, seed, tol) else {
+            continue;
+        };
+        let state = State {
+            links: set.to_vec(),
+            pose: s.pose,
+            kernel: s.kernel,
+            worst: s.worst,
+        };
+        if depth + 1 == links.len() {
+            return Some(state);
+        }
+        *deepest = Some(state.pose);
+        if let Some(done) = grow(links, depth + 1, Some(&state), ms, fs, o, tol, deepest) {
+            return Some(done);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -2816,5 +3310,49 @@ mod tests {
         let d = wrap(angle(&top.pose) - target, std::f64::consts::TAU);
         assert!(d.abs() < 0.13, "{d}");
         assert!(top.evidence.iter().any(|e| e.contains("turned")));
+    }
+
+    #[test]
+    fn general_placement_is_kept_beside_its_seated_variant() {
+        let (plate, base) = peg_and_plate();
+        let out = run(
+            &plate,
+            &base,
+            &Const(0.0, 100.0),
+            &SuggestOptions::default(),
+        );
+        let seated = out
+            .iter()
+            .position(|c| c.mates.len() == 2 && c.free.len() == 1);
+        let general = out.iter().position(|c| {
+            c.mates.len() == 1
+                && concentric(c)
+                && c.free.iter().any(|f| matches!(f, Freedom::Slide { .. }))
+        });
+        let (seated, general) = (seated.expect("seated"), general.expect("general"));
+        assert!(seated < general, "the seated variant ranks first");
+    }
+
+    #[test]
+    fn surface_mates_outrank_a_tangent_stack() {
+        let (plate, base) = peg_and_plate();
+        let out = run(
+            &plate,
+            &base,
+            &Const(0.0, 100.0),
+            &SuggestOptions::default(),
+        );
+        let weak = |c: &Candidate| c.mates.iter().all(|m| matches!(m, Mate::Tangent { .. }));
+        let first_weak = out.iter().position(weak).unwrap_or(out.len());
+        let last_strong = out.iter().rposition(|c| !weak(c)).unwrap();
+        assert!(
+            last_strong < first_weak,
+            "tangents rank below surface mates"
+        );
+        // Tangents are never mixed with surface mates.
+        assert!(
+            out.iter()
+                .all(|c| weak(c) || c.mates.iter().all(|m| !matches!(m, Mate::Tangent { .. })))
+        );
     }
 }
