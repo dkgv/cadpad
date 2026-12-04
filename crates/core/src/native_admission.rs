@@ -165,10 +165,15 @@ impl Core {
         })
     }
 
-    pub(crate) async fn spare_preview_slot(&self) -> Option<(Slot, tokio::sync::OwnedSemaphorePermit)> {
+    pub(crate) async fn spare_preview_slot(
+        &self,
+    ) -> Option<(Slot, tokio::sync::OwnedSemaphorePermit)> {
         let permit = self.construction_slots.clone().try_acquire_owned().ok()?;
         let root = self.root.clone();
-        let lease = tokio::task::spawn_blocking(move || try_lease(&root)).await.ok()?.ok()??;
+        let lease = tokio::task::spawn_blocking(move || try_lease(&root))
+            .await
+            .ok()?
+            .ok()??;
         Some((self.admit_lease(lease).ok()?, permit))
     }
 

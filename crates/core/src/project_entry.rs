@@ -19,7 +19,8 @@ pub(crate) struct PreviewRuntime {
     source: PathBuf,
     _scratch: tempfile::TempDir,
 }
-pub(crate) type PreviewClaim = tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<PreviewRuntime>>;
+pub(crate) type PreviewClaim =
+    tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<PreviewRuntime>>;
 
 fn model_file_asset(entry: &str) -> String {
     if let Some(asset) = entry.strip_prefix("assets/") {
@@ -456,8 +457,13 @@ impl Core {
         let source = run.source.clone();
         let mut config = self.config.clone();
         config.args.push("--preload-thumbnail".into());
-        let worker = Worker::spawn_admitted(&config, scratch.path().join("cache"), Some(run), slot).await?;
-        Ok(PreviewRuntime { worker, source, _scratch: scratch })
+        let worker =
+            Worker::spawn_admitted(&config, scratch.path().join("cache"), Some(run), slot).await?;
+        Ok(PreviewRuntime {
+            worker,
+            source,
+            _scratch: scratch,
+        })
     }
 
     /// Hold a clean interpreter for one request. Dropping the editor subscription
@@ -466,13 +472,20 @@ impl Core {
         let (offer, claim) = tokio::sync::oneshot::channel();
         {
             let mut standby = self.preview_standby.lock().unwrap();
-            if standby.as_ref().is_some_and(|s| !s.is_closed()) { return; }
+            if standby.as_ref().is_some_and(|s| !s.is_closed()) {
+                return;
+            }
             *standby = Some(offer);
         }
-        let Some((slot, permit)) = self.spare_preview_slot().await else { return };
-        let Ok(runtime) = self.preview_runtime(slot).await else { return };
+        let Some((slot, permit)) = self.spare_preview_slot().await else {
+            return;
+        };
+        let Ok(runtime) = self.preview_runtime(slot).await else {
+            return;
+        };
         drop(permit);
-        if let Ok(Ok(reply)) = tokio::time::timeout(std::time::Duration::from_secs(30), claim).await {
+        if let Ok(Ok(reply)) = tokio::time::timeout(std::time::Duration::from_secs(30), claim).await
+        {
             let _ = reply.send(runtime);
         }
     }
@@ -508,11 +521,19 @@ impl Core {
             .map_or((target, None), |(b, p)| (b, Some(p)));
         // One build publishes every part of a builder, so the model row and each
         // of its part rows share a single interpreter and build.
-        let key = portable::bytes_hash(&serde_json::to_vec(&(fingerprint, asset, entry, builder, "meshes"))?);
+        let key = portable::bytes_hash(&serde_json::to_vec(&(
+            fingerprint,
+            asset,
+            entry,
+            builder,
+            "meshes",
+        ))?);
         let meshes = self
             .thumbnail_cell(key)
             .await
-            .get_or_try_init(|| self.build_thumbnail_meshes(entry, builder, asset, inputs, directory))
+            .get_or_try_init(|| {
+                self.build_thumbnail_meshes(entry, builder, asset, inputs, directory)
+            })
             .await?
             .clone();
         use base64::Engine;
@@ -542,8 +563,10 @@ impl Core {
                 combined
             }
         };
-        let thumb = crate::mesh_thumbnail::background(move |check|
-            crate::mesh_thumbnail::render_stl_checked(&bytes, size, check)).await?;
+        let thumb = crate::mesh_thumbnail::background(move |check| {
+            crate::mesh_thumbnail::render_stl_checked(&bytes, size, check)
+        })
+        .await?;
         Ok(
             json!({"path":path, "size":thumb.size, "pixels":base64::engine::general_purpose::STANDARD.encode(thumb.pixels)}),
         )
@@ -563,7 +586,9 @@ impl Core {
         let (reply, receive) = tokio::sync::oneshot::channel();
         let prepared = if offer.is_some_and(|offer| offer.send(reply).is_ok()) {
             receive.await.ok()
-        } else { None };
+        } else {
+            None
+        };
         let (mut runtime, _construction) = match prepared {
             Some(runtime) => (runtime, self.construction_slot(cancel.clone()).await?),
             None => {

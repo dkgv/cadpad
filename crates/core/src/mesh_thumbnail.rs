@@ -79,7 +79,8 @@ fn binary_stl_sample(bytes: &[u8]) -> Option<(V3, V3, Vec<[V3; 3]>)> {
     }
     let count = u32::from_le_bytes(bytes[80..84].try_into().ok()?) as usize;
     let needed = 84usize.checked_add(count.checked_mul(50)?)?;
-    if count == 0 || needed > bytes.len() || (bytes.starts_with(b"solid") && needed != bytes.len()) {
+    if count == 0 || needed > bytes.len() || (bytes.starts_with(b"solid") && needed != bytes.len())
+    {
         return None;
     }
     let stride = (count / MAX_THUMBNAIL_TRIANGLES).max(1);
@@ -117,12 +118,18 @@ pub(crate) async fn background(
 ) -> Result<Thumbnail> {
     let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
     let result = tokio::task::spawn_blocking(move || {
-        let check = || if sender.is_closed() {
-            Err(crate::Error::domain("CANCELLED", "Thumbnail dismissed"))
-        } else { Ok(()) };
+        let check = || {
+            if sender.is_closed() {
+                Err(crate::Error::domain("CANCELLED", "Thumbnail dismissed"))
+            } else {
+                Ok(())
+            }
+        };
         check()?;
         render(&check)
-    }).await.map_err(|_| crate::Error::domain("IO_ERROR", "Could not render thumbnail"))?;
+    })
+    .await
+    .map_err(|_| crate::Error::domain("IO_ERROR", "Could not render thumbnail"))?;
     drop(receiver);
     result
 }
@@ -132,7 +139,11 @@ pub fn render_stl_thumbnail(bytes: &[u8], size: u32) -> Result<Thumbnail> {
     render_stl_checked(bytes, size, &|| Ok(()))
 }
 
-pub(crate) fn render_stl_checked(bytes: &[u8], size: u32, check: &dyn Fn() -> Result<()>) -> Result<Thumbnail> {
+pub(crate) fn render_stl_checked(
+    bytes: &[u8],
+    size: u32,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Thumbnail> {
     if let Some((min, max, sampled)) = binary_stl_sample(bytes) {
         return render_triangles(min, max, size, check, |emit| {
             for tri in sampled {
@@ -170,7 +181,11 @@ pub fn render_indexed_mesh_thumbnail(meshes: &[(&[u8], &[u8])], size: u32) -> Re
     render_indexed_checked(meshes, size, &|| Ok(()))
 }
 
-pub(crate) fn render_indexed_checked(meshes: &[(&[u8], &[u8])], size: u32, check: &dyn Fn() -> Result<()>) -> Result<Thumbnail> {
+pub(crate) fn render_indexed_checked(
+    meshes: &[(&[u8], &[u8])],
+    size: u32,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Thumbnail> {
     let vertex = |bytes: &[u8], index: usize| -> Option<V3> {
         let off = index.checked_mul(12)?;
         let slice = bytes.get(off..off + 12)?;
@@ -207,7 +222,10 @@ pub(crate) fn render_indexed_checked(meshes: &[(&[u8], &[u8])], size: u32, check
         tri_index += tris.len() / 12;
     }
     if sampled.is_empty() {
-        return Err(crate::Error::domain("INVALID_GEOMETRY", "Mesh has no triangles"));
+        return Err(crate::Error::domain(
+            "INVALID_GEOMETRY",
+            "Mesh has no triangles",
+        ));
     }
     render_triangles(min, max, size, check, |emit| {
         for tri in sampled {
@@ -265,7 +283,11 @@ fn render_triangles(
     let mut shade = vec![0u8; render * render];
     let mut emit = |world: [V3; 3]| -> Result<()> {
         check()?;
-        let triangle = [to_screen(world[0]), to_screen(world[1]), to_screen(world[2])];
+        let triangle = [
+            to_screen(world[0]),
+            to_screen(world[1]),
+            to_screen(world[2]),
+        ];
         let normal = normalize(cross(sub(world[1], world[0]), sub(world[2], world[0])));
         // STL winding is unreliable, so light both sides of every face.
         let lit = dot(normal, camera.light).abs();

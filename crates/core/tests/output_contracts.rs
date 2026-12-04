@@ -66,10 +66,7 @@ async fn requirement_catalog_reply_matches_the_advertised_agent_contract() {
         )
         .await
         .unwrap();
-    assert!(
-        validator("list_requirements").is_valid(&reply),
-        "{reply}"
-    );
+    assert!(validator("list_requirements").is_valid(&reply), "{reply}");
     let mut invalid = reply;
     invalid["requirements"] = json!("not a requirement list");
     assert!(!validator("list_requirements").is_valid(&invalid));

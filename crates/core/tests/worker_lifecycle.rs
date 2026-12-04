@@ -402,7 +402,11 @@ async fn a_candidate_guardian_crash_preserves_committed_geometry_and_job_diagnos
 async fn app_sigkill_cleans_up_after_a_stopped_supervisor() {
     let temp = tempfile::tempdir().unwrap();
     let mut parent = tokio::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--ignored", "--exact", "worker_lifecycle::parent_death_helper"])
+        .args([
+            "--ignored",
+            "--exact",
+            "worker_lifecycle::parent_death_helper",
+        ])
         .env("CADPAD_WORKER_LIFECYCLE_TEST", temp.path())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -442,7 +446,11 @@ async fn parent_death_helper() {
 async fn app_sigkill_terminates_a_stopped_contained_worker_without_cooperative_python() {
     let temp = tempfile::tempdir().unwrap();
     let mut parent = tokio::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--ignored", "--exact", "worker_lifecycle::parent_death_helper"])
+        .args([
+            "--ignored",
+            "--exact",
+            "worker_lifecycle::parent_death_helper",
+        ])
         .env("CADPAD_WORKER_LIFECYCLE_TEST", temp.path())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

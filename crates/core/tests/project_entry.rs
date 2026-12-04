@@ -1231,7 +1231,8 @@ async fn project_requirements_are_shared_by_model_tabs_and_bound_to_their_model(
     let (plate, pin) = (&views[0], &views[1]);
     let plate_project = core.get_project(plate).await.unwrap();
     let requirements = |workspace: &str, catalog: Option<&str>, command: Value| {
-        let (tool, request) = crate::requirement_tools::requirement_tool(workspace, catalog, command);
+        let (tool, request) =
+            crate::requirement_tools::requirement_tool(workspace, catalog, command);
         let core = core.clone();
         async move {
             core.dispatch(
@@ -1357,7 +1358,9 @@ async fn project_requirements_are_shared_by_model_tabs_and_bound_to_their_model(
     let reopened = other.open_project(root.clone(), "user").await.unwrap();
     let imported = other
         .dispatch(
-            &cadpad_core::tools::ToolContext { actor: "agent".into() },
+            &cadpad_core::tools::ToolContext {
+                actor: "agent".into(),
+            },
             "list_requirements",
             serde_json::json!({"workspace_id":reopened.workspace_id}),
         )
@@ -1452,17 +1455,34 @@ async fn project_mesh_thumbnail_renders_stl_and_built_model_from_either_workspac
     portable::initialize_project_browser(&root).unwrap();
     let core = Core::open(temp.path().join("app"), config()).await.unwrap();
     let project = core.open_project(root.clone(), "user").await.unwrap();
-    let cold = core.project_mesh_thumbnail(&project.workspace_id,
-        "parts/tensioner/crank_screw/v1/mount.py#frame/frame", 64).await.unwrap();
+    let cold = core
+        .project_mesh_thumbnail(
+            &project.workspace_id,
+            "parts/tensioner/crank_screw/v1/mount.py#frame/frame",
+            64,
+        )
+        .await
+        .unwrap();
     assert!(!cold["pixels"].as_str().unwrap().is_empty());
     let count = std::fs::read(&builds).unwrap().len();
-    let warm = core.project_mesh_thumbnail(&project.workspace_id,
-        "parts/tensioner/crank_screw/v1/mount.py#frame/frame", 64).await.unwrap();
+    let warm = core
+        .project_mesh_thumbnail(
+            &project.workspace_id,
+            "parts/tensioner/crank_screw/v1/mount.py#frame/frame",
+            64,
+        )
+        .await
+        .unwrap();
     assert_eq!(cold, warm);
     assert_eq!(std::fs::read(&builds).unwrap().len(), count);
     // The model row and its part rows share one interpreter build.
-    core.project_mesh_thumbnail(&project.workspace_id,
-        "parts/tensioner/crank_screw/v1/mount.py#frame", 64).await.unwrap();
+    core.project_mesh_thumbnail(
+        &project.workspace_id,
+        "parts/tensioner/crank_screw/v1/mount.py#frame",
+        64,
+    )
+    .await
+    .unwrap();
     assert_eq!(std::fs::read(&builds).unwrap().len(), count);
     let (frame_ws, job) = core
         .open_project_model(
@@ -1488,16 +1508,27 @@ async fn project_mesh_thumbnail_renders_stl_and_built_model_from_either_workspac
                 .await
                 .unwrap_or_else(|e| panic!("failed for ws={ws} path={path}: {e}"));
             assert_eq!(reply["size"], 64, "ws={ws} path={path}");
-            assert!(!reply["pixels"].as_str().unwrap().is_empty(), "ws={ws} path={path}");
+            assert!(
+                !reply["pixels"].as_str().unwrap().is_empty(),
+                "ws={ws} path={path}"
+            );
         }
     }
     let entry = sub.join("mount.py");
     let source = std::fs::read_to_string(&entry).unwrap();
     std::fs::write(entry, source.replace("20, 10, 5", "2, 2, 20")).unwrap();
-    let changed = core.project_mesh_thumbnail(&frame_ws,
-        "parts/tensioner/crank_screw/v1/mount.py#frame/frame", 64).await.unwrap();
-    assert_ne!(cold["pixels"], changed["pixels"], "stale open views must not mask disk edits");
-
+    let changed = core
+        .project_mesh_thumbnail(
+            &frame_ws,
+            "parts/tensioner/crank_screw/v1/mount.py#frame/frame",
+            64,
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        cold["pixels"], changed["pixels"],
+        "stale open views must not mask disk edits"
+    );
 }
 
 #[tokio::test]
@@ -1509,23 +1540,33 @@ async fn dismissing_thumbnail_stops_running_builder() {
     let finished = temp.path().join("finished");
     let source = format!(
         "import cadquery as cq\nimport time\nfrom pathlib import Path\ndef frame(context):\n    Path({}).touch()\n    time.sleep(1)\n    Path({}).touch()\n    context.show(cq.Workplane().box(1,2,3), name='frame')\n",
-        serde_json::to_string(&started).unwrap(), serde_json::to_string(&finished).unwrap()
+        serde_json::to_string(&started).unwrap(),
+        serde_json::to_string(&finished).unwrap()
     );
     std::fs::write(root.join("mount.py"), source).unwrap();
     portable::initialize_project_browser(&root).unwrap();
     let core = Core::open(temp.path().join("app"), config()).await.unwrap();
     let project = core.open_project(root, "user").await.unwrap();
     let task = tokio::spawn(async move {
-        core.project_mesh_thumbnail(&project.workspace_id, "mount.py#frame", 64).await
+        core.project_mesh_thumbnail(&project.workspace_id, "mount.py#frame", 64)
+            .await
     });
     tokio::time::timeout(Duration::from_secs(30), async {
         while !started.exists() {
-            assert!(!task.is_finished(), "preview exited before running the builder");
+            assert!(
+                !task.is_finished(),
+                "preview exited before running the builder"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     tokio::time::sleep(Duration::from_millis(1100)).await;
-    assert!(!finished.exists(), "dismissed preview kept executing Python");
+    assert!(
+        !finished.exists(),
+        "dismissed preview kept executing Python"
+    );
 }

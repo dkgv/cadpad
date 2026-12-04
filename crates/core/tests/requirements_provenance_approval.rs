@@ -76,11 +76,14 @@ async fn approval_hashes_the_inferred_value_and_confirms_it() {
         )
         .await
         .unwrap();
-    let saved = core.dispatch(
-        &context,
-        "save_requirement_draft",
-        json!({"workspace_id": workspace, "expected_catalog": listed["catalog"], "ir": ir}),
-    ).await.unwrap();
+    let saved = core
+        .dispatch(
+            &context,
+            "save_requirement_draft",
+            json!({"workspace_id": workspace, "expected_catalog": listed["catalog"], "ir": ir}),
+        )
+        .await
+        .unwrap();
     let approved = core
         .approve_requirement(ApproveRequest {
             workspace_id: workspace,
