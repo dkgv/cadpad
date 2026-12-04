@@ -5,6 +5,9 @@
 //! Precedence, first match wins:
 //!
 //! 1. `draft`: has errors, or never approved;
+//!    then `needs_placement` / `needs_review`: a placement the requirement
+//!    depends on is missing, dormant (file gone) or needs review, with the
+//!    placement's reason;
 //! 2. `error`: the subject fails to build;
 //! 3. `needs_review`: relink says so (reference gone or ambiguous, kind or
 //!    count changed, builder remapped, library or settings changed), or the
@@ -42,6 +45,25 @@ pub struct StatusInputs<'a> {
     pub current_plan_hash: Option<&'a str>,
     /// The latest result, whatever plan it was for.
     pub result: Option<&'a ResultBody>,
+    /// Problems with the placements the requirement depends on.
+    pub placement: Option<&'a PlacementProblems>,
+}
+
+/// What is wrong with the placements a requirement depends on, one reason
+/// per placement, in the placement's own words.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PlacementProblems {
+    /// Models not placed together any more (no placement, or its file is
+    /// missing).
+    pub needs_placement: Vec<String>,
+    /// Placements the engine could not carry over a change.
+    pub needs_review: Vec<String>,
+}
+
+impl PlacementProblems {
+    pub fn is_empty(&self) -> bool {
+        self.needs_placement.is_empty() && self.needs_review.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -74,6 +96,14 @@ pub fn compute_status(i: &StatusInputs) -> StatusReport {
             "the requirement is not approved yet"
         };
         return mk(RequirementStatus::Draft, vec![why.into()]);
+    }
+    if let Some(p) = i.placement {
+        if !p.needs_placement.is_empty() {
+            return mk(RequirementStatus::NeedsPlacement, p.needs_placement.clone());
+        }
+        if !p.needs_review.is_empty() {
+            return mk(RequirementStatus::NeedsReview, p.needs_review.clone());
+        }
     }
     if i.build_failed {
         return mk(

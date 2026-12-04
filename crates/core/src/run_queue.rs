@@ -1,4 +1,4 @@
-//! Ephemeral admission and cancellation for isolated simulation tests. A lease
+//! Ephemeral admission and cancellation for requirement runs. A lease
 //! remains live until both the owned operation and any entered CPU work finish.
 use crate::{Error, Result};
 use schemars::JsonSchema;
@@ -11,13 +11,11 @@ use tokio::sync::watch;
 
 pub const MAX_RUNS: usize = 8;
 pub const MAX_ACTOR_RUNS: usize = 2;
-pub const DEADLINE_S: u64 = 60;
 /// Sweep cap of a requirement run (spec section 6.4): past it the run is
 /// cancelled and the previous result kept.
 pub const REQUIREMENT_DEADLINE_S: u64 = 120;
 
-/// What a queue admits and how it words its refusals. Motion tests and
-/// requirement runs share the queue mechanics and differ only here.
+/// What a queue admits and how it words its refusals.
 #[derive(Clone, Copy, Debug)]
 pub struct Kind {
     pub resource: &'static str,
@@ -29,15 +27,6 @@ pub struct Kind {
     pub subject: &'static str,
 }
 impl Kind {
-    pub const MOTION_TEST: Kind = Kind {
-        resource: "motion_test_runs",
-        busy: "A simulation test is already active or test capacity is full; stop a run or wait for completion",
-        stale: "This simulation run is no longer current",
-        cancelled: "Simulation test cancelled; previous result is preserved",
-        deadline_s: DEADLINE_S,
-        deadline_hint: "shorten the test or simplify the mechanism",
-        subject: "Simulation test",
-    };
     pub const REQUIREMENT: Kind = Kind {
         resource: "requirement_runs",
         busy: "A requirement run is already active for this project or run capacity is full; stop it or wait for completion",
@@ -73,7 +62,7 @@ pub struct Status {
     pub id: String,
     pub workspace_id: String,
     pub revision: String,
-    pub test_id: String,
+    pub requirement_id: String,
     pub actor: String,
     pub state: State,
     pub error: Option<Failure>,
@@ -86,7 +75,7 @@ struct Entry {
 pub(crate) struct Runs(Mutex<BTreeMap<String, Entry>>, Kind);
 impl Default for Runs {
     fn default() -> Self {
-        Self::new(Kind::MOTION_TEST)
+        Self::new(Kind::REQUIREMENT)
     }
 }
 struct Inner {
@@ -131,7 +120,7 @@ impl Runs {
         self: &Arc<Self>,
         workspace: &str,
         revision: &str,
-        test: &str,
+        requirement: &str,
         actor: &str,
     ) -> Result<Lease> {
         let mut entries = self.0.lock().unwrap();
@@ -176,7 +165,7 @@ impl Runs {
                     id: id.clone(),
                     workspace_id: workspace.into(),
                     revision: revision.into(),
-                    test_id: test.into(),
+                    requirement_id: requirement.into(),
                     actor: actor.into(),
                     state: State::Queued,
                     error: None,

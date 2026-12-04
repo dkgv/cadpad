@@ -152,6 +152,11 @@ pub struct Manifest {
     /// Hash of the compiled IR this manifest was linked for.
     pub requirement_hash: String,
     pub library_version: String,
+    /// Digest of every library item this requirement uses (rules, primitives,
+    /// reference datasets), see [`super::footprint`]. Staleness is judged on
+    /// this, not on `library_version`. Absent in manifests stored earlier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library_footprint: Option<super::footprint::Footprint>,
     /// Hash of the project settings (ε, state limit) used.
     pub settings_hash: String,
     pub subjects: Vec<SubjectLink>,
@@ -252,6 +257,7 @@ pub fn link(
     Manifest {
         requirement_hash: req.content_hash(),
         library_version: super::library::library_version().to_string(),
+        library_footprint: Some(super::footprint::build(req, primitives)),
         settings_hash: settings.content_hash(),
         subjects,
         chips,
@@ -336,7 +342,13 @@ pub fn canonical_hash<T: Serialize>(value: &T) -> String {
 }
 
 impl Manifest {
+    /// Hash of the manifest without the whole-library version (provenance);
+    /// the library footprint stands in for it.
     pub fn content_hash(&self) -> String {
-        canonical_hash(self)
+        let mut v = serde_json::to_value(self).expect("serializes");
+        if let Some(o) = v.as_object_mut() {
+            o.remove("library_version");
+        }
+        canonical_hash(&v)
     }
 }

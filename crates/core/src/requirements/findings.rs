@@ -63,6 +63,14 @@ pub struct Finding {
     /// result hash does not depend on the previous run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<FindingLabel>,
+    /// Claims between placed STL files: where on the free motion the worst
+    /// position is and what was measured there, as the print line says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
+    /// The check could not be judged (an open mesh has no inside); nothing is
+    /// claimed, and it is never a pass.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cannot_verify: bool,
 }
 
 impl Finding {
@@ -176,6 +184,7 @@ fn part_target(key: &str) -> Option<Target> {
             builder: builder.to_string(),
         },
         part: PartName::Name(name.to_string()),
+        instance: None,
     }))
 }
 

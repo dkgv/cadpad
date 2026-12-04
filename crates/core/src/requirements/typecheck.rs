@@ -171,6 +171,13 @@ pub fn typecheck(
     for (i, claim) in req.claims.iter().enumerate() {
         let at = format!("claims[{i}]");
         out.extend(check_claim(claim, &at));
+        if !claim.pins.is_empty() && !super::placed::is_placed_claim(claim) {
+            out.push(Diagnostic::new(
+                DiagnosticCode::ETypeKind,
+                format!("{at}.pins"),
+                "a pin fixes a free parameter of a placed instance: it only applies to no_overlap, clear_of or moves_freely between parts of two placed STL files",
+            ));
+        }
         if let Ok(expanded) = expand_claim(claim, &at, settings) {
             for primitive in expanded {
                 let Some(signature) = library().primitive(&primitive.primitive) else {
@@ -230,7 +237,12 @@ pub fn typecheck(
         let spans_models = claim.rule == "mounts"
             || (claim.rule == "measure"
                 && matches!(claim.args.get("fn"), Some(Arg::Text(name)) if name == "mount_fit"));
-        if models.len() > 1 && !spans_models {
+        if super::placed::is_placed_claim(claim) {
+            // Between placed STL files: checked on the meshes, in Rust,
+            // once the files are placed together.
+            out.extend(super::placed::resolve::check_claim(req, i, snap));
+        } else if models.len() > 1 && !spans_models {
+            let mesh_only = super::placed::all_mesh(&models);
             let names: Vec<_> = models
                 .iter()
                 .map(|m| {
@@ -242,16 +254,25 @@ pub fn typecheck(
                     }
                 })
                 .collect();
-            out.push(
-                Diagnostic::new(
-                    DiagnosticCode::ETypeKind,
-                    &at,
-                    format!(
-                        "{} are in different models, so they need an assembly that places them together",
-                        names.join(" and ")
-                    ),
+            let message = if mesh_only {
+                format!(
+                    "{} are separate mesh files; claims between them are checked on the meshes for a single no_overlap, clear_of or moves_freely between one part of each (this rule or these arguments are not supported)",
+                    names.join(" and ")
                 )
-                .with_fix_opt(super::assembly::cross_model_fix(req, i, snap)),
+            } else {
+                format!(
+                    "{} are in different models, so they need an assembly that places them together",
+                    names.join(" and ")
+                )
+            };
+            out.push(
+                Diagnostic::new(DiagnosticCode::ETypeKind, &at, message).with_fix_opt(
+                    if mesh_only {
+                        None
+                    } else {
+                        super::assembly::cross_model_fix(req, i, snap)
+                    },
+                ),
             );
         }
         let subject = b.subjects.get(&claim.id);
@@ -337,6 +358,7 @@ mod tests {
         };
         WorkspaceSnapshot {
             models: vec![model("c.py", "c"), model("d.py", "d")],
+            ..Default::default()
         }
     }
 
@@ -522,7 +544,10 @@ mod tests {
             json!([{"id": "c1", "rule": "no_overlap", "args": {"a": part("c", "door"), "b": part("d", "frame")}}]),
         );
         assert_eq!(at(&d), [(DiagnosticCode::ETypeKind, "claims[0]")]);
-        assert!(d[0].message.contains("c (c.py) and d (d.py) are in different models"));
+        assert!(
+            d[0].message
+                .contains("c (c.py) and d (d.py) are in different models")
+        );
     }
 
     #[test]

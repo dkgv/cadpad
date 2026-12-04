@@ -18,7 +18,7 @@ use super::settings::ProjectSettings;
 use super::snapshot::{WorkspaceSnapshot, snapshot_from_values};
 use super::storage::{Approval, RequirementInfo, StoredHashes, project_settings, reply as catalog};
 use super::suggestions::ShapeSignature;
-use crate::motion_tests::Saved;
+use crate::requirements::catalog::Saved;
 use crate::{Core, Error, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -303,6 +303,7 @@ pub(crate) async fn snapshot_for(
         builds.entry(key).or_insert(built);
     }
     let mut snap = snapshot_from_values(&catalog, &builds);
+    snap.placements = core.placement_world(workspace_id).await;
     attach_reference_signatures(core, workspace_id, requirement, &mut snap).await;
     Ok(snap)
 }
@@ -326,7 +327,7 @@ async fn attach_reference_signatures(
     };
     let signatures = all
         .get(&owner)
-        .and_then(|ws| ws.stored.motion_tests.get(&requirement.id))
+        .and_then(|ws| ws.stored.requirements.get(&requirement.id))
         .and_then(Saved::requirement)
         .and_then(|entry| entry.approved.as_ref())
         .map(|approved| approved.manifest.signature_map())
@@ -540,7 +541,7 @@ impl Core {
     fn requirement_reply(
         &self,
         owner: &str,
-        catalog_now: &crate::motion_tests::Catalog,
+        catalog_now: &crate::requirements::catalog::Catalog,
         compiled: Option<CompileReport>,
         library: Option<Value>,
         run: Option<Value>,
@@ -561,7 +562,7 @@ impl Core {
         &self,
         actor: &str,
         workspace_id: &str,
-        current: &crate::motion_tests::Catalog,
+        current: &crate::requirements::catalog::Catalog,
         id: &str,
         background: bool,
     ) -> Result<Reply> {
@@ -594,7 +595,7 @@ impl Core {
         match args.command {
             Command::List => {
                 let settings = super::storage::settings_in(&current);
-                let mut expected = crate::motion_tests::fingerprint(&current)?;
+                let mut expected = crate::requirements::catalog::fingerprint(&current)?;
                 let mut refreshed = false;
                 for entry in current.values().filter_map(Saved::requirement) {
                     if entry.approval() == Approval::Approved {

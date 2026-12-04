@@ -42,8 +42,21 @@ pub struct Manifest {
     pub retained_assets: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recordings: Option<String>,
+    /// Digest of the project requirement catalog, `requirements.json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub motion_tests: Option<String>,
+    pub requirements: Option<String>,
+    /// Projects saved before the catalog moved to `requirements.json` kept it
+    /// as `motion-tests/{digest}.json` under this key. Read, never written.
+    #[serde(default, rename = "motion_tests", skip_serializing)]
+    pub legacy_motion_tests: Option<String>,
+}
+impl Manifest {
+    /// Digest of the requirement catalog this manifest points to, either form.
+    pub fn requirements_digest(&self) -> Option<String> {
+        self.requirements
+            .clone()
+            .or_else(|| self.legacy_motion_tests.clone())
+    }
 }
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Binding {
@@ -54,10 +67,12 @@ pub struct Binding {
     pub recordings: Option<String>,
     #[serde(default)]
     pub recording_fingerprint: Option<String>,
-    #[serde(default)]
-    pub motion_tests: Option<String>,
-    #[serde(default)]
-    pub motion_test_fingerprint: Option<String>,
+    /// Digest of the requirement catalog last written to `directory`. Model
+    /// views check the project workspace's record, never a copy of their own.
+    #[serde(default, alias = "motion_tests")]
+    pub requirements: Option<String>,
+    #[serde(default, alias = "motion_test_fingerprint")]
+    pub requirements_fingerprint: Option<String>,
 }
 #[derive(Clone, Debug)]
 pub struct Loaded {
@@ -612,7 +627,8 @@ pub(crate) fn initialize_folder_with(
             retained_sources: BTreeMap::new(),
             retained_assets: BTreeMap::new(),
             recordings: None,
-            motion_tests: None,
+            requirements: None,
+            legacy_motion_tests: None,
         };
         atomic_write(
             &staging,
@@ -637,7 +653,7 @@ pub fn read_manifest(directory: &Path) -> Result<Manifest> {
             "Project requires schema 1, 2 or 3 and millimetre CAD units",
         ));
     }
-    crate::motion_tests::load(&metadata, manifest.motion_tests.as_deref())?;
+    crate::requirements::catalog::load(&metadata, crate::requirements::catalog::Stored::of(&manifest))?;
     Ok(manifest)
 }
 pub fn read_project(directory: &Path) -> Result<Loaded> {
@@ -653,7 +669,7 @@ fn read_project_with_assets(directory: &Path, retain_blobs: bool) -> Result<Load
     let root = directory.canonicalize()?;
     let metadata = metadata_directory(&root)?;
     let manifest: Manifest = json_file(&metadata, "project.json")?;
-    crate::motion_tests::load(&metadata, manifest.motion_tests.as_deref())?;
+    crate::requirements::catalog::load(&metadata, crate::requirements::catalog::Stored::of(&manifest))?;
     if !matches!(manifest.schema_version, 1 | 2 | 3) || manifest.units != "mm" {
         return Err(Error::domain(
             "UNSUPPORTED_OPERATION",
@@ -943,7 +959,7 @@ fn write_inputs(
     revision: &str,
     blobs: &Path,
     recordings: Option<String>,
-    motion_tests: Option<String>,
+    requirements: Option<String>,
     folder: bool,
 ) -> Result<()> {
     validate_inputs(inputs)?;
@@ -1011,7 +1027,7 @@ fn write_inputs(
     let manifest = Manifest {
         schema_version: if folder {
             3
-        } else if recordings.is_some() || motion_tests.is_some() {
+        } else if recordings.is_some() || requirements.is_some() {
             2
         } else {
             1
@@ -1029,7 +1045,8 @@ fn write_inputs(
         retained_sources,
         retained_assets,
         recordings,
-        motion_tests,
+        requirements,
+        legacy_motion_tests: None,
     };
     atomic_write(
         &metadata,
@@ -1066,9 +1083,11 @@ pub(crate) fn save_project(
             Some(expected)
                 if {
                     let loaded = read_project(directory)?;
+                    // Requirements are not compared: the app's catalog is the
+                    // only copy it can edit (reloading never reads them back),
+                    // so a different file on disk could never be resolved and
+                    // would block every save. Saves overwrite it.
                     loaded.fingerprint == expected
-                        && loaded.manifest.motion_tests
-                            == stored.project.as_ref().and_then(|b| b.motion_tests.clone())
                         && loaded.manifest.recordings
                             == stored.project.as_ref().and_then(|b| b.recordings.clone())
                 } => {}
@@ -1155,8 +1174,6 @@ pub(crate) fn save_project(
         && {
             let loaded = read_project(&root)?;
             loaded.fingerprint != expected
-                || loaded.manifest.motion_tests
-                    != stored.project.as_ref().and_then(|b| b.motion_tests.clone())
                 || loaded.manifest.recordings
                     != stored.project.as_ref().and_then(|b| b.recordings.clone())
         }
@@ -1179,12 +1196,13 @@ pub(crate) fn save_project(
         &stored.recording_imports,
         &stored.revisions,
     )?;
-    let motion_tests = crate::motion_tests::catalog_fingerprint(&stored.motion_tests)?;
-    if let Some(digest) = &motion_tests {
+    let requirements = crate::requirements::catalog::catalog_fingerprint(&stored.requirements)?;
+    let requirements_file = checked_path(&metadata, crate::requirements::catalog::FILE)?;
+    if requirements.is_some() {
         atomic_write(
             &metadata,
-            &format!("motion-tests/{digest}.json"),
-            &crate::motion_tests::encode(&stored.motion_tests)?,
+            crate::requirements::catalog::FILE,
+            &crate::requirements::catalog::encode(&stored.requirements)?,
         )?;
     }
     write_inputs(
@@ -1193,17 +1211,26 @@ pub(crate) fn save_project(
         current,
         blobs,
         recordings.clone(),
-        motion_tests.clone(),
+        requirements.clone(),
         folder,
     )?;
+    // The manifest above no longer points at these: an emptied catalog, and
+    // the one-snapshot-per-change folder older versions kept the catalog in.
+    if requirements.is_none() && requirements_file.exists() {
+        fs::remove_file(&requirements_file)?;
+    }
+    let legacy = checked_path(&metadata, "motion-tests")?;
+    if legacy.is_dir() {
+        fs::remove_dir_all(&legacy)?;
+    }
     Ok(Binding {
         directory: root,
         fingerprint: fingerprint(&current_revision.inputs)?,
         saved_revision: current.into(),
         recordings,
         recording_fingerprint: crate::playback::metadata_fingerprint(&stored.recordings)?,
-        motion_test_fingerprint: motion_tests.clone(),
-        motion_tests,
+        requirements_fingerprint: requirements.clone(),
+        requirements,
     })
 }
 

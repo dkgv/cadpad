@@ -323,17 +323,17 @@ pub fn relink(
     let mut relinks: Vec<Relink> = Vec::new();
     let mut geometry_changed: Vec<String> = Vec::new();
     // Versions first: nothing below matters if the rules themselves changed.
-    let lib = super::library::library_version();
-    if approved.library_version != lib {
+    for drift in super::footprint::drift(
+        &approved.library_version,
+        approved.library_footprint.as_ref(),
+        fresh.and_then(|m| m.library_footprint.as_ref()),
+    ) {
         push(
             &mut changes,
             ChangeKind::LibraryVersion,
             Effect::NeedsReview,
-            "library",
-            format!(
-                "the rule library changed from {} to {lib}",
-                approved.library_version
-            ),
+            &drift.at,
+            drift.message,
         );
     }
     if approved.settings_hash != settings.content_hash() {
@@ -1024,5 +1024,69 @@ mod tests {
                 && change.at == key
                 && change.effect == Effect::NeedsReview
         }));
+    }
+
+    fn library_changes(approved: serde_json::Value) -> Vec<Change> {
+        let mut base = json!({
+            "requirement_hash": "r", "settings_hash": ProjectSettings::default().content_hash(),
+            "subjects": [], "chips": [], "sets": {}, "parts": {}, "others": {},
+            "features": {}, "params": {}, "states": {}
+        });
+        base.as_object_mut()
+            .unwrap()
+            .extend(approved.as_object().unwrap().clone());
+        let report = relink(
+            &manifest(base),
+            None,
+            &BuildIndex::default(),
+            &ProjectSettings::default(),
+        );
+        report
+            .changes
+            .into_iter()
+            .filter(|c| c.kind == ChangeKind::LibraryVersion)
+            .collect()
+    }
+
+    #[test]
+    fn other_library_version_with_unchanged_footprint_is_not_a_change() {
+        let digest = super::super::footprint::build(
+            &serde_json::from_value(json!({
+                "ir_version": 1, "id": "r", "name": "r", "text": "t",
+                "claims": [{"id": "c", "rule": "no_overlap"}]
+            }))
+            .unwrap(),
+            &[],
+        );
+        let changes = library_changes(json!({
+            "library_version": "some-other-version", "library_footprint": digest
+        }));
+        assert!(changes.is_empty(), "{changes:?}");
+    }
+
+    #[test]
+    fn changed_footprint_item_is_listed_once_in_words() {
+        let changes = library_changes(json!({
+            "library_version": "v",
+            "library_footprint": {"rule:no_overlap": "stale-digest"}
+        }));
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(changes[0].effect, Effect::NeedsReview);
+        assert_eq!(
+            changes[0].message,
+            "the definition of the no_overlap rule changed since approval"
+        );
+    }
+
+    #[test]
+    fn legacy_versions_are_additive_or_unknown() {
+        let head = "4dcfaf851485a08309fa506b8e408481a055c78f6532ef47d99991e1417528b8";
+        assert!(library_changes(json!({"library_version": head})).is_empty());
+        let changes = library_changes(json!({"library_version": "unknown"}));
+        assert_eq!(changes.len(), 1);
+        assert_eq!(
+            changes[0].message,
+            "Cadpad's rule definitions changed since this was approved"
+        );
     }
 }

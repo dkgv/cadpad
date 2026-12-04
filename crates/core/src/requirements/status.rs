@@ -13,6 +13,9 @@ pub enum RequirementStatus {
     NeedsReview,
     /// The subject fails to build or a binding can't resolve.
     Error,
+    /// A placement the requirement depends on is missing or dormant (its
+    /// file is gone): the models are no longer placed together.
+    NeedsPlacement,
     /// Queued or running; any previous result is shown as "previous".
     Pending,
     /// A check hit its per-pair time limit: nothing is claimed for it, and the
@@ -25,10 +28,11 @@ pub enum RequirementStatus {
 }
 
 impl RequirementStatus {
-    pub const ALL: [RequirementStatus; 8] = [
+    pub const ALL: [RequirementStatus; 9] = [
         RequirementStatus::Draft,
         RequirementStatus::NeedsReview,
         RequirementStatus::Error,
+        RequirementStatus::NeedsPlacement,
         RequirementStatus::Pending,
         RequirementStatus::Inconclusive,
         RequirementStatus::NotMet,
@@ -60,6 +64,7 @@ mod tests {
                 "draft",
                 "needs_review",
                 "error",
+                "needs_placement",
                 "pending",
                 "inconclusive",
                 "not_met",

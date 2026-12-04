@@ -763,12 +763,23 @@ mod tests {
 
     #[test]
     fn settled_signatures_ignore_last_bit_noise() {
-        let a = sig(178125.70468577623, 130413.06415102373, FaceHistogram::default());
-        let b = sig(178125.70468577621, 130413.06415102372, FaceHistogram::default());
+        let a = sig(
+            178125.70468577623,
+            130413.06415102373,
+            FaceHistogram::default(),
+        );
+        let b = sig(
+            178125.70468577621,
+            130413.06415102372,
+            FaceHistogram::default(),
+        );
         assert_ne!(a, b);
         assert_eq!(a.settled(), b.settled());
         assert_eq!(a.settled().area_mm2, Some(130413.064));
-        assert_ne!(sig(1.0, 2.0, FaceHistogram::default()).settled(), sig(1.0, 2.001, FaceHistogram::default()).settled());
+        assert_ne!(
+            sig(1.0, 2.0, FaceHistogram::default()).settled(),
+            sig(1.0, 2.001, FaceHistogram::default()).settled()
+        );
     }
 
     fn sig(volume: f64, area: f64, faces: FaceHistogram) -> ShapeSignature {

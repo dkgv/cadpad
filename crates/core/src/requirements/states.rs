@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 pub enum StateValue {
     Simulate {
         model: super::ir::ModelRef,
-        simulation: crate::motion_tests::SimulationState,
+        simulation: crate::requirements::simulation::SimulationState,
         sample_index: usize,
         when: When,
     },
@@ -261,19 +261,19 @@ mod tests {
                 entry: "assembly".into(),
                 builder: "cad".into(),
             },
-            simulation: crate::motion_tests::SimulationState {
+            simulation: crate::requirements::simulation::SimulationState {
                 initial_coordinates: BTreeMap::new(),
                 simulation: crate::dynamics::Definition {
                     gravity_m_s2: [0.0, 0.0, 0.0],
                     bodies: BTreeMap::new(),
                 },
                 actions: vec![
-                    crate::motion_tests::Action {
+                    crate::requirements::simulation::Action {
                         ticks: 2,
                         motors: vec![],
                         loads: BTreeMap::new(),
                     },
-                    crate::motion_tests::Action {
+                    crate::requirements::simulation::Action {
                         ticks: 1,
                         motors: vec![],
                         loads: BTreeMap::new(),

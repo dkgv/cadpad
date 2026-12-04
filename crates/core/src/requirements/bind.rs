@@ -1022,6 +1022,7 @@ mod tests {
                     built: None,
                 },
             ],
+            ..Default::default()
         }
     }
 

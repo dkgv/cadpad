@@ -26,17 +26,27 @@
 //! is how far the patterns miss. Slots naturally give play along their
 //! length. Same input, same answer: candidates are visited in sorted order and
 //! ties keep the first.
-use serde::Deserialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 /// One mounting opening in its face's 2D frame (mm).
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Opening {
-    Circle { c: [f64; 2], r: f64 },
+    Circle {
+        c: [f64; 2],
+        r: f64,
+    },
     /// Stadium: the centre segment `p`–`q` swept by radius `r`.
-    Slot { p: [f64; 2], q: [f64; 2], r: f64 },
+    Slot {
+        p: [f64; 2],
+        q: [f64; 2],
+        r: f64,
+    },
     /// Arbitrary closed 2D opening polygon (counter-clockwise or clockwise).
-    Polygon { pts: Vec<[f64; 2]> },
+    Polygon {
+        pts: Vec<[f64; 2]>,
+    },
 }
 
 /// Axis-aligned bounding box in a part's own 3D coordinates (mm).
@@ -161,18 +171,175 @@ impl MountFit {
                 .unwrap_or_else(|| format!("face {}", i + 1))
         };
         let suffix = if self.interferes {
-            " (parts interfere)"
+            "; the parts also run into each other in this position"
         } else {
             ""
         };
+        let bolts = format!(
+            "{} {}",
+            self.bolts,
+            if self.bolts == 1 { "bolt" } else { "bolts" }
+        );
+        let fit = if self.margin < 0.0 {
+            format!(
+                "the holes do not line up: the worst bolt misses by {:.2} mm",
+                -self.margin
+            )
+        } else {
+            format!("every bolt passes with at least {:.2} mm of play", self.margin)
+        };
         format!(
-            "{} seated on {}, {} {}, worst bolt clearance {:.3} mm{suffix}",
+            "Best fit: {} seated on {} with {bolts}; {fit}{suffix}.",
             name(b, self.face_b),
             name(a, self.face_a),
-            self.bolts,
-            if self.bolts == 1 { "bolt" } else { "bolts" },
-            self.margin
         )
+    }
+}
+
+/// How the best seat looks in 3D, for showing it: everything in A's model
+/// coordinates.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MountSeat {
+    /// B's model coordinates into A's: row-major rotation, then translation.
+    pub rotation: [[f64; 3]; 3],
+    pub translation: [f64; 3],
+    /// Outward normal of A's seated face (the bolt axis).
+    pub normal: [f64; 3],
+    pub face_a: String,
+    pub face_b: String,
+    /// Opening outlines on the seated faces.
+    pub holes_a: Vec<Vec<[f64; 3]>>,
+    pub holes_b: Vec<Vec<[f64; 3]>>,
+    /// One bolt per opening of the smaller pattern, at its best position.
+    pub bolts: Vec<MountBolt>,
+    /// Bolt diameter (mm); 0 when the requirement names no size.
+    pub bolt_diameter: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MountBolt {
+    /// Centre on the seated face.
+    pub at: [f64; 3],
+    /// Clearance of this bolt (mm); negative when it misses.
+    pub clearance: f64,
+}
+
+/// Outline of an opening in its face's 2D frame.
+fn outline(shape: &Shape) -> Vec<[f64; 2]> {
+    match shape {
+        Shape::Polygon(pts) => pts.clone(),
+        Shape::Capsule(k) => {
+            let d = sub(k.q, k.p);
+            let base = if norm(d) > 1e-9 { d[1].atan2(d[0]) } else { 0.0 };
+            let half = 16;
+            let mut out = Vec::with_capacity(2 * half + 2);
+            for (centre, start) in [(k.q, base - std::f64::consts::FRAC_PI_2), (k.p, base + std::f64::consts::FRAC_PI_2)] {
+                for i in 0..=half {
+                    let t = start + std::f64::consts::PI * i as f64 / half as f64;
+                    out.push([centre[0] + k.r * t.cos(), centre[1] + k.r * t.sin()]);
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Where a bolt through both openings has the most room.
+fn bolt_spot(a: &Shape, b: &Shape) -> [f64; 2] {
+    let eval = |x: [f64; 2]| a.signed_distance(x).min(b.signed_distance(x));
+    let (ca, cb) = (a.centre(), b.centre());
+    let mut best_x = [(ca[0] + cb[0]) * 0.5, (ca[1] + cb[1]) * 0.5];
+    let mut best = eval(best_x);
+    for cand in [ca, cb] {
+        let v = eval(cand);
+        if v > best {
+            best = v;
+            best_x = cand;
+        }
+    }
+    let mut step = a.scale().max(b.scale()).max(0.5) * 0.5;
+    while step >= 1e-4 {
+        let mut improved = false;
+        for dir in [[step, 0.0], [-step, 0.0], [0.0, step], [0.0, -step]] {
+            let cand = [best_x[0] + dir[0], best_x[1] + dir[1]];
+            let v = eval(cand);
+            if v > best + 1e-12 {
+                best = v;
+                best_x = cand;
+                improved = true;
+            }
+        }
+        if !improved {
+            step *= 0.5;
+        }
+    }
+    best_x
+}
+
+impl MountFit {
+    /// The seat in 3D: B's placement on A, both opening patterns and every bolt.
+    pub fn seat(&self, a: &MountFeatures, b: &MountFeatures, bolt_diameter: f64) -> MountSeat {
+        let (fa, fb) = (&a.faces[self.face_a], &b.faces[self.face_b]);
+        let pose = Pose {
+            angle: self.angle,
+            offset: self.offset,
+        };
+        let (ua, va, na) = face_frame(fa);
+        let (ub, vb, nb) = face_frame(fb);
+        let (s, c) = pose.angle.sin_cos();
+        // Where B's face axes land in A (the same map as the interference check).
+        let ub_in_a = add3(scale3(ua, c), scale3(va, s));
+        let vb_in_a = add3(scale3(ua, s), scale3(va, -c));
+        let nb_in_a = scale3(na, -1.0);
+        let origin_b_in_a = add3(
+            fa.origin,
+            add3(scale3(ua, pose.offset[0]), scale3(va, pose.offset[1])),
+        );
+        // R = [ub_in_a vb_in_a nb_in_a] * [ub vb nb]^T
+        let mut rotation = [[0.0; 3]; 3];
+        for (r, row) in rotation.iter_mut().enumerate() {
+            for (k, cell) in row.iter_mut().enumerate() {
+                *cell = ub_in_a[r] * ub[k] + vb_in_a[r] * vb[k] + nb_in_a[r] * nb[k];
+            }
+        }
+        let rotated_origin: [f64; 3] = std::array::from_fn(|r| dot3(rotation[r], fb.origin));
+        let translation = sub3(origin_b_in_a, rotated_origin);
+        let lift = |x: [f64; 2]| add3(fa.origin, add3(scale3(ua, x[0]), scale3(va, x[1])));
+        let ca: Vec<Shape> = fa.openings.iter().take(MAX_OPENINGS).map(Shape::of).collect();
+        let cb: Vec<Shape> = fb
+            .openings
+            .iter()
+            .take(MAX_OPENINGS)
+            .map(|o| pose.shape(&Shape::of(o)))
+            .collect();
+        let bolt = (bolt_diameter / 2.0).max(0.0);
+        let (smaller, other) = if cb.len() < ca.len() { (&cb, &ca) } else { (&ca, &cb) };
+        let fits: Vec<Vec<f64>> = smaller
+            .iter()
+            .map(|x| other.iter().map(|y| bolt_clearance(x, y, bolt)).collect())
+            .collect();
+        let bolts = match_threshold(&fits, other.len(), self.margin - 1e-9)
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .filter_map(|(j, row)| row.map(|i| (i, j)))
+            .map(|(i, j)| MountBolt {
+                at: lift(bolt_spot(&smaller[i], &other[j])),
+                clearance: fits[i][j],
+            })
+            .collect();
+        let name = |f: &MountFace, i: usize| f.label.clone().unwrap_or_else(|| format!("face {}", i + 1));
+        MountSeat {
+            rotation,
+            translation,
+            normal: na,
+            face_a: name(fa, self.face_a),
+            face_b: name(fb, self.face_b),
+            holes_a: ca.iter().map(|k| outline(k).into_iter().map(lift).collect()).collect(),
+            holes_b: cb.iter().map(|k| outline(k).into_iter().map(lift).collect()).collect(),
+            bolts,
+            bolt_diameter,
+        }
     }
 }
 
@@ -236,7 +403,9 @@ fn polygon_centre(pts: &[[f64; 2]]) -> [f64; 2] {
         [cx / (3.0 * area2), cy / (3.0 * area2)]
     } else {
         let n = pts.len() as f64;
-        let sum = pts.iter().fold([0.0, 0.0], |acc, p| [acc[0] + p[0], acc[1] + p[1]]);
+        let sum = pts
+            .iter()
+            .fold([0.0, 0.0], |acc, p| [acc[0] + p[0], acc[1] + p[1]]);
         [sum[0] / n, sum[1] / n]
     }
 }
@@ -265,11 +434,7 @@ fn polygon_signed_distance(x: [f64; 2], pts: &[[f64; 2]]) -> f64 {
     for i in 0..pts.len() {
         d = d.min(point_segment(x, pts[i], pts[(i + 1) % pts.len()]));
     }
-    if point_in_polygon(x, pts) {
-        d
-    } else {
-        -d
-    }
+    if point_in_polygon(x, pts) { d } else { -d }
 }
 
 /// Clearance of the best-placed bolt of radius `bolt` through both openings.
@@ -350,7 +515,9 @@ impl Pose {
     }
 }
 
-fn can_match_threshold(fits: &[Vec<f64>], m: usize, threshold: f64) -> bool {
+/// A matching of every row to a distinct column with value >= `threshold`:
+/// for each column, the row it takes.
+fn match_threshold(fits: &[Vec<f64>], m: usize, threshold: f64) -> Option<Vec<Option<usize>>> {
     fn dfs(
         i: usize,
         fits: &[Vec<f64>],
@@ -374,10 +541,14 @@ fn can_match_threshold(fits: &[Vec<f64>], m: usize, threshold: f64) -> bool {
     for i in 0..fits.len() {
         let mut seen = vec![false; m];
         if !dfs(i, fits, threshold, &mut seen, &mut match_r) {
-            return false;
+            return None;
         }
     }
-    true
+    Some(match_r)
+}
+
+fn can_match_threshold(fits: &[Vec<f64>], m: usize, threshold: f64) -> bool {
+    match_threshold(fits, m, threshold).is_some()
 }
 
 /// Worst bolt clearance of a pose: exact optimal bottleneck bipartite matching
@@ -549,8 +720,18 @@ pub const MAX_OPENINGS: usize = 48;
 const REFINED: usize = 6;
 
 fn solve_faces(a: &MountFace, b: &MountFace, bolt: f64) -> Option<(Pose, f64, usize)> {
-    let ca: Vec<Shape> = a.openings.iter().take(MAX_OPENINGS).map(Shape::of).collect();
-    let cb: Vec<Shape> = b.openings.iter().take(MAX_OPENINGS).map(Shape::of).collect();
+    let ca: Vec<Shape> = a
+        .openings
+        .iter()
+        .take(MAX_OPENINGS)
+        .map(Shape::of)
+        .collect();
+    let cb: Vec<Shape> = b
+        .openings
+        .iter()
+        .take(MAX_OPENINGS)
+        .map(Shape::of)
+        .collect();
     if ca.is_empty() || cb.is_empty() {
         return None;
     }
@@ -792,7 +973,8 @@ pub fn solve(a: &MountFeatures, b: &MountFeatures, bolt_diameter: f64) -> Option
             let better = best.as_ref().is_none_or(|cur| {
                 (!interferes && cur.interferes)
                     || (interferes == cur.interferes
-                        && (bolts > cur.bolts || (bolts == cur.bolts && margin > cur.margin + 1e-9)))
+                        && (bolts > cur.bolts
+                            || (bolts == cur.bolts && margin > cur.margin + 1e-9)))
             });
             if better {
                 best = Some(MountFit {
@@ -874,6 +1056,93 @@ mod tests {
         assert!((fit.margin - 0.5).abs() < 1e-4, "{fit:?}");
     }
 
+    fn rotated_pattern() -> (MountFeatures, MountFeatures) {
+        let a = face(vec![
+            hole(0.0, 0.0, 4.5),
+            hole(40.0, 0.0, 4.5),
+            hole(40.0, 30.0, 4.5),
+            hole(0.0, 30.0, 4.5),
+        ]);
+        let (s, c) = 0.5_f64.sin_cos();
+        let place = |x: f64, y: f64| {
+            let (x, y) = (c * x - s * y + 100.0, s * x + c * y - 20.0);
+            hole(x, -y, 4.5)
+        };
+        let b = face(vec![
+            place(0.0, 30.0),
+            place(40.0, 0.0),
+            place(0.0, 0.0),
+            place(40.0, 30.0),
+        ]);
+        (a, b)
+    }
+
+    fn centres(f: &MountFeatures) -> Vec<[f64; 2]> {
+        f.faces[0]
+            .openings
+            .iter()
+            .map(|o| match o {
+                Opening::Circle { c, .. } => *c,
+                _ => panic!("circles only"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn seat_maps_b_holes_onto_a_holes() {
+        let (a, b) = rotated_pattern();
+        let fit = solve(&a, &b, 8.0).unwrap();
+        let seat = fit.seat(&a, &b, 8.0);
+        assert_eq!(seat.bolts.len(), 4);
+        for bolt in &seat.bolts {
+            assert!(bolt.clearance >= fit.margin - 1e-6, "{bolt:?} {fit:?}");
+        }
+        let min = seat.bolts.iter().map(|b| b.clearance).fold(f64::INFINITY, f64::min);
+        assert!((min - fit.margin).abs() < 1e-6, "{min} vs {}", fit.margin);
+
+        let r = seat.rotation;
+        for i in 0..3 {
+            for j in 0..3 {
+                let d = dot3(r[i], r[j]);
+                let want = if i == j { 1.0 } else { 0.0 };
+                assert!((d - want).abs() < 1e-9, "rows {i},{j}: {d}");
+            }
+        }
+        let det = dot3(r[0], cross3(r[1], r[2]));
+        assert!((det - 1.0).abs() < 1e-9, "det {det}");
+
+        let (ua, va, _) = face_frame(&a.faces[0]);
+        let (ub, vb, _) = face_frame(&b.faces[0]);
+        let a_pts: Vec<[f64; 3]> = centres(&a)
+            .iter()
+            .map(|x| add3(scale3(ua, x[0]), scale3(va, x[1])))
+            .collect();
+        for x in centres(&b) {
+            let p = add3(scale3(ub, x[0]), scale3(vb, x[1]));
+            let q: [f64; 3] = std::array::from_fn(|i| dot3(r[i], p) + seat.translation[i]);
+            let nearest = a_pts
+                .iter()
+                .map(|t| norm3(sub3(*t, q)))
+                .fold(f64::INFINITY, f64::min);
+            assert!(nearest < 0.05, "B hole {x:?} -> {q:?} misses by {nearest}");
+            assert!(q[2].abs() < 0.05, "off A's face plane: {q:?}");
+        }
+    }
+
+    #[test]
+    fn seat_outlines_lie_on_a_face_plane() {
+        let (a, b) = rotated_pattern();
+        let fit = solve(&a, &b, 8.0).unwrap();
+        let seat = fit.seat(&a, &b, 8.0);
+        assert!(!seat.holes_a.is_empty() && !seat.holes_b.is_empty());
+        for outline in seat.holes_a.iter().chain(seat.holes_b.iter()) {
+            assert!(!outline.is_empty());
+            for p in outline {
+                assert!(dot3(*p, seat.normal).abs() < 1e-9, "{p:?}");
+            }
+        }
+    }
+
     #[test]
     fn slots_absorb_spacing_and_misses_are_negative() {
         let a = face(vec![hole(0.0, 0.0, 4.5), hole(50.0, 0.0, 4.5)]);
@@ -905,8 +1174,8 @@ mod tests {
     fn mounts_runs_across_models_end_to_end() {
         use crate::requirements::snapshot::*;
         use crate::requirements::{
-            ChunkOptions, FakeExecutor, ProjectSettings, Requirement, RequirementStatus,
-            compile, evaluate, run_plan,
+            ChunkOptions, FakeExecutor, ProjectSettings, Requirement, RequirementStatus, compile,
+            evaluate, run_plan,
         };
         use serde_json::json;
         let model = |entry: &str, builder: &str, part: &str| ModelSnapshot {
@@ -932,8 +1201,10 @@ mod tests {
                 model("mount.py", "frame", "frame"),
                 model("cad/beam.stl", "$file", "beam.stl"),
             ],
+            ..Default::default()
         };
-        let text = "@[Frame](mount.py#frame) attaches to @[beam.stl](cad/beam.stl#$file) with M8 bolts.";
+        let text =
+            "@[Frame](mount.py#frame) attaches to @[beam.stl](cad/beam.stl#$file) with M8 bolts.";
         let req: Requirement = serde_json::from_value(json!({
             "ir_version": 1, "id": "attach", "name": "Frame attaches to beam", "text": text,
             "claims": [{"id": "c1", "rule": "mounts", "span": [0, text.chars().count()], "args": {
@@ -950,33 +1221,53 @@ mod tests {
         let manifest = compiled.manifest.as_ref().unwrap();
         assert_eq!(plan.claims[0].primitive, "mount_fit");
         let printed = compiled.print.as_ref().unwrap().render();
-        assert!(printed.contains("beam.stl mounts on frame with M8 bolts"), "{printed}");
+        assert!(
+            printed.contains("beam.stl mounts on frame with M8 bolts"),
+            "{printed}"
+        );
         assert_eq!(manifest.subjects.len(), 2, "both models are subjects");
 
         let face = |openings: serde_json::Value| json!({"faces": [{"label": "top", "normal": [0, 0, 1], "openings": openings}]});
         let mut exec = FakeExecutor::new(move |_, m| {
             assert_eq!(m["primitive"], "mount_features");
             let features = if m["a"][0] == "frame" {
-                face(json!([{"kind": "circle", "c": [0, 0], "r": 4.5}, {"kind": "circle", "c": [50, 0], "r": 4.5}]))
+                face(
+                    json!([{"kind": "circle", "c": [0, 0], "r": 4.5}, {"kind": "circle", "c": [50, 0], "r": 4.5}]),
+                )
             } else {
                 // Slots, in the STL's own frame, 300 mm away and rotated 90°.
-                face(json!([{"kind": "slot", "p": [300, -10], "q": [300, 10], "r": 4.5},
-                            {"kind": "slot", "p": [300, 35], "q": [300, 55], "r": 4.5}]))
+                face(
+                    json!([{"kind": "slot", "p": [300, -10], "q": [300, 10], "r": 4.5},
+                            {"kind": "slot", "p": [300, 35], "q": [300, 55], "r": 4.5}]),
+                )
             };
             json!({"status": "ok", "value": 2.0, "features": features})
         });
         let raw = run_plan(plan, manifest, &mut exec, &ChunkOptions::default()).unwrap();
         assert_eq!(exec.requests.len(), 2, "one request per model");
         let result = evaluate(plan, manifest, &raw, &settings, "attach", 0);
-        assert_eq!(result.body.status, RequirementStatus::Met, "{:?}", result.body);
+        assert_eq!(
+            result.body.status,
+            RequirementStatus::Met,
+            "{:?}",
+            result.body
+        );
         let worst = result.body.primitives[0].worst.as_ref().unwrap();
         assert!((worst.value.unwrap().value - 0.5).abs() < 1e-3, "{worst:?}");
     }
 
     #[test]
     fn deterministic() {
-        let a = face(vec![hole(0.0, 0.0, 4.5), hole(20.0, 0.0, 4.5), hole(0.0, 20.0, 4.5)]);
-        let b = face(vec![hole(5.0, 5.0, 4.5), hole(25.0, 5.0, 4.5), hole(5.0, -15.0, 4.5)]);
+        let a = face(vec![
+            hole(0.0, 0.0, 4.5),
+            hole(20.0, 0.0, 4.5),
+            hole(0.0, 20.0, 4.5),
+        ]);
+        let b = face(vec![
+            hole(5.0, 5.0, 4.5),
+            hole(25.0, 5.0, 4.5),
+            hole(5.0, -15.0, 4.5),
+        ]);
         let x = solve(&a, &b, 8.0).unwrap();
         let y = solve(&a, &b, 8.0).unwrap();
         assert_eq!(x, y);
@@ -1007,7 +1298,10 @@ mod tests {
             Shape::of(&hole(0.0, 0.0, 4.8)),
             Shape::of(&hole(0.6, 0.0, 4.5)),
         ];
-        let id = Pose { angle: 0.0, offset: [0.0, 0.0] };
+        let id = Pose {
+            angle: 0.0,
+            offset: [0.0, 0.0],
+        };
         // With greedy: (a0, b0) = 0.8, then (a1, b1) = -1.55; optimal: (a0, b1) = 0.2? wait:
         // a0 at 0 (r=4.8), a1 at 0.6 (r=4.5)
         // b0 at 0 (r=4.8), b1 at 0.6 (r=4.5):
@@ -1066,8 +1360,14 @@ mod tests {
                 },
             ],
             boxes: vec![
-                PartBox { min: [-10.0, -10.0, 0.0], max: [30.0, 10.0, 5.0] },
-                PartBox { min: [20.0, -10.0, 5.0], max: [30.0, 10.0, 40.0] },
+                PartBox {
+                    min: [-10.0, -10.0, 0.0],
+                    max: [30.0, 10.0, 5.0],
+                },
+                PartBox {
+                    min: [20.0, -10.0, 5.0],
+                    max: [30.0, 10.0, 40.0],
+                },
             ],
         };
         // Beam B: 50 mm long along x, 10 mm thick along z.
@@ -1079,10 +1379,16 @@ mod tests {
                 label: Some("beam top".into()),
                 openings: vec![hole(0.0, 0.0, 4.5), hole(10.0, 0.0, 4.5)],
             }],
-            boxes: vec![PartBox { min: [-10.0, -5.0, 0.0], max: [40.0, 5.0, 10.0] }],
+            boxes: vec![PartBox {
+                min: [-10.0, -5.0, 0.0],
+                max: [40.0, 5.0, 10.0],
+            }],
         };
         let fit = solve(&a, &b, 8.0).unwrap();
-        assert_eq!(fit.face_a, 1, "should pick flange bottom (clear), not flange top (collides with wall): {fit:?}");
+        assert_eq!(
+            fit.face_a, 1,
+            "should pick flange bottom (clear), not flange top (collides with wall): {fit:?}"
+        );
         assert!(!fit.interferes);
     }
 }

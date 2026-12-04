@@ -213,17 +213,26 @@ impl Ctx<'_> {
     }
 
     fn part(&self, p: &super::ir::PartRef) -> String {
+        let name = self.part_name(p);
+        match &p.instance {
+            Some(instance) => format!("{name} ({instance})"),
+            None => name,
+        }
+    }
+
+    fn part_name(&self, p: &super::ir::PartRef) -> String {
         let generic = |name: &str| name == "model" || name.starts_with("model/");
         match &p.part {
-            PartName::Name(n) if generic(n) => {
-                self.chip_label(&p.model, Some(n)).unwrap_or_else(|| n.clone())
-            }
+            PartName::Name(n) if generic(n) => self
+                .chip_label(&p.model, Some(n))
+                .unwrap_or_else(|| n.clone()),
             PartName::Name(n) => n.clone(),
             PartName::Glob(g) => match self.b.parts.get(&part_ref_key(p)) {
                 Some(m) if g == "*" && m.len() == 1 => {
                     let name = &m[0].name;
                     if generic(name) {
-                        self.chip_label(&p.model, Some(name)).unwrap_or_else(|| name.clone())
+                        self.chip_label(&p.model, Some(name))
+                            .unwrap_or_else(|| name.clone())
                     } else {
                         name.clone()
                     }
@@ -528,10 +537,29 @@ fn claim_sentence(cx: &Ctx, claim: &Claim) -> String {
             .unwrap_or_else(|| "as built".into());
         return format!("{what} is {cmp}, {at}");
     }
-    match lib.rule(&claim.rule) {
+    let sentence = match lib.rule(&claim.rule) {
         Some(rule) => fill(rule.template, &val),
         None => String::new(),
+    };
+    if claim.pins.is_empty() || sentence.is_empty() {
+        return sentence;
     }
+    let pinned: Vec<String> = claim
+        .pins
+        .iter()
+        .map(|pin| {
+            let (what, value, unit) = match pin {
+                super::ir::Pin::Slide { mm, .. } => ("slide", *mm, "mm"),
+                super::ir::Pin::Helix { advance_mm, .. } => ("helix advance", *advance_mm, "mm"),
+                super::ir::Pin::Spin { degrees, .. } => ("spin", *degrees, "deg"),
+            };
+            match pin.instance() {
+                Some(i) => format!("{what} of {i} {value} {unit}"),
+                None => format!("{what} {value} {unit}"),
+            }
+        })
+        .collect();
+    format!("{sentence}, pinned at {}", pinned.join(" and "))
 }
 
 fn set_line(cx: &Ctx, name: &str, set: &super::ir::SetDef) -> PrintLine {
@@ -765,7 +793,10 @@ pub fn print_requirement(
     let mut details = Vec::new();
     if let Some(p) = plan {
         let jobs = p.job_count();
-        details.push(format!("{jobs} {}", if jobs == 1 { "check" } else { "checks" }));
+        details.push(format!(
+            "{jobs} {}",
+            if jobs == 1 { "check" } else { "checks" }
+        ));
     }
     let lib = library();
     let uses_eps = req.claims.iter().any(|c| {

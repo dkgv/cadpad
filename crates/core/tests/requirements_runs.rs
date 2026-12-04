@@ -130,7 +130,8 @@ impl Project {
     }
 
     async fn call(&self, expected: Option<&str>, command: Value) -> cadpad_core::Result<Value> {
-        let (tool, args) = crate::requirement_tools::requirement_tool(&self.workspace, expected, command);
+        let (tool, args) =
+            crate::requirement_tools::requirement_tool(&self.workspace, expected, command);
         self.core.dispatch(&agent(), tool, args).await
     }
 
@@ -307,7 +308,7 @@ async fn r1_turntable_rotates_freely() {
         )
         .await
         .unwrap();
-    assert!(!replay.view.temporary);
+    assert!(!replay.view.as_ref().unwrap().temporary);
     assert!(matches!(
         replay.mode,
         cadpad_core::requirements::replay::ReplayMode::Rigid
@@ -347,13 +348,14 @@ async fn e3_door_hits_the_frame_past_ninety_degrees() {
         .replay_requirement_state("user", &p.workspace, &id, primitive, 55)
         .await
         .unwrap();
-    assert!(shown.view.temporary);
+    let view = shown.view.clone().unwrap();
+    assert!(view.temporary);
     assert!(matches!(
         shown.mode,
         cadpad_core::requirements::replay::ReplayMode::Parameter
     ));
-    let preview = p.core.get_project(&shown.view.workspace).await.unwrap();
-    assert_eq!(preview["revision"], shown.view.revision);
+    let preview = p.core.get_project(&view.workspace).await.unwrap();
+    assert_eq!(preview["revision"], view.revision);
     assert_eq!(preview["model"]["parameters"]["door_angle"]["value"], 110.0);
     assert_eq!(
         p.core.workspace_summaries().await.as_array().unwrap().len(),
@@ -361,10 +363,10 @@ async fn e3_door_hits_the_frame_past_ninety_degrees() {
     );
     assert_eq!(entry(&p.list().await, &id)["last_result"], result);
     p.core
-        .close_requirement_replay(&shown.view.workspace)
+        .close_requirement_replay(&view.workspace)
         .await
         .unwrap();
-    assert!(!p.core.has_workspace(&shown.view.workspace).await);
+    assert!(!p.core.has_workspace(&view.workspace).await);
     assert_eq!(p.core.list_workspaces().await.len(), 2);
 }
 
@@ -1423,7 +1425,10 @@ async fn mounts_seats_a_mesh_on_a_model_through_matching_openings() {
     let value = worst["value"]["value"].as_f64().unwrap();
     assert!((value - 0.5).abs() < 0.05, "{value}");
     let reason = worst["reason"].as_str().expect("solver description");
-    assert!(reason.contains("seated on") && reason.contains("4 bolts"), "{reason}");
+    assert!(
+        reason.contains("seated on") && reason.contains("4 bolts"),
+        "{reason}"
+    );
 
     // M10 bolts do not pass 9 mm openings.
     let id = p.approve(&mount_ir("M10")).await;
@@ -1433,4 +1438,27 @@ async fn mounts_seats_a_mesh_on_a_model_through_matching_openings() {
         .as_f64()
         .unwrap();
     assert!((value + 0.5).abs() < 0.05, "{value}");
+
+    // The replay shows both models and the recorded seat: four bolts, each missing.
+    let primitive = &result["body"]["primitives"][0];
+    let shown = p
+        .core
+        .replay_requirement_state(
+            "user",
+            &p.workspace,
+            &id,
+            primitive["id"].as_str().unwrap(),
+            primitive["worst"]["state"].as_u64().unwrap() as usize,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        shown.mode,
+        cadpad_core::requirements::replay::ReplayMode::Mount
+    ));
+    let mount = shown.mount.expect("both models and the seat");
+    let bolts = mount.seat["bolts"].as_array().unwrap();
+    assert_eq!(bolts.len(), 4);
+    assert!(bolts.iter().all(|b| b["clearance"].as_f64().unwrap() < 0.0));
+    assert!(!mount.views[0].temporary && !mount.views[1].temporary);
 }

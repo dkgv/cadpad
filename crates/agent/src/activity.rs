@@ -20,7 +20,13 @@ pub fn describe(tool: &str, input: Option<&Value>) -> Described {
         | "save_requirement_draft"
         | "run_requirement"
         | "start_requirement_run"
-        | "cancel_requirement_run" => requirement(tool, input),
+        | "cancel_requirement_run"
+        | "list_placements"
+        | "suggest_placements"
+        | "place_model"
+        | "remove_placement"
+        | "describe_model_faces"
+        | "find_model_face" => requirement(tool, input),
         "read_source" => read_source(input),
         "update_source" => update_source(input),
         "inspect" => inspect(input),
@@ -36,6 +42,12 @@ fn requirement(tool: &str, input: Option<&Value>) -> Described {
         "compile_requirement" => "Compiling a requirement",
         "save_requirement_draft" => "Saving a requirement draft",
         "run_requirement" | "start_requirement_run" => "Running a requirement",
+        "list_placements" => "Reading placements",
+        "suggest_placements" => "Finding placements",
+        "place_model" => "Placing a model",
+        "remove_placement" => "Removing a placement",
+        "describe_model_faces" => "Reading a model's faces",
+        "find_model_face" => "Finding the selected face",
         _ => "Cancelling a requirement run",
     };
     let detail = match tool {
@@ -172,7 +184,10 @@ mod tests {
     #[test]
     fn malformed_requirement_input_keeps_the_label_without_detail() {
         let described = describe("save_requirement_draft", Some(&json!({})));
-        assert_eq!(described.label.as_deref(), Some("Saving a requirement draft"));
+        assert_eq!(
+            described.label.as_deref(),
+            Some("Saving a requirement draft")
+        );
         assert!(described.detail.is_none());
     }
 

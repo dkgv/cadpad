@@ -89,6 +89,10 @@ pub struct ClaimPlan {
     pub strict: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub axis: Option<AxisRef>,
+    /// Fixed values of free parameters this is judged at (placed claims;
+    /// part of the plan, so a changed pin changes its hash).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pins: Vec<super::ir::Pin>,
     pub state_count: usize,
     /// Canonical order: state, then pair.
     pub jobs: Vec<Job>,
@@ -102,6 +106,11 @@ pub struct Requires {
     pub parts: BTreeMap<String, String>,
     /// Subject model key to build fingerprint.
     pub models: BTreeMap<String, String>,
+    /// Placed instance id to the digest of its placement record, for every
+    /// instance the claims between placed STL files depend on (their whole
+    /// assemblies). A changed digest makes a stored result stale.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub placements: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -113,8 +122,23 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// Hash of what the plan means. The whole-library version (here and in
+    /// each claim origin) is provenance and left out, so an additive library
+    /// change does not change it; the manifest hash it carries covers the
+    /// library footprint, so a change the plan depends on does.
     pub fn content_hash(&self) -> String {
-        canonical_hash(self)
+        let mut v = serde_json::to_value(self).expect("serializes");
+        if let Some(o) = v.as_object_mut() {
+            o.remove("library_version");
+        }
+        if let Some(claims) = v["claims"].as_array_mut() {
+            for c in claims {
+                if let Some(o) = c["origin"].as_object_mut() {
+                    o.remove("library_version");
+                }
+            }
+        }
+        canonical_hash(&v)
     }
     pub fn job_count(&self) -> usize {
         self.claims.iter().map(|c| c.jobs.len()).sum()
@@ -253,9 +277,11 @@ pub fn plan(
         let pairs: Vec<(EntityArg, EntityArg)> = match p.pairing {
             Pairing::EachPair => {
                 let mut set = BTreeSet::new();
+                let placed = super::placed::is_placed_primitive(&p.primitive);
                 for x in &a {
                     for y in &b {
-                        if x != y {
+                        // Two instances of one STL file are one part key.
+                        if x != y || placed {
                             set.insert(if x < y {
                                 (x.clone(), y.clone())
                             } else {
@@ -327,6 +353,7 @@ pub fn plan(
             cmp: p.cmp.clone(),
             strict: p.strict,
             axis,
+            pins: p.pins.clone(),
             state_count: states.len(),
             jobs,
         });
@@ -337,6 +364,7 @@ pub fn plan(
     let mut requires = Requires {
         parts: BTreeMap::new(),
         models: BTreeMap::new(),
+        placements: BTreeMap::new(),
     };
     for links in manifest
         .parts

@@ -424,7 +424,6 @@
     },
     "Claim": {
       "additionalProperties": false,
-      "description": "One checkable statement: a library rule or primitive applied to arguments.",
       "properties": {
         "args": {
           "additionalProperties": {
@@ -442,6 +441,24 @@
             "string",
             "null"
           ]
+        },
+        "pins": {
+          "description": "Judge a cross-model claim at fixed values of some of the free\nparameters of the placed instances (see [`Pin`]); every parameter not\npinned is swept over its whole free range. Empty means all swept.",
+          "items": {
+            "$ref": "#/$defs/Pin"
+          },
+          "type": "array"
+        },
+        "placement": {
+          "$ref": "#/$defs/PlacementIntent",
+          "description": "For a claim between two separate model files: how the user said they\ngo together (`end_to_end` for \"their ends together, in a line\").\nNarrows the placements offered when they are not placed yet."
+        },
+        "placement_faces": {
+          "description": "For a claim between two separate model files: faces the placement\nmust use, at most one per file (the user's \"this face\", \"the face I\nselected\"). The engine mates them and still finds the rest.",
+          "items": {
+            "$ref": "#/$defs/FaceRef"
+          },
+          "type": "array"
         },
         "quantifier": {
           "$ref": "#/$defs/Quantifier"
@@ -633,6 +650,23 @@
         "vertex"
       ],
       "type": "string"
+    },
+    "FaceRef": {
+      "additionalProperties": false,
+      "description": "One face of a model file that a placement must use: the face the user\npointed at (\"this face sits on that one\", a face selected in the\nviewer). `face` is a face id from `describe_model_faces` or\n`find_model_face` (`plane_3`, `cylinder_0`), valid for the file's\ncurrent content.",
+      "properties": {
+        "face": {
+          "type": "string"
+        },
+        "model": {
+          "$ref": "#/$defs/ModelRef"
+        }
+      },
+      "required": [
+        "model",
+        "face"
+      ],
+      "type": "object"
     },
     "FeatureRef": {
       "description": "A feature (face/edge, or a set of them) of a published part:\n`@cabinet/door#hinge_hole`. Resolution order on each build: explicit name,\nthen history name, then exact geometric reference. Each resolves exactly or\nfails; there is no closest match.",
@@ -1015,6 +1049,13 @@
       "additionalProperties": false,
       "description": "A published part, or a glob of parts, of a model: `@cabinet/door`,\n`@cabinet/shelf_*`.",
       "properties": {
+        "instance": {
+          "description": "The placed instance (`inst_` + 12 hex, from `list_placements`) this\nreference means, for model files that are placed more than once. A\nmodel file with exactly one placed instance needs none; with several,\na reference without one is `E_INSTANCE_AMBIGUOUS`. Only an id: never\na name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "model": {
           "$ref": "#/$defs/ModelRef"
         },
@@ -1027,6 +1068,102 @@
         "part"
       ],
       "type": "object"
+    },
+    "Pin": {
+      "description": "One checkable statement: a library rule or primitive applied to arguments.\nA numeric position on the free motion of a placed instance, for a claim\nthat should be judged at that one position instead of over the whole free\nrange. It belongs to the requirement, never to the placement. Positions\nare measured from the reference pose of the placement's free motion (the\nsolver's mid-range pose, as reported by `suggest_placements`), in the unit\nof the field name.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Translation along a slide.",
+          "properties": {
+            "instance": {
+              "description": "The moving instance, when both sides of the claim can move.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "slide",
+              "type": "string"
+            },
+            "mm": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "kind",
+            "mm"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Axial advance along a helix (threads).",
+          "properties": {
+            "advance_mm": {
+              "format": "double",
+              "type": "number"
+            },
+            "instance": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "helix",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "advance_mm"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Turn about a spin axis.",
+          "properties": {
+            "degrees": {
+              "format": "double",
+              "type": "number"
+            },
+            "instance": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "spin",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "degrees"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PlacementIntent": {
+      "description": "How the user said two separate model files go together, when they said\nmore than that they touch. It narrows the candidate placements the\nengine proposes to the ones that fit the words; the engine still finds\nthem and the user still chooses between several.",
+      "oneOf": [
+        {
+          "const": "any",
+          "description": "Every placement the engine finds (the default).",
+          "type": "string"
+        },
+        {
+          "const": "end_to_end",
+          "description": "End to end, in line (\"their ends together\", \"butted end to end\",\n\"continues the beam\"): a flat end face of the moving part against a\nflat end face of the fixed one across their long axes, side faces\nflush so the two run on in one line.",
+          "type": "string"
+        }
+      ]
     },
     "Quantifier": {
       "description": "Quantifier over a state space. Clash and clearance rules default to\n`for_all` (result reports the worst state); `exists` reports a witness.",
@@ -1075,7 +1212,7 @@
     },
     "SimulationState": {
       "additionalProperties": false,
-      "description": "Reusable input portion of a motion test, embedded by requirement simulation\nstates. Keeps the legacy action and dynamics payloads byte-compatible.",
+      "description": "Inputs of a requirement simulation state: starting joint coordinates, the\ndynamics definition and the timed motor/load actions.",
       "properties": {
         "actions": {
           "items": {

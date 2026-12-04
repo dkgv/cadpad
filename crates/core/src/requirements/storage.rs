@@ -1,7 +1,7 @@
-//! Requirement entries in the project catalog (spec §2.1). They live beside
-//! the motion tests in the one per-project catalog (see
-//! [`crate::motion_tests::Saved`]), so they share its compare-and-swap
-//! fingerprint, size bound and Save/Open archive.
+//! Requirement entries in the project catalog (spec §2.1). They live in the
+//! one per-project catalog (see [`crate::requirements::catalog::Saved`]) with
+//! the project settings record, so they share its compare-and-swap
+//! fingerprint, size bound and Save/Open file.
 //!
 //! An entry holds the latest **draft** IR and, once the user approved it, the
 //! **approved** `{IR, manifest, plan, hashes}`. The manifest and plan are
@@ -21,7 +21,7 @@ use super::print::Print;
 use super::settings::ProjectSettings;
 use super::status::RequirementStatus;
 use super::tool::snapshot_for;
-use crate::motion_tests::{Catalog, Saved, fingerprint};
+use crate::requirements::catalog::{Catalog, Saved, fingerprint};
 use crate::{Core, Error, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -32,7 +32,7 @@ use serde_json::Value;
 pub const MAX_REQUIREMENTS: usize = 64;
 /// Largest serialized entry: IR, manifest, plan and print together.
 pub const MAX_ENTRY_BYTES: usize = 1024 * 1024;
-const USER: &str = "local-user";
+pub(crate) const USER: &str = "local-user";
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::domain("INVALID_REQUIREMENT", message)
@@ -102,8 +102,8 @@ pub struct Approved {
     /// The print the user reviewed.
     pub print: Print,
     pub hashes: StoredHashes,
-    /// Library version the plan was compiled with; a change marks the
-    /// requirement `needs_review`.
+    /// Library version the plan was compiled with (provenance). Whether a
+    /// library change matters is decided by the manifest's footprint.
     pub library_version: String,
     #[serde(default)]
     pub settings_hash: String,
@@ -197,7 +197,12 @@ impl RequirementEntry {
             return Some(RequirementStatus::Draft);
         };
         if self.approval() == Approval::EditedSinceApproval
-            || approved.library_version != super::library_version()
+            || !super::footprint::drift(
+                &approved.library_version,
+                approved.manifest.library_footprint.as_ref(),
+                None,
+            )
+            .is_empty()
             || settings_hash.is_some_and(|hash| approved.settings_hash != hash)
         {
             return Some(RequirementStatus::NeedsReview);
@@ -484,9 +489,6 @@ impl Core {
         validate_id(&id)?;
         match catalog.get_mut(&id) {
             Some(Saved::Requirement(entry)) => entry.set_draft(compiled),
-            Some(Saved::Test(_)) => {
-                return Err(invalid("ID belongs to a motion test, not a requirement"));
-            }
             Some(Saved::ProjectSettings(_)) => {
                 return Err(invalid("ID is reserved for project settings"));
             }
@@ -631,7 +633,7 @@ pub(crate) fn reply(owner: String, catalog: &Catalog) -> Result<CatalogReply> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::motion_tests::{encode, load};
+    use crate::requirements::catalog::{FILE, Stored, encode, load};
     use crate::requirements::WorkspaceSnapshot;
     use std::collections::BTreeMap;
 
@@ -690,18 +692,12 @@ mod tests {
     }
 
     #[test]
-    fn catalog_mixes_tests_and_requirements_and_imports_for_rerun() {
+    fn catalog_file_round_trips_and_imports_for_rerun() {
         let c = compiled();
         let id = c.requirement.id.clone();
         let mut entry = RequirementEntry::new_draft(&c);
         approve(&mut entry, &c);
         entry.last_result = Some(serde_json::json!({"status": "met"}));
-        let test: crate::motion_tests::SavedTest = serde_json::from_value(serde_json::json!({
-            "definition": {"name":"Slider","intent":"x","initial_coordinates":{"slide":0},
-              "simulation":{"gravity_m_s2":[0,0,0],"bodies":{"block":{"type":"dynamic","mass":{"type":"kilograms","mass_kg":1},"friction":0,"restitution":0}}},
-              "actions":[{"ticks":30,"motors":[],"loads":{}}],
-              "checks":[{"type":"displacement","body":"block","direction":[1,0,0],"minimum_mm":0.1}]},
-            "last_run": null})).unwrap();
         let mut catalog = BTreeMap::new();
         let custom_settings = ProjectSettings {
             max_states: 128,
@@ -713,30 +709,45 @@ mod tests {
                 project_settings: custom_settings.clone(),
             }),
         );
-        catalog.insert("t".to_owned(), Saved::Test(test));
         catalog.insert(id.clone(), Saved::Requirement(Box::new(entry)));
         let bytes = encode(&catalog).unwrap();
-        // The archive is the shared catalog file; load marks results for re-run.
-        let dir = tempfile::tempdir().unwrap();
         let digest = crate::portable::bytes_hash(&bytes);
-        std::fs::create_dir(dir.path().join("motion-tests")).unwrap();
-        std::fs::write(
-            dir.path().join(format!("motion-tests/{digest}.json")),
-            &bytes,
-        )
-        .unwrap();
-        let loaded = load(dir.path(), Some(&digest)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(FILE), &bytes).unwrap();
+        // Load marks results for re-run.
+        let loaded = load(dir.path(), Some(Stored::Current(&digest))).unwrap();
         assert_eq!(settings_in(&loaded), custom_settings);
-        assert!(loaded["t"].test().is_some());
         let entry = loaded[&id].requirement().unwrap();
         assert!(entry.rerun_required);
         assert!(entry.last_result.is_some());
         assert!(entry.approved.is_some());
         assert_eq!(infos(&loaded).len(), 1);
-        // Test entries still serialize without any requirement fields.
-        let value = serde_json::to_value(&catalog).unwrap();
-        assert!(value["t"].get("kind").is_none());
-        assert_eq!(value[&id]["kind"], "requirement");
+        assert_eq!(serde_json::to_value(&catalog).unwrap()[&id]["kind"], "requirement");
+        assert_eq!(
+            load(dir.path(), Some(Stored::Current(&"0".repeat(64))))
+                .unwrap_err()
+                .code(),
+            "INVALID_REQUIREMENT"
+        );
+    }
+
+    #[test]
+    fn older_projects_load_from_the_motion_tests_folder_without_retired_tests() {
+        let c = compiled();
+        let id = c.requirement.id.clone();
+        let mut value = serde_json::to_value(BTreeMap::from([(
+            id.clone(),
+            Saved::Requirement(Box::new(RequirementEntry::new_draft(&c))),
+        )]))
+        .unwrap();
+        value["t"] = serde_json::json!({"definition": {"name": "Slider"}, "last_run": null});
+        let bytes = serde_json::to_vec(&value).unwrap();
+        let digest = crate::portable::bytes_hash(&bytes);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("motion-tests")).unwrap();
+        std::fs::write(dir.path().join(format!("motion-tests/{digest}.json")), &bytes).unwrap();
+        let loaded = load(dir.path(), Some(Stored::Legacy(&digest))).unwrap();
+        assert_eq!(loaded.keys().collect::<Vec<_>>(), [&id]);
     }
 
     #[test]

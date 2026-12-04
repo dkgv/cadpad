@@ -3,7 +3,7 @@
 //! findings against the previous run, compute the status and store the result.
 //!
 //! Runs go through the same admission queue as motion tests
-//! ([`crate::motion_test_runs`]): one active run per project, two per actor,
+//! ([`crate::run_queue`]): one active run per project, two per actor,
 //! eight per application, cancellable, with a deadline (the sweep cap). A run
 //! that is cancelled, times out or fails to reach the workers stores nothing:
 //! the previous result stays. A run that cannot evaluate for a reason the
@@ -46,8 +46,9 @@ use super::worker_plan::{
     ChunkOptions, ChunkRequest, EvalError, JobOutcome, MeasStatus, PlanExecutor, RawChunk,
     RawResults, parse_chunk_response, run_plan,
 };
-use crate::motion_test_runs::{self as queue, Lease, State, Status};
-use crate::motion_tests::{Saved, SimulationState, fingerprint};
+use crate::run_queue::{self as queue, Lease, State, Status};
+use crate::requirements::catalog::{Saved, fingerprint};
+use crate::requirements::simulation::SimulationState;
 use crate::{Core, Error, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -134,7 +135,7 @@ impl From<Status> for RunInfo {
             id: s.id,
             workspace_id: s.workspace_id,
             revision: s.revision,
-            requirement_id: s.test_id,
+            requirement_id: s.requirement_id,
             actor: s.actor,
             state: s.state,
             error: s.error,
@@ -396,6 +397,11 @@ pub fn prepare(
     if build_failed || report.decision == Effect::NeedsReview {
         return out;
     }
+    // A placed instance that is dormant or needs review is the placement's
+    // to resolve, not something to evaluate against.
+    if !super::placed::resolve::problems_for(&approved.requirement, snap).is_empty() {
+        return out;
+    }
     let compiled = if report.relinks.is_empty() && !fresh.has_errors() {
         fresh
     } else {
@@ -547,6 +553,7 @@ fn sim_error(reason: String) -> JobOutcome {
         witness: None,
         reason: Some(reason),
         slow: Vec::new(),
+        scene: None,
     }
 }
 
@@ -646,7 +653,7 @@ fn fill_proxy_results(
         };
         let pairs = batch.contact_pairs.iter().cloned().collect::<Vec<_>>();
         let drivers = batch.drivers.iter().cloned().collect::<Vec<_>>();
-        match crate::motion_tests::simulate_requirement_state(
+        match crate::requirements::simulation::simulate_requirement_state(
             revision,
             &batch.simulation,
             &pairs,
@@ -824,6 +831,7 @@ fn fill_proxy_results(
                         witness: None,
                         reason: None,
                         slow: Vec::new(),
+                        scene: None,
                     },
                     Ok(_) => sim_error("simulation produced a nonfinite measurement".into()),
                     Err(error) => sim_error(error.to_string()),
@@ -878,14 +886,11 @@ fn now_ms() -> u64 {
 
 /// The `last_result` of a run (or of a run that could not evaluate): the
 /// evaluation if there is one, else the previous body shown as previous.
-pub fn assemble(
-    p: &Prepared,
-    eval: Option<&EvalResult>,
-    previous: Option<&Value>,
-) -> Value {
+pub fn assemble(p: &Prepared, eval: Option<&EvalResult>, previous: Option<&Value>) -> Value {
     let prev_body = previous_body(previous);
     let body: Option<&ResultBody> = eval.map(|e| &e.body).or(prev_body.as_ref());
     let plan_hash = p.run.as_ref().map(|r| r.plan.content_hash());
+    let placement = super::placed::resolve::problems_for(&p.approved.requirement, &p.snapshot);
     let mut report = compute_status(&StatusInputs {
         has_errors: false,
         approved: true,
@@ -896,6 +901,7 @@ pub fn assemble(
         relink: p.relink.as_ref(),
         current_plan_hash: plan_hash.as_deref(),
         result: body,
+        placement: (!placement.is_empty()).then_some(&placement),
     });
     // An evaluated result is for the plan that ran, whatever the hash says.
     if let Some(e) = eval
@@ -1158,6 +1164,7 @@ impl Core {
         let mut chunk = ChunkOptions::from_settings(&settings);
         chunk.workers = opts.workers;
         let views = prepared.views.clone();
+        let world = prepared.snapshot.placements.clone();
         let id = prepared.id.clone();
         let unsupported = prepared.approved.requirement.unsupported.len();
         let core = self.clone();
@@ -1195,6 +1202,7 @@ impl Core {
                     &simulation_revisions,
                     &cancel,
                 )?;
+                super::placed::eval::fill_placed_results(&run.plan, world.as_deref(), &mut raw);
                 Ok(raw)
             });
             (
@@ -1235,15 +1243,8 @@ impl Core {
         let (_owner, prepared, _) = self
             .prepare_requirement(actor, workspace, id, &cancel)
             .await?;
-        self.finish_requirement(
-            actor,
-            workspace,
-            prepared,
-            opts,
-            cancel,
-            lease,
-        )
-        .await
+        self.finish_requirement(actor, workspace, prepared, opts, cancel, lease)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]

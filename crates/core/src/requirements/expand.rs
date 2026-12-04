@@ -66,6 +66,10 @@ pub struct PrimitiveClaim {
     /// What this piece checks, when the rule emits several (`x`, `y`, `z`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Fixed values of free parameters this is judged at (placed claims
+    /// only; the rest is swept).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pins: Vec<super::ir::Pin>,
 }
 
 fn is_text(s: &Source) -> bool {
@@ -124,6 +128,7 @@ impl Emit<'_> {
             primitive: primitive.to_string(),
             args: args.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
             pairing: pairing.unwrap_or_else(|| pairing_of(def)),
+            pins: self.claim.pins.clone(),
             states,
             quantifier,
             cmp,
@@ -185,10 +190,52 @@ fn states_or_rest(claim: &Claim, name: &str) -> Vec<StateSpace> {
         .unwrap_or_else(|| vec![StateSpace::Rest {}])
 }
 
+/// Claims between parts of two placed STL files: measured on the meshes, in
+/// Rust, over the free motion of the placement (see `placed`). The overlap
+/// tolerance is a depth in millimetres, not the volume ε.
+fn expand_placed(e: &mut Emit) -> Result<(), Vec<Diagnostic>> {
+    let claim = e.claim;
+    let depth = Literal {
+        value: super::placed::eval::DEFAULT_OVERLAP_TOLERANCE_MM,
+        unit: Unit::Mm,
+        source: Source::Library,
+        note: Some("overlap depth tolerance for meshes (library default)".into()),
+    };
+    let [left, right] = super::placed::side_args(&claim.rule).expect("a placed claim has sides");
+    let sides = vec![
+        ("a", arg(claim, left).clone()),
+        ("b", arg(claim, right).clone()),
+    ];
+    e.push(
+        "placed_overlap",
+        sides.clone(),
+        None,
+        StateSpace::Rest {},
+        Comparator::Le { value: depth },
+        false,
+        None,
+    );
+    if let Some(Arg::Compare(c)) = claim.args.get("clearance") {
+        e.push(
+            "placed_clearance",
+            sides,
+            None,
+            StateSpace::Rest {},
+            c.clone(),
+            false,
+            Some("clearance".into()),
+        );
+    }
+    Ok(())
+}
+
 fn expand_rule(e: &mut Emit, at: &str) -> Result<(), Vec<Diagnostic>> {
     let claim = e.claim;
     let eps = e.eps();
     let le_eps = Comparator::Le { value: eps.clone() };
+    if super::placed::is_placed_claim(claim) {
+        return expand_placed(e);
+    }
     match claim.rule.as_str() {
         "no_overlap" => {
             for s in states_or_rest(claim, "at") {

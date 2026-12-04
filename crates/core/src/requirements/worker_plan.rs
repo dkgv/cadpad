@@ -460,6 +460,9 @@ pub fn build_requests(
         if super::library::library()
             .primitive(&claim.primitive)
             .is_some_and(|d| d.accuracy == super::library::Accuracy::Proxy)
+            // Claims between placed STL files are measured in Rust on the
+            // meshes (`placed::eval`), never sent to the worker.
+            || super::placed::is_placed_primitive(&claim.primitive)
         {
             continue;
         }
@@ -836,6 +839,8 @@ pub struct JobOutcome {
     pub reason: Option<String>,
     /// Inconclusive pairs named by the worker (sorted).
     pub slow: Vec<(String, Option<String>)>,
+    /// What the measurement looked like, for showing it (`mount_fit`: the seat).
+    pub scene: Option<Value>,
 }
 
 /// Everything a run measured, keyed by (claim index, job index).
@@ -913,6 +918,7 @@ pub fn collect_results(plan: &Plan, chunks: &[(&ChunkRequest, RawChunk)]) -> Raw
                         .filter(|i| i.status == MeasStatus::Inconclusive)
                         .map(|i| (i.a.clone(), i.b.clone()))
                         .collect(),
+                    scene: None,
                 },
                 _ => {
                     let msg = state_by_id
@@ -927,6 +933,7 @@ pub fn collect_results(plan: &Plan, chunks: &[(&ChunkRequest, RawChunk)]) -> Raw
                         witness: None,
                         reason: Some(msg),
                         slow: vec![],
+                        scene: None,
                     }
                 }
             };
@@ -947,7 +954,8 @@ pub fn collect_results(plan: &Plan, chunks: &[(&ChunkRequest, RawChunk)]) -> Raw
     }
     for ((ci, ji), mut sides) in mount_sides {
         sides.sort_by_key(|(side, _)| *side);
-        out.jobs.insert((ci, ji), mount_outcome(&plan.claims[ci], sides));
+        out.jobs
+            .insert((ci, ji), mount_outcome(&plan.claims[ci], sides));
     }
     out
 }
@@ -965,6 +973,7 @@ fn mount_outcome(
         witness: None,
         reason: Some(reason),
         slow: vec![],
+        scene: None,
     };
     let mut features: [Option<MountFeatures>; 2] = [None, None];
     for (side, answer) in sides {
@@ -1010,6 +1019,7 @@ fn mount_outcome(
             witness: None,
             reason: Some(fit.describe(&a, &b)),
             slow: vec![],
+            scene: serde_json::to_value(fit.seat(&a, &b, bolt)).ok(),
         },
         None => error("no pair of mounting faces could be seated".into()),
     }

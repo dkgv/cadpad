@@ -107,6 +107,9 @@ pub struct Worst {
     /// Solver summary when available (e.g. which faces `mount_fit` seated).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// What the measurement looked like, for replay (`mount_fit`: the seat).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -466,6 +469,7 @@ fn eval_primitive(
             margin: e.margin.map(|m| Quantity::new(m, unit)),
             allowance: e.allowance,
             reason: raw.jobs.get(&(ci, s.job)).and_then(|o| o.reason.clone()),
+            scene: raw.jobs.get(&(ci, s.job)).and_then(|o| o.scene.clone()),
         }
     };
 
@@ -687,9 +691,58 @@ fn eval_primitive(
                     worst_value: e.value.map(|v| quantity(v, unit)),
                     worst_margin: e.margin.map(|m| Quantity::new(m, unit)),
                     label: None,
+                    evidence: super::placed::is_placed_primitive(&claim.primitive)
+                        .then(|| {
+                            raw.jobs
+                                .get(&(ci, worst_job))
+                                .and_then(|o| o.reason.clone())
+                        })
+                        .flatten(),
+                    cannot_verify: false,
                 });
             }
         }
+    }
+
+    // A check that could not be judged is a finding of its own, never a pass.
+    for (ji, j) in claim.jobs.iter().enumerate() {
+        let Some(reason) = raw
+            .jobs
+            .get(&(ci, ji))
+            .filter(|_| evals[ji].status == CheckStatus::Error)
+            .and_then(|o| o.reason.as_deref())
+            .filter(|r| r.starts_with(super::placed::eval::CANNOT_VERIFY))
+        else {
+            continue;
+        };
+        let pair = pair_of(ji);
+        findings.push(Finding {
+            id: format!(
+                "{}|{}|{}|{}|cannot_verify",
+                claim.id,
+                pair.a.join(","),
+                pair.b.join(","),
+                label(j.state)
+            ),
+            claim: claim.id.clone(),
+            origin_claim: claim.origin.claim.clone(),
+            primitive: claim.primitive.clone(),
+            a: pair.a.clone(),
+            b: pair.b.clone(),
+            first_state: j.state,
+            last_state: j.state,
+            states: vec![FindingState {
+                index: j.state,
+                label: label(j.state),
+                state: states.get(j.state).cloned().unwrap_or_default(),
+            }],
+            state_count: claim.state_count,
+            worst_value: None,
+            worst_margin: None,
+            label: None,
+            evidence: Some(reason.to_string()),
+            cannot_verify: true,
+        });
     }
 
     let capped = |n: usize| n.min(MAX_LISTED);

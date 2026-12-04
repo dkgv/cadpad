@@ -1159,7 +1159,7 @@ impl Core {
                 recordings: Default::default(),
                 recording_imports: Default::default(),
                 // Requirements stay on the project; model views read them there.
-                motion_tests: Default::default(),
+                requirements: Default::default(),
                 geometry_cache: serde_json::Value::Null,
             };
             let (mut inputs, disk_fingerprint) = match disk {

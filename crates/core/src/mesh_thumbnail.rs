@@ -338,6 +338,182 @@ fn rasterize(triangle: &[V3; 3], value: u8, size: usize, depth: &mut [f64], shad
     }
 }
 
+/// One STL at a pose, for a picture of several parts placed together.
+pub struct PosedStl<'a> {
+    pub bytes: &'a [u8],
+    /// Unit quaternion `[x, y, z, w]`.
+    pub rotation: [f64; 4],
+    /// Millimetres; applied after the rotation.
+    pub translation: [f64; 3],
+    /// Drawn in the accent tint (the part being placed).
+    pub highlighted: bool,
+}
+
+/// `size × size` triples of (shade, alpha, highlight): like [`Thumbnail`] with
+/// a third byte, the share of the pixel's covered samples that belong to a
+/// highlighted part.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PosedThumbnail {
+    pub size: u32,
+    pub pixels: Vec<u8>,
+}
+
+fn rotate(q: [f64; 4], v: V3) -> V3 {
+    // v' = v + 2w(u x v) + 2 u x (u x v), u = (x, y, z)
+    let u = [q[0], q[1], q[2]];
+    let t = cross(u, v);
+    let t = [2.0 * t[0], 2.0 * t[1], 2.0 * t[2]];
+    let ut = cross(u, t);
+    [
+        v[0] + q[3] * t[0] + ut[0],
+        v[1] + q[3] * t[1] + ut[1],
+        v[2] + q[3] * t[2] + ut[2],
+    ]
+}
+
+/// Render STL files at their poses with the fixed isometric camera. Parts
+/// share one depth buffer, so they hide each other correctly.
+pub fn render_posed_stl_thumbnail(parts: &[PosedStl], size: u32) -> Result<PosedThumbnail> {
+    render_posed_checked(parts, size, &|| Ok(()))
+}
+
+pub(crate) fn render_posed_checked(
+    parts: &[PosedStl],
+    size: u32,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<PosedThumbnail> {
+    let per_part = (MAX_THUMBNAIL_TRIANGLES / parts.len().max(1)).max(1);
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    let mut triangles: Vec<([V3; 3], bool)> = Vec::new();
+    for part in parts {
+        let summary = portable::visit_stl(part.bytes, |_| check())?;
+        let stride = (summary.triangles as usize / per_part).max(1);
+        let mut world = [[0.0; 3]; 3];
+        let mut filled = 0;
+        let mut index = 0usize;
+        portable::visit_stl(part.bytes, |point| {
+            check()?;
+            let moved = rotate(part.rotation, point);
+            world[filled] = [
+                moved[0] + part.translation[0],
+                moved[1] + part.translation[1],
+                moved[2] + part.translation[2],
+            ];
+            filled += 1;
+            if filled == 3 {
+                filled = 0;
+                if index.is_multiple_of(stride) {
+                    for p in world {
+                        for axis in 0..3 {
+                            min[axis] = min[axis].min(p[axis]);
+                            max[axis] = max[axis].max(p[axis]);
+                        }
+                    }
+                    triangles.push((world, part.highlighted));
+                }
+                index += 1;
+            }
+            Ok(())
+        })?;
+    }
+    if triangles.is_empty() {
+        return Err(crate::Error::domain(
+            "INVALID_GEOMETRY",
+            "Mesh has no triangles",
+        ));
+    }
+    let size = size.clamp(8, MAX_THUMBNAIL_SIZE);
+    let camera = Camera::iso();
+    let mut low = [f64::INFINITY; 2];
+    let mut high = [f64::NEG_INFINITY; 2];
+    for corner in 0..8 {
+        let point = [
+            if corner & 1 == 0 { min[0] } else { max[0] },
+            if corner & 2 == 0 { min[1] } else { max[1] },
+            if corner & 4 == 0 { min[2] } else { max[2] },
+        ];
+        let projected = camera.project(point);
+        for axis in 0..2 {
+            low[axis] = low[axis].min(projected[axis]);
+            high[axis] = high[axis].max(projected[axis]);
+        }
+    }
+    let span = (high[0] - low[0]).max(high[1] - low[1]);
+    let render = size as usize * SUPERSAMPLE;
+    let margin = render as f64 * 0.06;
+    let scale = if span > 0.0 {
+        (render as f64 - margin * 2.0) / span
+    } else {
+        1.0
+    };
+    let center = [(low[0] + high[0]) / 2.0, (low[1] + high[1]) / 2.0];
+    let half = render as f64 / 2.0;
+    let to_screen = |point: V3| -> V3 {
+        let projected = camera.project(point);
+        [
+            half + (projected[0] - center[0]) * scale,
+            half - (projected[1] - center[1]) * scale,
+            projected[2],
+        ]
+    };
+    // One sample byte: 1..=127 a face of a plain part, 128..=255 of a
+    // highlighted one (so the rasterizer's depth test decides both).
+    let mut depth = vec![f64::NEG_INFINITY; render * render];
+    let mut shade = vec![0u8; render * render];
+    for (world, highlighted) in &triangles {
+        check()?;
+        let screen = [
+            to_screen(world[0]),
+            to_screen(world[1]),
+            to_screen(world[2]),
+        ];
+        let normal = normalize(cross(sub(world[1], world[0]), sub(world[2], world[0])));
+        let lit = dot(normal, camera.light).abs();
+        let level = (1.0 + 126.0 * lit).round().clamp(1.0, 127.0) as u8;
+        rasterize(
+            &screen,
+            level + if *highlighted { 127 } else { 0 },
+            render,
+            &mut depth,
+            &mut shade,
+        );
+    }
+    let size = size as usize;
+    let samples = (SUPERSAMPLE * SUPERSAMPLE) as u32;
+    let mut pixels = vec![0u8; size * size * 3];
+    for y in 0..size {
+        for x in 0..size {
+            let (mut sum, mut covered, mut marked) = (0u32, 0u32, 0u32);
+            for dy in 0..SUPERSAMPLE {
+                for dx in 0..SUPERSAMPLE {
+                    let value = shade[(y * SUPERSAMPLE + dy) * render + x * SUPERSAMPLE + dx];
+                    if value > 0 {
+                        let (level, highlighted) = if value > 127 {
+                            (value - 127, true)
+                        } else {
+                            (value, false)
+                        };
+                        sum += 70 + (level as u32 - 1) * 185 / 126;
+                        covered += 1;
+                        marked += highlighted as u32;
+                    }
+                }
+            }
+            if covered > 0 {
+                let at = (y * size + x) * 3;
+                pixels[at] = (sum / covered) as u8;
+                pixels[at + 1] = (covered * 255 / samples) as u8;
+                pixels[at + 2] = (marked * 255 / covered) as u8;
+            }
+        }
+    }
+    Ok(PosedThumbnail {
+        size: size as u32,
+        pixels,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,5 +574,93 @@ mod tests {
         assert!(render_stl_thumbnail(b"not a mesh", 32).is_err());
         let thumb = render_stl_thumbnail(&binary_stl(&cube()), 10_000).unwrap();
         assert_eq!(thumb.size, MAX_THUMBNAIL_SIZE);
+    }
+}
+
+#[cfg(test)]
+mod posed_tests {
+    use super::*;
+
+    fn cube_stl(side: f64) -> Vec<u8> {
+        let c = [
+            [0.0, 0.0, 0.0],
+            [side, 0.0, 0.0],
+            [side, side, 0.0],
+            [0.0, side, 0.0],
+            [0.0, 0.0, side],
+            [side, 0.0, side],
+            [side, side, side],
+            [0.0, side, side],
+        ];
+        let quads = [
+            [0, 3, 2, 1],
+            [4, 5, 6, 7],
+            [0, 1, 5, 4],
+            [2, 3, 7, 6],
+            [1, 2, 6, 5],
+            [3, 0, 4, 7],
+        ];
+        let mut tris = Vec::new();
+        for q in quads {
+            tris.push([c[q[0]], c[q[1]], c[q[2]]]);
+            tris.push([c[q[0]], c[q[2]], c[q[3]]]);
+        }
+        let mut bytes = vec![0u8; 80];
+        bytes.extend((tris.len() as u32).to_le_bytes());
+        for t in tris {
+            bytes.extend([0u8; 12]);
+            for p in t {
+                for v in p {
+                    bytes.extend((v as f32).to_le_bytes());
+                }
+            }
+            bytes.extend([0u8; 2]);
+        }
+        bytes
+    }
+
+    #[test]
+    fn rotation_and_translation_move_the_part() {
+        let r = std::f64::consts::FRAC_1_SQRT_2;
+        let q = [0.0, 0.0, r, r]; // 90 degrees about z
+        let p = rotate(q, [1.0, 0.0, 0.0]);
+        assert!((p[0]).abs() < 1e-12 && (p[1] - 1.0).abs() < 1e-12 && p[2].abs() < 1e-12);
+    }
+
+    #[test]
+    fn marks_the_highlighted_part_and_leaves_the_other_plain() {
+        let big = cube_stl(10.0);
+        let small = cube_stl(4.0);
+        let picture = render_posed_stl_thumbnail(
+            &[
+                PosedStl {
+                    bytes: &big,
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                    translation: [0.0; 3],
+                    highlighted: false,
+                },
+                PosedStl {
+                    bytes: &small,
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                    translation: [12.0, 0.0, 0.0],
+                    highlighted: true,
+                },
+            ],
+            48,
+        )
+        .unwrap();
+        assert_eq!(picture.pixels.len(), 48 * 48 * 3);
+        let marked = picture
+            .pixels
+            .chunks(3)
+            .filter(|p| p[1] > 200 && p[2] > 200)
+            .count();
+        let plain = picture
+            .pixels
+            .chunks(3)
+            .filter(|p| p[1] > 200 && p[2] < 50)
+            .count();
+        assert!(marked > 20, "highlighted pixels: {marked}");
+        assert!(plain > 20, "plain pixels: {plain}");
     }
 }

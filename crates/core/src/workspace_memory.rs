@@ -29,7 +29,7 @@ impl Catalog {
         let has_content = current.has_content
             || !stored.jobs.is_empty()
             || !stored.recordings.is_empty()
-            || !stored.motion_tests.is_empty();
+            || !stored.requirements.is_empty();
         let mut blobs = HashSet::new();
         for (_, summary) in stored
             .revisions
@@ -94,7 +94,7 @@ fn stub(stored: &StoredWorkspace) -> StoredWorkspace {
         job_snapshots: crate::snapshots::Snapshots::default(),
         recordings: BTreeMap::new(),
         recording_imports: BTreeMap::new(),
-        motion_tests: BTreeMap::new(),
+        requirements: BTreeMap::new(),
         geometry_cache: Value::Null,
     }
 }

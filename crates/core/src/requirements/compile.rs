@@ -98,7 +98,11 @@ pub fn compile(
         snap,
     );
     match plan(&out.requirement, &out.primitives, &out.bindings, &manifest) {
-        Ok(p) => {
+        Ok(mut p) => {
+            // Results of claims between placed STL files depend on the
+            // placement records: they are part of the plan.
+            p.requires.placements =
+                super::placed::resolve::dependency_digests(&out.requirement, snap);
             out.diagnostics
                 .extend(unused_allowances(&out.requirement, &p));
             out.print = Some(print_requirement(

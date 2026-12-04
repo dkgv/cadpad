@@ -106,6 +106,7 @@ fn synth(
         cmp,
         strict,
         axis: None,
+        pins: Vec::new(),
         state_count: n,
         jobs: (0..n)
             .map(|i| Job {
@@ -124,6 +125,7 @@ fn synth(
         requires: Requires {
             parts: BTreeMap::new(),
             models: BTreeMap::new(),
+            placements: BTreeMap::new(),
         },
         claims: vec![claim],
     };
@@ -138,6 +140,7 @@ fn outcome(status: MeasStatus, value: Option<f64>) -> JobOutcome {
         witness: Some(vec![DOOR.into(), FRAME.into()]),
         reason: (status == MeasStatus::Inconclusive).then(|| "pair_time_limit".to_string()),
         slow: vec![],
+        scene: None,
     }
 }
 
@@ -1174,7 +1177,13 @@ fn policy_row_needs_review_for_features_subjects_chips_and_versions() {
 
     // Library and settings versions.
     let mut d = drift();
+    // A different whole-library version alone is not a reason; a changed item is.
     d.approved.library_version = "old".into();
+    let r = d.against(&snap_of("E3", |_| {}));
+    assert_eq!(r.decision, Effect::Run, "{:?}", r.changes);
+    let footprint = d.approved.library_footprint.as_mut().unwrap();
+    let item = footprint.keys().next().unwrap().clone();
+    footprint.insert(item, "changed".into());
     let r = d.against(&snap_of("E3", |_| {}));
     assert_eq!(
         (r.decision, kinds(&r)),
@@ -1403,6 +1412,7 @@ fn gap_outcome(min: f64, max: f64) -> JobOutcome {
         witness: None,
         reason: None,
         slow: vec![],
+        scene: None,
     }
 }
 
@@ -1455,6 +1465,7 @@ fn feature_ref(name: &str) -> FeatureRef {
                 builder: "cabinet".into(),
             },
             part: PartName::Name("door".into()),
+            instance: None,
         },
         name: name.into(),
     }
@@ -1519,4 +1530,33 @@ fn feature_entities_and_axis_args_reach_the_worker_spec() {
         reqs[0].params["states"][0]["measurements"][0]["dirs"],
         json!(["x", [0.0, -1.0, 0.0], "z"])
     );
+}
+
+#[test]
+fn plan_hash_ignores_the_whole_library_version_but_not_the_footprint() {
+    let c = e3();
+    let plan = c.plan.clone().unwrap();
+    let manifest = c.manifest.clone().unwrap();
+    let hash = plan.content_hash();
+
+    // Another whole-library version (an additive change elsewhere): same hash.
+    let mut other = plan.clone();
+    other.library_version = "another".into();
+    for claim in &mut other.claims {
+        claim.origin.library_version = "another".into();
+    }
+    let mut other_manifest = manifest.clone();
+    other_manifest.library_version = "another".into();
+    other.manifest_hash = other_manifest.content_hash();
+    assert_eq!(other.content_hash(), hash);
+
+    // A used item that changed: different hash.
+    let mut changed = manifest.clone();
+    let footprint = changed.library_footprint.as_mut().unwrap();
+    assert!(!footprint.is_empty());
+    let item = footprint.keys().next().unwrap().clone();
+    footprint.insert(item, "changed".into());
+    let mut other = plan;
+    other.manifest_hash = changed.content_hash();
+    assert_ne!(other.content_hash(), hash);
 }

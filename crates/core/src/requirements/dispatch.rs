@@ -119,10 +119,39 @@ impl Core {
                 builds.insert(model, Err(message));
             }
         }
-        Ok(LiveSnapshot {
-            snapshot: super::snapshot::snapshot_from_values(&catalog, &builds),
-            views,
+        let mut snapshot = super::snapshot::snapshot_from_values(&catalog, &builds);
+        // STEP files that a claim may place next to another file need their
+        // tessellation before the placements are read.
+        let files: Vec<String> = builds
+            .keys()
+            .filter(|m| super::placed::is_mesh_model(m))
+            .map(|m| m.entry.clone())
+            .collect();
+        if files.len() > 1 {
+            let _ = self.ensure_step_tessellations(workspace, actor, &files).await;
+        }
+        snapshot.placements = self.placement_world(workspace).await;
+        Ok(LiveSnapshot { snapshot, views })
+    }
+
+    /// The project's placements, reconciled and posed, for claims between
+    /// placed STL files. `None` when the workspace has no project folder or
+    /// no placements can be read.
+    pub(crate) async fn placement_world(
+        &self,
+        workspace: &str,
+    ) -> Option<std::sync::Arc<super::placed::world::PlacementWorld>> {
+        let owner = self.requirement_owner(workspace).await.ok()?;
+        let directory = self.project_directory(&owner).await.ok()?;
+        let source = self.placement_source(&directory);
+        tokio::task::spawn_blocking(move || {
+            super::placed::world::PlacementWorld::load_with(&directory, source)
+                .ok()
+                .map(std::sync::Arc::new)
         })
+        .await
+        .ok()
+        .flatten()
     }
 
     pub(crate) async fn requirement_view_model(&self, workspace: &str) -> Result<Option<ModelRef>> {
@@ -137,7 +166,7 @@ impl Core {
     /// Wait for the build job of a model view, then read it. Returns the view
     /// and its `get_project` reply, with builder functions of adapter-built
     /// parts filled in.
-    async fn read_built_view(
+    pub(crate) async fn read_built_view(
         &self,
         view: &str,
         job_id: &str,

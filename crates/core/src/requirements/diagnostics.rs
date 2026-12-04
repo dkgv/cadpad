@@ -87,10 +87,23 @@ pub enum DiagnosticCode {
     /// explicit `features=` name.
     #[serde(rename = "W_POSITIONAL_NAME")]
     WPositionalName,
+    /// A claim between model files needs the models placed together first;
+    /// the diagnostic carries the engine's candidates (or the reason the
+    /// existing placement cannot be used).
+    #[serde(rename = "E_NEEDS_PLACEMENT")]
+    ENeedsPlacement,
+    /// A reference to a model file that is placed more than once names no
+    /// instance.
+    #[serde(rename = "E_INSTANCE_AMBIGUOUS")]
+    EInstanceAmbiguous,
+    /// A reference names an instance id that is not a placed instance of
+    /// that model file.
+    #[serde(rename = "E_INSTANCE_UNKNOWN")]
+    EInstanceUnknown,
 }
 
 impl DiagnosticCode {
-    pub const ALL: [DiagnosticCode; 22] = [
+    pub const ALL: [DiagnosticCode; 25] = [
         DiagnosticCode::ESchema,
         DiagnosticCode::EBindModelMissing,
         DiagnosticCode::EBindPartMissing,
@@ -113,6 +126,9 @@ impl DiagnosticCode {
         DiagnosticCode::WSlow,
         DiagnosticCode::WAllowUnused,
         DiagnosticCode::WPositionalName,
+        DiagnosticCode::ENeedsPlacement,
+        DiagnosticCode::EInstanceAmbiguous,
+        DiagnosticCode::EInstanceUnknown,
     ];
     /// The code as it appears in JSON and in the spec.
     pub fn as_str(self) -> &'static str {
@@ -139,6 +155,9 @@ impl DiagnosticCode {
             DiagnosticCode::WSlow => "W_SLOW",
             DiagnosticCode::WAllowUnused => "W_ALLOW_UNUSED",
             DiagnosticCode::WPositionalName => "W_POSITIONAL_NAME",
+            DiagnosticCode::ENeedsPlacement => "E_NEEDS_PLACEMENT",
+            DiagnosticCode::EInstanceAmbiguous => "E_INSTANCE_AMBIGUOUS",
+            DiagnosticCode::EInstanceUnknown => "E_INSTANCE_UNKNOWN",
         }
     }
     /// `W_*` codes warn; everything else is an error.
@@ -194,6 +213,48 @@ pub enum Fix {
         description: String,
         edits: Vec<IrEdit>,
     },
+    /// A reference to a model file placed more than once: one option per
+    /// instance id, each with what tells it apart geometrically (never a name).
+    ChooseInstance {
+        question: String,
+        options: Vec<InstanceChoice>,
+    },
+    /// The models are not placed together. The engine's candidates are
+    /// attached; only the user picks one (in the app), except that the engine
+    /// may place the single valid candidate itself (`auto_place`).
+    ChoosePlacement {
+        question: String,
+        /// The model to be placed, as the placement tools take it.
+        moving: super::ir::ModelRef,
+        /// What it is placed on: a model file or an instance id.
+        fixed: super::placed::candidates::FixedRef,
+        candidates: Vec<super::placed::candidates::CandidateInfo>,
+        /// The intent the candidates were found for (the claim's
+        /// `placement`); placing one passes it back.
+        #[serde(default, skip_serializing_if = "super::ir::PlacementIntent::is_any")]
+        intent: super::ir::PlacementIntent,
+        /// The claim's `placement_faces`; placing one passes them back.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        faces: Vec<super::ir::FaceRef>,
+        /// Candidates collapsed into others because they put the part in
+        /// the same place.
+        equivalents_collapsed: usize,
+        /// Set only when exactly one candidate is valid.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_place: Option<String>,
+    },
+}
+
+/// One instance to choose, with the edit that chooses it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InstanceChoice {
+    /// `inst_` + 12 hex.
+    pub instance: String,
+    /// Geometric facts: partners and mates, world position.
+    pub distinguishing: Vec<String>,
+    /// Sets the reference's `instance` to this id.
+    pub edit: IrEdit,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

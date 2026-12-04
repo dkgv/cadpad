@@ -2,10 +2,6 @@
 //! Each file in this directory is a module; test names are `<file>::<test>`.
 
 // Shared helpers, declared once here so every module can `use crate::…`.
-#[path = "support/published_fixture.rs"]
-mod published_fixture;
-#[path = "support/requirement_tools.rs"]
-mod requirement_tools;
 #[cfg(target_os = "macos")]
 #[path = "../examples/support/friction.rs"]
 mod friction;
@@ -21,6 +17,10 @@ mod pendulum;
 #[cfg(target_os = "macos")]
 #[path = "../examples/support/physics.rs"]
 mod physics;
+#[path = "support/published_fixture.rs"]
+mod published_fixture;
+#[path = "support/requirement_tools.rs"]
+mod requirement_tools;
 #[cfg(target_os = "macos")]
 #[path = "../examples/support/stack.rs"]
 mod stack;
@@ -46,7 +46,6 @@ mod hinge_reference;
 mod kinematics;
 mod linkage_reference;
 mod motion;
-mod motion_tests;
 mod origins;
 mod output_contracts;
 mod path_integration;

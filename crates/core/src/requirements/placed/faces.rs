@@ -1,0 +1,512 @@
+//! Faces of model files as the placement engine sees them, so an agent can
+//! talk about real faces instead of inventing names, and so a face the user
+//! selected in the viewer can be handed to a placement or a requirement.
+//!
+//! * `describe_model_faces`: every fitted face of a model file (STL, or STEP
+//!   through its tessellation) with its id, shape, size, where it is and its
+//!   role (`end`, `outer`), in the file's own millimetre coordinates.
+//! * `find_model_face`: the fitted face under a selected viewer face. The
+//!   selection is measured with `inspect` (its centre, normal and radius)
+//!   and matched by geometry, so it works whatever the viewer's own face
+//!   split is (mesh display faces, BRep faces).
+//!
+//! Face ids are valid for the file's current content; a requirement or
+//! placement that keeps one is re-checked on every compile.
+use super::intent::{ends_of, long_axis, plane};
+use super::world::PlacementWorld;
+use crate::mates::types::{Feature, Mesh, Side, Surface};
+use crate::placements::PartGeometry;
+use crate::placements::signature::describe;
+use crate::requirements::ir::ModelRef;
+use crate::{Core, Error, Result};
+use glam::DVec3;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// Faces listed at most, largest first.
+pub const MAX_FACES: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FaceInfo {
+    /// The face id placements and requirements use (`plane_3`).
+    pub face: String,
+    /// `plane`, `cylinder`, `cone`, `sphere` or `torus`.
+    pub kind: String,
+    /// Plain words: "outward cylinder of radius 4.00 mm".
+    pub description: String,
+    pub area_mm2: f64,
+    /// Area centroid of the face, mm, in the file's coordinates.
+    pub center: [f64; 3],
+    /// Outward normal of a plane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal: Option<[f64; 3]>,
+    /// Axis direction of a cylinder, cone or torus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius_mm: Option<f64>,
+    /// `shaft` (material inside: a pin, boss) or `bore` (a hole, socket).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<String>,
+    /// `end`: an end of the part (what `end_to_end` places against);
+    /// `outer`: a flat face on the part's outside.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ModelFacesReply {
+    pub model: ModelRef,
+    /// The part's long axis, when it has a clear one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_axis: Option<[f64; 3]>,
+    /// Bounding box of the file, mm: `[min, max]`.
+    pub bounds: [[f64; 3]; 2],
+    pub faces: Vec<FaceInfo>,
+    /// Smaller faces not listed.
+    pub omitted: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FoundFace {
+    pub model: ModelRef,
+    pub face: FaceInfo,
+    /// `exact`: the selection lies on this face; `nearest`: no face fits the
+    /// selection's measurements, this one is closest (say so to the user).
+    pub fit: String,
+    /// Other faces that fit as well (ask the user which one).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternatives: Vec<FaceInfo>,
+}
+
+/// Arguments of `describe_model_faces`.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DescribeModelFacesArgs {
+    /// Any workspace of the project.
+    pub workspace_id: String,
+    /// A model file of the project (STL or STEP), builder `$file`.
+    pub model: ModelRef,
+}
+
+/// Arguments of `find_model_face`.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FindModelFaceArgs {
+    /// The workspace the selection was made in (from get_selection): a
+    /// model file's tab.
+    pub workspace_id: String,
+    /// The selected face, exactly as get_selection returns it.
+    pub entity: crate::tools::Entity,
+    /// The model file the selection is on. Defaults to the file the
+    /// workspace shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelRef>,
+}
+
+/// What a selection measured: a point on (or, for a curved face, the
+/// centroid of) the face, and its normal or radius when known.
+#[derive(Clone, Copy, Debug)]
+pub struct FaceProbe {
+    pub point: DVec3,
+    pub normal: Option<DVec3>,
+    pub radius: Option<f64>,
+    pub planar: bool,
+}
+
+fn kind_name(s: &Surface) -> &'static str {
+    match s {
+        Surface::Plane { .. } => "plane",
+        Surface::Cylinder { .. } => "cylinder",
+        Surface::Cone { .. } => "cone",
+        Surface::Sphere { .. } => "sphere",
+        Surface::Torus { .. } => "torus",
+    }
+}
+
+fn centroid(mesh: &Mesh, f: &Feature) -> DVec3 {
+    let (mut sum, mut area) = (DVec3::ZERO, 0.0);
+    for &t in &f.triangles {
+        let [a, b, c] = mesh.corners(t as usize);
+        let w = mesh.area(t as usize);
+        sum += (a + b + c) / 3.0 * w;
+        area += w;
+    }
+    if area > 0.0 { sum / area } else { DVec3::ZERO }
+}
+
+fn round3(v: DVec3) -> [f64; 3] {
+    let r = |x: f64| (x * 1e4).round() / 1e4;
+    [r(v.x), r(v.y), r(v.z)]
+}
+
+fn face_info(g: &PartGeometry, i: usize, ends: &[&Feature], outer: &[&Feature]) -> FaceInfo {
+    let f = &g.features[i];
+    let (axis, radius, side) = match &f.surface {
+        Surface::Cylinder {
+            axis, radius, side, ..
+        } => (Some(*axis), Some(*radius), Some(*side)),
+        Surface::Cone { axis, side, .. } => (Some(*axis), None, Some(*side)),
+        Surface::Sphere { radius, side, .. } => (None, Some(*radius), Some(*side)),
+        Surface::Torus {
+            axis,
+            major_radius,
+            side,
+            ..
+        } => (Some(*axis), Some(*major_radius), Some(*side)),
+        Surface::Plane { .. } => (None, None, None),
+    };
+    let mut roles = Vec::new();
+    if ends.iter().any(|e| e.id == f.id) {
+        roles.push("end".to_string());
+    }
+    if outer.iter().any(|e| e.id == f.id) {
+        roles.push("outer".to_string());
+    }
+    FaceInfo {
+        face: f.id.clone(),
+        kind: kind_name(&f.surface).to_string(),
+        description: describe(&g.signatures[i]),
+        area_mm2: (f.area * 100.0).round() / 100.0,
+        center: round3(centroid(&g.mesh, f)),
+        normal: plane(f).map(|(_, n)| round3(n)),
+        axis: axis.map(|a| round3(DVec3::from_array(a))),
+        radius_mm: radius.map(|r| (r * 1e4).round() / 1e4),
+        side: side.map(|s| {
+            match s {
+                Side::Outward => "shaft",
+                Side::Inward => "bore",
+            }
+            .to_string()
+        }),
+        roles,
+    }
+}
+
+/// Every fitted face of `model`, largest first.
+pub fn model_faces(world: &PlacementWorld, model: &ModelRef) -> std::result::Result<ModelFacesReply, String> {
+    let g = geometry_of(world, model)?;
+    let found = ends_of(&g.mesh, &g.features);
+    let mut order: Vec<usize> = (0..g.features.len()).collect();
+    order.sort_by(|&a, &b| {
+        g.features[b]
+            .area
+            .total_cmp(&g.features[a].area)
+            .then_with(|| g.features[a].id.cmp(&g.features[b].id))
+    });
+    let omitted = order.len().saturating_sub(MAX_FACES);
+    order.truncate(MAX_FACES);
+    let (lo, hi) = g.mesh.vertices.iter().fold(
+        (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
+        |(l, h), v| (l.min(*v), h.max(*v)),
+    );
+    Ok(ModelFacesReply {
+        model: model.clone(),
+        long_axis: long_axis(&g.mesh).map(round3),
+        bounds: [round3(lo), round3(hi)],
+        faces: order
+            .into_iter()
+            .map(|i| face_info(&g, i, &found.ends, &found.outer))
+            .collect(),
+        omitted,
+    })
+}
+
+fn geometry_of(
+    world: &PlacementWorld,
+    model: &ModelRef,
+) -> std::result::Result<std::sync::Arc<PartGeometry>, String> {
+    if !super::is_mesh_model(model) {
+        return Err(format!(
+            "{} is not a model file (STL or STEP with builder $file)",
+            model.entry
+        ));
+    }
+    let fingerprint = world
+        .files
+        .get(&model.entry)
+        .ok_or_else(|| format!("{} is not a model file of the project", model.entry))?;
+    world
+        .source()
+        .geometry(&model.entry, fingerprint)
+        .ok_or_else(|| format!("the geometry of {} could not be read", model.entry))
+}
+
+/// Closest point of triangle `abc` to `p` (Ericson, Real-Time Collision
+/// Detection 5.1.5).
+fn closest_on_triangle(p: DVec3, a: DVec3, b: DVec3, c: DVec3) -> DVec3 {
+    let (ab, ac, ap) = (b - a, c - a, p - a);
+    let (d1, d2) = (ab.dot(ap), ac.dot(ap));
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = p - b;
+    let (d3, d4) = (ab.dot(bp), ac.dot(bp));
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        return a + ab * (d1 / (d1 - d3));
+    }
+    let cp = p - c;
+    let (d5, d6) = (ab.dot(cp), ac.dot(cp));
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        return a + ac * (d2 / (d2 - d6));
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+    }
+    let denom = 1.0 / (va + vb + vc);
+    a + ab * (vb * denom) + ac * (vc * denom)
+}
+
+fn distance_to(mesh: &Mesh, f: &Feature, p: DVec3) -> f64 {
+    f.triangles
+        .iter()
+        .map(|&t| {
+            let [a, b, c] = mesh.corners(t as usize);
+            (closest_on_triangle(p, a, b, c) - p).length()
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// The faces under a probe, best first, and whether they fit exactly.
+pub fn faces_at(g: &PartGeometry, probe: &FaceProbe) -> (Vec<usize>, bool) {
+    let diagonal = {
+        let (lo, hi) = g.mesh.vertices.iter().fold(
+            (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
+            |(l, h), v| (l.min(*v), h.max(*v)),
+        );
+        (hi - lo).length()
+    };
+    let tol = (diagonal * 0.002).max(0.05);
+    let mut exact: Vec<(f64, usize)> = Vec::new();
+    for (i, f) in g.features.iter().enumerate() {
+        let fits = match (&f.surface, probe.planar) {
+            (Surface::Plane { .. }, true) => {
+                let (p, n) = plane(f).expect("a plane");
+                probe.normal.is_none_or(|m| m.normalize_or_zero().dot(n).abs() >= 0.98)
+                    && (probe.point - p).dot(n).abs() <= tol
+            }
+            (Surface::Plane { .. }, false) => false,
+            (Surface::Sphere { center, radius, .. }, false) => {
+                probe.radius.is_none_or(|r| (r - radius).abs() <= tol.max(0.02 * radius))
+                    && (probe.point - DVec3::from_array(*center)).length() <= radius + tol
+            }
+            (Surface::Cylinder { axis_point, axis, radius, .. }, false)
+            | (Surface::Torus { center: axis_point, axis, major_radius: radius, .. }, false) => {
+                let (q, e) = (DVec3::from_array(*axis_point), DVec3::from_array(*axis));
+                let w = probe.point - q;
+                probe.radius.is_none_or(|r| (r - radius).abs() <= tol.max(0.02 * radius))
+                    && (w - e * w.dot(e)).length() <= radius + tol
+            }
+            (Surface::Cone { .. }, false) => probe.radius.is_none(),
+            (_, true) => false,
+        };
+        if fits {
+            // Among faces on the same surface, the one the point is on.
+            let d = if probe.planar {
+                distance_to(&g.mesh, f, probe.point)
+            } else {
+                (centroid(&g.mesh, f) - probe.point).length()
+            };
+            exact.push((d, i));
+        }
+    }
+    if !exact.is_empty() {
+        exact.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let best = exact[0].0;
+        // Several faces of one plane: only the one the point lies on.
+        let ties: Vec<usize> = exact
+            .iter()
+            .filter(|(d, _)| *d <= best + tol)
+            .map(|(_, i)| *i)
+            .collect();
+        return (ties, true);
+    }
+    // Nothing fits the measurements (a mesh display face across several
+    // fitted faces, or a face the fit left out): the closest face.
+    let nearest = (0..g.features.len()).min_by(|&a, &b| {
+        distance_to(&g.mesh, &g.features[a], probe.point)
+            .total_cmp(&distance_to(&g.mesh, &g.features[b], probe.point))
+    });
+    (nearest.into_iter().collect(), false)
+}
+
+impl Core {
+    /// `describe_model_faces`.
+    pub async fn describe_model_faces(
+        &self,
+        actor: &str,
+        workspace_id: &str,
+        model: ModelRef,
+    ) -> Result<ModelFacesReply> {
+        self.ensure_step_tessellations(workspace_id, actor, std::slice::from_ref(&model.entry))
+            .await?;
+        let world = self.placement_world_of(workspace_id).await?;
+        tokio::task::spawn_blocking(move || model_faces(&world, &model))
+            .await
+            .map_err(|e| Error::domain("RUN_INTERRUPTED", e.to_string()))?
+            .map_err(|e| Error::domain("INVALID_PLACEMENT", e))
+    }
+
+    /// `find_model_face`.
+    pub async fn find_model_face(
+        &self,
+        actor: &str,
+        args: FindModelFaceArgs,
+    ) -> Result<FoundFace> {
+        let invalid = |m: String| Error::domain("INVALID_PLACEMENT", m);
+        let model = match args.model {
+            Some(m) => m,
+            None => self
+                .requirement_view_model(&args.workspace_id)
+                .await?
+                .ok_or_else(|| {
+                    invalid(
+                        "the selection is not in a model file's tab; pass the model file".into(),
+                    )
+                })?,
+        };
+        if !super::is_mesh_model(&model) {
+            return Err(invalid(format!(
+                "{} is not a model file (STL or STEP); faces of code models are named with features= in their source",
+                model.entry
+            )));
+        }
+        let entity = &args.entity;
+        let reply = self
+            .query_as_actor(
+                actor,
+                &args.workspace_id,
+                &entity.revision,
+                "inspect",
+                serde_json::json!({
+                    "workspace_id": args.workspace_id,
+                    "revision": entity.revision,
+                    "entities": [entity],
+                }),
+            )
+            .await?;
+        let item = &reply["entities"][0];
+        if item["kind"] != "face" {
+            return Err(invalid(format!(
+                "{} is a {}, not a face; select a face",
+                entity.entity_id,
+                item["kind"].as_str().unwrap_or("selection")
+            )));
+        }
+        let vec = |v: &serde_json::Value| -> Option<DVec3> {
+            let a = v.as_array()?;
+            Some(DVec3::new(a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?))
+        };
+        // A model file's tab shows the file in its own frame: the world
+        // coordinates of the view are the file's.
+        let point = vec(&item["world_center"])
+            .or_else(|| vec(&item["center"]))
+            .ok_or_else(|| invalid("the selected face has no measurable centre".into()))?;
+        let planar = item["surface_type"].as_str().is_none_or(|t| t == "PLANE");
+        let probe = FaceProbe {
+            point,
+            normal: if planar {
+                vec(&item["world_normal"]).or_else(|| vec(&item["normal"]))
+            } else {
+                None
+            },
+            radius: item["radius"].as_f64(),
+            planar,
+        };
+        self.ensure_step_tessellations(&args.workspace_id, actor, std::slice::from_ref(&model.entry))
+            .await?;
+        let world = self.placement_world_of(&args.workspace_id).await?;
+        tokio::task::spawn_blocking(move || {
+            let g = geometry_of(&world, &model)?;
+            let found = ends_of(&g.mesh, &g.features);
+            let (hits, exact) = faces_at(&g, &probe);
+            let mut infos = hits
+                .into_iter()
+                .map(|i| face_info(&g, i, &found.ends, &found.outer));
+            let face = infos
+                .next()
+                .ok_or_else(|| format!("{} has no faces the engine can place by", model.entry))?;
+            Ok(FoundFace {
+                model,
+                face,
+                fit: if exact { "exact" } else { "nearest" }.to_string(),
+                alternatives: infos.collect(),
+            })
+        })
+        .await
+        .map_err(|e| Error::domain("RUN_INTERRUPTED", e.to_string()))?
+        .map_err(invalid)
+    }
+
+    async fn placement_world_of(&self, workspace_id: &str) -> Result<PlacementWorld> {
+        let owner = self.requirement_owner(workspace_id).await?;
+        let directory = self.project_directory(&owner).await?;
+        let source = self.placement_source(&directory);
+        tokio::task::spawn_blocking(move || PlacementWorld::load_with(&directory, source))
+            .await
+            .map_err(|e| Error::domain("RUN_INTERRUPTED", e.to_string()))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mates::fit::FitOptions;
+    use crate::mates::test_meshes::{cuboid, cylinder};
+
+    #[test]
+    fn a_selected_flat_face_is_the_fitted_plane_it_lies_on() {
+        let g = PartGeometry::fit(cuboid(200.0, 20.0, 20.0), &FitOptions::default());
+        let (hits, exact) = faces_at(
+            &g,
+            &FaceProbe {
+                point: DVec3::new(100.0, 2.0, -3.0),
+                normal: Some(DVec3::X),
+                radius: None,
+                planar: true,
+            },
+        );
+        assert!(exact);
+        assert_eq!(hits.len(), 1);
+        let (p, n) = plane(&g.features[hits[0]]).unwrap();
+        assert!(n.x > 0.99 && (p.x - 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_selected_round_face_is_the_fitted_cylinder() {
+        let g = PartGeometry::fit(cylinder(48, 5.0, 30.0), &FitOptions::default());
+        let (hits, exact) = faces_at(
+            &g,
+            &FaceProbe {
+                point: DVec3::new(0.0, 0.0, 15.0),
+                normal: None,
+                radius: Some(5.0),
+                planar: false,
+            },
+        );
+        assert!(exact);
+        assert!(matches!(g.features[hits[0]].surface, Surface::Cylinder { .. }));
+    }
+
+    #[test]
+    fn a_beam_lists_its_ends() {
+        let g = PartGeometry::fit(cuboid(200.0, 20.0, 20.0), &FitOptions::default());
+        let found = ends_of(&g.mesh, &g.features);
+        let infos: Vec<FaceInfo> = (0..g.features.len())
+            .map(|i| face_info(&g, i, &found.ends, &found.outer))
+            .collect();
+        let ends: Vec<&FaceInfo> = infos.iter().filter(|f| f.roles.contains(&"end".into())).collect();
+        assert_eq!(ends.len(), 2);
+        assert!(ends.iter().all(|f| f.normal.unwrap()[0].abs() > 0.99));
+        assert!(infos.iter().all(|f| f.description.contains("plane")));
+    }
+}

@@ -410,7 +410,7 @@ fn spec<T: JsonSchema>(name: &str, description: &str) -> ToolSpec {
 /// What every requirement tool shares (spec §8).
 const REQUIREMENTS_INTRO: &str = "Requirements are compiled, checkable design statements for a project (for example \"the lid never touches the base through its whole travel\"): each compiles into an exact plan of geometric checks that the user reviews and approves in the app, and runs only when the user asks (never automatically after an edit or a new requirement). Requirements belong to the project; any of its workspaces addresses the same catalog. There is no approve tool: only the user approves, in the app.";
 /// How to draft a requirement (spec §8), on compile and save.
-const REQUIREMENTS_DRAFTING: &str = "Drafting loop: list_requirements first; turn the user's prose into IR against get_requirement_schema, keeping @[Label](entry#builder) chips as written, with `source` on every number (text, model, library or inferred); compile_requirement; fix every diagnostic whose fix is edit_ir by applying its edits; for ask_user and E_VAGUE save the draft with its diagnostics so the app can show each question and its suggested answers; record the user's answers in the IR; for edit_source propose the source change (a claim that names parts of more than one model gets an assembly skeleton: it lists each tagged model's parts and features, the origin= each part must record and the show(place(...), origin=...) form, so create that assembly and then retarget the claim to its parts); when compile is ok, save_requirement_draft, then tell the user to review the print and approve it. Chips map to assembly parts and are verified on every build: the covered part must record the tagged entry#builder as its origin and agree on shared parameters, so a missing or wrong origin is E_BIND_CHIP_MISMATCH with the origin= argument to add. A referenced place()ment becomes an inferred seated claim in the print; a raw-transform placement that no contact claim verifies warns W_PLACEMENT_UNVERIFIED. Never invent numbers: a clearance, tolerance or size comes from the user's text, the model or the library, otherwise propose it marked inferred and say so. Never edit, approve or weaken an approved requirement: saving over an approved requirement only creates a draft that stays needs_review until the user approves it, and the approved version keeps running. Up to 64 requirements, 1 MiB each, within the 8 MiB catalog.";
+const REQUIREMENTS_DRAFTING: &str = "Drafting loop: list_requirements first; turn the user's prose into IR against get_requirement_schema, keeping @[Label](entry#builder) chips as written, with `source` on every number (text, model, library or inferred); compile_requirement; fix every diagnostic whose fix is edit_ir by applying its edits; for ask_user and E_VAGUE save the draft with its diagnostics so the app can show each question and its suggested answers; record the user's answers in the IR; for edit_source propose the source change (a claim that names parts of more than one model gets an assembly skeleton: it lists each tagged model's parts and features, the origin= each part must record and the show(place(...), origin=...) form, so create that assembly and then retarget the claim to its parts); when compile is ok, save_requirement_draft, then tell the user to review the print and approve it. Chips map to assembly parts and are verified on every build: the covered part must record the tagged entry#builder as its origin and agree on shared parameters, so a missing or wrong origin is E_BIND_CHIP_MISMATCH with the origin= argument to add. For a claim between two model files (STL or STEP), say how they go together on the claim rather than in feature names: placement \"end_to_end\" for \"their ends together / in a line\", placement_faces [{model, face}] for faces the user named or selected, with face ids from describe_model_faces or find_model_face only (never invented). A referenced place()ment becomes an inferred seated claim in the print; a raw-transform placement that no contact claim verifies warns W_PLACEMENT_UNVERIFIED. Never invent numbers: a clearance, tolerance or size comes from the user's text, the model or the library, otherwise propose it marked inferred and say so. Never edit, approve or weaken an approved requirement: saving over an approved requirement only creates a draft that stays needs_review until the user approves it, and the approved version keeps running. Up to 64 requirements, 1 MiB each, within the 8 MiB catalog.";
 /// How to run a requirement (spec §8), on the run tools.
 const REQUIREMENTS_RUNNING: &str = "Evaluates the approved version of one requirement; approval is required first. Call it only when the user asks for a run: after design edits, report that results are pending instead of running them. Inconclusive means nothing is claimed for a check that hit its time limit. Explain a result only from the requirement's print and the result. When a requirement fails, report it plainly and propose fixes; do not change geometry just to make it pass unless the user asks. Geometry only; this is not a certification.";
 fn requirement_spec<T: JsonSchema>(name: &str, description: &str, guide: &str) -> ToolSpec {
@@ -571,6 +571,30 @@ fn build_definitions() -> Vec<ToolSpec> {
             "Cancel an active requirement run; the previous result is kept.",
             "",
         ),
+        spec::<crate::requirements::placed::commands::ListPlacementsArgs>(
+            "list_placements",
+            "List the project's placed STL instances: instance id (inst_...), model file, status (ok, needs_review or dormant, with the reason), who chose it, what it is mated to and the motion it leaves free with ranges. Read-only. Requirements about two STL files refer to these ids; a reference to a file with exactly one instance needs no id.",
+        ),
+        spec::<crate::requirements::placed::commands::SuggestPlacementsArgs>(
+            "suggest_placements",
+            "Compute candidate placements of one model file (STL, or STEP through its tessellation) on another model file or on a placed instance (ids and file paths only). Narrow them to what the user said: intent end_to_end for \"their ends together / end to end / in a line\" (a flat end of each against the other, side faces flush, in line); faces [{model, face}] for faces the user named or selected (face ids from describe_model_faces or find_model_face, at most one per file). Never invent face names. Returns candidates with stable candidate_id, mates, free motion with ranges, evidence, geometric distinguishing facts, penetration, contact area and whether each is valid over its whole free range; equivalent placements are collapsed. Saves nothing. Choosing between several valid candidates is the user's decision: show them the candidates and their distinguishing facts and let them choose in the app; never pick one yourself.",
+        ),
+        spec::<crate::requirements::placed::commands::PlaceModelArgs>(
+            "place_model",
+            "Place a model by candidate_id with the same intent and faces suggest_placements was called with, only when it reports exactly one valid candidate (auto_place); the candidates are recomputed and a candidate that is not the single valid one is refused. With several valid candidates the user chooses in the app. Saves the placement, recompiles the requirements that refer to the model and returns their diagnostics and print lines.",
+        ),
+        spec::<crate::requirements::placed::faces::DescribeModelFacesArgs>(
+            "describe_model_faces",
+            "List the faces the placement engine fitted on one model file (STL, or STEP through its tessellation): face id (plane_3, cylinder_0), kind, plain description, area, centre, normal or axis, radius, shaft/bore, and role (end: an end of the part, what end_to_end places against; outer: a flat face on the outside), largest first, with the part's long axis and bounds, in the file's own mm coordinates. Read-only. Use it to turn the user's words (\"the top face\", \"its end\", \"the hole\") into face ids for suggest_placements faces and requirement placement_faces; when the words fit several faces, ask the user to select the face in the viewer instead of guessing.",
+        ),
+        spec::<crate::requirements::placed::faces::FindModelFaceArgs>(
+            "find_model_face",
+            "Turn a face the user selected in the viewer (an entity from get_selection, in a model file's tab) into the engine's face id on that model file, matched by geometry. Returns the face (id, description, role) and whether it fit exactly or is only the nearest; alternatives mean ambiguity: ask the user. Read-only. Use it whenever the user says \"this face\", \"the selected face\" or selected faces while describing how parts go together, then pass the ids as suggest_placements faces or requirement placement_faces.",
+        ),
+        spec::<crate::requirements::placed::commands::RemovePlacementArgs>(
+            "remove_placement",
+            "Remove one placed instance by id. Refused while another placement is mated to it or a requirement refers to it. Recompiles the requirements that referred to the model.",
+        ),
         spec::<crate::motion::CheckInterference>(
             "check_interference",
             "Check 1..64 named instance pairs at an explicit revision and settled pose version. Exact BRep distances/intersection volumes are enabled by default. Optional conservative proxy results identify their clearance expansion and explicitly ignored pairs. Motion during the query invalidates the result; proxy contact is not proof of CAD interference.",
@@ -604,6 +628,24 @@ fn build_definitions() -> Vec<ToolSpec> {
             name if crate::requirements::tool::TOOL_NAMES.contains(&name) => {
                 Some(result_schema::<crate::requirements::tool::Reply>())
             }
+            "list_placements" => Some(result_schema::<
+                crate::requirements::placed::commands::ListPlacementsReply,
+            >()),
+            "describe_model_faces" => Some(result_schema::<
+                crate::requirements::placed::faces::ModelFacesReply,
+            >()),
+            "find_model_face" => Some(result_schema::<
+                crate::requirements::placed::faces::FoundFace,
+            >()),
+            "suggest_placements" => Some(result_schema::<
+                crate::requirements::placed::candidates::SuggestOutcome,
+            >()),
+            "place_model" => Some(result_schema::<
+                crate::requirements::placed::commands::PlaceReply,
+            >()),
+            "remove_placement" => Some(result_schema::<
+                crate::requirements::placed::commands::RemoveReply,
+            >()),
             "read_source" => Some(result_schema::<SourceReply>()),
             "find_symbol" => Some(result_schema::<SymbolReply>()),
             "search_source" => Some(result_schema::<SourceMatches>()),
@@ -1248,6 +1290,63 @@ impl Core {
                     .expect("a requirement tool")?;
                 Ok(json!(
                     self.control_requirements(&context.actor, args).await?
+                ))
+            }
+            "list_placements" => {
+                let args: crate::requirements::placed::commands::ListPlacementsArgs =
+                    parse(arguments)?;
+                Ok(json!(self.list_placements(&args.workspace_id).await?))
+            }
+            "suggest_placements" => {
+                let args: crate::requirements::placed::commands::SuggestPlacementsArgs =
+                    parse(arguments)?;
+                Ok(json!(
+                    self.suggest_placements(
+                        &context.actor,
+                        &args.workspace_id,
+                        args.moving_model.clone(),
+                        args.fixed.clone(),
+                        args.ask(),
+                    )
+                    .await?
+                ))
+            }
+            // The agent may only place what the engine itself would: the one
+            // valid candidate. The user chooses among several in the app.
+            "place_model" => {
+                let args: crate::requirements::placed::commands::PlaceModelArgs = parse(arguments)?;
+                Ok(json!(
+                    self.place_model(
+                        &context.actor,
+                        &args.workspace_id,
+                        args.candidate_id.clone(),
+                        args.moving_model.clone(),
+                        args.fixed.clone(),
+                        args.ask(),
+                        crate::placements::ChosenBy::Engine,
+                    )
+                    .await?
+                ))
+            }
+            "describe_model_faces" => {
+                let args: crate::requirements::placed::faces::DescribeModelFacesArgs =
+                    parse(arguments)?;
+                Ok(json!(
+                    self.describe_model_faces(&context.actor, &args.workspace_id, args.model)
+                        .await?
+                ))
+            }
+            "find_model_face" => {
+                let args: crate::requirements::placed::faces::FindModelFaceArgs =
+                    parse(arguments)?;
+                Ok(json!(self.find_model_face(&context.actor, args).await?))
+            }
+            "remove_placement" => {
+                let args: crate::requirements::placed::commands::RemovePlacementArgs =
+                    parse(arguments)?;
+                Ok(json!(
+                    self.remove_placement(&context.actor, &args.workspace_id, args.instance)
+                        .await?
                 ))
             }
             "check_interference" => {

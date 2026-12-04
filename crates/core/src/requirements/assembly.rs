@@ -258,6 +258,7 @@ fn placement_claim(
         Arg::Part(PartRef {
             model: model.clone(),
             part: PartName::Name(name.to_string()),
+            instance: None,
         })
     };
     let (rule, args) = if kind == "edge" {
@@ -285,6 +286,9 @@ fn placement_claim(
         span: None,
         source: Source::Inferred,
         note: Some(note),
+        pins: Vec::new(),
+        placement: Default::default(),
+        placement_faces: Vec::new(),
     }
 }
 
@@ -579,6 +583,7 @@ mod tests {
                 build_error: None,
                 built: Some(built),
             }],
+            ..Default::default()
         }
     }
 
@@ -703,6 +708,7 @@ mod tests {
             part: PartRef {
                 model: model("device.py", "device"),
                 part: PartName::Name("lid".into()),
+                instance: None,
             },
         });
         let (b, _) = bind(&req, &snap);
@@ -735,6 +741,7 @@ mod tests {
             part: PartRef {
                 model: model("device.py", "device"),
                 part: PartName::Name("lid".into()),
+                instance: None,
             },
         });
         let (b, _) = bind(&req, &snap);
@@ -756,6 +763,7 @@ mod tests {
             part: PartRef {
                 model: model("device.py", "device"),
                 part: PartName::Name("lid".into()),
+                instance: None,
             },
         });
         let (b, _) = bind(&req, &snap);

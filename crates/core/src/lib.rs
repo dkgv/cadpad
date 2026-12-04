@@ -18,12 +18,10 @@ pub mod mates;
 pub mod mesh_ops;
 pub mod mesh_thumbnail;
 pub mod motion;
-pub mod motion_migration;
-pub mod motion_test_runs;
-pub mod motion_tests;
 pub mod native_admission;
 pub mod origins;
 pub mod paths;
+pub mod placements;
 pub mod playback;
 pub mod portable;
 mod portable_recordings;
@@ -33,6 +31,7 @@ pub mod project_result;
 pub mod projects;
 pub mod recovery;
 pub mod requirements;
+pub mod run_queue;
 pub mod runtime;
 mod snapshots;
 mod source_files;
@@ -201,8 +200,9 @@ struct StoredWorkspace {
     recordings: BTreeMap<String, playback::Metadata>,
     #[serde(default)]
     recording_imports: BTreeMap<String, portable_recordings::Import>,
-    #[serde(default)]
-    motion_tests: BTreeMap<String, motion_tests::Saved>,
+    /// Project requirement catalog (see `requirements::catalog`).
+    #[serde(default, alias = "motion_tests", deserialize_with = "requirements::catalog::deserialize")]
+    requirements: requirements::catalog::Catalog,
     #[serde(default)]
     geometry_cache: Value,
 }
@@ -278,8 +278,7 @@ pub struct Core {
     construction_slots: Arc<tokio::sync::Semaphore>,
     worker_cache: Arc<worker_cache::WorkerCache>,
     native_admission_gate: Arc<Mutex<()>>,
-    motion_test_runs: Arc<motion_test_runs::Runs>,
-    requirement_runs: Arc<motion_test_runs::Runs>,
+    requirement_runs: Arc<run_queue::Runs>,
     requirement_status_refreshes: Arc<requirements::run::StatusRefreshQueue>,
     /// Built model views per project for requirement runs, reused while current.
     requirement_views: Arc<requirements::run::ModelViewCache>,
@@ -413,11 +412,10 @@ impl Core {
             workspaces,
             worker_cache,
             native_admission_gate: Arc::new(Mutex::new(())),
-            motion_test_runs: Arc::new(motion_test_runs::Runs::default()),
             requirement_views: Arc::default(),
             requirement_status_refreshes: Arc::default(),
-            requirement_runs: Arc::new(motion_test_runs::Runs::new(
-                motion_test_runs::Kind::REQUIREMENT,
+            requirement_runs: Arc::new(run_queue::Runs::new(
+                run_queue::Kind::REQUIREMENT,
             )),
             actor_tokens: Arc::new(std::sync::Mutex::new(HashMap::new())),
             _process_lock: process_lock,
@@ -488,7 +486,7 @@ impl Core {
             model_parent: None,
             model_source_revision: None,
             geometry_cache: Value::Null,
-            motion_tests: BTreeMap::new(),
+            requirements: BTreeMap::new(),
             job_snapshots: Snapshots::default(),
             recordings: BTreeMap::new(),
             recording_imports: BTreeMap::new(),
@@ -558,10 +556,10 @@ impl Core {
             let display_error = checked.error;
             let motion = motion::snapshot(ws)?;
             let recording_fingerprint = playback::metadata_fingerprint(&ws.stored.recordings)?;
-            let tests_fingerprint = motion_tests::catalog_fingerprint(
+            let tests_fingerprint = requirements::catalog::catalog_fingerprint(
                 project_tests
                     .as_ref()
-                    .map_or(&ws.stored.motion_tests, |(catalog, _)| catalog),
+                    .map_or(&ws.stored.requirements, |(catalog, _)| catalog),
             )?;
             let saved_tests = |binding: &portable::Binding| {
                 project_tests
@@ -569,7 +567,7 @@ impl Core {
                     .and_then(|(_, project)| project.as_ref())
                     .filter(|project| project.directory == binding.directory)
                     .unwrap_or(binding)
-                    .motion_test_fingerprint
+                    .requirements_fingerprint
                     .clone()
             };
             let revision = ws.stored.current_revision();

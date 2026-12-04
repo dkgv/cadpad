@@ -232,6 +232,12 @@ pub struct ModelSnapshot {
 pub struct WorkspaceSnapshot {
     /// The project model catalog, in catalog order.
     pub models: Vec<ModelSnapshot>,
+    /// The project's placements, reconciled and posed, when the project has
+    /// a folder. Claims between placed STL files compile and run against it.
+    /// Never serialized: derived from the project folder.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub placements: Option<std::sync::Arc<super::placed::world::PlacementWorld>>,
 }
 
 impl WorkspaceSnapshot {
@@ -502,7 +508,10 @@ pub fn snapshot_from_values(
             }
         })
         .collect();
-    WorkspaceSnapshot { models }
+    WorkspaceSnapshot {
+        models,
+        placements: None,
+    }
 }
 
 #[cfg(test)]

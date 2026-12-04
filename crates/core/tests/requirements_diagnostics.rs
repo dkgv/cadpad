@@ -46,6 +46,8 @@ fn assert_diagnostic(
         Some(Fix::AskUser { .. }) => Some("ask_user"),
         Some(Fix::EditSource { .. }) => Some("edit_source"),
         Some(Fix::EditIr { .. }) => Some("edit_ir"),
+        Some(Fix::ChooseInstance { .. }) => Some("choose_instance"),
+        Some(Fix::ChoosePlacement { .. }) => Some("choose_placement"),
     };
     assert_eq!(actual, fix_kind, "{d:?}");
 }

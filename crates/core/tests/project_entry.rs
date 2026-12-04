@@ -1293,7 +1293,7 @@ async fn project_requirements_are_shared_by_model_tabs_and_bound_to_their_model(
     )
     .unwrap();
     assert!(
-        stored["motion_tests"]
+        stored["requirements"]
             .as_object()
             .is_none_or(|tests| tests.is_empty())
     );

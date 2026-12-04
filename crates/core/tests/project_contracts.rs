@@ -95,7 +95,7 @@ async fn listing_and_empty_scratchpad_are_typed_without_inventing_portable_defau
         .unwrap();
     assert!(schema.is_valid(&listing));
     assert_eq!(listing["workspace_ids"], json!([ws]));
-    // 33 tools minus the retired `control_motion_tests` (P4.6), plus `redraw_canvas`.
+    // The full tool list, `redraw_canvas` included.
     assert_eq!(listing["tools"].as_array().unwrap().len(), 33);
     let project = context(&core, &ws).await;
     assert_eq!(project["model"], json!({"parts":[]}));

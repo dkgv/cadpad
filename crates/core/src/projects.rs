@@ -57,11 +57,15 @@ impl Core {
         let directory = tokio::fs::canonicalize(directory).await?;
         let manifest_directory = directory.clone();
         let manifest = blocking(move || portable::read_manifest(&manifest_directory)).await?;
-        let tests_root = portable::metadata_directory(&directory)?;
-        let tests_digest = manifest.motion_tests.clone();
-        let motion_tests =
-            blocking(move || crate::motion_tests::load(&tests_root, tests_digest.as_deref()))
-                .await?;
+        let metadata = portable::metadata_directory(&directory)?;
+        let stored_manifest = manifest.clone();
+        let requirements = blocking(move || {
+            crate::requirements::catalog::load(
+                &metadata,
+                crate::requirements::catalog::Stored::of(&stored_manifest),
+            )
+        })
+        .await?;
         let history_directory = directory.clone();
         let blob_directory = self.root.join("blobs");
         let history =
@@ -141,7 +145,7 @@ impl Core {
             model_parent: None,
             model_source_revision: None,
             geometry_cache: Value::Null,
-            motion_tests: motion_tests.clone(),
+            requirements: requirements.clone(),
             job_snapshots: crate::Snapshots::default(),
             recordings: imported.recordings,
             recording_imports: imported.imports,
@@ -159,10 +163,12 @@ impl Core {
                 directory,
                 fingerprint: disk_baseline,
                 saved_revision: base_revision.clone(),
+                requirements: manifest.requirements_digest(),
                 recordings: manifest.recordings,
                 recording_fingerprint,
-                motion_tests: manifest.motion_tests,
-                motion_test_fingerprint: crate::motion_tests::catalog_fingerprint(&motion_tests)?,
+                requirements_fingerprint: crate::requirements::catalog::catalog_fingerprint(
+                    &requirements,
+                )?,
             }),
         };
         self.persist(&stored).await?;
@@ -270,22 +276,16 @@ impl Core {
             blocking(move || crate::origins::unchanged(&origin, None)).await?;
         }
         // A model view writes the project's requirements, checked against the
-        // archive digest last known on disk (project's or, for older views, its own).
+        // project's record of the catalog on disk. Views keep no record of
+        // their own: a copy goes stale as soon as another view or the project
+        // saves, and would then refuse every save.
         if let Some((catalog, project)) = project_tests {
-            stored.motion_tests = catalog;
+            stored.requirements = catalog;
             if let (Some(binding), Some(project)) = (stored.project.as_mut(), project)
                 && binding.directory == project.directory
-                && binding.motion_tests != project.motion_tests
             {
-                let disk = binding.directory.clone();
-                let on_disk = blocking(move || portable::read_project_metadata(&disk))
-                    .await
-                    .ok()
-                    .and_then(|loaded| loaded.manifest.motion_tests);
-                if on_disk == project.motion_tests {
-                    binding.motion_tests = project.motion_tests;
-                    binding.motion_test_fingerprint = project.motion_test_fingerprint;
-                }
+                binding.requirements = project.requirements;
+                binding.requirements_fingerprint = project.requirements_fingerprint;
             }
         }
         let revisions = stored.revisions.clone();
@@ -436,8 +436,18 @@ impl Core {
         {
             changes.insert("project.json".into(), "modified");
         }
+        // Keep assembly placements in step with the model files: renames are
+        // relinked, edits re-solved, and anything that cannot carry over is
+        // marked for review. A failure here must not hide the file changes.
+        let placements = if changes.is_empty() {
+            Value::Null
+        } else {
+            self.placements_synced(workspace_id)
+                .await
+                .unwrap_or_else(|e| json!({"error": e.to_string()}))
+        };
         Ok(
-            json!({"workspace_id":workspace_id,"revision":revision,"changed":changed,"fingerprint":loaded.fingerprint,"changes":changes}),
+            json!({"workspace_id":workspace_id,"revision":revision,"changed":changed,"fingerprint":fingerprint,"changes":changes,"placements":placements}),
         )
     }
     pub async fn stage_external_changes(
@@ -800,7 +810,7 @@ impl Core {
                         .is_some_and(|header| header.has_content)
                         || !ws.stored.jobs.is_empty()
                         || !ws.stored.recordings.is_empty()
-                        || !ws.stored.motion_tests.is_empty()
+                        || !ws.stored.requirements.is_empty()
                 },
                 |catalog| catalog.has_content,
             );
@@ -849,7 +859,6 @@ impl Core {
     /// Removes a workspace from Cadpad's recent list and deletes managed app data.
     /// Bound project folders on disk are left untouched.
     pub async fn forget_workspace(&self, workspace: &str) -> Result<()> {
-        self.motion_test_runs.forget(workspace);
         self.requirement_runs.forget(workspace);
         self.forget_requirement_views(workspace).await;
         let ui_points_here = tokio::fs::read(self.root.join("ui.json"))

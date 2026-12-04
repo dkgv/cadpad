@@ -146,7 +146,7 @@ fn at_arg(doc: &'static str, required: bool) -> ArgSpec {
 }
 
 impl Library {
-    fn build() -> Library {
+    pub(crate) fn build() -> Library {
         let len = Dimension::Length;
         let primitives = vec![
             PrimitiveDef {
@@ -219,6 +219,28 @@ impl Library {
                 result: Dimension::Volume,
                 accuracy: Accuracy::Exact,
                 template: "overlap volume of {a} and {b}",
+            },
+            PrimitiveDef {
+                name: "placed_overlap",
+                summary: "Deepest overlap (mm) between two placed STL instances over the free motion of the moving one, measured on the meshes in Rust.",
+                args: vec![
+                    parts("a", true, "first part of a placed STL file"),
+                    parts("b", true, "second part of a placed STL file"),
+                ],
+                result: len,
+                accuracy: Accuracy::Sampled,
+                template: "deepest overlap of {a} and {b} over its free motion",
+            },
+            PrimitiveDef {
+                name: "placed_clearance",
+                summary: "Smallest distance (mm) between two placed STL instances over the free motion of the moving one, measured on the meshes in Rust.",
+                args: vec![
+                    parts("a", true, "first part of a placed STL file"),
+                    parts("b", true, "second part of a placed STL file"),
+                ],
+                result: len,
+                accuracy: Accuracy::Sampled,
+                template: "smallest distance between {a} and {b} over its free motion",
             },
             PrimitiveDef {
                 name: "contact_area",
@@ -603,7 +625,7 @@ impl Library {
                 covers: vec![],
                 available: true,
                 settings: eps.clone(),
-                expands_to: vec!["interference"],
+                expands_to: vec!["interference", "placed_overlap"],
             },
             RuleDef {
                 name: "moves_freely",
@@ -625,7 +647,12 @@ impl Library {
                 covers: vec![],
                 available: true,
                 settings: eps.clone(),
-                expands_to: vec!["interference", "min_clearance"],
+                expands_to: vec![
+                    "interference",
+                    "min_clearance",
+                    "placed_overlap",
+                    "placed_clearance",
+                ],
             },
             RuleDef {
                 name: "blocked",
@@ -667,7 +694,7 @@ impl Library {
                 covers: vec![],
                 available: true,
                 settings: eps.clone(),
-                expands_to: vec!["interference"],
+                expands_to: vec!["interference", "placed_overlap"],
             },
             RuleDef {
                 name: "fits_bed",

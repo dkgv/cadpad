@@ -36,7 +36,7 @@
     "id": "c1.1",
     "origin": {
       "claim": "c1",
-      "library_version": "4dcfaf851485a08309fa506b8e408481a055c78f6532ef47d99991e1417528b8",
+      "library_version": "bf70fc04732700de677cce851213f8242faf97f9e36eaac0dd91cbd4c41baf03",
       "rule": "moves_freely"
     },
     "pairing": "each_pair",

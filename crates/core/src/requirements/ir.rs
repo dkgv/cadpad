@@ -108,6 +108,13 @@ pub enum PartName {
 pub struct PartRef {
     pub model: ModelRef,
     pub part: PartName,
+    /// The placed instance (`inst_` + 12 hex, from `list_placements`) this
+    /// reference means, for model files that are placed more than once. A
+    /// model file with exactly one placed instance needs none; with several,
+    /// a reference without one is `E_INSTANCE_AMBIGUOUS`. Only an id: never
+    /// a name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
 }
 
 impl PartRef {
@@ -271,7 +278,7 @@ pub enum StateSpace {
     /// One trace from the existing proxy dynamics engine, tied to one model.
     Simulate {
         model: ModelRef,
-        simulation: crate::motion_tests::SimulationState,
+        simulation: crate::requirements::simulation::SimulationState,
         when: When,
     },
     /// Every combination of the factors.
@@ -695,7 +702,99 @@ impl Token {
     }
 }
 
+/// How the user said two separate model files go together, when they said
+/// more than that they touch. It narrows the candidate placements the
+/// engine proposes to the ones that fit the words; the engine still finds
+/// them and the user still chooses between several.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PlacementIntent {
+    /// Every placement the engine finds (the default).
+    #[default]
+    Any,
+    /// End to end, in line ("their ends together", "butted end to end",
+    /// "continues the beam"): a flat end face of the moving part against a
+    /// flat end face of the fixed one across their long axes, side faces
+    /// flush so the two run on in one line.
+    EndToEnd,
+}
+
+impl PlacementIntent {
+    pub fn is_any(&self) -> bool {
+        *self == PlacementIntent::Any
+    }
+}
+
+/// One face of a model file that a placement must use: the face the user
+/// pointed at ("this face sits on that one", a face selected in the
+/// viewer). `face` is a face id from `describe_model_faces` or
+/// `find_model_face` (`plane_3`, `cylinder_0`), valid for the file's
+/// current content.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FaceRef {
+    pub model: ModelRef,
+    pub face: String,
+}
+
 /// One checkable statement: a library rule or primitive applied to arguments.
+/// A numeric position on the free motion of a placed instance, for a claim
+/// that should be judged at that one position instead of over the whole free
+/// range. It belongs to the requirement, never to the placement. Positions
+/// are measured from the reference pose of the placement's free motion (the
+/// solver's mid-range pose, as reported by `suggest_placements`), in the unit
+/// of the field name.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Pin {
+    /// Translation along a slide.
+    Slide {
+        mm: f64,
+        /// The moving instance, when both sides of the claim can move.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instance: Option<String>,
+    },
+    /// Axial advance along a helix (threads).
+    Helix {
+        advance_mm: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instance: Option<String>,
+    },
+    /// Turn about a spin axis.
+    Spin {
+        degrees: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instance: Option<String>,
+    },
+}
+
+impl Pin {
+    pub fn value(&self) -> f64 {
+        match self {
+            Pin::Slide { mm, .. } => *mm,
+            Pin::Helix { advance_mm, .. } => *advance_mm,
+            Pin::Spin { degrees, .. } => *degrees,
+        }
+    }
+    /// `slide`, `helix` or `spin`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Pin::Slide { .. } => "slide",
+            Pin::Helix { .. } => "helix",
+            Pin::Spin { .. } => "spin",
+        }
+    }
+    pub fn instance(&self) -> Option<&str> {
+        match self {
+            Pin::Slide { instance, .. }
+            | Pin::Helix { instance, .. }
+            | Pin::Spin { instance, .. } => instance.as_deref(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Claim {
@@ -715,6 +814,21 @@ pub struct Claim {
     /// Why, for `inferred` claims; shown in the review.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Judge a cross-model claim at fixed values of some of the free
+    /// parameters of the placed instances (see [`Pin`]); every parameter not
+    /// pinned is swept over its whole free range. Empty means all swept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pins: Vec<Pin>,
+    /// For a claim between two separate model files: how the user said they
+    /// go together (`end_to_end` for "their ends together, in a line").
+    /// Narrows the placements offered when they are not placed yet.
+    #[serde(default, skip_serializing_if = "PlacementIntent::is_any")]
+    pub placement: PlacementIntent,
+    /// For a claim between two separate model files: faces the placement
+    /// must use, at most one per file (the user's "this face", "the face I
+    /// selected"). The engine mates them and still finds the rest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placement_faces: Vec<FaceRef>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -913,6 +1027,15 @@ impl Requirement {
             }
             if let Some(span) = claim.span {
                 check_span(span, format!("{at}.span"), &mut out);
+            }
+            for (k, pin) in claim.pins.iter().enumerate() {
+                if !pin.value().is_finite() {
+                    out.push(Diagnostic::new(
+                        DiagnosticCode::ETypeRange,
+                        format!("{at}.pins[{k}]"),
+                        "a pin must be a finite number",
+                    ));
+                }
             }
             for (name, arg) in &claim.args {
                 self.validate_arg(arg, &format!("{at}.args.{name}"), &mut out);
@@ -1173,6 +1296,7 @@ mod tests {
                 builder: "b".into(),
             },
             part: PartName::Name("d".into()),
+            instance: None,
         });
         let rot = |axis: AxisRef, unit: Unit| StateSpace::Rotate {
             moving: part.clone(),
