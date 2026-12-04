@@ -84,7 +84,7 @@ pub(crate) fn stl_model_asset(inputs: &crate::Inputs) -> Option<(String, String)
     (format == "stl").then_some((entry, digest))
 }
 
-async fn read_project_model_file(directory: PathBuf, entry: &str) -> Result<Vec<u8>> {
+pub(crate) async fn read_project_model_file(directory: PathBuf, entry: &str) -> Result<Vec<u8>> {
     let relative = entry.to_owned();
     tokio::task::spawn_blocking(move || {
         let root = directory.canonicalize()?;
@@ -137,6 +137,17 @@ pub(crate) fn inputs_model_entry(inputs: &crate::Inputs) -> Option<(String, Stri
         .files
         .get(&inputs.entry_point)
         .and_then(|source| generated_model_entry(source))
+}
+
+/// When a model view targets a project STL/STEP file outside `assets/`, return
+/// `(project_relative_entry, managed_asset_key)` so external reloads re-read it.
+pub(crate) fn model_file_view_entry(inputs: &crate::Inputs) -> Option<(String, String)> {
+    let (entry, builder) = inputs_model_entry(inputs)?;
+    if builder == MODEL_FILE_BUILDER && !entry.starts_with("assets/") {
+        Some((entry.clone(), model_file_asset(&entry)))
+    } else {
+        None
+    }
 }
 
 /// A model tab shares the project folder, but its entry is a generated adapter

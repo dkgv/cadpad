@@ -1502,29 +1502,41 @@ export function App({host}:{host?:SessionHost}={}) {
     try {
       const result=await invoke<Project&{cancelled?:boolean}>('save_project',{workspace,revision:project.revision,saveAs});
       if(!result.cancelled){reconnectProjectFiles(workspace);if(activeWorkspace.current===workspace)adopt(result);}
-    }catch(e){if(activeWorkspace.current===workspace)setError(message(e));}finally{setBusy(false);}
+    }catch(e){setError(message(e));}finally{setBusy(false);}
   }
   // Bound projects write through quietly whenever the committed model changes.
   const externalNow=useRef(external);externalNow.current=external;
-  const autoSaving=useRef(false),autoSaveTimer=useRef<number|null>(null);
+  // Saves the committed revision even while a build or agent runs: the build only commits a newer
+  // revision, which saves next. A request during a save is never dropped; the running save loops.
+  // The one wait is a pending external change, which a save would overwrite (the backend refuses it too).
+  const autoSaving=useRef(false),autoSaveAgain=useRef(false),autoSaveTimer=useRef<number|null>(null);
   async function autoSaveBound(){
-    const current=currentProject.current;
-    if(!current||!hasUnsavedChanges(current)||current.saved_revision==null||autoSaving.current||mutationBusy.current||externalNow.current?.changed)return;
-    if(liveJob.current&&['queued','running'].includes(liveJob.current.state))return;
+    autoSaveAgain.current=true;
+    if(autoSaving.current)return;
     autoSaving.current=true;
-    const workspace=current.workspace_id;
     try{
-      const result=await invoke<Project&{cancelled?:boolean}>('save_project',{workspace,revision:current.revision,saveAs:false});
-      if(!result.cancelled&&activeWorkspace.current===workspace)adopt(result);
-    }catch(error){if(activeWorkspace.current===workspace)setError(message(error));}
-    finally{autoSaving.current=false;}
+      while(autoSaveAgain.current){
+        autoSaveAgain.current=false;
+        const current=currentProject.current;
+        if(!current||!hasUnsavedChanges(current)||current.saved_revision==null||externalNow.current?.changed)return;
+        const workspace=current.workspace_id;
+        try{
+          const result=await invoke<Project&{cancelled?:boolean}>('save_project',{workspace,revision:current.revision,saveAs:false});
+          if(!result.cancelled&&activeWorkspace.current===workspace)adopt(result);
+        }catch(error){
+          // A newer revision arrived before the save began; its own change saves it.
+          if(errorCode(error)==='REVISION_CONFLICT')continue;
+          if(activeWorkspace.current===workspace)setError(message(error));
+        }
+      }
+    }finally{autoSaving.current=false;}
   }
   useEffect(()=>{
     if(!project||!hasUnsavedChanges(project)||project.saved_revision==null)return;
     if(autoSaveTimer.current!==null)window.clearTimeout(autoSaveTimer.current);
     autoSaveTimer.current=window.setTimeout(()=>void autoSaveBound(),450);
     return()=>{if(autoSaveTimer.current!==null)window.clearTimeout(autoSaveTimer.current);};
-  },[project?.dirty,project?.unsaved_changes,project?.model_source_dirty,project?.revision,project?.saved_revision,project?.workspace_id,job?.state,agentTurn?.state,external?.changed]);
+  },[project?.dirty,project?.unsaved_changes,project?.model_source_dirty,project?.revision,project?.saved_revision,project?.workspace_id,external?.changed]);
   const trackExternal=!host||!host.modelEntry||host.visible;
   useEffect(() => {
     if(!trackExternal||!project?.external_tracking){externalCheck.current=()=>{};setExternal(null);return;}

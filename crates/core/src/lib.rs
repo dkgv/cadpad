@@ -266,6 +266,9 @@ pub struct Core {
     activity: tokio::sync::broadcast::Sender<events::Activity>,
     motion_events: tokio::sync::broadcast::Sender<motion::Snapshot>,
     blob_publication: Arc<tokio::sync::RwLock<()>>,
+    /// Held for a whole project Save. Tabs of one project share a folder, and
+    /// two interleaved saves could leave the folder and the record disagreeing.
+    project_saves: Arc<tokio::sync::Mutex<()>>,
     display_publication: Arc<tokio::sync::RwLock<()>>,
     cache_collection: Arc<Mutex<()>>,
     thumbnail_cache: Arc<Mutex<project_entry::ThumbnailCache>>,
@@ -422,6 +425,7 @@ impl Core {
             activity: tokio::sync::broadcast::channel(128).0,
             motion_events: tokio::sync::broadcast::channel(32).0,
             blob_publication: Arc::new(tokio::sync::RwLock::new(())),
+            project_saves: Arc::default(),
             display_publication: Arc::new(tokio::sync::RwLock::new(())),
             cache_collection: Arc::new(Mutex::new(())),
             thumbnail_cache: Default::default(),

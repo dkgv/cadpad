@@ -216,6 +216,7 @@ impl Core {
         destination: Option<PathBuf>,
         folder: bool,
     ) -> Result<portable::Binding> {
+        let _save = self.project_saves.lock().await;
         let _memory = self.pin_workspace(workspace_id).await?;
         let project_tests = self.project_requirements(workspace_id).await?;
         let _publication = self.blob_publication.read().await;
@@ -349,12 +350,49 @@ impl Core {
             )
         };
         let directory = binding.directory.clone();
+        let model_file = if model_view {
+            crate::project_entry::model_file_view_entry(&inputs)
+        } else {
+            None
+        };
+        let model_file_hash = if let Some((entry, _)) = &model_file {
+            match crate::project_entry::read_project_model_file(directory.clone(), entry).await {
+                Ok(bytes) => Some(portable::bytes_hash(&bytes)),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
         let mut loaded = blocking(move || portable::read_project_metadata(&directory)).await?;
         if model_view {
             crate::project_entry::keep_model_view_entry(&inputs, &mut loaded.inputs);
         }
-        let changed = loaded.fingerprint != binding.fingerprint;
+        let model_file_changed = model_file.as_ref().is_some_and(|(_, asset)| {
+            model_file_hash.as_deref() != inputs.assets.get(asset).map(String::as_str)
+        });
+        let changed = loaded.fingerprint != binding.fingerprint || model_file_changed;
+        let fingerprint = if model_file.is_some() {
+            format!(
+                "{}:{}",
+                loaded.fingerprint,
+                model_file_hash.as_deref().unwrap_or("missing")
+            )
+        } else {
+            loaded.fingerprint.clone()
+        };
         let mut changes = BTreeMap::new();
+        if let Some((entry, _)) = &model_file
+            && model_file_changed
+        {
+            changes.insert(
+                entry.clone(),
+                if model_file_hash.is_some() {
+                    "modified"
+                } else {
+                    "deleted"
+                },
+            );
+        }
         for path in inputs.files.keys().chain(loaded.inputs.files.keys()) {
             if inputs.files.get(path) != loaded.inputs.files.get(path) {
                 changes.insert(
@@ -447,7 +485,7 @@ impl Core {
                 "Conflict choices apply only to standalone Python origins",
             ));
         }
-        let directory = {
+        let (directory, model_file) = {
             let workspaces = self.workspace(workspace_id).await?;
             let ws = workspaces
                 .get(workspace_id)
@@ -458,21 +496,57 @@ impl Core {
                     "Reload base is no longer current",
                 ));
             }
-            ws.stored
+            let dir = ws
+                .stored
                 .project
                 .as_ref()
                 .ok_or_else(|| {
                     Error::domain("INVALID_REQUEST", "Workspace has no saved project folder")
                 })?
                 .directory
-                .clone()
+                .clone();
+            let model_file = if ws.stored.model_parent.is_some() {
+                crate::project_entry::model_file_view_entry(&ws.stored.current_revision().inputs)
+            } else {
+                None
+            };
+            (dir, model_file)
+        };
+        let model_file_blob = if let Some((entry, _)) = &model_file {
+            match crate::project_entry::read_project_model_file(directory.clone(), entry).await {
+                Ok(bytes) => {
+                    let digest = portable::bytes_hash(&bytes);
+                    Some((digest, bytes))
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
         };
         let loaded = self.load_portable(directory).await?;
-        if loaded.fingerprint != observed_fingerprint {
+        let effective_fingerprint = if model_file.is_some() {
+            format!(
+                "{}:{}",
+                loaded.fingerprint,
+                model_file_blob
+                    .as_ref()
+                    .map(|(digest, _)| digest.as_str())
+                    .unwrap_or("missing")
+            )
+        } else {
+            loaded.fingerprint.clone()
+        };
+        if effective_fingerprint != observed_fingerprint {
             return Err(Error::domain(
                 "REVISION_CONFLICT",
                 "Project files changed again; review the latest external changes",
             ));
+        }
+        if let Some((digest, bytes)) = &model_file_blob {
+            let mut blobs = BTreeMap::new();
+            blobs.insert(digest.clone(), bytes.clone());
+            let blobs_dir = self.root.join("blobs");
+            blocking(move || portable::store_blobs(&blobs_dir, &blobs)).await?;
         }
         let mut workspaces = self.workspace(workspace_id).await?;
         self.ensure_actor_active(actor)?;
@@ -489,6 +563,13 @@ impl Core {
                 &ws.stored.current_revision().inputs,
                 &mut inputs,
             );
+            if let Some((_, asset)) = &model_file {
+                if let Some((digest, _)) = &model_file_blob {
+                    inputs.assets.insert(asset.clone(), digest.clone());
+                } else {
+                    inputs.assets.remove(asset);
+                }
+            }
         }
         crate::project_entry::reset_missing_model_entry(&mut inputs);
         let mut draft = Self::input_draft(inputs, base, actor);
