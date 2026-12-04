@@ -131,6 +131,18 @@ function Thinking({ step, live }: { step: Extract<AgentStep, { kind: 'thinking' 
   return <details className="step-thinking"><summary>Thought</summary><p>{step.text.trim()}</p></details>;
 }
 
+function ToolGroup({ group, live, now, idKey }: { group: ToolStep[]; live: boolean; now: number; idKey: number }) {
+  const list = <ul className="step-tools">{group.map((tool, n) => <ToolRow key={tool.id ?? `${idKey}-${n}`} step={tool} now={now} />)}</ul>;
+  if (group.length <= 1 || (live && group.some(tool => tool.state === 'running'))) return list;
+  const hasTiming = group.some(tool => (tool.started_at ?? 0) > 0);
+  const totalMs = group.reduce((sum, tool) => sum + (tool.started_at && tool.finished_at ? Math.max(0, tool.finished_at - tool.started_at) : 0), 0);
+  const failed = group.filter(tool => tool.state === 'failed').length;
+  return <details className="step-thinking step-tool-group">
+    <summary>{group.length} tool calls{hasTiming && <span className="step-time">{duration(totalMs)}</span>}{failed ? ` · ${failed} needed another try` : ''}</summary>
+    {list}
+  </details>;
+}
+
 /** Thinking, narration and tool calls in the order they happened. */
 export function StepList({ steps, live, resolveModel, onOpenModel }: { steps: AgentStep[]; live: boolean } & ModelLinkProps) {
   const now = useNow(live && steps.some(step => step.kind === 'tool' && step.state === 'running'));
@@ -141,7 +153,7 @@ export function StepList({ steps, live, resolveModel, onOpenModel }: { steps: Ag
       const group: ToolStep[] = [];
       while (i < steps.length && steps[i].kind === 'tool') group.push(steps[i++] as ToolStep);
       i--;
-      out.push(<ul key={`tools${i}`} className="step-tools">{group.map((tool, n) => <ToolRow key={tool.id ?? `${i}-${n}`} step={tool} now={now} />)}</ul>);
+      out.push(<ToolGroup key={`tools${i}`} group={group} live={live} now={now} idKey={i} />);
     } else if (step.kind === 'thinking') out.push(<Thinking key={`think${i}`} step={step} live={live} />);
     else if (step.text.trim()) out.push(<Markdown key={`text${i}`} text={step.text} resolveModel={resolveModel} onOpenModel={onOpenModel} />);
   }

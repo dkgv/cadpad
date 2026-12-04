@@ -26,6 +26,10 @@ impl Endpoints {
     }
 }
 
+pub(crate) fn assistant_endpoint() -> String {
+    format!("{}/v1/chat/completions", Endpoints::resolve().base_url)
+}
+
 fn env_url(name: &str, fallback: &str) -> String {
     std::env::var(name)
         .ok()

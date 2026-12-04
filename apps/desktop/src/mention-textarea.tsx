@@ -1,9 +1,12 @@
-import React,{useEffect,useId,useRef,useState} from 'react';
+import React,{useEffect,useId,useLayoutEffect,useRef,useState} from 'react';
+import {Channel} from '@tauri-apps/api/core';
 import {createPortal} from 'react-dom';
+import {connectNativeStream} from './native-stream';
 import {Icon} from './ui';
 import {MentionList,clampIndex,filterMentions,matchesMention,mentionPopupPosition,orderMentions,useMentionSelection,type MentionChoice} from './mention-list';
 import {PART_FORMAT_ORDER,parsePartFile,partFileKey,partFileRank} from './part-files';
 import {StlThumbnail} from './stl-thumbnail';
+import {matchSlashCommands,slashQuery,type SlashCommand} from './slash-commands';
 
 const byName=new Intl.Collator(undefined,{sensitivity:'base'}).compare;
 
@@ -33,7 +36,19 @@ export function projectFolders(files:string[]=[]):string[]{
   return [...folders].sort(byName);
 }
 
-export type MentionItem={kind:'folder'|'file';path:string;label?:string;detail?:string;paths?:string[]};
+export type MentionItem={kind:'folder'|'file';path:string;label?:string;detail?:string;paths?:string[];thumbnail?:string};
+
+function chipThumbnail(item:MentionItem):string|undefined{
+  if(item.thumbnail)return item.thumbnail;
+  if(item.kind!=='file')return undefined;
+  return (item.paths??[item.path]).find(path=>parsePartFile(path)?.extension==='stl');
+}
+
+/** Shorthand chip label for an embedded file or folder (basename, with full path in tooltip). */
+export function mentionShortLabel(item:MentionItem):string{
+  const source=item.label??item.path;
+  return source.split('/').at(-1)||source;
+}
 
 /**
  * File rows for the mention list. `part.stl` and `part.step` are two exports of
@@ -62,27 +77,182 @@ export function projectFileMentions(files:string[]=[]):MentionItem[]{
   return items.sort((a,b)=>byName(a.label??a.path,b.label??b.path));
 }
 
-type Props=Omit<React.TextareaHTMLAttributes<HTMLTextAreaElement>,'value'|'onChange'> & {
+const isChip=(node:Node|null|undefined):node is HTMLElement=>node?.nodeType===1&&(node as HTMLElement).classList.contains('req-chip');
+const isPad=(node:Node)=>(node as HTMLElement).dataset?.pad==='1';
+
+function makeChip(item:MentionItem){
+  const chip=document.createElement('span');
+  const paths=item.paths??[item.path];
+  const label=mentionShortLabel(item);
+  chip.className=item.kind==='folder'?'req-chip folder-chip':'req-chip';
+  chip.setAttribute('contenteditable','false');
+  chip.dataset.raw=paths.map(path=>`@${path}`).join(' ');
+  chip.dataset.kind=item.kind;
+  chip.dataset.path=item.path;
+  const thumbnail=chipThumbnail(item);
+  if(thumbnail)chip.dataset.thumbnail=thumbnail;
+  chip.title=paths.join(' · ');
+  chip.setAttribute('aria-label',item.kind==='folder'?`Folder ${item.path}`:`File ${paths.join(', ')}`);
+  chip.textContent=label.length>48?`${label.slice(0,47)}…`:label;
+  return chip;
+}
+
+/** Text becomes text nodes with a <br> per newline, so every line break is explicit. */
+function textNodes(text:string):Node[]{
+  const nodes:Node[]=[];
+  text.split('\n').forEach((line,index)=>{
+    if(index)nodes.push(document.createElement('br'));
+    if(line)nodes.push(document.createTextNode(line));
+  });
+  return nodes;
+}
+
+/** Parse plain text with `@path` mentions into text nodes and inline shorthand chips. */
+function nodesFor(text:string,items:MentionItem[]):Node[]{
+  if(!text)return [];
+  if(!items.length)return textNodes(text);
+  const groupedByFirst=new Map<string,MentionItem>();
+  const singleByPath=new Map<string,MentionItem>();
+  for(const item of items){
+    if(item.paths&&item.paths.length>1){
+      groupedByFirst.set(normalize(item.paths[0]),item);
+      for(const path of item.paths){
+        const key=normalize(path);
+        if(!singleByPath.has(key))singleByPath.set(key,{kind:item.kind,path});
+      }
+    }else{
+      singleByPath.set(normalize(item.path),item);
+    }
+  }
+  const nodes:Node[]=[];
+  const pattern=/(^|[\s\n])@([^\s@]+)/g;
+  let last=0,match:RegExpExecArray|null;
+  while((match=pattern.exec(text))){
+    const prefix=match[1],rawToken=match[2];
+    const atStart=match.index+prefix.length;
+    if(atStart<last)continue;
+    const clean=rawToken.replace(/[.,:;)?!]+$/,'');
+    const trailing=rawToken.slice(clean.length);
+    const normalized=clean?normalize(clean):'';
+    if(!normalized)continue;
+    if(!trailing){
+      const group=groupedByFirst.get(normalized);
+      if(group?.paths){
+        const expected=group.paths.map(path=>`@${path}`).join(' ');
+        const end=atStart+expected.length;
+        const after=text.slice(end,end+1);
+        if(text.startsWith(expected,atStart)&&(!after||/[\s\n.,:;)?!]/.test(after))){
+          if(atStart>last)nodes.push(...textNodes(text.slice(last,atStart)));
+          nodes.push(makeChip(group));
+          last=end;
+          pattern.lastIndex=end;
+          continue;
+        }
+      }
+    }
+    const found=singleByPath.get(normalized);
+    if(!found)continue;
+    if(atStart>last)nodes.push(...textNodes(text.slice(last,atStart)));
+    nodes.push(makeChip(found));
+    if(trailing)nodes.push(...textNodes(trailing));
+    last=match.index+match[0].length;
+  }
+  if(last<text.length)nodes.push(...textNodes(text.slice(last)));
+  return nodes;
+}
+
+function serialize(root:Node):string{
+  let out='';
+  for(const child of Array.from(root.childNodes)){
+    if(child.nodeType===Node.TEXT_NODE)out+=(child.textContent??'').replace(/\u00a0/g,' ');
+    else if(isChip(child))out+=child.dataset.raw??'';
+    else if(child.nodeName==='BR'){if(!isPad(child))out+='\n';}
+    else if(child.nodeType===1){
+      // Browsers may wrap lines in blocks; flatten them to newlines.
+      if(out&&!out.endsWith('\n'))out+='\n';
+      out+=serialize(child);
+    }
+  }
+  return out;
+}
+
+type Props=Omit<React.HTMLAttributes<HTMLDivElement>,'children'|'onChange'> & {
   value:string;
   onValueChange:(value:string)=>void;
   items:MentionItem[];
   onMention?:(item:MentionItem)=>void;
   /** Project-relative entries open in model tabs; they list first until a filter is typed. */
   openModels?:string[];
-  /** When set, STL rows show a quick-render of the mesh from this workspace. */
+  /** When set, STL rows and chips show a quick-render of the mesh from this workspace. */
   workspace?:string;
+  placeholder?:string;
+  autoFocus?:boolean;
+  rows?:number;
+  /** Commands offered when the whole message is a single `/token`. */
+  commands?:SlashCommand[];
 };
 
-type Mention={start:number;end:number;query:string};
+type Mention={node:Text;start:number;end:number;query:string};
 
-/** A textarea that opens a file/folder picker when the user types `@`. */
-export function MentionTextarea({value,onValueChange,items,onMention,openModels=[],workspace,onKeyDown,onPaste,onBlur,onFocus,onClick,...props}:Props){
+/** A rich inline-chip text input that opens a file/folder picker when the user types `@`. */
+export function MentionTextarea({value,onValueChange,items,onMention,openModels=[],workspace,placeholder,autoFocus,rows:_rows,className,onKeyDown,onPaste,onBlur,onFocus,onClick,commands,...props}:Props){
   const [mention,setMention]=useState<Mention|null>(null);
+  const [empty,setEmpty]=useState(!value);
   const [position,setPosition]=useState<React.CSSProperties>({left:0,top:0,width:320,maxHeight:300});
-  const area=useRef<HTMLTextAreaElement>(null),popup=useRef<HTMLDivElement>(null),dismissed=useRef<{start:number}|null>(null),choosing=useRef(false);
+  const [preview,setPreview]=useState<{path:string;left:number;top:number}|null>(null);
+  const [focused,setFocused]=useState(false);
+  const [slashDismissed,setSlashDismissed]=useState<string|null>(null);
+  const editor=useRef<HTMLDivElement>(null),popup=useRef<HTMLDivElement>(null);
+  const lastValue=useRef<string|null>(null);
+  const dismissed=useRef<{node:Node;start:number}|null>(null);
   const id=useId();
   const open=!!mention;
   const query=mention?.query??'';
+  // Slash commands: the whole message is `/token`, matched against names and aliases.
+  const typedCommand=commands?.length?slashQuery(value):null;
+  const commandMatches=typedCommand!==null?matchSlashCommands(commands!,typedCommand):[];
+  const slashOpen=!open&&focused&&typedCommand!==null&&slashDismissed!==value&&commandMatches.length>0;
+  const commandChoices:MentionChoice[]=slashOpen?commandMatches.map(command=>{
+    // One label whatever was typed: the name, with aliases in parentheses, e.g. "/clear (new)".
+    const label=command.aliases?.length?`/${command.name} (${command.aliases.join(', ')})`:`/${command.name}`;
+    return {
+      key:`command:${command.id}`,
+      label,
+      detail:command.disabled&&command.disabledReason?command.disabledReason:command.description,
+      title:[command.name,...(command.aliases??[])].map(name=>`/${name}`).join(', '),
+      icon:command.icon?<Icon name={command.icon} size={14}/>:undefined,
+      disabled:command.disabled,
+    };
+  }):[];
+  const slash=useMentionSelection(commandChoices.length,0);
+  const slashIndex=clampIndex(slash.active,commandChoices.length);
+  const popupOpen=open||slashOpen;
+
+  const hasPythonThumb=!!workspace&&items.some(item=>item.thumbnail?.includes('.py#'));
+  useEffect(()=>{
+    if(hasPythonThumb)return connectNativeStream('prepare_thumbnail_runtime',new Channel(),()=>{});
+  },[workspace,hasPythonThumb]);
+
+  useEffect(()=>{
+    if(!preview)return;
+    const dismiss=()=>setPreview(null);
+    window.addEventListener('scroll',dismiss,true);
+    window.addEventListener('resize',dismiss);
+    return()=>{window.removeEventListener('scroll',dismiss,true);window.removeEventListener('resize',dismiss);};
+  },[preview]);
+
+  function hoverChip(event:React.MouseEvent){
+    const chip=event.target;
+    if(!workspace||!(chip instanceof HTMLElement)||!isChip(chip)||!chip.dataset.thumbnail){
+      setPreview(null);
+      return;
+    }
+    const rect=chip.getBoundingClientRect();
+    const left=Math.max(4,Math.min(rect.left,window.innerWidth-100));
+    const top=rect.bottom+100<=window.innerHeight?rect.bottom+4:Math.max(4,rect.top-100);
+    setPreview({path:chip.dataset.thumbnail,left,top});
+  }
+
   // Files of open tabs (and their folders) come first until the user narrows the
   // list; then the closest match ranks on top.
   const openRank=(item:MentionItem)=>{
@@ -110,77 +280,228 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
 
   function close(){setMention(null);}
   function place(){
-    const node=area.current;if(!node)return;
+    const node=editor.current;if(!node)return;
     setPosition(mentionPopupPosition(node.getBoundingClientRect(),{minWidth:420}));
   }
-  function detect(node=area.current){
-    if(choosing.current){close();return;}
-    if(!node){close();return;}
-    const caret=node.selectionStart??node.value.length;
-    const before=node.value.slice(0,caret);
-    const match=/(^|[\s\n])@([^@\r\n]*)$/.exec(before);
+
+  useEffect(()=>{slash.reset();},[typedCommand]);
+  // Esc hides the commands for the current text only; editing it offers them again.
+  useEffect(()=>{if(slashDismissed!==null&&slashDismissed!==value)setSlashDismissed(null);},[value]);
+  useLayoutEffect(()=>{if(slashOpen)place();},[slashOpen]);
+
+  function runCommand(choice:MentionChoice|undefined){
+    const command=choice&&commandMatches.find(candidate=>`command:${candidate.id}`===choice.key);
+    if(!command||command.disabled)return;
+    editor.current?.replaceChildren();
+    lastValue.current='';setEmpty(true);setPreview(null);
+    onValueChange('');
+    command.run();
+  }
+
+  /** Keep a spare <br> after a trailing newline: browsers do not draw an empty last line otherwise. */
+  function padTrailing(root:HTMLElement){
+    root.querySelectorAll(':scope>br[data-pad]').forEach(node=>node.remove());
+    if(root.lastChild?.nodeName==='BR'){const pad=document.createElement('br');pad.dataset.pad='1';root.append(pad);}
+  }
+  function fill(root:HTMLElement,text:string){
+    root.replaceChildren(...nodesFor(text,items));padTrailing(root);
+  }
+
+  // The DOM is the source of truth while typing; an outside change (reset, tab switch) rebuilds it.
+  useLayoutEffect(()=>{
+    const root=editor.current;if(!root||value===lastValue.current)return;
+    setPreview(null);fill(root,value);lastValue.current=value;setEmpty(!value);
+  },[value]);
+  useEffect(()=>{
+    const root=editor.current;
+    if(!root||!value)return;
+    if(document.activeElement!==root){fill(root,value);return;}
+    // Refresh thumbnail metadata on existing chips without disturbing the active caret.
+    root.querySelectorAll<HTMLElement>('.req-chip').forEach(chip=>{
+      const path=chip.dataset.path;if(!path)return;
+      const item=items.find(candidate=>candidate.path===path||candidate.paths?.includes(path));
+      const thumb=item?chipThumbnail(item):undefined;
+      if(thumb)chip.dataset.thumbnail=thumb;else delete chip.dataset.thumbnail;
+    });
+  },[items]);
+  useEffect(()=>{if(autoFocus)editor.current?.focus();},[]);
+
+  function emit(){
+    const root=editor.current;if(!root)return;
+    if(!root.querySelector('.req-chip,br:not([data-pad])')&&!(root.textContent??''))root.replaceChildren();
+    else padTrailing(root);
+    const next=serialize(root);
+    setEmpty(!next);
+    if(next!==lastValue.current){lastValue.current=next;onValueChange(next);}
+  }
+
+  function detect(){
+    const root=editor.current,selection=window.getSelection();
+    if(!root||!selection||!selection.rangeCount||!selection.isCollapsed||!root.contains(selection.anchorNode)){close();return;}
+    const node=selection.anchorNode;
+    if(!node||node.nodeType!==Node.TEXT_NODE){close();dismissed.current=null;return;}
+    const offset=selection.anchorOffset;
+    const before=(node.textContent??'').slice(0,offset);
+    const match=/(^|[\s\u00a0])@([^@\r\n]*)$/.exec(before);
     if(!match){close();dismissed.current=null;return;}
     const start=before.length-match[2].length-1,nextQuery=match[2],trimmed=nextQuery.trim();
     // Spaces are part of the query ("@v5 fra"); close once a multi-word query
     // stops matching so the popup cannot linger through the rest of a sentence.
     const closes=!trimmed?nextQuery.length>0:trimmed.includes(' ')&&!mentionMatches(trimmed);
     if(closes){close();dismissed.current=null;return;}
-    if(dismissed.current&&dismissed.current.start===start){close();return;}
-    const same=!!mention&&mention.start===start&&mention.end===caret&&mention.query===nextQuery;
-    setMention(current=>current&&current.start===start&&current.end===caret&&current.query===nextQuery?current:{start,end:caret,query:nextQuery});
+    if(dismissed.current&&dismissed.current.node===node&&dismissed.current.start===start){close();return;}
+    const same=!!mention&&mention.node===node&&mention.start===start&&mention.end===offset&&mention.query===nextQuery;
+    setMention(current=>current&&current.node===node&&current.start===start&&current.end===offset&&current.query===nextQuery?current:{node:node as Text,start,end:offset,query:nextQuery});
     if(!same)reset();
     place();
   }
 
   useEffect(()=>{
-    if(!open)return;
-    const outside=(event:PointerEvent)=>{if(!popup.current?.contains(event.target as Node)&&!area.current?.contains(event.target as Node))close();};
-    const dismiss=()=>close();
-    document.addEventListener('pointerdown',outside,true);window.addEventListener('resize',dismiss);window.addEventListener('scroll',dismiss,true);
-    return()=>{document.removeEventListener('pointerdown',outside,true);window.removeEventListener('resize',dismiss);window.removeEventListener('scroll',dismiss,true);};
-  },[open]);
+    document.addEventListener('selectionchange',detect);
+    return()=>document.removeEventListener('selectionchange',detect);
+  },[detect]);
+
+  useEffect(()=>{
+    if(!popupOpen)return;
+    const outside=(event:PointerEvent)=>{if(!popup.current?.contains(event.target as Node)&&!editor.current?.contains(event.target as Node))close();};
+    const onResize=()=>place();
+    const onScroll=(event:Event)=>{if(popup.current?.contains(event.target as Node))return;place();};
+    document.addEventListener('pointerdown',outside,true);window.addEventListener('resize',onResize);window.addEventListener('scroll',onScroll,true);
+    return()=>{document.removeEventListener('pointerdown',outside,true);window.removeEventListener('resize',onResize);window.removeEventListener('scroll',onScroll,true);};
+  },[popupOpen]);
   useEffect(()=>{if(open&&!value)close();},[value,open]);
   useEffect(()=>{if(open)popup.current?.querySelector(`[data-mention-index="${activeIndex}"]`)?.scrollIntoView({block:'nearest'});},[activeIndex,open,query]);
 
+  /** Replace `range` with `nodes`, leaving the caret after them. */
+  function insertAt(range:Range,nodes:Node[]){
+    range.deleteContents();
+    const fragment=document.createDocumentFragment();
+    fragment.append(...nodes);
+    const tail=fragment.lastChild;
+    range.insertNode(fragment);
+    if(tail){
+      const after=document.createRange();after.setStartAfter(tail);after.collapse(true);
+      const selection=window.getSelection();selection?.removeAllRanges();selection?.addRange(after);
+    }
+  }
+
   function chooseMany(picks:MentionItem[]){
-    const current=mention,node=area.current;if(!current||!node||!picks.length)return;
-    const parts=picks.flatMap(item=>(item.paths??[item.path]).map(path=>`@${path} `));
-    const inserted=parts.join('');
-    const next=node.value.slice(0,current.start)+inserted+node.value.slice(current.end);
-    // Detection matches the last @ in the inserted run, so dismiss that one: the
-    // trailing spaces (single or multi insert) must not reopen the picker.
-    const last=parts[parts.length-1];
-    choosing.current=true;onValueChange(next);picks.forEach(item=>onMention?.(item));close();
-    dismissed.current={start:current.start+inserted.length-last.length};
-    requestAnimationFrame(()=>{
-      const caret=current.start+inserted.length;
-      node.focus();node.setSelectionRange(caret,caret);choosing.current=false;detect(node);
-    });
+    const current=mention;if(!current||!picks.length)return;
+    const range=document.createRange();
+    range.setStart(current.node,current.start);range.setEnd(current.node,current.end);
+    // The space after each chip gives the caret a text position to rest in.
+    const nodes=picks.flatMap(item=>[makeChip(item),document.createTextNode(' ')]);
+    insertAt(range,nodes);
+    close();dismissed.current=null;emit();
+    picks.forEach(item=>onMention?.(item));
+  }
+
+  /** The chip directly before (or after) a collapsed caret, if any. */
+  function adjacentChip(forward:boolean):HTMLElement|null{
+    const selection=window.getSelection();
+    if(!selection||!selection.rangeCount||!selection.isCollapsed)return null;
+    const node=selection.anchorNode,offset=selection.anchorOffset;
+    if(!node)return null;
+    let neighbour:Node|null;
+    if(node.nodeType===Node.TEXT_NODE){
+      const length=(node.textContent??'').length;
+      if(!forward&&offset===0)neighbour=node.previousSibling;
+      else if(forward&&offset===length)neighbour=node.nextSibling;
+      else return null;
+    }else neighbour=forward?node.childNodes[offset]??null:node.childNodes[offset-1]??null;
+    while(neighbour&&neighbour.nodeType===Node.TEXT_NODE&&!(neighbour.textContent??'')){
+      neighbour=forward?neighbour.nextSibling:neighbour.previousSibling;
+    }
+    return isChip(neighbour)?neighbour:null;
+  }
+
+  function handleKeyDown(event:React.KeyboardEvent<HTMLDivElement>){
+    if(event.nativeEvent.isComposing){onKeyDown?.(event);return;}
+    if(slashOpen){
+      if(event.key==='ArrowDown'||event.key==='ArrowUp'){event.preventDefault();event.stopPropagation();slash.move(event.key==='ArrowDown'?1:-1);return;}
+      if((event.key==='Enter'||event.key==='Tab')&&!event.shiftKey){
+        // Never send a command name as a chat message, even when it can't run right now.
+        event.preventDefault();event.stopPropagation();
+        runCommand(commandChoices[slashIndex]);
+        return;
+      }
+      if(event.key==='Escape'){event.preventDefault();event.stopPropagation();setSlashDismissed(value);return;}
+    }
+    if(open&&choices.length){
+      if(event.key==='ArrowDown'){event.preventDefault();event.stopPropagation();move(1,event.shiftKey);return;}
+      if(event.key==='ArrowUp'){event.preventDefault();event.stopPropagation();move(-1,event.shiftKey);return;}
+      if((event.key==='Enter'||event.key==='Tab')&&!event.shiftKey&&activeIndex>=0){
+        event.preventDefault();event.stopPropagation();
+        const picks=[...selected].sort((a,b)=>a-b).map(index=>choices[index]).filter((choice):choice is MentionChoice=>!!choice);
+        if(picks.length)chooseChoices(picks);
+        return;
+      }
+    }
+    if(open&&event.key==='Escape'){event.preventDefault();event.stopPropagation();if(mention)dismissed.current={node:mention.node,start:mention.start};close();return;}
+    if((event.key==='Backspace'||event.key==='Delete')&&!event.metaKey&&!event.altKey&&!event.ctrlKey){
+      const chip=adjacentChip(event.key==='Delete');
+      if(chip){
+        event.preventDefault();
+        const range=document.createRange();range.setStartBefore(chip);range.collapse(true);
+        chip.remove();
+        const selection=window.getSelection();selection?.removeAllRanges();selection?.addRange(range);
+        emit();detect();
+        return;
+      }
+    }
+    onKeyDown?.(event);
+    if(event.key==='Enter'&&!event.defaultPrevented){
+      event.preventDefault();
+      const selection=window.getSelection();
+      if(selection?.rangeCount)insertAt(selection.getRangeAt(0),[document.createElement('br')]);
+      emit();
+    }
+  }
+
+  function handlePaste(event:React.ClipboardEvent<HTMLDivElement>){
+    onPaste?.(event);
+    if(event.defaultPrevented)return;
+    event.preventDefault();
+    const text=event.clipboardData.getData('text/plain').replace(/\r\n?/g,'\n');
+    const selection=window.getSelection();
+    if(!text||!selection?.rangeCount)return;
+    insertAt(selection.getRangeAt(0),nodesFor(text,items));
+    emit();detect();
+  }
+
+  // Copy a selection as raw `@path` mentions, so pasting elsewhere (or back) keeps the chips.
+  function handleCopy(event:React.ClipboardEvent<HTMLDivElement>){
+    const selection=window.getSelection();
+    if(!selection?.rangeCount||selection.isCollapsed)return;
+    const holder=document.createElement('div');holder.append(selection.getRangeAt(0).cloneContents());
+    event.clipboardData.setData('text/plain',serialize(holder));event.preventDefault();
+  }
+
+  function handleCut(event:React.ClipboardEvent<HTMLDivElement>){
+    handleCopy(event);
+    const selection=window.getSelection();
+    if(selection?.rangeCount&&!selection.isCollapsed){selection.getRangeAt(0).deleteContents();emit();}
   }
 
   return <>
-    <textarea {...props} ref={area} value={value} aria-haspopup="listbox" aria-expanded={open} aria-controls={open?`${id}-results`:undefined} aria-activedescendant={open&&choices.length&&activeIndex>=0?`${id}-option-${activeIndex}`:undefined}
-      onChange={event=>{onValueChange(event.target.value);detect(event.currentTarget);}}
-      onKeyDown={event=>{
-        if(event.nativeEvent.isComposing){onKeyDown?.(event);return;}
-        if(open&&choices.length){
-          if(event.key==='ArrowDown'){event.preventDefault();event.stopPropagation();move(1,event.shiftKey);return;}
-          if(event.key==='ArrowUp'){event.preventDefault();event.stopPropagation();move(-1,event.shiftKey);return;}
-          if((event.key==='Enter'||event.key==='Tab')&&!event.shiftKey&&activeIndex>=0){
-            event.preventDefault();event.stopPropagation();
-            const picks=[...selected].sort((a,b)=>a-b).map(index=>choices[index]).filter((choice):choice is MentionChoice=>!!choice);
-            if(picks.length)chooseChoices(picks);
-            return;
-          }
-        }
-        if(open&&event.key==='Escape'){event.preventDefault();event.stopPropagation();if(mention)dismissed.current={start:mention.start};close();return;}
-        onKeyDown?.(event);
-      }}
-      onKeyUp={event=>{if(event.key!=='ArrowDown'&&event.key!=='ArrowUp')detect(event.currentTarget);}}
-      onClick={event=>{detect(event.currentTarget);onClick?.(event);}}
-      onPaste={event=>{onPaste?.(event);requestAnimationFrame(()=>detect(event.currentTarget));}}
-      onFocus={event=>{onFocus?.(event);}}
-      onBlur={event=>{close();onBlur?.(event);}}/>
+    <div {...props} ref={editor} className={className?`mention-editor ${className}`:'mention-editor'} role="textbox" aria-multiline="true"
+      aria-haspopup="listbox" aria-expanded={popupOpen} aria-controls={popupOpen?`${id}-results`:undefined}
+      aria-autocomplete="list" aria-activedescendant={open&&choices.length&&activeIndex>=0?`${id}-option-${activeIndex}`:slashOpen&&slashIndex>=0?`${id}-option-${slashIndex}`:undefined}
+      contentEditable suppressContentEditableWarning spellCheck tabIndex={0}
+      data-empty={empty||undefined} data-placeholder={placeholder}
+      onMouseOver={hoverChip} onMouseLeave={()=>setPreview(null)} onKeyDownCapture={()=>setPreview(null)}
+      onInput={()=>{emit();detect();}}
+      onKeyDown={handleKeyDown}
+      onKeyUp={event=>{if(event.key!=='ArrowDown'&&event.key!=='ArrowUp')detect();}}
+      onClick={event=>{detect();onClick?.(event);}}
+      onPaste={handlePaste}
+      onCopy={handleCopy}
+      onCut={handleCut}
+      onFocus={event=>{setFocused(true);onFocus?.(event);}}
+      onBlur={event=>{close();dismissed.current=null;setFocused(false);onBlur?.(event);}}/>
+    {preview&&workspace&&!open&&createPortal(<div className="req-chip-preview" aria-hidden="true" style={{left:preview.left,top:preview.top}}>
+      <StlThumbnail key={preview.path} workspace={workspace} path={preview.path} fallback={<Icon name="cube" size={28}/>} loading={<span className="model-opening-spinner"/>}/>
+    </div>,document.body)}
     {open&&createPortal(<div ref={popup} id={id} className="mention-picker" role="dialog" aria-label="Project files and folders" style={position} onMouseDown={event=>event.preventDefault()}>
       <div className="mention-picker-heading"><Icon name="search" size={14}/><span>Files and folders</span><small>Type to filter</small></div>
       <MentionList id={`${id}-results`} label="Project files and folders" choices={choices} activeIndex={activeIndex} optionId={index=>`${id}-option-${index}`}
@@ -188,6 +509,13 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
         selected={selected} onHover={hover} onChoose={chooseChoice}
         empty={<p className="mention-picker-empty" role="status">{items.length?'No matching files or folders':'No project files yet'}</p>}/>
       <p className="mention-picker-hint">Enter or Tab adds the path. Esc closes.</p>
+    </div>,document.body)}
+    {slashOpen&&createPortal(<div ref={popup} id={id} className="mention-picker slash-picker" role="dialog" aria-label="Commands" style={position} onMouseDown={event=>event.preventDefault()}>
+      <div className="mention-picker-heading"><span>Commands</span></div>
+      <MentionList id={`${id}-results`} label="Commands" choices={commandChoices} activeIndex={slashIndex} optionId={index=>`${id}-option-${index}`}
+        className="mention-picker-results" optionClass="mention-option slash-option" activeClass="highlighted" optionAs="button"
+        onHover={slash.hover} onChoose={runCommand} empty={null}/>
+      <p className="mention-picker-hint">Enter runs the command. Esc closes.</p>
     </div>,document.body)}
   </>;
 }

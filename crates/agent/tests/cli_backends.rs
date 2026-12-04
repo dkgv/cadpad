@@ -791,19 +791,197 @@ fn model_catalogs_keep_selectable_ids_and_drop_hidden_or_unsafe_values() {
 
 #[test]
 fn claude_reports_each_request_context_and_the_model_window() {
-    let events = run(Backend::ClaudeCli, &[
-        json!({"type":"assistant","message":{"content":[{"type":"text","text":"hi"}],
+    let events = run(
+        Backend::ClaudeCli,
+        &[
+            json!({"type":"assistant","message":{"content":[{"type":"text","text":"hi"}],
             "usage":{"input_tokens":3,"cache_creation_input_tokens":2000,"cache_read_input_tokens":40000,"output_tokens":5}}}),
-        json!({"type":"result","usage":{"input_tokens":9,"cache_creation_input_tokens":4000,"cache_read_input_tokens":120000,"output_tokens":300},
+            json!({"type":"result","usage":{"input_tokens":9,"cache_creation_input_tokens":4000,"cache_read_input_tokens":120000,"output_tokens":300},
             "modelUsage":{"claude-sonnet-5-5":{"inputTokens":9,"contextWindow":1000000}}}),
-    ]);
-    assert!(events.contains(&StreamEvent::Context { tokens: Some(42003), window: None }));
-    assert!(events.contains(&StreamEvent::Context { tokens: None, window: Some(1_000_000) }));
-    let usage = events.iter().find_map(|event| match event { StreamEvent::Usage(usage) => Some(*usage), _ => None }).unwrap();
+        ],
+    );
+    assert!(events.contains(&StreamEvent::Context {
+        tokens: Some(42003),
+        window: None
+    }));
+    assert!(events.contains(&StreamEvent::Context {
+        tokens: None,
+        window: Some(1_000_000)
+    }));
+    let usage = events
+        .iter()
+        .find_map(|event| match event {
+            StreamEvent::Usage(usage) => Some(*usage),
+            _ => None,
+        })
+        .unwrap();
     // The turn total sums every request; only the context is a level.
-    assert_eq!((usage.input_tokens, usage.cached_input_tokens, usage.output_tokens), (124009, 120000, 300));
+    assert_eq!(
+        (
+            usage.input_tokens,
+            usage.cached_input_tokens,
+            usage.output_tokens
+        ),
+        (124009, 120000, 300)
+    );
     let mut total = usage;
-    total.add(cadpad_agent::provider::TokenUsage { context_tokens: 42003, context_window: Some(1_000_000), ..Default::default() });
+    total.add(cadpad_agent::provider::TokenUsage {
+        context_tokens: 42003,
+        context_window: Some(1_000_000),
+        ..Default::default()
+    });
     total.add(usage);
-    assert_eq!((total.input_tokens, total.context_tokens, total.context_window), (248018, 42003, Some(1_000_000)));
+    assert_eq!(
+        (
+            total.input_tokens,
+            total.context_tokens,
+            total.context_window
+        ),
+        (248018, 42003, Some(1_000_000))
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_failure_includes_stderr_tail() {
+    let (_directory, launch) =
+        stalled_cli("printf '%s\\n' 'authentication expired' >&2; exit 2").await;
+    let (_cancel, receiver) = tokio::sync::watch::channel(false);
+    let error = cadpad_agent::cli::drive(launch, Backend::ClaudeCli, receiver, |_| {})
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "LLM_UNAVAILABLE");
+    assert!(error.to_string().contains("exited with status 2"));
+    assert!(error.to_string().contains("authentication expired"));
+}
+
+#[test]
+fn cursor_mcp_tool_call_reads_top_level_tool_name() {
+    let events = run(
+        Backend::CursorCli,
+        &[
+            json!({
+                "type": "tool_call",
+                "subtype": "started",
+                "call_id": "call-1",
+                "tool_call": {
+                    "mcpToolCall": {
+                        "toolName": "cadpad__get_project",
+                        "providerIdentifier": "cadpad",
+                        "toolCallId": "call-1",
+                        "args": {"workspace_id": "ws-1"}
+                    }
+                }
+            }),
+            json!({
+                "type": "tool_call",
+                "subtype": "started",
+                "call_id": "call-2",
+                "tool_call": {
+                    "function": {
+                        "name": "cadpad__inspect",
+                        "arguments": "{}"
+                    }
+                }
+            }),
+        ],
+    );
+    assert_eq!(
+        events,
+        vec![
+            StreamEvent::ToolStarted {
+                id: Some("call-1".into()),
+                name: "get_project".into(),
+                label: None,
+                detail: None,
+            },
+            StreamEvent::ToolStarted {
+                id: Some("call-2".into()),
+                name: "inspect".into(),
+                label: None,
+                detail: None,
+            },
+        ]
+    );
+}
+
+#[test]
+fn codex_use_tool_unwraps_inner_tool_name() {
+    let events = run(
+        Backend::CodexCli,
+        &[
+            json!({
+                "type": "item.started",
+                "item": {
+                    "id": "call-1",
+                    "type": "mcp_tool_call",
+                    "tool": "use_tool",
+                    "arguments": {
+                        "name": "cadpad__read_source",
+                        "arguments": {"path": "model.py"}
+                    }
+                }
+            }),
+            json!({
+                "type": "item.completed",
+                "item": {
+                    "id": "call-1",
+                    "type": "mcp_tool_call",
+                    "tool": "use_tool",
+                    "arguments": {
+                        "name": "cadpad__read_source",
+                        "arguments": {"path": "model.py"}
+                    },
+                    "status": "completed"
+                }
+            }),
+        ],
+    );
+    assert_eq!(
+        events,
+        vec![
+            StreamEvent::ToolStarted {
+                id: Some("call-1".into()),
+                name: "read_source".into(),
+                label: None,
+                detail: Some("model.py".into()),
+            },
+            StreamEvent::ToolFinished {
+                id: Some("call-1".into()),
+                name: "read_source".into(),
+                error: false,
+            },
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_protocol_errors_fail_the_turn_for_claude_cursor_and_codex() {
+    for (backend, line, expected) in [
+        (
+            Backend::ClaudeCli,
+            r#"{"type":"result","is_error":true,"result":"Claude quota exceeded"}"#,
+            "Claude quota exceeded",
+        ),
+        (
+            Backend::CursorCli,
+            r#"{"type":"result","subtype":"error","is_error":true,"result":"Cursor session invalid"}"#,
+            "Cursor session invalid",
+        ),
+        (
+            Backend::CodexCli,
+            r#"{"type":"turn.failed","error":{"message":"Codex stream disconnected"}}"#,
+            "Codex stream disconnected",
+        ),
+    ] {
+        let script = format!("printf '%s\\n' '{line}'");
+        let (_directory, launch) = stalled_cli(&script).await;
+        let (_cancel, receiver) = tokio::sync::watch::channel(false);
+        let error = cadpad_agent::cli::drive(launch, backend, receiver, |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "LLM_UNAVAILABLE");
+        assert!(error.to_string().contains(expected));
+    }
 }

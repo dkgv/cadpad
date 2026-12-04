@@ -182,6 +182,7 @@ export function DockArea({tree,tabs,hosts,area,focused,onFocus,onChange,onDrop,o
       return groups(tree).find(group=>group.id===element?.getAttribute('data-dock-group'));
     };
     const focus=(event:Event)=>{
+      if((event.target as Element).closest?.('.tab-close'))return;
       const current=owner(event.target);if(!current)return;
       const tab=(event.target as Element).closest('[data-tab]')?.getAttribute('data-tab')||current.active;
       if(tab)onFocus(current.id,tab);

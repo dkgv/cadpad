@@ -127,6 +127,7 @@ export function Workbench(){
   }
   const [layout,setLayout]=useState<Layout|null>(null),[failure,setFailure]=useState('');
   const [selections,setSelections]=useState<Record<string,SelectionContext>>({});
+  const [referenceOffset,setReferenceOffset]=useState(0);
   const [known,setKnown]=useState<{workspace_id:string;name:string;running:number;model_parent?:string;project_directory?:string|null}[]>([]);
   const state=useRef(layout);state.current=layout;
   const activePane=useRef<HTMLElement|null>(null);
@@ -676,6 +677,18 @@ export function Workbench(){
     return <SidebarSections area={name} group={pane} tabs={toolTabs} hosts={toolHosts} expanded={layout.expanded} weights={layout.sectionWeights} onToggle={id=>toggleSection(id as ToolTab)} onDrop={(tab,source,before)=>drop(name,tab,source,pane.id,'center',before)} onResize={next=>update(current=>({...current,sectionWeights:{...current.sectionWeights,...next}}))}/>;
   };
 
+  const seenSelectionWorkspaces=new Set<string>();
+  const allSelections:SelectionContext[]=[];
+  for(const item of layout.documents){
+    if(item.pending||item.kind==='changes')continue;
+    if(item.workspace!==projectWorkspace&&item.modelEntry?.project!==projectWorkspace)continue;
+    if(seenSelectionWorkspaces.has(item.workspace))continue;
+    const ctx=selections[item.workspace];
+    if(!ctx||!ctx.entities.length)continue;
+    seenSelectionWorkspaces.add(item.workspace);
+    allSelections.push(ctx);
+  }
+
   return <DockDragProvider onDrop={(payload,target)=>{if(['canvas','left','right'].includes(target.area))drop(target.area as Area,payload.active,payload.area,target.group,target.edge,target.before,payload);}}><div className={`docked-workbench ${/Mac/.test(navigator.platform)?'macos':''}`}>
     {entrySelection&&<ProjectEntry selection={entrySelection} busy={opening} error={failure} onOpen={(entry,adapter)=>void finishEntry(entry,adapter)} onCancel={()=>void finishEntry()}/> }
     <Slot host={header} className="workbench-header-slot"/>
@@ -702,7 +715,7 @@ export function Workbench(){
         modelViews:knownModelViews,ensureModelView,
         openTiming:openTimings.current.get(doc.id),
         active:doc.id===layout.focus,chrome:doc.id===chromeId.current,visible:visible.has(doc.id),
-        projectWorkspace,focusWorkspace,focusModelEntry:focusDoc?.modelEntry,openingModel:focusDoc?.opening||focusDoc?.checkingSource?focusDoc.modelEntry:undefined,focusSelection:selections[focusWorkspace],
+        projectWorkspace,focusWorkspace,focusModelEntry:focusDoc?.modelEntry,openingModel:focusDoc?.opening||focusDoc?.checkingSource?focusDoc.modelEntry:undefined,focusSelection:selections[focusWorkspace],allSelections,referenceOffset,onReferenceOffset:setReferenceOffset,
         onSelection:context=>setSelections(current=>({...current,[context.workspace]:context})),initialProject:projects.current.get(doc.workspace),
         changes:host('$changes'),openChanges,closeChanges,
         header,rail,notices,tools:toolHosts,visibleTools,showTool,onOpen:openProject,onOpenWorkspace:workspace=>void openWorkspace(workspace),

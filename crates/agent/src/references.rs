@@ -10,9 +10,9 @@ use crate::runner::ToolExecutor;
 use cadpad_core::{Error, Result, tools::Entity};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-pub const MAX_REFERENCES: usize = 8;
+pub const MAX_REFERENCES: usize = 64;
 pub const MAX_FOLDERS: usize = 8;
 const MAX_FOLDER_ENTRIES: usize = 200;
 const MAX_FOLDER_BYTES: usize = 32 * 1024;
@@ -21,14 +21,40 @@ pub const MAX_IMAGE_BYTES: usize = 1024 * 1024;
 const MAX_FILE_BYTES: usize = 48 * 1024;
 const MAX_SOURCE_BYTES: usize = 96 * 1024;
 
+/// One selected geometry reference, optionally scoped to a specific model workspace.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AttachedReference {
+    /// Model workspace that owns this entity; defaults to the turn's model workspace when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(flatten)]
+    pub entity: Entity,
+    /// Additional faces belonging to the same fill-to-edges selection, aggregated as one face.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fill_entities: Vec<Entity>,
+}
+
+impl From<Entity> for AttachedReference {
+    fn from(entity: Entity) -> Self {
+        Self {
+            workspace_id: None,
+            entity,
+            fill_entities: Vec::new(),
+        }
+    }
+}
+
 /// What the composer sends with a prompt.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Attachments {
     #[serde(default)]
-    pub references: Vec<Entity>,
+    pub references: Vec<AttachedReference>,
     /// Base64 PNG: either the lettered viewport capture or a user-dropped reference image.
     #[serde(default)]
     pub image: Option<String>,
+    /// Multiple base64 PNGs when geometry is referenced across several model canvases.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
     /// Project-relative folders the user referenced from the Explorer.
     #[serde(default)]
     pub folders: Vec<String>,
@@ -38,6 +64,17 @@ pub struct Attachments {
     /// Where a new chat was started from; ignored once the chat has messages.
     #[serde(default)]
     pub origin: crate::service::ChatOrigin,
+}
+
+impl Attachments {
+    /// All attached images in order (`images` when present, else `image`).
+    pub fn all_images(&self) -> Vec<String> {
+        if !self.images.is_empty() {
+            self.images.clone()
+        } else {
+            self.image.clone().into_iter().collect()
+        }
+    }
 }
 
 /// The chip stored with a user chat message, so history shows what was referenced.
@@ -52,6 +89,8 @@ pub struct ChatReference {
     pub file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
 }
 
 /// Context resolved at turn start, ready for either backend.
@@ -59,6 +98,7 @@ pub struct ChatReference {
 pub struct Resolved {
     pub text: String,
     pub image: Option<String>,
+    pub images: Vec<String>,
 }
 
 pub fn letter(index: usize) -> String {
@@ -81,29 +121,69 @@ fn kind_label(kind: &str) -> &'static str {
     }
 }
 
-/// Validates entities against the committed project and builds the chips.
+/// Validates entities against one committed project and builds the chips.
 pub fn summarize(project: &Value, entities: &[Entity]) -> Result<Vec<ChatReference>> {
-    if entities.len() > MAX_REFERENCES {
+    let mut projects = BTreeMap::new();
+    projects.insert(String::new(), project.clone());
+    let refs = entities
+        .iter()
+        .cloned()
+        .map(AttachedReference::from)
+        .collect::<Vec<_>>();
+    summarize_multi(&projects, "", &refs)
+}
+
+/// Validates entities across one or more committed model workspaces and builds chips
+/// with sequential letters (A, B, …) across all models.
+pub fn summarize_multi(
+    projects: &BTreeMap<String, Value>,
+    default_workspace: &str,
+    references: &[AttachedReference],
+) -> Result<Vec<ChatReference>> {
+    summarize_multi_from(projects, default_workspace, references, 0)
+}
+
+/// Like `summarize_multi`, starting letter labels at `letter_offset` (so a conversation
+/// continues from the previous turn's last letter instead of restarting at A).
+pub fn summarize_multi_from(
+    projects: &BTreeMap<String, Value>,
+    default_workspace: &str,
+    references: &[AttachedReference],
+    letter_offset: usize,
+) -> Result<Vec<ChatReference>> {
+    if references.len() > MAX_REFERENCES {
         return Err(Error::domain(
             "INVALID_REQUEST",
             format!("Attach at most {MAX_REFERENCES} references"),
         ));
     }
-    let revision = project["revision"].as_str().unwrap_or_default();
-    let parts = project["model"]["parts"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
     let mut seen = BTreeSet::new();
-    let mut chips = Vec::with_capacity(entities.len());
-    for (index, entity) in entities.iter().enumerate() {
+    let mut chips = Vec::with_capacity(references.len());
+    for (index, reference) in references.iter().enumerate() {
+        let workspace = reference
+            .workspace_id
+            .as_deref()
+            .unwrap_or(default_workspace);
+        let project = projects
+            .get(workspace)
+            .ok_or_else(|| Error::domain("APP_UNAVAILABLE", "Unknown referenced workspace"))?;
+        let revision = project["revision"].as_str().unwrap_or_default();
+        let parts = project["model"]["parts"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let entity = &reference.entity;
         if entity.revision != revision {
             return Err(Error::domain(
                 "STALE_ENTITY",
                 "The model was rebuilt after you selected this geometry; select it again",
             ));
         }
-        if !seen.insert((entity.instance_id.clone(), entity.entity_id.clone())) {
+        if !seen.insert((
+            workspace.to_string(),
+            entity.instance_id.clone(),
+            entity.entity_id.clone(),
+        )) {
             return Err(Error::domain("INVALID_REQUEST", "Duplicate reference"));
         }
         let part = parts
@@ -129,6 +209,29 @@ pub fn summarize(project: &Value, entities: &[Entity]) -> Result<Vec<ChatReferen
                 "Referenced geometry does not belong to this revision",
             ));
         }
+        for extra in &reference.fill_entities {
+            if extra.revision != revision {
+                return Err(Error::domain(
+                    "STALE_ENTITY",
+                    "The model was rebuilt after you selected this geometry; select it again",
+                ));
+            }
+            let extra_part = parts
+                .iter()
+                .find(|part| part["instance_id"] == extra.instance_id)
+                .ok_or_else(|| Error::domain("STALE_ENTITY", "Referenced part no longer exists"))?;
+            let valid_extra = extra
+                .entity_id
+                .split_once(':')
+                .and_then(|(k, n)| (k == "face").then(|| n.parse::<u64>().ok()).flatten())
+                .is_some_and(|n| n < extra_part["face_count"].as_u64().unwrap_or(0));
+            if !valid_extra {
+                return Err(Error::domain(
+                    "STALE_ENTITY",
+                    "Referenced geometry does not belong to this revision",
+                ));
+            }
+        }
         let features = part["features"]
             .as_object()
             .map(|features| {
@@ -150,7 +253,7 @@ pub fn summarize(project: &Value, entities: &[Entity]) -> Result<Vec<ChatReferen
             features.join(", ")
         };
         chips.push(ChatReference {
-            letter: letter(index),
+            letter: letter(letter_offset + index),
             instance_id: entity.instance_id.clone(),
             entity_id: entity.entity_id.clone(),
             part: part["name"]
@@ -160,6 +263,7 @@ pub fn summarize(project: &Value, entities: &[Entity]) -> Result<Vec<ChatReferen
             label,
             file: part["source"]["file"].as_str().map(str::to_string),
             line: part["source"]["line"].as_u64(),
+            workspace_id: reference.workspace_id.clone(),
         });
     }
     Ok(chips)
@@ -176,6 +280,19 @@ pub fn validate_image(image: &Option<String>) -> Result<()> {
             "INVALID_REQUEST",
             "The attached image must be a base64 PNG up to 1 MiB",
         ));
+    }
+    Ok(())
+}
+
+pub fn validate_images(images: &[String]) -> Result<()> {
+    if images.len() > MAX_REFERENCES {
+        return Err(Error::domain(
+            "INVALID_REQUEST",
+            format!("Attach at most {MAX_REFERENCES} images"),
+        ));
+    }
+    for image in images {
+        validate_image(&Some(image.clone()))?;
     }
     Ok(())
 }
@@ -350,6 +467,7 @@ pub struct Request<'a> {
     pub revision: &'a str,
     pub pose_version: u64,
     pub entities: &'a [Entity],
+    pub fill_entities: &'a [Vec<Entity>],
     pub chips: &'a [ChatReference],
     pub image: Option<String>,
     /// CLI backends receive text only; they can call capture_views with single=true.
@@ -361,12 +479,14 @@ pub async fn resolve(tools: &dyn ToolExecutor, request: Request<'_>) -> Result<R
         revision,
         pose_version,
         entities,
+        fill_entities,
         chips,
         image,
         image_supported,
     } = request;
     if chips.is_empty() {
         let image = if image_supported { image } else { None };
+        let images = image.clone().into_iter().collect();
         return Ok(Resolved {
             text: if image.is_some() {
                 "The user attached a reference image to the message below.\n".into()
@@ -374,7 +494,25 @@ pub async fn resolve(tools: &dyn ToolExecutor, request: Request<'_>) -> Result<R
                 String::new()
             },
             image,
+            images,
         });
+    }
+    // Expand fill groups so inspection measures all member faces before aggregating each group into one face.
+    let mut inspect_entities: Vec<Entity> = Vec::with_capacity(entities.len());
+    for (index, primary) in entities.iter().enumerate() {
+        if !inspect_entities
+            .iter()
+            .any(|item| same_entity(item, primary))
+        {
+            inspect_entities.push(primary.clone());
+        }
+        if let Some(group) = fill_entities.get(index) {
+            for extra in group {
+                if !inspect_entities.iter().any(|item| same_entity(item, extra)) {
+                    inspect_entities.push(extra.clone());
+                }
+            }
+        }
     }
     // History names replay the build once per worker with tracing and tie each
     // face/edge to the CadQuery call that created it. Tracing can be refused
@@ -382,7 +520,7 @@ pub async fn resolve(tools: &dyn ToolExecutor, request: Request<'_>) -> Result<R
     let mut inspected = tools
         .call(
             "inspect",
-            json!({"workspace_id":workspace,"revision":revision,"entities":entities,"pose_version":pose_version,"history_names":true}),
+            json!({"workspace_id":workspace,"revision":revision,"entities":inspect_entities,"pose_version":pose_version,"history_names":true}),
         )
         .await;
     let mut trace_error = None;
@@ -391,7 +529,7 @@ pub async fn resolve(tools: &dyn ToolExecutor, request: Request<'_>) -> Result<R
         inspected = tools
             .call(
                 "inspect",
-                json!({"workspace_id":workspace,"revision":revision,"entities":entities,"pose_version":pose_version}),
+                json!({"workspace_id":workspace,"revision":revision,"entities":inspect_entities,"pose_version":pose_version}),
             )
             .await;
     }
@@ -401,9 +539,19 @@ pub async fn resolve(tools: &dyn ToolExecutor, request: Request<'_>) -> Result<R
     };
     let origins = chips
         .iter()
-        .map(|chip| origin(&properties, chip))
+        .enumerate()
+        .map(|(index, chip)| {
+            origin(&properties, &chip.instance_id, &chip.entity_id).or_else(|| {
+                fill_entities.get(index).and_then(|group| {
+                    group
+                        .iter()
+                        .find_map(|extra| origin(&properties, &extra.instance_id, &extra.entity_id))
+                })
+            })
+        })
         .collect::<Vec<_>>();
     strip_history(&mut properties);
+    aggregate_fill_properties(&mut properties, entities, fill_entities);
     let references = chips
         .iter()
         .zip(&origins)
@@ -415,6 +563,9 @@ pub async fn resolve(tools: &dyn ToolExecutor, request: Request<'_>) -> Result<R
                 "label": chip.label,
                 "published_by": chip.file.as_ref().map(|file| json!({"file": file, "line": chip.line})),
             });
+            if let Some(ws) = &chip.workspace_id {
+                reference["workspace_id"] = json!(ws);
+            }
             if let Some(origin) = origin {
                 reference["created_by"] = origin.clone();
             }
@@ -506,15 +657,189 @@ so match the exact properties (world_center, normal, size) to the code that prod
         text.push_str("No screenshot is attached. Rendered captures (capture_views) do not draw the selection badges; \
 locate references by their world_center and bounds instead.\n");
     }
-    Ok(Resolved { text, image })
+    let images = image.clone().into_iter().collect();
+    Ok(Resolved {
+        text,
+        image,
+        images,
+    })
+}
+
+fn same_entity(lhs: &Entity, rhs: &Entity) -> bool {
+    lhs.revision == rhs.revision
+        && lhs.instance_id == rhs.instance_id
+        && lhs.entity_id == rhs.entity_id
+}
+
+fn vec3(value: &Value) -> Option<[f64; 3]> {
+    let arr = value.as_array()?;
+    if arr.len() != 3 {
+        return None;
+    }
+    Some([arr[0].as_f64()?, arr[1].as_f64()?, arr[2].as_f64()?])
+}
+
+fn union_bounds(members: &[&Value], field: &str) -> Option<Value> {
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    let mut found = false;
+    for member in members {
+        let Some(b_min) = vec3(&member[field]["min"]) else {
+            continue;
+        };
+        let Some(b_max) = vec3(&member[field]["max"]) else {
+            continue;
+        };
+        found = true;
+        for axis in 0..3 {
+            min[axis] = min[axis].min(b_min[axis]);
+            max[axis] = max[axis].max(b_max[axis]);
+        }
+    }
+    if !found {
+        return None;
+    }
+    let size = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
+    Some(json!({"min": min, "max": max, "size": size}))
+}
+
+fn weighted_vec3(members: &[&Value], field: &str, total_area: f64) -> Option<[f64; 3]> {
+    let mut sum = [0.0; 3];
+    let mut count = 0usize;
+    for member in members {
+        let Some(v) = vec3(&member[field]) else {
+            continue;
+        };
+        let weight = if total_area > 0.0 {
+            member["area"].as_f64().unwrap_or(0.0).max(0.0)
+        } else {
+            1.0
+        };
+        for axis in 0..3 {
+            sum[axis] += v[axis] * weight;
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    let denom = if total_area > 0.0 {
+        total_area
+    } else {
+        count as f64
+    };
+    Some([sum[0] / denom, sum[1] / denom, sum[2] / denom])
+}
+
+fn normalized_weighted_vec3(members: &[&Value], field: &str, total_area: f64) -> Option<[f64; 3]> {
+    let avg = weighted_vec3(members, field, total_area)?;
+    let len = (avg[0] * avg[0] + avg[1] * avg[1] + avg[2] * avg[2]).sqrt();
+    if len > 1e-12 {
+        Some([avg[0] / len, avg[1] / len, avg[2] / len])
+    } else {
+        None
+    }
+}
+
+/// Aggregates inspected face properties for each fill-to-edges group into one face entry.
+fn aggregate_fill_properties(
+    properties: &mut Value,
+    entities: &[Entity],
+    fill_entities: &[Vec<Entity>],
+) {
+    if fill_entities.iter().all(|group| group.is_empty()) {
+        return;
+    }
+    let Some(inspected) = properties["entities"].as_array().cloned() else {
+        return;
+    };
+    let find_inspected = |target: &Entity| {
+        inspected.iter().find(|item| {
+            item["reference"]["instance_id"] == target.instance_id.as_str()
+                && item["reference"]["entity_id"] == target.entity_id.as_str()
+        })
+    };
+    let mut aggregated = Vec::with_capacity(entities.len());
+    for (index, primary) in entities.iter().enumerate() {
+        let group = fill_entities.get(index).map(Vec::as_slice).unwrap_or(&[]);
+        if group.is_empty() {
+            if let Some(item) = find_inspected(primary) {
+                aggregated.push(item.clone());
+            }
+            continue;
+        }
+        let mut members = Vec::new();
+        let mut seen = BTreeSet::new();
+        for entity in std::iter::once(primary).chain(group.iter()) {
+            if seen.insert((entity.instance_id.clone(), entity.entity_id.clone())) {
+                if let Some(item) = find_inspected(entity) {
+                    members.push(item);
+                }
+            }
+        }
+        let Some(&first) = members.first() else {
+            continue;
+        };
+        if members.len() == 1 {
+            aggregated.push(first.clone());
+            continue;
+        }
+        let mut agg = first.clone();
+        agg["reference"] = json!({
+            "revision": primary.revision,
+            "instance_id": primary.instance_id,
+            "entity_id": primary.entity_id,
+        });
+        let total_area: f64 = members.iter().filter_map(|m| m["area"].as_f64()).sum();
+        if members.iter().any(|m| m["area"].is_f64()) {
+            agg["area"] = json!(total_area);
+        }
+        if let Some(bounds) = union_bounds(&members, "bounds") {
+            agg["bounds"] = bounds;
+        }
+        if let Some(world_bounds) = union_bounds(&members, "world_bounds") {
+            agg["world_bounds"] = world_bounds;
+        }
+        if let Some(center) = weighted_vec3(&members, "center", total_area) {
+            agg["center"] = json!(center);
+        }
+        if let Some(world_center) = weighted_vec3(&members, "world_center", total_area) {
+            agg["world_center"] = json!(world_center);
+        }
+        if let Some(normal) = normalized_weighted_vec3(&members, "normal", total_area) {
+            agg["normal"] = json!(normal);
+        }
+        if let Some(world_normal) = normalized_weighted_vec3(&members, "world_normal", total_area) {
+            agg["world_normal"] = json!(world_normal);
+        }
+        let mut labels = BTreeSet::new();
+        for member in &members {
+            for label in member["semantic_labels"].as_array().into_iter().flatten() {
+                if let Some(text) = label.as_str() {
+                    labels.insert(text.to_string());
+                }
+            }
+        }
+        agg["semantic_labels"] = json!(labels.into_iter().collect::<Vec<_>>());
+        if let Some(surface) = first["surface_type"].as_str() {
+            if !members
+                .iter()
+                .all(|m| m["surface_type"].as_str() == Some(surface))
+            {
+                agg["surface_type"] = json!("SURFACE");
+            }
+        }
+        aggregated.push(agg);
+    }
+    properties["entities"] = Value::Array(aggregated);
 }
 
 /// The traced creation site of one reference: the history names and the
 /// source frames of the operation that created it.
-fn origin(properties: &Value, chip: &ChatReference) -> Option<Value> {
+fn origin(properties: &Value, instance_id: &str, entity_id: &str) -> Option<Value> {
     let item = properties["entities"].as_array()?.iter().find(|item| {
-        item["reference"]["instance_id"] == chip.instance_id.as_str()
-            && item["reference"]["entity_id"] == chip.entity_id.as_str()
+        item["reference"]["instance_id"] == instance_id
+            && item["reference"]["entity_id"] == entity_id
     })?;
     let names = item["history_references"].as_array()?;
     let calls = names
@@ -651,10 +976,9 @@ mod tests {
     impl ToolExecutor for Traced {
         async fn call(&self, name: &str, args: Value) -> Result<Value> {
             match name {
-                "inspect" if args["history_names"] == true && !self.trace => Err(Error::domain(
-                    "HISTORY_TRACE_MISMATCH",
-                    "replay differed",
-                )),
+                "inspect" if args["history_names"] == true && !self.trace => {
+                    Err(Error::domain("HISTORY_TRACE_MISMATCH", "replay differed"))
+                }
                 "inspect" => {
                     let mut item = json!({"reference":{"instance_id":"plate","entity_id":"face:5"},
                         "kind":"face","world_center":[1,2,3],"anchor":{"kind":"geometry_center"}});
@@ -667,7 +991,10 @@ mod tests {
                     Ok(json!({"accuracy":"exact","entities":[item]}))
                 }
                 "read_source" => {
-                    self.reads.lock().unwrap().push(args["path"].as_str().unwrap().into());
+                    self.reads
+                        .lock()
+                        .unwrap()
+                        .push(args["path"].as_str().unwrap().into());
                     Ok(json!({"source":"def tab(): ..."}))
                 }
                 other => unreachable!("unexpected tool {other}"),
@@ -689,6 +1016,7 @@ mod tests {
                 revision: "r1",
                 pose_version: 0,
                 entities: &entities,
+                fill_entities: &[],
                 chips: &chips,
                 image: None,
                 image_supported: true,
@@ -734,6 +1062,7 @@ mod tests {
                 revision: "r1",
                 pose_version: 0,
                 entities: &[],
+                fill_entities: &[],
                 chips: &[],
                 image: Some("iVBORw0KGgo=".into()),
                 image_supported: true,
@@ -743,5 +1072,192 @@ mod tests {
         .unwrap();
         assert!(resolved.text.contains("reference image"));
         assert_eq!(resolved.image.as_deref(), Some("iVBORw0KGgo="));
+    }
+
+    #[test]
+    fn summarize_multi_spans_multiple_models_with_sequential_letters() {
+        let mut projects = BTreeMap::new();
+        projects.insert("ws-a".to_string(), project());
+        projects.insert(
+            "ws-b".to_string(),
+            json!({
+                "revision": "r2",
+                "model": {
+                    "parts": [{
+                        "instance_id": "plate",
+                        "name": "Clamp Jaw",
+                        "face_count": 6,
+                        "edge_count": 12,
+                        "features": {"front": ["face:2"]},
+                        "source": {"file": "parts/clamp.py", "line": 12}
+                    }]
+                }
+            }),
+        );
+        let refs = vec![
+            AttachedReference {
+                workspace_id: Some("ws-a".into()),
+                entity: Entity {
+                    revision: "r1".into(),
+                    instance_id: "plate".into(),
+                    entity_id: "face:5".into(),
+                },
+                fill_entities: Vec::new(),
+            },
+            AttachedReference {
+                workspace_id: Some("ws-b".into()),
+                entity: Entity {
+                    revision: "r2".into(),
+                    instance_id: "plate".into(),
+                    entity_id: "face:2".into(),
+                },
+                fill_entities: Vec::new(),
+            },
+        ];
+        let chips = summarize_multi(&projects, "ws-a", &refs).unwrap();
+        assert_eq!(chips.len(), 2);
+        assert_eq!(chips[0].letter, "A");
+        assert_eq!(chips[0].workspace_id.as_deref(), Some("ws-a"));
+        assert_eq!(chips[0].file.as_deref(), Some("parts/plate.py"));
+        assert_eq!(chips[1].letter, "B");
+        assert_eq!(chips[1].workspace_id.as_deref(), Some("ws-b"));
+        assert_eq!(chips[1].part, "Clamp Jaw");
+        assert_eq!(chips[1].label, "front");
+        assert_eq!(chips[1].file.as_deref(), Some("parts/clamp.py"));
+
+        // Continuing a conversation after 7 prior references starts at H, I.
+        let continued = summarize_multi_from(&projects, "ws-a", &refs, 7).unwrap();
+        assert_eq!(continued[0].letter, "H");
+        assert_eq!(continued[1].letter, "I");
+
+        // More than 26 faces in a single message or conversation roll over cleanly to AA, AB.
+        let many_project = json!({
+            "revision": "r1",
+            "model": {
+                "parts": [{
+                    "instance_id": "plate",
+                    "name": "Plate",
+                    "face_count": 40,
+                    "edge_count": 12,
+                    "features": {},
+                    "source": {"file": "parts/plate.py", "line": 4}
+                }]
+            }
+        });
+        let many_entities = (0..28)
+            .map(|i| Entity {
+                revision: "r1".into(),
+                instance_id: "plate".into(),
+                entity_id: format!("face:{i}"),
+            })
+            .collect::<Vec<_>>();
+        let many_chips = summarize(&many_project, &many_entities).unwrap();
+        assert_eq!(many_chips.len(), 28);
+        assert_eq!(many_chips[0].letter, "A");
+        assert_eq!(many_chips[25].letter, "Z");
+        assert_eq!(many_chips[26].letter, "AA");
+        assert_eq!(many_chips[27].letter, "AB");
+    }
+
+    #[tokio::test]
+    async fn fill_entities_are_aggregated_and_named_as_one_face() {
+        let refs = [AttachedReference {
+            workspace_id: None,
+            entity: entity("face:1"),
+            fill_entities: vec![entity("face:1"), entity("face:2"), entity("face:3")],
+        }];
+        let mut projects = BTreeMap::new();
+        projects.insert(String::new(), project());
+        let chips = summarize_multi(&projects, "", &refs).unwrap();
+        assert_eq!(chips.len(), 1);
+        assert_eq!(chips[0].letter, "A");
+        assert_eq!(chips[0].label, "Face");
+
+        struct FillTools;
+        #[async_trait::async_trait]
+        impl ToolExecutor for FillTools {
+            async fn call(&self, name: &str, args: Value) -> Result<Value> {
+                match name {
+                    "inspect" => Ok(json!({
+                        "accuracy": "exact",
+                        "entities": [
+                            {
+                                "reference": {"revision": "r1", "instance_id": "plate", "entity_id": "face:1"},
+                                "kind": "face",
+                                "surface_type": "PLANE",
+                                "area": 10.0,
+                                "center": [1.0, 0.0, 0.0],
+                                "world_center": [1.0, 0.0, 0.0],
+                                "normal": [0.0, 0.0, 1.0],
+                                "world_normal": [0.0, 0.0, 1.0],
+                                "bounds": {"min": [0.0, 0.0, 0.0], "max": [2.0, 5.0, 0.0], "size": [2.0, 5.0, 0.0]},
+                                "world_bounds": {"min": [0.0, 0.0, 0.0], "max": [2.0, 5.0, 0.0], "size": [2.0, 5.0, 0.0]},
+                                "semantic_labels": []
+                            },
+                            {
+                                "reference": {"revision": "r1", "instance_id": "plate", "entity_id": "face:2"},
+                                "kind": "face",
+                                "surface_type": "PLANE",
+                                "area": 20.0,
+                                "center": [4.0, 0.0, 0.0],
+                                "world_center": [4.0, 0.0, 0.0],
+                                "normal": [0.0, 0.0, 1.0],
+                                "world_normal": [0.0, 0.0, 1.0],
+                                "bounds": {"min": [2.0, 0.0, 0.0], "max": [6.0, 5.0, 0.0], "size": [4.0, 5.0, 0.0]},
+                                "world_bounds": {"min": [2.0, 0.0, 0.0], "max": [6.0, 5.0, 0.0], "size": [4.0, 5.0, 0.0]},
+                                "semantic_labels": []
+                            },
+                            {
+                                "reference": {"revision": "r1", "instance_id": "plate", "entity_id": "face:3"},
+                                "kind": "face",
+                                "surface_type": "PLANE",
+                                "area": 10.0,
+                                "center": [7.0, 0.0, 0.0],
+                                "world_center": [7.0, 0.0, 0.0],
+                                "normal": [0.0, 0.0, 1.0],
+                                "world_normal": [0.0, 0.0, 1.0],
+                                "bounds": {"min": [6.0, 0.0, 0.0], "max": [8.0, 5.0, 0.0], "size": [2.0, 5.0, 0.0]},
+                                "world_bounds": {"min": [6.0, 0.0, 0.0], "max": [8.0, 5.0, 0.0], "size": [2.0, 5.0, 0.0]},
+                                "semantic_labels": []
+                            }
+                        ]
+                    })),
+                    "read_source" => Ok(json!({"source": "def plate(): ..."})),
+                    other => unreachable!("unexpected tool {other} ({args})"),
+                }
+            }
+        }
+
+        let resolved = resolve(
+            &FillTools,
+            Request {
+                workspace: "ws",
+                revision: "r1",
+                pose_version: 0,
+                entities: &[refs[0].entity.clone()],
+                fill_entities: &[refs[0].fill_entities.clone()],
+                chips: &chips,
+                image: None,
+                image_supported: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        let start = resolved.text.find("<references>\n").unwrap() + "<references>\n".len();
+        let end = resolved.text.find("\n</references>").unwrap();
+        let parsed: Value = serde_json::from_str(&resolved.text[start..end]).unwrap();
+        assert_eq!(parsed["references"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["references"][0]["label"], "Face");
+        assert_eq!(parsed["references"][0]["entity"]["entity_id"], "face:1");
+        let inspected = parsed["exact_properties"]["entities"].as_array().unwrap();
+        assert_eq!(inspected.len(), 1);
+        assert_eq!(inspected[0]["area"], 40.0);
+        assert_eq!(inspected[0]["world_bounds"]["min"], json!([0.0, 0.0, 0.0]));
+        assert_eq!(inspected[0]["world_bounds"]["max"], json!([8.0, 5.0, 0.0]));
+        assert_eq!(inspected[0]["world_bounds"]["size"], json!([8.0, 5.0, 0.0]));
+        assert_eq!(inspected[0]["world_center"], json!([4.0, 0.0, 0.0]));
+        assert!(!resolved.text.contains("face:2"));
+        assert!(!resolved.text.contains("face:3"));
     }
 }

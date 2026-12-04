@@ -162,7 +162,7 @@ impl Provider for Script {
                 return Ok(ProviderReply {
                     content: vec![Block::Text { text: text.into() }],
                     stop: StopReason::EndTurn,
-            usage: None,
+                    usage: None,
                 });
             }
         };
@@ -697,7 +697,7 @@ impl Provider for WrongWorkspace {
                     input: json!({"workspace_id":self.target}),
                 }],
                 stop: StopReason::ToolUse,
-            usage: None,
+                usage: None,
             })
         } else {
             assert_eq!(last_result(&request)["code"], "WORKSPACE_MISMATCH");
@@ -706,7 +706,7 @@ impl Provider for WrongWorkspace {
             Ok(ProviderReply {
                 content: vec![Block::Text { text: text.into() }],
                 stop: StopReason::EndTurn,
-            usage: None,
+                usage: None,
             })
         }
     }
@@ -848,6 +848,67 @@ async fn turn_deadline_revokes_an_inflight_tool_instead_of_waiting_for_its_own_t
         "STALE_ENTITY"
     );
 }
+
+#[tokio::test]
+async fn saved_turn_timeout_survives_model_changes_and_overrides_the_default() {
+    let temp = tempfile::tempdir().unwrap();
+    let core = Core::open(temp.path().join("core"), config())
+        .await
+        .unwrap();
+    let workspace = core.create_workspace("user").await.unwrap();
+    let agent_root = temp.path().join("agent");
+    let credentials = Arc::new(MemoryCredentials::default());
+    let factory = Arc::new(Factory(Arc::new(CaptureWait)));
+    let limits = Limits {
+        turn_timeout: Duration::from_millis(250),
+        ..Limits::default()
+    };
+    let service = AgentService::open(
+        core.clone(),
+        agent_root.clone(),
+        credentials.clone(),
+        factory.clone(),
+        limits.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        service.set_turn_timeout(0).await.unwrap_err().code(),
+        "INVALID_PARAMETER"
+    );
+    service.set_turn_timeout(1).await.unwrap();
+    let settings = service
+        .configure(
+            "anthropic_api".into(),
+            "test-model".into(),
+            Some("private-api-key".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(settings["turn_timeout_minutes"].as_f64(), Some(1.0));
+    drop(service);
+
+    let service = AgentService::open(core.clone(), agent_root, credentials, factory, limits)
+        .await
+        .unwrap();
+    let (_token, mut views) = core.attach_view();
+    let turn = service
+        .start(workspace, "Capture a view".into())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), views.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), terminal(&service, &turn))
+            .await
+            .is_err()
+    );
+    service.stop(&turn.id).await.unwrap();
+    assert_eq!(terminal(&service, &turn).await.state, TurnState::Cancelled);
+}
+
 /// Records the final user message and ends the turn.
 struct RecordPrompt(Mutex<Option<Message>>);
 #[async_trait]
@@ -947,13 +1008,15 @@ async fn viewport_references_reach_the_model_with_component_source_exact_propert
         revision: base.clone(),
         ..entity("part:0")
     };
-    let attachments = |references| cadpad_agent::references::Attachments {
-        references,
-        image: Some("iVBORw0KGgo=".into()),
-        folders: vec![],
-        display: None,
-        origin: Default::default(),
-    };
+    let attachments =
+        |references: Vec<cadpad_core::tools::Entity>| cadpad_agent::references::Attachments {
+            references: references.into_iter().map(Into::into).collect(),
+            image: Some("iVBORw0KGgo=".into()),
+            images: vec![],
+            folders: vec![],
+            display: None,
+            origin: Default::default(),
+        };
     assert_eq!(
         service
             .start_with(ws.clone(), "Thicker".into(), attachments(vec![stale]))
@@ -1303,11 +1366,22 @@ async fn saved_chats_isolate_context_resume_and_survive_restart() {
             .unwrap()["messages"][0]["text"],
         "Second independent discussion"
     );
+    assert_eq!(
+        reopened
+            .change_chat(&ws, "select", Some(&first_id))
+            .await
+            .unwrap()["active_chat_id"],
+        first_id
+    );
     let removed = reopened
         .change_chat(&ws, "remove", Some(&first_id))
         .await
         .unwrap();
     assert_eq!(removed["active_chat_id"], second_id);
+    assert_eq!(
+        removed["messages"][0]["text"],
+        "Second independent discussion"
+    );
     assert_eq!(removed["chats"].as_array().unwrap().len(), 1);
     assert!(
         reopened
@@ -1509,4 +1583,83 @@ fn exact_inspection(context: &str) -> serde_json::Value {
         "{references}"
     );
     references
+}
+
+struct PartialTextThenFail {
+    calls: Mutex<usize>,
+}
+#[async_trait]
+impl Provider for PartialTextThenFail {
+    async fn respond(
+        &self,
+        _request: ProviderRequest,
+        _cancelled: tokio::sync::watch::Receiver<bool>,
+        stream: EmitText,
+    ) -> Result<ProviderReply> {
+        let mut calls = self.calls.lock().unwrap();
+        *calls += 1;
+        if *calls == 1 {
+            let text = "I'll inspect the model first.";
+            stream(text.into());
+            Ok(ProviderReply {
+                content: vec![
+                    Block::Text { text: text.into() },
+                    Block::ToolUse {
+                        id: "inspect-1".into(),
+                        name: "get_project".into(),
+                        input: json!({}),
+                    },
+                ],
+                stop: StopReason::ToolUse,
+                usage: None,
+            })
+        } else {
+            Err(cadpad_core::Error::domain(
+                "LLM_UNAVAILABLE",
+                "Upstream stream stalled",
+            ))
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_turn_after_partial_text_preserves_text_state_and_error_in_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let core = Core::open(temp.path().join("core"), config())
+        .await
+        .unwrap();
+    let ws = core.create_workspace("user").await.unwrap();
+    let credentials = Arc::new(MemoryCredentials::default());
+    let factory = Arc::new(Factory(Arc::new(PartialTextThenFail {
+        calls: Mutex::new(0),
+    })));
+    let service = AgentService::open(
+        core,
+        temp.path().join("agent"),
+        credentials,
+        factory,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    service
+        .configure(
+            "anthropic_api".into(),
+            "test-model".into(),
+            Some("private-api-key".into()),
+        )
+        .await
+        .unwrap();
+    let turn = service
+        .start(ws.clone(), "Find the cylinder".into())
+        .await
+        .unwrap();
+    let finished = terminal(&service, &turn).await;
+    assert_eq!(finished.state, TurnState::Failed);
+    let conversation = service.conversation(&ws, None).unwrap();
+    let assistant = &conversation["messages"][1];
+    assert_eq!(assistant["text"], "I'll inspect the model first.");
+    assert_eq!(assistant["state"], "failed");
+    assert_eq!(assistant["error"]["code"], "LLM_UNAVAILABLE");
+    assert_eq!(assistant["error"]["message"], "Upstream stream stalled");
 }

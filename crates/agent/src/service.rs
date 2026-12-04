@@ -5,7 +5,7 @@ use crate::{
         Anthropic, Block, Message, OpenRouter, Provider, ProviderRequest, Role, StopReason,
         TokenUsage,
     },
-    references::{self, Attachments, ChatReference},
+    references::{self, AttachedReference, Attachments, ChatReference},
     runner::{self, ChatMessage, EmitProgress, Limits, Progress, Step, ToolState},
 };
 use cadpad_core::{Core, Error, JobState, Result, error_value};
@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
+    num::NonZeroU16,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -25,6 +26,8 @@ pub struct Settings {
     #[serde(default)]
     pub backend: Backend,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_timeout_minutes: Option<NonZeroU16>,
 }
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -229,6 +232,7 @@ impl ProviderFactory for DefaultProviderFactory {
     fn create(&self, settings: &Settings, key: Secret) -> Result<Arc<dyn Provider>> {
         match settings.backend {
             Backend::AnthropicApi => Ok(Arc::new(Anthropic::new(settings.model.clone(), key)?)),
+            Backend::CadpadCloud => Ok(Arc::new(OpenRouter::managed(key)?)),
             Backend::OpenRouterApi => Ok(Arc::new(OpenRouter::new(settings.model.clone(), key)?)),
             _ => Err(Error::domain(
                 "INVALID_REQUEST",
@@ -265,12 +269,15 @@ fn valid_workspace(workspace: &str) -> Result<()> {
         .map_err(|_| Error::domain("INVALID_REQUEST", "Invalid workspace ID"))
 }
 fn credentials_for(credentials: &Arc<dyn Credentials>, backend: Backend) -> Arc<dyn Credentials> {
+    if backend == Backend::CadpadCloud {
+        return Arc::new(crate::credentials::CadpadCloudCredentials);
+    }
     credentials
         .scoped(backend)
         .unwrap_or_else(|| credentials.clone())
 }
 async fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(value)?;
+    let bytes = serde_json::to_vec(value)?;
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<()> {
         use std::io::Write;
@@ -401,7 +408,9 @@ impl AgentService {
             ));
         }
         let settings = self.inner.settings.lock().await.clone();
-        if settings.backend.is_cli() || settings.model.trim().is_empty() {
+        if settings.backend.is_cli()
+            || (settings.backend.requires_model() && settings.model.trim().is_empty())
+        {
             return Ok(None);
         }
         let credentials = credentials_for(&self.inner.credentials, settings.backend);
@@ -427,6 +436,13 @@ impl AgentService {
         .await
         .map(Some)
     }
+    fn turn_timeout(&self, settings: &Settings) -> Duration {
+        settings
+            .turn_timeout_minutes
+            .map(|minutes| Duration::from_secs(u64::from(minutes.get()) * 60))
+            .unwrap_or(self.inner.limits.turn_timeout)
+    }
+
     pub async fn settings(&self) -> Result<Value> {
         let settings = self.inner.settings.lock().await.clone();
         let detections = cli::detect_all().await;
@@ -436,7 +452,7 @@ impl AgentService {
                 .find(|item| item.backend == settings.backend)
                 .is_some_and(|item| item.installed && item.authenticated)
                 && self.inner.bridge.is_some()
-        } else if settings.model.is_empty() {
+        } else if settings.backend.requires_model() && settings.model.is_empty() {
             false
         } else {
             let credentials = credentials_for(&self.inner.credentials, settings.backend);
@@ -452,7 +468,8 @@ impl AgentService {
         Ok(json!({
             "provider": settings.backend.as_str(),
             "backend": settings.backend.as_str(),
-            "model": cli::selected_model(&settings.model),
+            "model": if settings.backend == Backend::CadpadCloud { "" } else { cli::selected_model(&settings.model) },
+            "turn_timeout_minutes": self.turn_timeout(&settings).as_secs_f64() / 60.0,
             "configured": configured,
             "credential_storage": if settings.backend.is_cli() {"local_cli"} else {"system_keychain"},
             "cli": detections,
@@ -466,8 +483,13 @@ impl AgentService {
         api_key: Option<String>,
     ) -> Result<Value> {
         let backend = Backend::parse(&backend)?;
-        let model = model.trim().to_string();
-        if !backend.is_cli() {
+        let managed = backend == Backend::CadpadCloud;
+        let model = if managed {
+            String::new()
+        } else {
+            model.trim().to_string()
+        };
+        if backend.requires_model() {
             if cli::selected_model(&model).is_empty() {
                 return Err(Error::domain("INVALID_PARAMETER", "Enter an API model ID"));
             }
@@ -487,7 +509,7 @@ impl AgentService {
             }
         }
         let mut settings = self.inner.settings.lock().await;
-        if !backend.is_cli()
+        if backend.requires_model()
             && let Some(key) = api_key
         {
             let secret = Secret::new(key)?;
@@ -505,12 +527,29 @@ impl AgentService {
             } else {
                 model
             },
+            turn_timeout_minutes: settings.turn_timeout_minutes,
         };
         write_json(&self.inner.root.join("settings.json"), &next).await?;
         *settings = next;
         drop(settings);
         self.settings().await
     }
+
+    pub async fn set_turn_timeout(&self, minutes: u16) -> Result<()> {
+        let minutes = NonZeroU16::new(minutes).ok_or_else(|| {
+            Error::domain(
+                "INVALID_PARAMETER",
+                "Enter a time limit of at least one minute",
+            )
+        })?;
+        let mut settings = self.inner.settings.lock().await;
+        let mut next = settings.clone();
+        next.turn_timeout_minutes = Some(minutes);
+        write_json(&self.inner.root.join("settings.json"), &next).await?;
+        *settings = next;
+        Ok(())
+    }
+
     /// Models the selected provider can run. CLI catalogs come from the installed tool.
     pub async fn models(&self, backend: String) -> Result<Value> {
         let backend = if backend.trim().is_empty() {
@@ -590,6 +629,12 @@ impl AgentService {
     pub async fn forget_key(&self) -> Result<()> {
         let settings = self.inner.settings.lock().await;
         let backend = settings.backend;
+        if backend == Backend::CadpadCloud {
+            return Err(Error::domain(
+                "INVALID_REQUEST",
+                "Sign out in Cadpad Cloud settings",
+            ));
+        }
         let turns = self
             .inner
             .state
@@ -643,6 +688,79 @@ impl AgentService {
         )
     }
     /// Switch history only while idle. Publish the selection after the file is saved.
+    /// Undo the model changes made by the turns from user message `index` on in
+    /// one chat, keeping changes from other chats and the user. The chat
+    /// itself is unchanged; rewind it afterwards.
+    pub async fn revert_chat(&self, workspace: &str, chat_id: &str, index: usize) -> Result<()> {
+        valid_workspace(workspace)?;
+        let groups = {
+            let state = self.inner.state.lock().unwrap();
+            if state.changing_chats.contains(workspace)
+                || state
+                    .active
+                    .values()
+                    .filter_map(|id| state.turns.get(id))
+                    .any(|turn| turn.workspace_id == workspace)
+            {
+                return Err(Error::domain(
+                    "AGENT_BUSY",
+                    "Wait for the assistant to finish or stop it first",
+                ));
+            }
+            let chat = state
+                .conversations
+                .get(workspace)
+                .and_then(|book| {
+                    book.chats
+                        .iter()
+                        .find(|chat| chat.id == chat_id && !chat.archived)
+                })
+                .ok_or_else(|| Error::domain("INVALID_REQUEST", "Unknown chat"))?;
+            if !chat
+                .messages
+                .get(index)
+                .is_some_and(|message| message.role == "user")
+            {
+                return Err(Error::domain("INVALID_REQUEST", "Choose a user message"));
+            }
+            let mut groups: HashMap<String, HashSet<String>> = HashMap::new();
+            for message in chat.messages[index..].iter().filter(|m| m.role == "user") {
+                let actor = message.actor.clone().ok_or_else(|| {
+                    Error::domain(
+                        "UNSUPPORTED_OPERATION",
+                        "This chat predates per-chat undo; restore the checkpoint instead",
+                    )
+                })?;
+                let target = message.model_workspace.as_deref().unwrap_or(workspace);
+                groups.entry(target.to_owned()).or_default().insert(actor);
+            }
+            groups
+        };
+        let core = &self.inner.core;
+        for (target, actors) in groups {
+            if !core.has_workspace(&target).await {
+                continue;
+            }
+            let expected = core.get_project(&target).await?["revision"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let Some(mut job) = core.revert_actors(&target, &expected, &actors).await? else {
+                continue;
+            };
+            while matches!(job.state, JobState::Queued | JobState::Running) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                job = core.get_job(&target, &job.id).await?;
+            }
+            if job.state != JobState::Succeeded {
+                return Err(Error::domain(
+                    "BUILD_FAILED",
+                    "The model without this chat's changes did not build. Nothing was changed.",
+                ));
+            }
+        }
+        Ok(())
+    }
     pub async fn change_chat(
         &self,
         workspace: &str,
@@ -724,7 +842,14 @@ impl AgentService {
                         })?;
                     chat.archived = action == "remove";
                     if action == "remove" && book.active_id == id {
-                        if let Some(empty) = book
+                        if let Some(other) = book
+                            .chats
+                            .iter()
+                            .filter(|chat| !chat.archived && !chat.messages.is_empty())
+                            .max_by_key(|chat| chat.updated_at)
+                        {
+                            book.active_id = other.id.clone();
+                        } else if let Some(empty) = book
                             .chats
                             .iter()
                             .find(|chat| !chat.archived && chat.messages.is_empty())
@@ -849,6 +974,8 @@ impl AgentService {
             ));
         }
         references::validate_image(&attachments.image)?;
+        references::validate_images(&attachments.images)?;
+        let all_images = attachments.all_images();
         let folders = references::validate_folders(&attachments.folders)?;
         if prompt.trim().is_empty() {
             return Err(Error::domain("INVALID_REQUEST", "Enter a request"));
@@ -859,11 +986,54 @@ impl AgentService {
         let checkpoint = self.inner.core.get_project(&workspace).await?["revision"]
             .as_str()
             .map(str::to_owned);
+        let letter_offset = {
+            let state = self.inner.state.lock().unwrap();
+            state
+                .conversations
+                .get(&workspace)
+                .and_then(|book| {
+                    let target = expected_chat.as_deref().unwrap_or(book.active_id.as_str());
+                    book.chats.iter().find(|chat| chat.id == target)
+                })
+                .map(|chat| {
+                    chat.messages
+                        .iter()
+                        .map(|message| message.references.len())
+                        .sum::<usize>()
+                })
+                .unwrap_or(0)
+        };
         let chips = if attachments.references.is_empty() {
             vec![]
         } else {
-            let project = self.inner.core.get_project(&model_workspace).await?;
-            references::summarize(&project, &attachments.references)?
+            let mut projects = std::collections::BTreeMap::new();
+            for reference in &attachments.references {
+                let target_ws = reference
+                    .workspace_id
+                    .as_deref()
+                    .unwrap_or(&model_workspace);
+                if projects.contains_key(target_ws) {
+                    continue;
+                }
+                valid_workspace(target_ws)?;
+                if target_ws != workspace
+                    && self.inner.core.model_parent(target_ws).await.as_deref()
+                        != Some(workspace.as_str())
+                {
+                    return Err(Error::domain(
+                        "INVALID_REQUEST",
+                        "A referenced model does not belong to this project",
+                    ));
+                }
+                let project = self.inner.core.get_project(target_ws).await?;
+                projects.insert(target_ws.to_string(), project);
+            }
+            references::summarize_multi_from(
+                &projects,
+                &model_workspace,
+                &attachments.references,
+                letter_offset,
+            )?
         };
         let settings = self.inner.settings.lock().await.clone();
         if settings.backend.is_cli() {
@@ -873,7 +1043,7 @@ impl AgentService {
                     "CLI agents need the Cadpad MCP bridge",
                 ));
             }
-        } else if settings.model.is_empty() {
+        } else if settings.backend.requires_model() && settings.model.is_empty() {
             return Err(Error::domain(
                 "LLM_NOT_CONFIGURED",
                 "Choose a provider in the agent settings",
@@ -968,7 +1138,14 @@ impl AgentService {
             let history = chat.messages.clone();
             chat.messages.push(ChatMessage {
                 checkpoint_revision: checkpoint,
-                image: attachments.image.clone(),
+                actor: Some(turn.actor.clone()),
+                model_workspace: (model_workspace != workspace).then(|| model_workspace.clone()),
+                image: all_images.first().cloned(),
+                images: if all_images.len() > 1 {
+                    all_images.clone()
+                } else {
+                    vec![]
+                },
                 role: "user".into(),
                 text: prompt.clone(),
                 display: attachments
@@ -979,6 +1156,8 @@ impl AgentService {
                 references: chips.clone(),
                 folders: folders.clone(),
                 steps: vec![],
+                state: None,
+                error: None,
             });
             trim_history(&mut chat.messages);
             if history.is_empty() {
@@ -1010,7 +1189,7 @@ impl AgentService {
             workspace: model_workspace,
             entities: attachments.references,
             chips,
-            image: attachments.image,
+            images: all_images,
         };
         tokio::spawn(async move {
             service
@@ -1128,9 +1307,17 @@ impl AgentService {
                         if id.is_some() && step_id == &id || id.is_none() && step_name == &name)
                 });
                 if let Some(Step::Tool {
-                    state, finished_at, ..
+                    name: step_name,
+                    label: step_label,
+                    state,
+                    finished_at,
+                    ..
                 }) = target
                 {
+                    if *step_name == "tool" && name != "tool" {
+                        *step_name = name.clone();
+                        *step_label = activity(&name);
+                    }
                     *state = if error {
                         ToolState::Failed
                     } else {
@@ -1163,7 +1350,11 @@ impl AgentService {
         let expired = timed_out.clone();
         let deadline_core = self.inner.core.clone();
         let actor = turn.actor.clone();
-        let timeout = self.inner.limits.turn_timeout;
+        let limits = Limits {
+            turn_timeout: self.turn_timeout(&settings),
+            ..self.inner.limits.clone()
+        };
+        let timeout = limits.turn_timeout;
         let timer = tokio::spawn(async move {
             tokio::time::sleep(timeout).await;
             expired.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1273,7 +1464,11 @@ impl AgentService {
                 .ok_or_else(|| {
                     Error::domain(
                         "LLM_NOT_CONFIGURED",
-                        format!("Add your {} key in the agent settings", settings.backend.label()),
+                        if settings.backend == Backend::CadpadCloud {
+                            "Sign in to Cadpad Cloud in Settings".to_string()
+                        } else {
+                            format!("Add your {} key in the agent settings", settings.backend.label())
+                        },
                     )
                 })?;
                 self.inner.core.ensure_actor_active(&turn.actor)?;
@@ -1291,7 +1486,7 @@ impl AgentService {
                         attachment,
                     },
                     provider,
-                    self.inner.limits.clone(),
+                    limits,
                     emit,
                 )
                 .await
@@ -1360,11 +1555,7 @@ impl AgentService {
                 } = step
                     && *state == ToolState::Running
                 {
-                    *state = if stored.state == TurnState::Succeeded {
-                        ToolState::Done
-                    } else {
-                        ToolState::Failed
-                    };
+                    *state = ToolState::Failed;
                     finished_at.get_or_insert_with(now);
                 }
             }
@@ -1381,9 +1572,18 @@ impl AgentService {
             chat.usage.add(finished.usage);
             chat.last_turn = Some(finished.clone());
             let messages = &mut chat.messages;
+            let error = if finished.state == TurnState::Failed {
+                Some(finished.error.clone().unwrap_or_else(|| {
+                    json!({
+                        "code": "AGENT_FAILED",
+                        "message": "The agent could not finish this change."
+                    })
+                }))
+            } else {
+                None
+            };
             let text = if finished.text.is_empty() {
-                finished
-                    .error
+                error
                     .as_ref()
                     .and_then(|error| error["message"].as_str())
                     .unwrap_or("Stopped.")
@@ -1393,13 +1593,18 @@ impl AgentService {
             };
             messages.push(ChatMessage {
                 checkpoint_revision: None,
+                actor: None,
+                model_workspace: None,
                 image: None,
+                images: vec![],
                 role: "assistant".into(),
                 text,
                 display: None,
                 references: vec![],
                 folders: vec![],
                 steps: history_steps(&finished.steps),
+                state: (finished.state != TurnState::Succeeded).then_some(finished.state.clone()),
+                error,
             });
             trim_history(messages);
             finished
@@ -1460,9 +1665,9 @@ struct PendingReferences {
     project: String,
     folders: Vec<String>,
     workspace: String,
-    entities: Vec<cadpad_core::tools::Entity>,
+    entities: Vec<AttachedReference>,
     chips: Vec<ChatReference>,
-    image: Option<String>,
+    images: Vec<String>,
 }
 impl AgentService {
     async fn resolve_references(
@@ -1497,12 +1702,17 @@ impl AgentService {
     async fn resolve_geometry(
         &self,
         turn: &Turn,
-        pending: PendingReferences,
+        mut pending: PendingReferences,
         image_supported: bool,
     ) -> Result<references::Resolved> {
-        let Some(first) = pending.entities.first() else {
+        if pending.entities.is_empty() {
             // User-dropped reference images still reach the model when nothing is selected.
-            let image = if image_supported { pending.image } else { None };
+            let images = if image_supported {
+                pending.images
+            } else {
+                vec![]
+            };
+            let image = images.first().cloned();
             return Ok(references::Resolved {
                 text: if image.is_some() {
                     "The user attached a reference image to the message below.\n".into()
@@ -1510,8 +1720,9 @@ impl AgentService {
                     String::new()
                 },
                 image,
+                images,
             });
-        };
+        }
         self.progress(
             &turn.id,
             Progress::ToolStarted {
@@ -1521,35 +1732,78 @@ impl AgentService {
                 detail: None,
             },
         );
-        let project = self.inner.core.get_project(&pending.workspace).await?;
-        let pose_version = project["motion"]["pose_version"].as_u64().unwrap_or(0);
-        let tools = runner::CoreTools {
-            core: self.inner.core.clone(),
-            workspace: pending.workspace.clone(),
-            actor: turn.actor.clone(),
+        // Group entities and their chips by target model workspace, preserving first-seen order.
+        let mut groups: Vec<(
+            String,
+            Vec<cadpad_core::tools::Entity>,
+            Vec<Vec<cadpad_core::tools::Entity>>,
+            Vec<ChatReference>,
+        )> = Vec::new();
+        for (reference, chip) in pending.entities.into_iter().zip(pending.chips.into_iter()) {
+            let ws = reference
+                .workspace_id
+                .unwrap_or_else(|| pending.workspace.clone());
+            if let Some(group) = groups.iter_mut().find(|(id, _, _, _)| id == &ws) {
+                group.1.push(reference.entity);
+                group.2.push(reference.fill_entities);
+                group.3.push(chip);
+            } else {
+                groups.push((
+                    ws,
+                    vec![reference.entity],
+                    vec![reference.fill_entities],
+                    vec![chip],
+                ));
+            }
+        }
+        let mut combined_text = String::new();
+        let attached_images = if image_supported {
+            std::mem::take(&mut pending.images)
+        } else {
+            vec![]
         };
-        let resolved = references::resolve(
-            &tools,
-            references::Request {
-                workspace: &pending.workspace,
-                revision: &first.revision,
-                pose_version,
-                entities: &pending.entities,
-                chips: &pending.chips,
-                image: pending.image,
-                image_supported,
-            },
-        )
+        let mut group_images = attached_images.clone().into_iter();
+        let result: Result<references::Resolved> = async {
+            for (ws, entities, fill_entities, chips) in groups {
+                let project = self.inner.core.get_project(&ws).await?;
+                let pose_version = project["motion"]["pose_version"].as_u64().unwrap_or(0);
+                let tools = runner::CoreTools {
+                    core: self.inner.core.clone(),
+                    workspace: ws.clone(),
+                    actor: turn.actor.clone(),
+                };
+                let resolved = references::resolve(
+                    &tools,
+                    references::Request {
+                        workspace: &ws,
+                        revision: &entities[0].revision,
+                        pose_version,
+                        entities: &entities,
+                        fill_entities: &fill_entities,
+                        chips: &chips,
+                        image: group_images.next(),
+                        image_supported,
+                    },
+                )
+                .await?;
+                combined_text.push_str(&resolved.text);
+            }
+            Ok(references::Resolved {
+                text: combined_text,
+                image: attached_images.first().cloned(),
+                images: attached_images,
+            })
+        }
         .await;
         self.progress(
             &turn.id,
             Progress::ToolFinished {
                 id: Some("references".into()),
                 name: "references".into(),
-                error: resolved.is_err(),
+                error: result.is_err(),
             },
         );
-        resolved
+        result
     }
 }
 fn trim_history(messages: &mut Vec<ChatMessage>) {
@@ -1640,11 +1894,19 @@ fn activity(tool: &str) -> String {
         "save_requirement_draft" => "Saving a requirement draft",
         "run_requirement" | "start_requirement_run" => "Running a requirement",
         "cancel_requirement_run" => "Cancelling a requirement run",
+        "list_placements" => "Reading placements",
+        "suggest_placements" => "Finding placements",
+        "place_model" => "Placing a model",
+        "remove_placement" => "Removing a placement",
+        "describe_model_faces" => "Reading a model's faces",
+        "find_model_face" => "Finding the selected face",
         "control_playback" => "Controlling playback",
         "capture_views" => "Capturing model views",
         "compare_views" => "Comparing before and after",
         "redraw_canvas" => "Redrawing the canvas",
         "tool_schema" => "Looking up Cadpad tools",
+        "ToolSearch" | "tool_search" | "search_tool" | "search_tools" => "Searching Cadpad tools",
+        "use_tool" | "call_tool" => "Running a Cadpad tool",
         "cli:command" => "Running a command",
         "cursor:read" => "Reading a file",
         "cursor:grep" | "cursor:glob" | "cursor:ls" => "Searching files",

@@ -323,3 +323,62 @@ async fn native_worker_exit_does_not_replace_committed_model() {
         base
     );
 }
+
+#[tokio::test]
+async fn reverting_one_actor_keeps_later_changes_by_others() {
+    let (_directory, core, workspace, base) = setup().await;
+    let commit = |base: String, source: &'static str, actor: &'static str| {
+        let core = &core;
+        let workspace = &workspace;
+        async move {
+            let draft = stage(core, workspace, &base, source, actor).await;
+            let job = core.build(workspace, &base, &draft.id, actor).await.unwrap();
+            let job = terminal(core, workspace, &job).await;
+            assert_eq!(job.state, JobState::Succeeded, "{:?}", job.diagnostics);
+            job.resulting_revision.unwrap()
+        }
+    };
+    let start = "import cadquery as cq\nw=10\n\nh=20\n\nshow(cq.Workplane().box(w,h,30),name='box')";
+    let chat = "import cadquery as cq\nw=40\n\nh=20\n\nshow(cq.Workplane().box(w,h,30),name='box')";
+    let other = "import cadquery as cq\nw=40\n\nh=5\n\nshow(cq.Workplane().box(w,h,30),name='box')";
+    let first = commit(base, start, "user").await;
+    let second = commit(first, chat, "builtin:chat").await;
+    let third = commit(second, other, "builtin:other").await;
+    let actors = std::collections::HashSet::from(["builtin:chat".to_string()]);
+    let job = core
+        .revert_actors(&workspace, &third, &actors)
+        .await
+        .unwrap()
+        .expect("the chat's change is still there");
+    let job = terminal(&core, &workspace, &job).await;
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.diagnostics);
+    let reverted = job.resulting_revision.unwrap();
+    assert_eq!(
+        core.read_source(&workspace, &reverted, "model.py")
+            .await
+            .unwrap()["source"],
+        "import cadquery as cq\nw=10\n\nh=5\n\nshow(cq.Workplane().box(w,h,30),name='box')"
+    );
+    // Nothing of the chat is left, so a second revert does nothing.
+    assert!(
+        core.revert_actors(&workspace, &reverted, &actors)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // An edit over the same line cannot be undone on its own.
+    let overlap = std::collections::HashSet::from(["builtin:other".to_string()]);
+    let rewrite = commit(
+        reverted.clone(),
+        "import cadquery as cq\nw=10\n\nh=7\n\nshow(cq.Workplane().box(w,h,30),name='box')",
+        "user",
+    )
+    .await;
+    assert_eq!(
+        core.revert_actors(&workspace, &rewrite, &overlap)
+            .await
+            .unwrap_err()
+            .code(),
+        "REVERT_CONFLICT"
+    );
+}

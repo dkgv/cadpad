@@ -32,6 +32,7 @@ pub mod projects;
 pub mod recovery;
 pub mod requirements;
 pub mod run_queue;
+pub mod revert;
 pub mod runtime;
 mod snapshots;
 mod source_files;

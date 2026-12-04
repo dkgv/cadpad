@@ -23,6 +23,7 @@ parry3d-f64 = "0.31"
 nalgebra = "0.35"
 rapier3d-f64 = "0.36.1"
 tempfile = "3"
+diffy = "0.5"
 
 [dev-dependencies]
 jsonschema.workspace = true

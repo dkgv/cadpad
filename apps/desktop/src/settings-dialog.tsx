@@ -1,10 +1,10 @@
-import React,{useEffect,useState} from 'react';
+import React,{useEffect,useId,useState} from 'react';
 import {SearchableModelSelect,type ModelOption} from './model-select';
 import {Icon,type IconName} from './ui';
 import {LENGTH_UNIT_LABEL,setLengthUnit,useLengthUnit,type LengthUnit} from './units';
 
 export type CliDetection={backend:string;installed:boolean;authenticated:boolean;path?:string;detail:string};
-export type AgentSettings={provider:string;backend?:string;model:string;configured:boolean;credential_storage:string;cli?:CliDetection[];bridge_available?:boolean};
+export type AgentSettings={provider:string;backend?:string;model:string;turn_timeout_minutes:number;configured:boolean;credential_storage:string;cli?:CliDetection[];bridge_available?:boolean};
 export type CloudSettings={base_url:string;configured:boolean;credential_storage:string};
 export type ModelChoice={id:string;label:string};
 export type McpSettings={config:unknown;bridge_installed:boolean;sessions:{id:string;client_name:string;connected:boolean;calls:number}[]};
@@ -17,6 +17,7 @@ const providers:[string,string][]=[
   ['antigravity_cli','Antigravity CLI'],
   ['anthropic_api','Anthropic API key'],
   ['openrouter_api','OpenRouter API key'],
+  ['cadpad_cloud','Cadpad Cloud'],
 ];
 
 type SettingsTab='agent'|'units'|'cloud'|'storage';
@@ -64,6 +65,7 @@ type Props={
   onModel:(value:string)=>void;
   onApiKey:(value:string)=>void;
   onSave:()=>void;
+  onSaveTurnTimeout:(minutes:number)=>Promise<boolean>;
   onForgetKey:()=>void;
   onSignInCloud:()=>void;
   onForgetCloudKey:()=>void;
@@ -76,23 +78,30 @@ type Props={
 
 export function SettingsDialog({
   open,dialogRef,agentBackend,modelId,apiKey,savingProvider,cleaningCache,providerSettings,cloudSettings,signingInCloud,mcpSettings,models,
-  onClose,onBackend,onModel,onApiKey,onSave,onForgetKey,onSignInCloud,onForgetCloudKey,onRecheck,onCleanCache,onExternalOpen,onDisconnect,onError,
+  onClose,onBackend,onModel,onApiKey,onSave,onSaveTurnTimeout,onForgetKey,onSignInCloud,onForgetCloudKey,onRecheck,onCleanCache,onExternalOpen,onDisconnect,onError,
 }:Props){
   const [copied,setCopied]=useState(false);
   const [customModel,setCustomModel]=useState(false);
   const [tab,setTab]=useState<SettingsTab>('agent');
+  const [turnTimeoutDraft,setTurnTimeoutDraft]=useState<string|null>(null);
+  const [savingTurnTimeout,setSavingTurnTimeout]=useState(false);
+  const savedTurnTimeout=providerSettings?.turn_timeout_minutes;
+  const draftMinutes=Number(turnTimeoutDraft);
+  const canSaveTurnTimeout=!savingProvider&&!savingTurnTimeout&&turnTimeoutDraft!==null&&draftMinutes!==savedTurnTimeout;
+  const turnTimeoutHelpId=useId();
   const lengthUnit=useLengthUnit();
   const cli=providerSettings?.cli?.find(item=>item.backend===agentBackend);
+  const managed=agentBackend==='cadpad_cloud';
   const api=agentBackend==='anthropic_api'||agentBackend==='openrouter_api';
   const apiLabel=agentBackend==='openrouter_api'?'OpenRouter':'Anthropic';
   const bridgeOk=!!providerSettings?.bridge_available;
-  const saveDisabled=savingProvider||(api?!modelId.trim():!bridgeOk);
+  const saveDisabled=savingProvider||savingTurnTimeout||(!managed&&(api?!modelId.trim():!bridgeOk));
   const mcpJson=mcpSettings?JSON.stringify(mcpSettings.config,null,2):'';
 
   useEffect(()=>{if(!copied)return;const timer=window.setTimeout(()=>setCopied(false),1600);return()=>window.clearTimeout(timer);},[copied]);
   useEffect(()=>{setCustomModel(false);},[agentBackend]);
   // Each opening starts on the primary tab; leaving the dialog releases the live MCP session feed.
-  useEffect(()=>{if(!open)setTab('agent');},[open]);
+  useEffect(()=>{if(!open){setTab('agent');setTurnTimeoutDraft(null);}},[open]);
   useEffect(()=>{onExternalOpen(open&&tab==='agent');},[open,tab,onExternalOpen]);
   const catalog=models??[];
   const known=!!modelId&&catalog.some(model=>model.id===modelId);
@@ -134,6 +143,17 @@ export function SettingsDialog({
     }
   }
 
+  async function saveTurnTimeout(event:React.FormEvent<HTMLFormElement>){
+    event.preventDefault();
+    if(!canSaveTurnTimeout)return;
+    setSavingTurnTimeout(true);
+    try{
+      if(await onSaveTurnTimeout(draftMinutes))setTurnTimeoutDraft(null);
+    }finally{
+      setSavingTurnTimeout(false);
+    }
+  }
+
   return <dialog ref={dialogRef} className="settings-dialog" onCancel={onClose} onClose={onClose} onClick={event=>{if(event.target===event.currentTarget)onClose();}}>
     <div className="settings-sheet">
       <div className="settings-heading">
@@ -162,6 +182,11 @@ export function SettingsDialog({
                 {providers.map(([value,label])=><option key={value} value={value}>{label}</option>)}
               </select>
             </label>
+            {managed&&<div className="settings-field-group">
+              <p>Cadpad selects the model and sends assistant requests through OpenRouter. Each model request uses Cadpad Cloud credits.</p>
+              {!cloudSettings?.configured&&<button type="button" disabled={signingInCloud} onClick={onSignInCloud}>{signingInCloud?'Signing in…':'Sign in to Cadpad Cloud'}</button>}
+            </div>}
+            {!managed&&<>
             <div className="provider-settings-field">Model
               <SearchableModelSelect ariaLabel="Model" value={selectValue} options={modelOptions} placeholder={api?'Choose a model':'Provider default'} className="settings-model-trigger" loading={models===null} onChange={chooseModel}/>
             </div>
@@ -183,6 +208,7 @@ export function SettingsDialog({
                 <button type="button" disabled={savingProvider} onClick={onRecheck}>Recheck connection</button>
               </div>
             </div>}
+            </>}
             {api&&<div className="settings-field-group">
               <label>{apiLabel} API key<input type="password" value={apiKey} placeholder={providerSettings?.configured?'Saved key · leave blank to keep':'Enter API key'} onChange={event=>onApiKey(event.target.value)} autoComplete="off"/></label>
               {providerSettings?.configured&&<div className="settings-inline-actions">
@@ -190,6 +216,19 @@ export function SettingsDialog({
               </div>}
             </div>}
           </section>
+          <form className="provider-settings settings-section" onSubmit={saveTurnTimeout}>
+            <label>Turn time limit (minutes)
+              <input type="number" min={1} max={65535} step={1} required aria-describedby={turnTimeoutHelpId}
+                value={turnTimeoutDraft??savedTurnTimeout??''} disabled={savedTurnTimeout===undefined||savingTurnTimeout}
+                onChange={event=>setTurnTimeoutDraft(event.target.value)}/>
+            </label>
+            <p className="muted" id={turnTimeoutHelpId}>Maximum time for each new Assistant turn, including tool calls and builds.</p>
+            <div className="settings-inline-actions">
+              <button type="submit" disabled={!canSaveTurnTimeout}>
+                {savingTurnTimeout?'Saving…':'Save time limit'}
+              </button>
+            </div>
+          </form>
           <section className="settings-section">
             <header className="settings-section-header">
               <strong>External agents</strong>

@@ -12,6 +12,13 @@ pub async fn agent_settings(agent: State<'_, AgentService>) -> Result<Value, Val
     agent.settings().await.map_err(error)
 }
 #[tauri::command]
+pub async fn set_agent_turn_timeout(
+    agent: State<'_, AgentService>,
+    minutes: u16,
+) -> Result<(), Value> {
+    agent.set_turn_timeout(minutes).await.map_err(error)
+}
+#[tauri::command]
 pub async fn agent_models(
     agent: State<'_, AgentService>,
     backend: Option<String>,
@@ -46,8 +53,9 @@ pub async fn agent_start(
     agent: State<'_, AgentService>,
     workspace: String,
     prompt: String,
-    references: Option<Vec<cadpad_core::tools::Entity>>,
+    references: Option<Vec<cadpad_agent::references::AttachedReference>>,
     image: Option<String>,
+    images: Option<Vec<String>>,
     folders: Option<Vec<String>>,
     chat_id: Option<String>,
     model_workspace: Option<String>,
@@ -61,6 +69,7 @@ pub async fn agent_start(
             cadpad_agent::references::Attachments {
                 references: references.unwrap_or_default(),
                 image,
+                images: images.unwrap_or_default(),
                 folders: folders.unwrap_or_default(),
                 display,
                 origin: origin.unwrap_or_default(),
@@ -103,6 +112,18 @@ pub async fn agent_chat(
 ) -> Result<Value, Value> {
     agent
         .change_chat(&workspace, &action, chat_id.as_deref())
+        .await
+        .map_err(error)
+}
+#[tauri::command]
+pub async fn agent_revert_chat(
+    agent: State<'_, AgentService>,
+    workspace: String,
+    chat_id: String,
+    index: usize,
+) -> Result<(), Value> {
+    agent
+        .revert_chat(&workspace, &chat_id, index)
         .await
         .map_err(error)
 }

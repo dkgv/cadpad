@@ -90,7 +90,9 @@ impl TokenUsage {
     pub fn add(&mut self, other: Self) {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
-        self.cached_input_tokens = self.cached_input_tokens.saturating_add(other.cached_input_tokens);
+        self.cached_input_tokens = self
+            .cached_input_tokens
+            .saturating_add(other.cached_input_tokens);
         // Context is a level, not a sum: the latest request that reported one wins.
         if other.context_tokens > 0 {
             self.context_tokens = other.context_tokens;
@@ -110,8 +112,16 @@ impl TokenUsage {
     /// Generic fallback estimate (~4 chars/token) when a provider or CLI omits usage.
     pub fn estimate(input_chars: usize, output_chars: usize) -> Self {
         Self {
-            input_tokens: if input_chars == 0 { 0 } else { (input_chars as u64).div_ceil(4) },
-            output_tokens: if output_chars == 0 { 0 } else { (output_chars as u64).div_ceil(4) },
+            input_tokens: if input_chars == 0 {
+                0
+            } else {
+                (input_chars as u64).div_ceil(4)
+            },
+            output_tokens: if output_chars == 0 {
+                0
+            } else {
+                (output_chars as u64).div_ceil(4)
+            },
             ..Self::default()
         }
     }

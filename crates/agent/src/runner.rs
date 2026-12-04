@@ -40,8 +40,16 @@ impl Default for Limits {
 pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_revision: Option<String>,
+    /// The actor of the turn this user message started; its revisions are this message's changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    /// The model the turn edited when it is not the chat's own workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_workspace: Option<String>,
     pub role: String,
     pub text: String,
     /// The user's own words when `text` wraps them in app instructions; the chat shows this instead.
@@ -56,6 +64,12 @@ pub struct ChatMessage {
     /// What an assistant turn did, in order: thinking, text segments and tools.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<Step>,
+    /// Terminal state when a turn did not succeed (`failed` or `cancelled`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<crate::service::TurnState>,
+    /// Failure details when the turn failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<Value>,
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -236,7 +250,11 @@ pub async fn run(
             text.push('\n');
             text.push_str(&crate::references::folder_note(&message.folders));
         }
-        let image = message.image;
+        let images: Vec<String> = if !message.images.is_empty() {
+            message.images
+        } else {
+            message.image.into_iter().collect()
+        };
         messages.push(Message::text(
             if message.role == "assistant" {
                 Role::Assistant
@@ -245,11 +263,16 @@ pub async fn run(
             },
             text,
         ));
-        if let Some(image) = image {
+        for image in images {
             messages.last_mut().unwrap().content.push(Block::Native { value: json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":image}}) });
         }
     }
-    if attachment.text.is_empty() && attachment.image.is_none() {
+    let attached_images: Vec<String> = if !attachment.images.is_empty() {
+        attachment.images
+    } else {
+        attachment.image.into_iter().collect()
+    };
+    if attachment.text.is_empty() && attached_images.is_empty() {
         messages.push(Message::text(Role::User, prompt));
     } else {
         let mut content = Vec::new();
@@ -258,7 +281,7 @@ pub async fn run(
                 text: attachment.text,
             });
         }
-        if let Some(image) = attachment.image {
+        for image in attached_images {
             content.push(Block::Native {
                 value: json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":image}}),
             });

@@ -5,10 +5,10 @@ mod builtin;
 mod frontend_assets;
 mod menus;
 use builtin::{
-    agent_chat, agent_conversation, agent_models, agent_settings, agent_start, agent_stop,
+    agent_chat, agent_conversation, agent_revert_chat, agent_models, agent_settings, agent_start, agent_stop,
     agent_turn, cloud_account, cloud_generate, cloud_generate_into_workspace, cloud_settings,
     cloud_sign_in, cloud_stage_variant, configure_agent, connect_agent, forget_agent_key,
-    forget_cloud_key,
+    forget_cloud_key, set_agent_turn_timeout,
 };
 mod files;
 mod git_status;
@@ -351,6 +351,7 @@ fn main() {
             interference,
             agent_models,
             agent_settings,
+            set_agent_turn_timeout,
             configure_agent,
             forget_agent_key,
             agent_start,
@@ -358,6 +359,7 @@ fn main() {
             agent_turn,
             agent_conversation,
             agent_chat,
+            agent_revert_chat,
             connect_agent,
             cloud_settings,
             cloud_account,

@@ -45,10 +45,13 @@ async function flush(ms=5){await act(async()=>{await new Promise(resolve=>setTim
 async function setValue(element,value,event='input'){
   await act(async()=>{
     if(element.getAttribute('contenteditable')==='true'){
-      // The requirement composer is a contenteditable; text typed after any chip keeps the chip.
-      const node=dom.window.document.createTextNode(value);element.append(node);
-      const range=dom.window.document.createRange();range.setStart(node,value.length);range.collapse(true);
-      dom.window.getSelection().removeAllRanges();dom.window.getSelection().addRange(range);
+      // Contenteditable editors (requirements and assistant composer): clear when empty or plain text, keep chips when appending.
+      if(!value||!element.querySelector('.req-chip'))element.replaceChildren();
+      if(value){
+        const node=dom.window.document.createTextNode(value);element.append(node);
+        const range=dom.window.document.createRange();range.setStart(node,value.length);range.collapse(true);
+        dom.window.getSelection().removeAllRanges();dom.window.getSelection().addRange(range);
+      }
       element.dispatchEvent(new dom.window.Event('input',{bubbles:true}));await new Promise(resolve=>setTimeout(resolve,10));return;
     }
     const proto=element instanceof dom.window.HTMLTextAreaElement?dom.window.HTMLTextAreaElement.prototype:element instanceof dom.window.HTMLSelectElement?dom.window.HTMLSelectElement.prototype:dom.window.HTMLInputElement.prototype;
@@ -75,8 +78,9 @@ before(async()=>{
          export class CadViewport{constructor(container,onSelect,onAnnotation,onGraphics){const host=globalThis.__cadpadUiHarness;host.constructions=(host.constructions||0)+1;(host.viewports??=[]).push(this);if(host.startupFailures){host.startupFailures--;throw new Error('Synthetic WebGL initialization failure');}globalThis.__cadpadUiHarness.graphics=state=>{if(state==='lost'){this.presented=null;this.cancelLoad();}onGraphics(state);};this.onSelect=onSelect;this.hidden=new Set();this.selection=null;globalThis.__cadpadUiHarness.viewport=this;globalThis.__cadpadUiHarness.select=entity=>{this.selection=entity;onSelect(entity);};globalThis.__cadpadUiHarness.annotation=onAnnotation;}
            async load(...args){const sequence=this.sequence=(this.sequence||0)+1;this.call('load',...args);await globalThis.__cadpadUiHarness.load?.(...args);if(sequence===this.sequence){if(!args[0].parts.length||!this.sceneState(args[3],args[1])){this.hidden.clear();this.selection=null;this.onSelect(null,'replacement');}this.logical=args[0].parts.length?{workspace:args[3],revision:args[1]}:null;this.presented=this.logical;}}
            hasScene(workspace,revision){return this.presented?.workspace===workspace&&this.presented?.revision===revision;} sceneState(workspace,revision){return this.logical?.workspace===workspace&&this.logical?.revision===revision?{hidden:[...this.hidden],selection:this.selection}:null;} cancelLoad(){this.sequence=(this.sequence||0)+1;} suspend(){this.cancelLoad();this.presented=null;this.call('suspend');} call(name,...args){globalThis.__cadpadUiHarness.viewer.push([name,...args]);}
-           setStatusContainer(...a){this.call('statusContainer',...a);} setDimensions(...a){this.call('dimensions',...a);} redraw(){this.call('redraw');} setMotion(...a){} setSelectionMode(...a){this.call('selectionMode',...a);} setFillSelection(...a){this.call('fillSelection',...a);} setManipulation(...a){this.call('manipulation',...a);} setReview(diff){this.review=diff;this.call('review',diff);} dispose(){this.cancelLoad();this.presented=null;this.logical=null;this.call('dispose');}
-           selectEntity(entity){this.selection=entity;this.call('selectEntity',entity);} setReferences(...a){this.references=a[0];this.call('references',...a);} select(...a){this.selection=a[0]?{revision:this.presented?.revision,instance_id:a[0],entity_id:'part:0'}:null;this.call('select',...a);} setVisible(...a){a[1]?this.hidden.delete(a[0]):this.hidden.add(a[0]);this.call('visible',...a);} view(...a){this.call('view',...a);} cameraQuaternion(){return [0,0,0,1];} capture(){globalThis.__cadpadUiHarness.captureCalls=(globalThis.__cadpadUiHarness.captureCalls||0)+1;throw new Error('Unexpected fixture capture');} resetView(){this.call('fit');} setAdvancedTools(...a){this.call('advanced',...a);} previewCoordinate(...a){this.call('preview',...a);}
+           setStatusContainer(...a){this.call('statusContainer',...a);} setLengthUnit(...a){this.call('lengthUnit',...a);} setDimensions(...a){this.call('dimensions',...a);} setTransparent(...a){this.call('transparent',...a);} redraw(){this.call('redraw');} setMotion(...a){} setSelectionMode(...a){this.call('selectionMode',...a);} setFillSelection(...a){this.call('fillSelection',...a);} setManipulation(...a){this.call('manipulation',...a);} setReview(diff){this.review=diff;this.call('review',diff);} dispose(){this.cancelLoad();this.presented=null;this.logical=null;this.call('dispose');}
+           beginFacePicking(faces,pick){this.faceBadges=faces;const click=(entity,keepPicking=false)=>{const picked=pick(entity,keepPicking);if(this.pickFace===click)this.faceBadges=picked;};this.pickFace=click;return ()=>{this.pickFace=null;this.faceBadges=[];};}
+           selectEntity(entity){this.selection=entity;this.call('selectEntity',entity);} setReferences(...a){this.references=a[0];this.referenceLabels=a[2];this.call('references',...a);} select(...a){this.selection=a[0]?{revision:this.presented?.revision,instance_id:a[0],entity_id:'part:0'}:null;this.call('select',...a);} setVisible(...a){a[1]?this.hidden.delete(a[0]):this.hidden.add(a[0]);this.call('visible',...a);} view(...a){this.call('view',...a);} cameraQuaternion(){return [0,0,0,1];} capture(){globalThis.__cadpadUiHarness.captureCalls=(globalThis.__cadpadUiHarness.captureCalls||0)+1;throw new Error('Unexpected fixture capture');} resetView(){this.call('fit');} setAdvancedTools(...a){this.call('advanced',...a);} previewCoordinate(...a){this.call('preview',...a);}
          }`}));
     }
   }]});
@@ -314,7 +318,7 @@ test('Assistant remains visible while Explorer and tools share the left sidebar'
   assert.equal(document.querySelector('.physics-workflow').hidden,false,'Closing a panel retains its setup');
   await act(async()=>harness.select({revision:'r1',instance_id:'rail',entity_id:'part:0'}));
   assert.equal(model.hidden,true,'Selecting geometry keeps the active tool sidebar visible');
-  assert.equal(document.getElementById('model-prompt').value,'Keep this idea for later');
+  assert.equal(document.getElementById('model-prompt').textContent,'Keep this idea for later');
   assert.equal(harness.calls.some(([name])=>name==='joint_coordinate'||name==='simulation'),false);
   assert.equal(harness.viewer.some(([name])=>name==='dispose'),false);
 });
@@ -602,6 +606,29 @@ test('settings and Assistant composer retain agent configuration and sending',as
   await act(async()=>document.querySelector('.prompt-form').dispatchEvent(new dom.window.Event('submit',{bubbles:true,cancelable:true})));await flush();
   assert.ok(harness.calls.some(([name,args])=>name==='agent_start'&&args.workspace==='workspace-1'&&args.prompt==='Make a mounting bracket'));
 });
+test('agent turn time limit can be saved without configuring a provider',async()=>{
+  const original=harness.invoke.bind(harness);
+  let minutes=10;
+  harness.invoke=async(command,args)=>{
+    if(command==='agent_settings')return {provider:'codex_cli',model:'',turn_timeout_minutes:minutes,configured:false,credential_storage:'local_cli',bridge_available:false};
+    if(command==='set_agent_turn_timeout'){harness.calls.push([command,args]);minutes=args.minutes;return;}
+    return original(command,args);
+  };
+  await act(async()=>harness.menu.onmessage('settings'));await flush(30);
+  const input=document.querySelector('#settings-panel-agent input[type="number"]');
+  assert.equal(input.value,'10');
+  assert.equal(button('Save settings').disabled,true);
+  await setValue(input,'0');
+  await act(async()=>button('Save time limit').click());
+  assert.equal(harness.calls.some(([name])=>name==='set_agent_turn_timeout'),false);
+  await setValue(input,'25');
+  await act(async()=>button('Save time limit').click());await flush();
+  assert.deepEqual(harness.calls.findLast(([name])=>name==='set_agent_turn_timeout')[1],{minutes:25});
+  assert.equal(button('Save time limit').disabled,true);
+  await click(document.querySelector('[aria-label="Close settings"]'));
+  await act(async()=>harness.menu.onmessage('settings'));await flush(30);
+  assert.equal(input.value,'25');
+});
 test('agent settings lists provider models and saves the selected one',async()=>{
   const original=harness.invoke.bind(harness);
   const models=[{id:'gpt-5.6-sol-high',label:'GPT-5.6 Sol High'},{id:'composer-2.5',label:'Composer 2.5'}];
@@ -739,7 +766,7 @@ test('agent submission acknowledges before IPC replies and queues one Stop for i
   turn=agentTurn('accepted-a','workspace-1');
   await act(async()=>{start.resolve(turn);await new Promise(resolve=>setTimeout(resolve,10));});
   assert.deepEqual(harness.calls.filter(([name])=>name==='agent_stop').map(([,args])=>args),[{turnId:'accepted-a'}]);
-  assert.equal(status(),'');assert.equal(document.getElementById('model-prompt').value,'Make a small bracket');
+  assert.equal(status(),'');assert.equal(document.getElementById('model-prompt').textContent,'Make a small bracket');
 });
 
 test('composer clears immediately and queues a message while the assistant is busy',async()=>{
@@ -750,10 +777,10 @@ test('composer clears immediately and queues a message while the assistant is bu
     return invoke(command,args);
   };
   await submitPrompt('First request');
-  assert.equal(document.getElementById('model-prompt').value,'','The composer clears before the assistant accepts the message');
+  assert.equal(document.getElementById('model-prompt').textContent,'','The composer clears before the assistant accepts the message');
   await setValue(document.getElementById('model-prompt'),'Second request');
   await pressEnter();
-  assert.equal(document.getElementById('model-prompt').value,'','A queued send clears the composer immediately');
+  assert.equal(document.getElementById('model-prompt').textContent,'','A queued send clears the composer immediately');
   assert.match(document.querySelector('.conversation').textContent,/Second request/,'The queued message is visible');
   assert.equal(starts.length,1,'The busy assistant does not start a second turn');
   turn=agentTurn('first','workspace-1');
@@ -857,12 +884,12 @@ test('a queued Stop and late start reply stay bound to the original workspace',a
   await submitPrompt('First idea');await click(stopAssistant());
   await act(async()=>{harness.menu.onmessage('new');await new Promise(resolve=>setTimeout(resolve,10));});
   await submitPrompt('Second idea');assert.equal(status(),'Starting request…');
-  assert.equal(document.getElementById('model-prompt').value,'','The composer clears immediately for the new request');
+  assert.equal(document.getElementById('model-prompt').textContent,'','The composer clears immediately for the new request');
   assert.match(document.querySelector('.conversation').textContent,/Second idea/,'The new request is visible before the assistant accepts it');
   turns['workspace-1']=agentTurn('first','workspace-1');
   await act(async()=>{starts['workspace-1'].resolve(turns['workspace-1']);await new Promise(resolve=>setTimeout(resolve,10));});
   assert.equal(status(),'Starting request…','Completing the background request must not clear the focused start');
-  assert.equal(document.getElementById('model-prompt').value,'');
+  assert.equal(document.getElementById('model-prompt').textContent,'');
   assert.deepEqual(harness.calls.filter(([name])=>name==='agent_start').map(([,args])=>args.workspace),['workspace-1','workspace-2']);
   assert.deepEqual(harness.calls.filter(([name])=>name==='agent_stop').map(([,args])=>args.turnId),['first']);
   turns['workspace-2']=agentTurn('second','workspace-2','succeeded');
@@ -1266,32 +1293,53 @@ test('viewport selection becomes lettered reference chips sent with the prompt',
   assert.equal(document.querySelector('.composer-references'),null);
 });
 
-test('Assistant @ mentions list project files and folders and attach a folder to the message',async()=>{
+test('fill selection aggregates faces into one reference chip while highlighting the whole region',async()=>{
+  const chips=()=>[...document.querySelectorAll('.composer-references .reference-chip')].map(chip=>chip.textContent);
+  const face0={revision:'r1',instance_id:'rail',entity_id:'face:0'};
+  const face1={revision:'r1',instance_id:'rail',entity_id:'face:1'};
+  const face2={revision:'r1',instance_id:'rail',entity_id:'face:2'};
+  await act(async()=>{harness.viewport.onSelect(face0,'fill',[face0,face1,face2]);});
+  assert.equal(chips().length,1,'Fill selection produces a single aggregated chip');
+  assert.match(chips()[0],/railFace/);
+  const refCall=harness.viewer.findLast(([name])=>name==='references');
+  assert.ok(refCall,'Viewer receives references');
+  assert.equal(refCall[1].length,3,'All three faces in the fill region are highlighted');
+  assert.deepEqual(refCall[2],[face1,face2],'Only the primary face receives a letter badge');
+  await submitPrompt('Move this face');await flush();
+  const start=harness.calls.findLast(([name])=>name==='agent_start')?.[1];
+  assert.equal(start.references.length,1,'Prompt attaches one aggregated reference');
+  assert.deepEqual(start.references[0],{...face0,fill_entities:[face0,face1,face2]});
+});
+
+test('Assistant @ mentions show shorthand inline chips without a top folder summary',async()=>{
   const prompt=document.getElementById('model-prompt');
   await act(async()=>{prompt.focus();});
   await setValue(prompt,'Tidy @parts');
-  await act(async()=>{prompt.setSelectionRange(prompt.value.length,prompt.value.length);prompt.dispatchEvent(new dom.window.Event('keyup',{bubbles:true}));await new Promise(resolve=>setTimeout(resolve,10));});
   const picker=document.querySelector('.mention-picker');
   assert.ok(picker,'Typing @ opens the file and folder picker');
   const options=[...picker.querySelectorAll('.mention-option')].map(option=>option.textContent);
   assert.ok(options.some(option=>option.startsWith('parts')&&option.endsWith('folder')),'The project folder is offered');
   assert.ok(options.some(option=>option.includes('parts/rail.py')),'Files inside the folder are offered too');
   await click(picker.querySelector('.mention-option'));
-  assert.equal(prompt.value,'Tidy @parts ');
   assert.equal(document.querySelector('.mention-picker'),null,'Choosing a path closes the picker');
-  const chip=document.querySelector('.composer-folder-references .reference-chip');
-  assert.ok(chip,'The chosen folder is attached to the next message');
-  assert.match(chip.textContent,/parts/);
-  await submitPrompt(prompt.value);await flush();
+  const folderChip=prompt.querySelector('.req-chip.folder-chip');
+  assert.ok(folderChip,'The chosen folder renders as an inline chip');
+  assert.equal(folderChip.textContent,'parts');
+  assert.equal(folderChip.title,'parts');
+  assert.equal(document.querySelector('.composer-folder-references'),null,'Embedded mentions are not duplicated in a top folder summary');
+  await act(async()=>{document.querySelector('.prompt-form').dispatchEvent(new dom.window.Event('submit',{bubbles:true,cancelable:true}));});await flush();
   const start=harness.calls.find(([name])=>name==='agent_start')?.[1];
+  assert.equal(start.prompt,'Tidy @parts ');
   assert.deepEqual(start.folders,['parts']);
   await setValue(prompt,'Inspect @rail');
-  await act(async()=>{prompt.setSelectionRange(prompt.value.length,prompt.value.length);prompt.dispatchEvent(new dom.window.Event('keyup',{bubbles:true}));await new Promise(resolve=>setTimeout(resolve,10));});
   const fileOption=[...document.querySelectorAll('.mention-picker .mention-option')].find(option=>option.textContent.includes('parts/rail.py'));
   assert.ok(fileOption,'Files inside the folder are selectable');
   await click(fileOption);
-  assert.equal(prompt.value,'Inspect @parts/rail.py ');
-  assert.match(document.querySelector('.composer-folder-references .reference-chip').textContent,/parts/,'A file attaches its containing folder');
+  const fileChip=prompt.querySelector('.req-chip');
+  assert.ok(fileChip,'The chosen file renders as an inline shorthand chip');
+  assert.equal(fileChip.textContent,'rail.py');
+  assert.equal(fileChip.title,'parts/rail.py');
+  assert.equal(document.querySelector('.composer-folder-references'),null,'Embedded file mentions do not summarize their parent folder at top');
 });
 
 test('chat history searches date groups and supports keyboard selection and dismissal',async()=>{
@@ -1502,7 +1550,6 @@ test('Assistant @ mentions include STL and STEP model files from the source inde
   const prompt=document.getElementById('model-prompt');
   await act(async()=>{prompt.focus();});
   await setValue(prompt,'Check @beam');
-  await act(async()=>{prompt.setSelectionRange(prompt.value.length,prompt.value.length);prompt.dispatchEvent(new dom.window.Event('keyup',{bubbles:true}));await new Promise(resolve=>setTimeout(resolve,10));});
   const picker=document.querySelector('.mention-picker');
   assert.ok(picker,'Typing @beam opens the mention picker');
   const options=[...picker.querySelectorAll('.mention-option')].map(option=>option.textContent);
@@ -1667,12 +1714,38 @@ test('agent replies stream thinking, tool hints and markdown, then collapse into
   assert.match(panel().querySelector('.agent-status').textContent,/^Thinking…/,'Between steps the bottom line only says Thinking');
   // Finished: the reply text leads, and the work collapses into a summary.
   messages=[{role:'user',text:'Remove the floating cube'},{role:'assistant',text:"I'll open `model.py`.\n\nRemoved the **stop** cube.",
-    steps:[{kind:'thinking',text:'Looking for the stop cube',done:true},{kind:'tool',name:'read_source',label:'Reading the source',state:'done'},{kind:'tool',name:'build',label:'Building geometry',state:'failed'}]}];
+    steps:[{kind:'thinking',text:'Looking for the stop cube',done:true},{kind:'tool',name:'read_source',label:'Reading the source',state:'done',started_at:100,finished_at:121},{kind:'tool',name:'build',label:'Building geometry',state:'failed',started_at:200,finished_at:233}]}];
   await send('turn_finished',{...turn,state:'succeeded',activity:'Finished'});await flush();
   const reply=[...panel().querySelectorAll('.chat-message.assistant')].pop();
   assert.equal(reply.querySelector('details.step-summary summary').textContent,'2 steps · 1 needed another try');
+  assert.equal(reply.querySelector('details.step-tool-group summary').textContent,'2 tool calls54ms · 1 needed another try');
   assert.equal(reply.querySelector('.markdown > p:last-child strong').textContent,'stop');
   assert.equal(panel().querySelector('.agent-status'),null,'No live status after the turn ends');
+});
+
+test('failed and cancelled turns stay visible with their reason after finishing',async()=>{
+  let messages=[];
+  const panel=()=>document.getElementById('panel-assistant');
+  const invoke=harness.invoke.bind(harness);
+  harness.invoke=async(command,args)=>command==='agent_conversation'?{messages,turn:null}:invoke(command,args);
+  messages=[
+    {role:'user',text:'Remove the cylinder'},
+    {role:'assistant',text:"I'll inspect the model first.",state:'failed',error:{code:'LLM_UNAVAILABLE',message:'CLI produced no output for too long'},
+      steps:[{kind:'tool',name:'get_project',label:'Reading the project',state:'done'}]},
+    {role:'user',text:'Try again'},
+    {role:'assistant',text:'Upstream stream stalled',state:'failed',error:{code:'LLM_UNAVAILABLE',message:'Upstream stream stalled'}},
+    {role:'user',text:'Stop this'},
+    {role:'assistant',text:'Stopped.',state:'cancelled'},
+  ];
+  await act(async()=>{harness.agent.onmessage({kind:'turn_finished',workspace_id:'workspace-1',turn_id:'failed-1'});await flush();});
+  const replies=[...panel().querySelectorAll('.chat-message.assistant')];
+  assert.equal(replies.length,3);
+  assert.match(replies[0].querySelector('.markdown').textContent,/inspect the model first/);
+  assert.equal(replies[0].querySelector('.agent-failure').textContent,'CLI produced no output for too long');
+  assert.equal(replies[1].querySelector('.markdown').textContent,'','Error-only failure is not duplicated as normal markdown');
+  assert.equal(replies[1].querySelector('.agent-failure').textContent,'Upstream stream stalled');
+  assert.equal(replies[2].querySelector('.markdown').textContent,'','Default stopped text is not duplicated');
+  assert.match(replies[2].querySelector('p.muted').textContent,/Stopped\. The last committed model is still available\./);
 });
 
 test('rebuild stays blocked while a build is queued and blocks overlapping model edits',async()=>{
@@ -1748,7 +1821,7 @@ test('physics without contact geometry explains the next step and prepares an as
   await openMotion();await chooseMotionTask('Physics');
   assert.ok(button('Set up with assistant'));
   await click(button('Set up with assistant'));
-  assert.match(document.getElementById('model-prompt').value,/collision shapes/);
+  assert.match(document.getElementById('model-prompt').textContent,/collision shapes/);
   assert.equal(harness.calls.some(([name])=>name==='agent_start'),false);
 });
 
@@ -1764,7 +1837,7 @@ test('sidebar Assistant and Explorer toggles preserve the draft',async()=>{
   await click(document.getElementById('tab-model'));
   assert.equal(document.getElementById('panel-model').hidden,true);
   await click(document.getElementById('tab-assistant'));
-  assert.equal(document.getElementById('model-prompt').value,'Keep this draft');
+  assert.equal(document.getElementById('model-prompt').textContent,'Keep this draft');
   await click(button('Assistant'));
   assert.equal(document.activeElement.id,'model-prompt');
   await click(document.querySelector('[aria-label="Hide Assistant panel"]'));
@@ -1821,7 +1894,7 @@ test('Assistant creates fresh chats and resumes old messages and per-chat drafts
   await setValue(document.getElementById('model-prompt'),'Unsaved rail follow-up');
   await click(newChat());
   assert.equal(document.querySelector('.conversation .chat-message'),null);
-  assert.equal(document.getElementById('model-prompt').value,'');
+  assert.equal(document.getElementById('model-prompt').textContent,'');
   assert.ok(document.querySelector('.assistant-chat-pane.is-empty'));
   assert.equal(document.activeElement.id,'model-prompt','Opening a new chat tab focuses the message textbox');
   assert.equal(document.querySelectorAll('#panel-assistant-dock .dock-tab').length,3,'The empty chat appears as its own tab');
@@ -1829,7 +1902,7 @@ test('Assistant creates fresh chats and resumes old messages and per-chat drafts
   await setValue(document.getElementById('model-prompt'),'Fresh chat draft');
   await click(chatTab('Rail dimensions'));
   assert.match(document.querySelector('.conversation').textContent,/Rail updated/);
-  assert.equal(document.getElementById('model-prompt').value,'Unsaved rail follow-up');
+  assert.equal(document.getElementById('model-prompt').textContent,'Unsaved rail follow-up');
   await click(chatTab('Motor setup'));
   assert.match(document.querySelector('.conversation').textContent,/Motor configured/);
   await setValue(document.getElementById('model-prompt'),'Continue with this motor');await click(document.querySelector('[aria-label="Send message"]'));await flush();
@@ -1846,7 +1919,7 @@ test('chat selection failures retain messages and draft, and running work preven
   };
   await act(async()=>harness.agent.onmessage({kind:'refresh'}));await flush();
   await setValue(document.getElementById('model-prompt'),'Keep this draft');await click(newChat());
-  assert.match(document.querySelector('.conversation').textContent,/Keep this conversation/);assert.equal(document.getElementById('model-prompt').value,'Keep this draft');
+  assert.match(document.querySelector('.conversation').textContent,/Keep this conversation/);assert.equal(document.getElementById('model-prompt').textContent,'Keep this draft');
   running={id:'busy-chat',chat_id:'chat-1',workspace_id:'workspace-1',state:'running',text:'',activity:'Working',artifacts:[]};
   await act(async()=>harness.agent.onmessage({kind:'turn_started',workspace_id:'workspace-1',turn_id:'busy-chat',turn:running}));
   assert.equal(newChat().disabled,true);
@@ -2066,7 +2139,7 @@ test('closing the last chat keeps the project open with an empty canvas',async()
   await act(async()=>harness.menu.onmessage('close-tab'));await flush();
   assert.equal(canvasTabs().length,0);
   assert.equal(document.querySelector('.dock-welcome'),null);
-  assert.equal(document.getElementById('model-prompt').value,'Keep this draft');
+  assert.equal(document.getElementById('model-prompt').textContent,'Keep this draft');
   await dockPointer(document.querySelector('.assistant-chat-pane .conversation'),'pointerdown',100,100);
   await cmdW();
   assert.equal(document.querySelectorAll('.assistant-chat-dock [role="tab"]').length,0);
@@ -2115,12 +2188,47 @@ test('native Close Tab and Cmd+W both close the active chat without closing the 
   await click(document.getElementById('tab-assistant'));
   assert.equal(document.getElementById('tab-assistant').getAttribute('aria-expanded'),'true');
   assert.deepEqual([...document.querySelectorAll('.assistant-chat-dock [role="tab"]')].map(tab=>tab.dataset.tab),['fresh-chat']);
-  assert.equal(document.getElementById('model-prompt').value,'');
+  assert.equal(document.getElementById('model-prompt').textContent,'');
   await click(document.getElementById('tab-assistant'));
   await click(document.getElementById('tab-assistant'));
   assert.equal(document.querySelector('.assistant-chat-dock [role="tab"]').dataset.tab,'fresh-chat');
   assert.equal(harness.calls.filter(([command,args])=>command==='agent_chat'&&args.action==='new').length,1);
   assert.deepEqual(harness.calls.filter(([command,args])=>command==='agent_chat'&&args.action==='remove').map(([,args])=>args.chatId),['chat-2','chat-1']);
+});
+
+test('closing an assistant chat tab removes it immediately and queues rapid consecutive closes',async()=>{
+  let chats=[
+    {id:'chat-1',title:'First chat',created_at:1,updated_at:1,message_count:1},
+    {id:'chat-2',title:'Second chat',created_at:2,updated_at:2,message_count:1},
+    {id:'chat-3',title:'Third chat',created_at:3,updated_at:3,message_count:1},
+  ];
+  let activeId='chat-3';
+  const pending=[];
+  const original=harness.invoke.bind(harness);
+  harness.invoke=async(command,args)=>{
+    if(command==='agent_chat'){
+      harness.calls.push([command,args]);
+      if(args.action==='remove'){
+        await new Promise(resolve=>pending.push(resolve));
+        chats=chats.filter(chat=>chat.id!==args.chatId);
+        if(activeId===args.chatId)activeId=chats.at(-1)?.id??'empty';
+      }
+      if(args.action==='select')activeId=args.chatId;
+    }
+    if(command==='agent_conversation'||command==='agent_chat')return {active_chat_id:activeId,chats:structuredClone(chats),messages:chats.some(chat=>chat.id===activeId&&chat.message_count)?[{role:'user',text:'Hello'}]:[],turn:null};
+    return original(command,args);
+  };
+  await mountWorkbench();
+  const chatTabs=()=>[...document.querySelectorAll('.assistant-chat-dock [role="tab"]')].map(tab=>tab.dataset.tab);
+  assert.deepEqual(chatTabs(),['chat-1','chat-2','chat-3']);
+  await click(document.querySelector('.assistant-chat-dock [data-tab="chat-3"]').closest('.dock-tab').querySelector('.tab-close'));
+  assert.deepEqual(chatTabs(),['chat-1','chat-2']);
+  assert.equal(pending.length,1);
+  await click(document.querySelector('.assistant-chat-dock [data-tab="chat-2"]').closest('.dock-tab').querySelector('.tab-close'));
+  assert.deepEqual(chatTabs(),['chat-1']);
+  while(pending.length){pending.shift()();await flush();}
+  assert.deepEqual(chatTabs(),['chat-1']);
+  assert.deepEqual(harness.calls.filter(([command,args])=>command==='agent_chat'&&args.action==='remove').map(([,args])=>args.chatId),['chat-3','chat-2']);
 });
 
 test('a model can reopen from the remaining sidebar session after its canvas tab closes',async()=>{
@@ -2132,7 +2240,7 @@ test('a model can reopen from the remaining sidebar session after its canvas tab
   await act(async()=>harness.menu.onmessage(`workspace:${harness.project.workspace_id}`));await flush();
   assert.equal(canvasTabs().length,1);
   assert.equal(harness.constructions,constructions);
-  assert.equal(document.getElementById('model-prompt').value,'Retained draft');
+  assert.equal(document.getElementById('model-prompt').textContent,'Retained draft');
 });
 
 test('dock tree moves and reorders tabs, collapses empty splits and bounds resizing',()=>{
@@ -2348,11 +2456,11 @@ test('tab keyboard navigation selects the next model without losing its assistan
   await mountWorkbench();
   await setValue(document.getElementById('model-prompt'),'Draft for rail');
   await act(async()=>harness.menu.onmessage('new-model'));await flush(30);
-  assert.equal(document.getElementById('model-prompt').value,'');
+  assert.equal(document.getElementById('model-prompt').textContent,'');
   await setValue(document.getElementById('model-prompt'),'Draft for clamp');
   await act(async()=>canvasTabs()[1].dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'ArrowLeft',bubbles:true})));await flush();
   assert.equal(canvasTabs()[0].getAttribute('aria-selected'),'true');
-  assert.equal(document.getElementById('model-prompt').value,'Draft for rail');
+  assert.equal(document.getElementById('model-prompt').textContent,'Draft for rail');
 });
 
 test('clicking inside an inactive portaled canvas focuses its pane and viewport routing remains scoped',async()=>{
@@ -2826,11 +2934,11 @@ test('activity rail and assistant stay mounted when switching model canvas tabs'
   assert.equal(sections()[0].querySelector(':scope > div[id]').hidden,false,'focusing a model reveals the Models section');
   assert.equal(document.querySelector('.activity-rail'),rail,'activity rail node is reused');
   assert.equal(document.getElementById('model-prompt'),prompt,'assistant composer node is reused');
-  assert.equal(document.getElementById('model-prompt').value,'Shared draft across model tabs');
+  assert.equal(document.getElementById('model-prompt').textContent,'Shared draft across model tabs');
   assert.match(document.querySelector('#panel-model .explorer-parts')?.textContent||'',/wheel/i);
   await click(canvasTabs().find(tab=>tab.textContent==='Pin'));await flush(25);
   assert.equal(document.getElementById('model-prompt'),prompt);
-  assert.equal(document.getElementById('model-prompt').value,'Shared draft across model tabs');
+  assert.equal(document.getElementById('model-prompt').textContent,'Shared draft across model tabs');
   assert.match(document.querySelector('#panel-model .explorer-parts')?.textContent||'',/pin/i);
   await click(canvasTabs().find(tab=>tab.textContent==='Rail assembly'));
   await act(async()=>harness.menu.onmessage('close-tab'));await flush(25);
@@ -2847,10 +2955,20 @@ test('activity rail and assistant stay mounted when switching model canvas tabs'
 });
 
 test('focused canvas selections attach to the shared Assistant and send the model context',async()=>{
-  const original=harness.invoke.bind(harness),views=new Map();
+  const original=harness.invoke.bind(harness),views=new Map(),sentMessages=[];
   const files=[{path:'cad/widgets.py',description:'Widgets',diagnostic:null,builders:['wheel','pin','axle'].map(id=>({id,label:id+'()',kind:'geometry_candidate',available:true,reason:'',line:1}))}];
   harness.invoke=async(command,args)=>{
     if(command==='project_source_index')return {files};
+    if(command==='agent_start'){
+      sentMessages.push({
+        role:'user',text:args.prompt,image:args.image,images:args.images,
+        references:(args.references||[]).map((ref,i)=>({letter:String.fromCharCode(65+i),instance_id:ref.instance_id,entity_id:ref.entity_id,part:ref.instance_id,label:'top',workspace_id:ref.workspace_id})),
+      });
+      return original(command,args);
+    }
+    if(command==='agent_conversation'&&sentMessages.length){
+      return {active_chat_id:'chat-1',chats:[{id:'chat-1',title:'Multi-model',message_count:sentMessages.length}],messages:sentMessages,turn:null};
+    }
     if(command==='open_project_model'){
       const project=fixture();project.workspace_id='view-'+args.builder;project.model_entry={entry:args.entry,builder:args.builder};project.revision=args.builder+'-r';project.model_parent='workspace-1';
       project.motion={...project.motion,workspace_id:project.workspace_id,revision:project.revision};
@@ -2869,27 +2987,47 @@ test('focused canvas selections attach to the shared Assistant and send the mode
   const face={revision:'wheel-r',instance_id:'wheel',entity_id:'face:2'};
   const object={revision:'wheel-r',instance_id:'wheel',entity_id:'part:0'};
   await act(async()=>wheel.onSelect(face));
-  assert.match(chips()[0]?.textContent||'',/wheeltop.*cad\/widgets.py/,'a canvas pick automatically appears in the global composer');
+  assert.match(chips()[0]?.textContent||'',/^Awheeltop.*cad\/widgets.py/,'a single canvas pick gets label A on the canvas and in the global composer');
+  assert.deepEqual(wheel.referenceLabels,['A'],'single selection still shows badge label A on the model canvas');
   await act(async()=>wheel.onSelect(object,'additive'));
   assert.equal(chips().length,2,'multiple selections propagate in order');
   assert.match(chips()[0].textContent,/^A/);assert.match(chips()[1].textContent,/^B/);
+  assert.deepEqual(wheel.referenceLabels,['A','B']);
   await click(document.querySelector('[aria-label="Leave wheel top out of the message"]'));
   assert.ok(chips()[0].classList.contains('is-omitted'));
-  await choose('Pin');
-  assert.equal(chips().length,0,'another model does not inherit stale references');
-  await choose('Wheel');
-  assert.equal(chips().length,2,'returning to a model restores its selected context');
+  await choose('Pin');const pin=harness.viewports.at(-1);
+  assert.equal(chips().length,2,'selections from Wheel stay available in the shared Assistant context');
   assert.ok(chips()[0].classList.contains('is-omitted'),'omissions stay with their canvas');
+  const pinFace={revision:'pin-r',instance_id:'pin',entity_id:'face:2'};
+  await act(async()=>pin.onSelect(pinFace));
+  assert.equal(chips().length,3,'faces from multiple models combine in the same assistant context');
+  assert.deepEqual(wheel.referenceLabels,['','A']);
+  assert.deepEqual(pin.referenceLabels,['B'],'second model canvas receives sequential global badge label B');
   await click(document.querySelector('[aria-label="Include wheel top"]'));
-  wheel.capture=()=>({image:'iVBORw0KGgo='});
-  await submitPrompt('Make A flush with B');await flush();
+  assert.match(chips()[0].textContent,/^A/);assert.match(chips()[1].textContent,/^B/);assert.match(chips()[2].textContent,/^C/);
+  assert.deepEqual(wheel.referenceLabels,['A','B']);
+  assert.deepEqual(pin.referenceLabels,['C'],'re-including a face on the first model updates the second canvas badge to C');
+  wheel.capture=()=>({image:'iVBORw0KGgoAAA=='});
+  pin.capture=()=>({image:'iVBORw0KGgoBBB=='});
+  await submitPrompt('Make A flush with C');await flush();
   const start=harness.calls.filter(([command])=>command==='agent_start').at(-1)[1];
   assert.equal(start.workspace,'workspace-1','conversation stays global to the project');
-  assert.equal(start.modelWorkspace,'view-wheel','the focused model is the modeling target');
-  assert.deepEqual(start.references,[face,object]);
-  assert.equal(start.image,'iVBORw0KGgo=','capture comes from the selected canvas');
-  assert.equal(chips().length,0,'sending clears the focused canvas references');
+  assert.equal(start.modelWorkspace,'view-pin','the focused model is the modeling target');
+  assert.deepEqual(start.references,[
+    {...face,workspace_id:'view-wheel'},
+    {...object,workspace_id:'view-wheel'},
+    {...pinFace,workspace_id:'view-pin'},
+  ]);
+  assert.equal(start.image,'iVBORw0KGgoAAA==','primary image comes from the first referenced canvas');
+  assert.deepEqual(start.images,['iVBORw0KGgoAAA==','iVBORw0KGgoBBB=='],'captures from every referenced canvas are attached');
+  assert.equal(document.querySelectorAll('.chat-message.user .message-image').length,2,'chat bubble renders preview images for every referenced model');
+  assert.equal(chips().length,0,'sending clears references across all contributing canvases');
   assert.equal(wheel.selection,null);
+  assert.equal(pin.selection,null);
+  // Next selection in the same conversation continues lettering at D instead of restarting at A.
+  await act(async()=>pin.onSelect(pinFace));
+  assert.deepEqual(pin.referenceLabels,['D'],'canvas badge continues lettering past earlier messages in the chat');
+  assert.match(chips()[0]?.textContent||'',/^D/,'composer chip continues lettering at D');
 });
 
 test('project canvas tab uses the published model name when a single root object is open',async()=>{

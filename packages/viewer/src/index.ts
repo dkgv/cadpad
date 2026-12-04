@@ -28,6 +28,7 @@ export interface Entity { revision: string; instance_id: string; entity_id: stri
 export type SelectOrigin='replacement'|'additive'|'mode'|'marquee'|'marquee-add'|'fill'|'fill-add';
 export type SelectHandler=(entity:Entity|null,origin?:SelectOrigin,batch?:Entity[])=>void;
 type HighlightKind='capture'|'hover'|'selected'|'reference'|'motion';
+type FaceBadge={entity:Entity;label:string};
 export interface Part {
   accuracy?:string;
   id: string; instance_id: string; name: string; position: Vec3;
@@ -138,6 +139,7 @@ export class CadViewport {
   private hoverMesh:THREE.Mesh|null=null;
   private references:Entity[]=[];
   private unlettered:Entity[]=[];
+  private referenceLabels?:string[];
   private badgeLayer=document.createElement('div');
   private badges:{element:HTMLElement;anchor:THREE.Vector3;parent:THREE.Object3D;letter:string;instance:string}[]=[];
   private primaryAnchor:{parent:THREE.Object3D;anchor:THREE.Vector3}|null=null;
@@ -172,6 +174,7 @@ export class CadViewport {
   private pointerStart: Vec3 = [0, 0, 0];
   private raycaster = new THREE.Raycaster();
   private onSelect: SelectHandler;
+  private facePicker:{pick:(entity:Entity,keepPicking:boolean)=>FaceBadge[];faces:FaceBadge[]}|null=null;
   private motion:MotionSnapshot|null=null;
   private simulationFrame:number|null=null;
   private manipulate=false;
@@ -583,36 +586,59 @@ export class CadViewport {
   private highlight(entity:Entity|null,hover:boolean){
     this.clearHighlights(hover?'hover':'selected');
     // Hover previews the whole fill region; selections arrive as references.
-    if(hover){this.drawHoverOverlay(this.fillRegion(entity).filter(item=>!this.references.some(reference=>sameEntity(reference,item))));return;}
-    const drawn=this.drawEntity(entity,'selected');
+    if(hover){
+      const region=this.facePicker?(entity?[entity]:[]):this.fillRegion(entity).filter(item=>!this.references.some(reference=>sameEntity(reference,item)));
+      this.drawHoverOverlay(region);return;
+    }
+    const drawn=this.drawEntity(this.facePicker?null:entity,'selected');
     this.primaryAnchor=drawn;this.drawReferences();
   }
   /**
    * References are everything the user has selected for the assistant. The
    * primary selection is drawn by highlight(); the rest share its color, and
-   * letter badges appear once more than one entity is referenced.
+   * every non-omitted reference carries a letter badge matching the assistant composer.
    */
-  setReferences(entities:Entity[],unlettered:Entity[]=[]){
+  setReferences(entities:Entity[],unlettered:Entity[]=[],labels?:string[]){
     this.references=entities.map(entity=>({...entity}));
     this.unlettered=unlettered.map(entity=>({...entity}));
+    this.referenceLabels=labels?.slice();
     this.drawReferences();
     if(this.presented)this.viewer.update(true);
+  }
+  /** Temporarily route face clicks and badges to a composer without changing the viewport selection. */
+  beginFacePicking(faces:FaceBadge[],pick:(entity:Entity,keepPicking:boolean)=>FaceBadge[]){
+    this.cancelDrag();this.cancelMarquee();
+    const picker={faces,pick};
+    this.facePicker=picker;
+    const refresh=()=>{
+      this.cancelHover();this.setHover(null);
+      this.manipulationCursor(this.manipulate?'grab':'');
+      this.highlight(this.selectedEntity,false);
+      if(this.presented)this.viewer.update(true);
+    };
+    refresh();
+    return ()=>{
+      if(this.disposed||this.facePicker!==picker)return;
+      this.facePicker=null;refresh();
+    };
   }
   private clearBadges(){this.badgeLayer.replaceChildren();this.badges=[];this.primaryAnchor=null;}
   private drawReferences(){
     this.clearHighlights('reference');
     const primary=this.primaryAnchor;this.clearBadges();this.primaryAnchor=primary;
     // Letters count only references the assistant will receive, so badges
-    // always match the letters in the sent message.
-    const isLettered=(entity:Entity)=>!this.unlettered.some(item=>sameEntity(item,entity));
-    const lettered=this.references.filter(isLettered).length>1;let next=0;
-    this.references.forEach(entity=>{
-      const primary=sameEntity(entity,this.selectedEntity);
+    // always match the letters in the composer and sent message.
+    const isLettered=(entity:Entity)=>!!this.facePicker||!this.unlettered.some(item=>sameEntity(item,entity));
+    const faces=this.facePicker?.faces;
+    const entities=faces?faces.map(face=>face.entity):this.references;
+    let next=0;
+    entities.forEach((entity,entityIndex)=>{
+      const primary=!faces&&sameEntity(entity,this.selectedEntity);
       const drawn=primary?this.primaryAnchor:this.drawEntity(entity,'reference');
       if(!isLettered(entity))return;
       const index=next++;
-      if(!drawn||!lettered)return;
-      const letter=referenceLetter(index),element=document.createElement('span');
+      if(!drawn)return;
+      const letter=faces?.[entityIndex]?.label||this.referenceLabels?.[entityIndex]||referenceLetter(index),element=document.createElement('span');
       element.className='reference-badge';element.textContent=letter;element.style.visibility='hidden';
       this.badgeLayer.appendChild(element);this.badges.push({element,anchor:drawn.anchor,parent:drawn.parent,letter,instance:entity.instance_id});
     });
@@ -651,11 +677,11 @@ export class CadViewport {
   };
   private setHover(entity:Entity|null,paint=()=>this.viewer.update(true,false)){
     if(entity?.instance_id===this.hovered?.instance_id&&entity?.entity_id===this.hovered?.entity_id)return;
-    this.hovered=entity;this.updateMotionStatus(entity);this.highlight(sameEntity(entity,this.selectedEntity)||this.references.some(item=>sameEntity(item,entity))?null:entity,true);if(this.presented)paint();
+    this.hovered=entity;this.updateMotionStatus(entity);this.highlight(!this.facePicker&&(sameEntity(entity,this.selectedEntity)||this.references.some(item=>sameEntity(item,entity)))?null:entity,true);if(this.presented)paint();
   }
   private cancelHover(){if(this.hoverFrame!==null)cancelAnimationFrame(this.hoverFrame);this.hoverFrame=null;this.hoverEvent=null;}
   private pointerLeave=()=>{this.cancelHover();this.setHover(null);this.updateMotionStatus(null);if(!this.drag){this.manipulationCursor('');if(!this.marquee)this.clearPressMarker();}};
-  private manipulationCursor(cursor:string){this.host.style.cursor=cursor;this.viewer.renderer.domElement.style.cursor=cursor;}
+  private manipulationCursor(cursor:string){this.host.style.cursor=this.facePicker?'crosshair':cursor;this.viewer.renderer.domElement.style.cursor=this.host.style.cursor;}
 
   private pickInstances(){
     return [...this.paths].filter(([,part])=>this.visible.has(part.instance_id)).flatMap(([path,part])=>{
@@ -676,6 +702,7 @@ export class CadViewport {
     this.cancelHover();this.setHover(null);
     this.pointerStart = [event.clientX,event.clientY,performance.now()];
     if(!(event.target as Element).closest?.('button,input,select,.tcv_cad_toolbar,.tcv_cad_navigation'))this.showPressMarker(event);
+    if(this.facePicker)return;
     // Bambu-style: Shift + left drag draws a selection rectangle. Capture early so
     // the orbit controller does not rotate the view for the same gesture.
     if(event.button===0&&event.shiftKey&&this.parts.length){
@@ -716,7 +743,7 @@ export class CadViewport {
       if(event.buttons||(event.target as Element).closest?.('.dimension-inspect')){this.cancelHover();this.setHover(null);return;}
       this.hoverEvent=event;
       if(this.hoverFrame===null)this.hoverFrame=requestAnimationFrame(()=>{this.hoverFrame=null;const pointer=this.hoverEvent;this.hoverEvent=null;if(pointer&&!this.disposed&&this.parts.length){
-        const entity=this.pick(pointer,this.manipulate?'part':this.selectionMode);
+        const entity=this.facePicker&&pointer.target!==this.viewer.renderer.domElement?null:this.pick(pointer,this.facePicker?'face':this.manipulate?'part':this.selectionMode);
         this.setHover(entity);
         if(this.manipulate)this.manipulationCursor(entity&&this.motion&&manipulationJoint(this.motion,entity.instance_id)?'grab':entity?'not-allowed':'default');
       }});
@@ -763,6 +790,16 @@ export class CadViewport {
     }
     if(this.drag?.pointer===event.pointerId){event.preventDefault();event.stopPropagation();const drag=this.drag;this.cancelDrag();this.onJointTarget(drag.joint.id,drag.target,drag.joint.unit,true);return;}
     if(Math.hypot(event.clientX-this.pointerStart[0],event.clientY-this.pointerStart[1])>4||event.button!==0||!this.parts.length)return;
+    const picker=this.facePicker;
+    if(picker){
+      if(event.target!==this.viewer.renderer.domElement)return;
+      const face=this.pick(event,'face');
+      if(face){
+        picker.faces=picker.pick(face,event.shiftKey);
+        if(this.facePicker===picker){this.drawReferences();this.viewer.update(true);}
+      }
+      return;
+    }
     const entity=this.pick(event),additive=event.metaKey||event.ctrlKey;
     if(entity)this.onPick();
     if(entity&&this.selectFill(entity,additive))return;

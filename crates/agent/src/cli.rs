@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     process::{Child, Command},
     sync::watch,
 };
@@ -20,6 +20,7 @@ pub enum Backend {
     AnthropicApi,
     #[serde(rename = "openrouter_api")]
     OpenRouterApi,
+    CadpadCloud,
     ClaudeCli,
     CodexCli,
     CursorCli,
@@ -38,6 +39,7 @@ impl Backend {
         match self {
             Self::AnthropicApi => "anthropic_api",
             Self::OpenRouterApi => "openrouter_api",
+            Self::CadpadCloud => "cadpad_cloud",
             Self::ClaudeCli => "claude_cli",
             Self::CodexCli => "codex_cli",
             Self::CursorCli => "cursor_cli",
@@ -49,6 +51,7 @@ impl Backend {
         match self {
             Self::AnthropicApi => "Anthropic API",
             Self::OpenRouterApi => "OpenRouter API",
+            Self::CadpadCloud => "Cadpad Cloud",
             Self::ClaudeCli => "Claude Code CLI",
             Self::CodexCli => "Codex CLI",
             Self::CursorCli => "Cursor CLI",
@@ -66,10 +69,14 @@ impl Backend {
                 | Self::AntigravityCli
         )
     }
+    pub(crate) fn requires_model(self) -> bool {
+        matches!(self, Self::AnthropicApi | Self::OpenRouterApi)
+    }
     pub fn parse(value: &str) -> Result<Self> {
         match value {
             "anthropic" | "anthropic_api" => Ok(Self::AnthropicApi),
             "openrouter" | "openrouter_api" => Ok(Self::OpenRouterApi),
+            "cadpad_cloud" => Ok(Self::CadpadCloud),
             "claude_cli" | "claude" => Ok(Self::ClaudeCli),
             "codex_cli" | "codex" => Ok(Self::CodexCli),
             "cursor_cli" | "cursor" => Ok(Self::CursorCli),
@@ -77,7 +84,7 @@ impl Backend {
             "antigravity_cli" | "antigravity" | "agy" => Ok(Self::AntigravityCli),
             _ => Err(Error::domain(
                 "INVALID_PARAMETER",
-                "Choose Anthropic API, OpenRouter API, Claude CLI, Codex CLI, Cursor CLI, OpenCode CLI, or Antigravity CLI",
+                "Choose Cadpad Cloud, Anthropic API, OpenRouter API, Claude CLI, Codex CLI, Cursor CLI, OpenCode CLI, or Antigravity CLI",
             )),
         }
     }
@@ -106,7 +113,7 @@ fn candidates(backend: Backend) -> &'static [&'static str] {
         Backend::CursorCli => &["cursor-agent", "agent"],
         Backend::OpenCodeCli => &["opencode"],
         Backend::AntigravityCli => &["agy", "antigravity"],
-        Backend::AnthropicApi | Backend::OpenRouterApi => &[],
+        Backend::AnthropicApi | Backend::OpenRouterApi | Backend::CadpadCloud => &[],
     }
 }
 
@@ -246,7 +253,7 @@ pub async fn detect(backend: Backend) -> Detection {
                 detection.detail = "Run `agy` to sign in to Antigravity".into();
             }
         }
-        Backend::AnthropicApi | Backend::OpenRouterApi => {}
+        Backend::AnthropicApi | Backend::OpenRouterApi | Backend::CadpadCloud => {}
     }
     detection
 }
@@ -634,7 +641,7 @@ pub async fn list_models(backend: Backend) -> Vec<ModelChoice> {
             .await
             .map(|(_, text)| parse_antigravity_models(&text))
             .unwrap_or_default(),
-        Backend::AnthropicApi | Backend::OpenRouterApi => Vec::new(),
+        Backend::AnthropicApi | Backend::OpenRouterApi | Backend::CadpadCloud => Vec::new(),
     }
 }
 
@@ -693,7 +700,7 @@ pub async fn spawn(request: LaunchRequest<'_>) -> Result<Launch> {
          Available Cadpad MCP commands (discover the input schemas you need through the connected server in one lookup when possible; reuse discovered schemas for the rest of the turn, and do not rediscover before each call):
 {catalog}
 
-         Modeling workflow: get_project first. Use the source path from the project or selection to locate text with search_source, then read around hits with read_source and start_line. Use read_source when you need the full file. Use trace_cad_edge for native edge adjacency and observed operation sites. For an STL edge use trace_mesh_edges, and use match_mesh_edge if the user identifies a corresponding CAD tab. Read-only lookup and edge tracing in that explicitly identified tab within this project are allowed. Use trace_part_source for a component publication site or linked asset path. Use update_source to stage changes, build the returned draft,          and poll get_job until terminal. A failed build leaves the previous model displayed; repair the draft rather than claiming success.          After success, get_project again and use inspect for geometry properties (mesh accuracy for STL) and capture_views with single=true to check the visible result. For multiple angles omit single; for before/after comparisons capture_views before editing, retain capture_id, then compare_views after building with current revision and pose_version.          If the project folder changed outside Cadpad, call redraw_canvas to re-present the viewport and re-check the disk, then poll get_project before capturing. Only claim a change is reflected in the canvas after verifying the committed revision. Use managed asset tools for imports;          an STL reference mesh is not an editable parametric solid. For rigid tweaks on STL assets use transform_mesh; use check_printability for slicer triage (watertightness, build volume, feature size, overhangs) and re-run it after edits. Keep all other project calls scoped to this workspace.          Use the connected cadpad MCP commands directly rather than asking the user to run them.",
+         Modeling workflow: get_project first. Use search_source across the project, optionally narrowing by path. Pass publication-hit entities directly to inspect and use their instance_id to correlate capture metadata. Read surrounding lines with read_source. Use read_source when you need the full file. Use trace_cad_edge for native edge adjacency and observed operation sites. For an STL edge use trace_mesh_edges, and use match_mesh_edge if the user identifies a corresponding CAD tab. Read-only lookup and edge tracing in that explicitly identified tab within this project are allowed. Use trace_part_source for a component publication site or linked asset path. Use update_source to stage changes, build the returned draft,          and poll get_job until terminal. A failed build leaves the previous model displayed; repair the draft rather than claiming success.          After success, get_project again and use inspect for geometry properties (mesh accuracy for STL) and capture_views with single=true to check the visible result. For multiple angles omit single; for before/after comparisons capture_views before editing, retain capture_id, then compare_views after building with current revision and pose_version.          If the project folder changed outside Cadpad, call redraw_canvas to re-present the viewport and re-check the disk, then poll get_project before capturing. Only claim a change is reflected in the canvas after verifying the committed revision. Use managed asset tools for imports;          an STL reference mesh is not an editable parametric solid. For rigid tweaks on STL assets use transform_mesh; use check_printability for slicer triage (watertightness, build volume, feature size, overhangs) and re-run it after edits. Keep all other project calls scoped to this workspace.          Use the connected cadpad MCP commands directly rather than asking the user to run them.",
         request.workspace_id
     );
     let system = format!(
@@ -805,6 +812,7 @@ pub async fn spawn(request: LaunchRequest<'_>) -> Result<Launch> {
                     "--output-format",
                     "stream-json",
                     "--stream-partial-output",
+                    "--force",
                     "--approve-mcps",
                     "--sandbox",
                     "enabled",
@@ -871,7 +879,7 @@ pub async fn spawn(request: LaunchRequest<'_>) -> Result<Launch> {
                 .kill_on_drop(true)
                 .spawn()
         }
-        Backend::AnthropicApi | Backend::OpenRouterApi => {
+        Backend::AnthropicApi | Backend::OpenRouterApi | Backend::CadpadCloud => {
             return Err(Error::domain(
                 "INVALID_REQUEST",
                 "API turns do not spawn a CLI",
@@ -956,7 +964,10 @@ fn usage_then_done(value: &Value) -> Vec<StreamEvent> {
         .filter_map(|model| model["contextWindow"].as_u64())
         .max();
     if window.is_some() {
-        events.push(StreamEvent::Context { tokens: None, window });
+        events.push(StreamEvent::Context {
+            tokens: None,
+            window,
+        });
     }
     events.push(StreamEvent::Done);
     events
@@ -971,6 +982,32 @@ pub fn tool_name(raw: &str) -> String {
         }
     }
     raw.to_string()
+}
+
+fn unwrap_meta_tool(name: String, args: Option<&Value>) -> (String, Option<Value>) {
+    if !matches!(name.as_str(), "use_tool" | "call_tool") {
+        return (name, args.cloned());
+    }
+    let parsed = match args {
+        Some(Value::String(raw)) => serde_json::from_str::<Value>(raw).ok(),
+        Some(value) => Some(value.clone()),
+        None => None,
+    };
+    if let Some(ref obj) = parsed
+        && let Some(inner) = obj["name"]
+            .as_str()
+            .or_else(|| obj["tool"].as_str())
+            .or_else(|| obj["tool_name"].as_str())
+            .or_else(|| obj["toolName"].as_str())
+    {
+        let inner_args = obj
+            .get("arguments")
+            .or_else(|| obj.get("args"))
+            .or_else(|| obj.get("input"))
+            .cloned();
+        return (tool_name(inner), inner_args);
+    }
+    (name, parsed)
 }
 
 /// Stateful JSONL parser for one CLI run. Each backend repeats information in
@@ -1062,7 +1099,9 @@ impl StreamParser {
             "assistant" => {
                 let mut events = vec![];
                 // Each assistant message is one model request; its prompt is the context now.
-                if let Some(usage) = crate::provider::TokenUsage::from_json(&value["message"]["usage"]) {
+                if let Some(usage) =
+                    crate::provider::TokenUsage::from_json(&value["message"]["usage"])
+                {
                     events.push(StreamEvent::Context {
                         tokens: Some(usage.input_tokens).filter(|tokens| *tokens > 0),
                         window: None,
@@ -1079,11 +1118,12 @@ impl StreamParser {
                         }
                         "tool_use" => {
                             let id = block["id"].as_str().map(str::to_string);
-                            let name = tool_name(block["name"].as_str().unwrap_or("tool"));
+                            let raw_name = tool_name(block["name"].as_str().unwrap_or("tool"));
+                            let (name, input) = unwrap_meta_tool(raw_name, Some(&block["input"]));
                             if let Some(id) = &id {
                                 self.claude_tools.insert(id.clone(), name.clone());
                             }
-                            let described = crate::activity::describe(&name, Some(&block["input"]));
+                            let described = crate::activity::describe(&name, input.as_ref());
                             events.push(StreamEvent::ToolStarted {
                                 id,
                                 name,
@@ -1123,30 +1163,56 @@ impl StreamParser {
     }
 }
 
+fn extract_cursor_name(call: &Value, args: &Value) -> Option<String> {
+    call["toolName"]
+        .as_str()
+        .or_else(|| call["tool_name"].as_str())
+        .or_else(|| call["name"].as_str())
+        .or_else(|| call["function"]["name"].as_str())
+        .or_else(|| args["toolName"].as_str())
+        .or_else(|| args["tool_name"].as_str())
+        .or_else(|| args["name"].as_str())
+        .or_else(|| args["tool"].as_str())
+        .filter(|name| !name.trim().is_empty())
+        .map(tool_name)
+}
+
 fn cursor_tool(value: &Value) -> (Option<String>, String, Option<String>, Option<String>, bool) {
     let id = value["call_id"]
         .as_str()
         .or_else(|| value["tool_call"]["toolCallId"].as_str())
         .map(str::to_string);
-    let Some((key, call)) = value["tool_call"]
-        .as_object()
-        .and_then(|object| object.iter().find(|(key, _)| key.ends_with("ToolCall")))
-    else {
-        return (id, "tool".into(), None, None, false);
+    let Some((key, call)) = value["tool_call"].as_object().and_then(|object| {
+        object
+            .iter()
+            .find(|(key, _)| key.ends_with("ToolCall"))
+            .or_else(|| object.iter().find(|(_, val)| val.is_object()))
+    }) else {
+        let fallback = extract_cursor_name(&value["tool_call"], value)
+            .or_else(|| extract_cursor_name(value, &Value::Null))
+            .unwrap_or_else(|| "tool".into());
+        return (id, fallback, None, None, false);
     };
-    let args = &call["args"];
-    let name = match key.as_str() {
-        "mcpToolCall" => tool_name(
-            args["toolName"]
-                .as_str()
-                .or_else(|| args["name"].as_str())
-                .unwrap_or("tool"),
-        ),
+    let parsed_args;
+    let args = match call.get("args").or_else(|| call.get("arguments")) {
+        Some(Value::String(raw)) => {
+            parsed_args = serde_json::from_str::<Value>(raw).unwrap_or(Value::Null);
+            &parsed_args
+        }
+        Some(other) => other,
+        None => &Value::Null,
+    };
+    let raw_name = match key.as_str() {
+        "mcpToolCall" | "mcp_tool_call" | "mcp" | "function" | "functionToolCall" | "tool"
+        | "call" => extract_cursor_name(call, args)
+            .or_else(|| extract_cursor_name(value, args))
+            .unwrap_or_else(|| "tool".into()),
         "getMcpToolsToolCall" => "tool_schema".into(),
         other => format!("cursor:{}", other.trim_end_matches("ToolCall")),
     };
+    let (name, unwrapped_args) = unwrap_meta_tool(raw_name, Some(args));
     let detail = call["description"].as_str().map(str::to_string);
-    let described = crate::activity::describe(&name, Some(args));
+    let described = crate::activity::describe(&name, unwrapped_args.as_ref());
     let result = &call["result"];
     let error = result.get("error").is_some()
         || result.get("failure").is_some()
@@ -1244,8 +1310,9 @@ fn codex(value: &Value) -> Vec<StreamEvent> {
                 })
                 .unwrap_or_default(),
             ("mcp_tool_call", "started") => {
-                let name = tool_name(item["tool"].as_str().unwrap_or("tool"));
-                let described = crate::activity::describe(&name, item.get("arguments"));
+                let raw_name = tool_name(item["tool"].as_str().unwrap_or("tool"));
+                let (name, args) = unwrap_meta_tool(raw_name, item.get("arguments"));
+                let described = crate::activity::describe(&name, args.as_ref());
                 vec![StreamEvent::ToolStarted {
                     id,
                     name,
@@ -1253,12 +1320,16 @@ fn codex(value: &Value) -> Vec<StreamEvent> {
                     detail: described.detail,
                 }]
             }
-            ("mcp_tool_call", "completed") => vec![StreamEvent::ToolFinished {
-                id,
-                name: tool_name(item["tool"].as_str().unwrap_or("tool")),
-                error: item["status"] == "failed"
-                    || item.get("error").is_some_and(|e| !e.is_null()),
-            }],
+            ("mcp_tool_call", "completed") => {
+                let raw_name = tool_name(item["tool"].as_str().unwrap_or("tool"));
+                let (name, _) = unwrap_meta_tool(raw_name, item.get("arguments"));
+                vec![StreamEvent::ToolFinished {
+                    id,
+                    name,
+                    error: item["status"] == "failed"
+                        || item.get("error").is_some_and(|e| !e.is_null()),
+                }]
+            }
             ("command_execution", "started") => vec![StreamEvent::ToolStarted {
                 id,
                 name: "cli:command".into(),
@@ -1284,12 +1355,20 @@ fn codex(value: &Value) -> Vec<StreamEvent> {
             .or_else(|| value["text"].as_str())
             .map(|text| vec![StreamEvent::Text(text.into())])
             .unwrap_or_default(),
-        "tool_call" | "function_call" => vec![StreamEvent::ToolStarted {
-            id: value["call_id"].as_str().map(str::to_string),
-            name: tool_name(value["name"].as_str().unwrap_or("tool")),
-            label: None,
-            detail: None,
-        }],
+        "tool_call" | "function_call" => {
+            let raw_name = tool_name(value["name"].as_str().unwrap_or("tool"));
+            let (name, args) = unwrap_meta_tool(
+                raw_name,
+                value.get("arguments").or_else(|| value.get("input")),
+            );
+            let described = crate::activity::describe(&name, args.as_ref());
+            vec![StreamEvent::ToolStarted {
+                id: value["call_id"].as_str().map(str::to_string),
+                name,
+                label: described.label,
+                detail: described.detail,
+            }]
+        }
         "tool_result" | "function_call_output" => vec![StreamEvent::ToolFinished {
             id: value["call_id"].as_str().map(str::to_string),
             name: tool_name(value["name"].as_str().unwrap_or("tool")),
@@ -1321,17 +1400,18 @@ fn opencode(value: &Value) -> Vec<StreamEvent> {
                 .as_str()
                 .or_else(|| part["id"].as_str())
                 .map(str::to_string);
-            let name = tool_name(part["tool"].as_str().unwrap_or("tool"));
+            let raw_name = tool_name(part["tool"].as_str().unwrap_or("tool"));
             let status = part["state"]["status"].as_str().unwrap_or("");
             if !matches!(status, "completed" | "error") {
                 return vec![];
             }
-            // OpenCode reports tools only after completion. Emit the pair so
-            // the chat still records the call and its outcome.
-            let described = crate::activity::describe(
-                &name,
+            let (name, input) = unwrap_meta_tool(
+                raw_name,
                 part.get("state").and_then(|state| state.get("input")),
             );
+            // OpenCode reports tools only after completion. Emit the pair so
+            // the chat still records the call and its outcome.
+            let described = crate::activity::describe(&name, input.as_ref());
             vec![
                 StreamEvent::ToolStarted {
                     id: id.clone(),
@@ -1462,16 +1542,101 @@ pub fn parse_line(backend: Backend, line: &str) -> Option<StreamEvent> {
     StreamParser::new(backend).parse(line).into_iter().next()
 }
 
+fn protocol_error(backend: Backend, line: &str) -> Option<String> {
+    let value = serde_json::from_str::<Value>(line).ok()?;
+    match backend {
+        Backend::OpenCodeCli if value["type"] == "error" => Some(
+            value["error"]["message"]
+                .as_str()
+                .or_else(|| value["error"]["data"]["message"].as_str())
+                .unwrap_or("OpenCode could not complete the turn")
+                .to_string(),
+        ),
+        Backend::AntigravityCli
+            if value["event"] == "result"
+                && value["result"]["status"]
+                    .as_str()
+                    .is_some_and(|status| status != "SUCCESS") =>
+        {
+            Some(
+                value["result"]["error"]
+                    .as_str()
+                    .unwrap_or("Antigravity could not complete the turn")
+                    .to_string(),
+            )
+        }
+        Backend::ClaudeCli
+            if value["type"] == "result" && value["is_error"].as_bool() == Some(true) =>
+        {
+            Some(
+                value["result"]
+                    .as_str()
+                    .or_else(|| value["error"]["message"].as_str())
+                    .or_else(|| value["errors"].as_array()?.first()?.as_str())
+                    .unwrap_or("Claude CLI could not complete the turn")
+                    .to_string(),
+            )
+        }
+        Backend::CursorCli
+            if value["type"] == "result"
+                && (value["subtype"] == "error" || value["is_error"].as_bool() == Some(true)) =>
+        {
+            Some(
+                value["result"]
+                    .as_str()
+                    .or_else(|| value["error"]["message"].as_str())
+                    .unwrap_or("Cursor CLI could not complete the turn")
+                    .to_string(),
+            )
+        }
+        Backend::CodexCli if matches!(value["type"].as_str(), Some("turn.failed" | "error")) => {
+            Some(
+                value["error"]["message"]
+                    .as_str()
+                    .or_else(|| value["message"].as_str())
+                    .unwrap_or("Codex CLI could not complete the turn")
+                    .to_string(),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn format_stderr_tail(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = trimmed.lines().rev().take(6).collect();
+    let snippet = lines.into_iter().rev().collect::<Vec<_>>().join("\n");
+    Some(snippet)
+}
+
 pub async fn drive(
     mut launch: Launch,
     backend: Backend,
     mut cancel: watch::Receiver<bool>,
     mut on_event: impl FnMut(StreamEvent),
 ) -> Result<()> {
-    // A full stderr pipe can block the CLI before it closes stdout or exits.
+    // Drain stderr into a bounded tail buffer so a full pipe never blocks the
+    // CLI, while preserving recent error output if the turn fails.
+    let stderr_tail = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let stderr_task = launch.child.stderr.take().map(|mut stderr| {
+        let tail = stderr_tail.clone();
         tokio::spawn(async move {
-            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+            let mut chunk = [0u8; 2048];
+            while let Ok(read) = stderr.read(&mut chunk).await {
+                if read == 0 {
+                    break;
+                }
+                let mut buf = tail.lock().unwrap();
+                buf.extend_from_slice(&chunk[..read]);
+                if buf.len() > 4096 {
+                    let drop = buf.len() - 4096;
+                    buf.drain(..drop);
+                }
+            }
         })
     });
     let result = async {
@@ -1488,23 +1653,7 @@ pub async fn drive(
             };
             match next {
                 Ok(Some(line)) => {
-                    if backend == Backend::OpenCodeCli
-                        && let Ok(value) = serde_json::from_str::<Value>(&line)
-                        && value["type"] == "error"
-                    {
-                        let message = value["error"]["message"].as_str()
-                            .or_else(|| value["error"]["data"]["message"].as_str())
-                            .unwrap_or("OpenCode could not complete the turn");
-                        return Err(Error::domain("LLM_UNAVAILABLE", message));
-                    }
-                    if backend == Backend::AntigravityCli
-                        && let Ok(value) = serde_json::from_str::<Value>(&line)
-                        && value["event"] == "result"
-                        && let Some(status) = value["result"]["status"].as_str()
-                        && status != "SUCCESS"
-                    {
-                        let message = value["result"]["error"].as_str()
-                            .unwrap_or("Antigravity could not complete the turn");
+                    if let Some(message) = protocol_error(backend, &line) {
                         return Err(Error::domain("LLM_UNAVAILABLE", message));
                     }
                     for event in parser.parse(&line) {
@@ -1531,16 +1680,49 @@ pub async fn drive(
         if !status.success() && !done {
             return Err(Error::domain("LLM_UNAVAILABLE", format!("{} exited with status {}", backend.label(), status.code().unwrap_or(-1))));
         }
+        if !done && backend != Backend::OpenCodeCli {
+            return Err(Error::domain("LLM_UNAVAILABLE", format!("{} ended without a final response", backend.label())));
+        }
         Ok(())
     }.await;
     // Clean up both terminal-result processes and all failure/cancellation paths.
     if launch.child.try_wait().ok().flatten().is_none() {
         let _ = launch.child.kill().await;
     }
-    if let Some(task) = stderr_task {
-        task.abort();
-        let _ = task.await;
+    if let Some(mut task) = stderr_task {
+        if result.is_err() {
+            // Give the reader a brief moment to flush buffered stderr after exit/kill.
+            if tokio::time::timeout(Duration::from_millis(100), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
+        } else {
+            task.abort();
+            let _ = task.await;
+        }
     }
     let _ = tokio::fs::remove_dir_all(&launch.work_dir).await;
-    result
+    match result {
+        Err(Error::Domain {
+            code,
+            message,
+            details,
+        }) if code != "CANCELLED" => {
+            let tail = stderr_tail.lock().unwrap();
+            let message = if let Some(snippet) = format_stderr_tail(&tail) {
+                format!("{message}\n{snippet}")
+            } else {
+                message
+            };
+            Err(Error::Domain {
+                code,
+                message,
+                details,
+            })
+        }
+        other => other,
+    }
 }

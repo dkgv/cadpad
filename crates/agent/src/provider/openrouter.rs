@@ -21,6 +21,7 @@ pub struct OpenRouter {
     endpoint: reqwest::Url,
     model: String,
     key: Secret,
+    managed: bool,
 }
 
 impl OpenRouter {
@@ -31,6 +32,19 @@ impl OpenRouter {
     /// Only the official API and loopback test servers are accepted. This endpoint
     /// is not configurable by project Python, tools, or desktop settings.
     pub fn with_endpoint(endpoint: &str, model: String, key: Secret) -> Result<Self> {
+        Self::connect(endpoint, model, key, false)
+    }
+
+    pub(crate) fn managed(key: Secret) -> Result<Self> {
+        Self::connect(
+            &crate::cloud::assistant_endpoint(),
+            "cadpad-cloud".into(),
+            key,
+            true,
+        )
+    }
+
+    fn connect(endpoint: &str, model: String, key: Secret, managed: bool) -> Result<Self> {
         let endpoint = reqwest::Url::parse(endpoint)
             .map_err(|_| Error::domain("INVALID_PARAMETER", "Invalid provider endpoint"))?;
         let official = endpoint.scheme() == "https"
@@ -38,8 +52,8 @@ impl OpenRouter {
             && endpoint.port_or_known_default() == Some(443);
         let local = endpoint.scheme() == "http"
             && matches!(endpoint.host_str(), Some("127.0.0.1" | "[::1]" | "::1"));
-        if (!official && !local) || !endpoint.username().is_empty() || endpoint.password().is_some()
-        {
+        let trusted = official || local || (managed && endpoint.scheme() == "https");
+        if !trusted || !endpoint.username().is_empty() || endpoint.password().is_some() {
             return Err(Error::domain(
                 "INVALID_PARAMETER",
                 "Provider endpoint must be the official HTTPS API or a loopback test server",
@@ -64,6 +78,7 @@ impl OpenRouter {
             endpoint,
             model,
             key,
+            managed,
         })
     }
 
@@ -74,13 +89,15 @@ impl OpenRouter {
             messages.extend(wire_message(message));
         }
         let mut body = json!({
-            "model": self.model,
             "max_tokens": request.max_tokens,
             "messages": messages,
             "stream": true,
             // Modeling needs tool calling; do not route to an endpoint that drops it.
             "provider": {"require_parameters": true},
         });
+        if !self.managed {
+            body["model"] = json!(self.model);
+        }
         if !request.tools.is_empty() {
             body["tools"] = json!(
                 request
@@ -518,6 +535,18 @@ impl Provider for OpenRouter {
         };
         if !response.status().is_success() {
             let status = response.status().as_u16();
+            if self.managed && status == 402 {
+                return Err(Error::domain(
+                    "INSUFFICIENT_CREDITS",
+                    "Cadpad Cloud credits are exhausted",
+                ));
+            }
+            if self.managed && status == 503 {
+                return Err(Error::domain(
+                    "LLM_UNAVAILABLE",
+                    "Cadpad Cloud assistant is disabled on this server",
+                ));
+            }
             return Err(Error::domain(
                 if matches!(status, 401 | 403) {
                     "LLM_AUTHENTICATION_FAILED"
