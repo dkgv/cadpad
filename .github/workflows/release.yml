@@ -91,6 +91,9 @@ jobs:
       - name: Install Python environment
         run: uv sync --locked --python 3.12
 
+      - name: Fetch Cargo dependencies for offline license inventory
+        run: cargo fetch --locked --target "$(rustc --print host-tuple)"
+
       - name: Build release candidate
         run: .venv/bin/python scripts/build_release_candidate.py
 
@@ -99,8 +102,7 @@ jobs:
         run: |
           set -euo pipefail
           VERSION='${{ steps.tag.outputs.version }}'
-          OUT="$RUNNER_TEMP/cadpad-release"
-          mkdir -p "$OUT"
+          OUT="$(mktemp -d "$RUNNER_TEMP/cadpad-release.XXXXXX")"
           REPORT=docs/release-staging-experiment.json
           if [ ! -f "$REPORT" ]; then
             echo "Missing $REPORT from the release candidate build" >&2
@@ -111,7 +113,18 @@ jobs:
             echo "Cadpad.app missing at $APP" >&2
             exit 1
           fi
-          ditto -c -k --sequesterRsrc --keepParent "$APP" "$OUT/Cadpad-$VERSION-macos-arm64.zip"
+          STAGE="$(mktemp -d "$RUNNER_TEMP/cadpad-image.XXXXXX")"
+          mkdir "$STAGE/contents" "$STAGE/mount"
+          ditto "$APP" "$STAGE/contents/Cadpad.app"
+          ln -s /Applications "$STAGE/contents/Applications"
+
+          DMG="$OUT/Cadpad-$VERSION-macos-arm64.dmg"
+          hdiutil create -srcfolder "$STAGE/contents" -volname "Cadpad $VERSION" \
+            -fs HFS+ -format UDZO "$DMG"
+          hdiutil attach -readonly -nobrowse -mountpoint "$STAGE/mount" "$DMG"
+          trap 'hdiutil detach "$STAGE/mount"' EXIT
+          codesign --verify --deep --strict "$STAGE/mount/Cadpad.app"
+          test "$(readlink "$STAGE/mount/Applications")" = /Applications
           cp "$REPORT" "$OUT/release-staging-experiment-$VERSION.json"
           echo "dir=$OUT" >> "$GITHUB_OUTPUT"
           ls -lh "$OUT"
@@ -141,7 +154,7 @@ jobs:
           macOS arm64 candidate built from \`$TAG\`.
 
           - Ad-hoc signed locally in CI (not Developer ID / notarized yet)
-          - Unzip and run \`Cadpad.app\` on Apple Silicon
+          - Open the disk image and drag Cadpad into Applications on Apple Silicon
           - Auto-update notifications are not wired yet
 
           Built by GitHub Actions run ${{ github.run_id }}.

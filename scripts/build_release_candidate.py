@@ -30,9 +30,8 @@ SOURCE_INPUTS = (
     "apps/desktop/tests/startup.test.mjs", "scripts/check_frontend_startup.mjs",
     "apps/desktop/vite.config.mjs", "apps/desktop/src/app.tsx", "apps/desktop/src/style.css",
     "apps/desktop/src/requirements.tsx", "apps/desktop/src-tauri/src/main.rs",
-    "apps/desktop/src-tauri/src/agents.rs", "crates/core/src/motion_tests.rs",
-    "crates/core/src/motion_test_runs.rs", "crates/core/src/actors.rs",
-    "crates/core/tests/motion_tests.rs", "fixtures/lever_shoe.py",
+    "apps/desktop/src-tauri/src/agents.rs", "crates/core/src/actors.rs",
+    "crates/core/tests/main.rs", "crates/agent/tests/main.rs", "fixtures/lever_shoe.py",
     "python/cadpad_worker/annotations.py", "python/tests/test_intrinsic_reuse.py",
     "python/cadpad_worker/model.py", "python/cadpad_worker/stl.py",
     "python/tests/test_stl_quality.py", "crates/core/tests/stl_quality.rs",
@@ -77,7 +76,7 @@ IDLE_CACHE_CASES = (
     "idle_registry_eviction_is_lru_and_exact_recovery_preserves_source_motion_meshes_and_exports",
     "an_entered_exact_query_is_pinned_during_pressure_and_becomes_evictable_after_completion",
     "native_admission_bounds_active_registries_and_preserves_warm_repair_and_cancellation",
-    "native_admission_lease_survives_owner_sigkill_without_entering_generated_code",
+    "native_admission_lease_releases_after_owner_sigkill_cleans_up_a_stopped_guardian",
 )
 CURRENT_BUFFER_CASES = (
     "current_buffer_cleanup_retains_source_recordings_exports_readers_and_exact_geometry",
@@ -181,6 +180,15 @@ def integration_executable(log, target, kind="test"):
     return executable
 
 
+def run_packaged_tests(executable, test_filter, stage, label, env):
+    log = run([str(executable), test_filter, "--test-threads=1", "--nocapture"],
+              stage, label, env, timeout=600)
+    summary = re.search(r"^test result: ok\. ([1-9][0-9]*) passed; 0 failed", log.read_text(), re.MULTILINE)
+    if not summary:
+        raise RuntimeError(f"No packaged tests passed for {test_filter}; see {log}")
+    return log, int(summary.group(1))
+
+
 def native_minimum(root):
     native = []
     for path in root.rglob("*"):
@@ -212,7 +220,9 @@ def main():
     source_fingerprints.update({str(path.relative_to(REPOSITORY)): sha256(path)
                                 for path in (REPOSITORY / "vendor/cadquery").rglob("*")
                                 if path.is_file() and "__pycache__" not in path.parts})
-    stage = Path(tempfile.mkdtemp(prefix="release-staging-", dir=REPOSITORY / "target"))
+    target = REPOSITORY / "target"
+    target.mkdir(exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix="release-staging-", dir=target))
     print(f"Staging files and logs: {stage}", flush=True)
     env = clean_build_environment()
     # All paths below refer to host binaries in this cache. An inherited target
@@ -221,16 +231,11 @@ def main():
     env.pop("CARGO_BUILD_TARGET", None)
     run([sys.executable, "-m", "PyInstaller", "--clean", "--noconfirm", "--workpath", str(stage / "pyinstaller"), "--distpath", str(stage / "python"), "packaging/worker.spec"], stage, "Build pinned worker", env)
     run(["cargo", "build", "--locked", "--release", "-p", "cadpad-core", "-p", "cadpad-mcp", "--bins", "--example", "packaged_runtime_check", "--example", "packaged_limits_check", "--example", "pendulum_benchmark", "--example", "linkage_benchmark"], stage, "Build native runtime", env)
-    cache_build_log = run(["cargo", "test", "--locked", "--release", "-p", "cadpad-core", "--test", "worker_cache", "--test", "cache_buffers", "--test", "playback", "--test", "motion_tests", "--test", "stl_quality", "--test", "display_reuse", "--test", "geometry_cache", "--no-run", "--message-format=json"], stage, "Build packaged integration checkers", env)
-    cache_checker = integration_executable(cache_build_log, "worker_cache")
-    playback_checker = integration_executable(cache_build_log, "playback")
-    buffer_checker = integration_executable(cache_build_log, "cache_buffers")
-    motion_test_checker = integration_executable(cache_build_log, "motion_tests")
-    stl_checker = integration_executable(cache_build_log, "stl_quality")
-    display_reuse_checker = integration_executable(cache_build_log, "display_reuse")
-    geometry_cache_checker = integration_executable(cache_build_log, "geometry_cache")
-    agent_build_log = run(["cargo", "test", "--locked", "--release", "-p", "cadpad-agent", "--test", "loop", "--no-run", "--message-format=json"], stage, "Build packaged agent checker", env)
-    agent_checker = integration_executable(agent_build_log, "loop")
+    core_build_log = run(["cargo", "test", "--locked", "--release", "-p", "cadpad-core", "--test", "integration", "--no-run", "--message-format=json"], stage, "Build packaged integration checker", env)
+    core_checker = integration_executable(core_build_log, "integration")
+    core_checker_sha256 = sha256(core_checker)
+    agent_build_log = run(["cargo", "test", "--locked", "--release", "-p", "cadpad-agent", "--test", "integration", "--no-run", "--message-format=json"], stage, "Build packaged agent checker", env)
+    agent_checker = integration_executable(agent_build_log, "integration")
     expected_root = stage / "resources"
     expected_root.mkdir()
     shutil.move(str(stage / "python/cadpad-worker"), expected_root / "worker")
@@ -299,19 +304,19 @@ def main():
             != {"cpu_time_ms", "memory_bytes", "operation_time_ms"}):
         raise RuntimeError("Packaged resource-budget probes did not pass")
     cache_env = {**probe_env, "CADPAD_TEST_PACKAGED_RESOURCES": str(resources)}
-    cache_log = run([str(cache_checker), "--test-threads=1", "--nocapture"], stage, "Probe packaged idle registries", cache_env, timeout=600)
+    cache_log, _ = run_packaged_tests(core_checker, "worker_cache::", stage, "Probe packaged idle registries", cache_env)
     cache_output = cache_log.read_text()
-    if any(f"test {name} ... ok" not in cache_output for name in IDLE_CACHE_CASES):
+    if any(f"test worker_cache::{name} ... ok" not in cache_output for name in IDLE_CACHE_CASES):
         raise RuntimeError("Packaged idle-registry checks did not all run")
-    idle_cache = dict(status="passed", tests=list(IDLE_CACHE_CASES), test_binary=str(cache_checker),
-                      test_binary_sha256=sha256(cache_checker), log=str(cache_log), log_sha256=sha256(cache_log),
+    idle_cache = dict(status="passed", tests=list(IDLE_CACHE_CASES), test_binary=str(core_checker),
+                      test_binary_sha256=core_checker_sha256, log=str(cache_log), log_sha256=sha256(cache_log),
                       empty_path=True, required_containment=True, test_threads=1)
-    buffer_log = run([str(buffer_checker), "--test-threads=1", "--nocapture"], stage, "Probe current mesh buffers", cache_env, timeout=600)
+    buffer_log, _ = run_packaged_tests(core_checker, "cache_buffers::", stage, "Probe current mesh buffers", cache_env)
     buffer_output = buffer_log.read_text()
-    if any(f"test {name} ... ok" not in buffer_output for name in CURRENT_BUFFER_CASES):
+    if any(f"test cache_buffers::{name} ... ok" not in buffer_output for name in CURRENT_BUFFER_CASES):
         raise RuntimeError("Packaged current-buffer cleanup checks did not all run")
     current_buffer_probe = dict(status="passed", tests=list(CURRENT_BUFFER_CASES),
-                                test_binary=str(buffer_checker), test_binary_sha256=sha256(buffer_checker),
+                                test_binary=str(core_checker), test_binary_sha256=core_checker_sha256,
                                 log=str(buffer_log), log_sha256=sha256(buffer_log), empty_path=True,
                                 required_containment=True, test_threads=1, desktop_execution=False)
     pendulum_checker = REPOSITORY / "target/release/examples/pendulum_benchmark"
@@ -341,18 +346,17 @@ def main():
     linkage_probe = dict(status="passed", cases=linkage_cases, checker=str(linkage_checker),
                          checker_sha256=sha256(linkage_checker), empty_path=True,
                          required_containment=True, desktop_execution=False)
-    playback_log = run([str(playback_checker), "portable_recordings", "--test-threads=1", "--nocapture"],
-                       stage, "Probe portable recordings", cache_env, timeout=600)
+    playback_log, _ = run_packaged_tests(core_checker, "playback::portable_recordings", stage, "Probe portable recordings", cache_env)
     playback_output = playback_log.read_text()
-    if any(f"test {name} ... ok" not in playback_output for name in PORTABLE_RECORDING_CASES):
+    if any(f"test playback::{name} ... ok" not in playback_output for name in PORTABLE_RECORDING_CASES):
         raise RuntimeError("Packaged portable-recording checks did not all run")
     portable_recordings_probe = dict(status="passed", tests=list(PORTABLE_RECORDING_CASES),
-                                    test_binary=str(playback_checker), test_binary_sha256=sha256(playback_checker),
+                                    test_binary=str(core_checker), test_binary_sha256=core_checker_sha256,
                                     log=str(playback_log), log_sha256=sha256(playback_log), empty_path=True,
                                     required_containment=True, test_threads=1, desktop_execution=False)
-    agent_log = run([str(agent_checker), "--test-threads=1", "--nocapture"], stage, "Probe packaged builtin agent", cache_env, timeout=600)
+    agent_log, _ = run_packaged_tests(agent_checker, "agent_loop::", stage, "Probe packaged builtin agent", cache_env)
     agent_output = agent_log.read_text()
-    if any(f"test {name} ... ok" not in agent_output for name in BUILTIN_AGENT_CASES):
+    if any(f"test agent_loop::{name} ... ok" not in agent_output for name in BUILTIN_AGENT_CASES):
         raise RuntimeError("Packaged built-in agent checks did not all run")
     builtin_agent_probe = dict(status="passed", tests=list(BUILTIN_AGENT_CASES),
                               test_binary=str(agent_checker), test_binary_sha256=sha256(agent_checker),
@@ -361,39 +365,21 @@ def main():
                               provider="deterministic policies; loopback HTTP/SSE for the modeling loop",
                               credentials="in-memory fixture", capture="fixture PNG", real_provider_account=False,
                               real_keychain=False, ui_verified=False)
-    motion_test_log = run([str(motion_test_checker), "--test-threads=1", "--nocapture"], stage,
-                          "Probe saved motion tests", cache_env, timeout=600)
-    if "test result: ok. 5 passed; 0 failed" not in motion_test_log.read_text():
-        raise RuntimeError("Packaged motion-test checks did not all pass")
-    motion_test_probe = dict(status="passed", test_binary=str(motion_test_checker),
-                             test_binary_sha256=sha256(motion_test_checker), tests=5,
-                             log=str(motion_test_log), log_sha256=sha256(motion_test_log),
-                             empty_path=True, required_containment=True, desktop_execution=False,
-                             natural_language_provider_verified=False)
-    stl_log = run([str(stl_checker), "--test-threads=1", "--nocapture"], stage,
-                  "Probe curved STL quality", cache_env, timeout=600)
-    if "test result: ok. 2 passed; 0 failed" not in stl_log.read_text():
-        raise RuntimeError("Packaged curved STL quality check did not pass")
-    stl_probe = dict(status="passed", test_binary=str(stl_checker),
-                    test_binary_sha256=sha256(stl_checker), tests=2,
+    stl_log, stl_count = run_packaged_tests(core_checker, "stl_quality::", stage, "Probe curved STL quality", cache_env)
+    stl_probe = dict(status="passed", test_binary=str(core_checker),
+                    test_binary_sha256=core_checker_sha256, tests=stl_count,
                     log=str(stl_log), log_sha256=sha256(stl_log), empty_path=True,
                     required_containment=True, desktop_execution=False,
                     declared_centroid_error_mm=0.06, relative_volume_error=0.005,
                     vertex_rounding_budget_mm=0.025)
-    reuse_log = run([str(display_reuse_checker), "--test-threads=1", "--nocapture"], stage,
-                    "Probe cross revision display reuse", cache_env, timeout=600)
-    if "test result: ok. 3 passed; 0 failed" not in reuse_log.read_text():
-        raise RuntimeError("Packaged cross-revision display reuse checks did not pass")
-    display_reuse_probe = dict(status="passed", test_binary=str(display_reuse_checker),
-                              test_binary_sha256=sha256(display_reuse_checker), tests=3,
+    reuse_log, reuse_count = run_packaged_tests(core_checker, "display_reuse::", stage, "Probe cross revision display reuse", cache_env)
+    display_reuse_probe = dict(status="passed", test_binary=str(core_checker),
+                              test_binary_sha256=core_checker_sha256, tests=reuse_count,
                               log=str(reuse_log), log_sha256=sha256(reuse_log), empty_path=True,
                               required_containment=True, desktop_execution=False)
-    geometry_log = run([str(geometry_cache_checker), "--test-threads=1", "--nocapture"], stage,
-                       "Probe deterministic native geometry cache", cache_env, timeout=600)
-    if "test result: ok. 2 passed; 0 failed" not in geometry_log.read_text():
-        raise RuntimeError("Packaged native geometry cache checks did not pass")
-    geometry_cache_probe = dict(status="passed", test_binary=str(geometry_cache_checker),
-                               test_binary_sha256=sha256(geometry_cache_checker), tests=2,
+    geometry_log, geometry_count = run_packaged_tests(core_checker, "geometry_cache::", stage, "Probe deterministic native geometry cache", cache_env)
+    geometry_cache_probe = dict(status="passed", test_binary=str(core_checker),
+                               test_binary_sha256=core_checker_sha256, tests=geometry_count,
                                log=str(geometry_log), log_sha256=sha256(geometry_log), empty_path=True,
                                required_containment=True, desktop_execution=False)
     run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app)], stage, "Verify exercised candidate", env)
@@ -411,7 +397,6 @@ def main():
                   current_buffer_probe=current_buffer_probe,
                   portable_recordings_probe=portable_recordings_probe,
                   builtin_agent_probe=builtin_agent_probe,
-                  motion_test_probe=motion_test_probe,
                   stl_probe=stl_probe, display_reuse_probe=display_reuse_probe, geometry_cache_probe=geometry_cache_probe,
                   post_probe_signature_verified=True, listed_source_inputs_unchanged=True,
                   source_fingerprints=source_fingerprints)

@@ -18,7 +18,9 @@ Lightweight and annotated tags both work.
    ```
 
 3. Wait for `Draft release` to finish. Open the draft under GitHub Releases,
-   review its generated notes and attached app ZIP, then publish it manually.
+   review its generated notes and attached `Cadpad-<version>-macos-arm64.dmg`,
+   then publish it manually. To install, open the disk image and drag Cadpad
+   into Applications.
 
 The workflow uses the built-in `GITHUB_TOKEN` with `contents: write`; no new
 secret is required. Push the tag with your own credentials: tags created using
