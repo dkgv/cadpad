@@ -3,6 +3,7 @@
 pub mod actors;
 pub mod annotations;
 pub mod artifacts;
+pub mod attachments;
 pub mod cache;
 pub mod collision;
 pub mod constraints;
@@ -287,6 +288,8 @@ pub struct Core {
     /// index is a pure function of the source text (AST only), so a repeated
     /// catalog read does not start a worker.
     source_indexes: Arc<project_entry::SourceIndexCache>,
+    /// Images attached to chat messages, for CLI agents (`view_attachments`).
+    attachments: Arc<attachments::AttachmentStore>,
 }
 fn id() -> String {
     Uuid::new_v4().to_string()
@@ -419,6 +422,7 @@ impl Core {
             native_admission_gate: Arc::new(Mutex::new(())),
             requirement_views: Arc::default(),
             source_indexes: Arc::default(),
+            attachments: Arc::default(),
             requirement_status_refreshes: Arc::default(),
             requirement_runs: Arc::new(run_queue::Runs::new(
                 run_queue::Kind::REQUIREMENT,

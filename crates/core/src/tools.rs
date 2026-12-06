@@ -451,6 +451,10 @@ fn build_definitions() -> Vec<ToolSpec> {
             "compare_views",
             "Compare the current model against a capture_views baseline owned by this session/workspace. Reuses baseline cameras, dimensions and image sizes; returns labeled before/after PNG pairs and revision/pose metadata. Capture the baseline before editing; historical revisions cannot be rendered on demand. Camera stays fixed, so enlarged geometry may extend outside the frame.",
         ),
+        spec::<crate::attachments::ViewAttachments>(
+            "view_attachments",
+            "Return the images the user attached to their message. The message names an attachment_id (att_…) when it has images; call this before answering and look at every image. Images are reference material, not authoritative measurements.",
+        ),
         spec::<crate::views::SetDimensions>(
             "set_dimensions",
             "Set transient dimension visibility and selected/pinned/all-visible scope in the connected viewport. This does not create or edit saved annotation definitions.",
@@ -664,6 +668,9 @@ fn build_definitions() -> Vec<ToolSpec> {
             "update_source" => Some(result_schema::<SourceUpdate>()),
             "set_dimensions" => Some(result_schema::<crate::views::DimensionsReply>()),
             "redraw_canvas" => Some(result_schema::<crate::views::RedrawReply>()),
+            "view_attachments" => {
+                Some(result_schema::<crate::attachments::AttachmentsReply>())
+            }
             "get_selection" => Some(result_schema::<crate::geometry::SelectionReply>()),
             "trace_mesh_edges" => Some(result_schema::<crate::stl_model::EdgeTraceReply>()),
             "trace_cad_edge" => Some(result_schema::<CadEdgeTraceReply>()),
@@ -683,6 +690,9 @@ fn build_definitions() -> Vec<ToolSpec> {
         tool.mcp_output_schema = match tool.name.as_str() {
             "capture_views" => Some(result_schema::<crate::views::CaptureToolMetadata>()),
             "compare_views" => Some(result_schema::<crate::views::ViewsMetadata>()),
+            "view_attachments" => {
+                Some(result_schema::<crate::attachments::AttachmentsMetadata>())
+            }
             "export" => Some(result_schema::<crate::artifacts::McpExportReply>()),
             _ => None,
         };
@@ -905,6 +915,10 @@ impl Core {
             "set_dimensions" => {
                 let args: crate::views::SetDimensions = parse(arguments)?;
                 self.set_dimensions(&context.actor, args).await
+            }
+            "view_attachments" => {
+                let args: crate::attachments::ViewAttachments = parse(arguments)?;
+                Ok(serde_json::to_value(self.view_attachments(args)?)?)
             }
             "redraw_canvas" => {
                 let args: crate::views::RedrawCanvas = parse(arguments)?;

@@ -1363,11 +1363,29 @@ impl AgentService {
         let model_workspace = pending.workspace.clone();
         let result = async {
             self.inner.core.ensure_actor_active(&turn.actor)?;
-            let attachment = self
-                .resolve_references(&turn, pending, !settings.backend.is_cli())
-                .await?;
-            let prompt = if settings.backend.is_cli() && !attachment.text.is_empty() {
-                format!("{}\n{}", attachment.text, prompt)
+            let attachment = self.resolve_references(&turn, pending, true).await?;
+            let prompt = if settings.backend.is_cli() {
+                // A CLI gets text only: its images wait in core, under an id
+                // the agent passes to view_attachments (the bridge returns
+                // them as image content).
+                let images: Vec<String> = if attachment.images.is_empty() {
+                    attachment.image.clone().into_iter().collect()
+                } else {
+                    attachment.images.clone()
+                };
+                let mut note = attachment.text.clone();
+                if !images.is_empty() {
+                    let id = self
+                        .inner
+                        .core
+                        .stash_attachments(&model_workspace, images.clone());
+                    note.push_str(&cli_attachment_note(&id, images.len()));
+                }
+                if note.is_empty() {
+                    prompt
+                } else {
+                    format!("{note}\n{prompt}")
+                }
             } else {
                 prompt
             };
@@ -1660,6 +1678,12 @@ impl AgentService {
         Ok(turn)
     }
 }
+/// What a CLI agent is told about the images attached to the message.
+fn cli_attachment_note(id: &str, count: usize) -> String {
+    format!(
+        "The user attached {count} image(s) to the message below. You cannot see them yet: call view_attachments with attachment_id=\"{id}\" first and look at every image before answering.\n"
+    )
+}
 struct PendingReferences {
     /// The chat's project workspace; Explorer folders resolve against its sources.
     project: String,
@@ -1904,6 +1928,7 @@ fn activity(tool: &str) -> String {
         "capture_views" => "Capturing model views",
         "compare_views" => "Comparing before and after",
         "redraw_canvas" => "Redrawing the canvas",
+        "view_attachments" => "Viewing the attached images",
         "tool_schema" => "Looking up Cadpad tools",
         "ToolSearch" | "tool_search" | "search_tool" | "search_tools" => "Searching Cadpad tools",
         "use_tool" | "call_tool" => "Running a Cadpad tool",

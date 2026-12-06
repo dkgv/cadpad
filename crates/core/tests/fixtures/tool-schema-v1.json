@@ -7133,6 +7133,163 @@
       }
     },
     {
+      "description": "Return the images the user attached to their message. The message names an attachment_id (att_…) when it has images; call this before answering and look at every image. Images are reference material, not authoritative measurements.",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "attachment_id": {
+            "description": "The attachment id given in the user's message (`att_…`).",
+            "type": "string"
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "attachment_id"
+        ],
+        "title": "ViewAttachments",
+        "type": "object"
+      },
+      "mcp_output_schema": {
+        "$defs": {
+          "AttachmentsMetadata": {
+            "description": "What the reply says besides the images (the MCP bridge sends the images\nas image content, not structured content).",
+            "properties": {
+              "attachment_id": {
+                "type": "string"
+              },
+              "count": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "attachment_id",
+              "count"
+            ],
+            "type": "object"
+          },
+          "ToolFailure": {
+            "description": "Machine-readable execution failure. Non-domain errors omit details.",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "details": true,
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/AttachmentsMetadata"
+          },
+          {
+            "$ref": "#/$defs/ToolFailure"
+          }
+        ],
+        "description": "MCP keeps isError outside structuredContent; both structured variants must\nsatisfy outputSchema. Native dispatch still returns Result, without wrapping.",
+        "title": "StructuredResult",
+        "type": "object"
+      },
+      "name": "view_attachments",
+      "output_schema": {
+        "$defs": {
+          "AttachedImage": {
+            "properties": {
+              "data": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "mime_type": {
+                "$ref": "#/$defs/ImageMime"
+              }
+            },
+            "required": [
+              "label",
+              "mime_type",
+              "data"
+            ],
+            "type": "object"
+          },
+          "AttachmentsReply": {
+            "description": "What the reply says besides the images (the MCP bridge sends the images\nas image content, not structured content).",
+            "properties": {
+              "attachment_id": {
+                "type": "string"
+              },
+              "count": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "images": {
+                "items": {
+                  "$ref": "#/$defs/AttachedImage"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "attachment_id",
+              "count",
+              "images"
+            ],
+            "type": "object"
+          },
+          "ImageMime": {
+            "enum": [
+              "image/png"
+            ],
+            "type": "string"
+          },
+          "ToolFailure": {
+            "description": "Machine-readable execution failure. Non-domain errors omit details.",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "details": true,
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/AttachmentsReply"
+          },
+          {
+            "$ref": "#/$defs/ToolFailure"
+          }
+        ],
+        "description": "MCP keeps isError outside structuredContent; both structured variants must\nsatisfy outputSchema. Native dispatch still returns Result, without wrapping.",
+        "title": "StructuredResult",
+        "type": "object"
+      }
+    },
+    {
       "description": "Set transient dimension visibility and selected/pinned/all-visible scope in the connected viewport. This does not create or edit saved annotation definitions.",
       "input_schema": {
         "$defs": {

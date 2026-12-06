@@ -18,7 +18,7 @@ fn advertised_output_schemas_are_valid_and_accept_both_execution_error_forms() {
             .iter()
             .filter(|tool| tool.mcp_output_schema.is_some())
             .count(),
-        3
+        4
     );
     for tool in covered {
         for schema in tool
