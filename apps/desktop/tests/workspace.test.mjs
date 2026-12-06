@@ -112,6 +112,7 @@ beforeEach(async()=>{
     if(command==='connect_activity'){this.activity=args.channel;return;}
     if(command==='connect_agent'){this.agent=args.channel;return;}
     if(command==='initialize'||command==='project'||command==='save_project')return structuredClone(project);
+    if(command==='export')return {name:`cadpad.${args.format.toLowerCase()}`};
     if(command==='read_source')return {path:args.path,source:`# fixture ${args.path}\nwidth = 42\n`,hash:'fixture'};
     if(command==='workspaces')return [{workspace_id:project.workspace_id,name:project.name,running:0}];
     if(command==='agent_conversation')return {messages:[],turn:null};
@@ -2936,6 +2937,46 @@ test('external file changes open a workspace tab with filters and conflict resol
   assert.equal(reload[1].fingerprint,'disk-change-1');
   assert.deepEqual(reload[1].resolutions,{[path]:'use_external'});
   assert.ok(document.querySelector('.external-changes-panel'),'applying choices keeps the overview in its workspace tab');
+});
+
+test('STL export reports preparation, destination, saving, and the outcome',async()=>{
+  const original=harness.invoke.bind(harness);
+  let pending;
+  harness.invoke=(command,args)=>{
+    if(command!=='export')return original(command,args);
+    return new Promise((resolve,reject)=>{pending={args,resolve,reject};});
+  };
+  await mountWorkbench();
+  const toast=()=>document.querySelector('.app-toast')?.textContent;
+  const exportStl=()=>act(async()=>harness.menu.onmessage('export-stl'));
+
+  await exportStl();
+  assert.equal(toast(),'Preparing STL export…');
+  const first=pending;
+  assert.equal(first.args.format,'STL');
+  assert.equal(first.args.revision,harness.project.revision);
+  await exportStl();
+  assert.equal(pending,first,'a second click cannot start another export while this one is pending');
+  await act(async()=>first.args.channel.onmessage('choose-destination'));
+  assert.equal(toast(),'Choose where to save the STL file.');
+  await act(async()=>first.args.channel.onmessage('saving'));
+  assert.equal(toast(),'Saving STL file…');
+  await act(async()=>first.resolve({name:'rail.stl'}));
+  assert.equal(toast(),'Exported rail.stl.');
+
+  await exportStl();
+  await act(async()=>pending.resolve({cancelled:true}));
+  assert.equal(toast(),'STL export canceled.');
+
+  await exportStl();
+  await act(async()=>pending.reject({code:'INVALID_GEOMETRY',message:'STL is empty'}));
+  assert.equal(toast(),undefined);
+  assert.match(document.querySelector('.app-alert-toast').textContent,/STL export failed\. STL is empty/);
+
+  await exportStl();
+  assert.equal(document.querySelector('.app-alert-toast'),null);
+  await act(async()=>pending.resolve({name:'rail.stl'}));
+  assert.equal(toast(),'Exported rail.stl.');
 });
 
 test('action alerts stay unobtrusive until reviewed and can be minimized or dismissed',async()=>{

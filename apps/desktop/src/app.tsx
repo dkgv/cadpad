@@ -293,6 +293,8 @@ export function App({host}:{host?:SessionHost}={}) {
   function setHidden(next:Set<string>){hiddenIntent.current=next;updateHidden(next);}
   const displayRetry = useRef(false);
   const [notice,setNotice] = useState('');
+  const [exportStatus,setExportStatus]=useState<{workspace:string;message:string}|null>(null);
+  const exporting=useRef(false);
   /** Bumped when the agent re-presents the canvas, so a cosmetic makeover plays once. */
   const [makeover,setMakeover]=useState(0);
   const makeoverTimer=useRef<number|null>(null);
@@ -889,9 +891,8 @@ export function App({host}:{host?:SessionHost}={}) {
     catch(e){setError(message(e));}finally{setSigningInCloud(false);}
   }
   async function saveAgentArtifact(artifact:{handle:string;format:string;revision:string}){
-    if(!project)return;const workspace=project.workspace_id;
-    try{await invoke('export',{workspace,revision:artifact.revision,format:artifact.format,handle:artifact.handle});}
-    catch(e){if(activeWorkspace.current===workspace)setError(message(e));}
+    const current=currentProject.current;
+    if(current)await saveExport({workspace:current.workspace_id,...artifact});
   }
   function receiveMotion(snapshot:MotionSnapshot){
     const project=currentProject.current,old=currentMotion.current;
@@ -1552,13 +1553,38 @@ export function App({host}:{host?:SessionHost}={}) {
     if(!hostRef.current?.onOpenModel){await run('work_on_project_builder',{entry,builder});return;}
     await hostRef.current.onOpenModel(entry,builder,externalReloadTask.current);
   }
-  async function download(format:string) {
-    if(!project)return;
-    const workspace=project.workspace_id;
+  async function saveExport(args:{workspace:string;revision:string;format:string;handle?:string;poseVersion?:number}){
+    if(exporting.current)return;
+    exporting.current=true;
+    const {workspace,format}=args;
+    const channel=new Channel<'choose-destination'|'saving'>();
+    channel.onmessage=phase=>setExportStatus({workspace,message:phase==='saving'?`Saving ${format} file…`:`Choose where to save the ${format} file.`});
+    setError('');
+    setNotice('');
+    setExportStatus({workspace,message:`Preparing ${format} export…`});
     try {
-      const result=await invoke<{cancelled?:boolean;name:string;revision:string}>('export',{workspace,revision:project.revision,format,poseVersion:currentMotion.current?.pose_version});
-      if(!result.cancelled && activeWorkspace.current===workspace)setNotice(`${result.name} exported from the committed model.`);
-    } catch(e){if(activeWorkspace.current===workspace)setError(message(e));}
+      const result=await invoke<{cancelled:true}|{name:string}>('export',{...args,channel});
+      if(activeWorkspace.current===workspace){
+        setNotice('cancelled' in result?`${format} export canceled.`:`Exported ${result.name}.`);
+      }
+    }catch(error){
+      if(activeWorkspace.current===workspace){
+        const details=message(error);
+        setError(JSON.stringify({message:`${format} export failed. ${errorSummary(details)}`,details},null,2));
+      }
+    }finally{
+      channel.onmessage=()=>{};
+      exporting.current=false;
+      setExportStatus(null);
+    }
+  }
+  async function download(format:string){
+    const current=currentProject.current;
+    if(!current?.model.parts.length){
+      setError(`Open a model with geometry to export it as ${format}.`);
+      return;
+    }
+    await saveExport({workspace:current.workspace_id,revision:current.revision,format,poseVersion:currentMotion.current?.pose_version});
   }
   const [quickModelOpen,setQuickModelOpen]=useState(false);
   useEffect(()=>{if(!project)setQuickModelOpen(false);},[project?.workspace_id]);
@@ -2139,7 +2165,8 @@ export function App({host}:{host?:SessionHost}={}) {
   const externalReview=(<>{(host?.chrome||externalReviewOpen)&&<ExternalChangesPanel changes={external?.changed?external.changes:{}} conflicts={external?.changed?external.conflicts:[]} resolutions={externalResolutions} reloadFailed={externalReloadFailed} busy={working} onResolve={(path,value)=>setExternalResolutions(values=>({...values,[path]:value}))} onClose={()=>{if(host)host.closeChanges();else setExternalReviewOpen(false);}} onReload={()=>{void reloadExternal();}}/>}</>);
   const restoreDialog=(pendingRestore&&<ConfirmDialog title="Restore model?" message="Undo the model changes this chat made from this message on? Changes from other chats and your own edits are kept. This message and all later replies will be removed." confirmLabel={restoringMessage?'Restoring…':'Restore'} busy={restoringMessage} onConfirm={()=>void confirmMessageRestore()} onCancel={()=>{if(!restoringMessage)setPendingRestore(null);}}/>)
     ||(revertConflict&&<ConfirmDialog title="Changes overlap" message={`${revertConflict.text} Restore the whole model to its state before this message instead? That also removes the later changes.`} confirmLabel={resolvingConflict?'Restoring…':'Restore everything'} busy={resolvingConflict} onConfirm={()=>void confirmRevertConflict()} onCancel={()=>{if(!resolvingConflict)setRevertConflict(null);}}/>);
-  const dialogs=(<>{error&&<AppAlert message={error} active={!host||host.active} onDismiss={()=>setError('')}/>}{notice&&(!host||host.active)&&<Toast message={notice} onDismiss={()=>setNotice('')}/>}{project&&<QuickModelSelector open={quickModelOpen} workspace={project.workspace_id} revision={project.revision} historyWorkspace={host?.projectWorkspace} activeEntry={host?.modelEntry?.entry} activeBuilder={host?.modelEntry?.builder} busy={modelPickerBusy} onClose={()=>setQuickModelOpen(false)} onChoose={(entry,builder)=>void openModelEntry(entry,builder)}/>}    {entrySelection&&<ProjectEntry key={entrySelection.request_id} selection={entrySelection} busy={busy} error={entryError} onOpen={(entry,adapter)=>void openSelectedEntry(entry,adapter)} onCancel={()=>void openSelectedEntry()}/>}</>);
+  const exportMessage=exportStatus?.workspace===project?.workspace_id?exportStatus?.message:undefined;
+  const dialogs=(<>{error&&<AppAlert message={error} active={!host||host.active} onDismiss={()=>setError('')}/>}{(!host||host.active)&&(exportMessage?<Toast message={exportMessage}/>:notice&&<Toast message={notice} onDismiss={()=>setNotice('')}/>)}{project&&<QuickModelSelector open={quickModelOpen} workspace={project.workspace_id} revision={project.revision} historyWorkspace={host?.projectWorkspace} activeEntry={host?.modelEntry?.entry} activeBuilder={host?.modelEntry?.builder} busy={modelPickerBusy} onClose={()=>setQuickModelOpen(false)} onChoose={(entry,builder)=>void openModelEntry(entry,builder)}/>}    {entrySelection&&<ProjectEntry key={entrySelection.request_id} selection={entrySelection} busy={busy} error={entryError} onOpen={(entry,adapter)=>void openSelectedEntry(entry,adapter)} onCancel={()=>void openSelectedEntry()}/>}</>);
   const providerDialog=(<SettingsDialog
       open={providerOpen}
       dialogRef={settingsDialog}

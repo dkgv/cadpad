@@ -762,6 +762,7 @@ pub async fn export(
     format: String,
     handle: Option<String>,
     pose_version: Option<u64>,
+    channel: tauri::ipc::Channel<&'static str>,
 ) -> Result<Value, Value> {
     let exported = if let Some(handle) = handle {
         if !matches!(format.as_str(), "STEP" | "STL")
@@ -791,14 +792,18 @@ pub async fn export(
         .await
         .map_err(error_value_owned)?
     };
+    let handle = exported["handle"]
+        .as_str()
+        .ok_or_else(|| dialog_error("The geometry worker did not return an export file"))?;
     let frozen = core
-        .freeze_export(&workspace, &revision, exported["handle"].as_str().unwrap())
+        .freeze_export(&workspace, &revision, handle)
         .await
         .map_err(error_value_owned)?;
     let extension = format.to_lowercase();
+    let _ = channel.send("choose-destination");
     let Some(path) = file_path(
         &app,
-        "Export committed assembly",
+        &format!("Export {format}"),
         &[&extension],
         true,
         &format!("cadpad.{extension}"),
@@ -808,7 +813,12 @@ pub async fn export(
         return Ok(json!({"cancelled":true}));
     };
     // Retain the selected export across the dialog without loading it into RAM.
-    let name = path.file_name().unwrap().to_string_lossy().to_string();
+    let name = path
+        .file_name()
+        .ok_or_else(|| dialog_error("Choose a file name for the export"))?
+        .to_string_lossy()
+        .into_owned();
+    let _ = channel.send("saving");
     tauri::async_runtime::spawn_blocking(move || frozen.save_to(&path))
         .await
         .map_err(dialog_error)?
