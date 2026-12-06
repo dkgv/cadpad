@@ -1,13 +1,14 @@
 import React,{useCallback,useEffect,useMemo,useRef,useState} from 'react';
 import {MentionTextarea,type MentionItem} from './mention-textarea';
 import {parseTokens} from './requirement-tokens';
+import {useChipHover} from './chip-preview';
 import {useLengthUnit} from './units';
 import {Icon} from './ui';
 import {InstancePicker,PlacementChoices,PlacementPicker} from './placement-picker';
 import {chooseInstanceOf,choosePlacementOf} from './placement-review';
 import {
   STATUS_TEXT,FINDING_TEXT,allowancePrompt,isClash,resultWording,answersPrompt,approveBlock,canAccept,errorsOf,findingStates,formatDiagnosticMessage,formatQuantity,headlinePrimitive,highlightSegments,needsApproval,notRun,
-  numbersAlreadyShown,TEST_STATE_TEXT,testState,testSummary,timeAgo,type TestState,pairText,partNames,printDiff,reviewRows,pruneSelection,questionsOf,readResult,removeRulePrompt,resultIsPrevious,sliceScalars,stateStrip,statusOf,statusTone,toggleSelection,
+  numbersAlreadyShown,TEST_STATE_TEXT,testState,testSummary,timeAgo,type TestState,pairText,partNames,printDiff,reviewRows,pruneSelection,questionsOf,readResult,removeRulePrompt,reviewHashes,resultIsPrevious,sliceScalars,stateStrip,statusOf,statusTone,toggleSelection,
   type Diagnostic,type Finding,type PrimitiveResult,type ProsePrintAdvisory,type Question,type RequirementInfo,type RequirementRun,type ResultView,type Worst,
 } from './requirement-review';
 
@@ -18,7 +19,9 @@ export type CardActions={
   /** Send a prompt to the assistant (the only way an edit to a requirement happens). */
   ask:(prompt:string,info:RequirementInfo)=>Promise<void>|void;
   editWording:(info:RequirementInfo)=>void;
-  replay:(info:RequirementInfo,primitiveId:string,sample:Worst)=>Promise<void>;
+  replay:(info:RequirementInfo,primitiveId:string,sample:Worst,passed:boolean)=>Promise<void>;
+  /** Show the draft's planned states in a temporary viewer, before approving it. */
+  preview?:(info:RequirementInfo)=>Promise<void>;
   openAssistant?:()=>void;
   /** Requirements waiting in the frontend run queue, and taking one out of it. */
   queued?:string[];dequeue?:(id:string)=>void;
@@ -67,15 +70,23 @@ function renderTextWithMentions(
   return out.length?out:[<React.Fragment key={keyPrefix}>{text}</React.Fragment>];
 }
 
+/** A face picked on the canvas, drawn like the Assistant's geometry references: its letter, then its part. */
+export function FaceChip({letter,part,...hover}:{letter:string;part:string}&React.HTMLAttributes<HTMLSpanElement>){
+  return <span className="req-chip req-face-chip" title={`Face ${letter} on ${part}`} {...hover}><b className="reference-letter">{letter}</b>Face<span className="req-face-on"> on {part}</span></span>;
+}
+
 /** Requirement text with `@[Label](entry#builder)` tokens (and optional `@path` model/file/folder mentions) drawn as chips. */
 export function ChipText({raw,resolveModel,onOpenModel,knownFiles,knownFolders}:{raw:string;resolveModel?:(path:string)=>ModelTarget|undefined;onOpenModel?:(entry:string,builder:string)=>void;knownFiles?:string[];knownFolders?:string[]}){
   const fileSet=useMemo(()=>knownFiles?.length?new Set(knownFiles.map(normalizeMentionPath)):undefined,[knownFiles]);
   const folderSet=useMemo(()=>knownFolders?.length?new Set(knownFolders.map(normalizeMentionPath)):undefined,[knownFolders]);
+  const {hover,node}=useChipHover();
   return <>{parseTokens(raw).map((segment,index)=>segment.kind==='text'
     ?<React.Fragment key={index}>{renderTextWithMentions(segment.text,resolveModel,onOpenModel,fileSet,folderSet,`seg-${index}`)}</React.Fragment>
+    :segment.kind==='face'
+      ?<FaceChip key={index} letter={segment.letter} part={segment.label} {...hover(segment.target)}/>
     :onOpenModel
-      ?<button type="button" key={index} className="req-chip is-link" title={segment.part?`${segment.entry} / ${segment.part}`:segment.entry} onClick={()=>onOpenModel(segment.entry,segment.builder)}>{segment.label}</button>
-      :<span key={index} className="req-chip" title={segment.part?`${segment.entry} / ${segment.part}`:segment.entry}>{segment.label}</span>)}</>;
+      ?<button type="button" key={index} className="req-chip is-link" title={segment.part?`${segment.entry} / ${segment.part}`:segment.entry} onClick={()=>onOpenModel(segment.entry,segment.builder)} {...hover(segment)}>{segment.label}</button>
+      :<span key={index} className="req-chip" title={segment.part?`${segment.entry} / ${segment.part}`:segment.entry} {...hover(segment)}>{segment.label}</span>)}{node}</>;
 }
 /** Capitalise a plain word; names like `clamp_2` stay as written (mirrors core's print). */
 const sentence=(text:string)=>/^\p{L}+(\s|$)/u.test(text)?text.charAt(0).toUpperCase()+text.slice(1):text;
@@ -98,15 +109,25 @@ function formatOption(option:string):{title:string;detail?:string}{
   return {title,detail:dir||undefined};
 }
 
+/** How long the "answers sent" confirmation stays before the card disappears. */
+const SENT_NOTICE_MS=4000;
+
 /**
  * One question at a time (P1.75). Answers go to the assistant as a single message; the user never edits the IR.
  * `E_VAGUE` / `ask_user` diagnostics supply the question and options; the first option is the suggestion.
  */
-export function QuestionFlow({info,questions,agentBusy,onSend,mentionItems,mentionWorkspace,openModels}:{info:RequirementInfo;questions:Question[];agentBusy:boolean;onSend:(prompt:string)=>Promise<void>|void;mentionItems?:MentionItem[];mentionWorkspace?:string;openModels?:string[]}){
+export function QuestionFlow({info,questions,agentBusy,onSend,mentionItems,mentionWorkspace,openModels}:{info:RequirementInfo;questions:Question[];agentBusy:boolean;onSend:(prompt:string,display?:string)=>Promise<void>|void;mentionItems?:MentionItem[];mentionWorkspace?:string;openModels?:string[]}){
   const signature=questions.map(item=>item.key).join('\n');
   const [answers,setAnswers]=useState<Record<string,{answer:string;suggested:boolean}>>({});
   const [reopened,setReopened]=useState<string|null>(null),[choice,setChoice]=useState(''),[isOther,setIsOther]=useState(false),[otherText,setOtherText]=useState(''),[sent,setSent]=useState(''),[error,setError]=useState('');
   useEffect(()=>{setAnswers({});setReopened(null);setError('');},[info.id,signature]);
+  // The confirmation is a moment's feedback, not chat content: it clears itself.
+  const [noticeDone,setNoticeDone]=useState('');
+  useEffect(()=>{
+    if(sent!==signature||noticeDone===signature)return;
+    const timer=setTimeout(()=>setNoticeDone(signature),SENT_NOTICE_MS);
+    return ()=>clearTimeout(timer);
+  },[sent,signature,noticeDone]);
   const open=reopened?questions.find(item=>item.key===reopened):questions.find(item=>!answers[item.key]);
   useEffect(()=>{
     if(!open)return;
@@ -121,7 +142,8 @@ export function QuestionFlow({info,questions,agentBusy,onSend,mentionItems,menti
   async function finish(next:Record<string,{answer:string;suggested:boolean}>){
     setError('');
     try{
-      await onSend(answersPrompt(info,questions.map(question=>({question,...next[question.key]}))));
+      const prompt=answersPrompt(info,questions.map(question=>({question,...next[question.key]})));
+      await onSend(prompt.text,prompt.display);
       setSent(signature);
     }catch(value){setError(value instanceof Error?value.message:String(value));}
   }
@@ -139,6 +161,7 @@ export function QuestionFlow({info,questions,agentBusy,onSend,mentionItems,menti
   const answered=questions.filter(item=>answers[item.key]);
   const remaining=questions.filter(item=>!answers[item.key]);
   const effective=open?(isOther?otherText.trim():choice.trim()):'';
+  if(sent===signature&&noticeDone===signature)return null;
   if(sent===signature)return <section className="rq-card rq-question" aria-label="Question sent"><p role="status" className="muted">Your answers went to the assistant. It will update the requirement for you to review.</p></section>;
   return <section className="rq-card rq-question" aria-label={`Question about ${info.name}`}>
     <div className="rq-head"><strong>Quick question · {info.name}</strong><span className="muted" aria-live="polite">{open?`${position} of ${questions.length}`:'All answered'}</span></div>
@@ -239,7 +262,8 @@ function ReviewBody({info,actions,previous,hideTitleProse}:{info:RequirementInfo
   const segments=useMemo(()=>highlightSegments(info.text,print,info.diagnostics),[info.text,print,info.diagnostics]);
   const uncovered=segments.filter(item=>item.kind==='uncovered');
   const warnings=(info.diagnostics??[]).filter(item=>item.severity==='warning'&&item.code!=='W_COVER_TEXT');
-  const errors=errorsOf(info.diagnostics);
+  // A placement choice is shown as the picker itself; the engine's text for it is meant for the assistant.
+  const errors=errorsOf(info.diagnostics).filter(item=>item.fix?.kind!=='choose_placement');
   const edited=info.approval==='edited_since_approval';
   const diff=edited?printDiff(info.approved?.print,print):[];
   const numbered=(print?.lines??[]);
@@ -311,10 +335,27 @@ function ReviewCard({info,actions,previous,hideTitleProse}:{info:RequirementInfo
       {fixable.length>0
         ?<button type="button" className="primary-button" disabled={actions.agentBusy} onClick={()=>void actions.ask(fixPrompt(info,fixable),info)}>Fix</button>
         :<button type="button" className="primary-button" disabled={!!block||actions.busy===info.id} title={block??undefined} aria-describedby={block?`block-${info.id}`:undefined} onClick={()=>actions.approve(info)}>{actions.busy===info.id?'Approving…':edited?'Re-approve':'Approve'}</button>}
+      {actions.preview&&<PreviewButton info={info} preview={actions.preview} disabled={hasErrors}/>}
       <button type="button" className="subtle-button rq-ghost" disabled={actions.agentBusy} onClick={()=>actions.editWording(info)}>Edit wording</button>
     </div>
     {block&&!hasErrors&&<p className="rq-hint" id={`block-${info.id}`}>{block}</p>}
     {!block&&(info.print?.lines??[]).some(line=>line.inferred)&&<p className="rq-hint">Approving also confirms the inferred {(info.print?.lines??[]).filter(line=>line.inferred).length===1?'rule':'rules'} above.</p>}
+  </>;
+}
+
+/** Opens the draft in a temporary viewer: the parts and positions it will check. Nothing is measured. */
+function PreviewButton({info,preview,disabled}:{info:RequirementInfo;preview:(info:RequirementInfo)=>Promise<void>;disabled:boolean}){
+  const [opening,setOpening]=useState(false),[failed,setFailed]=useState('');
+  const ready=!!info.print&&!!reviewHashes(info)&&!disabled;
+  const open=async()=>{
+    setOpening(true);setFailed('');
+    try{await preview(info);}
+    catch(value){setFailed(value instanceof Error?value.message:typeof value==='object'&&value&&'message' in value?String((value as {message:unknown}).message):String(value));}
+    finally{setOpening(false);}
+  };
+  return <>
+    <button type="button" className="subtle-button" disabled={!ready||opening} title={ready?'See which parts and positions this draft will check':disabled?'Fix the problems first':undefined} onClick={()=>void open()}>{opening?'Preparing preview…':'Preview in viewer'}</button>
+    {failed&&<p role="alert" className="error">{failed}</p>}
   </>;
 }
 
@@ -377,6 +418,7 @@ function NeedsReviewCard({info,result,actions}:{info:RequirementInfo;result:Resu
     <PlacementFixes info={info} actions={actions}/>
     <div className="rq-actions">
       <button type="button" className="primary-button" disabled={!!block||actions.busy===info.id} aria-describedby={block?`block-${info.id}`:undefined} onClick={()=>actions.approve(info)}>{actions.busy===info.id?'Approving…':'Re-approve'}</button>
+      {actions.preview&&<PreviewButton info={info} preview={actions.preview} disabled={errorsOf(info.diagnostics).length>0}/>}
       <button type="button" disabled={actions.agentBusy} onClick={()=>actions.editWording(info)}>Edit wording</button>
     </div>
     {block&&<p className="rq-hint" id={`block-${info.id}`}>{block}</p>}
@@ -386,14 +428,14 @@ function NeedsReviewCard({info,result,actions}:{info:RequirementInfo;result:Resu
 
 // ----------------------------------------------------------------- results
 
-function ShowInViewer({worst,actions,info,primitiveId}:{worst:Worst|null;actions:CardActions;info:RequirementInfo;primitiveId:string}){
+function ShowInViewer({worst,actions,info,primitiveId,passed=false}:{worst:Worst|null;actions:CardActions;info:RequirementInfo;primitiveId:string;passed?:boolean}){
   const [opening,setOpening]=useState(false),[failed,setFailed]=useState('');
   if(!worst)return null;
   const sample=worst;
   async function open(){
     setOpening(true);
     setFailed('');
-    try{await actions.replay(info,primitiveId,sample);}
+    try{await actions.replay(info,primitiveId,sample,passed);}
     catch(value){setFailed(value&&typeof value==='object'&&'message' in value?String(value.message):String(value));}
     finally{setOpening(false);}
   }
@@ -459,9 +501,10 @@ function ResultBody({info,result,previous,actions}:{info:RequirementInfo;result:
     {previous&&<p className="rq-prev-label">Previous result{result.finishedAt&&<time dateTime={result.finishedAt}> · {timeAgo(result.finishedAt)}</time>}</p>}
     {proxy&&<p className="rq-hint">Proxy simulation result. Joint and contact checks use approximate collision proxies.</p>}
     {!previous&&changes.length>0&&<details className="rq-fine"><summary>Changed since approval</summary><ul>{changes.map((change,index)=><li key={index}>{change.message}</li>)}</ul></details>}
-    {(shown==='met'||shown==='met_partial')&&<><div className="rq-meter"><span className="big">{margin?formatQuantity(margin,false,length):'Met'}</span><span className="muted">{margin?'spare at the tightest point':'every check passed'}</span></div>
-      {worst&&<Facts rows={[['Parts',pairText(worst.pair)],['Tightest at',primitive&&primitive.states>1?worst.state_label:''],['Checked',primitive&&primitive.states>1?`${primitive.states} positions`:'']]}/>}
+    {(shown==='met'||shown==='met_partial')&&<><div className="rq-meter"><span className="big">{margin?formatQuantity(margin,false,length):'Met'}</span><span className="muted">{margin?(primitive?.witness?'spare at the passing position':'spare at the tightest point'):'every check passed'}</span></div>
+      {worst&&<Facts rows={[['Parts',pairText(worst.pair)],[primitive?.witness?'Passed at':'Tightest at',primitive&&primitive.states>1?worst.state_label:''],['Checked',primitive&&primitive.states>1?`${primitive.states} positions`:'']]}/>}
       {worst?.reason&&<p className="rq-note">{worst.reason}</p>}
+      {!previous&&primitive&&worst&&<div className="rq-actions"><ShowInViewer worst={worst} actions={actions} info={info} primitiveId={primitive.id} passed/></div>}
     </>}
     {result.unsupported>0&&<div className="rq-callout warn" role="note"><div>
       <strong>{result.unsupported} {result.unsupported===1?'phrase':'phrases'} not checked.</strong>

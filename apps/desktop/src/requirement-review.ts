@@ -66,7 +66,7 @@ export function highlightSegments(text:string,print?:Print|null,diagnostics:Diag
   let utf16=0;const scalarAt=new Map<number,number>();offsets.forEach((offset,index)=>scalarAt.set(offset,index));
   for(const segment of parseTokens(text)){
     const length=segment.kind==='text'?segment.text.length:segment.raw.length;
-    if(segment.kind==='token'){
+    if(segment.kind!=='text'){
       const first=scalarAt.get(utf16),last=scalarAt.get(utf16+length);
       if(first!==undefined&&last!==undefined)for(let i=first+1;i<last;i++){kind[i]=kind[first];claims[i]=claims[first];}
     }
@@ -134,10 +134,17 @@ export function formatDiagnosticMessage(message:string):string{
   });
 }
 
-/** The prompt that returns the user's answers to the assistant, which records them in the IR. */
-export function answersPrompt(info:Pick<RequirementInfo,'id'|'name'|'text'>,answers:{question:Question;answer:string;suggested:boolean}[]):string{
-  const lines=answers.map(({question,answer,suggested},index)=>`${index+1}. ${question.quote?`About "${question.quote}" (${question.at}): `:`(${question.at}): `}${question.question}\n   My answer${suggested?' (your suggested answer)':''}: ${answer}`);
-  return `Here are my answers to your questions about the requirement "${info.name}" (ID ${info.id}).\n${lines.join('\n')}\nCall list_requirements first, then record each answer in the IR \`answers\` and compile. Mark numbers provided only in these answers as inferred and cite the answer in the note. If more questions remain, save the draft with its diagnostics so I can answer in Requirements. Save the compiled draft when all questions are resolved. Do not run it and do not approve it: I review the print and approve it myself.`;
+/**
+ * The prompt that returns the user's answers to the assistant, which records them in the IR.
+ * `display` is what the chat shows as the user's message: only the answers. It appears verbatim
+ * inside `text`, so editing the message later rewraps it in the same instructions.
+ */
+export function answersPrompt(info:Pick<RequirementInfo,'id'|'name'|'text'>,answers:{question:Question;answer:string;suggested:boolean}[]):{text:string;display:string}{
+  const asked=answers.map(({question},index)=>`${index+1}. ${question.quote?`About "${question.quote}" (${question.at}): `:`(${question.at}): `}${question.question}`);
+  const suggested=answers.map(({suggested},index)=>suggested?index+1:0).filter(Boolean);
+  const display=answers.length===1?answers[0].answer:answers.map(({answer},index)=>`${index+1}. ${answer}`).join('\n');
+  const note=suggested.length?` I accepted your suggested answer for ${suggested.length===answers.length?(answers.length===1?'it':'all of them'):`question${suggested.length===1?'':'s'} ${suggested.join(', ')}`}.`:'';
+  return {display,text:`You asked these questions about the requirement "${info.name}" (ID ${info.id}):\n${asked.join('\n')}\nMy answers, numbered to match:${note}\n${display}\n\nCall list_requirements first, then record each answer in the IR \`answers\` and compile. Mark numbers provided only in these answers as inferred and cite the answer in the note. If more questions remain, save the draft with its diagnostics so I can answer in Requirements. Save the compiled draft when all questions are resolved. Do not run it and do not approve it: I review the print and approve it myself.`};
 }
 
 // ----------------------------------------------------------------- review
@@ -402,7 +409,7 @@ export function resultWording(primitive:string|undefined,value:Quantity|null|und
       fail:`The bolt holes don’t line up${miss?`: the worst bolt misses its hole by ${miss}`:''}.`,
       pass:`Every bolt fits${spare?` with at least ${spare} of play`:''}.`};
     case 'interference':case 'placed_overlap':case 'overlap_depth':return {measure:'Overlap',value:v,
-      fail:`The parts run into each other${v?` by ${v}`:''}.`,pass:`The parts don’t touch${spare?` (${spare} below the limit)`:''}.`};
+      fail:`The parts run into each other${v?` by ${v}`:''}.`,pass:`${value&&value.value>0?'The overlap is within the allowed limit':'The parts do not overlap'}${spare?` (${spare} below the limit)`:''}.`};
     case 'placed_clearance':case 'min_clearance':case 'gap':case 'clearance_along':return {measure:'Gap',value:v,
       fail:`The gap is ${v||'too small'}${miss?`, ${miss} short of what is required`:''}.`,pass:`The gap is ${v||'large enough'}${spare?`, ${spare} more than required`:''}.`};
     default:return {measure:'Measured',value:value?formatQuantity(value,false,length):'',

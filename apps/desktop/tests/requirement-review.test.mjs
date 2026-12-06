@@ -94,7 +94,7 @@ test('replay loads the evaluated workspace and releases it when the preview clos
  }
 });
 
-test('simulation replay applies the selected sampled poses',async()=>{
+test('passing simulation replay applies the selected sampled poses',async()=>{
  const {module:m,cleanup}=await load();
  const window=dom();
  const {createRoot}=await import('react-dom/client');
@@ -114,11 +114,14 @@ test('simulation replay applies the selected sampled poses',async()=>{
  };
  try{
   await act(async()=>root.render(React.createElement(m.RequirementReplayPanel,{
-   replay:{requirement_id:'req-1',primitive_id:'c1',state_index:3,mode:'simulation',moves:[],simulation_poses:poses,view:{workspace:'model',revision:'sample-r1',temporary:false}},
+   replay:{requirement_id:'req-1',primitive_id:'c1',state_index:3,mode:'simulation',moves:[],passed:true,simulation_poses:poses,view:{workspace:'model',revision:'sample-r1',temporary:false},
+    worst:{state:3,state_label:'0.03 s',pair:{a:['drop.py#drop/shoe'],b:[]},value:{value:0.008,unit:'N_s'},margin:{value:0.007,unit:'N_s'}}},
    onClose:()=>root.render(null),
   })));
   assert.deepEqual(calls.at(-1),['poses',poses]);
   assert.match(document.querySelector('.rq-replay header .muted').textContent,/Simulation sample/);
+  assert.equal(document.querySelector('.rq-replay .eyebrow').textContent,'Passing state');
+  assert.equal(document.querySelector('.rq-replay-verdict .muted').textContent,'Met with 0.007 N·s to spare.');
  }finally{
   await act(async()=>root.unmount());
   window.window.close();
@@ -444,6 +447,18 @@ test('cards: needs-review diff + Re-approve, results, inconclusive, findings acc
   await act(async()=>host().querySelector('.rq-test-main').click());
   assert.match(host().querySelector('.rq-meter').textContent,/0\.8 mm\s*spare at the tightest point/);assert.match(host().querySelector(".rq-facts").textContent,/Tightest atdoor_angle = 88 deg/);
   assert.match(host().querySelector('details.rq-fine').textContent,/1\.8 s/);
+  await act(async()=>button('Show in viewer').click());
+  const [,primitiveId,sample,passed]=replayed.shift();
+  assert.equal(primitiveId,'p');
+  assert.equal(sample.state,2);
+  assert.equal(passed,true);
+
+  const passingPrimitive=result('met').primitives[0];
+  const witness={...passingPrimitive.worst,state:4,state_label:'door_angle = 90 deg'};
+  await render(React.createElement(m.RequirementCard,{info:done('met_partial',{primitives:[{...passingPrimitive,worst:null,witness}]}),actions}));
+  assert.match(host().querySelector('.rq-facts').textContent,/Passed atdoor_angle = 90 deg/);
+  await act(async()=>button('Show in viewer').click());
+  assert.deepEqual(replayed.shift().slice(1),['p',witness,true]);
   await render(React.createElement(m.RequirementCard,{info:done('not_met'),actions}));
   // A failure opens by itself and says how it failed on the row.
   assert.ok(host().querySelector('.rq-status-icon.is-not_met'));
@@ -457,6 +472,7 @@ test('cards: needs-review diff + Re-approve, results, inconclusive, findings acc
   // Still open from the inconclusive run above: rerunning keeps the details in view.
   assert.equal(host().querySelector('.rq-test-main').getAttribute('aria-expanded'),'true');
   assert.match(host().textContent,/Previous result/);assert.ok(host().querySelector('.rq-previous'));
+  assert.equal(button('Show in viewer'),undefined);
   const overBudget=done('met',{reasons:['This requirement is over the automatic run budget; check it on demand.']},{status:'pending'});
   await render(React.createElement(m.RequirementCard,{info:overBudget,actions:{...actions,run:null}}));
   assert.ok(host().querySelector('.rq-status-icon.is-stale'));assert.equal(host().querySelector('button[aria-label^="Stop "]'),null);
@@ -485,8 +501,8 @@ test('cards: needs-review diff + Re-approve, results, inconclusive, findings acc
   const diagnostics=[{code:'E_VAGUE',severity:'error',at:'claims[0]',span:[start,start+6],message:'freely is vague',fix:{kind:'ask_user',question:'What does "freely" mean?',options:['It never touches the base','It turns without a motor']}},
    {code:'E_VAGUE',severity:'error',at:'claims[1]',span:[0,6],message:'ensure is vague',fix:{kind:'ask_user',question:'Second question?',options:['Yes','No']}}];
   const drafted=info({text,diagnostics,print:null,rendered:null});
-  const qs=m.questionsOf(drafted);assert.equal(qs.length,2);assert.equal(qs[0].quote,'freely');
-  await render(React.createElement(m.QuestionFlow,{info:drafted,questions:qs,agentBusy:false,onSend:async p=>{asks.push(p);}}));
+  const shown=[];const qs=m.questionsOf(drafted);assert.equal(qs.length,2);assert.equal(qs[0].quote,'freely');
+  await render(React.createElement(m.QuestionFlow,{info:drafted,questions:qs,agentBusy:false,onSend:async (p,d)=>{asks.push(p);shown.push(d);}}));
   assert.match(host().textContent,/1 of 2/);assert.equal(host().querySelector('mark').textContent,'freely');
   const radios=[...host().querySelectorAll('input[type=radio]')];
   assert.equal(radios[0].checked,true,'the suggestion is pre-selected');assert.match(host().querySelector('.rq-suggested').textContent,/Suggested/);
@@ -499,6 +515,7 @@ test('cards: needs-review diff + Re-approve, results, inconclusive, findings acc
   await act(async()=>{const setter=Object.getOwnPropertyDescriptor(window.window.HTMLInputElement.prototype,'value').set;setter.call(otherInput,'Custom answer');otherInput.dispatchEvent(new window.window.Event('input',{bubbles:true}));});
   await act(async()=>button('Send answers').click());
   assert.equal(asks.length,2);assert.match(asks[1],/It never touches the base \(your suggested answer\)|It never touches the base/);assert.match(asks[1],/Custom answer/);assert.match(asks[1],/Do not run it and do not approve it/);
+  assert.equal(shown.at(-1),'1. It never touches the base\n2. Custom answer','the chat shows only the answers');assert.ok(asks[1].includes(shown.at(-1)),'the shown answers sit verbatim in the prompt so edits rewrap');
   assert.match(host().textContent,/went to the assistant/);
   // Draft whose question is open shows no Approve and points to the question.
   await render(React.createElement(m.RequirementCard,{info:drafted,actions}));

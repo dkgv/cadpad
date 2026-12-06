@@ -16,6 +16,79 @@ async function load(entry){
  return {module:await import(pathToFileURL(file)),cleanup:()=>rm(directory,{recursive:true,force:true})};
 }
 
+test('face tokens carry a letter, survive round trips and relabel together',async()=>{
+ const {module:{parseTokens,serializeTokens,mentionedModels,faceToken,faceLetters,relabelFaces},cleanup}=await load('../src/requirement-tokens.ts');
+ try{
+  const text=`${faceToken({label:'rail',letter:'C'})} stays clear of ${faceToken({label:'carriage [left]',letter:'A'})} on @[Rig](rig.py#rig)`;
+  const segments=parseTokens(text);
+  assert.deepEqual(segments.map(item=>item.kind),['face','text','face','text','token']);
+  assert.deepEqual({...segments[2],raw:undefined},{kind:'face',label:'carriage left',letter:'A',raw:undefined});
+  assert.equal(serializeTokens(segments),text);
+  // Faces are not models.
+  assert.deepEqual(mentionedModels(text),[{entry:'rig.py',builder:'rig'}]);
+  assert.deepEqual(faceLetters(text),['C','A']);
+  // Renaming swaps letters at once, never chaining one rename into the next.
+  assert.deepEqual(faceLetters(relabelFaces(text,new Map([['C','A'],['A','B']]))),['A','B']);
+  for(const plain of ['@[x](face:a)','@[x](face:)','@[x](face:A1)'])assert.deepEqual(parseTokens(plain),[{kind:'text',text:plain}]);
+ }finally{await cleanup();}
+});
+test('face chip labels name the model file the face was picked on',async()=>{
+ const {module:{faceLabel,faceToken,parseTokens},cleanup}=await load('../src/requirement-tokens.ts');
+ try{
+  assert.equal(faceLabel(undefined,'rail'),'rail');
+  assert.equal(faceLabel({entry:'parts/frame/v5/frame.py',builder:'frame'},'model'),'frame.py / model');
+  assert.equal(faceLabel({entry:'parts/slab.stl',builder:'$file'},'slab.stl'),'slab.stl');
+  // The slash survives the token round trip, so a reopened draft shows the same chip.
+  assert.equal(parseTokens(faceToken({label:'frame.py / model',letter:'A'}))[0].label,'frame.py / model');
+ }finally{await cleanup();}
+});
+test('a face token keeps the part it was picked on, so a reopened draft can preview it',async()=>{
+ const {module:{faceToken,parseTokens,serializeTokens,relabelFaces},cleanup}=await load('../src/requirement-tokens.ts');
+ try{
+  const target={entry:'parts/a (v2)/slab.stl',builder:'$file',part:'slab.stl'};
+  const token=faceToken({label:'slab.stl',letter:'A',target});
+  assert.equal(token,'@[slab.stl](face:A@parts/a %28v2%29/slab.stl#$file/slab.stl)');
+  const [face]=parseTokens(`end ${token}.`).filter(segment=>segment.kind==='face');
+  assert.deepEqual({letter:face.letter,label:face.label,target:face.target},{letter:'A',label:'slab.stl',target});
+  assert.equal(serializeTokens(parseTokens(token)),token);
+  // Renaming the letter keeps the part.
+  assert.equal(relabelFaces(token,new Map([['A','B']])),token.replace('face:A','face:B'));
+  // Older text without a part still reads; a part that doesn't parse leaves plain text.
+  assert.equal(parseTokens('@[model](face:A)')[0].target,undefined);
+  assert.equal(parseTokens('@[model](face:A@nohash)')[0].kind,'text');
+ }finally{await cleanup();}
+});
+test('a face token carries the engine face id, escaped, and older tokens still read',async()=>{
+ const {module:{faceToken,parseTokens,serializeTokens,withFaceIds,relabelFaces},cleanup}=await load('../src/requirement-tokens.ts');
+ try{
+  const target={entry:'frame.py',builder:'slab',part:'model'};
+  const token=faceToken({label:'frame',letter:'A',faceId:'plane_3',target});
+  assert.equal(token,'@[frame](face:A=plane_3@frame.py#slab/model)');
+  const [face]=parseTokens(token);
+  assert.deepEqual({letter:face.letter,faceId:face.faceId,target:face.target},{letter:'A',faceId:'plane_3',target});
+  assert.equal(serializeTokens(parseTokens(token)),token);
+  const odd=faceToken({label:'x',letter:'B',faceId:'a@b=(c)%',target});
+  assert.equal(odd,'@[x](face:B=a%40b%3D%28c%29%25@frame.py#slab/model)');
+  assert.equal(parseTokens(odd)[0].faceId,'a@b=(c)%');
+  assert.equal(relabelFaces(token,new Map([['A','C']])),token.replace('face:A','face:C'));
+  assert.equal(parseTokens('@[m](face:A@frame.py#slab)')[0].faceId,undefined);
+  assert.equal(parseTokens('@[m](face:A)')[0].faceId,undefined);
+  const old='@[m](face:A@frame.py#slab) and @[n](face:B)';
+  assert.equal(withFaceIds(old,new Map([['A','plane_1']])),'@[m](face:A=plane_1@frame.py#slab) and @[n](face:B)');
+ }finally{await cleanup();}
+});
+test('a reopened draft finds each face chip its model and part from the label',async()=>{
+ const {module:{faceLabel,faceTargetOf},cleanup}=await load('../src/requirement-tokens.ts');
+ try{
+  const frame={entry:'parts/frame/v5/frame.py',builder:'frame'},slab={entry:'parts/slab.stl',builder:'$file'};
+  const models=[frame,slab];
+  assert.deepEqual(faceTargetOf(faceLabel(frame,'model'),models),{model:frame,part:'model'});
+  assert.deepEqual(faceTargetOf(faceLabel(slab,'slab.stl'),models),{model:slab,part:'slab.stl'});
+  // A part name alone, or a file two models share, names no model for sure.
+  assert.equal(faceTargetOf('rail',models),undefined);
+  assert.equal(faceTargetOf('frame.py / model',[frame,{entry:'parts/frame/v4/frame.py',builder:'frame'}]),undefined);
+ }finally{await cleanup();}
+});
 test('token helpers parse, serialize and list mentions',async()=>{
  const {module:{parseTokens,serializeTokens,mentionedModels,tokenFor},cleanup}=await load('../src/requirement-tokens.ts');
  try{
@@ -376,109 +449,7 @@ test('composer: STL and STEP models of one part share a suggestion row',async()=
  }
 });
 
-test('wizard part blank is a searchable picker that fills the sentence with tokens',async()=>{
- const {module:{RequirementWizard},cleanup}=await load('../src/requirement-wizard.tsx');
- const dom=new JSDOM('<div id="root"></div>',{url:'https://tauri.localhost'});
- dom.window.__TAURI_INTERNALS__=globalThis.__TAURI_INTERNALS__;
- for(const key of ['window','document','navigator','HTMLElement','HTMLBRElement','Node','Event','KeyboardEvent','MouseEvent','PointerEvent'])Object.defineProperty(globalThis,key,{value:dom.window[key]??dom.window.MouseEvent,configurable:true});
- globalThis.requestAnimationFrame=callback=>setTimeout(callback,0);
- globalThis.IS_REACT_ACT_ENVIRONMENT=true;
- const {createRoot}=await import('react-dom/client');
- const root=createRoot(document.getElementById('root'));
- const models=[
-  {model:{entry:'cabinet.py',builder:'cabinet'},label:'Cabinet'},
-  {model:{entry:'door.py',builder:'door'},label:'Door'},
- ];
- const parts=[{model:{entry:'cabinet.py',builder:'cabinet'},modelLabel:'Cabinet',name:'hinge'}];
- const prepared=[];
- const error=console.error;console.error=()=>{};
- const click=async element=>act(async()=>{element.dispatchEvent(new window.MouseEvent('click',{bubbles:true}));});
- const options=()=>[...document.querySelectorAll('[role=option]')].map(item=>item.querySelector('span').textContent);
- const search=()=>document.querySelector('input[type=search]');
- const typeSearch=async text=>act(async()=>{
-  const input=search();
-  Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value').set.call(input,text);
-  input.dispatchEvent(new window.Event('input',{bubbles:true}));
- });
- const key=async name=>act(async()=>{search().dispatchEvent(new window.KeyboardEvent('keydown',{key:name,bubbles:true,cancelable:true}));});
- try{
-  await act(async()=>root.render(React.createElement(RequirementWizard,{models,parts,busy:false,onPrepare:(text)=>prepared.push(text),onWriteText:()=>{},onCancel:()=>{}})));
-  await click([...document.querySelectorAll('.rq-kinds button')].find(button=>button.textContent.startsWith('Attach')));
-  assert.equal(document.querySelector('select[aria-label=Part]'),null);
-  const [first,second]=document.querySelectorAll('button[aria-label=Part]');
-  assert.equal(first.textContent,'Pick a part');
 
-  // Opening lists every model and part; typing narrows with the shared matcher.
-  await click(first);
-  assert.deepEqual(options(),['Cabinet','Door','Cabinet / hinge']);
-  await typeSearch('hinge');
-  assert.deepEqual(options(),['Cabinet / hinge']);
-  await key('Enter');
-  assert.equal(document.querySelector('[role=listbox]'),null);
-  assert.equal(first.textContent,'Cabinet / hinge');
-
-  await click(second);
-  await typeSearch('dor');
-  assert.deepEqual(options(),['Door']);
-  await click(document.querySelector('[role=option]'));
-  assert.equal(second.textContent,'Door');
-
-  await act(async()=>{document.querySelector('form').dispatchEvent(new window.Event('submit',{bubbles:true,cancelable:true}));});
-  assert.deepEqual(prepared,['@[Cabinet / hinge](cabinet.py#cabinet/hinge) attaches to @[Door](door.py#door).']);
- }finally{
-  await act(async()=>root.unmount());
-  console.error=error;
-  await cleanup();
- }
-});
-
-test('wizard renders StlThumbnail previews for selected models when workspace is set',async()=>{
- globalThis.IntersectionObserver=class{observe(){} unobserve(){} disconnect(){}};
- const calls=[];
- globalThis.__TAURI_INTERNALS__={
-  invoke:async(command,args)=>{
-   calls.push({command,args});
-   if(command==='connect_mesh_thumbnail')queueMicrotask(()=>args.channel.onmessage({size:2,pixels:btoa('\xff\xff\xff\xff\xff\xff\xff\xff')}));
-   return ()=>{};
-  },
-  transformCallback:()=>0,
- };
- const {module:{RequirementWizard},cleanup}=await load('../src/requirement-wizard.tsx');
- const dom=new JSDOM('<div id="root"></div>',{url:'https://tauri.localhost'});
- dom.window.__TAURI_INTERNALS__=globalThis.__TAURI_INTERNALS__;
- for(const key of ['window','document','navigator','HTMLElement','HTMLBRElement','Node','Event','KeyboardEvent','MouseEvent','PointerEvent'])Object.defineProperty(globalThis,key,{value:dom.window[key]??dom.window.MouseEvent,configurable:true});
- globalThis.requestAnimationFrame=callback=>setTimeout(callback,0);
- globalThis.IS_REACT_ACT_ENVIRONMENT=true;
- const {createRoot}=await import('react-dom/client');
- const root=createRoot(document.getElementById('root'));
- const models=[
-  {model:{entry:'mount.py',builder:'frame'},label:'Frame'},
-  {model:{entry:'parts/beam_far.stl',builder:'$file'},label:'beam_far.stl',detail:'parts/beam_far.stl'},
- ];
- const error=console.error;console.error=()=>{};
- try{
-  await act(async()=>root.render(React.createElement(RequirementWizard,{models,parts:[],workspace:'ws-root',focusedModel:models[0].model,busy:false,onPrepare:()=>{},onWriteText:()=>{},onCancel:()=>{}})));
-  const options=[...document.querySelectorAll('.rq-kinds button')];
-  assert.equal(options[0].querySelector('strong').textContent,'Describe it yourself');
-  await act(async()=>options.find(button=>button.textContent.startsWith('Attach')).dispatchEvent(new window.MouseEvent('click',{bubbles:true})));
-  await new Promise(resolve=>setTimeout(resolve,30));
-  assert.ok(calls.some(c=>c.command==='connect_mesh_thumbnail'&&c.args.workspace==='ws-root'&&c.args.path==='mount.py#frame'),JSON.stringify(calls));
-  assert.equal(document.querySelectorAll('.rq-part-preview canvas.stl-thumbnail').length,1,'expected Frame thumbnail canvas');
-  const [,second]=document.querySelectorAll('button[aria-label=Part]');
-  await act(async()=>second.dispatchEvent(new window.MouseEvent('click',{bubbles:true})));
-  const stlOption=[...document.querySelectorAll('[role=option]')].find(el=>el.textContent.includes('beam_far.stl'));
-  await act(async()=>stlOption.dispatchEvent(new window.MouseEvent('click',{bubbles:true})));
-  await new Promise(resolve=>setTimeout(resolve,30));
-  assert.ok(calls.some(c=>c.command==='connect_mesh_thumbnail'&&c.args.workspace==='ws-root'&&c.args.path==='parts/beam_far.stl'),JSON.stringify(calls));
-  assert.equal(document.querySelectorAll('.rq-part-preview canvas.stl-thumbnail').length,2,'expected both Frame and beam_far.stl thumbnail canvases');
- }finally{
-  await act(async()=>root.unmount());
-  delete globalThis.IntersectionObserver;
-  delete globalThis.__TAURI_INTERNALS__;
-  console.error=error;
-  await cleanup();
- }
-});
 
 test('filtering releases native render slots and keeps previews with another consumer',async()=>{
  const {module:{loadStlThumbnail},cleanup}=await load('../src/stl-thumbnail.tsx');

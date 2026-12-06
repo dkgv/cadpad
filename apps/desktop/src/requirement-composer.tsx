@@ -3,13 +3,12 @@ import {Channel} from '@tauri-apps/api/core';
 import {connectNativeStream} from './native-stream';
 import {createPortal} from 'react-dom';
 import type {RequirementModel} from './requirements';
-import {parseTokens,tokenFor} from './requirement-tokens';
+import {faceTargetOf,faceToken,parseTokens,tokenFor} from './requirement-tokens';
 import {MentionList,clampIndex,filterMentions,matchesMention,mentionPopupPosition,orderMentions,useMentionSelection,type MentionChoice} from './mention-list';
 import {PART_FORMAT_ORDER,parsePartFile,partFileKey} from './part-files';
 
-import {Icon} from './ui';
-import {StlThumbnail} from './stl-thumbnail';
-import {modelThumbnail,thumbnailPath} from './model-thumbnail';
+import {modelThumbnail} from './model-thumbnail';
+import {chipThumbnailPath,useChipPreview} from './chip-preview';
 
 type Props={
   workspace?:string;
@@ -27,6 +26,20 @@ type Props={
   autoFocus?:boolean;
   /** Ctrl/Cmd+Enter. */
   onSubmit?:()=>void;
+  /** Filled with the composer's handle, so faces picked on the canvas land in the text. */
+  handle?:React.MutableRefObject<ComposerHandle|null>;
+  /** The part and model each face letter was picked on, so its chip previews that part on hover. */
+  pickedFaces?:Record<string,{part:string;model?:RequirementModel['model']}>;
+};
+/** A face picked on the canvas: `letter` as in the Assistant's references, `part` the part it lies on. */
+export type FaceChipTarget={letter:string;part:string;faceId?:string;model?:RequirementModel['model'];
+  /** Chip text, kept in the token; the part when absent. */
+  label?:string};
+export type ComposerHandle={
+  /** Put chips for `faces` at `range` (the caret the user left), or at the end of the text. */
+  insertFaces:(faces:FaceChipTarget[],range?:Range|null)=>void;
+  /** Take the chips of these face letters out of the text. */
+  removeFaces:(letters:string[])=>void;
 };
 type Mention={node:Text;start:number;end:number;query:string};
 export type RequirementPart={model:RequirementModel['model'];modelLabel:string;name:string;detail?:string};
@@ -76,7 +89,7 @@ export function pickTarget(pick:PickItem){
 /**
  * Every model (STL/STEP twins folded together) and published part as picker
  * rows. Models open in tabs carry a lower rank so they list first until the
- * user types. Shared by the `@` composer and the guided requirement wizard.
+ * user types. Used by the `@` composer.
  */
 export function requirementChoices(models:RequirementModel[],parts:RequirementPart[],openModels:RequirementModel['model'][]=[]):{choice:MentionChoice;item:PickItem}[]{
   const openRank=(model:RequirementModel['model'])=>{
@@ -102,6 +115,25 @@ export function requirementChoices(models:RequirementModel[],parts:RequirementPa
 }
 const isChip=(node:Node|null|undefined):node is HTMLElement=>node?.nodeType===1&&(node as HTMLElement).classList.contains('req-chip');
 const isPad=(node:Node)=>(node as HTMLElement).dataset?.pad==='1';
+const isFaceChip=(node:Node|null|undefined)=>isChip(node)&&!!node.dataset.face;
+
+function makeFaceChip(face:FaceChipTarget){
+  const chip=document.createElement('span');
+  chip.className='req-chip req-face-chip';chip.setAttribute('contenteditable','false');
+  const label=face.label??face.part;
+  chip.dataset.face=face.letter;chip.dataset.label=label;
+  if(face.faceId)chip.dataset.faceId=face.faceId;
+  if(face.model){
+    chip.dataset.entry=face.model.entry;chip.dataset.builder=face.model.builder;chip.dataset.part=face.part;chip.dataset.state='ok';
+  }
+  chip.title=`Face ${face.letter} on ${label}`;
+  chip.setAttribute('aria-label',`Face ${face.letter} on ${label}`);
+  // Reads as a face, not a mention of its file: "Face A", then the part it lies on, muted.
+  const letter=document.createElement('b');letter.className='reference-letter';letter.textContent=face.letter;
+  const on=document.createElement('span');on.className='req-face-on';on.textContent=` on ${label.length>32?`${label.slice(0,31)}…`:label}`;
+  chip.append(letter,document.createTextNode('Face'),on);
+  return chip;
+}
 
 function makeChip(seg:{label:string;entry:string;builder:string;part?:string},models:RequirementModel[]){
   const chip=document.createElement('span');
@@ -114,6 +146,7 @@ function makeChip(seg:{label:string;entry:string;builder:string;part?:string},mo
 }
 /** Resolved chips show the model's current label; a model that left the project turns into a warning. */
 function paintChip(chip:HTMLElement,models:RequirementModel[]){
+  if(isFaceChip(chip))return;
   const found=models.find(item=>item.model.entry===chip.dataset.entry&&item.model.builder===chip.dataset.builder);
   const part=chip.dataset.part;
   if(found)chip.dataset.label=part?`${found.label} / ${part}`:found.label;
@@ -137,12 +170,24 @@ function textNodes(text:string):Node[]{
   });
   return nodes;
 }
-const nodesFor=(text:string,models:RequirementModel[])=>parseTokens(text).flatMap(seg=>seg.kind==='text'?textNodes(seg.text):[makeChip(seg,models)]);
+/** A face picked this session uses its pick; saved text carries its part in the token, or (older text) only its label. */
+function faceChipFor(seg:{letter:string;label:string;faceId?:string;target?:{entry:string;builder:string;part?:string}},models:RequirementModel[],pickedFaces:NonNullable<Props['pickedFaces']>):FaceChipTarget{
+  const picked=pickedFaces[seg.letter];
+  if(picked)return {letter:seg.letter,label:seg.label,part:picked.part,model:picked.model,...(seg.faceId?{faceId:seg.faceId}:{})};
+  if(seg.target)return {letter:seg.letter,label:seg.label,part:seg.target.part??seg.label,model:{entry:seg.target.entry,builder:seg.target.builder},...(seg.faceId?{faceId:seg.faceId}:{})};
+  const found=faceTargetOf(seg.label,models.map(item=>item.model));
+  return {letter:seg.letter,label:seg.label,part:found?.part??seg.label,model:found?.model,...(seg.faceId?{faceId:seg.faceId}:{})};
+}
+const nodesFor=(text:string,models:RequirementModel[],pickedFaces:NonNullable<Props['pickedFaces']>={})=>parseTokens(text).flatMap(seg=>seg.kind==='text'?textNodes(seg.text):seg.kind==='face'?[makeFaceChip(faceChipFor(seg,models,pickedFaces))]:[makeChip(seg,models)]);
 
 function serialize(root:Node):string{
   let out='';
   for(const child of Array.from(root.childNodes)){
     if(child.nodeType===Node.TEXT_NODE)out+=(child.textContent??'').replace(/ /g,' ');
+    else if(isChip(child)&&child.dataset.face){
+      const {entry,builder,part}=child.dataset;
+      out+=faceToken({label:child.dataset.label??'',letter:child.dataset.face,faceId:child.dataset.faceId,target:entry&&builder?{entry,builder,part}:undefined});
+    }
     else if(isChip(child))out+=tokenFor({label:child.dataset.label??'',entry:child.dataset.entry??'',builder:child.dataset.builder??'',part:child.dataset.part});
     else if(child.nodeName==='BR'){if(!isPad(child))out+='\n';}
     else if(child.nodeType===1){
@@ -160,7 +205,7 @@ export function partThumbnail(source:{item:PickItem},workspace?:string){
   return modelThumbnail(entry,builder,workspace,target.kind==='part'?target.item.name:undefined);
 }
 
-export function RequirementComposer({workspace,id,value,onChange,models,parts=[],openModels=[],label,placeholder,autoFocus,onSubmit}:Props){
+export function RequirementComposer({workspace,id,value,onChange,models,parts=[],openModels=[],label,placeholder,autoFocus,onSubmit,handle,pickedFaces={}}:Props){
   const hasPython=models.some(item=>item.model.entry.endsWith('.py'));
   useEffect(()=>{
     if(workspace&&hasPython)return connectNativeStream('prepare_thumbnail_runtime',new Channel(),()=>{});
@@ -174,29 +219,13 @@ export function RequirementComposer({workspace,id,value,onChange,models,parts=[]
   const [empty,setEmpty]=useState(!value);
   const [position,setPosition]=useState<React.CSSProperties>({});
 
-  const [preview,setPreview]=useState<{path:string;left:number;top:number}|null>(null);
-  useEffect(()=>{
-    if(!preview)return;
-    const dismiss=()=>setPreview(null);
-    window.addEventListener('scroll',dismiss,true);
-    window.addEventListener('resize',dismiss);
-    return ()=>{
-      window.removeEventListener('scroll',dismiss,true);
-      window.removeEventListener('resize',dismiss);
-    };
-  },[preview]);
+  const preview=useChipPreview(workspace);
+  /** Model, part and face chips preview their model or part, like the `@` picker rows. */
   function hoverChip(event:React.MouseEvent){
-    const chip=event.target;
-    if(!workspace||!(chip instanceof HTMLElement)||!isChip(chip)||chip.dataset.state!=='ok'){
-      setPreview(null);
-      return;
-    }
-    const {entry,builder,part}=chip.dataset;
-    if(!entry||!builder)return;
-    const rect=chip.getBoundingClientRect();
-    const left=Math.max(4,Math.min(rect.left,window.innerWidth-100));
-    const top=rect.bottom+100<=window.innerHeight?rect.bottom+4:Math.max(4,rect.top-100);
-    setPreview({path:thumbnailPath(entry,builder,part),left,top});
+    const target=(event.target as HTMLElement|null)?.closest?.('.req-chip');
+    if(!isChip(target)||target.dataset.state!=='ok'){preview.hide();return;}
+    const {entry,builder,part}=target.dataset;
+    if(entry&&builder)preview.show(target,chipThumbnailPath({entry,builder,part}));
   }
 
   const query=mention?.query??'';
@@ -229,13 +258,13 @@ export function RequirementComposer({workspace,id,value,onChange,models,parts=[]
     if(root.lastChild?.nodeName==='BR'){const pad=document.createElement('br');pad.dataset.pad='1';root.append(pad);}
   }
   function fill(root:HTMLElement,text:string){
-    root.replaceChildren(...nodesFor(text,models));padTrailing(root);
+    root.replaceChildren(...nodesFor(text,models,pickedFaces));padTrailing(root);
   }
 
   // The DOM is the source of truth while typing; an outside change (reset, seed) rebuilds it.
   useLayoutEffect(()=>{
     const root=editor.current;if(!root||value===lastValue.current)return;
-    setPreview(null);fill(root,value);lastValue.current=value;setEmpty(!value);
+    preview.hide();fill(root,value);lastValue.current=value;setEmpty(!value);
   },[value]);
   useEffect(()=>{
     const root=editor.current;if(!root)return;
@@ -303,6 +332,38 @@ export function RequirementComposer({workspace,id,value,onChange,models,parts=[]
       const selection=window.getSelection();selection?.removeAllRanges();selection?.addRange(after);
     }
   }
+
+  if(handle)handle.current={
+    insertFaces(faces,range){
+      const root=editor.current;if(!root||!faces.length)return;
+      let at=range&&root.contains(range.commonAncestorContainer)?range.cloneRange():null;
+      if(!at){
+        at=document.createRange();at.selectNodeContents(root);
+        if(root.lastChild&&root.lastChild.nodeName==='BR'&&isPad(root.lastChild))at.setEndBefore(root.lastChild);
+        at.collapse(false);
+      }
+      // A chip never runs into the word before it; the space after gives the caret somewhere to rest.
+      const text=at.startContainer.nodeType===Node.TEXT_NODE?at.startContainer.textContent??'':'';
+      const before=text.slice(0,at.startOffset),after=text.slice(at.startOffset);
+      const nodes:Node[]=before&&!/\s$/.test(before)?[document.createTextNode(' ')]:[];
+      faces.forEach((face,index)=>{
+        nodes.push(makeFaceChip(face));
+        if(index<faces.length-1||!/^\s/.test(after))nodes.push(document.createTextNode(' '));
+      });
+      insertAt(at,nodes);
+      emit();
+    },
+    removeFaces(letters){
+      const root=editor.current;if(!root||!letters.length)return;
+      root.querySelectorAll<HTMLElement>('.req-face-chip').forEach(chip=>{
+        if(!letters.includes(chip.dataset.face??''))return;
+        const next=chip.nextSibling;
+        if(next?.nodeType===Node.TEXT_NODE&&(next.textContent??'').startsWith(' '))next.textContent=(next.textContent??'').slice(1);
+        chip.remove();
+      });
+      emit();
+    },
+  };
 
   function chooseMany(picks:PickItem[]){
     const current=mention;if(!current||!picks.length)return;
@@ -374,7 +435,7 @@ export function RequirementComposer({workspace,id,value,onChange,models,parts=[]
     const text=event.clipboardData.getData('text/plain').replace(/\r\n?/g,'\n');
     const selection=window.getSelection();
     if(!text||!selection?.rangeCount)return;
-    insertAt(selection.getRangeAt(0),nodesFor(text,models));emit();
+    insertAt(selection.getRangeAt(0),nodesFor(text,models,pickedFaces));emit();
   }
   // Copy a selection as tokens, so pasting elsewhere (or back) keeps the chips.
   function onCopy(event:React.ClipboardEvent<HTMLDivElement>){
@@ -396,12 +457,10 @@ export function RequirementComposer({workspace,id,value,onChange,models,parts=[]
         aria-haspopup="listbox" aria-expanded={open} aria-controls={open?listId:undefined} aria-autocomplete="list"
         aria-activedescendant={open&&choices.length&&activeIndex>=0?optionId(activeIndex):undefined}
         contentEditable suppressContentEditableWarning spellCheck data-empty={empty||undefined} data-placeholder={placeholder}
-        onMouseOver={hoverChip} onMouseLeave={()=>setPreview(null)} onKeyDownCapture={()=>setPreview(null)}
+        onMouseOver={hoverChip} onMouseLeave={preview.hide} onKeyDownCapture={preview.hide}
         tabIndex={0} onInput={()=>{emit();detect();}} onKeyDown={onKeyDown} onPaste={onPaste} onCopy={onCopy} onCut={onCut}
         onBlur={()=>{setMention(null);dismissed.current=null;}}/>
-      {preview&&workspace&&!open&&createPortal(<div className="req-chip-preview" aria-hidden="true" style={{left:preview.left,top:preview.top}}>
-        <StlThumbnail key={preview.path} workspace={workspace} path={preview.path} fallback={<Icon name="cube" size={28}/>} loading={<span className="model-opening-spinner"/>}/>
-      </div>,document.body)}
+      {!open&&preview.node}
       {open&&createPortal(<MentionList id={listId} label="Models and parts in this project" choices={choices} activeIndex={activeIndex} optionId={optionId}
         className="req-picker" optionClass="req-option" activeClass="on" onMouseDown={event=>event.preventDefault()}
         style={position} selected={selected} onHover={hover} onChoose={chooseChoice}

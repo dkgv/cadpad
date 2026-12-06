@@ -801,7 +801,7 @@ export class CadViewport {
       if(event.target!==this.viewer.renderer.domElement)return;
       const face=this.pick(event,'face');
       if(face){
-        picker.faces=picker.pick(face,event.shiftKey);
+        picker.faces=picker.pick(face,event.shiftKey||event.metaKey||event.ctrlKey);
         if(this.facePicker===picker){this.drawReferences();this.viewer.update(true);}
       }
       return;

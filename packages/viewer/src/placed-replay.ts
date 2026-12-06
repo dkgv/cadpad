@@ -2,8 +2,10 @@ import * as THREE from 'three';
 import {OrbitControls} from 'three/examples/jsm/controls/OrbitControls.js';
 
 type Vec3=[number,number,number];
-export type PlacedReplaySide={positions:Float32Array;indices:Uint32Array;pose:{rotation:[number,number,number,number];translation:Vec3};color:string};
-export type PlacedReplayScene={sides:PlacedReplaySide[];pointA:Vec3;pointB:Vec3;kind:'overlap'|'clearance'};
+/** `focus`: the part Focus zooms to when there is no contact marker. */
+export type PlacedReplaySide={positions:Float32Array;indices:Uint32Array;pose:{rotation:[number,number,number,number];translation:Vec3};color:string;focus?:boolean};
+/** Without `pointA` there is no contact marker (a placement option, not a measured result). */
+export type PlacedReplayScene={sides:PlacedReplaySide[];pointA?:Vec3;pointB?:Vec3;kind?:'overlap'|'clearance'};
 
 /**
  * Two placed meshes at a requirement's worst position, with where they meet
@@ -21,7 +23,7 @@ export function placedReplayViewport(container:HTMLElement,scene:PlacedReplaySce
   const light=new THREE.DirectionalLight(0xffffff,2.2);light.position.set(1,-2,3);camera.add(light);
   world.add(camera,new THREE.HemisphereLight(0xffffff,0x8a94a6,1.5));
 
-  const bounds=new THREE.Box3();
+  const bounds=new THREE.Box3(),focusBounds=new THREE.Box3();
   const disposables:{dispose():void}[]=[];
   const surfaces:THREE.MeshStandardMaterial[]=[];
   for(const side of scene.sides){
@@ -39,13 +41,18 @@ export function placedReplayViewport(container:HTMLElement,scene:PlacedReplaySce
     group.position.set(...side.pose.translation);
     world.add(group);group.updateMatrixWorld(true);
     bounds.expandByObject(group);
+    if(side.focus)focusBounds.expandByObject(group);
     surfaces.push(material);disposables.push(geometry,material,edges,lines);
   }
   const sphere=bounds.isEmpty()?new THREE.Sphere(new THREE.Vector3(),1):bounds.getBoundingSphere(new THREE.Sphere());
   const radius=Math.max(sphere.radius,0.001);
+  const focusSphere=focusBounds.isEmpty()?null:focusBounds.getBoundingSphere(new THREE.Sphere());
+  const focusTarget=focusSphere?.center;
+  const focusZoom=focusSphere?Math.min(20,Math.max(1,radius/(focusSphere.radius*2.2||radius))):1;
 
   // The contact marker draws over the parts so it stays visible inside an overlap.
-  const a=new THREE.Vector3(...scene.pointA),b=new THREE.Vector3(...scene.pointB);
+  const marked=!!scene.pointA;
+  const a=new THREE.Vector3(...(scene.pointA??sphere.center.toArray())),b=new THREE.Vector3(...(scene.pointB??scene.pointA??sphere.center.toArray()));
   const markerColor=scene.kind==='overlap'?0xe5484d:0xf59e0b;
   const marker=new THREE.Group();marker.renderOrder=10;
   const dot=new THREE.SphereGeometry(1,24,16);
@@ -61,7 +68,7 @@ export function placedReplayViewport(container:HTMLElement,scene:PlacedReplaySce
   const lineMaterial=new THREE.LineDashedMaterial({color:markerColor,depthTest:false,dashSize:1,gapSize:.6});
   const gap=new THREE.Line(lineGeometry,lineMaterial);gap.computeLineDistances();gap.renderOrder=11;
   if(a.distanceTo(b)>1e-9)marker.add(gap);
-  world.add(marker);
+  if(marked)world.add(marker);
   disposables.push(dot,dotMaterial,haloMaterial,lineGeometry,lineMaterial);
 
   const controls=new OrbitControls(camera,renderer.domElement);
@@ -100,7 +107,7 @@ export function placedReplayViewport(container:HTMLElement,scene:PlacedReplaySce
   /** Both parts in view. */
   const fit=()=>aim(sphere.center,1);
   /** Close on the contact, with enough around it to see both parts. */
-  const focus=()=>aim(contact,Math.min(5,Math.max(1.5,radius/Math.max(a.distanceTo(b)*3,radius*.12))));
+  const focus=()=>!marked?aim(focusTarget??sphere.center,focusZoom):aim(contact,Math.min(5,Math.max(1.5,radius/Math.max(a.distanceTo(b)*3,radius*.12))));
   function setXray(on:boolean){
     for(const material of surfaces){material.transparent=on;material.opacity=on?.32:1;material.depthWrite=!on;material.needsUpdate=true;}
     schedule();

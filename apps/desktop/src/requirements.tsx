@@ -4,17 +4,17 @@ import {invoke} from '@tauri-apps/api/core';
 import {Icon} from './ui';
 import {ConfirmDialog} from './confirm-dialog';
 import {indexedModels,loadSourceIndex,modelCaption,useSourceCatalogEpoch} from './source-catalog';
-import {RequirementComposer,type RequirementPart} from './requirement-composer';
-import {mentionedModels} from './requirement-tokens';
-import {RequirementWizard} from './requirement-wizard';
+import {RequirementComposer,type ComposerHandle,type RequirementPart} from './requirement-composer';
+import {faceLabel,faceLetters,mentionedModels,relabelFaces,withFaceIds} from './requirement-tokens';
 import {encodeReferenceImage,type AttachedImage} from './reference-image';
 import './requirements.css';
 import {useRequirementCatalog} from './requirement-catalog';
 import {ChipText,RequirementCard,RunButton,type CardActions} from './requirement-cards';
-import {RequirementReplayPanel,type RequirementReplay} from './requirement-replay';
-import {pairText,readResult,statusRank,statusOf,type RequirementInfo} from './requirement-review';
+import {RequirementReplayPanel,type DraftPreviewReply,type RequirementReplay} from './requirement-replay';
+import {pairText,readResult,reviewHashes,statusRank,statusOf,type RequirementInfo} from './requirement-review';
 import {MAX_REFERENCES,type FacePickCanvas,type RequirementFace} from './session-host';
-import {sameEntity} from '@cadpad/viewer';
+import {referenceLetter,sameEntity} from '@cadpad/viewer';
+import {ChipPreviewWorkspace} from './chip-preview';
 
 export type RequirementModel={model:ModelRef;label:string;detail?:string};
 export type ModelRef={entry:string;builder:string};
@@ -43,6 +43,8 @@ function PendingRequirement({text,agentBusy,editing,onOpenAssistant,onDiscard}:{
   </article>;
 }
 /** What changes when the assistant saves a new draft of a requirement. */
+/** A preview stays open only while the draft it shows is the one under review. */
+const previewKey=(info:RequirementInfo)=>`${info.id}|${info.draft_hashes?.plan??''}|${info.draft_hashes?.manifest??''}`;
 const draftSignature=(info:RequirementInfo)=>`${info.draft_hash??''}|${info.approval??''}|${info.text}`;
 type PendingDraft={id:number;text:string;
   /** An edit of this saved requirement: it shows as pending until its draft changes from `baseline`. */
@@ -73,7 +75,7 @@ export function useProjectModels(workspace?:string,revision?:string):Requirement
  * Lives in the shared sidebar, independent of the focused tab: models without a tab are
  * prepared in the background to run, and replay opens a separate temporary view.
  */
-export function Requirements({project,projectRunnable,models,focusedModel,faceCanvas,modelViews,onCreate,onEdit,onChanged,onAsk,onOpenAssistant,agentBusy=false,busyChats=[],catalog:sharedCatalog}:{
+export function Requirements({project,projectRunnable,models,focusedModel,faceCanvas,faceCanvases=faceCanvas?[faceCanvas]:[],modelViews,onCreate,onEdit,onChanged,onAsk,onOpenAssistant,agentBusy=false,busyChats=[],catalog:sharedCatalog}:{
   /** Workspace that owns the catalog (project root, or a standalone design). */
   project:string;
   /** The project workspace is itself a design that unassigned requirements can run on. */
@@ -81,11 +83,12 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
   models:RequirementModel[];
   focusedModel?:ModelRef|null;
   faceCanvas?:FacePickCanvas;
+  /** Every visible model canvas; one picking session spans them all, so faces of several models go in at once. */
+  faceCanvases?:FacePickCanvas[];
   modelViews:()=>{entry:string;builder:string;workspace:string}[];
   /** `model` is the single target for now (first mention, else the focused model); `mentioned` lists every model the text mentions. */
-  /** `guide` carries the chosen preset's instructions for the assistant. */
   /** Resolves with the chat the assistant drafts it in, so several can be drafted at once. */
-  onCreate:(intent:string,model:ModelRef|null,mentioned:ModelRef[],guide?:string,image?:string,faces?:RequirementFace[])=>Promise<string|undefined|void>|void;
+  onCreate:(intent:string,model:ModelRef|null,mentioned:ModelRef[],image?:string,faces?:RequirementFace[])=>Promise<string|undefined|void>|void;
   onEdit?:(id:string,intent:string,model:ModelRef|null,mentioned:ModelRef[],faces?:RequirementFace[])=>Promise<unknown>|void;
   onChanged:()=>void;
   /** Send a message to the assistant (answers, allowance drafts, rule removal). `mentioned` models are prepared first. */
@@ -109,65 +112,102 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
   /** New requirements the assistant is drafting, each in its own chat. */
   const [pendings,setPendings]=useState<PendingDraft[]>([]);
   const pendingSeq=useRef(0);
-  /** New requirements start guided; free text when the user asks for it. */
-  const [guided,setGuided]=useState(true),[guide,setGuide]=useState<string|undefined>();
   const [image,setImage]=useState<AttachedImage|null>(null);
   const [imageError,setImageError]=useState('');
   const [encodingImage,setEncodingImage]=useState(false);
   const [imageDropDepth,setImageDropDepth]=useState(0);
   const imageRequest=useRef(0);
+  /** Faces picked on the canvas; only those whose chip is still in the text go with the request. */
   const [faces,setFaces]=useState<RequirementFace[]>([]);
-  const faceNumber=useRef(0);
+  const liveFaces=faces.filter(face=>faceLetters(intent).includes(face.letter));
   const [picking,setPicking]=useState(false);
   const [faceError,setFaceError]=useState('');
-  const stopFacePick=useRef<(()=>void)|null>(null);
+  /** The live picking session: faces so far, free letters, and the canvases it runs on (by workspace and revision). */
+  const facePick=useRef<{selected:RequirementFace[];foreign:string[];canvases:Map<string,()=>void>}|null>(null);
+  const composer=useRef<ComposerHandle|null>(null);
+  /** The faces in the text when picking began, to tell which chips to add or take out when it ends. */
+  const pickStart=useRef<RequirementFace[]|null>(null);
   const resumeEditor=useRef<{editor:HTMLElement;range:Range|null}|null>(null);
 
   useLayoutEffect(()=>{
-    if(picking||!resumeEditor.current)return;
-    const {editor,range}=resumeEditor.current;
-    resumeEditor.current=null;
-    if(!editor.isConnected)return;
-    editor.focus();
-    const selection=window.getSelection();
-    if(range&&selection&&editor.contains(range.commonAncestorContainer)){
-      selection.removeAllRanges();selection.addRange(range);
+    if(picking)return;
+    const resume=resumeEditor.current,before=pickStart.current;
+    resumeEditor.current=null;pickStart.current=null;
+    let range:Range|null=null;
+    if(resume?.editor.isConnected){
+      resume.editor.focus();
+      const selection=window.getSelection();
+      if(resume.range&&selection&&resume.editor.contains(resume.range.commonAncestorContainer)){
+        selection.removeAllRanges();selection.addRange(resume.range);range=resume.range;
+      }
     }
+    if(!before)return;
+    // Picked faces become chips where the caret was; faces clicked off lose theirs.
+    const added=faces.filter(face=>!before.includes(face)),removed=before.filter(face=>!faces.includes(face));
+    composer.current?.insertFaces(added.map(face=>({letter:face.letter,part:face.part,label:faceLabel(face.model,face.part),model:face.model})),range);
+    composer.current?.removeFaces(removed.map(face=>face.letter));
   },[picking]);
 
   function finishFacePicking(){
-    stopFacePick.current?.();stopFacePick.current=null;
+    const session=facePick.current;facePick.current=null;
+    for(const stop of session?.canvases.values()??[])stop();
     setPicking(false);
   }
+  const canvasKey=(canvas:FacePickCanvas)=>`${canvas.workspace}@${canvas.revision}`;
+  /** Start picking on canvases the session isn't on yet and leave ones no longer shown; false when none could start. */
+  function syncFaceCanvases(){
+    const session=facePick.current;if(!session)return false;
+    const shown=new Map(faceCanvases.map(canvas=>[canvasKey(canvas),canvas]));
+    for(const [key,stop] of session.canvases)if(!shown.has(key)){stop();session.canvases.delete(key);}
+    for(const [key,canvas] of shown){
+      if(session.canvases.has(key))continue;
+      const stop=canvas.begin(session.selected,(entity,part,keepPicking)=>{
+        if(facePick.current!==session)return session.selected;
+        const nextLetter=()=>{
+          for(let index=0;;index++){
+            const letter=referenceLetter(index);
+            if(!session.foreign.includes(letter)&&!session.selected.some(face=>face.letter===letter))return letter;
+          }
+        };
+        const existing=session.selected.find(face=>face.workspace_id===canvas.workspace&&sameEntity(face,entity));
+        if(existing)session.selected=session.selected.filter(face=>face!==existing);
+        else if(session.selected.length<MAX_REFERENCES)session.selected=[...session.selected,{...entity,workspace_id:canvas.workspace,part,letter:nextLetter(),...(canvas.model?{model:canvas.model}:{})}];
+        setFaces(session.selected);
+        if(!keepPicking)finishFacePicking();
+        return session.selected;
+      });
+      if(stop)session.canvases.set(key,stop);
+    }
+    return session.canvases.size>0;
+  }
   function startFacePicking(){
-    if(!faceCanvas)return;
-    let selected=faces;
-    const stop=faceCanvas.begin(selected,(entity,part,keepPicking)=>{
-      const existing=selected.find(face=>face.workspace_id===faceCanvas.workspace&&sameEntity(face,entity));
-      if(existing)selected=selected.filter(face=>face!==existing);
-      else if(selected.length<MAX_REFERENCES)selected=[...selected,{...entity,workspace_id:faceCanvas.workspace,part,number:++faceNumber.current}];
-      setFaces(selected);
-      if(!keepPicking)finishFacePicking();
-      return selected;
-    });
-    if(!stop){setFaceError('The canvas is still loading. Try again when the model is visible.');return;}
+    if(!faceCanvases.length)return;
+    const start=liveFaces;
+    // Letters already in the text that no picked face owns (an earlier draft's) stay taken.
+    const foreign=faceLetters(intent).filter(letter=>!start.some(face=>face.letter===letter));
+    facePick.current={selected:start,foreign,canvases:new Map()};
+    if(!syncFaceCanvases()){facePick.current=null;setFaceError('The canvas is still loading. Try again when the model is visible.');return;}
     const editor=document.getElementById('test-intent'),selection=window.getSelection();
     if(editor){
       const range=selection?.rangeCount?selection.getRangeAt(0):null;
       resumeEditor.current={editor,range:range&&editor.contains(range.commonAncestorContainer)?range.cloneRange():null};
     }
-    stopFacePick.current=stop;
-    setFaceError('');setPicking(true);
+    pickStart.current=start;
+    setFaces(start);setFaceError('');setPicking(true);
   }
-  useEffect(()=>{
-    return ()=>{stopFacePick.current?.();stopFacePick.current=null;};
+  useEffect(()=>()=>{
+    const session=facePick.current;facePick.current=null;
+    for(const stop of session?.canvases.values()??[])stop();
   },[]);
-  useEffect(()=>{finishFacePicking();},[faceCanvas?.workspace,faceCanvas?.revision]);
+  // Switching tabs or splitting the canvas while picking carries the session to whatever models are shown.
+  const canvasKeys=faceCanvases.map(canvasKey).join('|');
+  useEffect(()=>{if(facePick.current)syncFaceCanvases();},[canvasKeys]);
 
   function closeSetup(){
     finishFacePicking();
     resumeEditor.current=null;
-    setFaces([]);faceNumber.current=0;setFaceError('');
+    pickStart.current=null;
+    setFaces([]);setFaceError('');
     imageRequest.current++;
     setImage(null);
     setImageError('');
@@ -200,7 +240,7 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
     }
   }
 
-  const [prepareOpen,setPrepareOpen]=useState(true),[existingOpen,setExistingOpen]=useState(true);
+  const [existingOpen,setExistingOpen]=useState(true);
   const [draftsOpen,setDraftsOpen]=useState(true);
   const replayRequest=useRef(0);
   useEffect(()=>{setRequirementReplay(null);return()=>{replayRequest.current++;};},[project]);
@@ -238,6 +278,28 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
     const candidates=mentioned.length?mentioned:[focusedModel];
     return latest.current.modelViews().find(view=>candidates.some(model=>sameModel(model,view)))?.workspace??project;
   };
+  /** Open (or move within) the draft preview: a planned state of one check, nothing measured. */
+  const openPreview=async(info:RequirementInfo,primitiveId?:string,state=0)=>{
+    const hashes=reviewHashes(info);
+    if(!hashes)throw new Error('The draft has no compiled checks to preview yet.');
+    const token=++replayRequest.current,sourceProject=latest.current.project;
+    const reply=await invoke<DraftPreviewReply>('requirement_draft_preview',{request:{
+      workspace_id:requirementWorkspace(info),requirement_id:info.id,
+      hashes:{requirement:hashes.requirement,manifest:hashes.manifest,plan:hashes.plan},
+      ...(primitiveId?{primitive_id:primitiveId}:{}),state,
+    }});
+    const replay=reply.replay;
+    if(token!==replayRequest.current||latest.current.project!==sourceProject){
+      if(replay.view?.temporary)void invoke('close_requirement_replay',{workspace:replay.view.workspace}).catch(()=>{});
+      return;
+    }
+    const lines=info.print?.lines??[];
+    const claims=reply.claims.map(claim=>({...claim,label:lines.find(line=>line.claim&&(claim.id===line.claim||claim.id.startsWith(`${line.claim}.`)))?.text??claim.primitive.replaceAll('_',' ')}));
+    const claim=claims.find(item=>item.id===replay.primitive_id);
+    setRequirementReplay({...replay,title:info.name,primitive:claim?.primitive,stateLabel:claim?.states[replay.state_index],
+      pair:{a:reply.pair[0],b:reply.pair[1]},
+      preview:{key:previewKey(info),claims,pick:(id,next)=>openPreview(info,id,next)}});
+  };
   const cardActions:CardActions={
     busy:catalog.busy,agentBusy,run:catalog.run,
     approve:info=>void catalog.approve(info,requirementWorkspace(info)).then(ok=>{if(ok)latest.current.onChanged();}),
@@ -250,7 +312,7 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
     ask:async(prompt,info)=>{if(!onAsk)throw new Error('The assistant is not available here.');await onAsk(prompt,mentionedRefs(info.text));},
     openAssistant:onOpenAssistant,
     editWording:info=>composeRequirement(info),
-    replay:async(info,primitiveId,worst)=>{
+    replay:async(info,primitiveId,worst,passed)=>{
       const token=++replayRequest.current,sourceProject=latest.current.project;
       const replay=await invoke<RequirementReplay>('requirement_replay',{
         workspace:requirementWorkspace(info),
@@ -260,9 +322,17 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
         if(replay.view?.temporary)void invoke('close_requirement_replay',{workspace:replay.view.workspace}).catch(()=>{});
         return;
       }
-      setRequirementReplay({...replay,title:info.name,worst,primitive:readResult(info.last_result)?.primitives.find(item=>item.id===primitiveId)?.primitive,stateLabel:worst.state_label,pairLabel:pairText(worst.pair)});
+      setRequirementReplay({...replay,title:info.name,worst,passed,primitive:readResult(info.last_result)?.primitives.find(item=>item.id===primitiveId)?.primitive,stateLabel:worst.state_label,pairLabel:pairText(worst.pair)});
     },
+    preview:info=>openPreview(info),
   };
+  // A draft preview closes once the draft it shows changes: it would no longer be what you review.
+  useEffect(()=>{
+    const preview=requirementReplay?.preview;
+    if(!preview)return;
+    const info=reqs.find(item=>item.id===requirementReplay!.requirement_id);
+    if(!info||previewKey(info)!==preview.key)setRequirementReplay(null);
+  },[reqs,requirementReplay]);
   // Test-runner view of the approved requirements: what Run all starts and the counts in the header.
   const runnable=reqs.filter(item=>item.approval==='approved'&&statusOf(item)!=='needs_review');
   const liveRun=catalog.run&&['queued','running','cancelling'].includes(catalog.run.state)?catalog.run:null;
@@ -273,7 +343,7 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
   function composeRequirement(info:RequirementInfo){
     const model=mentionedRefs(info.text)[0]??focusedModel??null;
     const fallback=choices.find(choice=>sameModel(choice.model,model))??choices[0];
-    setPrepareOpen(true);setEditing(info.id);setGuided(false);setGuide(undefined);setIntent(info.text);setTarget(fallback?.key??'');setCreating(true);
+    setEditing(info.id);setIntent(info.text);setTarget(fallback?.key??'');setCreating(true);
   }
   /** The focused canvas model is the default target; otherwise the first project model. */
   function preferredChoice(){
@@ -281,30 +351,46 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
   }
   function compose(){
     const fallback=preferredChoice();
-    setPrepareOpen(true);
-    setEditing(null);setGuided(true);setGuide(undefined);setIntent('');setTarget(fallback?.key??'');setCreating(true);
+    setEditing(null);setIntent('');setTarget(fallback?.key??'');setCreating(true);
   }
   const canSubmit=!encodingImage&&!!intent.trim()&&!(editing&&agentBusy)&&intent.length<=4096&&!!pickTarget(intent);
   async function submit(event:React.FormEvent){
     event.preventDefault();
-    if(canSubmit)await prepare(intent.trim(),editing?undefined:guide,image?.data);
+    if(canSubmit)await prepare(intent.trim(),image?.data);
   }
-  async function prepare(text:string,guide?:string,image?:string){
-    const pick=pickTarget(text);
-    if(!text||(editing&&agentBusy)||!pick)return;
+  async function prepare(typed:string,image?:string){
+    const pick=pickTarget(typed);
+    if(!typed||(editing&&agentBusy)||!pick)return;
     const {choice,mentioned}=pick;
+    // The faces go in the order their chips appear, lettered A, B… again, as the chat letters its references.
+    const order=faceLetters(typed).flatMap(letter=>faces.filter(face=>face.letter===letter));
+    const sent=order.map((face,index)=>({...face,letter:referenceLetter(index)}));
+    let text=relabelFaces(typed,new Map(order.map((face,index)=>[face.letter,sent[index].letter])));
+    // The engine names each face now, so the compiler never depends on the assistant for it. A face it can't name stays a plain chip.
+    const resolved=new Map<string,string>();
+    await Promise.all(sent.map(async face=>{
+      try{
+        const found=await invoke<{face:{face:string}}>('find_model_face',{workspace:face.workspace_id,entity:{revision:face.revision,instance_id:face.instance_id,entity_id:face.entity_id},model:face.model??null});
+        if(found?.face?.face)resolved.set(face.letter,found.face.face);
+      }catch{/* unresolved: the assistant is still told to find it */}
+    }));
+    if(resolved.size)text=withFaceIds(text,resolved);
     closeSetup();setError('');
     const id=++pendingSeq.current;
     const edited=editing?reqs.find(item=>item.id===editing):undefined;
     setPendings(list=>[...list.filter(item=>!editing||item.editOf!==editing),{id,text,...(edited?{editOf:edited.id,baseline:draftSignature(edited)}:{})}]);
     try{
-      const chatId=edited?await onEdit?.(edited.id,text,choice.model,mentioned,faces):await onCreate(text,choice.model,mentioned,guide,image,faces);
+      const chatId=edited?await onEdit?.(edited.id,text,choice.model,mentioned,sent):await onCreate(text,choice.model,mentioned,image,sent);
       setPendings(list=>list.map(item=>item.id===id?{...item,chatId:typeof chatId==='string'?chatId:'',started:true}:item));
     }catch(value){setPendings(list=>list.filter(item=>item.id!==id));setError(errorText(value));}
   }
   /** Today's single-model flow: the first mentioned model that is still in the project, else the focused one. */
   function pickTarget(text:string){
-    const mentioned=mentionedModels(text).filter(ref=>models.some(item=>sameModel(item.model,ref))) as ModelRef[];
+    // Models whose faces were picked count as mentioned, so faces from several tabs bring their models along.
+    const faceModels=faceLetters(text).flatMap(letter=>faces.filter(face=>face.letter===letter&&face.model).map(face=>face.model!));
+    const mentioned=[...mentionedModels(text),...faceModels]
+      .filter(ref=>models.some(item=>sameModel(item.model,ref)))
+      .filter((ref,index,list)=>list.findIndex(other=>sameModel(other,ref))===index) as ModelRef[];
     const choice=(mentioned.length?choices.find(item=>sameModel(item.model,mentioned[0])):undefined)??choices.find(item=>item.key===target)??preferredChoice();
     return choice?{choice,mentioned}:null;
   }
@@ -352,15 +438,9 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
   const existing=sortedRequirements.filter(item=>item.approval==='approved'&&!beingEdited.has(item.id));
   const draftCountTotal=pendings.length+drafts.length;
 
-  return <><section className="requirements">
+  return <ChipPreviewWorkspace.Provider value={project}><section className="requirements">
     {!catalog.loaded&&!catalog.error&&<p className="muted test-loading">Loading requirements…</p>}
     <div className="test-sections">
-      <section className="test-section">
-        <header className="test-section-heading"><button type="button" aria-expanded={prepareOpen} aria-controls="test-prepare-body" onClick={()=>setPrepareOpen(open=>!open)}><Icon name="chevron" size={11}/><span className="test-section-title">Preparation</span></button></header>
-        {prepareOpen&&<div id="test-prepare-body" className="test-section-body">
-          <button className="primary-button" disabled={!choices.length} onClick={compose}><Icon name="plus" size={13}/>New requirement…</button>
-        </div>}
-      </section>
       <section className="test-section rq-drafts" aria-labelledby="rq-drafts-title">
         <header className="test-section-heading">
           <button type="button" aria-expanded={draftsOpen} aria-controls="rq-drafts-body" onClick={()=>setDraftsOpen(open=>!open)}>
@@ -368,6 +448,7 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
             <span id="rq-drafts-title" className="test-section-title">Drafts</span>
             <span className="test-section-count">{draftCountTotal}</span>
           </button>
+          <button type="button" className="icon-button rq-run-button rq-new-button" aria-label="New requirement" title={choices.length?'New requirement':'Add a model to the project first'} disabled={!choices.length} onClick={compose}><Icon name="plus" size={14}/></button>
         </header>
         {draftsOpen&&<div id="rq-drafts-body" className="test-section-body">
           {draftCountTotal>0?<div className="requirement-list">
@@ -397,7 +478,7 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
   </section>{creating&&createPortal(<>
     {picking&&<div className="rq-face-pick" role="region" aria-label="Select requirement faces">
       <Icon name="scope" size={16}/>
-      <div><strong>Click a face to attach it and return</strong><span>Shift-click each face to pick several</span></div>
+      <div><strong>Click a face to attach it and return</strong><span>⌘-click each face to pick several, in any open model tab</span></div>
       {!!faces.length&&<span className="rq-face-count" role="status">{faces.length===MAX_REFERENCES?`Limit of ${MAX_REFERENCES} faces reached`:`${faces.length} selected`}</span>}
       <button type="button" autoFocus onClick={finishFacePicking}>Done</button>
     </div>}
@@ -408,32 +489,25 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
         <button type="button" className="icon-button" aria-label="Close requirement setup" onClick={()=>closeSetup()}><Icon name="close" size={15}/></button>
       </header>
       <div className="rq-setup-body">
-        {guided&&!editing
-          ?<RequirementWizard models={models} parts={partSuggestions} workspace={project} openModels={modelViews().map(view=>({entry:view.entry,builder:view.builder}))} focusedModel={focusedModel} busy={false}
-            onPrepare={(text,guide)=>void prepare(text,guide)} onWriteText={(text,kind)=>{setIntent(text);setGuide(kind);setGuided(false);}} onCancel={()=>closeSetup()}/>
-          :<form className="test-composer rq-text-composer" onSubmit={event=>void submit(event)}
-            onDragEnter={event=>void imageDrag(event,'enter')} onDragOver={event=>void imageDrag(event,'over')}
-            onDragLeave={event=>void imageDrag(event,'leave')} onDrop={event=>void imageDrag(event,'drop')}>
-            {image&&<div className="composer-image" aria-label="Attached reference image"><img src={image.preview} alt=""/><span title={image.name}>{image.name}</span><button type="button" className="reference-remove" aria-label="Remove attached image" disabled={encodingImage} onClick={()=>setImage(null)}><Icon name="close" size={11}/></button></div>}
-            {imageError&&<p role="alert" className="error">{imageError}</p>}
-            {encodingImage&&<p role="status">Attaching image…</p>}
-            {!!imageDropDepth&&<div className="assistant-image-drop" aria-hidden="true">Drop image to attach</div>}
-            <RequirementComposer workspace={project} id="test-intent" label="What should the model do?" value={intent} onChange={setIntent} models={models} parts={partSuggestions} openModels={modelViews().map(view=>({entry:view.entry,builder:view.builder}))} autoFocus onSubmit={()=>{if(canSubmit)void submit({preventDefault(){}} as React.FormEvent);}} placeholder="@ a model or part: it should move at least 50 mm."/>
-            <div className="rq-face-attachments">
-              <button type="button" className="rq-pick-faces" disabled={!faceCanvas} title={faceCanvas?undefined:'Open a model in the canvas to pick a face'}
-                onMouseDown={event=>event.preventDefault()} onClick={startFacePicking}><Icon name="scope" size={15}/>Pick face from canvas</button>
-              {!!faces.length&&<ul className="composer-references rq-face-list" aria-label="Selected faces">{faces.map(face=><li key={face.number} className="reference-chip" title={face.part}>
-                <b className="reference-letter">Face {face.number}</b><span className="reference-part">{face.part}</span>
-                <button type="button" className="reference-remove" aria-label={`Remove Face ${face.number} from ${face.part}`} onClick={()=>setFaces(current=>current.filter(item=>item!==face))}><Icon name="close" size={11}/></button>
-              </li>)}</ul>}
-            </div>
-            {faceError&&<p role="status" className="rq-hint">{faceError}</p>}
-            <div className="test-composer-actions">
-              <button className="primary-button" type="submit" disabled={!canSubmit}>{editing?'Update checks':'Prepare requirement'}</button>
-              <button type="button" onClick={()=>closeSetup()}>Cancel</button>
-            </div>
-          </form>}
+        <form className="test-composer rq-text-composer" onSubmit={event=>void submit(event)}
+          onDragEnter={event=>void imageDrag(event,'enter')} onDragOver={event=>void imageDrag(event,'over')}
+          onDragLeave={event=>void imageDrag(event,'leave')} onDrop={event=>void imageDrag(event,'drop')}>
+          {image&&<div className="composer-image" aria-label="Attached reference image"><img src={image.preview} alt=""/><span title={image.name}>{image.name}</span><button type="button" className="reference-remove" aria-label="Remove attached image" disabled={encodingImage} onClick={()=>setImage(null)}><Icon name="close" size={11}/></button></div>}
+          {imageError&&<p role="alert" className="error">{imageError}</p>}
+          {encodingImage&&<p role="status">Attaching image…</p>}
+          {!!imageDropDepth&&<div className="assistant-image-drop" aria-hidden="true">Drop image to attach</div>}
+          <RequirementComposer handle={composer} pickedFaces={Object.fromEntries(liveFaces.map(face=>[face.letter,{part:face.part,model:face.model}]))} workspace={project} id="test-intent" label="What should the model do?" value={intent} onChange={setIntent} models={models} parts={partSuggestions} openModels={modelViews().map(view=>({entry:view.entry,builder:view.builder}))} autoFocus onSubmit={()=>{if(canSubmit)void submit({preventDefault(){}} as React.FormEvent);}} placeholder="@ a model or part: it should move at least 50 mm."/>
+          <div className="rq-face-attachments">
+            <button type="button" className="rq-pick-faces" disabled={!faceCanvases.length} title={faceCanvases.length?undefined:'Open a model in the canvas to pick a face'}
+              onMouseDown={event=>event.preventDefault()} onClick={startFacePicking}><Icon name="scope" size={15}/>Pick face from canvas</button>
+          </div>
+          {faceError&&<p role="status" className="rq-hint">{faceError}</p>}
+          <div className="test-composer-actions">
+            <button className="primary-button" type="submit" disabled={!canSubmit}>{editing?'Update checks':'Prepare requirement'}</button>
+            <button type="button" onClick={()=>closeSetup()}>Cancel</button>
+          </div>
+        </form>
       </div>
     </section>
-  </div></>,document.body)}{pendingDelete&&<ConfirmDialog title="Delete requirement?" message={`“${pendingDelete.name}” and its results will be removed. This can’t be undone.`} confirmLabel={catalog.busy===pendingDelete.id?'Deleting…':'Delete'} busy={catalog.busy===pendingDelete.id} onConfirm={()=>{const info=pendingDelete;void catalog.remove(info).then(()=>setPendingDelete(null));}} onCancel={()=>setPendingDelete(null)}/>}{requirementReplay&&<RequirementReplayPanel replay={requirementReplay} onClose={()=>setRequirementReplay(null)}/>}</>;
+  </div></>,document.body)}{pendingDelete&&<ConfirmDialog title="Delete requirement?" message={`“${pendingDelete.name}” and its results will be removed. This can’t be undone.`} confirmLabel={catalog.busy===pendingDelete.id?'Deleting…':'Delete'} busy={catalog.busy===pendingDelete.id} onConfirm={()=>{const info=pendingDelete;void catalog.remove(info).then(()=>setPendingDelete(null));}} onCancel={()=>setPendingDelete(null)}/>}{requirementReplay&&<RequirementReplayPanel replay={requirementReplay} onClose={()=>setRequirementReplay(null)}/>}</ChipPreviewWorkspace.Provider>;
 }

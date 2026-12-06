@@ -280,8 +280,7 @@ test('new requirement accepts free text and sends the user requirement to the ag
   assert.equal(document.querySelector('.requirements .panel-hint'),null);
   assert.equal(document.querySelector('.test-simulation-limits'),null);
   assert.equal(document.querySelector('#panel-motion .motion-state'),null);
-  await click(button('New requirement…'));
-  await click([...document.querySelectorAll('.rq-kinds button')].find(b=>b.textContent.startsWith('Describe it yourself')));
+  await click(document.querySelector('button[aria-label="New requirement"]'));
   assert.equal(button('Prepare requirement').disabled,true);
   await setValue(document.getElementById('test-intent'),'The cam must lift the follower at least 8 mm without losing contact.');
   await click(button('Prepare requirement'));
@@ -299,41 +298,48 @@ test('new requirement accepts free text and sends the user requirement to the ag
   assert.doesNotMatch(shown,/compile_requirement/);
   assert.equal(harness.calls.some(([name,args])=>name==='requirements'&&args.request?.command?.action==='start_run'),false);
 });
-test('free-text requirements attach numbered canvas faces and preserve the Assistant selection',async()=>{
+test('free-text requirements put lettered canvas faces in the text and preserve the Assistant selection',async()=>{
   const unrelated={revision:'r1',instance_id:'rail',entity_id:'part:0'};
   await act(async()=>harness.select(unrelated));
   await openMotion();await chooseMotionTask('Requirements');
-  await click(button('New requirement…'));
-  await click([...document.querySelectorAll('.rq-kinds button')].find(b=>b.textContent.startsWith('Describe it yourself')));
-  const intent='Face 2 must stay clear of the rail.';
+  await click(document.querySelector('button[aria-label="New requirement"]'));
   const editor=document.getElementById('test-intent');
-  await setValue(editor,intent);
+  await setValue(editor,'The face must stay clear of the rail.');
   editor.focus();
   const selection=window.getSelection();
-  selection.collapse(editor.firstChild,6);
+  selection.collapse(editor.firstChild,8);
   await click(button('Pick face from canvas'));
   assert.equal(active(editor),false);
   const first={revision:'r1',instance_id:'rail',entity_id:'face:0'};
   const second={revision:'r1',instance_id:'carriage',entity_id:'face:2'};
   await act(async()=>{harness.viewport.pickFace(first,true);harness.viewport.pickFace(second,true);});
-  assert.deepEqual(harness.viewport.faceBadges,[{entity:first,label:'1'},{entity:second,label:'2'}]);
+  // Canvas badges carry the same letters as the Assistant's references.
+  assert.deepEqual(harness.viewport.faceBadges,[{entity:first,label:'A'},{entity:second,label:'B'}]);
   await act(async()=>window.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Escape',cancelable:true})));
   assert.equal(harness.viewport.pickFace,null);
-  assert.equal(editor.textContent,intent);
   assert.equal(document.activeElement,editor);
-  assert.equal(selection.anchorOffset,6);
-  await click(document.querySelector('[aria-label="Remove Face 1 from rail"]'));
+  // The faces sit in the text where the caret was, not in a list beside it.
+  const chips=()=>[...editor.querySelectorAll('.req-face-chip')].map(chip=>`${chip.dataset.face}:${chip.dataset.label}`);
+  assert.deepEqual(chips(),['A:rail','B:carriage']);
+  assert.equal(editor.textContent,'The face AFace on rail BFace on carriage must stay clear of the rail.');
+  assert.equal(document.querySelector('.rq-face-list'),null);
+  // Deleting a chip from the text drops its face.
+  await act(async()=>{editor.querySelector('[data-face="A"]').remove();editor.dispatchEvent(new dom.window.Event('input',{bubbles:true}));});
+  selection.selectAllChildren(editor);selection.collapseToEnd();
   await click(button('Pick face from canvas'));
-  assert.deepEqual(harness.viewport.faceBadges,[{entity:second,label:'2'}]);
+  assert.deepEqual(harness.viewport.faceBadges,[{entity:second,label:'B'}]);
   const third={revision:'r1',instance_id:'rail',entity_id:'face:3'};
   await act(async()=>harness.viewport.pickFace(third));
   assert.equal(active(editor),true,'a plain click returns to the editor without Done');
   assert.equal(document.activeElement,editor);
+  assert.deepEqual(chips(),['B:carriage','A:rail']);
   await click(button('Prepare requirement'));
   const request=harness.calls.findLast(([name])=>name==='agent_start')[1];
-  assert.equal(request.display,intent);
+  // Sent in text order and lettered again from A, as the chat letters its references.
+  assert.match(request.display,/^The face\s+@\[carriage\]\(face:A\) must stay clear of the rail\. ?@\[rail\]\(face:B\)/);
   assert.deepEqual(request.references,[{...second,workspace_id:'workspace-1'},{...third,workspace_id:'workspace-1'}]);
-  assert.match(request.prompt,/Face 2 = .*"entity_id":"face:2"/);
+  assert.match(request.prompt,/\nA \(on [^)]*\) = .*"entity_id":"face:2"/);
+  assert.match(request.prompt,/\nB \(on [^)]*\) = .*"entity_id":"face:3"/);
   assert.deepEqual(harness.viewport.selection,unrelated);
 });
 test('new requirement for a standalone file model omits $file from target and mentions',async()=>{
@@ -349,43 +355,13 @@ test('new requirement for a standalone file model omits $file from target and me
   root=createRoot(document.getElementById('root'));
   await act(async()=>{root.render(React.createElement(App));});await flush(30);
   await openMotion();await chooseMotionTask('Requirements');
-  await click(button('New requirement…'));
-  await click([...document.querySelectorAll('.rq-kinds button')].find(b=>b.textContent.startsWith('Describe it yourself')));
+  await click(document.querySelector('button[aria-label="New requirement"]'));
   await setValue(document.getElementById('test-intent'),'@[carriage.stl](cad/carriage.stl#$file) must attach to @[frame](mount.py#frame)');
   await click(button('Prepare requirement'));
   const prompt=harness.calls.findLast(([name])=>name==='agent_start')[1].prompt;
   assert.match(prompt,/Create a requirement for the project model cad\/carriage\.stl from this free-text requirement:/);
   assert.match(prompt,/cad\/carriage\.stl; frame in mount\.py\./);
   assert.doesNotMatch(prompt,/\$file in /);
-});
-test('a guided requirement fills a sentence from part pickers and tells the assistant its kind',async()=>{
-  const original=harness.invoke.bind(harness);
-  harness.invoke=async(command,args)=>{
-    if(command==='project_source_index')return {files:[
-      {path:'cad/carriage.stl',builders:[{id:'$file',label:'carriage.stl',kind:'model_file',available:true,line:1}]},
-      {path:'mount.py',builders:[{id:'frame',label:'frame',kind:'part',available:true,line:1}]},
-    ]};
-    return original(command,args);
-  };
-  await act(async()=>root.unmount());
-  root=createRoot(document.getElementById('root'));
-  await act(async()=>{root.render(React.createElement(App));});await flush(30);
-  await openMotion();await chooseMotionTask('Requirements');
-  await click(button('New requirement…'));
-  await click([...document.querySelectorAll('.rq-kinds button')].find(b=>b.textContent.startsWith('Clearance')));
-  assert.equal(button('Prepare requirement').disabled,true,'blanks must be filled first');
-  const [a,b]=[...document.querySelectorAll('.rq-sentence button[aria-label="Part"]')];
-  const pick=async(trigger,label)=>{
-    await click(trigger);
-    await click([...document.querySelectorAll('[role=option]')].find(option=>option.querySelector('span').textContent===label));
-  };
-  await pick(a,'carriage.stl');
-  await pick(b,'Frame');
-  await setValue(document.querySelector('.rq-sentence input[type=number]'),'2');
-  await click(button('Prepare requirement'));
-  const start=harness.calls.findLast(([name])=>name==='agent_start')[1];
-  assert.equal(start.display,'@[carriage.stl](cad/carriage.stl#$file) keeps at least 2 mm from @[Frame](mount.py#frame).');
-  assert.match(start.prompt,/Kind: clearance\. Check it with min_clearance/);
 });
 test('pending requirement shows its description with chips and live status instead of a generic placeholder',async()=>{
   const original=harness.invoke.bind(harness);
@@ -403,8 +379,7 @@ test('pending requirement shows its description with chips and live status inste
   const drafts=document.querySelector('.rq-drafts');
   assert.equal(drafts.querySelector('.test-section-count').textContent,'0');
   assert.match(drafts.querySelector('#rq-drafts-body').textContent,/No drafts yet/);
-  await click(button('New requirement…'));
-  await click([...document.querySelectorAll('.rq-kinds button')].find(b=>b.textContent.startsWith('Describe it yourself')));
+  await click(document.querySelector('button[aria-label="New requirement"]'));
   await setValue(document.getElementById('test-intent'),'@[carriage.stl](cad/carriage.stl#$file) must attach to @[frame](mount.py#frame)');
   await click(button('Prepare requirement'));await flush();
   assert.equal(document.querySelector('.rq-drafts'),drafts);
@@ -418,6 +393,11 @@ test('pending requirement shows its description with chips and live status inste
   assert.equal(existing.querySelector('.rq-pending'),null);
   const card=drafts.querySelector('.requirement-list > .rq-card.rq-pending');
   assert.ok(card);
+  // Chips in a requirement's text preview their model on hover, as in the composer.
+  await act(async()=>card.querySelector('.req-chip').dispatchEvent(new dom.window.MouseEvent('mouseover',{bubbles:true})));
+  assert.ok(document.querySelector('.req-chip-preview'),'hovering a draft chip opens the thumbnail preview');
+  await act(async()=>card.querySelector('.req-chip').dispatchEvent(new dom.window.MouseEvent('mouseout',{bubbles:true})));
+  assert.equal(document.querySelector('.req-chip-preview'),null);
   assert.match(card.textContent,/Preparing checks…|Waiting for your reply/);
   assert.match(card.querySelector('.rq-pending-text')?.textContent??'',/carriage\.stl must attach to frame/);
   assert.equal(card.querySelectorAll('.rq-pending-text .req-chip').length,2);
@@ -526,8 +506,7 @@ test('creating a requirement opens a new conversation instead of reusing the ope
   root=createRoot(document.getElementById('root'));
   await act(async()=>{root.render(React.createElement(App));});await flush(30);
   await openMotion();await chooseMotionTask('Requirements');
-  await click(button('New requirement…'));
-  await click([...document.querySelectorAll('.rq-kinds button')].find(b=>b.textContent.startsWith('Describe it yourself')));
+  await click(document.querySelector('button[aria-label="New requirement"]'));
   await setValue(document.getElementById('test-intent'),'Keep the door under 90 degrees.');
   await click(button('Prepare requirement'));await flush();
   assert.ok(harness.calls.some(([name,args])=>name==='agent_chat'&&args.action==='new'),'The open chat is not reused');
@@ -2878,12 +2857,17 @@ test('the project requirement editor picks from the focused model tab',async()=>
   const axle=harness.viewports.find(viewport=>viewport.presented?.workspace===model.workspace_id);
   assert.ok(axle);
   await chooseMotionTask('Requirements');
-  await click(button('New requirement…'));
-  await click([...document.querySelectorAll('.rq-kinds button')].find(b=>b.textContent.startsWith('Describe it yourself')));
+  await click(document.querySelector('button[aria-label="New requirement"]'));
   await setValue(document.getElementById('test-intent'),'Face 1 must stay level.');
   await click(button('Pick face from canvas'));
   const face={revision:'axle-r',instance_id:'rail',entity_id:'face:1'};
   await act(async()=>axle.pickFace(face));
+  // Hovering the face chip previews the part it lies on, like model and part chips.
+  const chip=document.querySelector('#test-intent .req-face-chip');
+  assert.equal(chip.dataset.entry,'cad/axle.py');
+  await act(async()=>chip.firstChild.dispatchEvent(new dom.window.MouseEvent('mouseover',{bubbles:true})));
+  assert.ok(document.querySelector('.req-chip-preview'),'hovering a face chip opens the thumbnail preview');
+  await act(async()=>document.getElementById('test-intent').dispatchEvent(new dom.window.MouseEvent('mouseout',{bubbles:true})));
   await click(button('Prepare requirement'));
   const request=harness.calls.findLast(([name])=>name==='agent_start')[1];
   assert.equal(request.modelWorkspace,'view-axle');
@@ -3570,8 +3554,7 @@ test('a free-text requirement sends its dropped image to the focused canvas mode
   await choose('Pin');
   assert.equal(canvasTabs().find(tab=>tab.getAttribute('aria-selected')==='true').textContent,'Pin');
   await click(document.getElementById('tab-tests'));await flush();
-  await click(button('New requirement…'));
-  await click([...document.querySelectorAll('.rq-kinds button')].find(b=>b.textContent.startsWith('Describe it yourself')));
+  await click(document.querySelector('button[aria-label="New requirement"]'));
   const originalCreate=globalThis.createImageBitmap;
   const canvas=dom.window.HTMLCanvasElement.prototype;
   const {getContext,toDataURL}=canvas;

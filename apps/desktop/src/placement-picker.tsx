@@ -1,16 +1,18 @@
 import {useEffect,useRef,useState} from 'react';
+import {createPortal} from 'react-dom';
 import {invoke} from '@tauri-apps/api/core';
 import {formatQuantity} from './requirement-review';
 import {useLengthUnit} from './units';
+import {Icon} from './ui';
 import {
-  appliedSummary,candidateHeadline,choosePlacementOf,collapsedNote,describeMotion,LruCache,placedSummary,placementAskOf,
+  appliedSummary,candidateHeadline,choosePlacementOf,collapsedNote,describeMotion,LruCache,placedSummary,placementAskOf,placementNames,problemSummary,
   type AppliedFix,type ChooseInstanceFix,type ChoosePlacementFix,type PlaceReply,type PlacementCandidate,type PosedPart,
 } from './placement-review';
 
 const errorText=(value:unknown)=>value instanceof Error?value.message:typeof value==='object'&&value&&'message' in value?String((value as {message:unknown}).message):String(value);
 
-/** Rendered edge in device pixels; CSS shows it at half size. */
-const PREVIEW_PIXELS=160;
+/** Rendered edge in device pixels; the card shows it at up to half size on a 2x screen. */
+const PREVIEW_PIXELS=512;
 const CONCURRENCY=2;
 type Picture={size:number;pixels:Uint8Array};
 /** Pictures already drawn, by request (workspace, parts, poses), so a card that mounts again does not render again. */
@@ -76,31 +78,117 @@ export function PlacementPreview({workspace,parts,label}:{workspace:string;parts
   return <canvas ref={canvas} className="rq-place-preview" width={picture.size} height={picture.size} role="img" aria-label={label}/>;
 }
 
-function Card({candidate,index,workspace,busy,onChoose}:{candidate:PlacementCandidate;index:number;workspace:string;busy:boolean;onChoose:(candidate:PlacementCandidate)=>void}){
+const MOVING_COLOR='#3d7be0',FIXED_COLOR='#b9c0cc';
+
+function Card({candidate,index,workspace,busy,onChoose,onView}:{candidate:PlacementCandidate;index:number;workspace:string;busy:boolean;onChoose:(candidate:PlacementCandidate)=>void;onView:()=>void}){
   const length=useLengthUnit();
-  const headline=candidateHeadline(candidate);
   const label=`Option ${index+1}`;
+  const hasParts=!!candidate.parts?.length;
   return <li className={`rq-place-card${candidate.valid?'':' is-invalid'}`} aria-label={label} aria-disabled={!candidate.valid||undefined}>
-    {candidate.parts&&candidate.parts.length>0&&<PlacementPreview workspace={workspace} parts={candidate.parts} label={`${label}: the two models placed this way`}/>}
+    {hasParts&&<button type="button" className="rq-place-shot" onClick={onView} aria-label={`View ${label.toLowerCase()} in 3D`} title="View in 3D">
+      <PlacementPreview workspace={workspace} parts={candidate.parts!} label={`${label}: the two models placed this way`}/>
+      <span className="rq-place-shot-hint"><Icon name="scope" size={12}/>View in 3D</span>
+    </button>}
     <div className="rq-place-body">
-      <ul className="rq-place-facts">{headline.length?headline.map((fact,at)=><li key={at}>{fact}</li>):<li>{label}</li>}</ul>
+      <div className="rq-place-head">
+        <b>{label}</b>
+        {!candidate.valid&&<span className="rq-tag new">Can’t use</span>}
+      </div>
       <p className="rq-place-motion">{describeMotion(candidate.free,length)}</p>
-      <p className="rq-kv">Contact area {formatQuantity({value:candidate.contact_area_mm2,unit:'mm2'},false,length)}</p>
-      {candidate.valid
-        ?<p className="rq-place-valid"><span className="rq-tag resolved">Valid</span></p>
-        :<p className="rq-place-valid"><span className="rq-tag new">Not valid</span> {(candidate.problems??[]).join(' ')||'It does not hold.'}</p>}
+      {!candidate.valid&&<p className="rq-place-why">{problemSummary(candidate.problems)}</p>}
       <div className="rq-actions">
         <button type="button" className="primary-button" disabled={!candidate.valid||busy} title={candidate.valid?undefined:'This placement cannot be chosen'} onClick={()=>onChoose(candidate)}>Choose</button>
       </div>
       <details className="rq-fine"><summary>Details</summary><div className="rq-detail">
-        {candidate.evidence.map((line,at)=><p key={at}>{line}</p>)}
+        <ul className="rq-place-facts">{candidateHeadline(candidate).map((fact,at)=><li key={at}>{fact}</li>)}</ul>
+        <p>Contact area {formatQuantity({value:candidate.contact_area_mm2,unit:'mm2'},false,length)}</p>
         {candidate.penetration_mm>0.0005&&<p>Overlaps by {formatQuantity({value:candidate.penetration_mm,unit:'mm'},false,length)} at the reference position.</p>}
         {candidate.checked&&<p>{candidate.checked}</p>}
-        <p className="muted">{candidate.mates.map(mate=>`${mate.kind} ${mate.moving_feature} to ${mate.fixed_feature}`).join(', ')}</p>
-        <p className="muted">{candidate.candidate_id}</p>
+        {(candidate.problems??[]).map((problem,at)=><p key={at} className="muted">{problem}</p>)}
       </div></details>
     </div>
   </li>;
+}
+
+type MeshReply={parts:{path:string;name:string;moving:boolean;pose:PosedPart['pose'];positions:string;indices:string}[]};
+type Controls={fit():void;focus():void;setXray(on:boolean):void;dispose():void};
+
+/** One option in a real 3D view, with arrows to step through the others and Choose. Its own canvas: nothing enters the model tab. */
+function OptionViewer({fix,at,workspace,busy,onAt,onChoose,onClose}:{fix:ChoosePlacementFix;at:number;workspace:string;busy:boolean;onAt:(index:number)=>void;onChoose:(candidate:PlacementCandidate)=>void;onClose:()=>void}){
+  const length=useLengthUnit();
+  const names=placementNames(fix);
+  const candidate=fix.candidates[at];
+  const canvas=useRef<HTMLDivElement>(null),controls=useRef<Controls|null>(null);
+  const [loading,setLoading]=useState(true),[error,setError]=useState(''),[xray,setXray]=useState(false);
+  const parts=candidate?.parts??[];
+  const key=JSON.stringify([workspace,parts]);
+  useEffect(()=>{
+    if(!canvas.current||!parts.length)return;
+    let active=true;setLoading(true);setError('');
+    void Promise.all([invoke<MeshReply>('placement_meshes',{workspace,parts}),import('@cadpad/viewer/placed-replay')]).then(([reply,{placedReplayViewport,decodeBase64}])=>{
+      if(!active)return;
+      const viewport=placedReplayViewport(canvas.current!,{sides:reply.parts.map(part=>({
+        positions:new Float32Array(decodeBase64(part.positions)),indices:new Uint32Array(decodeBase64(part.indices)),
+        pose:part.pose,color:part.moving?MOVING_COLOR:FIXED_COLOR,focus:part.moving,
+      }))});
+      controls.current=viewport;viewport.focus();viewport.setXray(xray);
+      setLoading(false);
+    }).catch(value=>{if(active){setError(errorText(value));setLoading(false);}});
+    return()=>{active=false;controls.current?.dispose();controls.current=null;};
+  },[key]);
+  useEffect(()=>{controls.current?.setXray(xray);},[xray,loading]);
+  const close=useRef(onClose);close.current=onClose;
+  const step=useRef((delta:number)=>{});step.current=delta=>{const next=at+delta;if(next>=0&&next<fix.candidates.length)onAt(next);};
+  useEffect(()=>{
+    const previous=document.activeElement as HTMLElement|null;
+    const keydown=(event:KeyboardEvent)=>{
+      if(event.key==='Escape'){event.preventDefault();close.current();}
+      else if(event.key==='ArrowLeft'){event.preventDefault();step.current(-1);}
+      else if(event.key==='ArrowRight'){event.preventDefault();step.current(1);}
+    };
+    window.addEventListener('keydown',keydown);
+    return()=>{window.removeEventListener('keydown',keydown);previous?.focus();};
+  },[]);
+  if(!candidate)return null;
+  const titleId='rq-option-title';
+  return createPortal(<div className="rq-replay-backdrop" role="presentation" onMouseDown={event=>{if(event.target===event.currentTarget)onClose();}}>
+    <section className="rq-replay" role="dialog" aria-modal="true" aria-labelledby={titleId}>
+      <header>
+        <div>
+          <span className="eyebrow">Option {at+1} of {fix.candidates.length}</span>
+          <h2 id={titleId}>{names.moving} on {names.fixed}</h2>
+        </div>
+        <button type="button" className="icon-button" onClick={onClose} aria-label="Close" autoFocus><Icon name="close" size={16}/></button>
+      </header>
+      <div className="rq-replay-body">
+        <div className="rq-replay-stage">
+          <div ref={canvas} className="rq-replay-canvas" aria-label={`Option ${at+1} in 3D`}/>
+          {!loading&&!error&&<div className="rq-replay-tools" role="toolbar" aria-label="View">
+            <button type="button" onClick={()=>controls.current?.focus()}><Icon name="scope" size={15}/>{names.moving}</button>
+            <button type="button" onClick={()=>controls.current?.fit()}><Icon name="fit" size={15}/>Everything</button>
+            <button type="button" aria-pressed={xray} onClick={()=>setXray(on=>!on)}><Icon name="eye" size={15}/>X-ray</button>
+          </div>}
+          {loading&&!error&&<p className="rq-replay-status" role="status">Loading the models…</p>}
+          {error&&<p className="rq-replay-error" role="alert">{error}</p>}
+        </div>
+        <aside className="rq-replay-side" aria-label="Option">
+          <div className="rq-option-nav">
+            <button type="button" disabled={at===0} onClick={()=>onAt(at-1)} aria-label="Previous option">‹</button>
+            <span>Option {at+1} of {fix.candidates.length}</span>
+            <button type="button" disabled={at>=fix.candidates.length-1} onClick={()=>onAt(at+1)} aria-label="Next option">›</button>
+          </div>
+          <div className="rq-option-legend">
+            <span><i style={{background:MOVING_COLOR}}/>{names.moving} (being placed)</span>
+            <span><i style={{background:FIXED_COLOR}}/>{names.fixed}</span>
+          </div>
+          <p className="rq-place-motion">{describeMotion(candidate.free,length)}</p>
+          {candidate.valid
+            ?<button type="button" className="primary-button" disabled={busy} onClick={()=>onChoose(candidate)}>Choose option {at+1}</button>
+            :<p className="rq-place-why"><span className="rq-tag new">Can’t use</span> {problemSummary(candidate.problems)}</p>}
+        </aside>
+      </div>
+    </section>
+  </div>,document.body);
 }
 
 /**
@@ -109,27 +197,31 @@ function Card({candidate,index,workspace,busy,onChoose}:{candidate:PlacementCand
  */
 export function PlacementPicker({fix,requirementId,workspace,onPlaced}:{fix:ChoosePlacementFix;requirementId:string;workspace:string;onPlaced?:()=>void}){
   const [busy,setBusy]=useState(false),[error,setError]=useState(''),[done,setDone]=useState('');
+  const [viewing,setViewing]=useState<number|null>(null);
   const mounted=useRef(true);
   useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;};},[]);
   async function choose(candidate:PlacementCandidate){
     setBusy(true);setError('');
     try{
       const reply=await invoke<PlaceReply>('place_model',{workspace,candidateId:candidate.candidate_id,moving:fix.moving,fixed:fix.fixed,ask:placementAskOf(fix)});
-      if(mounted.current)setDone(placedSummary(reply,requirementId));
+      if(mounted.current){setDone(placedSummary(reply,requirementId));setViewing(null);}
       onPlaced?.();
     }catch(value){if(mounted.current)setError(errorText(value));}
     finally{if(mounted.current)setBusy(false);}
   }
   const note=collapsedNote(fix.equivalents_collapsed);
+  const names=placementNames(fix);
+  const usable=fix.candidates.filter(candidate=>candidate.valid).length;
   return <section className="rq-place" aria-label="Choose how the models sit together">
-    <p className="rq-lede">{fix.question}</p>
-    <p className="rq-hint">The options come from the models’ geometry. The choice is yours.</p>
+    <p className="rq-lede">Where does <b>{names.moving}</b> go on <b>{names.fixed}</b>?</p>
+    {fix.candidates.length>0&&<p className="rq-hint">{fix.candidates.length===1?'One way was found':`${fix.candidates.length} ways were found`}{usable<fix.candidates.length?`, ${usable===0?'none':usable} usable`:''}. Blue is {names.moving}. Click a picture to look around in 3D.</p>}
     {fix.candidates.length>0
-      ?<ul className="rq-place-list">{fix.candidates.map((candidate,index)=><Card key={candidate.candidate_id} candidate={candidate} index={index} workspace={workspace} busy={busy||!!done} onChoose={candidate=>void choose(candidate)}/>)}</ul>
+      ?<ul className="rq-place-list">{fix.candidates.map((candidate,index)=><Card key={candidate.candidate_id} candidate={candidate} index={index} workspace={workspace} busy={busy||!!done} onChoose={candidate=>void choose(candidate)} onView={()=>setViewing(index)}/>)}</ul>
       :<p className="rq-hint">No placement was found for these models.</p>}
     {note&&<p className="rq-hint">{note}</p>}
     {done&&<p className="rq-callout blue" role="status"><span>{done}</span></p>}
     {error&&<p role="alert" className="error">{error}</p>}
+    {viewing!==null&&<OptionViewer fix={fix} at={viewing} workspace={workspace} busy={busy||!!done} onAt={setViewing} onChoose={candidate=>void choose(candidate)} onClose={()=>setViewing(null)}/>}
   </section>;
 }
 

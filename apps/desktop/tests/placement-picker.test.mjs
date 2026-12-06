@@ -16,6 +16,8 @@ async function load(){
   b.onResolve({filter:/^@tauri-apps\/api\/core$/},()=>({path:'tauri-stub',namespace:'stub'}));
   b.onLoad({filter:/.*/,namespace:'stub'},()=>({contents:'export const invoke=(...args)=>globalThis.__invoke(...args);export class Channel{};',loader:'js'}));
   b.onLoad({filter:/requirements\.css$/},()=>({contents:'',loader:'js'}));
+  b.onResolve({filter:/^@cadpad\/viewer\/placed-replay$/},()=>({path:'placed-stub',namespace:'placed-stub'}));
+  b.onLoad({filter:/.*/,namespace:'placed-stub'},()=>({contents:'export const decodeBase64=()=>new ArrayBuffer(0);export const placedReplayViewport=(node,scene)=>{globalThis.__scene=scene;return {fit(){},focus(){},setXray(){},dispose(){}};};',loader:'js'}));
   b.onResolve({filter:/^@cadpad\/viewer$/},()=>({path:'viewer-stub',namespace:'viewer-stub'}));
   b.onLoad({filter:/.*/,namespace:'viewer-stub'},()=>({contents:'export class CadViewport{}',loader:'js'}));
  }};
@@ -100,12 +102,15 @@ test('cards show facts, motion, contact area and validity; invalid ones are disa
   await act(async()=>root.render(React.createElement(m.PlacementPicker,{fix:value,requirementId:'req-1',workspace:'ws',onPlaced:()=>placed.push(1)})));
   await act(async()=>{await new Promise(r=>setTimeout(r,20));});
   const text=document.body.textContent;
-  assert.match(text,/How does nut\.stl sit on screw\.stl\?/);
+  assert.match(text,/Where does nut\.stl go on screw\.stl\?/);
+  assert.match(text,/2 ways were found, 1 usable/);
+  assert.doesNotMatch(text,/cand_|inst_/,'internal ids are never shown');
   assert.match(text,/seated against head underside/);
   assert.match(text,/Screws along the thread, 0–13\.2 mm/);
   assert.match(text,/Spins freely/);
   assert.match(text,/Contact area 42\.5 mm²/);
-  assert.match(text,/overlaps the fixed side by 0\.4 mm at 3 mm/);
+  assert.match(text,/Overlaps the other part by 0\.4 mm\./);
+  assert.match(text,/overlaps the fixed side by 0\.4 mm at 3 mm/,'the engine text stays in the details');
   assert.match(text,/11 more options were left out/);
   assert.doesNotMatch(text,/best|recommend|score/i);
   const buttons=[...document.querySelectorAll('button')].filter(b=>b.textContent==='Choose');
@@ -308,5 +313,68 @@ test('a preview is rendered once per request: remounting a card reuses the pictu
   assert.ok(document.querySelector('canvas'),'and drawn immediately');
   await show(other);
   assert.equal(renders,2,'a different pose is a different request');
+ }finally{console.error=error;root.render(null);await cleanup();}
+});
+
+test('short reasons for options that cannot be used; names never show instance ids', async()=>{
+ const {module:m,cleanup}=await load();
+ try{
+  assert.match(m.problemSummary(['cannot_verify: the free motion is too large to check at the justified density: slide (361 positions) x spin (6408 positions) multiply to 2313288 positions, over the limit of 6000.']),/^Can’t be checked: it can move too much/);
+  assert.match(m.problemSummary(['cannot_verify: an open mesh has no inside, so overlap cannot be judged']),/not a closed solid/);
+  assert.equal(m.problemSummary(['overlaps the fixed side by 0.400 mm at 3 mm']),'Overlaps the other part by 0.400 mm.');
+  assert.equal(m.modelName({entry:'parts/a/frame.py',builder:'slab5'}),'slab5 (frame.py)');
+  assert.equal(m.modelName({entry:'parts/a/beam_near.stl',builder:'$file'}),'beam_near.stl');
+  const names=m.placementNames(fix([],{fixed:{kind:'instance',instance:'inst_bfbc1c9f9dd6'}}));
+  assert.deepEqual(names,{moving:'nut.stl',fixed:'the placed part'});
+  assert.equal(m.placementNames(fix([],{fixed:{kind:'instance',instance:'inst_x'},fixed_name:'slab5 (frame.py)'})).fixed,'slab5 (frame.py)');
+ }finally{await cleanup();}
+});
+
+test('the engine message for a placement choice is not repeated above the picker', async()=>{
+ const {module:m,cleanup}=await load();
+ const window=dom();
+ globalThis.__invoke=async()=>({size:8,pixels:btoa(String.fromCharCode(...new Array(8*8*3).fill(0)))});
+ const {createRoot}=await import('react-dom/client');
+ const root=createRoot(document.getElementById('root'));
+ const info={id:'req-1',name:'n',status:'draft',approval:'draft',text:'t',draft_hash:'r1',draft_hashes:null,print:null,rendered:null,approved:null,last_result:null,
+  diagnostics:[{code:'E_NEEDS_PLACEMENT',severity:'error',at:'claims[0]',message:'nut.stl and inst_bfbc1c9f9dd6 are not placed together. The engine found 1 candidate placement(s)',fix:fix([candidate()])}]};
+ const actions={busy:null,agentBusy:false,run:null,approve:()=>{},remove:()=>{},start:()=>{},cancel:()=>{},crossCheck:async()=>({}),ask:()=>{},editWording:()=>{},replay:async()=>{},placementWorkspace:()=>'ws',refresh:()=>{}};
+ const error=console.error;console.error=()=>{};
+ try{
+  await act(async()=>root.render(React.createElement(m.RequirementCard,{info,actions})));
+  const text=document.body.textContent;
+  assert.doesNotMatch(text,/inst_bfbc1c9f9dd6|engine found/);
+  assert.match(text,/Where does nut\.stl go on screw\.stl\?/);
+ }finally{console.error=error;root.render(null);await cleanup();}
+});
+
+test('a picture opens the option in 3D; arrows step through the options and Choose places it', async()=>{
+ const {module:m,cleanup}=await load();
+ const window=dom();const calls=[];
+ globalThis.__invoke=async(command,args)=>{
+  calls.push([command,args]);
+  if(command==='placement_preview')return {size:8,pixels:btoa(String.fromCharCode(...new Array(8*8*3).fill(0)))};
+  if(command==='placement_meshes')return {parts:args.parts.map(p=>({path:p.path,name:p.path,moving:p.moving,pose:p.pose,positions:'',indices:''}))};
+  if(command==='place_model')return {instance:'inst_x',saved:[],chosen_by:'user',requirements:[]};
+  throw new Error('unexpected '+command);
+ };
+ const {createRoot}=await import('react-dom/client');
+ const root=createRoot(document.getElementById('root'));
+ const parts=[{path:'screw.stl',pose,moving:false},{path:'nut.stl',pose,moving:true}];
+ const value=fix([candidate({parts}),candidate({candidate_id:'cand_bbbbbbbbbbbb',parts})]);
+ const error=console.error;console.error=()=>{};
+ try{
+  await act(async()=>root.render(React.createElement(m.PlacementPicker,{fix:value,requirementId:'req-1',workspace:'ws'})));
+  await act(async()=>{document.querySelector('button[aria-label="View option 1 in 3D"]').click();await new Promise(r=>setTimeout(r,20));});
+  const dialog=document.querySelector('[role=dialog]');
+  assert.ok(dialog);
+  assert.match(dialog.textContent,/Option 1 of 2/);
+  assert.match(dialog.textContent,/nut\.stl \(being placed\)/);
+  assert.deepEqual(globalThis.__scene.sides.map(side=>side.focus),[false,true]);
+  await act(async()=>{document.querySelector('button[aria-label="Next option"]').click();await new Promise(r=>setTimeout(r,10));});
+  assert.match(document.querySelector('[role=dialog]').textContent,/Option 2 of 2/);
+  await act(async()=>{[...document.querySelectorAll('[role=dialog] button')].find(b=>b.textContent==='Choose option 2').click();await new Promise(r=>setTimeout(r,10));});
+  assert.equal(calls.find(([c])=>c==='place_model')[1].candidateId,'cand_bbbbbbbbbbbb');
+  assert.equal(document.querySelector('[role=dialog]'),null,'the 3D view closes once placed');
  }finally{console.error=error;root.render(null);await cleanup();}
 });

@@ -2,25 +2,57 @@
  * Requirement prose is a plain string in which a model mention is a token:
  * `@[Label](entry#builder)` or, for a part inside a model, `@[Label](entry#builder/part)`.
  * The label is display only, so renaming it never breaks a stored requirement.
+ * A face picked on the canvas is `@[Part](face:A@entry#builder/part)`: lettered A, B… like the
+ * Assistant's geometry references, and sent with the request in letter order. The part it
+ * was picked on follows the `@`, so a reopened draft still knows it; older text has `face:A` alone.
+ * Once the engine has resolved the face, its id follows the letter: `face:A=plane_3@entry#builder/part`
+ * (escaped like a target), so the compiler can use the face without the assistant's help.
  * Pure and dependency free so tests can load it directly.
  */
 export type ModelTarget={entry:string;builder:string};
 export type TokenTarget=ModelTarget&{part?:string};
 export type TextSegment={kind:'text';text:string};
 export type TokenSegment={kind:'token';label:string;entry:string;builder:string;part?:string;raw:string};
-export type Segment=TextSegment|TokenSegment;
+export type FaceSegment={kind:'face';label:string;letter:string;faceId?:string;target?:TokenTarget;raw:string};
+export type Segment=TextSegment|TokenSegment|FaceSegment;
 
 const TOKEN=/@\[([^\]\n]*)\]\(([^()\n]*)\)/g;
 // Characters that would end a target early are escaped, so any entry path round-trips.
 const escapeTarget=(value:string)=>value.replace(/[%()]/g,char=>'%'+char.charCodeAt(0).toString(16).toUpperCase().padStart(2,'0'));
 const unescapeTarget=(value:string)=>value.replace(/%(25|28|29)/gi,(_,hex:string)=>String.fromCharCode(parseInt(hex,16)));
+// A face id sits between `=` and `@`, so those two are escaped as well.
+const escapeId=(value:string)=>value.replace(/[%()@=]/g,char=>'%'+char.charCodeAt(0).toString(16).toUpperCase().padStart(2,'0'));
+const unescapeId=(value:string)=>value.replace(/%(25|28|29|40|3D)/gi,(_,hex:string)=>String.fromCharCode(parseInt(hex,16)));
 const cleanLabel=(label:string)=>label.replace(/[\[\]\s]+/g,' ').trim();
 
 /** The token text for one mention. */
 export function tokenFor(target:TokenTarget&{label:string}):string{
-  const path=target.part?`${target.builder}/${target.part}`:target.builder;
-  return `@[${cleanLabel(target.label)}](${escapeTarget(target.entry)}#${escapeTarget(path)})`;
+  return `@[${cleanLabel(target.label)}](${targetText(target)})`;
 }
+
+const FACE=/^face:([A-Z]+)(?:=([^@]*))?(?:@(.+))?$/;
+/** A face chip's label: the model file it was picked on, then its part, so a face on the wrong model is visible. */
+export function faceLabel(model:ModelTarget|undefined,part:string):string{
+  if(!model)return part;
+  const file=model.entry.split('/').pop()||model.entry;
+  return part===file?file:`${file} / ${part}`;
+}
+/**
+ * The model and part a face chip's label (see `faceLabel`) names, among `models`: how a saved
+ * requirement's face chips find their part again once the picking session that made them is gone.
+ */
+export function faceTargetOf(label:string,models:ModelTarget[]):{model:ModelTarget;part:string}|undefined{
+  const split=label.indexOf(' / ');
+  const file=split<0?label:label.slice(0,split),part=split<0?label:label.slice(split+3);
+  const matches=models.filter(model=>(model.entry.split('/').pop()||model.entry)===file);
+  // Several builders in one file: the label can't tell them apart, so prefer none to a wrong preview.
+  return matches.length===1&&part?{model:matches[0],part}:undefined;
+}
+/** The token text for one picked face: `label` names its part, `letter` the reference, `target` the part it lies on. */
+export function faceToken(face:{label:string;letter:string;faceId?:string;target?:TokenTarget}):string{
+  return `@[${cleanLabel(face.label)}](face:${face.letter}${face.faceId?'='+escapeId(face.faceId):''}${face.target?'@'+targetText(face.target):''})`;
+}
+const targetText=(target:TokenTarget)=>`${escapeTarget(target.entry)}#${escapeTarget(target.part?`${target.builder}/${target.part}`:target.builder)}`;
 
 function targetOf(body:string):TokenTarget|null{
   const hash=body.indexOf('#');
@@ -36,11 +68,12 @@ function targetOf(body:string):TokenTarget|null{
 export function parseTokens(text:string):Segment[]{
   const segments:Segment[]=[];let last=0;
   for(const match of text.matchAll(TOKEN)){
-    const target=targetOf(match[2]);
-    if(!target)continue;
+    const face=FACE.exec(match[2]),target=face?(face[3]?targetOf(face[3]):null):targetOf(match[2]);
+    // A face whose part doesn't parse is malformed, like any other token.
+    if(face?face[3]!==undefined&&!target:!target)continue;
     const index=match.index??0;
     if(index>last)segments.push({kind:'text',text:text.slice(last,index)});
-    segments.push({kind:'token',label:match[1],...target,raw:match[0]});
+    segments.push(face?{kind:'face',label:match[1],letter:face[1],...(face[2]?{faceId:unescapeId(face[2])}:{}),...(target?{target}:{}),raw:match[0]}:{kind:'token',label:match[1],...target!,raw:match[0]});
     last=index+match[0].length;
   }
   if(last<text.length)segments.push({kind:'text',text:text.slice(last)});
@@ -49,7 +82,24 @@ export function parseTokens(text:string):Segment[]{
 
 /** Inverse of `parseTokens`: tokens are rebuilt from their parts, so label edits are kept. */
 export function serializeTokens(segments:Segment[]):string{
-  return segments.map(segment=>segment.kind==='text'?segment.text:tokenFor(segment)).join('');
+  return segments.map(segment=>segment.kind==='text'?segment.text:segment.kind==='face'?faceToken(segment):tokenFor(segment)).join('');
+}
+
+/** Letters of the faces in `text`, in order of first appearance. */
+export function faceLetters(text:string):string[]{
+  const found:string[]=[];
+  for(const segment of parseTokens(text))if(segment.kind==='face'&&!found.includes(segment.letter))found.push(segment.letter);
+  return found;
+}
+
+/** `text` with each face chip whose letter is in `ids` carrying that engine face id (`face:A=plane_3@…`). */
+export function withFaceIds(text:string,ids:Map<string,string>):string{
+  return serializeTokens(parseTokens(text).map(segment=>segment.kind==='face'&&ids.has(segment.letter)?{...segment,faceId:ids.get(segment.letter)!}:segment));
+}
+
+/** `text` with face letters renamed by `rename` (old letter to new); other letters are kept. */
+export function relabelFaces(text:string,rename:Map<string,string>):string{
+  return serializeTokens(parseTokens(text).map(segment=>segment.kind==='face'&&rename.has(segment.letter)?{...segment,letter:rename.get(segment.letter)!}:segment));
 }
 
 /** Distinct models mentioned in `text`, in order of first mention (parts count as their model). */

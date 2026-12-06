@@ -24,6 +24,8 @@ export type ChoosePlacementFix={
   candidates:PlacementCandidate[];equivalents_collapsed?:number;auto_place?:string|null;
   /** What the claim asked of the placement; placing passes it back so the engine finds the same candidates. */
   intent?:'any'|'end_to_end';faces?:{model:ModelRefWire;face:string}[];
+  /** How the app names the two models (never an instance id). */
+  moving_name?:string;fixed_name?:string;
 };
 /** The `ask` the place_model command needs for a fix's candidates. */
 export const placementAskOf=(fix:ChoosePlacementFix)=>({intent:fix.intent??'any',faces:fix.faces??[]});
@@ -72,6 +74,33 @@ export function describeMotion(free:Freedom[],unit:LengthUnit='mm'):string{
   if(!free.length)return 'Held in place: no free motion.';
   const words=free.map(item=>describeFreedom(item,unit));
   return `${words[0].charAt(0).toUpperCase()}${words[0].slice(1)}${words.slice(1).map(item=>`; ${item}`).join('')}.`;
+}
+
+const fileOf=(path:string)=>path.split('/').pop()||path;
+/** How a model reference reads to the user: `beam_near.stl`, `slab5 (frame.py)`. */
+export function modelName(model:ModelRefWire){
+  if(model.builder==='$file'||model.builder==='model'||!model.builder)return fileOf(model.entry);
+  return `${model.builder} (${fileOf(model.entry)})`;
+}
+/** The two sides of a placement fix by name, falling back to file names; an instance id is never shown. */
+export function placementNames(fix:ChoosePlacementFix):{moving:string;fixed:string}{
+  const moving=fix.moving_name||modelName(fix.moving);
+  const fixed=fix.fixed_name||(fix.fixed.kind==='model'?modelName(fix.fixed.model):'the placed part');
+  return {moving,fixed};
+}
+
+/** Why an option cannot be chosen, in one short sentence. The engine's full text stays in the details. */
+export function problemSummary(problems:string[]|undefined):string{
+  const first=(problems??[])[0]??'';
+  if(!first)return 'It does not hold.';
+  if(/^cannot_verify/.test(first)){
+    if(/free motion is too large|positions over the limit|multiply to/.test(first))return 'Can’t be checked: it can move too much to test every position.';
+    if(/open mesh/.test(first))return 'Can’t be checked: a model is not a closed solid.';
+    return 'Can’t be checked for overlap.';
+  }
+  const overlap=/^overlaps the fixed side by ([\d.]+) mm/.exec(first);
+  if(overlap)return `Overlaps the other part by ${overlap[1]} mm.`;
+  return first.charAt(0).toUpperCase()+first.slice(1)+(/[.!?]$/.test(first)?'':'.');
 }
 
 /** The headline of a candidate: what tells it from the others, never a name. */

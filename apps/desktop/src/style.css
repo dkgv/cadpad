@@ -551,6 +551,7 @@ details.step-summary[open]>.agent-steps{margin-top:6px}
 .part-row.selected{background:var(--selected)}.part-row.selected .part-select{color:var(--selected-text)}
 .part-row:hover{background:var(--hover)}
 .chat-message.user{background:var(--selected);border-color:var(--selected-border);color:var(--text)}
+.chat-message.user{padding:8px 11px}.chat-message.user>p{margin:2px 0}.chat-message.user .message-revert{margin-top:2px;min-height:22px;padding:2px 6px}.chat-message.user .message-revert:first-of-type{margin-left:-6px}
 .composer{border-color:var(--border);background:var(--surface)}.composer textarea,.composer .mention-editor{color:var(--text)}
 .send-prompt:disabled{background:var(--chrome-2);color:var(--muted)}
 .panel-empty,.panel-hint,.test-composer,.requirement{background:var(--surface-2);border-color:var(--line);color:var(--text)}
@@ -679,10 +680,15 @@ textarea,
    as the baseline, which lifted the chip above the text it sits in. Inline keeps
    the chip text on the same baseline as the surrounding requirement text. */
 .req-chip{display:inline;vertical-align:baseline;padding:0 7px;margin:0 1px;border-radius:6px;background:var(--selected);border:1px solid var(--selected-border);color:var(--selected-text);font-weight:550;font-size:11.5px;line-height:inherit;white-space:nowrap;box-decoration-break:clone;-webkit-box-decoration-break:clone;user-select:all;-webkit-user-select:all}
-.req-chip.is-link{cursor:pointer;font-family:inherit;min-height:0}
+/* Embedded model, part, file, folder and face chips are things to hover (preview) or click, not text to select. */
+.req-chip,.req-chip *{cursor:pointer}
+.req-chip.is-link{font-family:inherit;min-height:0}
 .req-chip.is-link:hover{filter:brightness(.96)}
 .req-chip.is-link:focus-visible{outline:2px solid #1684f438;outline-offset:1px}
 .req-chip.unresolved{background:var(--warn-bg);border-color:var(--warn-border);color:var(--warn-text)}
+.req-face-chip{padding-left:2px}
+.req-face-chip .req-face-on{font-weight:450;opacity:.7}
+.req-face-chip .reference-letter{display:inline-flex;height:14px;min-width:14px;margin-right:4px;vertical-align:1px;font-size:9px}
 .mention-thumb .model-opening-spinner,.req-chip-preview .model-opening-spinner{width:12px;height:12px;border-width:1px;opacity:.55;animation-duration:3.6s}
 .req-chip-preview{position:fixed;z-index:1000;pointer-events:none;display:grid;place-items:center;box-sizing:border-box;width:96px;height:96px;padding:6px;color:var(--muted);background:var(--surface);border:1px solid var(--border);border-radius:10px;box-shadow:var(--shadow)}
 .req-chip-preview canvas{width:100%;height:100%}

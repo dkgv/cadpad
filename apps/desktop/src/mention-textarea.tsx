@@ -6,6 +6,7 @@ import {Icon} from './ui';
 import {MentionList,clampIndex,filterMentions,matchesMention,mentionPopupPosition,orderMentions,useMentionSelection,type MentionChoice} from './mention-list';
 import {PART_FORMAT_ORDER,parsePartFile,partFileKey,partFileRank} from './part-files';
 import {StlThumbnail} from './stl-thumbnail';
+import {useChipPreview} from './chip-preview';
 import {matchSlashCommands,slashQuery,type SlashCommand} from './slash-commands';
 
 const byName=new Intl.Collator(undefined,{sensitivity:'base'}).compare;
@@ -199,7 +200,6 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
   const [mention,setMention]=useState<Mention|null>(null);
   const [empty,setEmpty]=useState(!value);
   const [position,setPosition]=useState<React.CSSProperties>({left:0,top:0,width:320,maxHeight:300});
-  const [preview,setPreview]=useState<{path:string;left:number;top:number}|null>(null);
   const [focused,setFocused]=useState(false);
   const [slashDismissed,setSlashDismissed]=useState<string|null>(null);
   const editor=useRef<HTMLDivElement>(null),popup=useRef<HTMLDivElement>(null);
@@ -233,24 +233,11 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
     if(hasPythonThumb)return connectNativeStream('prepare_thumbnail_runtime',new Channel(),()=>{});
   },[workspace,hasPythonThumb]);
 
-  useEffect(()=>{
-    if(!preview)return;
-    const dismiss=()=>setPreview(null);
-    window.addEventListener('scroll',dismiss,true);
-    window.addEventListener('resize',dismiss);
-    return()=>{window.removeEventListener('scroll',dismiss,true);window.removeEventListener('resize',dismiss);};
-  },[preview]);
-
+  const preview=useChipPreview(workspace);
   function hoverChip(event:React.MouseEvent){
-    const chip=event.target;
-    if(!workspace||!(chip instanceof HTMLElement)||!isChip(chip)||!chip.dataset.thumbnail){
-      setPreview(null);
-      return;
-    }
-    const rect=chip.getBoundingClientRect();
-    const left=Math.max(4,Math.min(rect.left,window.innerWidth-100));
-    const top=rect.bottom+100<=window.innerHeight?rect.bottom+4:Math.max(4,rect.top-100);
-    setPreview({path:chip.dataset.thumbnail,left,top});
+    const chip=(event.target as HTMLElement|null)?.closest?.('.req-chip');
+    if(!isChip(chip)||!chip.dataset.thumbnail){preview.hide();return;}
+    preview.show(chip,chip.dataset.thumbnail);
   }
 
   // Files of open tabs (and their folders) come first until the user narrows the
@@ -293,7 +280,7 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
     const command=choice&&commandMatches.find(candidate=>`command:${candidate.id}`===choice.key);
     if(!command||command.disabled)return;
     editor.current?.replaceChildren();
-    lastValue.current='';setEmpty(true);setPreview(null);
+    lastValue.current='';setEmpty(true);preview.hide();
     onValueChange('');
     command.run();
   }
@@ -310,7 +297,7 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
   // The DOM is the source of truth while typing; an outside change (reset, tab switch) rebuilds it.
   useLayoutEffect(()=>{
     const root=editor.current;if(!root||value===lastValue.current)return;
-    setPreview(null);fill(root,value);lastValue.current=value;setEmpty(!value);
+    preview.hide();fill(root,value);lastValue.current=value;setEmpty(!value);
   },[value]);
   useEffect(()=>{
     const root=editor.current;
@@ -489,7 +476,7 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
       aria-autocomplete="list" aria-activedescendant={open&&choices.length&&activeIndex>=0?`${id}-option-${activeIndex}`:slashOpen&&slashIndex>=0?`${id}-option-${slashIndex}`:undefined}
       contentEditable suppressContentEditableWarning spellCheck tabIndex={0}
       data-empty={empty||undefined} data-placeholder={placeholder}
-      onMouseOver={hoverChip} onMouseLeave={()=>setPreview(null)} onKeyDownCapture={()=>setPreview(null)}
+      onMouseOver={hoverChip} onMouseLeave={preview.hide} onKeyDownCapture={preview.hide}
       onInput={()=>{emit();detect();}}
       onKeyDown={handleKeyDown}
       onKeyUp={event=>{if(event.key!=='ArrowDown'&&event.key!=='ArrowUp')detect();}}
@@ -499,9 +486,7 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
       onCut={handleCut}
       onFocus={event=>{setFocused(true);onFocus?.(event);}}
       onBlur={event=>{close();dismissed.current=null;setFocused(false);onBlur?.(event);}}/>
-    {preview&&workspace&&!open&&createPortal(<div className="req-chip-preview" aria-hidden="true" style={{left:preview.left,top:preview.top}}>
-      <StlThumbnail key={preview.path} workspace={workspace} path={preview.path} fallback={<Icon name="cube" size={28}/>} loading={<span className="model-opening-spinner"/>}/>
-    </div>,document.body)}
+    {!open&&preview.node}
     {open&&createPortal(<div ref={popup} id={id} className="mention-picker" role="dialog" aria-label="Project files and folders" style={position} onMouseDown={event=>event.preventDefault()}>
       <div className="mention-picker-heading"><Icon name="search" size={14}/><span>Files and folders</span><small>Type to filter</small></div>
       <MentionList id={`${id}-results`} label="Project files and folders" choices={choices} activeIndex={activeIndex} optionId={index=>`${id}-option-${index}`}
