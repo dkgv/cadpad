@@ -40,9 +40,9 @@ function modelTabTitle(project:Project|undefined,fallback:string,entry?:{builder
   const roots=[...new Set((project?.model.parts||[]).map(part=>part.name.split('/')[0]).filter(Boolean))];
   return roots.length===1?titleCase(roots[0]):fallback;
 }
-const toolTabs:Record<ToolTab,DockTab>={model:{id:'model',title:'Explorer',icon:'folder'},move:{id:'move',title:'Move',icon:'motion'},simulate:{id:'simulate',title:'Physics',icon:'physics'},test:{id:'test',title:'Requirements',icon:'tests'},image:{id:'image',title:'Cadpad Cloud',icon:'image'},assistant:{id:'assistant',title:'Assistant',icon:'chat'}};
+const toolTabs:Record<ToolTab,DockTab>={model:{id:'model',title:'Explorer',icon:'folder'},test:{id:'test',title:'Requirements',icon:'tests'},image:{id:'image',title:'Cadpad Cloud',icon:'image'},assistant:{id:'assistant',title:'Assistant',icon:'chat'}};
 const toolIds=Object.keys(toolTabs) as ToolTab[];
-const leftTools=new Set<ToolTab>(['model','move','simulate','test','image']);
+const leftTools=new Set<ToolTab>(['model','test','image']);
 function isProjectHome(project:Project){
   return !project.model_parent&&(!!project.model_entry||
     (!project.model.parts.length&&(project.external_tracking||project.saved_revision!=null)&&!project.display_error&&project.activity.at(-1)?.state!=='failed'));
@@ -508,20 +508,8 @@ export function Workbench(){
     document.addEventListener('cadpad-chat-tabs-change',chatsChanged);
     return()=>{document.removeEventListener('pointerdown',remember,true);document.removeEventListener('focusin',remember,true);document.removeEventListener('cadpad-chat-tabs-change',chatsChanged);};
   },[]);
-  useEffect(()=>{
-    if(!layout)return;
-    const tabs=groups(layout.left).flatMap(group=>group.tabs);
-    if(tabs.includes('move')&&!tabs.includes('simulate'))update(current=>({...current,left:group(['move','simulate']),expanded:current.expanded.filter(id=>id!=='simulate')}));
-  },[layout]);
   function toggleSection(tool:ToolTab){update(current=>({...current,expanded:current.expanded.includes(tool)?current.expanded.filter(id=>id!==tool):[...current.expanded,tool]}));}
   function showTool(tool:ToolTab,toggle=false){
-    if(tool==='move'||tool==='simulate'){
-      update(current=>{
-        const shown=groups(current.left).some(pane=>pane.tabs.includes('move'));
-        if(toggle&&shown)return {...current,left:group(),expanded:current.expanded.filter(id=>id!=='move'&&id!=='simulate')};
-        return {...current,left:group(['move','simulate']),expanded:[...current.expanded.filter(id=>!leftTools.has(id)),tool]};
-      });return;
-    }
     update(current=>{
     const home: 'left'|'right'=tool==='assistant'?'right':'left';
     const remembered=current.locations[tool]==='left'||current.locations[tool]==='right'?current.locations[tool] as 'left'|'right':home;

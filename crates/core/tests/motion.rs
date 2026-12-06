@@ -111,7 +111,7 @@ async fn authoritative_pose_cas_clamping_exact_queries_exports_and_design_reopen
     };
     let stale = json!({"workspace_id":ws,"revision":revision,"expected_pose_version":0,"joint_id":"slide","coordinate":0.03,"unit":"m"});
     assert_eq!(
-        core.dispatch(&context, "set_joint_coordinate", stale)
+        crate::motion_calls::motion_call(&core, &(&context).actor, "set_joint_coordinate", stale)
             .await
             .unwrap_err()
             .code(),
@@ -772,13 +772,9 @@ async fn slider_and_hinge_traverse_declared_metre_and_radian_limits_without_rebu
     assert_eq!(after["activity"], before["activity"]);
     assert_eq!(after["model"]["parts"], before["model"]["parts"]);
     assert_eq!(
-        core.dispatch(
-            &ToolContext {
+        crate::motion_calls::motion_call(&core, &(&ToolContext {
                 actor: "user".into()
-            },
-            "set_joint_coordinate",
-            json!({"workspace_id":ws,"revision":revision,"expected_pose_version":version,"joint_id":"slide","coordinate":0.05,"unit":"mm"})
-        )
+            }).actor, "set_joint_coordinate", json!({"workspace_id":ws,"revision":revision,"expected_pose_version":version,"joint_id":"slide","coordinate":0.05,"unit":"mm"}))
         .await
         .unwrap_err()
         .code(),

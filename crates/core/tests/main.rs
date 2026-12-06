@@ -17,6 +17,8 @@ mod pendulum;
 #[cfg(target_os = "macos")]
 #[path = "../examples/support/physics.rs"]
 mod physics;
+#[path = "support/motion_calls.rs"]
+mod motion_calls;
 #[path = "support/published_fixture.rs"]
 mod published_fixture;
 #[path = "support/requirement_tools.rs"]

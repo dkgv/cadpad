@@ -197,7 +197,7 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
     let mut inspectors = Vec::new();
     for (id, label, shortcut) in [
         ("model", "Explorer", "CmdOrCtrl+Alt+1"),
-        ("motion", "Motion Panel", "CmdOrCtrl+Alt+2"),
+        ("motion", "Requirements Panel", "CmdOrCtrl+Alt+2"),
         ("assistant", "Assistant", "CmdOrCtrl+Alt+3"),
     ] {
         inspectors.push((

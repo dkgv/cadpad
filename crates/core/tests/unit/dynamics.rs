@@ -1,4 +1,4 @@
-use crate::{Core, tools::ToolContext};
+use crate::Core;
 use serde_json::{Value, json};
 
 fn start() -> Value {
@@ -12,19 +12,19 @@ async fn control(
     version: u64,
     command: Value,
 ) -> crate::Result<Value> {
-    let result=core.dispatch(
-        &ToolContext {
-            actor: "external:dynamics".into(),
-        },
-        "control_simulation",
+    let args = serde_json::from_value(
         json!({"workspace_id":ws,"revision":rev,"expected_pose_version":version,"command":command}),
     )
-    .await;
+    .map_err(|error| crate::Error::domain("INVALID_REQUEST", error.to_string()))?;
+    let result = core
+        .control_simulation("external:dynamics", args)
+        .await
+        .map(|snapshot| json!(snapshot));
     let value = match &result {
         Ok(value) => value.clone(),
         Err(error) => crate::error_value(error),
     };
-    let schema = crate::tools::definition("control_simulation")
+    let schema = crate::tools::definition("get_motion")
         .unwrap()
         .output_schema
         .as_ref()

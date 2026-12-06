@@ -558,7 +558,7 @@ impl Core {
         if !args["poses"].is_null() {
             return Err(Error::domain(
                 "INVALID_REQUEST",
-                "Poses are owned by the motion module; use set_joint_coordinate",
+                "Poses are owned by the motion module; pass pose_version from get_motion instead",
             ));
         }
         if args["pose_version"]

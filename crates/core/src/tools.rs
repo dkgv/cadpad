@@ -535,18 +535,6 @@ fn build_definitions() -> Vec<ToolSpec> {
             "get_motion",
             "Get authoritative revision/pose version, joint coordinates (m/rad) and instance poses (mm, xyzw). Manipulation does not rebuild geometry. Collision metadata states whether swept blocking is enabled, its approximate proxy accuracy, clearance and ignored pairs.",
         ),
-        spec::<crate::motion::SetCoordinate>(
-            "set_joint_coordinate",
-            "Set a manipulation joint coordinate with expected revision and pose version. Clamp to explicit limits and evaluate downstream poses without rebuilding CAD. Requires m for a slider/path or rad for a hinge; returns the authoritative snapshot. When configured, swept conservative proxy checks block at the first impact with backoff unless check_collision is false for interactive preview (endpoint solve only; a later call with check_collision true commits from the last validated pose). Results identify limiting pairs; numerical/unsupported queries reject the target. Dynamics is separate.",
-        ),
-        spec::<crate::playback::Control>(
-            "control_playback",
-            "List/start_recording/finish_recording/cancel_recording/select/leave/delete revision-bound motion recordings. Uses explicit workspace, current revision and expected pose version. Records every accepted simulation tick or manipulation target, with mm poses, joint coordinates and monotonic seconds. Completed recordings persist locally and travel with native project Save/Open; design geometry stays unchanged. Imported current-design recordings rebind only after the first explicit rebuild verifies source inputs, exact geometry/publication fingerprints and sample compatibility. Changed designs retain stale archived recordings. Up to 3600 frames/32768 body-frames per recording, 8 MiB each, 16 recordings/64 MiB per workspace; capacity truncation is explicit. Select an existing frame for exact pose-tagged inspection/export; live manipulation/simulation is frozen until leave restores its prior pose. Another revision's recording cannot be applied. List returns metadata; select also returns bounded frame times. Finish recording before switching modes.",
-        ),
-        spec::<crate::dynamics::Control>(
-            "control_simulation",
-            "Start/advance/motor/loads/stop fixed-step f64 Simulate mode at an explicit revision and expected pose version. Start requires explicit fixed/dynamic bodies, mass in kg or density in kg/m³, friction, restitution and gravity in m/s², plus BRep-verified collision proxies. Fixed/prismatic/revolute trees and closing hinge, coincident-point, fixed-distance and aligned-axis constraints are supported. Revolute and prismatic gear couplings are enforced as workless coordinate constraints, including parallel-axis inertia for offset hinges and optional backlash tooth contact. Prescribed paths are integrated along arc length using tangent mass and frame inertia; on-track contact impulses from the Rapier tick project onto the path speed. get_motion reports simulation_unavailable_reason when a mechanism cannot be simulated. Hinge limits must stay within −π..π. Closure residuals measure actual physical poses and never certify a geometric swept path. Passive joints cannot be motor targets. Advance takes 1..120 ticks at 1/120 s; returns adjacent authoritative frames for rendering. Motors use force-based bounded springs in N or N m and m/rad targets. Stop restores the pre-simulation manipulation pose. Simulated contacts and proxy inertias are approximate; exact pose-tagged CAD queries/exports remain available. The loads command atomically replaces all persistent world-space body loads: force_n (N) acts at the center of mass and torque_nm (N m) is an independent couple. Only dynamic bodies accept loads; each component must be finite and at most 1e9 in absolute value. Empty loads clears all external loads. Loads persist across ticks without accumulating on repeated replacement, and stop clears the simulation. Simulation never rewrites design geometry.",
-        ),
         requirement_spec::<crate::requirements::tool::ProjectArgs>(
             "list_requirements",
             "List the project's requirements: each one's id, status, print (the checks in plain English), diagnostics, last result and active run, plus the catalog fingerprint that save_requirement_draft needs. Read-only; runs nothing. Requirements imported with Save/Open show their stored results as history until run again.",
@@ -638,9 +626,7 @@ fn build_definitions() -> Vec<ToolSpec> {
             | "cancel_job" | "set_parameter" | "define_mechanism" | "undo" | "transform_mesh" => {
                 Some(result_schema::<crate::Job>())
             }
-            "get_motion" | "control_simulation" => Some(result_schema::<crate::motion::Snapshot>()),
-            "set_joint_coordinate" => Some(result_schema::<crate::motion::CoordinateResult>()),
-            "control_playback" => Some(result_schema::<crate::playback::Reply>()),
+            "get_motion" => Some(result_schema::<crate::motion::Snapshot>()),
             name if crate::requirements::tool::TOOL_NAMES.contains(&name) => {
                 Some(result_schema::<crate::requirements::tool::Reply>())
             }
@@ -1358,18 +1344,6 @@ impl Core {
                 Ok(json!(
                     self.get_motion(&args.workspace_id, &args.revision).await?
                 ))
-            }
-            "set_joint_coordinate" => {
-                let args: crate::motion::SetCoordinate = parse(arguments)?;
-                Ok(json!(self.set_coordinate(&context.actor, args).await?))
-            }
-            "control_playback" => {
-                let args: crate::playback::Control = parse(arguments)?;
-                Ok(json!(self.control_playback(&context.actor, args).await?))
-            }
-            "control_simulation" => {
-                let args: crate::dynamics::Control = parse(arguments)?;
-                Ok(json!(self.control_simulation(&context.actor, args).await?))
             }
             // No approve tool exists here: approval is user-only
             // (`Core::approve_requirement`, a desktop command).

@@ -75,7 +75,7 @@ fn context() -> ToolContext {
     }
 }
 async fn target(core: &Core, ws: &str, revision: &str, version: u64, coordinate: f64) -> Value {
-    core.dispatch(&context(),"set_joint_coordinate",json!({"workspace_id":ws,"revision":revision,"expected_pose_version":version,"joint_id":"slide","coordinate":coordinate,"unit":"m"})).await.unwrap()
+    crate::motion_calls::motion_call(&core, &(&context()).actor, "set_joint_coordinate", json!({"workspace_id":ws,"revision":revision,"expected_pose_version":version,"joint_id":"slide","coordinate":coordinate,"unit":"m"})).await.unwrap()
 }
 #[tokio::test]
 async fn real_channel_preserves_opening_and_blocks_the_swept_stop_with_exact_settled_clearance() {
@@ -206,7 +206,7 @@ async fn concurrent_collision_targets_cannot_overwrite_each_other_and_stale_chec
         let ws = ws.clone();
         let revision = revision.clone();
         async move {
-            core.dispatch(&context(),"set_joint_coordinate",json!({"workspace_id":ws,"revision":revision,"expected_pose_version":0,"joint_id":"slide","coordinate":coordinate,"unit":"m"})).await
+            crate::motion_calls::motion_call(&core, &(&context()).actor, "set_joint_coordinate", json!({"workspace_id":ws,"revision":revision,"expected_pose_version":0,"joint_id":"slide","coordinate":coordinate,"unit":"m"})).await
         }
     };
     let (a, b) = tokio::join!(call(0.08), call(-0.08));
@@ -230,7 +230,7 @@ async fn native_hinge_blocks_an_intermediate_arc_and_exact_check_distinguishes_p
     let temp = tempfile::tempdir().unwrap();
     let core = Core::open(temp.path().into(), config()).await.unwrap();
     let (ws, revision) = model(&core, source, definition).await;
-    let moved=core.dispatch(&context(),"set_joint_coordinate",json!({"workspace_id":ws,"revision":revision,"expected_pose_version":0,"joint_id":"hinge","coordinate":std::f64::consts::TAU,"unit":"rad"})).await.unwrap();
+    let moved=crate::motion_calls::motion_call(&core, &(&context()).actor, "set_joint_coordinate", json!({"workspace_id":ws,"revision":revision,"expected_pose_version":0,"joint_id":"hinge","coordinate":std::f64::consts::TAU,"unit":"rad"})).await.unwrap();
     assert_eq!(moved["collision"]["blocked"], true);
     let coordinate = moved["applied"].as_f64().unwrap();
     assert!(coordinate > 1.3 && coordinate < 1.6);

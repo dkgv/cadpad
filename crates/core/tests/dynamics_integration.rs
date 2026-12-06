@@ -72,19 +72,15 @@ async fn control(
     version: u64,
     command: Value,
 ) -> cadpad_core::Result<Value> {
-    let result=core.dispatch(
-        &ToolContext {
+    let result=crate::motion_calls::motion_call(&core, &(&ToolContext {
             actor: "external:dynamics".into(),
-        },
-        "control_simulation",
-        json!({"workspace_id":ws,"revision":rev,"expected_pose_version":version,"command":command}),
-    )
+        }).actor, "control_simulation", json!({"workspace_id":ws,"revision":rev,"expected_pose_version":version,"command":command}))
     .await;
     let value = match &result {
         Ok(value) => value.clone(),
         Err(error) => cadpad_core::error_value(error),
     };
-    let schema = cadpad_core::tools::definition("control_simulation")
+    let schema = cadpad_core::tools::definition("get_motion")
         .unwrap()
         .output_schema
         .as_ref()
@@ -118,7 +114,7 @@ async fn simulated_native_pose_is_shared_exportable_and_does_not_edit_the_design
             .code(),
         "POSE_CONFLICT"
     );
-    assert_eq!(core.dispatch(&ToolContext{actor:"user".into()},"set_joint_coordinate",json!({"workspace_id":ws,"revision":rev,"expected_pose_version":1,"joint_id":"carriage_slide","coordinate":0.03,"unit":"m"})).await.unwrap_err().code(),"MODE_CONFLICT");
+    assert_eq!(crate::motion_calls::motion_call(&core, &(&ToolContext{actor:"user".into()}).actor, "set_joint_coordinate", json!({"workspace_id":ws,"revision":rev,"expected_pose_version":1,"joint_id":"carriage_slide","coordinate":0.03,"unit":"m"})).await.unwrap_err().code(),"MODE_CONFLICT");
     control(&core,&ws,&rev,1,json!({"action":"motor","target":{"joint_id":"carriage_slide","target":0.04,"unit":"m","stiffness":100,"damping":10,"max_force":2}})).await.unwrap();
     let snapshot = control(&core, &ws, &rev, 2, json!({"action":"advance","steps":120}))
         .await

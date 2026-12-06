@@ -10,7 +10,7 @@ export type FacePickCanvas={
   begin:(faces:RequirementFace[],pick:(entity:Entity,part:string,keepPicking:boolean)=>RequirementFace[])=>void|(()=>void);
 };
 export type SelectionContext={workspace:string;revision:string;entities:AttachedEntity[];omitted:Set<string>;parts?:Project['model']['parts'];modelLabel?:string;capture:()=>string|null;toggleOmitted:(entity:Entity)=>void;clear:()=>void;faceCanvas?:FacePickCanvas};
-export type ToolTab='model'|'move'|'simulate'|'test'|'image'|'assistant';
+export type ToolTab='model'|'test'|'image'|'assistant';
 export type SessionHost={
   workspaceId:string;modelEntry?:{entry:string;builder:string};onOpenModel?:(entry:string,builder:string,sourceReload?:Promise<void>)=>Promise<void>;
   /** Focused canvas session — owns menus, save, motion panels, and dialogs. */

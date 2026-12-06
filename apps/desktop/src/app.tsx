@@ -4,7 +4,6 @@ import {encodeReferenceImage,MAX_ATTACHED_IMAGE,type AttachedImage} from './refe
 import type {ModelOpenFrame} from './model-open-timing';
 import {watchProjectFiles,reconnectProjectFiles} from './project-files';
 import {connectNativeStream,messageChannel} from './native-stream';
-import {JointWizard} from './joint-wizard';
 import {createPortal} from 'react-dom';
 import type {SessionHost,ToolTab} from './session-host';
 import {MAX_REFERENCES,type FacePickCanvas,type RequirementFace} from './session-host';
@@ -13,18 +12,14 @@ import { invoke, Channel } from '@tauri-apps/api/core';
 import { CadViewport, diffSurfaces, type ReviewDiff, sceneEntity, sameEntity, referenceLetter, recordedFrameAt, type Inspection, type Entity, type SceneModel, type SelectionMode, type Scope, type MotionSnapshot } from '@cadpad/viewer';
 import './style.css';
 import {Icon,humanLabel,errorSummary,ModelOpening,PropertySummary,type IconName} from './ui';
-import {ExternalLoads} from './loads';
-import {PhysicsSettings} from './physics-settings';
 import {Requirements,useProjectModels} from './requirements';
 import {ChipText,QuestionFlow} from './requirement-cards';
 import {useRequirementCatalog} from './requirement-catalog';
 import {placementAffected,placementNotice,type PlacementsScan} from './placement-review';
 import {questionsOf} from './requirement-review';
 import {mentionedModels} from './requirement-tokens';
-import {JointControl} from './joint-control';
 import {PanelResizeHandle,usePanelSizes} from './panel-resize';
 import {AssistantChatDock,chatTabIds,type ChatOrigin,type ChatSummary} from './assistant-chats';
-import {MotionParts} from './motion-parts';
 import {BuildDiagnostics} from './build-diagnostics';
 import {ProjectEntry,type EntrySelection} from './project-entry';
 import {ModelHistory} from './model-history';
@@ -74,7 +69,6 @@ const ConversationScroll=React.forwardRef<HTMLDivElement,React.PropsWithChildren
 
 type Parameter = {value:number;unit:string;minimum:number|null;maximum:number|null;description:string};
 type Recording = {id:string;name:string;revision:string;source_mode:string;frame_count:number;duration_s:number;capacity_reached:boolean};
-type PlaybackReply={snapshot:MotionSnapshot;recordings:Recording[];frame_times_s:number[]|null};
 export type Project = { project_directory?:string|null; unsaved_changes?:boolean;model_parent?:string;model_source_dirty?:boolean;model_entry?:{entry:string;builder:string}|null; import_candidates?:string[]; display_generation?:string;display_error?:{code:string;message:string}|null;external_tracking:boolean; recordings:Recording[]; workspace_id:string; revision:string; files?:string[]; assets?:Record<string,string>; entry_point?:string; model:SceneModel; parameters:Record<string,Parameter>;activity:Job[]; name:string|null; saved_revision:string|null; dirty:boolean;motion:MotionSnapshot };
 /** Model views create private adapter revisions without editing the user's project. */
 export function hasUnsavedChanges(project:Project){
@@ -125,7 +119,6 @@ type CloudVersion={member?:string;model?:string|null;format:string;entry_point:s
 type CloudGeneration=CloudVersion&{job_id:string;alternates?:CloudVersion[]};
 type ViewStatus={workspace:string;revision:string;generation?:string;phase:'loading'|'ready'|'missing'|'failed';message?:string};
 type CameraAction=ViewCubeDirection|'fit';
-type InterferenceResult={revision:string;pose_version:number;exact:{pairs:{instances:[string,string];distance_mm:number;intersection_volume_mm3:number;interfering:boolean}[]}|null};
 /** This chat's changes overlap later edits, so they cannot be undone on their own. */
 class RevertConflict extends Error{}
 const message = (error: unknown) => error instanceof Error ? error.message : typeof error === 'object' ? JSON.stringify(error,null,2) : String(error);
@@ -134,8 +127,6 @@ const errorCode=(error:unknown)=>{
   try{const data=JSON.parse(message(error));return typeof data?.code==='string'?data.code:typeof data?.error?.code==='string'?data.error.code:'';}catch{return '';}
 };
 const motionTools=[
-  {id:'move',title:'Simulation',button:'tab-motion',icon:'motion'},
-  {id:'simulate',title:'Physics',button:'tab-physics',icon:'physics'},
   {id:'test',title:'Requirements',button:'tab-tests',icon:'tests'},
 ] as const;
 type MotionTask=typeof motionTools[number]['id'];
@@ -224,19 +215,20 @@ export function App({host}:{host?:SessionHost}={}) {
   function setPanel(target:'model'|'motion'|'assistant'){
     setFocusedTool(target);
     if(hostRef.current){hostRef.current.showTool(target==='motion'?motionTask:target);if(target==='assistant')requestAnimationFrame(()=>document.getElementById('model-prompt')?.focus());return;}
-    if(target==='model'){setModelOpen(true);setMotionOpen(false);setManipulating(false);setSimulationRunning(false);setPlaybackRunning(false);}
+    if(target==='model'){setModelOpen(true);setMotionOpen(false);}
     else if(target==='motion'){setMotionOpen(true);setModelOpen(false);}
     else {setAssistantOpen(true);requestAnimationFrame(()=>document.getElementById('model-prompt')?.focus());}
   }
-  const [motionTask,setMotionTask]=useState<MotionTask>('move');
+  const [motionTask,setMotionTask]=useState<MotionTask>('test');
   const toolPanelOpen=useRef(motionOpen);toolPanelOpen.current=motionOpen;
+  // Mount Requirements on first open; it stays mounted afterwards so closing keeps drafts.
+  const requirementsMounted=useRef(false);if(motionOpen)requirementsMounted.current=true;
   function openMotionTool(task:MotionTask,toggle=false){
     if(hostRef.current){hostRef.current.showTool(task,toggle);setMotionTask(task);setFocusedTool('motion');return;}
-    if(motionTask!==task){setSimulationRunning(false);setPlaybackRunning(false);setManipulating(false);}
     const opening=!(toggle&&motionOpen&&motionTask===task);
     setMotionTask(task);setMotionOpen(opening);if(opening)setModelOpen(false);setFocusedTool('motion');
   }
-  useEffect(()=>{if(!host)return;setModelOpen(host.visibleTools.includes('model'));setAssistantOpen(host.visibleTools.includes('assistant'));setMotionOpen(host.visibleTools.some(tool=>['move','simulate','test'].includes(tool)));},[host?.visibleTools.join(',')]);
+  useEffect(()=>{if(!host)return;setModelOpen(host.visibleTools.includes('model'));setAssistantOpen(host.visibleTools.includes('assistant'));setMotionOpen(host.visibleTools.includes('test'));},[host?.visibleTools.join(',')]);
   useEffect(()=>{
     if(!host?.active||!project)return;
     const onSelect=(event:Event)=>{
@@ -269,22 +261,8 @@ export function App({host}:{host?:SessionHost}={}) {
   const settingsDialog=useRef<HTMLDialogElement>(null);
   const [dimensions,setDimensions] = useState(false), [scope,setScope] = useState<Scope>('selected');
   const [seeThrough,setSeeThrough] = useState(false);
-  const [motion,setMotion]=useState<MotionSnapshot|null>(null),[manipulating,setManipulating]=useState(false);
-  const [interferenceResult,setInterferenceResult]=useState<InterferenceResult|null>(null),[checkingInterference,setCheckingInterference]=useState(false);
-  const [playbackBusy,setPlaybackBusy]=useState(false),[playbackRunning,setPlaybackRunning]=useState(false);
-  const playbackPending=useRef(false),timeline=useRef<{id:string;times:number[]}|null>(null),playbackClock=useRef({started:0,offset:0});
-  const [simulationRunning,setSimulationRunning]=useState(false),[simulationBusy,setSimulationBusy]=useState(false);
-  const [simulationDensity,setSimulationDensity]=useState(1000),[simulationFriction,setSimulationFriction]=useState(0.5),[simulationRestitution,setSimulationRestitution]=useState(0);
-  const [simulationGravity,setSimulationGravity]=useState<[number,number,number]>([0,0,-9.81]),[simulationDynamic,setSimulationDynamic]=useState<Record<string,boolean>>({});
-  const [motorForce,setMotorForce]=useState(10),[motorStiffness,setMotorStiffness]=useState(100),[motorDamping,setMotorDamping]=useState(10);
-  const currentMotion=useRef<MotionSnapshot|null>(null),sendingMotion=useRef(false),targetFrame=useRef<number|null>(null);
-  const pendingTargets=useRef(new Map<string,{workspace_id:string;revision:string;joint_id:string;coordinate:number;unit:string;check_collision:boolean}>());
-  const settleTimers=useRef(new Map<string,number>());
-  const interactiveThrottle=useRef<number|null>(null);
-  const draftCoordinates=useRef(new Map<string,number>());
-  const draftUiFrame=useRef<number|null>(null);
-  const motionUiFrame=useRef<number|null>(null);
-  const [,bumpDraft]=useState(0);
+  const [motion,setMotion]=useState<MotionSnapshot|null>(null);
+  const currentMotion=useRef<MotionSnapshot|null>(null);
   const [busy,setBusy] = useState(false);
   const mutationBusy=useRef(false);
   const liveJob=useRef<Job|null>(null);
@@ -898,124 +876,10 @@ export function App({host}:{host?:SessionHost}={}) {
     const project=currentProject.current,old=currentMotion.current;
     if(!project||activeWorkspace.current!==snapshot.workspace_id||project.workspace_id!==snapshot.workspace_id||project.revision!==snapshot.revision)return;
     if(old?.workspace_id===snapshot.workspace_id&&old.revision===snapshot.revision&&old.pose_version>snapshot.pose_version)return;
-    let clearedDraft=false;for(const joint of snapshot.joints){const draft=draftCoordinates.current.get(joint.id);if(draft!==undefined&&Math.abs(draft-joint.coordinate)<1e-12){draftCoordinates.current.delete(joint.id);clearedDraft=true;}}
-    if(clearedDraft){
-      if(draftUiFrame.current!==null){cancelAnimationFrame(draftUiFrame.current);draftUiFrame.current=null;}
-      bumpDraft(value=>value+1);
-    }
-    currentMotion.current=snapshot;viewer.current?.setMotion(snapshot);
-    // During live drag, keep WebGL immediate and coalesce inspector React work off the pointer path.
-    const dragging=[...pendingTargets.current.values()].some(target=>!target.check_collision);
-    if(dragging){
-      if(motionUiFrame.current===null)motionUiFrame.current=requestAnimationFrame(()=>{motionUiFrame.current=null;if(currentMotion.current)setMotion(currentMotion.current);});
-    }else{
-      if(motionUiFrame.current!==null){cancelAnimationFrame(motionUiFrame.current);motionUiFrame.current=null;}
-      setMotion(snapshot);
-    }
-    if(snapshot.actor==='local-user'){const pending=[...pendingTargets.current.values()].at(-1);if(pending&&pending.workspace_id===snapshot.workspace_id&&pending.revision===snapshot.revision)viewer.current?.previewCoordinate(pending.joint_id,pending.coordinate);}
-  }
-  async function checkInterference(){
-    const current=currentProject.current,snapshot=currentMotion.current;if(!current||!snapshot)return;
-    const parts=current.model.parts.filter(part=>!hidden.has(part.instance_id));const pairs:[string,string][]=[];
-    for(let i=0;i<parts.length;i++)for(let j=i+1;j<parts.length;j++)if(!selection||[parts[i].instance_id,parts[j].instance_id].includes(selection.instance_id))pairs.push([parts[i].instance_id,parts[j].instance_id]);
-    if(!pairs.length||pairs.length>64){setNotice('Select a part and show fewer parts to check up to 64 pairs.');return;}
-    setCheckingInterference(true);setError('');
-    try{const result=await invoke<InterferenceResult>('interference',{request:{workspace_id:current.workspace_id,revision:current.revision,pose_version:snapshot.pose_version,pairs,exact:true}});if(activeWorkspace.current===current.workspace_id&&currentMotion.current?.revision===result.revision&&currentMotion.current.pose_version===result.pose_version)setInterferenceResult(result);}
-    catch(error){if(activeWorkspace.current===current.workspace_id)setError(message(error));}finally{setCheckingInterference(false);}
+    currentMotion.current=snapshot;viewer.current?.setMotion(snapshot);setMotion(snapshot);
   }
   async function refreshMotion(){const current=currentProject.current;if(current)receiveMotion(await invoke<MotionSnapshot>('motion',{workspace:current.workspace_id,revision:current.revision}));}
-  async function simulationAction(command:unknown,expected?:MotionSnapshot){
-    const current=expected??currentMotion.current;if(!current||sendingMotion.current||current.workspace_id!==activeWorkspace.current)return;
-    sendingMotion.current=true;setSimulationBusy(true);
-    try{receiveMotion(await invoke<MotionSnapshot>('simulation',{request:{workspace_id:current.workspace_id,revision:current.revision,expected_pose_version:current.pose_version,command}}));}
-    catch(error){setSimulationRunning(false);if(activeWorkspace.current===current.workspace_id){setError(message(error));await refreshMotion();}}
-    finally{sendingMotion.current=false;setSimulationBusy(false);scheduleTarget();}
-  }
-  async function startSimulation(){
-    const current=currentProject.current,snapshot=currentMotion.current;if(!current||!snapshot)return;
-    const children=new Set(snapshot.joints.map(joint=>joint.child));
-    const bodies=Object.fromEntries(current.model.parts.map(part=>[part.instance_id,(simulationDynamic[part.instance_id]??children.has(part.instance_id))?{type:'dynamic',mass:{type:'density',density_kg_m3:simulationDensity},friction:simulationFriction,restitution:simulationRestitution}:{type:'fixed',friction:simulationFriction,restitution:simulationRestitution}]));
-    pendingTargets.current.clear();await simulationAction({action:'start',definition:{gravity_m_s2:simulationGravity,bodies}});
-    if(activeWorkspace.current===current.workspace_id&&currentMotion.current?.revision===snapshot.revision&&currentMotion.current?.mode==='simulate'&&!currentMotion.current.playback)setSimulationRunning(true);
-  }
-  useEffect(()=>{if(!simulationRunning||motion?.mode!=='simulate'||motion.playback)return;const timer=setInterval(()=>{if(!sendingMotion.current&&!pendingTargets.current.size)void simulationAction({action:'advance',steps:2});},1000/60);return()=>clearInterval(timer);},[simulationRunning,motion?.mode,motion?.workspace_id,motion?.revision,motion?.playback?.recording_id]);
-  async function playbackAction(command:{action:string;[key:string]:unknown}){
-    const workspace=activeWorkspace.current;if(!workspace||playbackPending.current)return;
-    playbackPending.current=true;setPlaybackBusy(true);setSimulationRunning(false);pendingTargets.current.clear();
-    if(command.action!=='select')setPlaybackRunning(false);
-    try{
-      while(sendingMotion.current){await new Promise(resolve=>setTimeout(resolve,10));if(activeWorkspace.current!==workspace)return;}
-      const current=currentMotion.current;if(!current||current.workspace_id!==workspace)return;
-      sendingMotion.current=true;
-      try{
-        const result=await invoke<PlaybackReply>('playback',{request:{workspace_id:workspace,revision:current.revision,expected_pose_version:current.pose_version,command}});
-        if(activeWorkspace.current!==workspace)return;
-        receiveMotion(result.snapshot);
-        if(result.frame_times_s&&result.snapshot.playback)timeline.current={id:result.snapshot.playback.recording_id,times:result.frame_times_s};
-        if(command.action==='finish_recording'||command.action==='delete'){
-          const next=await invoke<Project>('project',{workspace});
-          if(activeWorkspace.current===workspace&&currentProject.current?.revision===next.revision){currentProject.current=next;setProject(next);}
-        }
-      }finally{sendingMotion.current=false;}
-    }catch(error){setPlaybackRunning(false);if(activeWorkspace.current===workspace){setError(message(error));await refreshMotion();}}
-    finally{playbackPending.current=false;setPlaybackBusy(false);scheduleTarget();}
-  }
-  function queueJoint(joint:string,coordinate:number,unit:string,check_collision=true){
-    const current=currentProject.current;if(!current||currentMotion.current?.playback)return;
-    draftCoordinates.current.set(joint,coordinate);
-    if(check_collision){
-      if(draftUiFrame.current!==null){cancelAnimationFrame(draftUiFrame.current);draftUiFrame.current=null;}
-      bumpDraft(value=>value+1);
-    }else if(draftUiFrame.current===null){
-      draftUiFrame.current=requestAnimationFrame(()=>{draftUiFrame.current=null;bumpDraft(value=>value+1);});
-    }
-    pendingTargets.current.set(joint,{workspace_id:current.workspace_id,revision:current.revision,joint_id:joint,coordinate,unit,check_collision});
-    const timers=settleTimers.current;
-    if(!check_collision){
-      if(timers.has(joint))window.clearTimeout(timers.get(joint));
-      timers.set(joint,window.setTimeout(()=>{timers.delete(joint);queueJoint(joint,draftCoordinates.current.get(joint)??coordinate,unit,true);},120));
-      const live=currentMotion.current;
-      // Open-tree local previews already move the part; throttle authoritative writes so IPC/React do not hitch the pointer.
-      if(live&&!live.constraints&&live.mode!=='simulate'&&!live.collision){
-        if(interactiveThrottle.current===null)interactiveThrottle.current=window.setTimeout(()=>{interactiveThrottle.current=null;scheduleTarget();},32);
-        return;
-      }
-    }else{
-      if(timers.has(joint)){window.clearTimeout(timers.get(joint));timers.delete(joint);}
-      if(interactiveThrottle.current!==null){window.clearTimeout(interactiveThrottle.current);interactiveThrottle.current=null;}
-    }
-    scheduleTarget();
-  }
-  function scheduleTarget(){
-    if(sendingMotion.current||targetFrame.current!==null||!pendingTargets.current.size)return;
-    targetFrame.current=requestAnimationFrame(()=>{targetFrame.current=null;void sendTarget().catch(error=>setError(message(error)));});
-  }
-  async function sendTarget(){
-    if(sendingMotion.current||!pendingTargets.current.size)return;
-    sendingMotion.current=true;
-    // Prefer interactive previews so the viewport stays ahead of collision commits.
-    const interactive=[...pendingTargets.current.entries()].find(([,target])=>!target.check_collision);
-    const [key,target]=interactive??pendingTargets.current.entries().next().value!;pendingTargets.current.delete(key);
-    try{
-      const current=currentMotion.current;
-      if(!current||current.workspace_id!==target.workspace_id||current.revision!==target.revision||activeWorkspace.current!==target.workspace_id)return;
-      const joint=current.joints.find(entry=>entry.id===target.joint_id);
-      if(joint?.coordinate===target.coordinate&&(!target.check_collision||!current.collision||current.collision_checked))return;
-      if(current.playback)return;
-      if(current.mode==='simulate'){
-        receiveMotion(await invoke<MotionSnapshot>('simulation',{request:{workspace_id:current.workspace_id,revision:current.revision,expected_pose_version:current.pose_version,command:{action:'motor',target:{joint_id:target.joint_id,target:target.coordinate,unit:target.unit,stiffness:motorStiffness,damping:motorDamping,max_force:motorForce}}}}));return;
-      }
-      try{const result=await invoke<{snapshot:MotionSnapshot;collision?:{blocked:boolean;instances:[string,string]};applied?:number}> ('joint_coordinate',{request:{workspace_id:target.workspace_id,revision:target.revision,joint_id:target.joint_id,coordinate:target.coordinate,unit:target.unit,check_collision:target.check_collision,expected_pose_version:current.pose_version}});if(typeof result.applied==='number'){draftCoordinates.current.set(target.joint_id,result.applied);bumpDraft(value=>value+1);}receiveMotion(result.snapshot);if(result.collision?.blocked&&activeWorkspace.current===target.workspace_id)setNotice(`Motion stopped between ${result.collision.instances.join(' and ')} using conservative proxies.`);}
-      catch(error){
-        const text=message(error);
-        const soft=!target.check_collision&&/INFEASIBLE_MECHANISM|SINGULAR_MECHANISM|CONSTRAINT_PATH_LIMIT/.test(text);
-        // Interactive previews may skip singular/infeasible jumps; keep the last good pose and continue.
-        if(soft){const live=currentMotion.current?.joints.find(entry=>entry.id===target.joint_id)?.coordinate;if(live!==undefined){draftCoordinates.current.set(target.joint_id,live);bumpDraft(value=>value+1);}}
-        else{pendingTargets.current.clear();draftCoordinates.current.clear();if(activeWorkspace.current===target.workspace_id){setError(text);await refreshMotion();}}
-      }
-    }finally{sendingMotion.current=false;scheduleTarget();}
-  }
-  function adopt(next:Project) { if(!sessionAlive.current)return; if(!next||typeof next.workspace_id!=='string'||typeof next.revision!=='string'||!Array.isArray(next.model?.parts)||!Array.isArray(next.activity)||!next.parameters||typeof next.parameters!=='object')throw new Error('The workspace reply is invalid. Open another project or rebuild this workspace; existing projects are unchanged.'); if(hostRef.current&&next.workspace_id!==hostRef.current.workspaceId)return; const switching=currentProject.current?.workspace_id!==next.workspace_id;const rebuilding=currentProject.current?.revision!==next.revision;activeWorkspace.current=next.workspace_id;currentProject.current=next;setProject(next);hostRef.current?.onProject(next);if(switching||rebuilding){for(const timer of settleTimers.current.values())window.clearTimeout(timer);settleTimers.current.clear();if(interactiveThrottle.current!==null){window.clearTimeout(interactiveThrottle.current);interactiveThrottle.current=null;}if(draftUiFrame.current!==null){cancelAnimationFrame(draftUiFrame.current);draftUiFrame.current=null;}if(motionUiFrame.current!==null){cancelAnimationFrame(motionUiFrame.current);motionUiFrame.current=null;}pendingTargets.current.clear();draftCoordinates.current.clear();currentMotion.current=null;setManipulating(false);setSimulationRunning(false);setSimulationDynamic({});setPlaybackRunning(false);timeline.current=null;}receiveMotion(next.motion);if(switching)setJob(next.activity.find(job=>['queued','running'].includes(job.state))||next.activity.at(-1)||null); }
+  function adopt(next:Project) { if(!sessionAlive.current)return; if(!next||typeof next.workspace_id!=='string'||typeof next.revision!=='string'||!Array.isArray(next.model?.parts)||!Array.isArray(next.activity)||!next.parameters||typeof next.parameters!=='object')throw new Error('The workspace reply is invalid. Open another project or rebuild this workspace; existing projects are unchanged.'); if(hostRef.current&&next.workspace_id!==hostRef.current.workspaceId)return; const switching=currentProject.current?.workspace_id!==next.workspace_id;const rebuilding=currentProject.current?.revision!==next.revision;activeWorkspace.current=next.workspace_id;currentProject.current=next;setProject(next);hostRef.current?.onProject(next);if(switching||rebuilding)currentMotion.current=null;receiveMotion(next.motion);if(switching)setJob(next.activity.find(job=>['queued','running'].includes(job.state))||next.activity.at(-1)||null); }
   useEffect(()=>{invoke<{workspace_id:string;name:string;running:number;model_parent?:string}[]>('workspaces').then(setWorkspaces).catch(e=>setError(message(e)));},[project?.workspace_id,project?.name,job?.state]);
   useEffect(()=>{
     if(project)updateThumbnailRevision(project.workspace_id,project.revision);
@@ -1023,7 +887,7 @@ export function App({host}:{host?:SessionHost}={}) {
   async function switchWorkspace(workspace:string){
     if(hostRef.current){hostRef.current.onOpenWorkspace(workspace);return;}
     // Invalidate callbacks from the previous tab before awaiting IPC.
-    activeWorkspace.current=workspace;setSimulationRunning(false);setPlaybackRunning(false);setJob(null);setSelection(null);setExternal(null);setError('');
+    activeWorkspace.current=workspace;setJob(null);setSelection(null);setExternal(null);setError('');
     try{
       const next=await invoke<Project>('switch_project',{workspace});
       if(activeWorkspace.current!==workspace)return;
@@ -1259,13 +1123,7 @@ export function App({host}:{host?:SessionHost}={}) {
     return()=>{active=false;};
   },[]);
   useEffect(()=>()=>{
-    if(targetFrame.current!==null)cancelAnimationFrame(targetFrame.current);
-    if(draftUiFrame.current!==null)cancelAnimationFrame(draftUiFrame.current);
-    if(motionUiFrame.current!==null)cancelAnimationFrame(motionUiFrame.current);
-    if(interactiveThrottle.current!==null)window.clearTimeout(interactiveThrottle.current);
     if(makeoverTimer.current!==null)window.clearTimeout(makeoverTimer.current);
-    for(const timer of settleTimers.current.values())window.clearTimeout(timer);
-    pendingTargets.current.clear();
   },[]);
   useEffect(() => {
     if (!container.current) return;
@@ -1355,8 +1213,6 @@ export function App({host}:{host?:SessionHost}={}) {
   useEffect(()=>{viewer.current?.setSelectionMode(selectionMode);},[selectionMode,viewportAttempt]);
   useEffect(()=>{viewer.current?.setFillSelection(fillSelection);},[fillSelection,viewportAttempt]);
   useEffect(()=>{viewer.current?.setAdvancedTools(advancedView);},[advancedView,viewportAttempt]);
-  useEffect(()=>{setInterferenceResult(null);},[motion?.revision,motion?.pose_version]);
-  useEffect(()=>{viewer.current?.setManipulation(manipulating&&motion?.mode==='manipulate'&&!motion.playback,(joint,coordinate,unit,commit)=>{const current=currentProject.current;if(current&&viewer.current?.hasScene(current.workspace_id,current.revision))queueJoint(joint,coordinate,unit,commit);});},[manipulating,motion?.mode,motion?.playback?.recording_id,project?.workspace_id,project?.revision,viewportAttempt]);
   useEffect(() => {
     setProperties(null);setInspectStatus('');
     if (!selection || !project) return;
@@ -1439,7 +1295,6 @@ export function App({host}:{host?:SessionHost}={}) {
   const agentWorking=!!agentTurn&&['running','cancelling'].includes(agentTurn.state);
   const working = busy || agentSending || agentWorking || !!job && ['queued','running'].includes(job.state);
   const modelPickerBusy=host?(busy&&!externalReloadTask.current)||agentSending||agentWorking:working;
-  const simulationUnavailable=motion?.simulation_unavailable_reason||(motion&&motion.simulation_unavailable_reason===undefined&&(motion.constraints||motion.joints.some(joint=>joint.kind==='path'))?'Simulation for this mechanism is not available yet':null);
   const [importCandidates,setImportCandidates]=useState<string[]>([]);
   const [importChoice,setImportChoice]=useState('');
   const importPrompted=useRef(new Set<string>());
@@ -1924,7 +1779,7 @@ export function App({host}:{host?:SessionHost}={}) {
     </header>);
   const activityRail=(      <nav className="activity-rail" aria-label="Workspace panels">
         <button id="tab-model" {...railEvents('model','Explorer')} aria-label="Toggle Explorer panel" data-sidebar-tooltip="Explorer" aria-controls="panel-model" aria-expanded={host?host.visibleTools.includes('model'):modelOpen} onClick={()=>{if(host)host.showTool('model',true);else if(modelOpen)setModelOpen(false);else setPanel('model');}}><Icon name="folder" size={21}/></button>
-        {motionTools.filter(tool=>tool.id!=='simulate').map(tool=><button key={tool.id} id={tool.button} {...railEvents(tool.id,tool.title)} aria-label={`Toggle ${tool.title} panel`} data-sidebar-tooltip={tool.title} aria-controls={host?`panel-${tool.id}`:"panel-motion"} aria-expanded={host?host.visibleTools.includes(tool.id):motionOpen&&motionTask===tool.id} onClick={()=>openMotionTool(tool.id,true)}><Icon name={tool.icon} size={21}/></button>)}
+        {motionTools.map(tool=><button key={tool.id} id={tool.button} {...railEvents(tool.id,tool.title)} aria-label={`Toggle ${tool.title} panel`} data-sidebar-tooltip={tool.title} aria-controls={host?`panel-${tool.id}`:"panel-motion"} aria-expanded={host?host.visibleTools.includes(tool.id):motionOpen&&motionTask===tool.id} onClick={()=>openMotionTool(tool.id,true)}><Icon name={tool.icon} size={21}/></button>)}
         {host&&<button id="tab-image" {...railEvents('image','Cadpad Cloud')} aria-label="Toggle Cadpad Cloud panel" data-sidebar-tooltip="Cadpad Cloud" aria-controls="panel-image" aria-expanded={host.visibleTools.includes('image')} onClick={()=>host.showTool('image',true)}><Icon name="image" size={21}/></button>}
         {cloudSettings?.configured&&<AccountBadge account={cloudAccount} onSettings={()=>setProviderOpen(true)} onSignOut={()=>void signOutCloud()}/>}
 
@@ -2020,24 +1875,9 @@ export function App({host}:{host?:SessionHost}={}) {
           </aside>);
   const motionPanel=(task:MotionTask)=>(            <aside className="motion-sidebar inspector-page" id={host?`panel-${task}`:"panel-motion"} aria-label={motionTools.find(tool=>tool.id===task)!.title} hidden={!host&&!motionOpen}>
               {!host&&<PanelResizeHandle panel="motion" value={panelSizes.motion} onChange={value=>resizePanel('motion',value)}/>}
-              {!host&&<header className="dock-heading"><strong>{motionTools.find(tool=>tool.id===task)!.title}</strong>{task!=='test'&&<span className="motion-state" role="status">{motion?.playback?'Replay · live motion paused':motion?.mode==='simulate'?(simulationRunning?'Physics running':'Physics paused'):manipulating?'Drag mode':'Gravity off'}{motion?.recording?' · recording':''}</span>}<button className="icon-button" aria-label="Close motion panel" onClick={()=>{setMotionOpen(false);requestAnimationFrame(()=>document.getElementById(motionTools.find(tool=>tool.id===task)!.button)?.focus());}}><Icon name="close" size={16}/></button></header>}
-              <div className={`motion-sidebar-content${task==='test'?' requirements-content':''}`}>
-
-          {motion?.playback&&<div className="motion-session" role="status"><strong>Watching a replay</strong><p>The canvas shows a saved moment. Return to live movement before moving parts or starting a simulation.</p><button disabled={playbackBusy} onClick={()=>{setPlaybackRunning(false);void playbackAction({action:'leave'});}}>Leave playback</button></div>}
-          {motion?.mode==='simulate'&&task==='move'&&!motion.playback&&<div className="motion-session"><strong>Physics is paused</strong><p>Return to the position from before the simulation to move objects by hand, or open Physics to continue.</p><button disabled={simulationBusy||!!motion.recording} onClick={()=>{setSimulationRunning(false);void simulationAction({action:'stop'});}}>Stop and restore pose</button>{motion.recording&&<p>Finish or discard your recording first.</p>}</div>}
-          {(!host||task!=='test')&&<div hidden={task==='test'}>
-          {motion?.recording&&!motion.playback&&<div className="motion-capture-bar"><span>Recording · {motion.recording.duration_s.toFixed(2)} s{motion.recording.capacity_reached?' · full':''}</span><button disabled={playbackBusy} onClick={()=>void playbackAction({action:'finish_recording'})}>Finish recording</button></div>}
-          {task==='move'&&project&&<JointWizard key={`${project.workspace_id}:${project.revision}`} parts={project.model.parts} motion={motion} disabled={working||motion?.mode==='simulate'||!!motion?.playback||!!motion?.recording} onSave={async joint=>{await run('add_joint',{joint});}}/>}
-        {task==='simulate'&&project&&motion&&!motion.collision&&<div className="panel-empty"><h3>Physics needs contact geometry</h3><p>{simulationUnavailable||'Ask the assistant to configure collision shapes for this assembly before simulating forces.'}</p><button onClick={()=>{setPrompt('Set up this assembly for physics simulation, including collision shapes and which objects stay fixed.');setPanel('assistant');}}>Set up with assistant</button></div>}
-        {project&&motion?.collision&&(!host||task==='simulate')&&<div className="physics-workflow" hidden={task!=='simulate'}><h3>{motion.mode==='simulate'?'Run and observe':'Choose what can move'}</h3><section><p className="muted">Objects respond to gravity, motor forces and contact. This is an approximate physics preview.</p>{motion.mode==='simulate'&&!motion.playback?<><p className="muted">{motion.simulation?.current.time_s.toFixed(3)} s · fixed step 1/120 s · approximate proxy inertia and contacts</p><button disabled={simulationBusy} onClick={()=>setSimulationRunning(!simulationRunning)} className="primary-button">{simulationRunning?'Pause simulation':'Run simulation'}</button><button disabled={simulationBusy||simulationRunning} onClick={()=>void simulationAction({action:'advance',steps:2})}>Advance 1/60 s</button><button disabled={simulationBusy||!!motion.recording} onClick={()=>{setSimulationRunning(false);void simulationAction({action:'stop'});}}>Stop and restore pose</button></>:<><p className="muted">Keep the base in place and let moving objects respond to forces. Review the choices below, then start.</p>{project.model.parts.map(part=><label className="parameter" key={part.instance_id}><span>{part.name}</span><select value={(simulationDynamic[part.instance_id]??motion.joints.some(joint=>joint.child===part.instance_id))?'dynamic':'fixed'} onChange={event=>setSimulationDynamic({...simulationDynamic,[part.instance_id]:event.target.value==='dynamic'})}><option value="fixed">Stay in place</option><option value="dynamic">Can move</option></select></label>)}<PhysicsSettings density={simulationDensity} friction={simulationFriction} bounce={simulationRestitution} gravity={simulationGravity} onDensity={setSimulationDensity} onFriction={setSimulationFriction} onBounce={setSimulationRestitution} onGravity={setSimulationGravity}/><button className="primary-button" disabled={simulationBusy||!!motion.recording||!!motion.playback||!!simulationUnavailable} onClick={()=>void startSimulation()}>Run simulation</button>{simulationUnavailable&&<p className="muted">{simulationUnavailable}</p>}</>}<details><summary>Advanced motor settings</summary><p className="muted">Sliders: N, N/m, N s/m. Hinges: N m, N m/rad, N m s/rad.</p><label>Maximum force / torque<input type="number" min={0.000001} value={motorForce} onChange={event=>setMotorForce(Number(event.target.value))}/></label><label>Spring stiffness<input type="number" min={0} value={motorStiffness} onChange={event=>setMotorStiffness(Number(event.target.value))}/></label><label>Damping<input type="number" min={0} value={motorDamping} onChange={event=>setMotorDamping(Number(event.target.value))}/></label></details></section>{motion?.mode==='simulate'&&motion.simulation&&<section><ExternalLoads key={`${motion.workspace_id}:${motion.revision}`} simulation={motion.simulation} disabled={simulationBusy||simulationRunning||!!motion.playback} onApply={loads=>void simulationAction({action:'loads',loads},motion)}/></section>}</div>}
-      {!!motion?.joints.some(joint=>joint.kind!=='fixed'&&joint.drivable!==false)&&(!host||task==='move'&&motion.mode!=='simulate'||task==='simulate'&&motion.mode==='simulate')&&<section className="manual-motion" hidden={task==='move'?motion.mode==='simulate':motion.mode!=='simulate'}>{motion.mode==='simulate'?<><h3>Motor targets</h3><div className="joint-controls">{motion.joints.filter(joint=>joint.kind!=='fixed'&&joint.drivable!==false).map(joint=><JointControl key={`${motion.revision}:${joint.id}`} joint={joint} name={humanLabel(project?.model.parts.find(part=>part.instance_id===joint.child)?.name||joint.id)} coordinate={draftCoordinates.current.get(joint.id)??joint.coordinate} disabled={!!motion.playback} motor={motion.mode==='simulate'} onPreview={next=>{viewer.current?.previewCoordinate(joint.id,next);queueJoint(joint.id,next,joint.unit,false);}} onCommit={next=>queueJoint(joint.id,next,joint.unit,true)}/>)}</div></>:project&&<MotionParts parts={project.model.parts} motion={motion} dragging={manipulating} disabled={!!motion.playback} coordinates={draftCoordinates.current} onDragging={setManipulating} onLocate={id=>{const entity={revision:project.revision,instance_id:id,entity_id:'part:0'};viewer.current?.selectEntity(entity);setSelection(entity);}} onPreview={(joint,next)=>{viewer.current?.previewCoordinate(joint.id,next);queueJoint(joint.id,next,joint.unit,false);}} onCommit={(joint,next)=>queueJoint(joint.id,next,joint.unit,true)}/>}<details className="motion-technical"><summary>Movement limits and collisions</summary>{motion.constraints&&<p className="muted">{motion.mode==='simulate'?`Approximate loop closure · ${(motion.constraints.position_error_m*1000).toPrecision(3)} mm · ${motion.constraints.axis_error_rad.toPrecision(3)} rad`:'Coupled mechanism · model constraints satisfied'}</p>}<p className="muted">{motion.mode==='simulate'?'Approximate dynamic contacts · force-limited motors':motion.collision?`Swept collision blocking · conservative proxies · ${(motion.collision.clearance_m*1000).toPrecision(3)} mm margin`:'Joint limits apply. Collision blocking is not configured.'}</p>{!!motion.collision?.ignored_pairs.length&&<details><summary>{motion.collision.ignored_pairs.length} intentional contact pair(s) excluded</summary>{motion.collision.ignored_pairs.map(pair=><p key={pair.join(':')}>{pair.join(' ↔ ')}</p>)}</details>}</details></section>}
-
-
-      </div>}
-      <div hidden={task!=='move'&&task!=='simulate'}>
-      {task==='move'&&(project?.model.parts.length??0)>1&&<details className="motion-disclosure"><summary>Check for overlapping parts<small>Inspect the current position</small></summary><section className="motion-interference"><h3>Check for overlapping parts</h3><p className="muted">Check the exact geometry at the current position. Move the joints to check another position.</p><button disabled={checkingInterference} onClick={()=>void checkInterference()}>{checkingInterference?'Checking exact geometry…':'Check interference'}</button>{interferenceResult?.exact?.pairs.map(pair=><p key={pair.instances.join(':')}>{pair.instances.join(' ↔ ')}: {pair.interfering?`overlap ${formatLength(pair.intersection_volume_mm3,lengthUnit,3,4)}`:`clearance ${formatLength(pair.distance_mm,lengthUnit,1,lengthUnit==='in'?4:3)}`}<small className="muted"> · exact CAD at the settled pose</small></p>)}</section></details>}
-          </div>
-          <div hidden={task!=='test'}>{!host&&task==='test'&&requirementsBody}</div>
+              {!host&&<header className="dock-heading"><strong>{motionTools.find(tool=>tool.id===task)!.title}</strong><button className="icon-button" aria-label="Close motion panel" onClick={()=>{setMotionOpen(false);requestAnimationFrame(()=>document.getElementById(motionTools.find(tool=>tool.id===task)!.button)?.focus());}}><Icon name="close" size={16}/></button></header>}
+              <div className="motion-sidebar-content requirements-content">
+          {!host&&requirementsMounted.current&&requirementsBody}
         </div>
             </aside>);
   const importSetup=(!!importCandidates.length&&<div className="import-setup-backdrop"><section className="import-setup" role="dialog" aria-modal="true" aria-labelledby="import-setup-title"><header><h2 id="import-setup-title">Import model</h2><button className="icon-button" aria-label="Close import setup" onClick={()=>setImportCandidates([])}><Icon name="close" size={15}/></button></header><div className="import-setup-body"><p>Choose a model from this project folder.</p><div className="import-file-list" role="radiogroup" aria-label="Model file">{importCandidates.map(path=><button key={path} role="radio" aria-checked={importChoice===path} className={importChoice===path?'selected':''} onClick={()=>setImportChoice(path)}><Icon name="file" size={18}/><span>{path.split('/').at(-1)}</span><small>{path.split('.').at(-1)?.toUpperCase()}</small></button>)}</div><p className="import-setup-hint">The original file stays in your folder.</p></div><footer><button disabled={working} onClick={()=>setImportCandidates([])}>Skip for now</button><button className="primary-button" disabled={working||!importChoice} onClick={()=>{const path=importChoice;setImportCandidates([]);void run('import_model',{selectedPath:path});}}><Icon name="import" size={14}/>Import</button></footer></section></div>);
@@ -2083,7 +1923,7 @@ export function App({host}:{host?:SessionHost}={}) {
       {!project?.model.parts.length&&job?.state==='failed'&&<div className="build-empty"><strong>Model could not build</strong><p>Review the error below to continue.</p></div>}
       </div>
       {job?.state==='failed'&&!agentWorking&&!agentSending&&<BuildDiagnostics key={job.id} diagnostics={job.diagnostics} onRetry={()=>void run('rebuild')} onSetup={project?.external_tracking?()=>void setupProjectEntry():undefined}/>}
-      <footer><span><button type="button" className="footer-unit" title={`Show lengths in ${lengthUnit==='mm'?'inches':'millimetres'}`} onClick={()=>setLengthUnit(lengthUnit==='mm'?'in':'mm')}>{LENGTH_UNIT_LABEL[lengthUnit]}</button> <span className="footer-dot">·</span> {generatedProjectView?0:project?.model.parts.length||0} parts{openFrame?.previewMs!==undefined&&<> <span className="footer-dot">·</span> <span title="Click to first visible STL preview">Preview in {openFrame.previewMs.toLocaleString()} ms</span></>}{openFrame&&<> <span className="footer-dot">·</span> <span data-model-open-time title={openFrame.reusedWorkspace?'Click to first visible frame, reused workspace':'Click to first visible frame, new workspace'}>Opened in {openFrame.ms.toLocaleString()} ms</span></>}</span><span className="hover-status" aria-label="Hovered geometry" ref={hoverStatus}/><span>{manipulating&&motion?.mode==='manipulate'&&!motion.playback?'Drag a moving part to slide or rotate it':'Drag to orbit'} <span className="footer-dot">·</span> ⇧ drag to pan <span className="footer-dot">·</span> Scroll to zoom</span></footer>
+      <footer><span><button type="button" className="footer-unit" title={`Show lengths in ${lengthUnit==='mm'?'inches':'millimetres'}`} onClick={()=>setLengthUnit(lengthUnit==='mm'?'in':'mm')}>{LENGTH_UNIT_LABEL[lengthUnit]}</button> <span className="footer-dot">·</span> {generatedProjectView?0:project?.model.parts.length||0} parts{openFrame?.previewMs!==undefined&&<> <span className="footer-dot">·</span> <span title="Click to first visible STL preview">Preview in {openFrame.previewMs.toLocaleString()} ms</span></>}{openFrame&&<> <span className="footer-dot">·</span> <span data-model-open-time title={openFrame.reusedWorkspace?'Click to first visible frame, reused workspace':'Click to first visible frame, new workspace'}>Opened in {openFrame.ms.toLocaleString()} ms</span></>}</span><span className="hover-status" aria-label="Hovered geometry" ref={hoverStatus}/><span>Drag to orbit <span className="footer-dot">·</span> ⇧ drag to pan <span className="footer-dot">·</span> Scroll to zoom</span></footer>
     </section>);
   const openChatIds=chatTabIds(chatList,activeChatId);
   const chatHostMap=Object.fromEntries(openChatIds.map(id=>[id,chatHost(id)]));
@@ -2200,8 +2040,6 @@ export function App({host}:{host?:SessionHost}={}) {
     {host.chrome&&createPortal(activityRail,host.rail)}
     {host.chrome&&createPortal(noticesPanel,host.notices)}
     {host.chrome&&createPortal(modelPanel,host.tools.model)}
-    {host.active&&createPortal(motionPanel('move'),host.tools.move,'move')}
-    {host.active&&createPortal(motionPanel('simulate'),host.tools.simulate,'simulate')}
     {host.chrome&&createPortal(requirementsPanel,host.tools.test,'test')}
     {host.chrome&&createPortal(imagePanel,host.tools.image,'image')}
     {host.chrome&&createPortal(assistantPanel,host.tools.assistant)}
@@ -2218,7 +2056,7 @@ export function App({host}:{host?:SessionHost}={}) {
         {noticesPanel}
         <div className="workbench-body">
           {modelPanel}
-          {motionTask==='test'?motionPanel('test'):<div className="simulation-sections"><details open><summary>Move<small>Position parts using joints</small></summary>{motionPanel('move')}</details><details open><summary>Physics<small>Preview forces and contact</small></summary>{motionPanel('simulate')}</details></div>}
+          {motionPanel('test')}
           <div className="canvas-stack">
             {canvasPanel}
 

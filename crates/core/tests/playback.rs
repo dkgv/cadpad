@@ -84,23 +84,15 @@ async fn playback(
     version: u64,
     command: Value,
 ) -> cadpad_core::Result<Value> {
-    core.dispatch(
-        &ToolContext {
+    crate::motion_calls::motion_call(&core, &(&ToolContext {
             actor: "user".into(),
-        },
-        "control_playback",
-        json!({"workspace_id":ws,"revision":rev,"expected_pose_version":version,"command":command}),
-    )
+        }).actor, "control_playback", json!({"workspace_id":ws,"revision":rev,"expected_pose_version":version,"command":command}))
     .await
 }
 async fn simulate(core: &Core, ws: &str, rev: &str, version: u64, command: Value) -> Value {
-    core.dispatch(
-        &ToolContext {
+    crate::motion_calls::motion_call(&core, &(&ToolContext {
             actor: "user".into(),
-        },
-        "control_simulation",
-        json!({"workspace_id":ws,"revision":rev,"expected_pose_version":version,"command":command}),
-    )
+        }).actor, "control_simulation", json!({"workspace_id":ws,"revision":rev,"expected_pose_version":version,"command":command}))
     .await
     .unwrap()
 }
@@ -111,7 +103,7 @@ async fn drive(
     version: u64,
     target: f64,
 ) -> cadpad_core::Result<Value> {
-    core.dispatch(&ToolContext{actor:"user".into()},"set_joint_coordinate",json!({"workspace_id":ws,"revision":rev,"expected_pose_version":version,"joint_id":"carriage_slide","coordinate":target,"unit":"m"})).await
+    crate::motion_calls::motion_call(&core, &(&ToolContext{actor:"user".into()}).actor, "set_joint_coordinate", json!({"workspace_id":ws,"revision":rev,"expected_pose_version":version,"joint_id":"carriage_slide","coordinate":target,"unit":"m"})).await
 }
 fn start() -> Value {
     json!({"action":"start","definition":{"gravity_m_s2":[0,0,-9.81],"bodies":{"rail":{"type":"fixed","friction":0.5,"restitution":0},"carriage":{"type":"dynamic","mass":{"type":"kilograms","mass_kg":0.1},"friction":0.5,"restitution":0}}}})
@@ -872,13 +864,9 @@ async fn active_recording_blocks_mode_switch_and_cancel_discards_without_saving(
     .await
     .unwrap();
     assert!(
-        core.dispatch(
-            &ToolContext {
+        crate::motion_calls::motion_call(&core, &(&ToolContext {
                 actor: "user".into()
-            },
-            "control_simulation",
-            json!({"workspace_id":ws,"revision":rev,"expected_pose_version":1,"command":start()})
-        )
+            }).actor, "control_simulation", json!({"workspace_id":ws,"revision":rev,"expected_pose_version":1,"command":start()}))
         .await
         .is_err()
     );

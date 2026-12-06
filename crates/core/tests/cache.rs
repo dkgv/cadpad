@@ -193,7 +193,7 @@ async fn concurrent_blob_publication_and_recording_references_survive_collection
         version: u64,
         command: Value,
     ) -> Value {
-        core.dispatch(context,"control_playback",json!({"workspace_id":ws,"revision":rev,"expected_pose_version":version,"command":command})).await.unwrap()
+        crate::motion_calls::motion_call(&core, &(context).actor, "control_playback", json!({"workspace_id":ws,"revision":rev,"expected_pose_version":version,"command":command})).await.unwrap()
     }
     control(
         &core,

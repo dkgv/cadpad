@@ -162,14 +162,6 @@ async fn real_empty_workspace_motion_output_validates_units_vectors_and_flattene
     let mut broken = value.clone();
     broken.as_object_mut().unwrap().remove("joints");
     assert!(!valid.is_valid(&broken));
-    assert!(validator("control_simulation").is_valid(&value));
-    assert!(validator("set_joint_coordinate").is_valid(
-        &json!({"snapshot":value,"requested":0.,"applied":0.,"clamped":false,"collision":null})
-    ));
-    assert!(
-        validator("control_playback")
-            .is_valid(&json!({"snapshot":value,"recordings":[],"frame_times_s":null}))
-    );
 }
 #[test]
 fn old_app_tool_definitions_remain_readable_without_output_schema() {

@@ -84,7 +84,7 @@ async fn a_circular_carriage_checks_the_arc_and_exact_cad_gap_at_the_blocked_pos
         .as_f64()
         .unwrap();
     assert!((length - std::f64::consts::TAU * 0.05).abs() < 1e-14);
-    let moved=core.dispatch(&context(),"set_joint_coordinate",json!({"workspace_id":ws,"revision":revision,"expected_pose_version":0,"joint_id":"track","coordinate":length,"unit":"m"})).await.unwrap();
+    let moved=crate::motion_calls::motion_call(&core, &(&context()).actor, "set_joint_coordinate", json!({"workspace_id":ws,"revision":revision,"expected_pose_version":0,"joint_id":"track","coordinate":length,"unit":"m"})).await.unwrap();
     assert_eq!(moved["collision"]["blocked"], true);
     let coordinate = moved["applied"].as_f64().unwrap();
     assert!(coordinate > 0.065 && coordinate < 0.08, "{moved}");
@@ -114,7 +114,7 @@ async fn curved_world_properties_and_step_export_use_the_exact_analytic_frame() 
     let core = Core::open(temp.path().into(), config()).await.unwrap();
     let (ws, revision) = model(&core, source, definition).await;
     let coordinate = std::f64::consts::FRAC_PI_4 * 0.05;
-    core.dispatch(&context(),"set_joint_coordinate",json!({"workspace_id":ws,"revision":revision,"expected_pose_version":0,"joint_id":"track","coordinate":coordinate,"unit":"m"})).await.unwrap();
+    crate::motion_calls::motion_call(&core, &(&context()).actor, "set_joint_coordinate", json!({"workspace_id":ws,"revision":revision,"expected_pose_version":0,"joint_id":"track","coordinate":coordinate,"unit":"m"})).await.unwrap();
     let inspected=core.query(&ws,&revision,"inspect",json!({"entities":[{"revision":revision,"instance_id":"carriage","entity_id":"part:0"}],"pose_version":1})).await.unwrap();
     let entity = &inspected["entities"][0];
     let center = 50. * std::f64::consts::FRAC_1_SQRT_2;

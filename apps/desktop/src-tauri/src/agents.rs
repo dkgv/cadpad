@@ -140,49 +140,6 @@ pub async fn motion(
         .map(|snapshot| json!(snapshot))
         .map_err(error)
 }
-#[tauri::command]
-pub async fn joint_coordinate(
-    core: State<'_, Core>,
-    request: cadpad_core::motion::SetCoordinate,
-) -> Result<Value, Value> {
-    core.set_coordinate("local-user", request)
-        .await
-        .map(|result| json!(result))
-        .map_err(error)
-}
-
-#[tauri::command]
-pub async fn interference(
-    core: State<'_, Core>,
-    request: cadpad_core::motion::CheckInterference,
-) -> Result<Value, Value> {
-    core.check_interference("local-user", request)
-        .await
-        .map_err(error)
-}
-
-#[tauri::command]
-pub async fn simulation(
-    core: State<'_, Core>,
-    request: cadpad_core::dynamics::Control,
-) -> Result<Value, Value> {
-    core.control_simulation("local-user", request)
-        .await
-        .map(|snapshot| json!(snapshot))
-        .map_err(error)
-}
-
-#[tauri::command]
-pub async fn playback(
-    core: State<'_, Core>,
-    request: cadpad_core::playback::Control,
-) -> Result<Value, Value> {
-    core.control_playback("local-user", request)
-        .await
-        .map(|reply| json!(reply))
-        .map_err(error)
-}
-
 /// The user's view of the requirement catalog: list, compile, save, library
 /// (the commands agents have, run as the local user).
 #[tauri::command]

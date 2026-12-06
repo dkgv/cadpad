@@ -74,10 +74,10 @@ async fn model(core: &Core) -> (String, String) {
     (ws, revision)
 }
 async fn drive(core: &Core, ws: &str, rev: &str, version: u64, target: f64) -> Value {
-    core.dispatch(&context(),"set_joint_coordinate",json!({"workspace_id":ws,"revision":rev,"expected_pose_version":version,"joint_id":"crank","coordinate":target,"unit":"rad"})).await.unwrap()
+    crate::motion_calls::motion_call(&core, &(&context()).actor, "set_joint_coordinate", json!({"workspace_id":ws,"revision":rev,"expected_pose_version":version,"joint_id":"crank","coordinate":target,"unit":"rad"})).await.unwrap()
 }
 async fn drive_preview(core: &Core, ws: &str, rev: &str, version: u64, target: f64) -> Value {
-    core.dispatch(&context(),"set_joint_coordinate",json!({"workspace_id":ws,"revision":rev,"expected_pose_version":version,"joint_id":"crank","coordinate":target,"unit":"rad","check_collision":false})).await.unwrap()
+    crate::motion_calls::motion_call(&core, &(&context()).actor, "set_joint_coordinate", json!({"workspace_id":ws,"revision":rev,"expected_pose_version":version,"joint_id":"crank","coordinate":target,"unit":"rad","check_collision":false})).await.unwrap()
 }
 #[tokio::test]
 async fn closed_linkage_moves_without_rebuilding_and_exact_bore_centers_follow_the_closure() {
@@ -191,7 +191,7 @@ async fn invalid_residual_definitions_and_passive_writes_preserve_the_committed_
     let temp = tempfile::tempdir().unwrap();
     let core = Core::open(temp.path().into(), config()).await.unwrap();
     let (ws, revision) = model(&core).await;
-    let error=core.dispatch(&context(),"set_joint_coordinate",json!({"workspace_id":ws,"revision":revision,"expected_pose_version":0,"joint_id":"rocker","coordinate":2,"unit":"rad"})).await.unwrap_err();
+    let error=crate::motion_calls::motion_call(&core, &(&context()).actor, "set_joint_coordinate", json!({"workspace_id":ws,"revision":revision,"expected_pose_version":0,"joint_id":"rocker","coordinate":2,"unit":"rad"})).await.unwrap_err();
     assert_eq!(error.code(), "INVALID_CONSTRAINT");
     assert_eq!(
         core.get_motion(&ws, &revision).await.unwrap().pose_version,

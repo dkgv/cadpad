@@ -37,10 +37,9 @@ async function expandModelFolders(...names){
     if(!parent.open)await click(summary);
   }
 }
-const motionIcon={Move:'tab-motion',Simulation:'tab-motion',Physics:'tab-physics',Requirements:'tab-tests'};
+const motionIcon={Requirements:'tab-tests'};
 async function chooseMotionTask(title){const icon=document.getElementById(motionIcon[title]);if(icon.getAttribute('aria-expanded')!=='true')await click(icon);}
 async function openMotion(){const panel=document.getElementById('panel-motion');if(panel.hidden)await chooseMotionTask(panel.getAttribute('aria-label'));}
-async function openMotionSection(title){await click([...document.querySelectorAll('#panel-motion .motion-disclosure>summary')].find(summary=>summary.textContent.startsWith(title)));}
 async function flush(ms=5){await act(async()=>{await new Promise(resolve=>setTimeout(resolve,ms));});}
 async function setValue(element,value,event='input'){
   await act(async()=>{
@@ -255,67 +254,6 @@ test('a viewport redraw re-presents the scene and re-checks files changed on dis
     token:'view-token',requestId:'redraw-request',reply:{data:{workspace_id:'workspace-1',revision:'r1'}}
   });
 });
-test('motion controls retain explicit units, simulation setup, recording and interference access',async()=>{
-  await openMotion();
-  const motionPanel=document.getElementById('panel-motion');
-  assert.equal(document.getElementById('tab-motion').getAttribute('aria-expanded'),'true');
-  assert.equal(motionPanel.querySelector('.physics-workflow').hidden,true);
-  assert.equal(motionPanel.getAttribute('aria-label'),'Move');
-  assert.equal(motionPanel.querySelector('.motion-task-picker'),null);
-  assert.equal(button('New requirement…'),undefined);
-  assert.equal(motionPanel.querySelector('.recording-tools').open,false);
-  assert.equal(document.getElementById('tab-recordings'),null);
-  await chooseMotionTask('Physics');assert.ok(button('Run simulation'));
-  assert.equal(motionPanel.querySelector('.physics-workflow').hidden,false);
-  assert.equal(motionPanel.querySelector('.manual-motion').hidden,true);
-  await chooseMotionTask('Move');
-  assert.equal(button('Record motion'),undefined,'Recording starts in its own view');
-  await openMotionSection('Record and replay');assert.ok(button('Record motion'));
-  assert.ok(button('Refresh recordings'));
-  await chooseMotionTask('Move');
-  await openMotionSection('Check for overlapping parts');assert.ok(button('Check interference'));
-  assert.ok(document.querySelector('[aria-label="Drag in canvas"]'));
-  assert.equal(motionPanel.textContent.includes('Choose a position'),false);
-  const slide=document.querySelector('[aria-label="slide"]');
-  assert.match(slide.getAttribute('aria-valuetext'),/mm/);
-  await setValue(slide,'120');await flush();
-  assert.equal(document.querySelector('[aria-label="slide"]').getAttribute('aria-valuetext'),'120 mm');
-  const request=harness.calls.find(call=>call[0]==='joint_coordinate')?.[1].request;
-  assert.ok(request);assert.equal(request.coordinate,.12);assert.equal(request.unit,'m');assert.equal(request.expected_pose_version,0);
-});
-test('manual rotation uses degrees while joint commands retain radians',async()=>{
-  harness.project.motion.joints=[{id:'hinge',child:'carriage',kind:'revolute',unit:'rad',coordinate:Math.PI/2,limits:[0,Math.PI],drivable:true}];
-  await act(async()=>{harness.menu.onmessage('save');await new Promise(resolve=>setTimeout(resolve,10));});
-  await openMotion();
-  const input=document.querySelector('[aria-label="hinge"]');
-  assert.equal(input.getAttribute('aria-valuetext'),'90 °');
-  assert.match(document.querySelector('.motion-control').textContent,/carriage/);
-  await setValue(input,'45');await flush();
-  const request=harness.calls.findLast(([name])=>name==='joint_coordinate')[1].request;
-  assert.equal(request.unit,'rad');assert.ok(Math.abs(request.coordinate-Math.PI/4)<1e-9);
-});
-test('physics choices send material, contact and gravity values to the simulation',async()=>{
-  harness.project.motion.joints[0].child='carriage';
-  await act(async()=>{harness.menu.onmessage('save');await new Promise(resolve=>setTimeout(resolve,10));});
-  const invoke=harness.invoke.bind(harness);
-  harness.invoke=async(command,args)=>{
-    if(command!=='simulation')return invoke(command,args);
-    harness.calls.push([command,args]);return structuredClone(harness.project.motion);
-  };
-  await openMotion();await chooseMotionTask('Physics');
-  assert.equal(document.querySelector('.physics-custom').open,false);
-  await setValue(document.getElementById('physics-material'),'7850','change');
-  await setValue(document.getElementById('physics-grip'),'0.1','change');
-  await setValue(document.getElementById('physics-bounce'),'0.2','change');
-  await setValue(document.getElementById('physics-gravity'),'off','change');
-  await click(button('Run simulation'));
-  const definition=harness.calls.findLast(([name])=>name==='simulation')[1].request.command.definition;
-  assert.deepEqual(definition.gravity_m_s2,[0,0,0]);
-  assert.deepEqual(definition.bodies.carriage,{type:'dynamic',mass:{type:'density',density_kg_m3:7850},friction:0.1,restitution:0.2});
-  assert.equal(definition.bodies.rail.type,'fixed');
-  await setValue(document.getElementById('physics-gravity'),'custom','change');
-  assert.equal(document.querySelector('.physics-custom').open,true);
-});
 test('Assistant remains visible while Explorer and tools share the left sidebar',async()=>{
   const assistant=document.querySelector('.assistant-panel');
   const composer=document.querySelector('.prompt-form');
@@ -324,13 +262,12 @@ test('Assistant remains visible while Explorer and tools share the left sidebar'
   assert.equal(composer.hidden,false);assert.equal(model.hidden,false);assert.equal(motion.hidden,true);
   assert.ok(model.closest('.workbench'));assert.ok(motion.closest('.workbench-body'));assert.equal(motion.closest('.canvas-stack'),null);
   await setValue(document.getElementById('model-prompt'),'Keep this idea for later');
-  await openMotion();await chooseMotionTask('Physics');
+  await openMotion();await chooseMotionTask('Requirements');
   assert.equal(model.hidden,true);assert.equal(composer.hidden,false);
   assert.equal(motion.hidden,false);
   await click(document.querySelector('[aria-label="Close motion panel"]'));
-  assert.equal(motion.hidden,true);assert.equal(document.activeElement.id,'tab-physics');
+  assert.equal(motion.hidden,true);assert.equal(document.activeElement.id,'tab-tests');
   await openMotion();
-  assert.equal(document.querySelector('.physics-workflow').hidden,false,'Closing a panel retains its setup');
   await act(async()=>harness.select({revision:'r1',instance_id:'rail',entity_id:'part:0'}));
   assert.equal(model.hidden,true,'Selecting geometry keeps the active tool sidebar visible');
   assert.equal(document.getElementById('model-prompt').textContent,'Keep this idea for later');
@@ -596,28 +533,6 @@ test('creating a requirement opens a new conversation instead of reusing the ope
   assert.ok(harness.calls.some(([name,args])=>name==='agent_chat'&&args.action==='new'),'The open chat is not reused');
   assert.equal(harness.calls.findLast(([name])=>name==='agent_start')[1].chatId,'chat-2');
 });
-test('finishing a recording refreshes the document edited state for portable Save',async()=>{
-  harness.project.dirty=false;
-  await act(async()=>{harness.menu.onmessage('save');await new Promise(resolve=>setTimeout(resolve,10));});
-  assert.equal(document.querySelector('.document-edited'),null);
-  const invoke=harness.invoke.bind(harness);
-  harness.invoke=async(command,args)=>{
-    if(command!=='playback')return invoke(command,args);
-    harness.calls.push([command,args]);
-    const project=harness.project;
-    if(args.request.command.action==='start_recording')project.motion.recording={name:'Motion recording',frame_count:1,duration_s:0,capacity:3600,capacity_reached:false};
-    if(args.request.command.action==='finish_recording'){
-      delete project.motion.recording;project.dirty=true;
-      project.recordings=[{id:'recording',name:'Motion recording',revision:'r1',source_mode:'manipulate',frame_count:1,duration_s:0,capacity_reached:false}];
-    }
-    project.motion.pose_version++;
-    return {snapshot:structuredClone(project.motion),recordings:project.recordings,frame_times_s:null};
-  };
-  await openMotion();await openMotionSection('Record and replay');await click(button('Record motion'));await click(button('Finish recording'));
-  assert.equal(document.querySelector('.document-edited').textContent,'Edited');
-  assert.match(document.getElementById('panel-motion').textContent,/Save your project to take completed recordings with you/);
-});
-
 test('recording notifications from another actor refresh the focused document',async()=>{
   harness.project.dirty=false;
   await act(async()=>{harness.menu.onmessage('save');await new Promise(resolve=>setTimeout(resolve,10));});
@@ -626,38 +541,8 @@ test('recording notifications from another actor refresh the focused document',a
   harness.project.recordings=[{id:'external',name:'External motion',revision:'r1',source_mode:'manipulate',frame_count:2,duration_s:1,capacity_reached:false}];
   await act(async()=>{harness.activity.onmessage({workspace_id:'workspace-1',kind:'recordings_changed'});await new Promise(resolve=>setTimeout(resolve,10));});
   assert.equal(document.querySelector('.document-edited').textContent,'Edited');
-  await openMotion();
-  assert.match(document.getElementById('panel-motion').textContent,/External motion/);
 });
 
-test('simulation load editor sends SI vectors with pose CAS and preserves other body loads',async()=>{
-  const original=harness.invoke.bind(harness);
-  harness.invoke=async(command,args)=>{
-    if(command!=='simulation')return original(command,args);
-    harness.calls.push([command,args]);
-    const current=harness.project.motion,request=args.request;
-    assert.equal(request.workspace_id,current.workspace_id);
-    assert.equal(request.revision,current.revision);
-    assert.equal(request.expected_pose_version,current.pose_version);
-    if(request.command.action==='start'){
-      current.mode='simulate';current.simulation={timestep_s:1/120,accuracy:'fixture',mass_kg:{carriage:.1,rail:1},external_loads:{rail:{force_n:[0,.1,0],torque_nm:[0,0,0]}},previous:{tick:0,time_s:0,poses:{}},current:{tick:0,time_s:0,poses:{}}};
-    }else if(request.command.action==='loads')current.simulation.external_loads=request.command.loads;
-    current.pose_version++;return structuredClone(current);
-  };
-  await openMotion();await chooseMotionTask('Physics');await click(button('Run simulation'));await click(button('Pause simulation'));
-  await click([...document.querySelectorAll('summary')].find(element=>element.textContent==='Force and torque'));
-  await setValue(document.querySelector('[aria-label="Force X (N)"]'),'.2');
-  await setValue(document.querySelector('[aria-label="Torque Z (N m)"]'),'.004');
-  await click(button('Apply load'));
-  const command=harness.calls.filter(([name])=>name==='simulation').at(-1)[1].request.command;
-  assert.deepEqual(command,{action:'loads',loads:{carriage:{force_n:[.2,0,0],torque_nm:[0,0,.004]},rail:{force_n:[0,.1,0],torque_nm:[0,0,0]}}});
-  await click(button('Clear body load'));
-  assert.deepEqual(harness.project.motion.simulation.external_loads,{rail:{force_n:[0,.1,0],torque_nm:[0,0,0]}});
-  await click(button('Clear all loads'));
-  assert.deepEqual(harness.project.motion.simulation.external_loads,{});
-  await setValue(document.querySelector('[aria-label="Force X (N)"]'),'');
-  assert.equal(button('Apply load').disabled,true);
-});
 test('native menus dispatch advanced tools, document actions and independent panels',async()=>{
   assert.equal(document.querySelector('.app-header select'),null,'Document title must use a native menu rather than an HTML dropdown');
   assert.equal(document.querySelector('[aria-label="Switch workspace"]'),null);
@@ -1069,8 +954,6 @@ test('example entry points are absent from Assistant, empty models, movement and
   assert.equal(button('Rail & carriage example'),undefined);
   harness.project.model.parts=[];harness.project.parameters={};harness.project.motion.joints=[];
   await act(async()=>{harness.menu.onmessage('save');await new Promise(resolve=>setTimeout(resolve,10));});
-  await openMotion();
-  assert.ok(button('Set up movement'));
   assert.equal(button('Try a moving example'),undefined);
   assert.equal(button('Try an example'),undefined);
   assert.doesNotMatch(document.querySelector('.empty').textContent,/example/i);
@@ -1103,39 +986,6 @@ test('native Model commands share inspector visibility and publish current menu 
   menu=harness.calls.filter(([name])=>name==='update_native_menu').at(-1)[1].status;
   assert.equal(menu.inspector,'motion');assert.equal(menu.has_hidden_parts,false);
   assert.equal(document.getElementById('panel-motion').hidden,false);
-});
-
-test('simulation availability follows the native capability reason for closed graphs',async()=>{
-  harness.project.motion.constraints={position_error_m:0,axis_error_rad:0,path_certified:true};
-  harness.project.motion.simulation_unavailable_reason=null;
-  await act(async()=>{harness.menu.onmessage('save');await new Promise(resolve=>setTimeout(resolve,10));});
-  await openMotion();
-  await chooseMotionTask('Physics');
-  assert.equal(button('Run simulation').disabled,false,'Supported physical closure is explicitly available');
-  harness.project.motion.simulation_unavailable_reason='Simulation for gear couplings is not available yet';
-  await act(async()=>{harness.menu.onmessage('save');await new Promise(resolve=>setTimeout(resolve,10));});
-  assert.equal(button('Run simulation').disabled,true);
-  assert.match(document.getElementById('panel-motion').textContent,/Simulation for gear couplings is not available yet/);
-  delete harness.project.motion.simulation_unavailable_reason;
-  await act(async()=>{harness.menu.onmessage('save');await new Promise(resolve=>setTimeout(resolve,10));});
-  assert.equal(button('Run simulation').disabled,true,'Legacy snapshots do not silently enable an unknown closure mapping');
-});
-
-for(const recover of [true,false])test(`display generation refresh ${recover?'recovers a stale load':'bounds repeated load failures'}`,async()=>{
-  const first=fixture();first.workspace_id='workspace-2';first.revision='r2';first.display_generation='display-a';first.motion={...first.motion,workspace_id:first.workspace_id,revision:first.revision};
-  const fresh={...first,display_generation:'display-b'};
-  const invoke=harness.invoke.bind(harness);let loads=0;
-  harness.invoke=async(command,args)=>{
-    if(command==='new_scratchpad'){harness.calls.push([command,args]);return structuredClone(first);}
-    if(command==='project'&&args.workspace==='workspace-2'){harness.calls.push([command,args]);return structuredClone(fresh);}
-    return invoke(command,args);
-  };
-  harness.load=async(_model,_revision,_artifact,workspace)=>{if(workspace==='workspace-2'&&(++loads===1||!recover))throw new Error('Expired display descriptor');};
-  await act(async()=>{harness.menu.onmessage('new');await new Promise(resolve=>setTimeout(resolve,30));});await flush();
-  assert.equal(loads,2,'The fresh generation must reload even when the design revision is unchanged');
-  assert.equal(harness.calls.filter(([name,args])=>name==='project'&&args.workspace==='workspace-2').length,1,'Only one automatic refresh may follow consecutive failures');
-  if(recover)assert.equal(document.querySelector('[role="alert"]'),null);
-  else assert.match(document.querySelector('[role="alert"]').textContent,/Expired display descriptor/);
 });
 
 test('a cache lost after metadata was read exposes Restore display without executing a build',async()=>{
@@ -1307,7 +1157,7 @@ test('renderer startup failure keeps workspace commands available and explicit r
   await restartWithGraphicsFailure(2);const attempts=harness.constructions,loads=harness.viewer.filter(([name])=>name==='load').length;
   assert.match(document.querySelector('.view-recovery [role="alert"]').textContent,/Synthetic WebGL initialization failure/);assert.ok(document.querySelector('[aria-label="Assistant"]'));
   await click(button('rail'));await click(document.querySelector('[aria-label="Hide carriage"]'));await act(async()=>{harness.menu.onmessage('select-edge');harness.menu.onmessage('advanced');harness.menu.onmessage('front');});
-  await openMotion();await click(document.querySelector('[aria-label="Drag in canvas"]'));
+  
   await act(async()=>harness.view.onmessage({id:'startup-dimensions',workspace_id:'workspace-1',revision:'r1',command:'dimensions',arguments:{visible:true,scope:'all'}}));
   assert.equal(harness.calls.findLast(([name])=>name==='complete_view')[1].reply.data.visible,true,'Display preferences can be queued before a renderer exists');
   await act(async()=>harness.view.onmessage({id:'startup-capture',workspace_id:'workspace-1',revision:'r1',command:'capture',arguments:{}}));
@@ -1316,7 +1166,7 @@ test('renderer startup failure keeps workspace commands available and explicit r
   assert.ok(harness.calls.some(([name])=>name==='save_project'));assert.ok(harness.calls.some(([name,args])=>name==='export'&&args.workspace==='workspace-1'&&args.revision==='r1'&&args.format==='STEP'));assert.equal(harness.constructions,attempts,'Document refresh must not loop graphics creation');
   await click(button('Retry view'));assert.equal(harness.constructions,attempts+1);assert.ok(button('Retry view'));assert.equal(harness.viewer.filter(([name])=>name==='load').length,loads);
   const start=harness.viewer.length;await click(button('Retry view'));await flush();assert.equal(harness.constructions,attempts+2);assert.equal(document.querySelector('.view-recovery'),null);assert.equal(harness.viewport.selection.instance_id,'rail');
-  const calls=harness.viewer.slice(start);assert.ok(calls.some(([name,visible,scope])=>name==='dimensions'&&visible&&scope==='all'));assert.ok(calls.some(([name,mode])=>name==='selectionMode'&&mode==='edge'));assert.ok(calls.some(([name,enabled])=>name==='advanced'&&enabled));assert.ok(calls.some(([name,enabled])=>name==='manipulation'&&enabled));assert.ok(calls.some(([name,direction])=>name==='view'&&direction==='front'));assert.ok(calls.some(([name,id,visible])=>name==='visible'&&id==='carriage'&&!visible));
+  const calls=harness.viewer.slice(start);assert.ok(calls.some(([name,visible,scope])=>name==='dimensions'&&visible&&scope==='all'));assert.ok(calls.some(([name,mode])=>name==='selectionMode'&&mode==='edge'));assert.ok(calls.some(([name,enabled])=>name==='advanced'&&enabled));assert.ok(calls.some(([name,direction])=>name==='view'&&direction==='front'));assert.ok(calls.some(([name,id,visible])=>name==='visible'&&id==='carriage'&&!visible));
   assert.equal(harness.calls.some(([name])=>['rebuild','repair_display','parameter','example'].includes(name)),false);
 });
 
@@ -1881,45 +1731,6 @@ test('cold inspect recovery mismatch stays in the selection panel instead of Act
 });
 
 
-test('precise joint positions clamp to travel limits and support unlimited joints',async()=>{
-  await openMotion();
-  const input=document.querySelector('[aria-label="slide position"]');
-  await setValue(input,'250');
-  await act(async()=>input.dispatchEvent(new dom.window.FocusEvent('focusout',{bubbles:true})));
-  await flush();
-  assert.equal(harness.calls.findLast(([name])=>name==='joint_coordinate')[1].request.coordinate,.15);
-  harness.project.motion.joints[0].limits=null;
-  harness.project.motion.pose_version=2;
-  await act(async()=>{harness.menu.onmessage('save');await new Promise(resolve=>setTimeout(resolve,10));});
-  assert.equal(document.querySelector('[aria-label="slide"]'),null);
-  assert.ok(document.querySelector('[aria-label="slide position"]'));
-});
-
-test('canvas manipulation follows live mode and replay instead of the tool toggle alone',async()=>{
-  await openMotion();await click(document.querySelector('[aria-label="Drag in canvas"]'));
-  assert.equal(harness.viewer.findLast(([name])=>name==='manipulation')[1],true);
-  harness.project.motion={...harness.project.motion,pose_version:1,mode:'simulate',simulation:{mass_kg:{},current:{time_s:0}}};
-  await act(async()=>{harness.menu.onmessage('save');await new Promise(resolve=>setTimeout(resolve,10));});
-  assert.equal(harness.viewer.findLast(([name])=>name==='manipulation')[1],false);
-  assert.match(document.querySelector('.motion-state').textContent,/Physics paused/);
-  assert.ok(button('Stop and restore pose'));
-  harness.project.motion={...harness.project.motion,pose_version:2,mode:'manipulate',playback:{name:'Saved movement',recording_id:'rec-1',time_s:0,duration_s:1,frame_index:0,frame_count:120}};
-  await act(async()=>{harness.menu.onmessage('save');await new Promise(resolve=>setTimeout(resolve,10));});
-  assert.equal(harness.viewer.findLast(([name])=>name==='manipulation')[1],false);
-  assert.match(document.querySelector('.motion-state').textContent,/Replay/);
-  assert.equal(document.querySelector('[aria-label="slide position"]').disabled,true);
-});
-
-test('physics without contact geometry explains the next step and prepares an assistant request',async()=>{
-  harness.project.motion.collision=null;
-  await act(async()=>{harness.menu.onmessage('save');await new Promise(resolve=>setTimeout(resolve,10));});
-  await openMotion();await chooseMotionTask('Physics');
-  assert.ok(button('Set up with assistant'));
-  await click(button('Set up with assistant'));
-  assert.match(document.getElementById('model-prompt').textContent,/collision shapes/);
-  assert.equal(harness.calls.some(([name])=>name==='agent_start'),false);
-});
-
 test('sidebar Assistant and Explorer toggles preserve the draft',async()=>{
   assert.ok(document.querySelector('.activity-rail #tab-assistant'));
   assert.ok(!document.querySelector('.app-header #tab-assistant'));
@@ -2020,20 +1831,6 @@ test('chat selection failures retain messages and draft, and running work preven
   assert.equal(newChat().disabled,true);
 });
 
-test('Motion labels movable and fixed parts and locates a named part in the canvas',async()=>{
-  harness.project.motion.joints[0].child='carriage';
-  await act(async()=>{harness.menu.onmessage('save');await new Promise(resolve=>setTimeout(resolve,10));});
-  await openMotion();
-  const list=document.querySelector('.motion-parts');
-  assert.match(list.querySelector('.motion-other-parts').textContent,/railFixed/);
-  assert.match(list.querySelector('.motion-control').textContent,/carriageSlide/);
-  assert.equal(list.querySelectorAll('.motion-control').length,1);
-  await click(document.querySelector('[aria-label="Locate carriage in canvas"]'));
-  assert.ok(harness.viewer.some(([name,entity])=>name==='selectEntity'&&entity?.instance_id==='carriage'&&entity.entity_id==='part:0'));
-  await click(document.querySelector('[aria-label="Drag in canvas"]'));
-  assert.match(document.querySelector('.motion-parts').textContent,/Drag a teal part/);
-});
-
 test('removing the active chat clears history and Undo restores it without changing the model',async()=>{
   const summary={id:'chat-remove',title:'Rail conversation',created_at:1,updated_at:2,message_count:2};
   const history=[{role:'user',text:'Review the rail'},{role:'assistant',text:'Rail reviewed.'}];
@@ -2063,31 +1860,6 @@ test('removing the active chat clears history and Undo restores it without chang
   await click([...document.querySelectorAll('#panel-assistant-dock .dock-tab button[role=tab]')].find(b=>b.textContent.trim()==='Rail conversation'));
   assert.match(document.querySelector('.conversation').textContent,/Rail reviewed/);
   assert.equal(harness.calls.some(([name])=>['undo','rebuild','parameter'].includes(name)),false);
-});
-
-test('Move, Physics and Requirements open directly as exclusive sidebar panels',async()=>{
-  const sidebar=document.getElementById('panel-motion');
-  for(const [title,id] of Object.entries(motionIcon)){
-    const icon=document.getElementById(id);
-    assert.ok(icon.closest('.activity-rail'));
-    await chooseMotionTask(title);
-    assert.equal(sidebar.hidden,false);
-    assert.equal(sidebar.getAttribute('aria-label'),title);
-    assert.equal(sidebar.querySelector('.dock-heading>strong').textContent,title);
-    assert.equal(document.getElementById('panel-model').hidden,true);
-    assert.equal(document.querySelector('.assistant-panel').hidden,false);
-    assert.equal(sidebar.closest('.canvas-stack'),null);
-    assert.equal(sidebar.querySelector('.motion-task-picker'),null);
-    assert.equal(document.querySelector('[aria-label="Resize motion panel"]').getAttribute('aria-orientation'),'vertical');
-    await click(icon);assert.equal(sidebar.hidden,true);
-  }
-  await chooseMotionTask('Physics');
-  await setValue(document.getElementById('physics-gravity'),'off','change');
-  await chooseMotionTask('Requirements');await chooseMotionTask('Physics');
-  assert.equal(document.getElementById('physics-gravity').value,'off');
-  await click(document.getElementById('tab-model'));
-  assert.equal(document.getElementById('panel-model').hidden,false);
-  assert.equal(sidebar.hidden,true);
 });
 
 test('authoritative status recovers a missed assistant completion without overlapping polls',async()=>{
@@ -2216,7 +1988,6 @@ test('Cmd+W preserves vertical navigation and sidebar panels after a click on pa
   await cmdW();
   assert.equal(document.querySelector('[data-sidebar-section="model"]'),section);
   assert.ok(document.getElementById('tab-model'),'The vertical Explorer navigation tab stays available');
-  assert.ok(document.getElementById('tab-motion'));
   assert.ok(document.getElementById('tab-tests'));
   assert.equal(canvasTabs().length,1);
   assert.equal(document.querySelector('.dock-welcome'),null);
@@ -2468,9 +2239,9 @@ test('sidebar sections collapse independently and move between sidebars without 
   const assistant=document.getElementById('model-prompt');
   await click(document.querySelector('[aria-label="Collapse Explorer section"]'));
   assert.equal(document.getElementById('sidebar-content-model').hidden,true);
-  await click(document.getElementById('tab-motion'));await flush();
+  await click(document.getElementById('tab-tests'));await flush();
   assert.equal(document.querySelectorAll('.sidebar-sections[data-dock-area="left"] .sidebar-section').length,1);
-  assert.ok(document.querySelector('.docked-sidebar.left [data-sidebar-section="move"]'));
+  assert.ok(document.querySelector('.docked-sidebar.left [data-sidebar-section="test"]'));
   const target=document.querySelector('.sidebar-sections[data-dock-area="left"]');
   const event=new dom.window.Event('drop',{bubbles:true,cancelable:true});
   Object.defineProperty(event,'dataTransfer',{value:{types:['application/x-cadpad-tab'],getData:()=>JSON.stringify({tab:'assistant',area:'right'})}});
@@ -2717,7 +2488,7 @@ test('dragging a sidebar tool onto another pane edge splits that sidebar',async(
   }finally{document.elementFromPoint=old;}
 });
 
-test('dragging Move from the activity rail onto the Explorer pane creates a left split',async()=>{
+test('dragging Requirements from the activity rail onto the Explorer pane creates a left split',async()=>{
   await mountWorkbench();
   const stack=document.querySelector('.sidebar-sections[data-dock-area="left"]');
   const heading=document.querySelector('[data-sidebar-section="model"] .sidebar-section-heading');
@@ -2725,17 +2496,17 @@ test('dragging Move from the activity rail onto the Explorer pane creates a left
   const old=document.elementFromPoint;dockBounds(stack,80,80,280,420);dockBounds(heading,80,80,280,36);
   document.elementFromPoint=()=>heading;
   try{
-    await dockPointer(document.getElementById('tab-motion'),'pointerdown',30,90);
+    await dockPointer(document.getElementById('tab-tests'),'pointerdown',30,90);
     await dockPointer(window,'pointermove',330,200);
-    assert.match(document.querySelector('.dock-drag-ghost')?.textContent||'',/Move/);
+    assert.match(document.querySelector('.dock-drag-ghost')?.textContent||'',/Requirements/);
     assert.match(document.querySelector('.dock-drag-ghost')?.textContent||'',/Split right|Split below|Split left|Split above/);
     assert.ok(document.querySelector('.sidebar-sections .dock-drop-preview'));
     await dockPointer(window,'pointerup',330,200);await flush();
-    assert.equal(document.querySelectorAll('.docked-sidebar.left .dock-group').length,2,'Move should split beside Model instead of replacing it');
-    assert.deepEqual([...document.querySelectorAll('.docked-sidebar.left [data-tab]')].map(tab=>tab.dataset.tab).sort(),['model','move']);
+    assert.equal(document.querySelectorAll('.docked-sidebar.left .dock-group').length,2,'Requirements should split beside Model instead of replacing it');
+    assert.deepEqual([...document.querySelectorAll('.docked-sidebar.left [data-tab]')].map(tab=>tab.dataset.tab).sort(),['model','test']);
     assert.ok(document.querySelector('.docked-sidebar.left .dock-divider'));
     assert.equal(document.getElementById('panel-model')?.closest('.docked-sidebar.left')!=null,true);
-    assert.equal(document.getElementById('panel-move')?.closest('.docked-sidebar.left')!=null,true);
+    assert.equal(document.getElementById('panel-test')?.closest('.docked-sidebar.left')!=null,true);
   }finally{document.elementFromPoint=old;}
 });
 

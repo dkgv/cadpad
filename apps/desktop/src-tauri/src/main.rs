@@ -5,10 +5,10 @@ mod builtin;
 mod frontend_assets;
 mod menus;
 use builtin::{
-    agent_chat, agent_conversation, agent_revert_chat, agent_models, agent_settings, agent_start, agent_stop,
-    agent_turn, cloud_account, cloud_generate, cloud_generate_into_workspace, cloud_settings,
-    cloud_sign_in, cloud_stage_variant, configure_agent, connect_agent, forget_agent_key,
-    forget_cloud_key, set_agent_turn_timeout,
+    agent_chat, agent_conversation, agent_models, agent_revert_chat, agent_settings, agent_start,
+    agent_stop, agent_turn, cloud_account, cloud_generate, cloud_generate_into_workspace,
+    cloud_settings, cloud_sign_in, cloud_stage_variant, configure_agent, connect_agent,
+    forget_agent_key, forget_cloud_key, set_agent_turn_timeout,
 };
 mod files;
 mod git_status;
@@ -17,8 +17,8 @@ mod subscriptions;
 use agents::{
     approve_requirement, clean_cache, close_requirement_replay, complete_view, connect_activity,
     connect_motion, connect_view, cross_check_requirement, delete_requirement, disconnect_external,
-    interference, joint_coordinate, mcp_settings, motion, playback, rebuild, repair_display,
-    requirement_replay, requirements, set_requirement_settings, set_selection, simulation,
+    mcp_settings, motion, rebuild, repair_display, requirement_draft_preview, requirement_replay, requirements,
+    set_requirement_settings, set_selection,
 };
 use cadpad_core::{Core, error_value, worker::WorkerConfig};
 use files::{
@@ -335,27 +335,26 @@ fn main() {
             connect_activity,
             connect_motion,
             motion,
-            joint_coordinate,
-            simulation,
-            playback,
             requirements,
             cross_check_requirement,
             approve_requirement,
             set_requirement_settings,
             delete_requirement,
             requirement_replay,
+            requirement_draft_preview,
             close_requirement_replay,
             agents::place_model,
             agents::suggest_placements,
+            agents::find_model_face,
             agents::list_placements,
             agents::remove_placement,
             agents::placement_preview,
+            agents::placement_meshes,
             agents::apply_requirement_fix,
             agents::placement_choices_for_requirement,
             clean_cache,
             repair_display,
             rebuild,
-            interference,
             agent_models,
             agent_settings,
             set_agent_turn_timeout,

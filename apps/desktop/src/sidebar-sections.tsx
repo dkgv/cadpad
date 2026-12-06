@@ -12,7 +12,7 @@ export function SidebarSections({area,group,tabs,hosts,expanded,weights,onToggle
   const stack=useRef<HTMLDivElement>(null);
   const single=group.tabs.length===1&&!sectionMode;
   const active=group.active&&tabs[group.active]?group.active:group.tabs[0];
-  const viewTitle=group.tabs.includes('move')&&group.tabs.includes('simulate')?'Motion':tabs[active]?.title||'Sidebar';
+  const viewTitle=tabs[active]?.title||'Sidebar';
   const contextDrag=useDockDrag(),drag=sectionMode?null:contextDrag,hover=drag?.drag?.target?.area===area&&drag.drag.target.group===group.id?drag.drag.target:null;
   const before=hover?.edge==='center'?hover.before:null;
   const split=hover&&hover.edge!=='center'?hover:null;

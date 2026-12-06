@@ -285,9 +285,9 @@ async fn native_portable_project_context_keeps_source_presence_dimensions_record
     assert_eq!(broken["status"], "broken");
     assert!(broken.get("value").is_none());
     assert!(broken.get("start").is_none());
-    let start = opened.dispatch(&actor(),"control_playback",json!({"workspace_id":ws,"revision":revision,"expected_pose_version":0,"command":{"action":"start_recording","name":"Slide"}})).await.unwrap();
-    let moved = opened.dispatch(&actor(),"set_joint_coordinate",json!({"workspace_id":ws,"revision":revision,"expected_pose_version":start["snapshot"]["pose_version"],"joint_id":"slide","coordinate":0.12,"unit":"m"})).await.unwrap();
-    opened.dispatch(&actor(),"control_playback",json!({"workspace_id":ws,"revision":revision,"expected_pose_version":moved["snapshot"]["pose_version"],"command":{"action":"finish_recording"}})).await.unwrap();
+    let start = crate::motion_calls::motion_call(&opened, &(&actor()).actor, "control_playback", json!({"workspace_id":ws,"revision":revision,"expected_pose_version":0,"command":{"action":"start_recording","name":"Slide"}})).await.unwrap();
+    let moved = crate::motion_calls::motion_call(&opened, &(&actor()).actor, "set_joint_coordinate", json!({"workspace_id":ws,"revision":revision,"expected_pose_version":start["snapshot"]["pose_version"],"joint_id":"slide","coordinate":0.12,"unit":"m"})).await.unwrap();
+    crate::motion_calls::motion_call(&opened, &(&actor()).actor, "control_playback", json!({"workspace_id":ws,"revision":revision,"expected_pose_version":moved["snapshot"]["pose_version"],"command":{"action":"finish_recording"}})).await.unwrap();
     opened.save_project(&ws, &revision, None).await.unwrap();
     let recorded = context(&opened, &ws).await;
     assert_eq!(recorded["recordings"][0]["frame_count"], 2);
