@@ -282,8 +282,7 @@ impl Core {
                 .collect::<std::collections::BTreeMap<_, _>>()
         };
         sources.extend(overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
-        self.entry_analysis_request("index_sources", json!({"sources": sources}))
-            .await
+        self.index_sources(&sources).await
     }
     /// STL files already stored in the project folder. Scratchpads have none.
     pub async fn project_meshes(&self, workspace: &str) -> Result<Value> {
@@ -1500,9 +1499,7 @@ impl Core {
             if fingerprint == Some(observed.as_str()) {
                 return Ok(json!({"unchanged":true,"fingerprint":observed}));
             }
-            let mut index = self
-                .entry_analysis_request("index_sources", json!({"sources":sources}))
-                .await?;
+            let mut index = self.index_sources(&sources).await?;
             // Preview the exact disk text that was indexed, including new files.
             if let Some(files) = index["files"].as_array_mut() {
                 for file in files {
@@ -1531,8 +1528,23 @@ impl Core {
     }
     pub async fn index_project_folder(&self, directory: PathBuf) -> Result<Value> {
         let sources = Self::catalog_sources(directory).await?;
-        self.entry_analysis_request("index_sources", json!({"sources":sources}))
-            .await
+        self.index_sources(&sources).await
+    }
+    /// The worker's `index_sources` reply for `sources`, cached by their
+    /// content: the index reads the source text only, never disk or imports.
+    async fn index_sources(
+        &self,
+        sources: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Value> {
+        let key = crate::hash(&serde_json::to_string(sources)?);
+        if let Some(index) = self.source_indexes.get(&key) {
+            return Ok(index);
+        }
+        let index = self
+            .entry_analysis_request("index_sources", json!({"sources": sources}))
+            .await?;
+        self.source_indexes.insert(key, index.clone());
+        Ok(index)
     }
     async fn catalog_sources(
         directory: PathBuf,
@@ -1743,5 +1755,32 @@ mod missing_entry_tests {
             .insert(inputs.entry_point.clone(), "# user code".into());
         reset_missing_model_entry(&mut inputs);
         assert_eq!(inputs.files[&inputs.entry_point], "# user code");
+    }
+}
+
+/// Recent `index_sources` replies, newest last, keyed by a hash of the
+/// indexed sources. Small: one entry per project state being looked at.
+#[derive(Default)]
+pub(crate) struct SourceIndexCache(std::sync::Mutex<std::collections::VecDeque<(String, Value)>>);
+
+impl SourceIndexCache {
+    const CAPACITY: usize = 16;
+
+    fn get(&self, key: &str) -> Option<Value> {
+        let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let at = entries.iter().position(|(k, _)| k == key)?;
+        let entry = entries.remove(at)?;
+        let value = entry.1.clone();
+        entries.push_back(entry);
+        Some(value)
+    }
+
+    fn insert(&self, key: String, value: Value) {
+        let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|(k, _)| *k != key);
+        if entries.len() == Self::CAPACITY {
+            entries.pop_front();
+        }
+        entries.push_back((key, value));
     }
 }
