@@ -319,6 +319,19 @@ pub async fn requirement_replay(
     .map_err(error)
 }
 
+/// User-only: show a draft's planned states before approval. Measures and
+/// stores nothing; not an agent or MCP tool.
+#[tauri::command]
+pub async fn requirement_draft_preview(
+    core: State<'_, Core>,
+    request: cadpad_core::requirements::replay::DraftPreviewRequest,
+) -> Result<Value, Value> {
+    core.preview_requirement_draft(request)
+        .await
+        .map(|reply| json!(reply))
+        .map_err(error)
+}
+
 #[tauri::command]
 pub async fn close_requirement_replay(
     core: State<'_, Core>,
@@ -402,6 +415,28 @@ pub async fn place_model(
     .map_err(error)
 }
 
+/// The engine's face id for a face picked on the canvas, so a requirement's
+/// face chip can carry it (`face:A=plane_3@…`) and the compiler needs no assistant to find it.
+#[tauri::command]
+pub async fn find_model_face(
+    core: State<'_, Core>,
+    workspace: String,
+    entity: Entity,
+    model: Option<cadpad_core::requirements::ir::ModelRef>,
+) -> Result<Value, Value> {
+    core.find_model_face(
+        "local-user",
+        cadpad_core::requirements::placed::faces::FindModelFaceArgs {
+            workspace_id: workspace,
+            entity,
+            model,
+        },
+    )
+    .await
+    .map(|found| json!(found))
+    .map_err(error)
+}
+
 #[tauri::command]
 pub async fn suggest_placements(
     core: State<'_, Core>,
@@ -410,10 +445,16 @@ pub async fn suggest_placements(
     fixed: cadpad_core::requirements::placed::candidates::FixedRef,
     ask: Option<cadpad_core::requirements::placed::candidates::PlacementAsk>,
 ) -> Result<Value, Value> {
-    core.suggest_placements("local-user", &workspace, moving, fixed, ask.unwrap_or_default())
-        .await
-        .map(|reply| json!(reply))
-        .map_err(error)
+    core.suggest_placements(
+        "local-user",
+        &workspace,
+        moving,
+        fixed,
+        ask.unwrap_or_default(),
+    )
+    .await
+    .map(|reply| json!(reply))
+    .map_err(error)
 }
 
 #[tauri::command]
@@ -445,6 +486,18 @@ pub async fn placement_preview(
     size: u32,
 ) -> Result<Value, Value> {
     core.placement_preview(&workspace, parts, size)
+        .await
+        .map_err(error)
+}
+
+/// The posed meshes of a placement candidate, for its 3D view.
+#[tauri::command]
+pub async fn placement_meshes(
+    core: State<'_, Core>,
+    workspace: String,
+    parts: Vec<cadpad_core::requirements::placed::candidates::PosedPart>,
+) -> Result<Value, Value> {
+    core.placement_meshes(&workspace, parts)
         .await
         .map_err(error)
 }

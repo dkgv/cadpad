@@ -17,7 +17,8 @@ mod tests;
 pub mod types;
 
 pub use geometry::{
-    FeatureSource, FileFeatureSource, PartGeometry, is_step_path, tessellation_path,
+    DerivedModel, FeatureSource, FileFeatureSource, PartGeometry, code_key, is_step_path,
+    split_code_key, tessellation_path,
 };
 pub use hint::{PoseHint, context_of};
 pub use reconcile::{Change, ChangeKind, CurrentFiles, Reconciled, reconcile, world_poses};

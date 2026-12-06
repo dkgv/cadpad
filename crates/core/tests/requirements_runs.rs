@@ -321,6 +321,92 @@ async fn r1_turntable_rotates_freely() {
     );
 }
 
+/// Save `ir` as a draft only, returning its id and reviewed hashes.
+async fn save_draft(p: &Project, ir: &str) -> (String, StoredHashes) {
+    let ir: Value = serde_json::from_str(ir).unwrap();
+    let id = ir["id"].as_str().unwrap().to_owned();
+    let compiled = p
+        .call(None, json!({"action": "compile", "ir": ir}))
+        .await
+        .unwrap();
+    let token = p.catalog().await;
+    p.call(Some(&token), json!({"action": "save", "ir": ir}))
+        .await
+        .unwrap();
+    let hashes = serde_json::from_value(compiled["compiled"]["hashes"].clone()).unwrap();
+    (id, hashes)
+}
+
+#[tokio::test]
+async fn draft_preview_shows_planned_states_before_approval() {
+    use cadpad_core::requirements::replay::{DraftPreviewRequest, ReplayMode};
+    let p = open("turntable").await;
+    let (id, hashes) = save_draft(&p, R1).await;
+    assert_eq!(entry(&p.list().await, &id)["approval"], "draft");
+    let request = |state: usize, hashes: StoredHashes| DraftPreviewRequest {
+        workspace_id: p.workspace.clone(),
+        requirement_id: id.clone(),
+        hashes,
+        primitive_id: None,
+        state,
+    };
+    let shown = p
+        .core
+        .preview_requirement_draft(request(9, hashes.clone()))
+        .await
+        .unwrap();
+    // One check over 0..360 in 5 degree steps, labelled per state.
+    assert_eq!(shown.claims.len(), 1);
+    assert_eq!(shown.claims[0].states.len(), 73);
+    assert!(shown.claims[0].previewable);
+    assert_eq!(shown.replay.state_index, 9);
+    assert!(matches!(shown.replay.mode, ReplayMode::Rigid));
+    assert!(!shown.replay.view.as_ref().unwrap().temporary);
+    assert_eq!(shown.replay.moves[0]["op"], "rotate");
+    // The five moving parts, each against the base.
+    assert_eq!(shown.pair[0].len() + shown.pair[1].len(), 6, "{:?}", shown.pair);
+    // Nothing ran and nothing was approved.
+    let listed = entry(&p.list().await, &id);
+    assert_eq!(listed["approval"], "draft");
+    assert!(listed["last_result"].is_null());
+    // A preview of something other than the reviewed draft is refused.
+    let stale = StoredHashes {
+        plan: "other".into(),
+        ..hashes
+    };
+    let error = p
+        .core
+        .preview_requirement_draft(request(0, stale))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "REQUIREMENT_CHANGED");
+}
+
+#[tokio::test]
+async fn draft_preview_rebuilds_a_parameter_state() {
+    use cadpad_core::requirements::replay::{DraftPreviewRequest, ReplayMode};
+    let p = open("cabinet").await;
+    let (id, hashes) = save_draft(&p, E3).await;
+    let shown = p
+        .core
+        .preview_requirement_draft(DraftPreviewRequest {
+            workspace_id: p.workspace.clone(),
+            requirement_id: id,
+            hashes,
+            primitive_id: None,
+            state: 55,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(shown.replay.mode, ReplayMode::Parameter));
+    assert_eq!(shown.claims[0].states[55], "door_angle = 110°");
+    let view = shown.replay.view.clone().unwrap();
+    assert!(view.temporary);
+    let model = p.core.get_project(&view.workspace).await.unwrap();
+    assert_eq!(model["model"]["parameters"]["door_angle"]["value"], 110.0);
+    p.core.close_requirement_replay(&view.workspace).await.unwrap();
+}
+
 #[tokio::test]
 async fn e3_door_hits_the_frame_past_ninety_degrees() {
     let p = open("cabinet").await;
@@ -576,6 +662,23 @@ async fn contact_impulse_of_a_falling_body_is_sampled_from_the_proxy_trace() {
     assert!((3..20).contains(&tick), "{primitive}");
     // `worst` is for `for_all` claims only; a witness replaces it.
     assert!(primitive["worst"].is_null(), "{primitive}");
+    let replay = p
+        .core
+        .replay_requirement_state(
+            "user",
+            &p.workspace,
+            &id,
+            primitive["id"].as_str().unwrap(),
+            tick as usize,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        replay.mode,
+        cadpad_core::requirements::replay::ReplayMode::Simulation
+    ));
+    assert_eq!(replay.state_index, tick as usize);
+    assert!(replay.simulation_poses.unwrap().contains_key("ball"));
 }
 
 #[tokio::test]
@@ -1461,4 +1564,99 @@ async fn mounts_seats_a_mesh_on_a_model_through_matching_openings() {
     assert_eq!(bolts.len(), 4);
     assert!(bolts.iter().all(|b| b["clearance"].as_f64().unwrap() < 0.0));
     assert!(!mount.views[0].temporary && !mount.views[1].temporary);
+}
+
+/// A claim between an STL file and a code model: `nut.stl` must fit the
+/// hexagonal pocket of `frame.py#slab`. The code model is built and
+/// tessellated for placing, the pocket floor is the face the nut rests on,
+/// the engine offers the seat in the pocket, and once placed the claim runs
+/// on the meshes.
+#[tokio::test]
+async fn an_stl_nut_is_placed_in_the_pocket_of_a_code_model() {
+    let p = open("pocket").await;
+    let frame = json!({"entry": "frame.py", "builder": "slab"});
+    let nut = json!({"entry": "nut.stl", "builder": "$file"});
+    let faces = p
+        .core
+        .dispatch(
+            &agent(),
+            "describe_model_faces",
+            json!({"workspace_id": p.workspace, "model": frame}),
+        )
+        .await
+        .unwrap();
+    // The pocket floor: a plane facing +z below the slab's top (z = 6).
+    let floor = faces["faces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| {
+            f["kind"] == "plane"
+                && f["normal"][2].as_f64().unwrap_or(0.0) > 0.99
+                && f["center"][2].as_f64().unwrap() < 0.0
+        })
+        .unwrap_or_else(|| panic!("a pocket floor: {faces}"))["face"]
+        .clone();
+    let ask = json!([{"model": frame, "face": floor}]);
+    let outcome = p
+        .core
+        .dispatch(
+            &agent(),
+            "suggest_placements",
+            json!({"workspace_id": p.workspace, "moving_model": nut,
+                   "fixed": {"kind": "model", "model": frame}, "faces": ask}),
+        )
+        .await
+        .unwrap();
+    // A valid candidate puts the nut down in the pocket.
+    let pick = outcome["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["valid"] == true && c["pose"]["translation"][2].as_f64().unwrap() < 0.0)
+        .unwrap_or_else(|| panic!("a seat in the pocket: {outcome}"))["candidate_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    p.core
+        .place_model(
+            "user",
+            &p.workspace,
+            pick,
+            serde_json::from_value(nut.clone()).unwrap(),
+            serde_json::from_value(outcome["fixed"].clone()).unwrap(),
+            serde_json::from_value(json!({"faces": ask})).unwrap(),
+            cadpad_core::placements::ChosenBy::User,
+        )
+        .await
+        .unwrap();
+
+    let text = "@[nut.stl](nut.stl#$file) does not overlap @[frame](frame.py#slab)";
+    let ir = json!({
+        "ir_version": 1, "id": "nut-pocket", "name": "Nut fits the pocket", "text": text,
+        "claims": [{"id": "c1", "rule": "no_overlap", "span": [0, text.chars().count()],
+            "placement_faces": ask,
+            "args": {
+                "a": {"part": {"model": nut, "part": {"name": "nut.stl"}}},
+                "b": {"part": {"model": frame, "part": {"name": "model"}}}
+            }}]
+    })
+    .to_string();
+    let id = p.approve(&ir).await;
+    let result = p.run(&id).await;
+    assert_eq!(result["status"], "met", "{result}");
+    assert_eq!(result["body"]["primitives"][0]["primitive"], "placed_overlap");
+    let reason = result["body"]["primitives"][0]["worst"]["reason"].to_string();
+    assert!(reason.contains("held with play"), "{reason}");
+
+    // A pocket narrower than the nut (12.8 mm across flats): the placement no
+    // longer holds, and the requirement says why instead of passing.
+    p.edit("frame.py", "13.4 / 0.8660254", "12.8 / 0.8660254");
+    let narrow = p.run(&id).await;
+    assert_eq!(narrow["status"], "needs_review", "{narrow}");
+    assert!(
+        narrow["reasons"].to_string().contains("overlaps its partners"),
+        "{}",
+        narrow["reasons"]
+    );
 }

@@ -184,7 +184,10 @@ fn face_info(g: &PartGeometry, i: usize, ends: &[&Feature], outer: &[&Feature]) 
 }
 
 /// Every fitted face of `model`, largest first.
-pub fn model_faces(world: &PlacementWorld, model: &ModelRef) -> std::result::Result<ModelFacesReply, String> {
+pub fn model_faces(
+    world: &PlacementWorld,
+    model: &ModelRef,
+) -> std::result::Result<ModelFacesReply, String> {
     let g = geometry_of(world, model)?;
     let found = ends_of(&g.mesh, &g.features);
     let mut order: Vec<usize> = (0..g.features.len()).collect();
@@ -216,19 +219,23 @@ fn geometry_of(
     world: &PlacementWorld,
     model: &ModelRef,
 ) -> std::result::Result<std::sync::Arc<PartGeometry>, String> {
-    if !super::is_mesh_model(model) {
+    if !super::is_placeable_model(model) {
         return Err(format!(
-            "{} is not a model file (STL or STEP with builder $file)",
+            "{} is not a model the engine can place (an STL or STEP file with builder $file, or a code model)",
             model.entry
         ));
     }
-    let fingerprint = world
-        .files
-        .get(&model.entry)
-        .ok_or_else(|| format!("{} is not a model file of the project", model.entry))?;
+    let key = super::placement_key(model);
+    let fingerprint = world.files.get(&key).ok_or_else(|| {
+        if super::is_code_model(model) {
+            format!("{key} could not be built and turned into a mesh")
+        } else {
+            format!("{} is not a model file of the project", model.entry)
+        }
+    })?;
     world
         .source()
-        .geometry(&model.entry, fingerprint)
+        .geometry(&key, fingerprint)
         .ok_or_else(|| format!("the geometry of {} could not be read", model.entry))
 }
 
@@ -291,19 +298,41 @@ pub fn faces_at(g: &PartGeometry, probe: &FaceProbe) -> (Vec<usize>, bool) {
         let fits = match (&f.surface, probe.planar) {
             (Surface::Plane { .. }, true) => {
                 let (p, n) = plane(f).expect("a plane");
-                probe.normal.is_none_or(|m| m.normalize_or_zero().dot(n).abs() >= 0.98)
+                probe
+                    .normal
+                    .is_none_or(|m| m.normalize_or_zero().dot(n).abs() >= 0.98)
                     && (probe.point - p).dot(n).abs() <= tol
             }
             (Surface::Plane { .. }, false) => false,
             (Surface::Sphere { center, radius, .. }, false) => {
-                probe.radius.is_none_or(|r| (r - radius).abs() <= tol.max(0.02 * radius))
+                probe
+                    .radius
+                    .is_none_or(|r| (r - radius).abs() <= tol.max(0.02 * radius))
                     && (probe.point - DVec3::from_array(*center)).length() <= radius + tol
             }
-            (Surface::Cylinder { axis_point, axis, radius, .. }, false)
-            | (Surface::Torus { center: axis_point, axis, major_radius: radius, .. }, false) => {
+            (
+                Surface::Cylinder {
+                    axis_point,
+                    axis,
+                    radius,
+                    ..
+                },
+                false,
+            )
+            | (
+                Surface::Torus {
+                    center: axis_point,
+                    axis,
+                    major_radius: radius,
+                    ..
+                },
+                false,
+            ) => {
                 let (q, e) = (DVec3::from_array(*axis_point), DVec3::from_array(*axis));
                 let w = probe.point - q;
-                probe.radius.is_none_or(|r| (r - radius).abs() <= tol.max(0.02 * radius))
+                probe
+                    .radius
+                    .is_none_or(|r| (r - radius).abs() <= tol.max(0.02 * radius))
                     && (w - e * w.dot(e)).length() <= radius + tol
             }
             (Surface::Cone { .. }, false) => probe.radius.is_none(),
@@ -333,8 +362,11 @@ pub fn faces_at(g: &PartGeometry, probe: &FaceProbe) -> (Vec<usize>, bool) {
     // Nothing fits the measurements (a mesh display face across several
     // fitted faces, or a face the fit left out): the closest face.
     let nearest = (0..g.features.len()).min_by(|&a, &b| {
-        distance_to(&g.mesh, &g.features[a], probe.point)
-            .total_cmp(&distance_to(&g.mesh, &g.features[b], probe.point))
+        distance_to(&g.mesh, &g.features[a], probe.point).total_cmp(&distance_to(
+            &g.mesh,
+            &g.features[b],
+            probe.point,
+        ))
     });
     (nearest.into_iter().collect(), false)
 }
@@ -347,7 +379,7 @@ impl Core {
         workspace_id: &str,
         model: ModelRef,
     ) -> Result<ModelFacesReply> {
-        self.ensure_step_tessellations(workspace_id, actor, std::slice::from_ref(&model.entry))
+        self.ensure_tessellations(workspace_id, actor, &[super::placement_key(&model)])
             .await?;
         let world = self.placement_world_of(workspace_id).await?;
         tokio::task::spawn_blocking(move || model_faces(&world, &model))
@@ -357,11 +389,7 @@ impl Core {
     }
 
     /// `find_model_face`.
-    pub async fn find_model_face(
-        &self,
-        actor: &str,
-        args: FindModelFaceArgs,
-    ) -> Result<FoundFace> {
+    pub async fn find_model_face(&self, actor: &str, args: FindModelFaceArgs) -> Result<FoundFace> {
         let invalid = |m: String| Error::domain("INVALID_PLACEMENT", m);
         let model = match args.model {
             Some(m) => m,
@@ -374,9 +402,9 @@ impl Core {
                     )
                 })?,
         };
-        if !super::is_mesh_model(&model) {
+        if !super::is_placeable_model(&model) {
             return Err(invalid(format!(
-                "{} is not a model file (STL or STEP); faces of code models are named with features= in their source",
+                "{} is not a model the engine can place (an STL or STEP file, or a code model)",
                 model.entry
             )));
         }
@@ -404,7 +432,11 @@ impl Core {
         }
         let vec = |v: &serde_json::Value| -> Option<DVec3> {
             let a = v.as_array()?;
-            Some(DVec3::new(a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?))
+            Some(DVec3::new(
+                a.first()?.as_f64()?,
+                a.get(1)?.as_f64()?,
+                a.get(2)?.as_f64()?,
+            ))
         };
         // A model file's tab shows the file in its own frame: the world
         // coordinates of the view are the file's.
@@ -422,7 +454,7 @@ impl Core {
             radius: item["radius"].as_f64(),
             planar,
         };
-        self.ensure_step_tessellations(&args.workspace_id, actor, std::slice::from_ref(&model.entry))
+        self.ensure_tessellations(&args.workspace_id, actor, &[super::placement_key(&model)])
             .await?;
         let world = self.placement_world_of(&args.workspace_id).await?;
         tokio::task::spawn_blocking(move || {
@@ -494,7 +526,10 @@ mod tests {
             },
         );
         assert!(exact);
-        assert!(matches!(g.features[hits[0]].surface, Surface::Cylinder { .. }));
+        assert!(matches!(
+            g.features[hits[0]].surface,
+            Surface::Cylinder { .. }
+        ));
     }
 
     #[test]
@@ -504,7 +539,10 @@ mod tests {
         let infos: Vec<FaceInfo> = (0..g.features.len())
             .map(|i| face_info(&g, i, &found.ends, &found.outer))
             .collect();
-        let ends: Vec<&FaceInfo> = infos.iter().filter(|f| f.roles.contains(&"end".into())).collect();
+        let ends: Vec<&FaceInfo> = infos
+            .iter()
+            .filter(|f| f.roles.contains(&"end".into()))
+            .collect();
         assert_eq!(ends.len(), 2);
         assert!(ends.iter().all(|f| f.normal.unwrap()[0].abs() > 0.99));
         assert!(infos.iter().all(|f| f.description.contains("plane")));

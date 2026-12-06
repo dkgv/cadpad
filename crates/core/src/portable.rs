@@ -193,6 +193,15 @@ fn open_regular_project_file(path: &Path) -> Result<fs::File> {
     }
     Ok(file)
 }
+/// SHA-256 of a regular project file, streamed: same value as
+/// `bytes_hash` of its bytes, at any size, in constant memory. For
+/// fingerprints only; a file is still size-checked when its content is read.
+pub fn file_hash(path: &Path) -> Result<String> {
+    let mut file = open_regular_project_file(path)?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher)?;
+    Ok(format!("{:x}", hasher.finalize()))
+}
 pub fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     open_regular_project_file(path)?
@@ -653,7 +662,9 @@ pub fn read_manifest(directory: &Path) -> Result<Manifest> {
             "Project requires schema 1, 2 or 3 and millimetre CAD units",
         ));
     }
-    crate::requirements::catalog::load(&metadata, crate::requirements::catalog::Stored::of(&manifest))?;
+    // The requirement catalog is not checked here: Save writes
+    // requirements.json before project.json, so a build reading the folder
+    // in between would see a stale digest. Opening a project checks it.
     Ok(manifest)
 }
 pub fn read_project(directory: &Path) -> Result<Loaded> {
@@ -669,7 +680,6 @@ fn read_project_with_assets(directory: &Path, retain_blobs: bool) -> Result<Load
     let root = directory.canonicalize()?;
     let metadata = metadata_directory(&root)?;
     let manifest: Manifest = json_file(&metadata, "project.json")?;
-    crate::requirements::catalog::load(&metadata, crate::requirements::catalog::Stored::of(&manifest))?;
     if !matches!(manifest.schema_version, 1 | 2 | 3) || manifest.units != "mm" {
         return Err(Error::domain(
             "UNSUPPORTED_OPERATION",
@@ -1497,5 +1507,19 @@ mod mesh_tests {
             files,
             vec!["assets/mesh.stl".to_string(), "refs/part.stl".to_string()]
         );
+    }
+}
+
+#[cfg(test)]
+mod hash_tests {
+    use super::{ASSET_LIMIT, bytes_hash, file_hash};
+
+    #[test]
+    fn streamed_file_hash_matches_bytes_hash_past_the_asset_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.step");
+        let bytes: Vec<u8> = (0..ASSET_LIMIT + 4096).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(file_hash(&path).unwrap(), bytes_hash(&bytes));
     }
 }

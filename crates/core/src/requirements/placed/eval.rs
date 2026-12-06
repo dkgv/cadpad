@@ -15,7 +15,7 @@
 //! for a pin).
 use super::motion::{MoverInput, Sample, Sweep, grid, motion_of, span_of};
 use super::world::PlacementWorld;
-use crate::mates::measure::{PreparedMesh, min_clearance, overlap_depth};
+use crate::mates::measure::{OverlapTracker, PreparedMesh, min_clearance, overlap_depth};
 use crate::mates::types::Pose;
 use crate::placements::Placement;
 use crate::requirements::ir::{Arg, PartRef, Pin};
@@ -48,7 +48,7 @@ pub fn instance_for<'a>(
     world: &'a PlacementWorld,
     reference: &PartRef,
 ) -> Result<&'a Placement, String> {
-    let entry = &reference.model.entry;
+    let entry = &super::placement_key(&reference.model);
     let all = world.instances_of(entry);
     match &reference.instance {
         Some(id) => all
@@ -205,7 +205,8 @@ pub fn relative_sweep(
         let Some(m) = motion_of(world, p)? else {
             continue;
         };
-        if m.freedoms.is_empty() {
+        // A part with only play is judged at its seat but still reported.
+        if m.freedoms.is_empty() && m.play.is_empty() {
             continue;
         }
         geometries.push(
@@ -297,10 +298,20 @@ pub fn measure_until(
     stop_above: Option<f64>,
 ) -> Result<Measured, String> {
     let mut worst: Option<(f64, &Sample)> = None;
+    // Consecutive samples are close: the tracker reuses what earlier ones
+    // proved and gives `overlap_depth` exactly. Open meshes have none and
+    // get `overlap_depth`'s error.
+    let mut tracker = match check {
+        Check::Overlap => OverlapTracker::new(moving, fixed),
+        Check::Clearance => None,
+    };
     for s in &sweep.samples {
         let v = match check {
-            Check::Overlap => overlap_depth(moving, &s.pose, fixed, &s.other)
-                .map_err(|e| format!("{CANNOT_VERIFY}: {e}"))?,
+            Check::Overlap => match &mut tracker {
+                Some(tracker) => tracker.depth(&s.pose, &s.other),
+                None => overlap_depth(moving, &s.pose, fixed, &s.other)
+                    .map_err(|e| format!("{CANNOT_VERIFY}: {e}"))?,
+            },
             Check::Clearance => {
                 min_clearance(moving, &s.pose, fixed, &s.other)
                     .map_err(|e| format!("{CANNOT_VERIFY}: {e}"))?

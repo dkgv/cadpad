@@ -81,54 +81,95 @@ impl Core {
             .project_source_catalog_with_overrides(&project, &revision, None, &overrides)
             .await?;
         let current_model = self.requirement_view_model(workspace).await?;
-        let mut builds = BTreeMap::new();
-        let mut views = BTreeMap::new();
+        // Models build in their own views, independently: open and wait for
+        // all of them at once so a snapshot costs its slowest build, not the
+        // sum. Results are keyed by model, so the order they finish in does
+        // not matter.
+        let mut pending = tokio::task::JoinSet::new();
+        let overrides = Arc::new(overrides);
         for (model, _) in models_from_catalog(&catalog) {
             if referenced.is_some_and(|wanted| !wanted.contains(&model)) {
                 continue;
             }
-            let built = if current_model.as_ref() == Some(&model) {
-                self.requirement_model_snapshot(workspace, &model).await
-            } else {
-                let opened = self
-                    .open_requirement_model(
-                        &project,
-                        &revision,
-                        &model.entry,
-                        &model.builder,
-                        actor,
-                        cached_views.get(&model).map(String::as_str),
-                        &overrides,
-                    )
-                    .await;
-                match opened {
-                    Ok((view, job)) => {
-                        let built = self.read_built_view(&view, &job.id, &model).await;
-                        if built.is_err() && cached_views.get(&model) != Some(&view) {
-                            let _ = self.forget_workspace(&view).await;
+            let core = self.clone();
+            let workspace = workspace.to_owned();
+            let current = current_model.as_ref() == Some(&model);
+            let (project, revision, actor) = (project.clone(), revision.clone(), actor.to_owned());
+            let cached = cached_views.get(&model).cloned();
+            let overrides = overrides.clone();
+            pending.spawn(async move {
+                let built = if current {
+                    core.requirement_model_snapshot(&workspace, &model).await
+                } else {
+                    let opened = core
+                        .open_requirement_model(
+                            &project,
+                            &revision,
+                            &model.entry,
+                            &model.builder,
+                            &actor,
+                            cached.as_deref(),
+                            &overrides,
+                        )
+                        .await;
+                    match opened {
+                        Ok((view, job)) => {
+                            let built = core.read_built_view(&view, &job.id, &model).await;
+                            if built.is_err() && cached.as_deref() != Some(view.as_str()) {
+                                let _ = core.forget_workspace(&view).await;
+                            }
+                            built
                         }
-                        built
+                        Err(error) => Err(error.to_string()),
                     }
-                    Err(error) => Err(error.to_string()),
+                };
+                (model, built)
+            });
+        }
+        let mut builds = BTreeMap::new();
+        let mut views = BTreeMap::new();
+        while let Some(joined) = pending.join_next().await {
+            let (model, built) = joined.map_err(|e| {
+                Error::domain("APP_UNAVAILABLE", format!("Model build task failed: {e}"))
+            })?;
+            match built {
+                Ok((view, project_json)) => {
+                    views.insert(model.clone(), view);
+                    builds.insert(model, Ok(project_json));
                 }
-            };
-            if let Ok((view, project_json)) = built {
-                views.insert(model.clone(), view);
-                builds.insert(model, Ok(project_json));
-            } else if let Err(message) = built {
-                builds.insert(model, Err(message));
+                Err(message) => {
+                    builds.insert(model, Err(message));
+                }
             }
         }
         let mut snapshot = super::snapshot::snapshot_from_values(&catalog, &builds);
-        // STEP files that a claim may place next to another file need their
-        // tessellation before the placements are read.
-        let files: Vec<String> = builds
+        // STEP files and code models that a claim may place next to a mesh
+        // file need their tessellation before the placements are read.
+        let placeable: Vec<&ModelRef> = builds
             .keys()
-            .filter(|m| super::placed::is_mesh_model(m))
-            .map(|m| m.entry.clone())
+            .filter(|m| super::placed::is_placeable_model(m))
             .collect();
-        if files.len() > 1 {
-            let _ = self.ensure_step_tessellations(workspace, actor, &files).await;
+        if placeable.len() > 1 && placeable.iter().any(|m| super::placed::is_mesh_model(m)) {
+            let keys: Vec<String> = placeable
+                .iter()
+                .map(|m| super::placed::placement_key(m))
+                .collect();
+            // Export from the views just built rather than building each
+            // model again. Tessellations are keyed on the sources on disk, so
+            // only views built from them qualify: none when there are unsaved
+            // edits, and never the caller's own tab.
+            let reusable: BTreeMap<ModelRef, ModelView> = if overrides.is_empty() {
+                views
+                    .iter()
+                    .filter(|(_, view)| view.workspace != workspace)
+                    .map(|(model, view)| (model.clone(), view.clone()))
+                    .collect()
+            } else {
+                BTreeMap::new()
+            };
+            let _ = self
+                .ensure_tessellations_with(workspace, actor, &keys, &reusable)
+                .await;
         }
         snapshot.placements = self.placement_world(workspace).await;
         Ok(LiveSnapshot { snapshot, views })
@@ -182,12 +223,16 @@ impl Core {
                 .max(30_000),
         );
         let waited = tokio::time::timeout(patience, async {
+            // Poll quickly at first (a cached view is done at once), backing
+            // off to 20 ms for real builds.
+            let mut pause = Duration::from_millis(2);
             loop {
                 let job = self.get_job(view, job_id).await?;
                 if !matches!(job.state, JobState::Queued | JobState::Running) {
                     return Ok::<_, Error>(job);
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(Duration::from_millis(20));
             }
         })
         .await;
@@ -209,22 +254,36 @@ impl Core {
         self.requirement_model_snapshot(view, model).await
     }
 
+    /// The built model of a view, as much of its `get_project` reply as the
+    /// compiler reads (`revision`, `entry_point`, `model`, `mechanism`, plus
+    /// the `input_fingerprint` hashes key on: see `built_from_project`). Read straight from the workspace:
+    /// a requirement never needs the display data `get_project` verifies.
     async fn requirement_model_snapshot(
         &self,
         view: &str,
         model: &ModelRef,
     ) -> std::result::Result<(ModelView, Value), String> {
-        let mut project = self.get_project(view).await.map_err(|e| e.to_string())?;
+        let _memory = self.pin_workspace(view).await.map_err(|e| e.to_string())?;
+        let mut project = {
+            let all = self.workspace(view).await.map_err(|e| e.to_string())?;
+            let ws = all.get(view).ok_or("Unknown workspace")?;
+            let revision = ws.stored.current_revision();
+            let mut project = json!({
+                "revision": revision.id,
+                "entry_point": revision.inputs.entry_point,
+                "model": revision.model,
+                "mechanism": revision.inputs.mechanism,
+            });
+            // Every view of a model gets its own revision id; what it was
+            // built from is the same. Requirement hashes key on the latter,
+            // so the project and an open model tab compile to the same
+            // manifest.
+            if let Ok(inputs) = crate::portable::fingerprint(&revision.inputs) {
+                project["input_fingerprint"] = Value::String(inputs);
+            }
+            project
+        };
         name_adapter_builders(&mut project, model);
-        // Every view of a model gets its own revision id; what it was built
-        // from is the same. Requirement hashes key on the latter, so the
-        // project and an open model tab compile to the same manifest.
-        if let Ok(all) = self.workspace(view).await
-            && let Some(ws) = all.get(view)
-            && let Ok(inputs) = crate::portable::fingerprint(&ws.stored.current_revision().inputs)
-        {
-            project["input_fingerprint"] = Value::String(inputs);
-        }
         let revision = project["revision"].as_str().unwrap_or_default().to_string();
         Ok((
             ModelView {

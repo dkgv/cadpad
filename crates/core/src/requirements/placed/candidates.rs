@@ -19,14 +19,14 @@ use super::eval::{Check, measure_until};
 use super::motion::{Motion, mate_kind_name, span_of, sweep};
 use super::world::PlacementWorld;
 use crate::mates::compose::Posed;
-use crate::mates::measure::{MeshScorer, PreparedMesh, surface_deviation};
+use crate::mates::measure::{MeshScorer, PreparedMesh, surface_deviation_capped};
+use crate::mates::solve::solve_mates_all;
 use crate::mates::solve::{Model, SuggestOptions, suggest};
 use crate::mates::types::{Candidate, Feature, Freedom, Mate, Mesh, Pose, Surface};
 use crate::placements::assembly::{Fixed, MAX_OVERLAP, PlacedPartner};
-use crate::placements::signature::describe;
+use crate::placements::signature::{PartFrame, describe};
 use crate::placements::{MateKind, PartGeometry, Placement, Status};
 use crate::portable;
-use crate::mates::solve::solve_mates_all;
 use crate::requirements::ir::{Claim, FaceRef, ModelRef, PlacementIntent};
 use glam::DVec3;
 use schemars::JsonSchema;
@@ -39,8 +39,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub const EQUIVALENT_WITHIN_MM: f64 = 0.05;
 
 /// What the user asked of a placement beyond "somehow": how the parts go
-/// together (`intent`) and faces it must use (`faces`, at most one per
-/// file). The default asks nothing and offers every placement.
+/// together (`intent`) and faces it must use (`faces`: at most one of the
+/// moving file; several of the fixed side mean the cavity they bound). The default asks nothing and offers every placement.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlacementAsk {
@@ -282,7 +282,7 @@ pub fn partners_of(
             Some(instance.clone())
         }
         FixedRef::Model { model } => {
-            let instances = world.instances_of(&model.entry);
+            let instances = world.instances_of(&super::placement_key(model));
             match instances.as_slice() {
                 [] => None,
                 [one] => Some(one.instance.clone()),
@@ -329,7 +329,7 @@ pub fn partners_of(
             };
             let fingerprint = world
                 .files
-                .get(&model.entry)
+                .get(&super::placement_key(model))
                 .ok_or_else(|| {
                     invalid(format!(
                         "{} is not a model file of the project",
@@ -339,14 +339,14 @@ pub fn partners_of(
                 .clone();
             let geometry = world
                 .source()
-                .geometry(&model.entry, &fingerprint)
+                .geometry(&super::placement_key(model), &fingerprint)
                 .ok_or_else(|| {
                     invalid(format!("the geometry of {} could not be read", model.entry))
                 })?;
             Ok((
                 vec![PartnerSetup {
                     instance: None,
-                    path: model.entry.clone(),
+                    path: super::placement_key(model),
                     fingerprint,
                     geometry,
                     pose: Pose::IDENTITY,
@@ -465,15 +465,19 @@ fn same_family(prepared: &PreparedMesh, mesh: &Mesh, k: &Candidate, c: &Candidat
             return false;
         }
     }
-    let deviation = |p: &Pose| surface_deviation(prepared, p, prepared, &c.pose);
+    // Only comparisons are made (against the threshold, or the best angle
+    // so far), so each deviation stops as soon as it exceeds what it is
+    // compared with: same outcome, a few projections per clearly-off pose.
+    let deviation =
+        |p: &Pose, cap: f64| surface_deviation_capped(prepared, p, prepared, &c.pose, cap);
     match spins.as_slice() {
-        [] => deviation(&pose) <= EQUIVALENT_WITHIN_MM,
+        [] => deviation(&pose, EQUIVALENT_WITHIN_MM) <= EQUIVALENT_WITHIN_MM,
         [(p, u)] => {
             let at = |deg: f64| spin(*p, *u, deg.to_radians()).then_after(&pose);
             let mut best = (f64::INFINITY, 0.0);
             let mut deg = 0.0;
             while deg < 360.0 {
-                let d = deviation(&at(deg));
+                let d = deviation(&at(deg), best.0);
                 if d < best.0 {
                     best = (d, deg);
                 }
@@ -481,7 +485,7 @@ fn same_family(prepared: &PreparedMesh, mesh: &Mesh, k: &Candidate, c: &Candidat
             }
             let mut deg = best.1 - 5.0;
             while deg <= best.1 + 5.0 {
-                best.0 = best.0.min(deviation(&at(deg)));
+                best.0 = best.0.min(deviation(&at(deg), best.0));
                 deg += 0.5;
             }
             best.0 <= EQUIVALENT_WITHIN_MM
@@ -593,7 +597,7 @@ pub fn suggest_between(
 ) -> Result<Arc<Suggestion>, String> {
     let fingerprint = world
         .files
-        .get(&moving.entry)
+        .get(&super::placement_key(moving))
         .ok_or_else(|| {
             invalid(format!(
                 "{} is not a model file of the project",
@@ -603,7 +607,7 @@ pub fn suggest_between(
         .clone();
     let moving_geometry = world
         .source()
-        .geometry(&moving.entry, &fingerprint)
+        .geometry(&super::placement_key(moving), &fingerprint)
         .ok_or_else(|| {
             invalid(format!(
                 "the geometry of {} could not be read (is it an STL mesh, or a STEP file that could not be tessellated?)",
@@ -613,13 +617,17 @@ pub fn suggest_between(
     let (partners, resolved) = partners_of(world, fixed)?;
     let key = portable::bytes_hash(
         format!(
-            "{fingerprint}|{}|{}",
+            // Paths too: the outcome names them, and two models may share
+            // geometry (a copied file, a code model built like a file).
+            "{fingerprint}|{}|{}|{}",
+            super::placement_key(moving),
             serde_json::to_string(ask).unwrap_or_default(),
             partners
                 .iter()
                 .map(|p| format!(
-                    "{}:{}:{}",
+                    "{}:{}:{}:{}",
                     p.instance.as_deref().unwrap_or(""),
+                    p.path,
                     p.fingerprint,
                     serde_json::to_string(&p.pose).unwrap_or_default()
                 ))
@@ -641,6 +649,40 @@ pub fn suggest_between(
             )
         })
         .clone()
+}
+
+/// `f(0..n)` collected in index order, run on a bounded set of scoped
+/// threads that pull indices from a shared counter: each candidate's
+/// work is independent, and the order of results never depends on timing.
+fn par_map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |w| w.get())
+        .min(n)
+        .max(1);
+    if workers == 1 {
+        return (0..n).map(f).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<T>>> =
+        (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    let out = f(i);
+                    *slots[i].lock().unwrap() = Some(out);
+                }
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .map(|m| m.into_inner().unwrap().expect("every index is filled"))
+        .collect()
 }
 
 fn compute(
@@ -676,47 +718,96 @@ fn compute(
         features: &merged.features,
     };
     let scorer = MeshScorer::default();
-    let anchors = anchors_of(ask, moving, &moving_geometry, &partners, &merged.features)?;
+    let anchors = anchors_of(
+        ask,
+        moving,
+        &moving_geometry,
+        &partners,
+        &merged.features,
+        &merged.mesh,
+    )?;
+    let moving_centroid = PartFrame::of(&moving_geometry.mesh).centroid;
+    let qualifies = |c: &Candidate| anchors.qualifies(c, moving_centroid);
     let raw = if ask.intent.is_any() {
         let mut raw = suggest(&moving_model, &fixed_model, &scorer, &options);
         if anchors.any() {
-            raw.retain(|c| anchors.used_by(&c.mates));
-            if let (Some(m), Some(f)) = (&anchors.moving, &anchors.fixed) {
-                // The user's two faces mated directly, whatever the search
-                // ranked: every kind of mate they can make.
-                for mate in [
-                    Mate::Coincident { moving: m.clone(), fixed: f.clone() },
-                    Mate::Concentric { moving: m.clone(), fixed: f.clone() },
-                    Mate::Tangent { moving: m.clone(), fixed: f.clone() },
-                    Mate::Centered { moving: m.clone(), fixed: f.clone() },
-                ] {
-                    if let Ok(found) = solve_mates_all(
-                        &moving_model,
-                        &fixed_model,
-                        &[mate],
-                        &scorer,
-                        &options,
-                        crate::placements::assembly::MAX_SOLUTIONS,
-                    ) {
-                        raw.extend(found);
+            raw.retain(|c| qualifies(c));
+            // The user's faces mated directly, whatever the search ranked:
+            // every kind of mate they can make, with each asked face of the
+            // fixed side. With no moving face asked and nothing found by the
+            // search (it proposes seats from the large faces, not a small
+            // pocket's walls), every face of the moving part is tried
+            // against the asked fixed faces, in id order.
+            let movers: Vec<&str> = match &anchors.moving {
+                Some(m) => vec![m.as_str()],
+                None if raw.is_empty() && !anchors.fixed.is_empty() => moving_geometry
+                    .features
+                    .iter()
+                    .map(|f| f.id.as_str())
+                    .collect(),
+                None => Vec::new(),
+            };
+            let mut direct = Vec::new();
+            for m in movers {
+                for f in &anchors.fixed {
+                    for mate in [
+                        Mate::Coincident {
+                            moving: m.to_string(),
+                            fixed: f.clone(),
+                        },
+                        Mate::Concentric {
+                            moving: m.to_string(),
+                            fixed: f.clone(),
+                        },
+                        Mate::Tangent {
+                            moving: m.to_string(),
+                            fixed: f.clone(),
+                        },
+                        Mate::Centered {
+                            moving: m.to_string(),
+                            fixed: f.clone(),
+                        },
+                    ] {
+                        if let Ok(found) = solve_mates_all(
+                            &moving_model,
+                            &fixed_model,
+                            &[mate],
+                            &scorer,
+                            &options,
+                            crate::placements::assembly::MAX_SOLUTIONS,
+                        ) {
+                            direct.extend(found);
+                        }
                     }
                 }
             }
+            // Several fixed faces bound a region: a direct mate that puts
+            // the part elsewhere is no answer to the ask.
+            raw.extend(direct.into_iter().filter(|c| qualifies(c)));
             if raw.is_empty() {
                 return Err(anchors.nothing_found(&moving.entry));
             }
         }
         raw
     } else {
-        super::intent::intent_candidates(
+        // An intent takes one fixed face: the first asked. The other asked
+        // faces still qualify its results (`Anchors::qualifies`).
+        let mut found = super::intent::intent_candidates(
             ask.intent,
             &moving_model,
             &fixed_model,
             anchors.moving.as_deref(),
-            anchors.fixed.as_deref(),
+            anchors.fixed.first().map(String::as_str),
             &scorer,
             &options,
-        )?
+        )?;
+        if anchors.fixed.len() > 1 {
+            found.retain(|c| qualifies(c));
+            if found.is_empty() {
+                return Err(anchors.nothing_found(&moving.entry));
+            }
+        }
+        found
     };
     let _ = Posed {
         prefix: "",
@@ -767,19 +858,40 @@ fn compute(
     }
 
     let closed = moving_prepared.is_closed() && fixed_prepared.is_closed();
-    let mut details = Vec::new();
-    let mut infos = Vec::new();
-    let mut all_facts: Vec<Vec<String>> = Vec::new();
-    for c in &kept {
-        let mut id = candidate_id(&fingerprint, &c.mates, &partners);
-        // Candidates that share mates but are not the same placement get
-        // a counter, in the solver's deterministic order.
-        let mut n = 1;
-        while details.iter().any(|d: &CandidateDetail| d.id == id) {
-            n += 1;
-            let hash = portable::bytes_hash(format!("{id}#{n}").as_bytes());
-            id = format!("cand_{}", &hash[..12]);
+    // Each candidate's motion to sweep: a part held in a pocket has play,
+    // judged at its centred seat (shown with the candidate's freedoms).
+    let motions: Vec<Motion> = par_map(kept.len(), |i| {
+        let c = &kept[i];
+        let mut motion = Motion {
+            reference: c.pose,
+            freedoms: c.free.clone(),
+            play: Vec::new(),
+        };
+        if closed {
+            super::motion::hold_play(
+                &mut motion,
+                &moving_geometry.mesh,
+                &moving_prepared,
+                &fixed_prepared,
+                MAX_OVERLAP,
+            );
         }
+        motion
+    });
+    if closed {
+        for (c, motion) in kept.iter_mut().zip(&motions) {
+            c.free = motion
+                .freedoms
+                .iter()
+                .chain(&motion.play)
+                .cloned()
+                .collect();
+        }
+    }
+    // The sweep and overlap check per candidate are the slow part and read
+    // only shared data: judge them in parallel, in candidate order.
+    let judged: Vec<(Vec<String>, String)> = par_map(kept.len(), |i| {
+        let motion = &motions[i];
         let mut problems = Vec::new();
         let mut checked = String::new();
         if !closed {
@@ -787,13 +899,9 @@ fn compute(
                 "{CANNOT_VERIFY_PREFIX}: an open mesh has no inside, so overlap cannot be judged"
             ));
         } else {
-            let motion = Motion {
-                reference: c.pose,
-                freedoms: c.free.clone(),
-            };
             let span = span_of(&moving_geometry.mesh, &merged.mesh);
             match sweep(
-                &motion,
+                motion,
                 &moving_geometry.mesh,
                 Some(&moving_prepared),
                 span,
@@ -821,6 +929,21 @@ fn compute(
                 Err(e) => problems.push(e),
             }
         }
+        (problems, checked)
+    });
+    let mut details = Vec::new();
+    let mut infos = Vec::new();
+    let mut all_facts: Vec<Vec<String>> = Vec::new();
+    for (c, (problems, checked)) in kept.iter().zip(judged) {
+        let mut id = candidate_id(&fingerprint, &c.mates, &partners);
+        // Candidates that share mates but are not the same placement get
+        // a counter, in the solver's deterministic order.
+        let mut n = 1;
+        while details.iter().any(|d: &CandidateDetail| d.id == id) {
+            n += 1;
+            let hash = portable::bytes_hash(format!("{id}#{n}").as_bytes());
+            id = format!("cand_{}", &hash[..12]);
+        }
         let valid = problems.is_empty();
         all_facts.push(facts_of(c, &merged, &partners));
         let mut parts: Vec<PosedPart> = partners
@@ -832,7 +955,7 @@ fn compute(
             })
             .collect();
         parts.push(PosedPart {
-            path: moving.entry.clone(),
+            path: super::placement_key(moving),
             pose: c.pose,
             moving: true,
         });
@@ -888,7 +1011,7 @@ fn compute(
     let result = Arc::new(Suggestion {
         outcome,
         details,
-        moving_path: moving.entry.clone(),
+        moving_path: super::placement_key(moving),
         moving_fingerprint: fingerprint,
         moving: moving_geometry,
         partners,
@@ -904,29 +1027,65 @@ pub const CANNOT_VERIFY_PREFIX: &str = super::eval::CANNOT_VERIFY;
 /// fixed side (`<instance>:<id>`, `pending:<id>` for a part not placed yet).
 struct Anchors {
     moving: Option<String>,
-    fixed: Option<String>,
+    /// Every asked face of the fixed side, in the order asked.
+    fixed: Vec<String>,
+    /// With two or more fixed faces: the box (min, max, in the fixed frame)
+    /// of the region they bound, widened by `REGION_TOLERANCE_MM`.
+    region: Option<[DVec3; 2]>,
     /// For messages: `model face` of each.
     labels: Vec<String>,
 }
 
+/// How far (mm) outside the box of the asked faces the moving part's centre
+/// may be and still count as inside the region they bound: the faces' own
+/// extent is exact, this absorbs tessellation and a centroid that is not
+/// at the middle of a part's bounding box.
+pub const REGION_TOLERANCE_MM: f64 = 0.5;
+
 impl Anchors {
     fn any(&self) -> bool {
-        self.moving.is_some() || self.fixed.is_some()
+        self.moving.is_some() || !self.fixed.is_empty()
+    }
+
+    /// A candidate answers the ask when its mates use the asked moving face
+    /// (if any) and at least one asked fixed face; and, with two or more
+    /// fixed faces, the part sits in "the slot formed by these faces": its
+    /// posed centroid lies in the axis-aligned box of those faces' triangles
+    /// (plus `REGION_TOLERANCE_MM`). A single face constrains only the mate.
+    fn qualifies(&self, c: &Candidate, moving_centroid: DVec3) -> bool {
+        if !self.used_by(&c.mates) {
+            return false;
+        }
+        match &self.region {
+            Some([lo, hi]) => {
+                let p = c.pose.apply(moving_centroid);
+                p.cmpge(*lo).all() && p.cmple(*hi).all()
+            }
+            None => true,
+        }
     }
 
     fn used_by(&self, mates: &[Mate]) -> bool {
-        let moving_ok = self.moving.as_ref().is_none_or(|id| {
-            mates.iter().any(|m| mate_parts(m).1 == id)
-        });
-        let fixed_ok = self.fixed.as_ref().is_none_or(|id| {
-            mates.iter().any(|m| mate_parts(m).2 == id)
-        });
+        let moving_ok = self
+            .moving
+            .as_ref()
+            .is_none_or(|id| mates.iter().any(|m| mate_parts(m).1 == id));
+        let fixed_ok = self.fixed.is_empty()
+            || self
+                .fixed
+                .iter()
+                .any(|id| mates.iter().any(|m| mate_parts(m).2 == id));
         moving_ok && fixed_ok
     }
 
     fn nothing_found(&self, moving: &str) -> String {
+        let region = if self.region.is_some() {
+            " inside the region they bound"
+        } else {
+            ""
+        };
         format!(
-            "no placement of {moving} uses {} (they cannot be mated, or every way overlaps); check the faces with describe_model_faces",
+            "no placement of {moving} uses {}{region} (they cannot be mated, or every way overlaps); check the faces with describe_model_faces",
             self.labels.join(" and ")
         )
     }
@@ -938,15 +1097,17 @@ fn anchors_of(
     moving_geometry: &PartGeometry,
     partners: &[PartnerSetup],
     merged: &[Feature],
+    merged_mesh: &Mesh,
 ) -> Result<Anchors, String> {
     let mut anchors = Anchors {
         moving: None,
-        fixed: None,
+        fixed: Vec::new(),
+        region: None,
         labels: Vec::new(),
     };
     for face in &ask.faces {
         let label = format!("{} {}", face.model.entry, face.face);
-        if face.model.entry == moving.entry {
+        if face.model == *moving {
             if moving_geometry.index_of(&face.face).is_none() {
                 return Err(format!(
                     "{} has no face {}; describe_model_faces lists its faces",
@@ -954,10 +1115,16 @@ fn anchors_of(
                 ));
             }
             if anchors.moving.replace(face.face.clone()).is_some() {
-                return Err(format!("only one face of {} can be asked for", moving.entry));
+                return Err(format!(
+                    "only one face of {} can be asked for",
+                    moving.entry
+                ));
             }
         } else {
-            let Some(partner) = partners.iter().find(|p| p.path == face.model.entry) else {
+            let Some(partner) = partners
+                .iter()
+                .find(|p| p.path == super::placement_key(&face.model))
+            else {
                 return Err(format!(
                     "{} is not one of the files being placed together",
                     face.model.entry
@@ -970,11 +1137,26 @@ fn anchors_of(
                     face.model.entry, face.face
                 ));
             }
-            if anchors.fixed.replace(id).is_some() {
-                return Err("only one face of the fixed side can be asked for".to_string());
+            if !anchors.fixed.contains(&id) {
+                anchors.fixed.push(id);
             }
         }
         anchors.labels.push(label);
+    }
+    if anchors.fixed.len() > 1 {
+        let (mut lo, mut hi) = (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY));
+        for feature in merged.iter().filter(|f| anchors.fixed.contains(&f.id)) {
+            for &t in &feature.triangles {
+                for corner in merged_mesh.corners(t as usize) {
+                    lo = lo.min(corner);
+                    hi = hi.max(corner);
+                }
+            }
+        }
+        if lo.cmple(hi).all() {
+            let pad = DVec3::splat(REGION_TOLERANCE_MM);
+            anchors.region = Some([lo - pad, hi + pad]);
+        }
     }
     Ok(anchors)
 }
@@ -989,8 +1171,9 @@ pub fn mover_between<'a>(
     b: &'a ModelRef,
 ) -> Option<(&'a ModelRef, &'a ModelRef)> {
     let size = |m: &ModelRef| {
-        let fp = world.files.get(&m.entry)?;
-        let g = world.source().geometry(&m.entry, fp)?;
+        let key = super::placement_key(m);
+        let fp = world.files.get(&key)?;
+        let g = world.source().geometry(&key, fp)?;
         Some((
             crate::placements::signature::PartFrame::of(&g.mesh).diagonal,
             fp.clone(),

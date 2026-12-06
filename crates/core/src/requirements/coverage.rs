@@ -30,6 +30,17 @@ fn chip_used(req: &Requirement, chip: &Chip) -> bool {
     if req.covers.iter().any(|c| c.model == chip.model) {
         return true;
     }
+    // A face chip is used by the claim that has its resolved face in `placement_faces`.
+    if let Some(face) = &chip.face
+        && req.claims.iter().any(|claim| {
+            claim
+                .placement_faces
+                .iter()
+                .any(|f| f.model == chip.model && &f.face == face)
+        })
+    {
+        return true;
+    }
     let mut used = false;
     refs::walk(req, &mut |site| {
         let hit = |model: &super::ir::ModelRef, part: Option<&PartName>| {

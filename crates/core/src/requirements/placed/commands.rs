@@ -13,8 +13,8 @@
 //! engine itself would ([`ChosenBy::Engine`], and only when exactly one
 //! candidate is valid). Placing never deletes anything.
 use super::candidates::{
-    CandidateInfo, PlacementAsk, FixedRef, FreedomInfo, PartnerSetup, StatusInfo, SuggestOutcome, Suggestion,
-    suggest_between,
+    CandidateInfo, FixedRef, FreedomInfo, PartnerSetup, PlacementAsk, StatusInfo, SuggestOutcome,
+    Suggestion, suggest_between,
 };
 use super::motion::motion_of;
 use super::resolve::instances_of_requirement;
@@ -205,7 +205,13 @@ pub fn list_placements(world: &PlacementWorld) -> ListPlacementsReply {
                 motion_of(world, p)
                     .ok()
                     .flatten()
-                    .map(|m| m.freedoms.iter().map(FreedomInfo::from).collect())
+                    .map(|m| {
+                        m.freedoms
+                            .iter()
+                            .chain(&m.play)
+                            .map(FreedomInfo::from)
+                            .collect()
+                    })
                     .unwrap_or_default()
             } else {
                 Vec::new()
@@ -499,7 +505,10 @@ pub fn remove_placement(
 fn mentions(req: &Requirement, models: &BTreeSet<String>) -> bool {
     req.claims.iter().any(|c| {
         super::is_placed_claim(c)
-            && super::sides_of(c).is_some_and(|s| s.iter().any(|r| models.contains(&r.model.entry)))
+            && super::sides_of(c).is_some_and(|s| {
+                s.iter()
+                    .any(|r| models.contains(&super::placement_key(&r.model)))
+            })
     })
 }
 
@@ -519,7 +528,8 @@ impl Core {
         let requirements: Vec<(String, Requirement)> = catalog
             .iter()
             .filter_map(|(id, s)| {
-                crate::requirements::catalog::Saved::requirement(s).map(|e| (id.clone(), e.draft.clone()))
+                crate::requirements::catalog::Saved::requirement(s)
+                    .map(|e| (id.clone(), e.draft.clone()))
             })
             .collect();
         // Placed STEP files need their tessellation before reconciling.
@@ -528,7 +538,7 @@ impl Core {
             .map(|p| p.part.last_path)
             .collect();
         let _ = self
-            .ensure_step_tessellations(workspace_id, crate::requirements::storage::USER, &placed)
+            .ensure_tessellations(workspace_id, crate::requirements::storage::USER, &placed)
             .await;
         self.placement_source(&directory);
         let synced = tokio::task::spawn_blocking(move || {
@@ -581,9 +591,9 @@ impl Core {
     ) -> Result<()> {
         let owner = self.requirement_owner(workspace_id).await?;
         let directory = self.project_directory(&owner).await?;
-        let mut entries = vec![moving.entry.clone()];
+        let mut entries = vec![super::placement_key(moving)];
         if let FixedRef::Model { model } = fixed {
-            entries.push(model.entry.clone());
+            entries.push(super::placement_key(model));
         }
         entries.extend(
             crate::placements::load_all(&directory)?
@@ -591,14 +601,14 @@ impl Core {
                 .map(|p| p.part.last_path),
         );
         let failures = self
-            .ensure_step_tessellations(workspace_id, actor, &entries)
+            .ensure_tessellations(workspace_id, actor, &entries)
             .await?;
-        if let Some((entry, why)) = failures
-            .iter()
-            .find(|(e, _)| *e == moving.entry || matches!(fixed, FixedRef::Model { model } if model.entry == *e))
-        {
+        if let Some((entry, why)) = failures.iter().find(|(e, _)| {
+            *e == super::placement_key(moving)
+                || matches!(fixed, FixedRef::Model { model } if super::placement_key(model) == *e)
+        }) {
             return Err(invalid(format!(
-                "{entry} is a STEP file and could not be turned into a mesh for placing: {why}"
+                "{entry} could not be turned into a mesh for placing: {why}"
             )));
         }
         Ok(())
@@ -640,7 +650,15 @@ impl Core {
         let (directory, world) = self.placement_context(workspace_id).await?;
         let dir = directory.clone();
         let placed = tokio::task::spawn_blocking(move || {
-            place_model(&dir, &world, &candidate_id, &moving, &fixed, &ask, chosen_by)
+            place_model(
+                &dir,
+                &world,
+                &candidate_id,
+                &moving,
+                &fixed,
+                &ask,
+                chosen_by,
+            )
         })
         .await
         .map_err(|e| Error::domain("RUN_INTERRUPTED", e.to_string()))??;
@@ -671,7 +689,8 @@ impl Core {
         let requirements: Vec<(String, Requirement)> = catalog
             .iter()
             .filter_map(|(id, s)| {
-                crate::requirements::catalog::Saved::requirement(s).map(|e| (id.clone(), e.draft.clone()))
+                crate::requirements::catalog::Saved::requirement(s)
+                    .map(|e| (id.clone(), e.draft.clone()))
             })
             .collect();
         let id = instance.clone();
@@ -721,30 +740,42 @@ impl Core {
 }
 
 impl Core {
-    /// A picture of model files posed together (for a placement candidate):
-    /// base64 `size × size` triples of (shade, alpha, highlight). The files
-    /// are read from the project folder and checked to be inside it.
-    pub async fn placement_preview(
+    /// The STL bytes of each posed part, read from the project folder (and
+    /// checked to be inside it), a code model or STEP file from its
+    /// tessellation.
+    async fn posed_part_files(
         &self,
         workspace_id: &str,
-        parts: Vec<super::candidates::PosedPart>,
-        size: u32,
-    ) -> Result<serde_json::Value> {
+        parts: &[super::candidates::PosedPart],
+    ) -> Result<Vec<Vec<u8>>> {
         if parts.is_empty() || parts.len() > 16 {
             return Err(invalid("a preview shows between 1 and 16 parts"));
         }
         let owner = self.requirement_owner(workspace_id).await?;
         let directory = self.project_directory(&owner).await?;
         let tessellations = self.tessellation_dir();
-        let picture = tokio::task::spawn_blocking(move || -> Result<_> {
+        let source = self.placement_source(&directory);
+        let paths: Vec<String> = parts.iter().map(|p| p.path.clone()).collect();
+        tokio::task::spawn_blocking(move || -> Result<_> {
             let root = directory.canonicalize()?;
             let mut files = Vec::new();
-            for part in &parts {
-                let step = crate::placements::is_step_path(&part.path);
-                if !step {
-                    crate::portable::mesh_path(&part.path)?;
+            for path in &paths {
+                // A code model is drawn from its latest tessellation.
+                if crate::placements::split_code_key(path).is_some() {
+                    let stl = source
+                        .derived(path)
+                        .and_then(|d| source.mesh_bytes(path, &d.fingerprint).ok().flatten())
+                        .ok_or_else(|| {
+                            invalid(format!("{path} has not been built for placing yet"))
+                        })?;
+                    files.push(stl);
+                    continue;
                 }
-                let file = crate::portable::checked_path(&root, &part.path)?;
+                let step = crate::placements::is_step_path(path);
+                if !step {
+                    crate::portable::mesh_path(path)?;
+                }
+                let file = crate::portable::checked_path(&root, path)?;
                 let canonical = file.canonicalize()?;
                 if !canonical.starts_with(&root) {
                     return Err(invalid("a preview shows model files inside this project"));
@@ -759,12 +790,29 @@ impl Core {
                         &fingerprint,
                     ))
                     .map_err(|_| {
-                        invalid(format!("{} has not been tessellated for placing yet", part.path))
+                        invalid(format!("{path} has not been tessellated for placing yet"))
                     })?
                 } else {
                     bytes
                 });
             }
+            Ok(files)
+        })
+        .await
+        .map_err(|e| Error::domain("RUN_INTERRUPTED", e.to_string()))?
+    }
+
+    /// A picture of model files posed together (for a placement candidate):
+    /// base64 `size × size` triples of (shade, alpha, highlight), framed on
+    /// the part being placed.
+    pub async fn placement_preview(
+        &self,
+        workspace_id: &str,
+        parts: Vec<super::candidates::PosedPart>,
+        size: u32,
+    ) -> Result<serde_json::Value> {
+        let files = self.posed_part_files(workspace_id, &parts).await?;
+        let picture = tokio::task::spawn_blocking(move || {
             let posed: Vec<crate::mesh_thumbnail::PosedStl> = parts
                 .iter()
                 .zip(&files)
@@ -784,6 +832,49 @@ impl Core {
             "size": picture.size,
             "pixels": base64::engine::general_purpose::STANDARD.encode(picture.pixels),
         }))
+    }
+
+    /// The meshes of model files posed together, for looking at a placement
+    /// candidate in 3D: per part its path, display name, whether it is the
+    /// part being placed, its pose, and base64 little-endian `f32` vertex
+    /// triples (one triangle per three vertices; `indices` count up).
+    pub async fn placement_meshes(
+        &self,
+        workspace_id: &str,
+        parts: Vec<super::candidates::PosedPart>,
+    ) -> Result<serde_json::Value> {
+        let files = self.posed_part_files(workspace_id, &parts).await?;
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            use base64::Engine;
+            let b64 = base64::engine::general_purpose::STANDARD;
+            let mut out = Vec::new();
+            for (part, bytes) in parts.iter().zip(&files) {
+                let mut positions = Vec::new();
+                let mut count = 0u32;
+                crate::portable::visit_stl(bytes, |p| {
+                    for c in p {
+                        positions.extend_from_slice(&(c as f32).to_le_bytes());
+                    }
+                    count += 1;
+                    Ok(())
+                })?;
+                let mut indices = Vec::with_capacity(count as usize * 4);
+                for i in 0..count {
+                    indices.extend_from_slice(&i.to_le_bytes());
+                }
+                out.push(serde_json::json!({
+                    "path": part.path,
+                    "name": super::display_name(&part.path),
+                    "moving": part.moving,
+                    "pose": part.pose,
+                    "positions": b64.encode(positions),
+                    "indices": b64.encode(indices),
+                }));
+            }
+            Ok(serde_json::json!({ "parts": out }))
+        })
+        .await
+        .map_err(|e| Error::domain("RUN_INTERRUPTED", e.to_string()))?
     }
 }
 

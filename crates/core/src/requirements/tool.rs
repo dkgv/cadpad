@@ -236,6 +236,36 @@ fn invalid(message: impl Into<String>) -> Error {
 /// A workspace snapshot of the project's models for binding: the project's
 /// source catalog plus every open model workspace that has built. Models with
 /// no open, built workspace are listed as not built (and bind as such).
+/// Per project: whether a background draft refresh is running, who asked
+/// for another pass meanwhile, and the key the last finished pass ended at.
+#[derive(Default)]
+pub(crate) struct DraftRefresh {
+    running: bool,
+    again: Option<(String, String)>,
+    last: Option<String>,
+}
+pub(crate) type DraftRefreshes = std::sync::Mutex<std::collections::HashMap<String, DraftRefresh>>;
+
+/// The live build a requirement binds to, with its model views: the same
+/// snapshot [`snapshot_for`] compiles against, for a project with models.
+pub(crate) async fn live_for_requirement(
+    core: &Core,
+    workspace_id: &str,
+    actor: &str,
+    requirement: &Requirement,
+) -> Result<LiveSnapshot> {
+    let referenced = requirement_models(requirement);
+    let mut live = core
+        .live_snapshot(workspace_id, actor, Some(&referenced))
+        .await?;
+    if live.snapshot.models.is_empty() {
+        return Err(invalid("Build the project's models to preview this requirement"));
+    }
+    hydrate_history_features(core, actor, &mut live, requirement).await?;
+    attach_reference_signatures(core, workspace_id, requirement, &mut live.snapshot).await;
+    Ok(live)
+}
+
 pub(crate) async fn snapshot_for(
     core: &Core,
     workspace_id: &str,
@@ -306,6 +336,30 @@ pub(crate) async fn snapshot_for(
     snap.placements = core.placement_world(workspace_id).await;
     attach_reference_signatures(core, workspace_id, requirement, &mut snap).await;
     Ok(snap)
+}
+
+/// [`snapshot_for`] cut from a live snapshot taken for a superset of the
+/// requirement's models: models it does not name are listed as not built,
+/// exactly as a snapshot of its own models lists them.
+async fn snapshot_from_live(
+    core: &Core,
+    workspace_id: &str,
+    actor: &str,
+    live: &LiveSnapshot,
+    requirement: &Requirement,
+) -> Result<WorkspaceSnapshot> {
+    let referenced = requirement_models(requirement);
+    let mut live = live.clone();
+    for model in &mut live.snapshot.models {
+        if !referenced.contains(&model.model) {
+            model.built = None;
+            model.build_error = None;
+        }
+    }
+    live.views.retain(|model, _| referenced.contains(model));
+    hydrate_history_features(core, actor, &mut live, requirement).await?;
+    attach_reference_signatures(core, workspace_id, requirement, &mut live.snapshot).await;
+    Ok(live.snapshot)
 }
 
 /// Give the snapshot the shape signatures this requirement's approved
@@ -587,6 +641,141 @@ impl Core {
         self.requirement_reply(&owner, &after, None, None, Some(run))
     }
 
+    /// Compile the project's drafts again in the background, unless a pass is
+    /// running (it then runs once more when done) or the last pass saw the
+    /// same catalog, project revision and unsaved sources.
+    async fn schedule_draft_refresh(
+        &self,
+        actor: &str,
+        workspace_id: &str,
+        owner: &str,
+        current: &crate::requirements::catalog::Catalog,
+    ) {
+        let drafts = current
+            .values()
+            .filter_map(Saved::requirement)
+            .any(|entry| entry.approval() != Approval::Approved);
+        if !drafts {
+            return;
+        }
+        let Ok(key) = self.draft_refresh_key(workspace_id, owner, current).await else {
+            return;
+        };
+        {
+            let mut all = self.requirement_draft_refreshes.lock().unwrap();
+            let state = all.entry(owner.to_owned()).or_default();
+            if state.running {
+                state.again = Some((actor.to_owned(), workspace_id.to_owned()));
+                return;
+            }
+            if state.last.as_deref() == Some(key.as_str()) {
+                return;
+            }
+            state.running = true;
+        }
+        let core = self.clone();
+        let owner = owner.to_owned();
+        let (mut actor, mut workspace) = (actor.to_owned(), workspace_id.to_owned());
+        tokio::spawn(async move {
+            loop {
+                let done = core.refresh_draft_compiles(&actor, &workspace).await;
+                let mut all = core.requirement_draft_refreshes.lock().unwrap();
+                let state = all.entry(owner.clone()).or_default();
+                if let Some((next_actor, next_workspace)) = state.again.take() {
+                    (actor, workspace) = (next_actor, next_workspace);
+                    continue;
+                }
+                state.running = false;
+                // A pass that failed part way is tried again on the next list.
+                state.last = done.ok().flatten();
+                break;
+            }
+        });
+    }
+
+    /// What a draft compile depends on besides the models' files: the saved
+    /// catalog, the project's revision and the unsaved source edits.
+    async fn draft_refresh_key(
+        &self,
+        workspace_id: &str,
+        owner: &str,
+        current: &crate::requirements::catalog::Catalog,
+    ) -> Result<String> {
+        let revision = {
+            let all = self.workspace_metadata(owner).await?;
+            all.get(owner)
+                .map(|ws| ws.stored.current.clone())
+                .unwrap_or_default()
+        };
+        let overrides = self.unsaved_source_overrides(workspace_id).await?;
+        let overrides = serde_json::to_string(&overrides)?;
+        Ok(format!(
+            "{}|{workspace_id}|{revision}|{}",
+            crate::requirements::catalog::fingerprint(current)?,
+            crate::hash(&overrides),
+        ))
+    }
+
+    /// Compile every saved draft against the current models and store the
+    /// ones whose diagnostics, hashes or print changed. Returns the refresh
+    /// key the pass ended at, `None` when it was cut short by a conflict.
+    pub(crate) async fn refresh_draft_compiles(
+        &self,
+        actor: &str,
+        workspace_id: &str,
+    ) -> Result<Option<String>> {
+        let (owner, current) = self.requirement_catalog(actor, workspace_id).await?;
+        let settings = super::storage::settings_in(&current);
+        let mut expected = crate::requirements::catalog::fingerprint(&current)?;
+        let drafts: Vec<_> = current
+            .values()
+            .filter_map(Saved::requirement)
+            .filter(|entry| entry.approval() != Approval::Approved)
+            .collect();
+        // One live snapshot of every model the drafts name, shared by all of
+        // them: each model builds (and tessellates) once per pass instead of
+        // once per draft, and compiling against it is cheap.
+        let union: Vec<ModelRef> = drafts
+            .iter()
+            .flat_map(|entry| requirement_models(&entry.draft))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let shared = self
+            .live_snapshot(workspace_id, actor, Some(&union))
+            .await
+            .ok()
+            .filter(|live| !live.snapshot.models.is_empty());
+        for entry in drafts {
+            let snapshot = match &shared {
+                Some(live) => {
+                    snapshot_from_live(self, workspace_id, actor, live, &entry.draft).await
+                }
+                None => snapshot_for(self, workspace_id, actor, &entry.draft).await,
+            };
+            let Ok(snapshot) = snapshot else {
+                continue;
+            };
+            let compiled = compile(&entry.draft, &snapshot, &settings);
+            let next_hashes = compiled.hashes.as_ref().map(StoredHashes::from);
+            if compiled.diagnostics != entry.draft_diagnostics
+                || next_hashes != entry.draft_hashes
+                || compiled.print != entry.draft_print
+            {
+                // A save in the meantime wins; the next list refreshes again.
+                match self
+                    .store_requirement_draft(actor, workspace_id, Some(&expected), &compiled)
+                    .await
+                {
+                    Ok(stored) => expected = stored.catalog,
+                    Err(_) => return Ok(None),
+                }
+            }
+        }
+        let (_, latest) = self.requirement_catalog(actor, workspace_id).await?;
+        Ok(Some(self.draft_refresh_key(workspace_id, &owner, &latest).await?))
+    }
+
     pub async fn control_requirements(&self, actor: &str, args: Control) -> Result<Reply> {
         self.ensure_actor_active(actor)?;
         let workspace_id = args.workspace_id.as_str();
@@ -594,45 +783,17 @@ impl Core {
         let (owner, current) = self.requirement_catalog(actor, workspace_id).await?;
         match args.command {
             Command::List => {
-                let settings = super::storage::settings_in(&current);
-                let mut expected = crate::requirements::catalog::fingerprint(&current)?;
-                let mut refreshed = false;
-                for entry in current.values().filter_map(Saved::requirement) {
-                    if entry.approval() == Approval::Approved {
-                        continue;
-                    }
-                    if let Ok(snapshot) =
-                        snapshot_for(self, workspace_id, actor, &entry.draft).await
-                    {
-                        let compiled = compile(&entry.draft, &snapshot, &settings);
-                        let next_hashes = compiled.hashes.as_ref().map(StoredHashes::from);
-                        if compiled.diagnostics != entry.draft_diagnostics
-                            || next_hashes != entry.draft_hashes
-                            || compiled.print != entry.draft_print
-                        {
-                            let stored = self
-                                .store_requirement_draft(
-                                    actor,
-                                    workspace_id,
-                                    Some(&expected),
-                                    &compiled,
-                                )
-                                .await?;
-                            expected = stored.catalog;
-                            refreshed = true;
-                        }
-                    }
-                }
-                let (owner, latest) = if refreshed {
-                    self.requirement_catalog(actor, workspace_id).await?
-                } else {
-                    (owner, current)
-                };
+                // Reply with what is saved now. Drafts are compiled again
+                // against the current models in the background: that builds
+                // every model a draft names, and a list must not wait for it.
+                // A later list carries what changed.
+                self.schedule_draft_refresh(actor, workspace_id, &owner, &current)
+                    .await;
                 let run = self
                     .requirement_run_status(&owner)
                     .filter(|r| r.state.active())
                     .map(|r| json!(r));
-                self.requirement_reply(&owner, &latest, None, None, run)
+                self.requirement_reply(&owner, &current, None, None, run)
             }
             Command::Library => self.requirement_reply(
                 &owner,

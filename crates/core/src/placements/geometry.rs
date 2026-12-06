@@ -11,7 +11,7 @@ use super::signature::{FeatureSignature, PartFrame, signature};
 use crate::mates::fit::{FitOptions, fit_features};
 use crate::mates::types::{Feature, Mesh};
 use crate::{Result, portable};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -53,6 +53,38 @@ impl PartGeometry {
 /// (unreadable, not a mesh, bytes no longer match the fingerprint).
 pub trait FeatureSource {
     fn geometry(&self, path: &str, fingerprint: &str) -> Option<Arc<PartGeometry>>;
+
+    /// Placeable models that are not files: code models (see [`code_key`])
+    /// with the fingerprint of their latest tessellation. Merged into the
+    /// project's files wherever placements are reconciled.
+    fn derived_files(&self) -> super::CurrentFiles {
+        super::CurrentFiles::new()
+    }
+}
+
+/// The placement path of a code model: its entry file and builder
+/// (`parts/frame.py#slab5`). A code model is placed like a STEP file,
+/// through a tessellation of everything its builder publishes, in the
+/// builder's own frame; its fingerprint is the hash of that tessellation,
+/// so it changes exactly when the built geometry does.
+pub fn code_key(entry: &str, builder: &str) -> String {
+    format!("{entry}#{builder}")
+}
+
+/// `(entry, builder)` of a code model's placement path.
+pub fn split_code_key(path: &str) -> Option<(&str, &str)> {
+    let (entry, builder) = path.rsplit_once('#')?;
+    (entry.to_ascii_lowercase().ends_with(".py") && !builder.is_empty() && builder != "$file")
+        .then_some((entry, builder))
+}
+
+/// The tessellation of a code model as last built: the fingerprint of the
+/// project's inputs on disk it was built from (sources, parameters, assets)
+/// and the fingerprint of its STL.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DerivedModel {
+    pub sources: String,
+    pub fingerprint: String,
 }
 
 /// Whether a project path is a STEP file (placed through its tessellation).
@@ -77,6 +109,10 @@ pub struct FileFeatureSource {
     options: FitOptions,
     cache: Mutex<HashMap<String, Option<Arc<PartGeometry>>>>,
     tessellations: Mutex<Option<PathBuf>>,
+    /// Code models' latest tessellations, by placement path; kept next to
+    /// the tessellations (one index per project folder) so a restart finds
+    /// them.
+    derived: Mutex<Option<BTreeMap<String, DerivedModel>>>,
 }
 
 impl FileFeatureSource {
@@ -86,7 +122,61 @@ impl FileFeatureSource {
             options: FitOptions::default(),
             cache: Mutex::new(HashMap::new()),
             tessellations: Mutex::new(None),
+            derived: Mutex::new(None),
         }
+    }
+
+    fn tessellation_dir(&self) -> Option<PathBuf> {
+        self.tessellations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Where this project folder's code-model index is kept.
+    fn derived_index(&self) -> Option<PathBuf> {
+        let directory = self.tessellation_dir()?;
+        let key = portable::bytes_hash(self.root.to_string_lossy().as_bytes());
+        Some(directory.join("code").join(format!("{}.json", &key[..32])))
+    }
+
+    fn with_derived<T>(&self, f: impl FnOnce(&mut BTreeMap<String, DerivedModel>) -> T) -> T {
+        let Some(path) = self.derived_index() else {
+            // No tessellation folder yet: nothing derived can be read.
+            return f(&mut BTreeMap::new());
+        };
+        let mut derived = self.derived.lock().unwrap_or_else(|e| e.into_inner());
+        let index = derived.get_or_insert_with(|| {
+            std::fs::read(path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default()
+        });
+        f(index)
+    }
+
+    /// The latest tessellation of a code model, if any.
+    pub fn derived(&self, key: &str) -> Option<DerivedModel> {
+        self.with_derived(|index| index.get(key).cloned())
+    }
+
+    /// Record a code model's new tessellation (already written under its
+    /// fingerprint) and save the index.
+    pub fn record_derived(&self, key: &str, model: DerivedModel) -> Result<()> {
+        let snapshot = self.with_derived(|index| {
+            index.insert(key.to_string(), model);
+            index.clone()
+        });
+        let Some(path) = self.derived_index() else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let partial = path.with_extension(format!("{}.partial", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&partial, serde_json::to_vec_pretty(&snapshot)?)?;
+        std::fs::rename(&partial, &path)?;
+        Ok(())
     }
 
     /// The directory STEP tessellations are read from.
@@ -101,6 +191,18 @@ impl FileFeatureSource {
     /// STEP file's tessellation. `None` when the file no longer has
     /// `fingerprint` or a STEP file has not been tessellated yet.
     pub fn mesh_bytes(&self, path: &str, fingerprint: &str) -> Result<Option<Vec<u8>>> {
+        if split_code_key(path).is_some() {
+            // A code model is its tessellation, found by content.
+            let Some(directory) = self.tessellation_dir() else {
+                return Ok(None);
+            };
+            return match std::fs::read(tessellation_path(&directory, fingerprint)) {
+                Ok(stl) if portable::bytes_hash(&stl) == fingerprint => Ok(Some(stl)),
+                Ok(_) => Ok(None),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e.into()),
+            };
+        }
         let file = portable::checked_path(&self.root, path)?;
         let bytes = portable::read_bounded(&file, portable::ASSET_LIMIT)?;
         if portable::bytes_hash(&bytes) != fingerprint {
@@ -151,6 +253,15 @@ impl FileFeatureSource {
 }
 
 impl FeatureSource for FileFeatureSource {
+    fn derived_files(&self) -> super::CurrentFiles {
+        self.with_derived(|index| {
+            index
+                .iter()
+                .map(|(key, model)| (key.clone(), model.fingerprint.clone()))
+                .collect()
+        })
+    }
+
     fn geometry(&self, path: &str, fingerprint: &str) -> Option<Arc<PartGeometry>> {
         if let Some(hit) = self
             .cache

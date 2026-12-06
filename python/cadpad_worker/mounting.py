@@ -160,6 +160,28 @@ def _regions(points, tris, plane_tol):
     return regions, normals
 
 
+def _planes(points, tris, normals, regions, plane_tol):
+    """Regions grouped by the plane they lie in (same normal and offset),
+    connected or not, in seed order. Single-triangle slivers are dropped."""
+    groups = []  # (normal, offset, [(members, area)])
+    for members, area in regions:
+        if len(members) < 2:
+            continue
+        n = normals[members].mean(axis=0)
+        length = np.linalg.norm(n)
+        if length <= 0:
+            continue
+        n = n / length
+        offset = float(points[tris[members]].reshape(-1, 3).mean(axis=0) @ n)
+        for gn, go, items in groups:
+            if float(gn @ n) >= NORMAL_COS and abs(go - offset) <= plane_tol:
+                items.append((members, area))
+                break
+        else:
+            groups.append((n, offset, [(members, area)]))
+    return [items for _, _, items in groups]
+
+
 def _loops(tris):
     """Boundary loops of a triangle set, as vertex index lists."""
     directed = set()
@@ -429,35 +451,39 @@ def part_faces(shape, name, *, include_boxes=False):
     fit_tol = max(diag * 2e-4, 0.02)
     regions, normals = _regions(points, tris, plane_tol)
     faces = []
-    for members, area in regions:
-        if len(members) < 2:
-            continue
-        weights = np.linalg.norm(np.cross(points[tris[members, 1]] - points[tris[members, 0]],
-                                          points[tris[members, 2]] - points[tris[members, 0]]), axis=1)
-        normal = (normals[members] * weights[:, None]).sum(axis=0)
+    for group in _planes(points, tris, normals, regions, plane_tol):
+        weights = np.concatenate([
+            np.linalg.norm(np.cross(points[tris[m, 1]] - points[tris[m, 0]],
+                                    points[tris[m, 2]] - points[tris[m, 0]]), axis=1)
+            for m, _ in group])
+        members_all = np.concatenate([m for m, _ in group])
+        normal = (normals[members_all] * weights[:, None]).sum(axis=0)
         length = np.linalg.norm(normal)
         if length <= 0:
             continue
         normal /= length
         u, v = _frame(normal)
-        origin = points[tris[members]].reshape(-1, 3).mean(axis=0)
-        loops = []
-        for loop in _loops(tris[members]):
-            rel = points[loop] - origin
-            pts = np.column_stack([rel @ u, rel @ v])
-            loops.append((abs(_shoelace(pts)), pts))
-        if not loops:
-            continue
-        loops.sort(key=lambda item: -item[0])
-        outline = loops[0][0]
+        origin = points[tris[members_all]].reshape(-1, 3).mean(axis=0)
         openings = []
-        for enclosed, pts in loops[1:]:
-            if enclosed > 0.8 * outline:
+        # Each piece has its own outline; their openings share one frame, so a
+        # land split by a groove or relief still seats as one mounting face.
+        for members, _ in group:
+            loops = []
+            for loop in _loops(tris[members]):
+                rel = points[loop] - origin
+                pts = np.column_stack([rel @ u, rel @ v])
+                loops.append((abs(_shoelace(pts)), pts))
+            if not loops:
                 continue
-            fitted = _classify(pts, fit_tol) or _polygon_opening(pts, fit_tol)
-            if fitted is not None:
-                openings.append(fitted)
-        openings.extend(_boundary_concavities(loops[0][1], fit_tol))
+            loops.sort(key=lambda item: -item[0])
+            outline = loops[0][0]
+            for enclosed, pts in loops[1:]:
+                if enclosed > 0.8 * outline:
+                    continue
+                fitted = _classify(pts, fit_tol) or _polygon_opening(pts, fit_tol)
+                if fitted is not None:
+                    openings.append(fitted)
+            openings.extend(_boundary_concavities(loops[0][1], fit_tol))
         if not openings:
             continue
         openings.sort(key=_opening_key)
@@ -466,7 +492,7 @@ def part_faces(shape, name, *, include_boxes=False):
             normal=[_round(c) for c in normal],
             u=[_round(c) for c in u],
             origin=[_round(c) for c in origin],
-            area=_round(area, 3),
+            area=_round(sum(area for _, area in group), 3),
             openings=[_rounded(o) for o in openings[:MAX_OPENINGS]],
         ))
     faces.sort(key=lambda f: (-len(f["openings"]), -f["area"], f["normal"], f["origin"]))

@@ -242,6 +242,12 @@ pub enum Fix {
         /// Set only when exactly one candidate is valid.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auto_place: Option<String>,
+        /// How the app names the model being placed (`beam_near.stl`).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        moving_name: String,
+        /// How the app names what it is placed on (`slab5 (frame.py)`).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        fixed_name: String,
     },
 }
 

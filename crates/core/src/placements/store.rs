@@ -124,8 +124,9 @@ pub fn current_files(directory: &Path) -> Result<CurrentFiles> {
     let mut files = CurrentFiles::new();
     for path in portable::list_model_files(directory)? {
         let file = portable::checked_path(directory, &path)?;
-        let bytes = portable::read_bounded(&file, portable::ASSET_LIMIT)?;
-        files.insert(path, portable::bytes_hash(&bytes));
+        // Streamed: one oversized model (a full-machine STEP) must not
+        // fail every placement and face lookup in the project.
+        files.insert(path, portable::file_hash(&file)?);
     }
     Ok(files)
 }
@@ -143,7 +144,8 @@ pub fn reconcile_project(directory: &Path, source: &dyn FeatureSource) -> Result
             poses: Default::default(),
         });
     }
-    let files = current_files(directory)?;
+    let mut files = current_files(directory)?;
+    files.extend(source.derived_files());
     let result = reconcile(&before, &files, source);
     for (old, new) in before.iter().zip(&result.placements) {
         if old != new {

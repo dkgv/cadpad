@@ -72,7 +72,9 @@ impl PlacementWorld {
 
     pub fn load_with(root: &Path, source: Arc<dyn FeatureSource + Send + Sync>) -> Result<Self> {
         let stored = load_all(root)?;
-        let files = current_files(root)?;
+        let mut files = current_files(root)?;
+        // Code models are placed through their tessellations.
+        files.extend(source.derived_files());
         Ok(Self::from_parts(root, files, stored, source))
     }
 

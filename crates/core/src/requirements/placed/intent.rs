@@ -93,7 +93,8 @@ fn outer_faces<'a>(mesh: &Mesh, features: &'a [Feature]) -> Vec<&'a Feature> {
     let outer: Vec<&Feature> = features
         .iter()
         .filter(|f| {
-            plane(f).is_some_and(|(p, n)| n != DVec3::ZERO && extent(mesh, n).1 - p.dot(n) <= tolerance)
+            plane(f)
+                .is_some_and(|(p, n)| n != DVec3::ZERO && extent(mesh, n).1 - p.dot(n) <= tolerance)
         })
         .collect();
     let largest = outer.iter().map(|f| f.area).fold(0.0, f64::max);
@@ -321,7 +322,10 @@ mod tests {
 
     fn run(moving: &Mesh, fixed: &Mesh) -> Result<Vec<Candidate>, String> {
         let options = FitOptions::default();
-        let (mf, ff) = (fit_features(moving, &options), fit_features(fixed, &options));
+        let (mf, ff) = (
+            fit_features(moving, &options),
+            fit_features(fixed, &options),
+        );
         intent_candidates(
             PlacementIntent::EndToEnd,
             &Model {

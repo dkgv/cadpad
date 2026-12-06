@@ -37,6 +37,19 @@ def test_brep_plate_reports_round_holes_on_both_faces():
     assert gaps == pytest.approx([20, 20, 40, 40, 2000 ** 0.5, 2000 ** 0.5], abs=1e-3)
 
 
+def test_a_land_split_by_a_relief_groove_is_one_mounting_face():
+    # 60 x 40 x 5 plate, a 0.4 mm deep groove across its top splits the top
+    # into two lands that never touch: one hole on one land, two on the other.
+    # The holes seat as one pattern, as they do against a flat mating part.
+    plate = (cq.Workplane().box(60, 40, 5)
+             .faces(">Z").workplane().center(0, 2).rect(60, 8).cutBlind(-0.4)
+             .faces("<Z").workplane(centerOption="CenterOfBoundBox")
+             .pushPoints([(-10, -12), (10, -12), (0, 13)]).hole(6)).val()
+    top = [f for f in part_faces(plate, "beam") if f["label"] == "beam top face"]
+    seat = max(top, key=lambda f: len(f["openings"]))
+    assert openings(seat) == [("circle", 3.0)] * 3
+
+
 def test_slots_are_fitted_as_stadiums():
     faces = part_faces(plate_with_slots(), "beam")
     top = next(f for f in faces if f["label"] == "beam top face")

@@ -68,8 +68,8 @@ pub fn placed_replay(world: &PlacementWorld, claim: &ClaimPlan) -> Result<Placed
     let worst = worst_of(world, claim)?;
     let at = &worst.measured.at;
     let [a, b] = &worst.sides;
-    let closest = min_clearance(&a.prepared, &at.pose, &b.prepared, &at.other)
-        .map_err(|e| e.to_string())?;
+    let closest =
+        min_clearance(&a.prepared, &at.pose, &b.prepared, &at.other).map_err(|e| e.to_string())?;
     Ok(PlacedReplay {
         check: match worst.check {
             Check::Overlap => "overlap",

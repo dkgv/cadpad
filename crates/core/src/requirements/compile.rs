@@ -51,6 +51,9 @@ pub fn compile(
     snap: &WorkspaceSnapshot,
     settings: &ProjectSettings,
 ) -> Compiled {
+    // "Fits in the slot" between separate models: `inside` is rewritten to
+    // `no_overlap` before anything reads the claims.
+    let req = &super::placed::normalize_fits(req);
     let (bindings, mut diagnostics) = bind(req, snap);
     let (requirement, downgrades) = check_provenance(req, &bindings, snap, settings);
     diagnostics.extend(settings.validate());

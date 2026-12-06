@@ -2,6 +2,10 @@
 use super::dispatch::ModelView;
 use super::evaluate::ResultBody;
 use super::ir::ModelRef;
+use super::manifest::Manifest;
+use super::plan::Plan;
+use super::snapshot::WorkspaceSnapshot;
+use super::storage::StoredHashes;
 use super::states::{ConcreteState, StateValue};
 use super::worker_plan::{split_part_key, worker_state};
 use crate::requirements::catalog::Saved;
@@ -79,7 +83,158 @@ pub struct ReplayView {
     pub temporary: bool,
 }
 
+/// What a state is shown against: the compiled plan and the built models.
+struct StateSource<'a> {
+    views: &'a BTreeMap<String, ModelView>,
+    plan: &'a Plan,
+    manifest: &'a Manifest,
+    snapshot: &'a WorkspaceSnapshot,
+}
+
+/// User-only: show a draft's planned states before approving it.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DraftPreviewRequest {
+    pub workspace_id: String,
+    pub requirement_id: String,
+    /// The draft hashes the user is reviewing; a changed draft is refused.
+    pub hashes: StoredHashes,
+    /// The check to show; the first one when omitted.
+    #[serde(default)]
+    pub primitive_id: Option<String>,
+    #[serde(default)]
+    pub state: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DraftPreview {
+    pub replay: RequirementReplay,
+    /// Every part the check would measure at this state, side A then B.
+    pub pair: [Vec<String>; 2],
+    /// The draft's checks and their planned states, for the pickers.
+    pub claims: Vec<PreviewClaim>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PreviewClaim {
+    pub id: String,
+    pub primitive: String,
+    /// One label per planned state, in plan order.
+    pub states: Vec<String>,
+    /// False when the scene only exists once the check runs (a bolted fit).
+    pub previewable: bool,
+}
+
 impl Core {
+    /// User-only: the viewer state of one planned state of a draft, before
+    /// it is approved. Compiles the draft against the current build exactly
+    /// as approval does and refuses when that differs from what the user is
+    /// reviewing. Measures nothing and stores nothing. Not reachable from
+    /// `tools::dispatch`.
+    pub async fn preview_requirement_draft(
+        &self,
+        request: DraftPreviewRequest,
+    ) -> Result<DraftPreview> {
+        const USER: &str = "local-user";
+        self.ensure_actor_active(USER)?;
+        let cancel = self.actor_signal(USER);
+        let (_, catalog) = self
+            .requirement_catalog(USER, &request.workspace_id)
+            .await?;
+        let draft = catalog
+            .get(&request.requirement_id)
+            .and_then(Saved::requirement)
+            .ok_or_else(|| invalid("Unknown requirement"))?
+            .draft
+            .clone();
+        let settings = super::storage::settings_in(&catalog);
+        let live =
+            super::tool::live_for_requirement(self, &request.workspace_id, USER, &draft).await?;
+        let compiled = super::compile::compile(&draft, &live.snapshot, &settings);
+        if compiled.has_errors() {
+            return Err(invalid("Fix the requirement's errors before previewing it"));
+        }
+        let (Some(manifest), Some(plan), Some(hashes)) =
+            (&compiled.manifest, &compiled.plan, &compiled.hashes)
+        else {
+            return Err(invalid("The requirement did not compile to a plan"));
+        };
+        if StoredHashes::from(hashes) != request.hashes {
+            return Err(Error::domain(
+                "REQUIREMENT_CHANGED",
+                "The requirement or its model changed since this review. Look at the updated \
+                 checks, then preview again.",
+            ));
+        }
+        let claims: Vec<PreviewClaim> = plan
+            .claims
+            .iter()
+            .map(|claim| PreviewClaim {
+                id: claim.id.clone(),
+                primitive: claim.primitive.clone(),
+                states: manifest
+                    .states
+                    .get(&claim.id)
+                    .map(|states| states.iter().map(super::evaluate::state_label).collect())
+                    .unwrap_or_default(),
+                previewable: claim.primitive != "mount_fit",
+            })
+            .collect();
+        let claim = match &request.primitive_id {
+            Some(id) => plan.claims.iter().find(|claim| &claim.id == id),
+            None => plan
+                .claims
+                .iter()
+                .find(|claim| claim.primitive != "mount_fit")
+                .or(plan.claims.first()),
+        }
+        .ok_or_else(|| invalid("The draft has no such check"))?;
+        if claim.primitive == "mount_fit" {
+            return Err(invalid(
+                "Where the bolts land is worked out when the check runs, so a bolted fit \
+                 can't be previewed. Approve and check it to see the fit.",
+            ));
+        }
+        let mut sides: [Vec<String>; 2] = [vec![], vec![]];
+        for job in claim.jobs.iter().filter(|job| job.state == request.state) {
+            for (side, keys) in sides.iter_mut().zip([&job.a, &job.b]) {
+                for key in keys {
+                    if !side.contains(key) {
+                        side.push(key.clone());
+                    }
+                }
+            }
+        }
+        let views = live
+            .views
+            .iter()
+            .map(|(model, view)| (super::bind::model_key(model), view.clone()))
+            .collect();
+        let source = StateSource {
+            views: &views,
+            plan,
+            manifest,
+            snapshot: &live.snapshot,
+        };
+        let replay = self
+            .state_replay(
+                USER,
+                &source,
+                &request.requirement_id,
+                &claim.id,
+                request.state,
+                (&sides[0], &sides[1]),
+                None,
+                &cancel,
+            )
+            .await?;
+        Ok(DraftPreview {
+            replay,
+            pair: sides,
+            claims,
+        })
+    }
+
     pub async fn replay_requirement_state(
         &self,
         actor: &str,
@@ -114,11 +269,13 @@ impl Core {
             .iter()
             .find(|primitive| primitive.id == primitive_id)
             .ok_or_else(|| invalid("The requested check is not in the saved result"))?;
-        let pair = primitive
+        let sample = primitive
             .worst
-            .as_ref()
-            .filter(|worst| worst.state == state_index)
-            .map(|worst| (&worst.pair.a, &worst.pair.b))
+            .iter()
+            .chain(&primitive.witness)
+            .find(|sample| sample.state == state_index);
+        let pair = sample
+            .map(|sample| (&sample.pair.a, &sample.pair.b))
             .or_else(|| {
                 body.findings
                     .iter()
@@ -131,11 +288,65 @@ impl Core {
                     })
                     .map(|finding| (&finding.a, &finding.b))
             })
-            .ok_or_else(|| invalid("This state is not a saved failure or worst result"))?;
-        if let Some(claim) = run.plan.claims.iter().find(|claim| {
+            .ok_or_else(|| invalid("This state was not saved for replay"))?;
+        let seat = sample.and_then(|sample| sample.scene.clone());
+        let source = StateSource {
+            views: &prepared.views,
+            plan: &run.plan,
+            manifest: &run.manifest,
+            snapshot: &prepared.snapshot,
+        };
+        let replay = self
+            .state_replay(
+                actor,
+                &source,
+                requirement_id,
+                primitive_id,
+                state_index,
+                (pair.0, pair.1),
+                seat,
+                &cancel,
+            )
+            .await?;
+        if let Err(error) = self
+            .ensure_replay_current(actor, workspace, requirement_id, &prepared, &result)
+            .await
+        {
+            if let Some(view) = replay.view.as_ref().filter(|view| view.temporary) {
+                let _ = self.close_requirement_replay(&view.workspace).await;
+            }
+            return Err(error);
+        }
+        Ok(replay)
+    }
+
+    /// The viewer state of one planned state: its model view (rebuilt when
+    /// parameters change), its moves or simulation poses, or the placed or
+    /// mounted scene. Shared by the replay of a result and the draft
+    /// preview; currency checks are the caller's.
+    #[allow(clippy::too_many_arguments)]
+    async fn state_replay(
+        &self,
+        actor: &str,
+        source: &StateSource<'_>,
+        requirement_id: &str,
+        primitive_id: &str,
+        state_index: usize,
+        pair: (&[String], &[String]),
+        seat: Option<Value>,
+        cancel: &tokio::sync::watch::Receiver<bool>,
+    ) -> Result<RequirementReplay> {
+        let state = source
+            .manifest
+            .states
+            .get(primitive_id)
+            .and_then(|states| states.get(state_index))
+            .cloned()
+            .ok_or_else(|| invalid("The state is outside the evaluated plan"))?;
+        if let Some(claim) = source.plan.claims.iter().find(|claim| {
             claim.id == primitive_id && super::placed::is_placed_primitive(&claim.primitive)
         }) {
-            let world = prepared
+            let world = source
                 .snapshot
                 .placements
                 .as_deref()
@@ -145,15 +356,6 @@ impl Core {
                 Some(super::ir::Arg::Part(part)) => part.model.clone(),
                 _ => return Err(invalid("The check names no placed part")),
             };
-            let state = run
-                .manifest
-                .states
-                .get(primitive_id)
-                .and_then(|states| states.get(state_index))
-                .cloned()
-                .ok_or_else(|| invalid("The state is outside the evaluated plan"))?;
-            self.ensure_replay_current(actor, workspace, requirement_id, &prepared, &result)
-                .await?;
             return Ok(RequirementReplay {
                 requirement_id: requirement_id.to_owned(),
                 primitive_id: primitive_id.to_owned(),
@@ -168,30 +370,34 @@ impl Core {
                 mount: None,
             });
         }
-        if run.plan.claims.iter().any(|claim| claim.id == primitive_id && claim.primitive == "mount_fit") {
-            let seat = primitive
-                .worst
-                .as_ref()
-                .filter(|worst| worst.state == state_index)
-                .and_then(|worst| worst.scene.clone())
-                .ok_or_else(|| invalid("This result has no recorded fit. Run the requirement again to see it."))?;
+        let subject = |key: &str| -> Result<ModelRef> {
+            source
+                .manifest
+                .subjects
+                .iter()
+                .map(|subject| &subject.model)
+                .find(|model| super::bind::model_key(model) == key)
+                .cloned()
+                .ok_or_else(|| invalid("The model is no longer a subject of the check"))
+        };
+        if source
+            .plan
+            .claims
+            .iter()
+            .any(|claim| claim.id == primitive_id && claim.primitive == "mount_fit")
+        {
+            let seat = seat.ok_or_else(|| {
+                invalid("This result has no recorded fit. Run the requirement again to see it.")
+            })?;
             let side = |keys: &[String]| -> Result<(ReplayView, Vec<String>, ModelRef)> {
                 let (key, _) = keys
                     .iter()
                     .find_map(|key| split_part_key(key))
                     .ok_or_else(|| invalid("The saved state has no model reference"))?;
-                let view = prepared
+                let view = source
                     .views
                     .get(key)
                     .ok_or_else(|| invalid("The model for this state could not be built"))?;
-                let model = run
-                    .manifest
-                    .subjects
-                    .iter()
-                    .map(|subject| &subject.model)
-                    .find(|model| super::bind::model_key(model) == key)
-                    .cloned()
-                    .ok_or_else(|| invalid("The model is no longer a subject of the check"))?;
                 let parts = keys
                     .iter()
                     .filter_map(|key| split_part_key(key).map(|(_, part)| part.to_owned()))
@@ -203,20 +409,11 @@ impl Core {
                         temporary: false,
                     },
                     parts,
-                    model,
+                    subject(key)?,
                 ))
             };
             let (view_a, parts_a, model) = side(pair.0)?;
             let (view_b, parts_b, _) = side(pair.1)?;
-            let state = run
-                .manifest
-                .states
-                .get(primitive_id)
-                .and_then(|states| states.get(state_index))
-                .cloned()
-                .ok_or_else(|| invalid("The state is outside the evaluated plan"))?;
-            self.ensure_replay_current(actor, workspace, requirement_id, &prepared, &result)
-                .await?;
             return Ok(RequirementReplay {
                 requirement_id: requirement_id.to_owned(),
                 primitive_id: primitive_id.to_owned(),
@@ -235,31 +432,26 @@ impl Core {
                 }),
             });
         }
-        let (key, _) = pair
+        // A state with no measured pair (an empty set) still shows its model.
+        let key = pair
             .0
             .iter()
             .chain(pair.1)
-            .find_map(|key| split_part_key(key))
+            .find_map(|key| split_part_key(key).map(|(key, _)| key.to_owned()))
+            .or_else(|| {
+                source
+                    .manifest
+                    .subjects
+                    .first()
+                    .map(|subject| super::bind::model_key(&subject.model))
+            })
             .ok_or_else(|| invalid("The saved state has no model reference"))?;
-        let source = prepared
+        let key = key.as_str();
+        let view = source
             .views
             .get(key)
             .ok_or_else(|| invalid("The model for this state could not be built"))?;
-        let model = run
-            .manifest
-            .subjects
-            .iter()
-            .map(|subject| &subject.model)
-            .find(|model| super::bind::model_key(model) == key)
-            .cloned()
-            .ok_or_else(|| invalid("The model is no longer a subject of the check"))?;
-        let state = run
-            .manifest
-            .states
-            .get(primitive_id)
-            .and_then(|states| states.get(state_index))
-            .cloned()
-            .ok_or_else(|| invalid("The state is outside the evaluated plan"))?;
+        let model = subject(key)?;
         let mut simulation_poses = None;
         let sample = if let Some(StateValue::Simulate {
             model: simulation_model,
@@ -275,14 +467,14 @@ impl Core {
                 return Err(invalid("The simulation state belongs to another model"));
             }
             let revision = self
-                .requirement_revision(&source.workspace, &source.revision)
+                .requirement_revision(&view.workspace, &view.revision)
                 .await?;
             let trace = crate::requirements::simulation::simulate_requirement_state(
                 &revision,
                 simulation,
                 &[],
                 &[],
-                &cancel,
+                cancel,
             )?;
             let selected = trace
                 .get(*sample_index)
@@ -296,40 +488,29 @@ impl Core {
             worker_state(
                 primitive_id,
                 &state,
-                &run.manifest,
+                source.manifest,
                 &mut Some(key.to_owned()),
             )
             .map_err(|error| invalid(error.to_string()))?
         };
-        self.ensure_replay_current(actor, workspace, requirement_id, &prepared, &result)
-            .await?;
+        let shared = || ReplayView {
+            workspace: view.workspace.clone(),
+            revision: view.revision.clone(),
+            temporary: false,
+        };
         let (mode, view) = if simulation_poses.is_some() {
-            (
-                ReplayMode::Simulation,
-                Some(ReplayView {
-                    workspace: source.workspace.clone(),
-                    revision: source.revision.clone(),
-                    temporary: false,
-                }),
-            )
+            (ReplayMode::Simulation, shared())
         } else if sample.params.is_empty() {
             let mode = if sample.moves.is_empty() {
                 ReplayMode::Rest
             } else {
                 ReplayMode::Rigid
             };
-            (
-                mode,
-                Some(ReplayView {
-                    workspace: source.workspace.clone(),
-                    revision: source.revision.clone(),
-                    temporary: false,
-                }),
-            )
+            (mode, shared())
         } else {
             (
                 ReplayMode::Parameter,
-                Some(self.build_replay_view(actor, source, sample.params).await?),
+                self.build_replay_view(actor, view, sample.params).await?,
             )
         };
         Ok(RequirementReplay {
@@ -339,7 +520,7 @@ impl Core {
             model,
             state,
             mode,
-            view,
+            view: Some(view),
             moves: sample.moves,
             simulation_poses,
             placed: None,

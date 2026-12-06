@@ -104,6 +104,10 @@ pub struct Chip {
     pub span: [usize; 2],
     pub model: ModelRef,
     pub part: Option<String>,
+    /// The engine's face id, when the token is a face chip that carries one
+    /// (`face:A=plane_3@entry#builder/part`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face: Option<String>,
 }
 
 /// Everything binding resolved. Keys are stable strings (see [`part_ref_key`],
@@ -301,8 +305,25 @@ pub fn parse_chips(text: &str) -> Vec<Chip> {
                 && let Some(end) = (close + 2..c.len()).find(|&k| c[k] == ')')
             {
                 let label: String = c[i + 2..close].iter().collect();
-                let target: String = c[close + 2..end].iter().collect();
+                let raw: String = c[close + 2..end].iter().collect();
+                // A face picked on the canvas is `face:A@entry#builder/part`: it
+                // names the part it lies on. `face:A` alone names no model.
+                // Once resolved it also carries the engine's face id:
+                // `face:A=plane_3@entry#builder/part`.
+                let (target, face) = match raw.strip_prefix("face:") {
+                    Some(face) => {
+                        let (head, target) = face.split_once('@').unwrap_or((face, ""));
+                        let id = head
+                            .split_once('=')
+                            .map(|(_, id)| unescape_target(id))
+                            .filter(|id| !id.is_empty());
+                        (target, id)
+                    }
+                    None => (raw.as_str(), None),
+                };
                 if let Some((entry, rest)) = target.split_once('#') {
+                    let (entry, rest) = (unescape_target(entry), unescape_target(rest));
+                    let (entry, rest) = (entry.as_str(), rest.as_str());
                     let (builder, part) = match rest.split_once('/') {
                         Some((b, p)) => (b, Some(p.to_string())),
                         None => (rest, None),
@@ -316,6 +337,7 @@ pub fn parse_chips(text: &str) -> Vec<Chip> {
                                 builder: builder.into(),
                             },
                             part,
+                            face,
                         });
                         i = end + 1;
                         continue;
@@ -326,6 +348,17 @@ pub fn parse_chips(text: &str) -> Vec<Chip> {
         i += 1;
     }
     out
+}
+
+/// Undo the desktop's target escaping (`%25`, `%28`, `%29` for `%`, `(`, `)`;
+/// face ids also escape `@` and `=` as `%40`, `%3D`).
+fn unescape_target(s: &str) -> String {
+    s.replace("%28", "(")
+        .replace("%29", ")")
+        .replace("%40", "@")
+        .replace("%3D", "=")
+        .replace("%3d", "=")
+        .replace("%25", "%")
 }
 
 fn model_names(snap: &WorkspaceSnapshot) -> Vec<String> {
@@ -1076,6 +1109,30 @@ mod tests {
         let slice: String = text.chars().skip(span[0]).take(span[1] - span[0]).collect();
         assert_eq!(slice, "@[Door](cabinet.py#cabinet/door)");
         assert!(parse_chips("@[broken](no-hash) @[x]( ) @ [y](a#b)").is_empty());
+    }
+
+    #[test]
+    fn face_chips_name_the_part_they_were_picked_on() {
+        let text = "@[frame.py / slab5](face:A@parts/v5/frame.py#slab5/top) and @[Old](face:B) @[P](a%28b%29.py#x)";
+        let chips = parse_chips(text);
+        assert_eq!(chips.len(), 2);
+        assert_eq!(chips[0].model, m("parts/v5/frame.py", "slab5"));
+        assert_eq!(chips[0].part.as_deref(), Some("top"));
+        assert_eq!(chips[1].model, m("a(b).py", "x"));
+        assert_eq!(chips[0].face, None);
+    }
+
+    #[test]
+    fn face_chips_carry_the_engine_face_id() {
+        let text = "@[n](face:A=plane_3@parts/frame.py#slab5/model) @[o](face:B=we%40ird%3D%25@a.stl#$file/a.stl) @[p](face:C=@a.stl#$file) @[q](face:D=cylinder_0)";
+        let chips = parse_chips(text);
+        assert_eq!(chips.len(), 3);
+        assert_eq!(chips[0].face.as_deref(), Some("plane_3"));
+        assert_eq!(chips[0].model, m("parts/frame.py", "slab5"));
+        assert_eq!(chips[0].part.as_deref(), Some("model"));
+        assert_eq!(chips[1].face.as_deref(), Some("we@ird=%"));
+        // An empty id is no id; an id without a part names no model, so no chip.
+        assert_eq!(chips[2].face, None);
     }
 
     #[test]

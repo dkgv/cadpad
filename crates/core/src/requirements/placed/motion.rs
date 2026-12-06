@@ -34,7 +34,7 @@
 //! a pin) rather than judged on a coarser grid. A spin is dropped only when
 //! the part is provably symmetric about its axis (its surface posed at two
 //! odd angles coincides with itself), and the description says so.
-use crate::mates::measure::{PreparedMesh, surface_deviation};
+use crate::mates::measure::{OverlapTracker, PreparedMesh, surface_deviation_capped};
 use crate::mates::types::{Candidate, Feature, Freedom, Mesh, Pose};
 use crate::placements::assembly::{Fixed, PlacedPartner, solutions};
 use crate::placements::hint::{HintFrame, nearest_to_hint};
@@ -59,6 +59,9 @@ pub struct Motion {
     /// The solver's representative pose; free-motion values are from here.
     pub reference: Pose,
     pub freedoms: Vec<Freedom>,
+    /// Play: freedoms stopped by the fixed side both ways (see
+    /// [`hold_play`]), with their ranges. Not swept: judged at `reference`.
+    pub play: Vec<Freedom>,
 }
 
 fn index_of(key: &FeatureKey, g: &PartGeometry) -> Result<usize, String> {
@@ -145,10 +148,142 @@ pub fn motion_of(world: &PlacementWorld, placement: &Placement) -> Result<Option
         } => (hi - lo).abs() > 1e-6,
         _ => true,
     });
-    Ok(Some(Motion {
+    let mut motion = Motion {
         reference: c.pose,
         freedoms,
-    }))
+        play: Vec::new(),
+    };
+    // A part held by its partners has play, as when it was placed.
+    if !motion.freedoms.is_empty()
+        && let (Ok(m), Ok(f)) = (
+            PreparedMesh::new(&moving.mesh),
+            PreparedMesh::new(&fixed.mesh),
+        )
+        && m.is_closed()
+        && f.is_closed()
+    {
+        hold_play(
+            &mut motion,
+            &moving.mesh,
+            &m,
+            &f,
+            crate::placements::assembly::MAX_OVERLAP,
+        );
+    }
+    Ok(Some(motion))
+}
+
+/// Find the freedoms that are only play: a part held in a pocket (a hex nut
+/// in a hex recess) can shift and turn a little before it meets the walls,
+/// but that is not a motion of the design. From the reference pose each
+/// slide and each free spin is followed both ways at its justified step
+/// ([`ARC_STEP_MM`], at the farthest vertex for a spin), up to one step past
+/// the end of its range (half a turn for an unbounded spin). A freedom
+/// stopped by the fixed side both ways (overlap deeper than `max_overlap`)
+/// is play: it moves to `motion.play` with the range it has before it
+/// touches, and the claim is judged at the reference pose, the centred seat,
+/// for it. Every other freedom stays free and is swept. Nothing is play
+/// when the reference pose itself overlaps. Helices (threads) are never
+/// play.
+pub fn hold_play(
+    motion: &mut Motion,
+    moving_mesh: &Mesh,
+    moving: &PreparedMesh,
+    fixed: &PreparedMesh,
+    max_overlap: f64,
+) {
+    use crate::mates::measure::overlap_depth;
+    let depth = |pose: &Pose| overlap_depth(moving, pose, fixed, &Pose::IDENTITY).ok();
+    if depth(&motion.reference).is_none_or(|d| d > max_overlap) {
+        return;
+    }
+    let reference = motion.reference;
+    // How far `at` can go each way before overlapping, if it is stopped
+    // within `limit` (+ one step) both ways. Each way is one walk, measured
+    // with a tracker: probes along it reuse what earlier ones proved.
+    let stopped = |at: &dyn Fn(f64) -> Pose, step: f64, limit: [f64; 2]| -> Option<[f64; 2]> {
+        let reach = |sign: f64, limit: f64| -> Option<f64> {
+            // Open meshes cannot be judged: stopped at once, as when
+            // `overlap_depth` errs.
+            let Some(mut tracker) = OverlapTracker::new(moving, fixed) else {
+                return Some(0.0);
+            };
+            let mut t = 0.0;
+            loop {
+                let next = t + step;
+                // A little past the end, so a wall right at it still counts.
+                if next > limit + step * 1.5 {
+                    return None;
+                }
+                let pose = at(sign * next);
+                if tracker.depth(&pose, &Pose::IDENTITY) > max_overlap {
+                    return Some(t);
+                }
+                t = next;
+            }
+        };
+        Some([-reach(-1.0, limit[0])?, reach(1.0, limit[1])?])
+    };
+    let mut kept = Vec::new();
+    for free in std::mem::take(&mut motion.freedoms) {
+        let held = match &free {
+            Freedom::Slide {
+                direction,
+                range: Some([lo, hi]),
+            } => {
+                let w = DVec3::from_array(*direction).normalize();
+                let at = |t: f64| Pose::new(DQuat::IDENTITY, w * t).then_after(&reference);
+                stopped(&at, ARC_STEP_MM, [(-lo).max(0.0), hi.max(0.0)]).map(|range| {
+                    Freedom::Slide {
+                        direction: *direction,
+                        range: Some(range),
+                    }
+                })
+            }
+            Freedom::Spin {
+                axis_point,
+                axis,
+                range: None,
+            } => {
+                let (c, u) = (
+                    DVec3::from_array(*axis_point),
+                    DVec3::from_array(*axis).normalize(),
+                );
+                let step = ARC_STEP_MM / max_radius(moving_mesh, &reference, c, u).max(1e-3);
+                let half = std::f64::consts::PI - step;
+                let at = |a: f64| spin(c, u, a).then_after(&reference);
+                stopped(&at, step, [half, half]).map(|range| Freedom::Spin {
+                    axis_point: *axis_point,
+                    axis: *axis,
+                    range: Some(range),
+                })
+            }
+            _ => None,
+        };
+        match held {
+            Some(play) => motion.play.push(play),
+            None => kept.push(free),
+        }
+    }
+    motion.freedoms = kept;
+}
+
+/// Plain words for the play of a held part.
+fn play_text(play: &[Freedom]) -> String {
+    play.iter()
+        .map(|f| match f {
+            Freedom::Slide {
+                range: Some([lo, hi]),
+                ..
+            } => format!("slides {lo:+.2}..{hi:+.2} mm"),
+            Freedom::Spin {
+                range: Some([lo, hi]),
+                ..
+            } => format!("turns {:+.1}..{:+.1} deg", lo.to_degrees(), hi.to_degrees()),
+            _ => "moves".to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The pose change of advancing `advance` mm along a helix.
@@ -288,7 +423,8 @@ pub const SYMMETRY_TEST_DEGREES: [f64; 2] = [37.0, 143.0];
 fn spin_is_symmetric(prepared: &PreparedMesh, reference: &Pose, c: DVec3, u: DVec3) -> bool {
     SYMMETRY_TEST_DEGREES.iter().all(|deg| {
         let turned = spin(c, u, deg.to_radians()).then_after(reference);
-        surface_deviation(prepared, reference, prepared, &turned) <= SYMMETRY_WITHIN_MM
+        surface_deviation_capped(prepared, reference, prepared, &turned, SYMMETRY_WITHIN_MM)
+            <= SYMMETRY_WITHIN_MM
     })
 }
 
@@ -523,6 +659,17 @@ pub fn grid(movers: &[MoverInput], span: f64, pins: &[Pin]) -> Result<Grid, Stri
     for s in &skipped {
         description.push_str("; ");
         description.push_str(s);
+    }
+    for mover in movers.iter().filter(|m| !m.motion.play.is_empty()) {
+        description.push_str(&format!(
+            "; held with play{} (stopped by the other part both ways: {}), judged at its centred seat",
+            if mover.instance.is_empty() {
+                String::new()
+            } else {
+                format!(" of {}", mover.instance)
+            },
+            play_text(&mover.motion.play)
+        ));
     }
     description.push_str(&format!(": {total} positions"));
     Ok(Grid {

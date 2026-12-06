@@ -68,7 +68,7 @@ fn resolve_side<'a>(
     reference: &PartRef,
     at: &str,
 ) -> Result<Resolved<'a>, Diagnostic> {
-    let entry = &reference.model.entry;
+    let entry = &super::placement_key(&reference.model);
     let all = world.instances_of(entry);
     if let Some(id) = &reference.instance {
         let options: Vec<String> = all.iter().map(|p| p.instance.clone()).collect();
@@ -256,6 +256,13 @@ fn candidates_diag(
             format!("{} ({})", instance, p.part.last_path)
         }),
     };
+    let fixed_name = match &fixed {
+        FixedRef::Model { model } => super::display_name(&super::placement_key(model)),
+        FixedRef::Instance { instance } => world.find(instance).map_or_else(
+            || instance.clone(),
+            |p| super::display_name(&p.part.last_path),
+        ),
+    };
     match suggest_between(world, moving, &fixed, ask) {
         Err(e) => Diagnostic::new(
             DiagnosticCode::ENeedsPlacement,
@@ -288,6 +295,8 @@ fn candidates_diag(
                     faces: o.faces.clone(),
                     equivalents_collapsed: o.equivalents_collapsed,
                     auto_place: o.auto_place.clone(),
+                    moving_name: super::display_name(&super::placement_key(moving)),
+                    fixed_name,
                 },
             )
         }
@@ -310,14 +319,17 @@ fn referenced(
             .iter()
             .map(|r| match &r.instance {
                 Some(id) => world
-                    .instances_of(&r.model.entry)
+                    .instances_of(&super::placement_key(&r.model))
                     .into_iter()
                     .find(|p| &p.instance == id)
                     .map(|p| p.instance.clone())
                     .ok_or_else(|| {
                         format!("{id} is no longer a placed instance of {}", r.model.entry)
                     }),
-                None => match world.instances_of(&r.model.entry).as_slice() {
+                None => match world
+                    .instances_of(&super::placement_key(&r.model))
+                    .as_slice()
+                {
                     [one] => Ok(one.instance.clone()),
                     [] => Err(format!("{} is not placed", r.model.entry)),
                     _ => Err(format!("{} is placed more than once", r.model.entry)),

@@ -282,6 +282,9 @@ pub struct Core {
     native_admission_gate: Arc<Mutex<()>>,
     requirement_runs: Arc<run_queue::Runs>,
     requirement_status_refreshes: Arc<requirements::run::StatusRefreshQueue>,
+    /// Background re-compiles of saved drafts, per project, so a requirement
+    /// list never waits for model builds.
+    requirement_draft_refreshes: Arc<requirements::tool::DraftRefreshes>,
     /// Built model views per project for requirement runs, reused while current.
     requirement_views: Arc<requirements::run::ModelViewCache>,
     /// `index_sources` replies by the hash of the sources they index. The
@@ -424,6 +427,7 @@ impl Core {
             source_indexes: Arc::default(),
             attachments: Arc::default(),
             requirement_status_refreshes: Arc::default(),
+            requirement_draft_refreshes: Arc::default(),
             requirement_runs: Arc::new(run_queue::Runs::new(
                 run_queue::Kind::REQUIREMENT,
             )),

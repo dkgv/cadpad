@@ -7,6 +7,12 @@ use crate::{Result, portable};
 pub const MAX_THUMBNAIL_SIZE: u32 = 256;
 const SUPERSAMPLE: usize = 3;
 const MAX_THUMBNAIL_TRIANGLES: usize = 6_000;
+/// Largest edge of a posed (placement) preview, which is shown large.
+pub const MAX_POSED_SIZE: u32 = 512;
+const MAX_POSED_TRIANGLES: usize = 40_000;
+/// Room kept around the highlighted part of a posed preview, as a share of
+/// its largest extent on each side.
+const FOCUS_MARGIN: f64 = 0.6;
 
 /// Rendered thumbnail as `size × size` pairs of (shade, alpha) bytes. Shade 255 is
 /// a face turned straight at the light; alpha 0 is background.
@@ -404,38 +410,94 @@ pub(crate) fn render_posed_checked(
     size: u32,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<PosedThumbnail> {
-    let per_part = (MAX_THUMBNAIL_TRIANGLES / parts.len().max(1)).max(1);
+    let posed = |part: &PosedStl, point: V3| -> V3 {
+        let moved = rotate(part.rotation, point);
+        [
+            moved[0] + part.translation[0],
+            moved[1] + part.translation[1],
+            moved[2] + part.translation[2],
+        ]
+    };
+    // Visit each posed triangle of a part.
+    let each = |part: &PosedStl, visit: &mut dyn FnMut([V3; 3]) -> Result<()>| -> Result<()> {
+        let mut world = [[0.0; 3]; 3];
+        let mut filled = 0;
+        portable::visit_stl(part.bytes, |point| {
+            check()?;
+            world[filled] = posed(part, point);
+            filled += 1;
+            if filled == 3 {
+                filled = 0;
+                visit(world)?;
+            }
+            Ok(())
+        })
+        .map(|_| ())
+    };
+    // The view is framed on the highlighted part with room around it, so a
+    // small part placed on a large assembly is not lost in it.
+    let mut focus: Option<(V3, V3)> = None;
+    if parts.iter().any(|p| p.highlighted) && parts.iter().any(|p| !p.highlighted) {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for part in parts.iter().filter(|p| p.highlighted) {
+            each(part, &mut |t| {
+                for p in t {
+                    for axis in 0..3 {
+                        lo[axis] = lo[axis].min(p[axis]);
+                        hi[axis] = hi[axis].max(p[axis]);
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        if lo[0].is_finite() {
+            let reach = (0..3).map(|a| hi[a] - lo[a]).fold(0.0, f64::max) * FOCUS_MARGIN;
+            focus = Some((
+                [lo[0] - reach, lo[1] - reach, lo[2] - reach],
+                [hi[0] + reach, hi[1] + reach, hi[2] + reach],
+            ));
+        }
+    }
+    let inside = |t: &[V3; 3]| match &focus {
+        None => true,
+        Some((lo, hi)) => (0..3).all(|axis| {
+            let low = t.iter().map(|p| p[axis]).fold(f64::INFINITY, f64::min);
+            let high = t.iter().map(|p| p[axis]).fold(f64::NEG_INFINITY, f64::max);
+            high >= lo[axis] && low <= hi[axis]
+        }),
+    };
+    let per_part = (MAX_POSED_TRIANGLES / parts.len().max(1)).max(1);
     let mut min = [f64::INFINITY; 3];
     let mut max = [f64::NEG_INFINITY; 3];
     let mut triangles: Vec<([V3; 3], bool)> = Vec::new();
     for part in parts {
-        let summary = portable::visit_stl(part.bytes, |_| check())?;
-        let stride = (summary.triangles as usize / per_part).max(1);
-        let mut world = [[0.0; 3]; 3];
-        let mut filled = 0;
+        // Only triangles in view count against the budget.
+        let mut count = 0usize;
+        each(part, &mut |t| {
+            count += inside(&t) as usize;
+            Ok(())
+        })?;
+        let stride = (count / per_part).max(1);
         let mut index = 0usize;
-        portable::visit_stl(part.bytes, |point| {
-            check()?;
-            let moved = rotate(part.rotation, point);
-            world[filled] = [
-                moved[0] + part.translation[0],
-                moved[1] + part.translation[1],
-                moved[2] + part.translation[2],
-            ];
-            filled += 1;
-            if filled == 3 {
-                filled = 0;
-                if index.is_multiple_of(stride) {
-                    for p in world {
-                        for axis in 0..3 {
-                            min[axis] = min[axis].min(p[axis]);
-                            max[axis] = max[axis].max(p[axis]);
-                        }
-                    }
-                    triangles.push((world, part.highlighted));
-                }
-                index += 1;
+        each(part, &mut |t| {
+            if !inside(&t) {
+                return Ok(());
             }
+            if index.is_multiple_of(stride) {
+                for p in t {
+                    for axis in 0..3 {
+                        let value = match &focus {
+                            Some((lo, hi)) => p[axis].clamp(lo[axis], hi[axis]),
+                            None => p[axis],
+                        };
+                        min[axis] = min[axis].min(value);
+                        max[axis] = max[axis].max(value);
+                    }
+                }
+                triangles.push((t, part.highlighted));
+            }
+            index += 1;
             Ok(())
         })?;
     }
@@ -445,7 +507,7 @@ pub(crate) fn render_posed_checked(
             "Mesh has no triangles",
         ));
     }
-    let size = size.clamp(8, MAX_THUMBNAIL_SIZE);
+    let size = size.clamp(8, MAX_POSED_SIZE);
     let camera = Camera::iso();
     let mut low = [f64::INFINITY; 2];
     let mut high = [f64::NEG_INFINITY; 2];

@@ -2,8 +2,8 @@
 //! binary STLs into a temporary project folder, placed with the engine's own
 //! candidates, then claims compiled and run against them.
 use super::candidates::FixedRef;
-use super::commands::{place_model, remove_placement, suggest_placements};
 use super::candidates::PlacementAsk;
+use super::commands::{place_model, remove_placement, suggest_placements};
 use super::eval::fill_placed_results;
 use super::sync::placements_changed;
 use super::world::PlacementWorld;
@@ -128,7 +128,8 @@ fn codes(c: &Compiled) -> Vec<DiagnosticCode> {
 
 fn choose(dir: &Path, moving: &str, fixed: FixedRef) -> super::commands::Placed {
     let world = PlacementWorld::load(dir).unwrap();
-    let outcome = suggest_placements(&world, &model(moving), &fixed, &PlacementAsk::default()).unwrap();
+    let outcome =
+        suggest_placements(&world, &model(moving), &fixed, &PlacementAsk::default()).unwrap();
     let pick = outcome
         .candidates
         .iter()
@@ -180,7 +181,13 @@ fn helix_candidate(
 fn placed_nut() -> (tempfile::TempDir, String, String) {
     let dir = screw_and_nut();
     let world = PlacementWorld::load(dir.path()).unwrap();
-    let o = suggest_placements(&world, &model("nut.stl"), &on_model("screw.stl"), &PlacementAsk::default()).unwrap();
+    let o = suggest_placements(
+        &world,
+        &model("nut.stl"),
+        &on_model("screw.stl"),
+        &PlacementAsk::default(),
+    )
+    .unwrap();
     let pick = helix_candidate(&o).candidate_id.clone();
     let placed = place_model(
         dir.path(),
@@ -325,7 +332,11 @@ fn a_replay_poses_both_meshes_at_the_worst_overlap() {
     assert_eq!(replay.check, "overlap");
     // The same worst value the run reported.
     let worst = result.body.findings[0].worst_value.as_ref().unwrap().value;
-    assert!((replay.value_mm - worst).abs() < 1e-9, "{} vs {worst}", replay.value_mm);
+    assert!(
+        (replay.value_mm - worst).abs() < 1e-9,
+        "{} vs {worst}",
+        replay.value_mm
+    );
     assert_eq!(replay.sides.len(), 2);
     assert!(replay.sides[0].path.ends_with("nut.stl"));
     assert!(replay.sides[1].path.ends_with("washer.stl"));
@@ -384,7 +395,13 @@ fn a_clearance_claim_reports_the_minimum_over_the_range() {
 fn a_symmetric_washer_collapses_its_twin_faces() {
     let dir = screw_and_nut();
     let world = PlacementWorld::load(dir.path()).unwrap();
-    let o = suggest_placements(&world, &model("washer.stl"), &on_model("screw.stl"), &PlacementAsk::default()).unwrap();
+    let o = suggest_placements(
+        &world,
+        &model("washer.stl"),
+        &on_model("screw.stl"),
+        &PlacementAsk::default(),
+    )
+    .unwrap();
     assert!(o.equivalents_collapsed > 0, "{o:#?}");
     let ids: std::collections::BTreeSet<_> = o.candidates.iter().map(|c| &c.candidate_id).collect();
     assert_eq!(ids.len(), o.candidates.len());
@@ -561,7 +578,13 @@ fn deleting_the_screw_sends_requirements_back_to_needs_placement_with_the_reason
 fn the_engine_places_only_a_single_valid_candidate() {
     let dir = screw_and_nut();
     let world = PlacementWorld::load(dir.path()).unwrap();
-    let o = suggest_placements(&world, &model("nut.stl"), &on_model("screw.stl"), &PlacementAsk::default()).unwrap();
+    let o = suggest_placements(
+        &world,
+        &model("nut.stl"),
+        &on_model("screw.stl"),
+        &PlacementAsk::default(),
+    )
+    .unwrap();
     assert!(o.valid > 1, "{o:#?}");
     assert!(o.auto_place.is_none());
     let pick = helix_candidate(&o).candidate_id.clone();
@@ -593,7 +616,13 @@ fn the_engine_places_only_a_single_valid_candidate() {
     );
     assert!(unknown.is_err());
     // The invariant: auto_place is set exactly when one candidate is valid.
-    let w = suggest_placements(&world, &model("washer.stl"), &on_model("screw.stl"), &PlacementAsk::default()).unwrap();
+    let w = suggest_placements(
+        &world,
+        &model("washer.stl"),
+        &on_model("screw.stl"),
+        &PlacementAsk::default(),
+    )
+    .unwrap();
     assert_eq!(w.auto_place.is_some(), w.valid == 1);
 }
 
@@ -1053,7 +1082,10 @@ fn a_step_beam_goes_end_to_end_on_the_picked_face_of_an_stl_slab() {
     std::fs::write(dir.path().join("beam_near.step"), &step_bytes).unwrap();
     let tessellations = tempfile::tempdir().unwrap();
     std::fs::write(
-        tessellation_path(tessellations.path(), &crate::portable::bytes_hash(&step_bytes)),
+        tessellation_path(
+            tessellations.path(),
+            &crate::portable::bytes_hash(&step_bytes),
+        ),
         stl(&cuboid(120.0, 40.0, 20.0)),
     )
     .unwrap();
@@ -1075,8 +1107,13 @@ fn a_step_beam_goes_end_to_end_on_the_picked_face_of_an_stl_slab() {
             face: end.face.clone(),
         }],
     };
-    let o = suggest_placements(&world, &model("beam_near.step"), &on_model("slab.stl"), &ask)
-        .unwrap();
+    let o = suggest_placements(
+        &world,
+        &model("beam_near.step"),
+        &on_model("slab.stl"),
+        &ask,
+    )
+    .unwrap();
     assert!(o.valid >= 1, "{o:#?}");
     for c in o.candidates.iter().filter(|c| c.valid) {
         // Out from the picked end only, in line with the slab.
@@ -1106,8 +1143,253 @@ fn a_step_beam_goes_end_to_end_on_the_picked_face_of_an_stl_slab() {
             face: "end_edge".into(),
         }],
     };
-    let err = suggest_placements(&world, &model("beam_near.step"), &on_model("slab.stl"), &wrong)
-        .unwrap_err()
-        .to_string();
+    let err = suggest_placements(
+        &world,
+        &model("beam_near.step"),
+        &on_model("slab.stl"),
+        &wrong,
+    )
+    .unwrap_err()
+    .to_string();
     assert!(err.contains("has no face end_edge"), "{err}");
+}
+
+/// A nut STL and a screw that is a code model (`frame.py#screw`, read
+/// through the tessellation of its build): "fits" written as `inside` is
+/// corrected to `no_overlap`, the two are offered placements, and once
+/// placed the claim runs on the meshes and passes.
+#[test]
+fn an_stl_nut_is_placed_on_a_code_model_screw_and_checked() {
+    use crate::placements::{DerivedModel, FileFeatureSource, tessellation_path};
+    use crate::requirements::placed::fixes::apply_ir_edit;
+    use std::sync::Arc;
+
+    let dir = project(&[("nut.stl", iso_nut(48, 0.0))]);
+    std::fs::write(dir.path().join("frame.py"), "# builds the screw\n").unwrap();
+    let tessellations = tempfile::tempdir().unwrap();
+    let screw = stl(&iso_screw(48, 0.0));
+    let fingerprint = crate::portable::bytes_hash(&screw);
+    std::fs::write(
+        tessellation_path(tessellations.path(), &fingerprint),
+        &screw,
+    )
+    .unwrap();
+    let source = Arc::new(FileFeatureSource::new(dir.path()));
+    source.use_tessellations(tessellations.path().to_path_buf());
+    source
+        .record_derived(
+            "frame.py#screw",
+            DerivedModel {
+                sources: "s1".into(),
+                fingerprint: fingerprint.clone(),
+            },
+        )
+        .unwrap();
+    // The index survives a restart (a fresh source over the same folders).
+    let fresh = FileFeatureSource::new(dir.path());
+    fresh.use_tessellations(tessellations.path().to_path_buf());
+    assert_eq!(
+        fresh.derived("frame.py#screw").unwrap().fingerprint,
+        fingerprint
+    );
+
+    let code = ModelRef {
+        entry: "frame.py".into(),
+        builder: "screw".into(),
+    };
+    let snap_of = |source: &Arc<FileFeatureSource>| {
+        let models = [(model("nut.stl"), "nut.stl"), (code.clone(), "model")]
+            .into_iter()
+            .map(|(m, name)| ModelSnapshot {
+                model: m,
+                label: None,
+                build_error: None,
+                built: Some(BuiltModel {
+                    parts: vec![PartInfo {
+                        name: name.into(),
+                        geometry_hash: "h".into(),
+                        source: None,
+                        fastener: None,
+                        source_assets: vec![],
+                    }],
+                    ..Default::default()
+                }),
+            })
+            .collect();
+        WorkspaceSnapshot {
+            models,
+            placements: Some(Arc::new(
+                PlacementWorld::load_with(dir.path(), source.clone()).unwrap(),
+            )),
+        }
+    };
+    let text = "@[nut.stl](nut.stl#$file) sits on @[frame.py / model](frame.py#screw).";
+    let n = text.chars().count();
+    let nut = json!({"part": {"model": {"entry": "nut.stl", "builder": "$file"}, "part": {"name": "nut.stl"}}});
+    let frame = json!({"part": {"model": {"entry": "frame.py", "builder": "screw"}, "part": {"name": "model"}}});
+    let inside: Requirement = serde_json::from_value(json!({
+        "ir_version": 1, "id": "r1", "name": "n", "text": text,
+        "claims": [{"id": "c1", "rule": "inside", "span": [0, n], "args": {"a": nut, "envelope": frame}}]
+    }))
+    .unwrap();
+
+    // `inside` between placed models is normalized to `no_overlap` by the
+    // compiler itself: no error, and the compiled IR is what is approved.
+    let snap = snap_of(&source);
+    let c = compiled(&inside, &snap);
+    assert!(
+        !c.diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::ETypeKind),
+        "{:?}",
+        c.diagnostics
+    );
+    assert_eq!(c.requirement.claims[0].rule, "no_overlap");
+    assert!(c.requirement.claims[0].args.contains_key("b"));
+    assert!(!c.requirement.claims[0].args.contains_key("envelope"));
+    let fits = inside.clone();
+
+    // Not placed yet: the engine offers placements of the nut on the code model.
+    let c = compiled(&fits, &snap);
+    assert_eq!(
+        codes(&c),
+        [DiagnosticCode::ENeedsPlacement],
+        "{:?}",
+        c.diagnostics
+    );
+    let Some(Fix::ChoosePlacement { moving, fixed, .. }) = &c.diagnostics[0].fix else {
+        panic!("a placement choice: {:?}", c.diagnostics[0]);
+    };
+    assert_eq!(moving, &model("nut.stl"));
+    let world = PlacementWorld::load_with(dir.path(), source.clone()).unwrap();
+    let o = suggest_placements(&world, moving, fixed, &PlacementAsk::default()).unwrap();
+    let pick = helix_candidate(&o).candidate_id.clone();
+    let placed = place_model(
+        dir.path(),
+        &world,
+        &pick,
+        moving,
+        &o.fixed,
+        &PlacementAsk::default(),
+        ChosenBy::User,
+    )
+    .unwrap();
+    let ground = PlacementWorld::load_with(dir.path(), source.clone()).unwrap();
+    assert!(
+        ground.instances_of("frame.py#screw").len() == 1,
+        "the code model is the ground: {:?}",
+        ground.placements
+    );
+
+    // Placed: the claim compiles to a mesh check and passes.
+    let snap = snap_of(&source);
+    let c = compiled(&fits, &snap);
+    assert!(!c.has_errors(), "{:?}", c.diagnostics);
+    assert_eq!(
+        c.plan.as_ref().unwrap().claims[0].primitive,
+        "placed_overlap"
+    );
+    let result = run(&c, &snap);
+    assert_eq!(
+        result.body.status,
+        RequirementStatus::Met,
+        "{:#?}",
+        result.body
+    );
+    assert!(placed.saved.len() == 2);
+}
+
+/// A 40 x 40 x 20 block (centred on the origin) with a 12 x 12 x 10 pocket
+/// open at the top: floor at z = 0, walls up to z = 10.
+fn pocket_block() -> Mesh {
+    let mut soup: Vec<[[f32; 3]; 3]> = Vec::new();
+    let mut quad = |a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]| {
+        soup.push([a, b, c]);
+        soup.push([a, c, d]);
+    };
+    let (o, p, z0, z1, zb) = (20.0f32, 6.0f32, -10.0f32, 10.0f32, 0.0f32);
+    // Outside: bottom, four sides, top ring (four strips round the pocket).
+    quad([-o, -o, z0], [-o, o, z0], [o, o, z0], [o, -o, z0]);
+    quad([-o, -o, z0], [o, -o, z0], [o, -o, z1], [-o, -o, z1]);
+    quad([o, -o, z0], [o, o, z0], [o, o, z1], [o, -o, z1]);
+    quad([o, o, z0], [-o, o, z0], [-o, o, z1], [o, o, z1]);
+    quad([-o, o, z0], [-o, -o, z0], [-o, -o, z1], [-o, o, z1]);
+    quad([-o, -o, z1], [o, -o, z1], [o, -p, z1], [-o, -p, z1]);
+    quad([-o, p, z1], [o, p, z1], [o, o, z1], [-o, o, z1]);
+    quad([-o, -p, z1], [-p, -p, z1], [-p, p, z1], [-o, p, z1]);
+    quad([p, -p, z1], [o, -p, z1], [o, p, z1], [p, p, z1]);
+    // Pocket: floor and four walls, normals into the pocket.
+    quad([-p, -p, zb], [p, -p, zb], [p, p, zb], [-p, p, zb]);
+    quad([-p, -p, zb], [-p, -p, z1], [p, -p, z1], [p, -p, zb]);
+    quad([p, -p, zb], [p, -p, z1], [p, p, z1], [p, p, zb]);
+    quad([p, p, zb], [p, p, z1], [-p, p, z1], [-p, p, zb]);
+    quad([-p, p, zb], [-p, p, z1], [-p, -p, z1], [-p, -p, zb]);
+    Mesh::from_soup(&soup)
+}
+
+#[test]
+fn several_fixed_faces_ask_for_the_cavity_they_bound() {
+    use crate::mates::test_meshes::cuboid;
+    use crate::requirements::ir::{FaceRef, PlacementIntent};
+
+    let dir = project(&[
+        ("block.stl", pocket_block()),
+        ("nut.stl", cuboid(10.0, 10.0, 6.0)),
+    ]);
+    let world = PlacementWorld::load(dir.path()).unwrap();
+    let faces = super::faces::model_faces(&world, &model("block.stl")).unwrap();
+    // The four pocket walls: planes inside the pocket's box, facing sideways.
+    let walls: Vec<FaceRef> = faces
+        .faces
+        .iter()
+        .filter(|f| {
+            let n = f.normal.unwrap_or([0.0; 3]);
+            n[2].abs() < 0.1
+                && f.center[0].abs() < 7.0
+                && f.center[1].abs() < 7.0
+                && f.center[2] > 0.0
+        })
+        .map(|f| FaceRef {
+            model: model("block.stl"),
+            face: f.face.clone(),
+        })
+        .collect();
+    assert_eq!(walls.len(), 4, "{faces:#?}");
+    let ask_of = |faces: Vec<FaceRef>| PlacementAsk {
+        intent: PlacementIntent::Any,
+        faces,
+    };
+    let run = |faces: Vec<FaceRef>| {
+        suggest_placements(
+            &world,
+            &model("nut.stl"),
+            &on_model("block.stl"),
+            &ask_of(faces),
+        )
+    };
+
+    // All four walls: every candidate sits inside the pocket.
+    let o = run(walls.clone()).unwrap();
+    assert!(!o.candidates.is_empty(), "{o:#?}");
+    for c in &o.candidates {
+        let p = c.pose.apply(glam::DVec3::ZERO);
+        assert!(
+            p.x.abs() <= 6.5 && p.y.abs() <= 6.5 && p.z >= -0.5 && p.z <= 10.5,
+            "outside the pocket: {p} {c:#?}"
+        );
+    }
+
+    // One wall: as before, no region test; the answer can lie anywhere the
+    // wall can be mated.
+    let one = run(vec![walls[0].clone()]).unwrap();
+    assert!(!one.candidates.is_empty(), "{one:#?}");
+
+    // An unknown face still errors.
+    let mut bad = walls.clone();
+    bad.push(FaceRef {
+        model: model("block.stl"),
+        face: "plane_99".into(),
+    });
+    let err = run(bad).unwrap_err().to_string();
+    assert!(err.contains("has no face plane_99"), "{err}");
 }

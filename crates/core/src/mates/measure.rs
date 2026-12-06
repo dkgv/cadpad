@@ -700,6 +700,332 @@ pub fn surface_deviation(a: &PreparedMesh, pose_a: &Pose, b: &PreparedMesh, pose
     one_way(a, b, &relative(pose_a, pose_b)).max(one_way(b, a, &relative(pose_b, pose_a)))
 }
 
+/// Repeated [`overlap_depth`] of the same two closed meshes at a sequence of
+/// poses (a sweep, a walk along a freedom), each answer exactly
+/// `overlap_depth` at that pose, for much less work.
+///
+/// The answer depends only on where the samples (vertices and triangle
+/// centroids, see `deepest_inside`) lie against the other mesh. A sample
+/// farther than `eps` outside the other mesh probes 0, and keeps probing 0
+/// until it has moved that far; a triangle whose centroid is farther from
+/// the other mesh than the triangle's own size cannot cross it until it has
+/// moved the difference. Between two poses every point moves at most
+/// `|D(o) - o| + 2 sin(θ/2) |y - o|` (`D` the relative motion, `θ` its
+/// angle, `o` a fixed point), so the tracker sums those bounds and probes a
+/// sample again only once its sum could reach the distance it had. Samples
+/// in contact or inside are probed at every pose, as before; skipped ones
+/// contribute exactly the 0 they would have, so the depth is the same.
+pub struct OverlapTracker<'m> {
+    a: &'m PreparedMesh,
+    b: &'m PreparedMesh,
+    eps: f64,
+    /// Reference points: where `a`'s box centre was at the first pose (for
+    /// `a`'s samples, in `b`'s frame) and `a`'s box centre (for `b`'s
+    /// samples, in `a`'s frame).
+    origin_b: DVec3,
+    origin_a: DVec3,
+    /// The previous relative pose, and the running sums of the motion
+    /// bounds since the first pose: translations of each origin, and chord
+    /// factors.
+    last: Option<Pose>,
+    moved_b: f64,
+    moved_a: f64,
+    turned: f64,
+    a_vertices: Vec<Skip>,
+    a_centroids: Vec<Skip>,
+    b_vertices: Vec<Skip>,
+    b_centroids: Vec<Skip>,
+    /// Per triangle of `a`: when it may cross `b` again.
+    a_crossings: Vec<Skip>,
+    /// Per triangle of `a`, the farthest of its corners from its centroid.
+    a_reach: Vec<f64>,
+    /// Which of `b`'s vertices this pose has visited (`== stamp`).
+    b_seen: Vec<u64>,
+    stamp: u64,
+}
+
+/// A sample known not to change while the motion since `moved`/`turned`
+/// (the sums when it was probed) stays below `safe`, for points within
+/// `radius` of the origin.
+#[derive(Clone, Copy)]
+struct Skip {
+    moved: f64,
+    turned: f64,
+    radius: f64,
+    safe: f64,
+}
+
+impl Skip {
+    const NONE: Skip = Skip {
+        moved: 0.0,
+        turned: 0.0,
+        radius: 0.0,
+        safe: 0.0,
+    };
+
+    fn holds(&self, moved: f64, turned: f64) -> bool {
+        self.safe > 0.0 && (moved - self.moved) + (turned - self.turned) * self.radius < self.safe
+    }
+
+    /// Unchanged while it moves less than `safe` (a point now `radius`
+    /// from the origin stays within `radius + safe` of it meanwhile).
+    fn new(moved: f64, turned: f64, radius: f64, safe: f64) -> Skip {
+        if safe <= 0.0 {
+            return Skip::NONE;
+        }
+        let safe = safe * (1.0 - 1e-9) - 1e-12;
+        Skip {
+            moved,
+            turned,
+            radius: radius + safe,
+            safe,
+        }
+    }
+}
+
+impl<'m> OverlapTracker<'m> {
+    /// `None` unless both meshes are closed (when [`overlap_depth`] errs).
+    pub fn new(a: &'m PreparedMesh, b: &'m PreparedMesh) -> Option<Self> {
+        if !a.closed || !b.closed {
+            return None;
+        }
+        let a_reach = (0..a.tri.num_triangles())
+            .map(|i| {
+                let c = a.corners_in(i, &Pose::IDENTITY);
+                let centroid = (c[0] + c[1] + c[2]) / 3.0;
+                c.iter()
+                    .map(|p| (*p - centroid).length())
+                    .fold(0.0, f64::max)
+            })
+            .collect();
+        Some(Self {
+            a,
+            b,
+            eps: tolerance(a, b),
+            origin_b: (b.aabb.mins + b.aabb.maxs) / 2.0,
+            origin_a: (a.aabb.mins + a.aabb.maxs) / 2.0,
+            last: None,
+            moved_b: 0.0,
+            moved_a: 0.0,
+            turned: 0.0,
+            a_vertices: vec![Skip::NONE; a.tri.vertices().len()],
+            a_centroids: vec![Skip::NONE; a.tri.num_triangles()],
+            b_vertices: vec![Skip::NONE; b.tri.vertices().len()],
+            b_centroids: vec![Skip::NONE; b.tri.num_triangles()],
+            a_crossings: vec![Skip::NONE; a.tri.num_triangles()],
+            a_reach,
+            b_seen: vec![0; b.tri.vertices().len()],
+            stamp: 0,
+        })
+    }
+
+    /// Exactly `overlap_depth(a, pose_a, b, pose_b)`.
+    pub fn depth(&mut self, pose_a: &Pose, pose_b: &Pose) -> f64 {
+        let rel_ab = relative(pose_a, pose_b);
+        let rel_ba = relative(pose_b, pose_a);
+        if let Some(last) = self.last {
+            // Motion of `a`'s points in `b`'s frame, and of `b`'s in `a`'s.
+            let d_ab = rel_ab.then_after(&last.inverse());
+            let d_ba = rel_ba.then_after(&last);
+            self.moved_b += (d_ab.apply(self.origin_b) - self.origin_b).length();
+            self.moved_a += (d_ba.apply(self.origin_a) - self.origin_a).length();
+            // 2 sin(θ/2): the chord a unit radius sweeps (same angle both ways).
+            self.turned += 2.0 * d_ab.quat().normalize().xyz().length().min(1.0);
+        }
+        if self.last.is_none() {
+            // Measure `a`'s samples from where `a` starts (any fixed point
+            // will do; a near one keeps the rotation term small).
+            self.origin_b = rel_ab.apply((self.a.aabb.mins + self.a.aabb.maxs) / 2.0);
+        }
+        self.last = Some(rel_ab);
+        let (a, b, eps) = (self.a, self.b, self.eps);
+        let (moved_b, moved_a, turned) = (self.moved_b, self.moved_a, self.turned);
+        let (origin_a, origin_b) = (self.origin_a, self.origin_b);
+        // Probe a sample and record how long it cannot change.
+        let check = |into: &PreparedMesh, p: DVec3, origin: DVec3, moved: f64, skip: &mut Skip| {
+            let (depth, on_surface, clear) = probe_clear(into, p, eps);
+            *skip = if depth == 0.0 && !on_surface {
+                Skip::new(moved, turned, (p - origin).length(), clear - eps)
+            } else {
+                Skip::NONE
+            };
+            (depth, on_surface, clear)
+        };
+        let mut sample_depth = 0.0f64;
+        for (i, v) in a.tri.vertices().iter().enumerate() {
+            if self.a_vertices[i].holds(moved_b, turned) {
+                continue;
+            }
+            let p = rel_ab.apply(*v);
+            sample_depth =
+                sample_depth.max(check(b, p, origin_b, moved_b, &mut self.a_vertices[i]).0);
+        }
+        for ia in 0..a.tri.num_triangles() {
+            if self.a_centroids[ia].holds(moved_b, turned) {
+                continue;
+            }
+            let c = a.corners_in(ia, &rel_ab);
+            let centroid = (c[0] + c[1] + c[2]) / 3.0;
+            let (depth, on_surface, clear) =
+                check(b, centroid, origin_b, moved_b, &mut self.a_centroids[ia]);
+            // Every point of the triangle is within its reach of the
+            // centroid, so the triangle cannot meet `b` before moving
+            // `clear - reach`.
+            let reach = self.a_reach[ia];
+            self.a_crossings[ia] = if depth == 0.0 {
+                Skip::new(
+                    moved_b,
+                    turned,
+                    (centroid - origin_b).length() + reach,
+                    clear - reach,
+                )
+            } else {
+                Skip::NONE
+            };
+            sample_depth = sample_depth.max(depth);
+            if on_surface {
+                let normal = (c[1] - c[0]).cross(c[2] - c[0]);
+                if let Some(unit) = normal.try_normalize() {
+                    sample_depth =
+                        sample_depth.max(probe(b, centroid - unit * (10.0 * eps), eps).0);
+                }
+            }
+        }
+        // `b`'s samples only matter inside `a`'s box: a point outside it
+        // probes 0 (see `probe`). So visit only `b`'s triangles that meet
+        // that box (in `b`'s frame, padded for the rotated `eps` margin),
+        // their corners once each: a large fixed part costs what lies near
+        // the moving one, not its whole size.
+        let region = moved_box(a, &rel_ab);
+        let pad = DVec3::splat(2.0 * eps);
+        let region = Aabb::new(region.mins - pad, region.maxs + pad);
+        if boxes_meet(&region, &b.aabb, 0.0) {
+            self.stamp += 1;
+            let stamp = self.stamp;
+            let indices = b.tri.indices();
+            for ib in b.tri.bvh().intersect_aabb(&region) {
+                let ib = ib as usize;
+                for &vi in &indices[ib] {
+                    let vi = vi as usize;
+                    if self.b_seen[vi] == stamp {
+                        continue;
+                    }
+                    self.b_seen[vi] = stamp;
+                    if self.b_vertices[vi].holds(moved_a, turned) {
+                        continue;
+                    }
+                    let v = b.tri.vertices()[vi];
+                    let p = rel_ba.apply(v);
+                    sample_depth = sample_depth
+                        .max(check(a, p, origin_a, moved_a, &mut self.b_vertices[vi]).0);
+                }
+                if self.b_centroids[ib].holds(moved_a, turned) {
+                    continue;
+                }
+                let c = b.corners_in(ib, &rel_ba);
+                let centroid = (c[0] + c[1] + c[2]) / 3.0;
+                let (depth, on_surface, _) =
+                    check(a, centroid, origin_a, moved_a, &mut self.b_centroids[ib]);
+                sample_depth = sample_depth.max(depth);
+                if on_surface {
+                    let normal = (c[1] - c[0]).cross(c[2] - c[0]);
+                    if let Some(unit) = normal.try_normalize() {
+                        sample_depth =
+                            sample_depth.max(probe(a, centroid - unit * (10.0 * eps), eps).0);
+                    }
+                }
+            }
+        }
+        // As `overlap_unchecked`: the samples' depth if any sample is
+        // inside, else that of crossing surfaces, if any.
+        let mut surfaces_cross = false;
+        let mut local_depth = 0.0f64;
+        if boxes_meet(&moved_box(a, &rel_ab), &b.aabb, eps) {
+            let pad = DVec3::splat(eps);
+            for ia in 0..a.tri.num_triangles() {
+                if self.a_crossings[ia].holds(moved_b, turned) {
+                    continue;
+                }
+                let corners = a.corners_in(ia, &rel_ab);
+                let bounds = Aabb::new(
+                    corners[0].min(corners[1]).min(corners[2]) - pad,
+                    corners[0].max(corners[1]).max(corners[2]) + pad,
+                );
+                if !boxes_meet(&bounds, &b.aabb, 0.0) {
+                    continue;
+                }
+                for ib in b.tri.bvh().intersect_aabb(&bounds) {
+                    let u = b.tri.triangle(ib);
+                    if let Some(found) = crossing(&corners, &[u.a, u.b, u.c], eps) {
+                        surfaces_cross = true;
+                        local_depth = local_depth.max(found.depth);
+                    }
+                }
+            }
+        }
+        let contained = !surfaces_cross && sample_depth > 0.0;
+        let depth = if sample_depth > 0.0 {
+            sample_depth
+        } else if surfaces_cross {
+            local_depth
+        } else {
+            0.0
+        };
+        if surfaces_cross || contained {
+            depth
+        } else {
+            0.0
+        }
+    }
+}
+
+/// [`probe`], plus a lower bound on the distance from `p` to `b`'s surface
+/// (its distance to `b`'s box when outside it).
+fn probe_clear(b: &PreparedMesh, p: DVec3, eps: f64) -> (f64, bool, f64) {
+    if !point_in_box(&b.aabb, p, eps) {
+        let outside = (b.aabb.mins - p).max(p - b.aabb.maxs).max(DVec3::ZERO);
+        return (0.0, false, outside.length());
+    }
+    let projection = b.tri.project_local_point(p, false);
+    let distance = (p - projection.point).length();
+    let depth = if projection.is_inside && distance > eps {
+        distance
+    } else {
+        0.0
+    };
+    (depth, distance <= eps, distance)
+}
+
+/// [`surface_deviation`] when it is at most `cap`; otherwise some value
+/// above `cap`, found without measuring the rest. Stops at the first vertex
+/// farther than `cap` from the other surface, so a comparison against a
+/// threshold (or the best so far) costs a few projections for poses that
+/// are clearly apart.
+pub fn surface_deviation_capped(
+    a: &PreparedMesh,
+    pose_a: &Pose,
+    b: &PreparedMesh,
+    pose_b: &Pose,
+    cap: f64,
+) -> f64 {
+    let one_way = |a: &PreparedMesh, b: &PreparedMesh, rel: &Pose| {
+        let mut worst = 0.0_f64;
+        for v in a.tri.vertices() {
+            let p = rel.apply(*v);
+            worst = worst.max((p - b.tri.project_local_point(p, false).point).length());
+            if worst > cap {
+                break;
+            }
+        }
+        worst
+    };
+    let there = one_way(a, b, &relative(pose_a, pose_b));
+    if there > cap {
+        return there;
+    }
+    there.max(one_way(b, a, &relative(pose_b, pose_a)))
+}
+
 /// The largest distance from any of `points` (in the common frame) to the
 /// surface of `mesh` posed at `pose`; 0 for no points.
 pub fn max_distance_to_surface(mesh: &PreparedMesh, pose: &Pose, points: &[DVec3]) -> f64 {

@@ -23,7 +23,10 @@
 //!
 //! The measured value is the worst bolt's clearance at the best seat over all
 //! face pairs: positive means every bolt passes with that much play, negative
-//! is how far the patterns miss. Slots naturally give play along their
+//! is how far the patterns miss. The best seat is one where the parts don't
+//! run into each other, then one where every bolt passes, then the most
+//! bolts, then the most play: more bolts that miss never beat fewer that fit
+//! (an upside-down seat with more holes would otherwise win). Slots naturally give play along their
 //! length. Same input, same answer: candidates are visited in sorted order and
 //! ties keep the first.
 use schemars::JsonSchema;
@@ -969,12 +972,18 @@ pub fn solve(a: &MountFeatures, b: &MountFeatures, bolt_diameter: f64) -> Option
                 continue;
             };
             let interferes = has_3d_interference(fa, fb, &pose, &a.boxes, &b.boxes);
-            // Non-interfering seats beat interfering ones; then more bolts, then more play.
+            // Non-interfering seats beat interfering ones; then a seat where every
+            // bolt passes beats one that misses (more bolts that miss is no better
+            // fit); then more bolts, then more play.
+            let fits = margin >= 0.0;
             let better = best.as_ref().is_none_or(|cur| {
+                let cur_fits = cur.margin >= 0.0;
                 (!interferes && cur.interferes)
                     || (interferes == cur.interferes
-                        && (bolts > cur.bolts
-                            || (bolts == cur.bolts && margin > cur.margin + 1e-9)))
+                        && ((fits && !cur_fits)
+                            || (fits == cur_fits
+                                && (bolts > cur.bolts
+                                    || (bolts == cur.bolts && margin > cur.margin + 1e-9)))))
             });
             if better {
                 best = Some(MountFit {
@@ -1013,6 +1022,36 @@ mod tests {
     }
     fn slot(p: [f64; 2], q: [f64; 2], r: f64) -> Opening {
         Opening::Slot { p, q, r }
+    }
+
+    #[test]
+    fn a_seat_that_fits_beats_more_bolts_that_miss() {
+        let side = |faces: Vec<Vec<Opening>>| MountFeatures {
+            faces: faces
+                .into_iter()
+                .map(|openings| MountFace {
+                    normal: [0.0, 0.0, 1.0],
+                    u: None,
+                    origin: [0.0; 3],
+                    label: None,
+                    openings,
+                })
+                .collect(),
+            boxes: vec![],
+        };
+        // Face 0 pair: three holes each, patterns that cannot line up.
+        // Face 1 pair: two holes 40 mm apart on both, a clean fit.
+        let a = side(vec![
+            vec![hole(0.0, 0.0, 4.5), hole(50.0, 0.0, 4.5), hole(0.0, 50.0, 4.5)],
+            vec![hole(0.0, 0.0, 4.5), hole(40.0, 0.0, 4.5)],
+        ]);
+        let b = side(vec![
+            vec![hole(0.0, 0.0, 4.5), hole(30.0, 0.0, 4.5), hole(0.0, 80.0, 4.5)],
+            vec![hole(0.0, 0.0, 4.5), hole(40.0, 0.0, 4.5)],
+        ]);
+        let fit = solve(&a, &b, 8.0).unwrap();
+        assert_eq!((fit.face_a, fit.face_b, fit.bolts), (1, 1, 2), "{fit:?}");
+        assert!(fit.margin >= 0.0, "{fit:?}");
     }
 
     #[test]
@@ -1392,3 +1431,4 @@ mod tests {
         assert!(!fit.interferes);
     }
 }
+
