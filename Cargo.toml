@@ -31,3 +31,19 @@ opt-level = 3
 # Keep the desktop dev build responsive when publishing meshes and snapshots.
 [profile.dev.package.cadpad-core]
 opt-level = 1
+
+# Mesh queries (placements, requirement checks) run millions of point
+# projections in parry3d; unoptimized, its vector math is 10-50x slower and
+# a placement search takes minutes. Dependencies build once, so this costs
+# nothing per edit.
+[profile.dev.package.parry3d-f64]
+opt-level = 3
+
+[profile.dev.package.glam]
+opt-level = 3
+
+[profile.dev.package.nalgebra]
+opt-level = 3
+
+[profile.dev.package.simba]
+opt-level = 3
