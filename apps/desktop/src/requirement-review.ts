@@ -20,6 +20,8 @@ export type RequirementInfo={
   id:string;name:string;status?:RequirementStatus|null;approval:Approval;text:string;draft_hash:string;
   /** The hashes of the compiled draft used for approval. */
   draft_hashes?:Hashes|null;
+  /** Some check of the draft can be shown in the viewer before it runs (false for bolted fits). */
+  previewable?:boolean;
   print?:Print|null;rendered?:string|null;diagnostics:Diagnostic[];
   approved?:{hashes:Hashes;rendered:string;print:Print}|null;
   last_result?:unknown;rerun_required?:boolean;run?:RequirementRun|null;
@@ -395,7 +397,9 @@ export function testSummary(state:TestState,result:ResultView|null,run?:Requirem
     const slow=result?.primitives.reduce((sum,item)=>sum+(item.inconclusive_count??item.inconclusive.length),0)??0;
     return slow?`${slow} ${slow===1?'check':'checks'} ran out of time`:'Could not decide';
   }
-  const issue=result?.primitives.flatMap(item=>item.errors)[0]??run?.error?.message;
+  const rawReason=result?.reasons.find(line=>line.includes('E_FACE_UNIDENTIFIED'))??result?.reasons[0];
+  const cleanReason=rawReason?.replace(/^E_FACE_UNIDENTIFIED(?:\s+at\s+[^:]+)?:\s*/,'');
+  const issue=cleanReason??result?.primitives.flatMap(item=>item.errors)[0]??run?.error?.message;
   return issue?`Error: ${issue}`:'The check hit an error';
 }
 

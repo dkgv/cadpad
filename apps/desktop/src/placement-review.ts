@@ -26,6 +26,8 @@ export type ChoosePlacementFix={
   intent?:'any'|'end_to_end';faces?:{model:ModelRefWire;face:string}[];
   /** How the app names the two models (never an instance id). */
   moving_name?:string;fixed_name?:string;
+  /** When set, choosing a candidate replaces this existing instance in one step. */
+  replace?:string|null;
 };
 /** The `ask` the place_model command needs for a fix's candidates. */
 export const placementAskOf=(fix:ChoosePlacementFix)=>({intent:fix.intent??'any',faces:fix.faces??[]});

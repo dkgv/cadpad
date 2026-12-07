@@ -114,9 +114,9 @@ test('cards show facts, motion, contact area and validity; invalid ones are disa
   assert.match(text,/11 more options were left out/);
   assert.doesNotMatch(text,/best|recommend|score/i);
   const buttons=[...document.querySelectorAll('button')].filter(b=>b.textContent==='Choose');
-  assert.equal(buttons.length,2);
+  assert.equal(buttons.length,1);
   assert.equal(buttons[0].disabled,false);
-  assert.equal(buttons[1].disabled,true);
+  assert.match(document.querySelector('.rq-place-more summary')?.textContent??'',/1 option can’t be used/);
   assert.ok(document.querySelector('canvas[aria-label]'),'a preview canvas is drawn for the candidate with parts');
   assert.deepEqual(calls.find(([c])=>c==='placement_preview')[1].parts.map(p=>p.moving),[false,true]);
   await act(async()=>{buttons[0].click();await new Promise(r=>setTimeout(r,10));});

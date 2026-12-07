@@ -331,17 +331,7 @@ pub async fn rebuild(
     workspace: String,
     revision: String,
 ) -> Result<Value, Value> {
-    let draft = core
-        .update_source(
-            &workspace,
-            &revision,
-            None,
-            std::collections::BTreeMap::new(),
-            "local-user",
-        )
-        .await
-        .map_err(error)?;
-    core.build(&workspace, &revision, &draft.id, "local-user")
+    core.rebuild(&workspace, &revision, "local-user")
         .await
         .map(|job| json!(job))
         .map_err(error)
@@ -357,8 +347,9 @@ pub async fn place_model(
     moving: cadpad_core::requirements::ir::ModelRef,
     fixed: cadpad_core::requirements::placed::candidates::FixedRef,
     ask: Option<cadpad_core::requirements::placed::candidates::PlacementAsk>,
+    replace: Option<String>,
 ) -> Result<Value, Value> {
-    core.place_model(
+    core.place_model_replacing(
         "local-user",
         &workspace,
         candidate_id,
@@ -366,6 +357,7 @@ pub async fn place_model(
         fixed,
         ask.unwrap_or_default(),
         cadpad_core::placements::ChosenBy::User,
+        replace,
     )
     .await
     .map(|reply| json!(reply))

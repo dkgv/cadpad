@@ -11,8 +11,8 @@ import {
 
 const errorText=(value:unknown)=>value instanceof Error?value.message:typeof value==='object'&&value&&'message' in value?String((value as {message:unknown}).message):String(value);
 
-/** Rendered edge in device pixels; the card shows it at up to half size on a 2x screen. */
-const PREVIEW_PIXELS=512;
+/** Rendered edge in device pixels: the row's thumbnail is about 88 CSS px, so this stays sharp on a 2x screen. */
+const PREVIEW_PIXELS=256;
 const CONCURRENCY=2;
 type Picture={size:number;pixels:Uint8Array};
 /** Pictures already drawn, by request (workspace, parts, poses), so a card that mounts again does not render again. */
@@ -80,14 +80,15 @@ export function PlacementPreview({workspace,parts,label}:{workspace:string;parts
 
 const MOVING_COLOR='#3d7be0',FIXED_COLOR='#b9c0cc';
 
+/** One option as a compact row: a small picture (click for 3D) beside what it allows and, if usable, Choose. */
 function Card({candidate,index,workspace,busy,onChoose,onView}:{candidate:PlacementCandidate;index:number;workspace:string;busy:boolean;onChoose:(candidate:PlacementCandidate)=>void;onView:()=>void}){
   const length=useLengthUnit();
   const label=`Option ${index+1}`;
   const hasParts=!!candidate.parts?.length;
-  return <li className={`rq-place-card${candidate.valid?'':' is-invalid'}`} aria-label={label} aria-disabled={!candidate.valid||undefined}>
+  return <li className={`rq-place-card${candidate.valid?'':' is-invalid'}${hasParts?'':' no-shot'}`} aria-label={label}>
     {hasParts&&<button type="button" className="rq-place-shot" onClick={onView} aria-label={`View ${label.toLowerCase()} in 3D`} title="View in 3D">
       <PlacementPreview workspace={workspace} parts={candidate.parts!} label={`${label}: the two models placed this way`}/>
-      <span className="rq-place-shot-hint"><Icon name="scope" size={12}/>View in 3D</span>
+      <span className="rq-place-shot-hint"><Icon name="scope" size={11}/>3D</span>
     </button>}
     <div className="rq-place-body">
       <div className="rq-place-head">
@@ -96,16 +97,16 @@ function Card({candidate,index,workspace,busy,onChoose,onView}:{candidate:Placem
       </div>
       <p className="rq-place-motion">{describeMotion(candidate.free,length)}</p>
       {!candidate.valid&&<p className="rq-place-why">{problemSummary(candidate.problems)}</p>}
-      <div className="rq-actions">
-        <button type="button" className="primary-button" disabled={!candidate.valid||busy} title={candidate.valid?undefined:'This placement cannot be chosen'} onClick={()=>onChoose(candidate)}>Choose</button>
+      <div className="rq-place-actions">
+        {candidate.valid&&<button type="button" className="primary-button" disabled={busy} onClick={()=>onChoose(candidate)}>Choose</button>}
+        <details className="rq-fine"><summary>Details</summary><div className="rq-detail">
+          <ul className="rq-place-facts">{candidateHeadline(candidate).map((fact,at)=><li key={at}>{fact}</li>)}</ul>
+          <p>Contact area {formatQuantity({value:candidate.contact_area_mm2,unit:'mm2'},false,length)}</p>
+          {candidate.penetration_mm>0.0005&&<p>Overlaps by {formatQuantity({value:candidate.penetration_mm,unit:'mm'},false,length)} at the reference position.</p>}
+          {candidate.checked&&<p>{candidate.checked}</p>}
+          {(candidate.problems??[]).map((problem,at)=><p key={at} className="muted">{problem}</p>)}
+        </div></details>
       </div>
-      <details className="rq-fine"><summary>Details</summary><div className="rq-detail">
-        <ul className="rq-place-facts">{candidateHeadline(candidate).map((fact,at)=><li key={at}>{fact}</li>)}</ul>
-        <p>Contact area {formatQuantity({value:candidate.contact_area_mm2,unit:'mm2'},false,length)}</p>
-        {candidate.penetration_mm>0.0005&&<p>Overlaps by {formatQuantity({value:candidate.penetration_mm,unit:'mm'},false,length)} at the reference position.</p>}
-        {candidate.checked&&<p>{candidate.checked}</p>}
-        {(candidate.problems??[]).map((problem,at)=><p key={at} className="muted">{problem}</p>)}
-      </div></details>
     </div>
   </li>;
 }
@@ -146,8 +147,9 @@ function OptionViewer({fix,at,workspace,busy,onAt,onChoose,onClose}:{fix:ChooseP
       else if(event.key==='ArrowLeft'){event.preventDefault();step.current(-1);}
       else if(event.key==='ArrowRight'){event.preventDefault();step.current(1);}
     };
-    window.addEventListener('keydown',keydown);
-    return()=>{window.removeEventListener('keydown',keydown);previous?.focus();};
+    // Capture: the 3D viewer binds Escape (and arrows) to its own shortcuts and stops them on its container.
+    window.addEventListener('keydown',keydown,true);
+    return()=>{window.removeEventListener('keydown',keydown,true);previous?.focus();};
   },[]);
   if(!candidate)return null;
   const titleId='rq-option-title';
@@ -183,7 +185,7 @@ function OptionViewer({fix,at,workspace,busy,onAt,onChoose,onClose}:{fix:ChooseP
           </div>
           <p className="rq-place-motion">{describeMotion(candidate.free,length)}</p>
           {candidate.valid
-            ?<button type="button" className="primary-button" disabled={busy} onClick={()=>onChoose(candidate)}>Choose option {at+1}</button>
+            ?<button type="button" className="primary-button" disabled={busy} onClick={()=>onChoose(candidate)}>{fix.replace?`Replace with option ${at+1}`:`Choose option ${at+1}`}</button>
             :<p className="rq-place-why"><span className="rq-tag new">Can’t use</span> {problemSummary(candidate.problems)}</p>}
         </aside>
       </div>
@@ -203,7 +205,7 @@ export function PlacementPicker({fix,requirementId,workspace,onPlaced}:{fix:Choo
   async function choose(candidate:PlacementCandidate){
     setBusy(true);setError('');
     try{
-      const reply=await invoke<PlaceReply>('place_model',{workspace,candidateId:candidate.candidate_id,moving:fix.moving,fixed:fix.fixed,ask:placementAskOf(fix)});
+      const reply=await invoke<PlaceReply>('place_model',{workspace,candidateId:candidate.candidate_id,moving:fix.moving,fixed:fix.fixed,ask:placementAskOf(fix),...(fix.replace?{replace:fix.replace}:{})});
       if(mounted.current){setDone(placedSummary(reply,requirementId));setViewing(null);}
       onPlaced?.();
     }catch(value){if(mounted.current)setError(errorText(value));}
@@ -212,12 +214,17 @@ export function PlacementPicker({fix,requirementId,workspace,onPlaced}:{fix:Choo
   const note=collapsedNote(fix.equivalents_collapsed);
   const names=placementNames(fix);
   const usable=fix.candidates.filter(candidate=>candidate.valid).length;
-  return <section className="rq-place" aria-label="Choose how the models sit together">
-    <p className="rq-lede">Where does <b>{names.moving}</b> go on <b>{names.fixed}</b>?</p>
-    {fix.candidates.length>0&&<p className="rq-hint">{fix.candidates.length===1?'One way was found':`${fix.candidates.length} ways were found`}{usable<fix.candidates.length?`, ${usable===0?'none':usable} usable`:''}. Blue is {names.moving}. Click a picture to look around in 3D.</p>}
-    {fix.candidates.length>0
-      ?<ul className="rq-place-list">{fix.candidates.map((candidate,index)=><Card key={candidate.candidate_id} candidate={candidate} index={index} workspace={workspace} busy={busy||!!done} onChoose={candidate=>void choose(candidate)} onView={()=>setViewing(index)}/>)}</ul>
-      :<p className="rq-hint">No placement was found for these models.</p>}
+  const card=(candidate:PlacementCandidate,index:number)=><Card key={candidate.candidate_id} candidate={candidate} index={index} workspace={workspace} busy={busy||!!done} onChoose={candidate=>void choose(candidate)} onView={()=>setViewing(index)}/>;
+  const usableCards=fix.candidates.flatMap((candidate,index)=>candidate.valid?[card(candidate,index)]:[]);
+  const unusableCards=fix.candidates.flatMap((candidate,index)=>candidate.valid?[]:[card(candidate,index)]);
+  return <section className="rq-place" aria-label={fix.replace?'Replace how the models sit together':'Choose how the models sit together'}>
+    <p className="rq-lede">{fix.replace?<>Replace placement of <b>{names.moving}</b> on <b>{names.fixed}</b>?</>:<>Where does <b>{names.moving}</b> go on <b>{names.fixed}</b>?</>}</p>
+    {fix.candidates.length>0&&<p className="rq-hint">{fix.candidates.length===1?'One way was found':`${fix.candidates.length} ways were found`}{usable<fix.candidates.length?`, ${usable===0?'none':usable} usable`:''}. Blue is {names.moving}; click a picture to see it in 3D.</p>}
+    {fix.candidates.length===0&&<p className="rq-hint">No placement was found for these models.</p>}
+    {usableCards.length>0&&<ul className="rq-place-list">{usableCards}</ul>}
+    {unusableCards.length>0&&(usableCards.length>0
+      ?<details className="rq-fine rq-place-more"><summary>{unusableCards.length===1?'1 option can’t be used':`${unusableCards.length} options can’t be used`}</summary><ul className="rq-place-list">{unusableCards}</ul></details>
+      :<ul className="rq-place-list">{unusableCards}</ul>)}
     {note&&<p className="rq-hint">{note}</p>}
     {done&&<p className="rq-callout blue" role="status"><span>{done}</span></p>}
     {error&&<p role="alert" className="error">{error}</p>}

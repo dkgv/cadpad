@@ -37,7 +37,12 @@ type Controls={fit():void;focus?():void;setXray(on:boolean):void};
 
 /** Side colors in the placed viewer; CAD replays mark parts with the viewer's own reference letters. */
 const SIDE_COLORS=['#5b9bf0','#e8a33d'];
-const fileName=(path:string)=>path.split('/').pop()||path;
+const fileName=(path:string)=>{
+  const base=path.split('/').pop()||path;
+  const hash=base.lastIndexOf('#');
+  if(hash>0&&base.slice(hash+1)!=='$file')return `${base.slice(hash+1)} (${base.slice(0,hash)})`;
+  return base;
+};
 const partName=(key:string)=>{const slash=key.indexOf('/',key.indexOf('#')+1);return slash<0?key:key.slice(slash+1);};
 const MODE_TEXT={parameter:'Rebuilt parameter state',simulation:'Simulation sample',rigid:'Rigid movement',rest:'As built',placed:'Placed parts',mount:'Best bolted fit'} as const;
 
@@ -154,8 +159,9 @@ export function RequirementReplayPanel({replay,onClose}:{replay:RequirementRepla
     const previous=document.activeElement as HTMLElement|null;
     closeButton.current?.focus();
     const keydown=(event:KeyboardEvent)=>{if(event.key==='Escape'){event.preventDefault();close.current();}};
-    window.addEventListener('keydown',keydown);
-    return()=>{window.removeEventListener('keydown',keydown);previous?.focus();};
+    // Capture: the 3D viewer binds Escape to its own shortcut and stops it on its container.
+    window.addEventListener('keydown',keydown,true);
+    return()=>{window.removeEventListener('keydown',keydown,true);previous?.focus();};
   },[replay.requirement_id,replay.primitive_id,replay.state_index]);
   useEffect(()=>{controls.current?.setXray(xray);},[xray,loading]);
 

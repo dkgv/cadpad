@@ -16,6 +16,23 @@ import {MAX_REFERENCES,type FacePickCanvas,type RequirementFace} from './session
 import {referenceLetter,sameEntity} from '@cadpad/viewer';
 import {ChipPreviewWorkspace} from './chip-preview';
 
+
+/** The horizontal middle of the model canvas area while `active`, so a banner centers over the models, not the window. */
+function useCanvasCenter(active:boolean){
+  const [center,setCenter]=useState<number|null>(null);
+  useLayoutEffect(()=>{
+    if(!active){setCenter(null);return;}
+    const stack=document.querySelector<HTMLElement>('.canvas-stack');
+    if(!stack){setCenter(null);return;}
+    const measure=()=>{const rect=stack.getBoundingClientRect();setCenter(rect.width>0?rect.left+rect.width/2:null);};
+    measure();
+    const observer=new ResizeObserver(measure);observer.observe(stack);
+    window.addEventListener('resize',measure);
+    return()=>{observer.disconnect();window.removeEventListener('resize',measure);};
+  },[active]);
+  return center;
+}
+
 export type RequirementModel={model:ModelRef;label:string;detail?:string};
 export type ModelRef={entry:string;builder:string};
 type ProjectPartsReply={model?:{parts?:{name?:string;source?:{file?:string};builder_function?:string}[]}};
@@ -121,12 +138,14 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
   const [faces,setFaces]=useState<RequirementFace[]>([]);
   const liveFaces=faces.filter(face=>faceLetters(intent).includes(face.letter));
   const [picking,setPicking]=useState(false);
+  const pickCenter=useCanvasCenter(picking);
   const [faceError,setFaceError]=useState('');
   /** The live picking session: faces so far, free letters, and the canvases it runs on (by workspace and revision). */
   const facePick=useRef<{selected:RequirementFace[];foreign:string[];canvases:Map<string,()=>void>}|null>(null);
   const composer=useRef<ComposerHandle|null>(null);
   /** The faces in the text when picking began, to tell which chips to add or take out when it ends. */
   const pickStart=useRef<RequirementFace[]|null>(null);
+  const autoStartPick=useRef(false);
   const resumeEditor=useRef<{editor:HTMLElement;range:Range|null}|null>(null);
 
   useLayoutEffect(()=>{
@@ -202,6 +221,11 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
   // Switching tabs or splitting the canvas while picking carries the session to whatever models are shown.
   const canvasKeys=faceCanvases.map(canvasKey).join('|');
   useEffect(()=>{if(facePick.current)syncFaceCanvases();},[canvasKeys]);
+  useEffect(()=>{
+    if(!creating||!autoStartPick.current)return;
+    autoStartPick.current=false;
+    if(faceCanvases.length)startFacePicking();
+  },[creating]);
 
   function closeSetup(){
     finishFacePicking();
@@ -312,6 +336,7 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
     ask:async(prompt,info)=>{if(!onAsk)throw new Error('The assistant is not available here.');await onAsk(prompt,mentionedRefs(info.text));},
     openAssistant:onOpenAssistant,
     editWording:info=>composeRequirement(info),
+    pickFaceAgain:info=>{autoStartPick.current=true;composeRequirement(info);},
     replay:async(info,primitiveId,worst,passed)=>{
       const token=++replayRequest.current,sourceProject=latest.current.project;
       const replay=await invoke<RequirementReplay>('requirement_replay',{
@@ -366,14 +391,22 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
     const order=faceLetters(typed).flatMap(letter=>faces.filter(face=>face.letter===letter));
     const sent=order.map((face,index)=>({...face,letter:referenceLetter(index)}));
     let text=relabelFaces(typed,new Map(order.map((face,index)=>[face.letter,sent[index].letter])));
-    // The engine names each face now, so the compiler never depends on the assistant for it. A face it can't name stays a plain chip.
+    // The engine names each face now, so the compiler never depends on the assistant for it.
+    // A face it can't name would be dropped from the check, so the request stops here and says why.
     const resolved=new Map<string,string>();
+    const failed:string[]=[];
     await Promise.all(sent.map(async face=>{
       try{
         const found=await invoke<{face:{face:string}}>('find_model_face',{workspace:face.workspace_id,entity:{revision:face.revision,instance_id:face.instance_id,entity_id:face.entity_id},model:face.model??null});
         if(found?.face?.face)resolved.set(face.letter,found.face.face);
-      }catch{/* unresolved: the assistant is still told to find it */}
+        else failed.push(`${face.letter}: no matching face`);
+      }catch(value){failed.push(`${face.letter}: ${errorText(value)}`);}
     }));
+    if(failed.length){
+      const original=new Map(order.map((face,index)=>[sent[index].letter,face.letter]));
+      setError(`Cadpad couldn’t identify the picked face${failed.length>1?'s':''}, so the requirement wasn’t sent. ${failed.sort().map(line=>{const [letter,...rest]=line.split(': ');return `${original.get(letter)??letter}: ${rest.join(': ')}`;}).join(' · ')}`);
+      return;
+    }
     if(resolved.size)text=withFaceIds(text,resolved);
     closeSetup();setError('');
     const id=++pendingSeq.current;
@@ -476,11 +509,11 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
     {error&&<p role="alert" className="error test-alert">{error}</p>}
     {catalog.error&&catalog.error!==error&&<p role="alert" className="error test-alert">{catalog.error}</p>}
   </section>{creating&&createPortal(<>
-    {picking&&<div className="rq-face-pick" role="region" aria-label="Select requirement faces">
-      <Icon name="scope" size={16}/>
+    {picking&&<div className="rq-face-pick" role="region" aria-label="Select requirement faces" style={pickCenter===null?undefined:{left:pickCenter}}>
+      <span className="rq-face-pick-icon" aria-hidden="true"><Icon name="scope" size={18}/></span>
       <div><strong>Click a face to attach it and return</strong><span>⌘-click each face to pick several, in any open model tab</span></div>
       {!!faces.length&&<span className="rq-face-count" role="status">{faces.length===MAX_REFERENCES?`Limit of ${MAX_REFERENCES} faces reached`:`${faces.length} selected`}</span>}
-      <button type="button" autoFocus onClick={finishFacePicking}>Done</button>
+      <button type="button" className="primary-button" autoFocus onClick={finishFacePicking}>Done</button>
     </div>}
     <div className="rq-setup-backdrop" hidden={picking} onMouseDown={event=>{if(event.target===event.currentTarget)closeSetup();}}>
     <section className="rq-setup" role="dialog" aria-modal="true" aria-labelledby="rq-setup-title">

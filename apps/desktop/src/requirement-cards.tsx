@@ -19,6 +19,8 @@ export type CardActions={
   /** Send a prompt to the assistant (the only way an edit to a requirement happens). */
   ask:(prompt:string,info:RequirementInfo)=>Promise<void>|void;
   editWording:(info:RequirementInfo)=>void;
+  /** Re-open the requirement composer and start face picking on the canvas (for E_FACE_UNIDENTIFIED). */
+  pickFaceAgain?:(info:RequirementInfo)=>void;
   replay:(info:RequirementInfo,primitiveId:string,sample:Worst,passed:boolean)=>Promise<void>;
   /** Show the draft's planned states in a temporary viewer, before approving it. */
   preview?:(info:RequirementInfo)=>Promise<void>;
@@ -264,6 +266,8 @@ function ReviewBody({info,actions,previous,hideTitleProse}:{info:RequirementInfo
   const warnings=(info.diagnostics??[]).filter(item=>item.severity==='warning'&&item.code!=='W_COVER_TEXT');
   // A placement choice is shown as the picker itself; the engine's text for it is meant for the assistant.
   const errors=errorsOf(info.diagnostics).filter(item=>item.fix?.kind!=='choose_placement');
+  const faceErrors=errors.filter(item=>item.code==='E_FACE_UNIDENTIFIED');
+  const otherErrors=errors.filter(item=>item.code!=='E_FACE_UNIDENTIFIED');
   const edited=info.approval==='edited_since_approval';
   const diff=edited?printDiff(info.approved?.print,print):[];
   const numbered=(print?.lines??[]);
@@ -283,8 +287,17 @@ function ReviewBody({info,actions,previous,hideTitleProse}:{info:RequirementInfo
       {print&&(hasInferred||hasUncovered)&&<div className="rq-legend" aria-hidden="true"><span><i className="l-cov"/>understood</span>{hasInferred&&<span><i className="l-inf"/>read between the lines</span>}{hasUncovered&&<span><i className="l-unc"/>not checked</span>}</div>}
     </>}
     {uncovered.length>0&&<div className="rq-callout warn" role="note"><div><b>{uncovered.map((item,index)=><React.Fragment key={index}>{index>0&&' and '}“<ChipText raw={item.raw.replace(/^[\s,.;:]+|[\s,.;:]+$/g,'')}/>”</React.Fragment>)} won’t be checked.</b> Cadpad can’t measure {uncovered.length===1?'it':'them'}, so the result will say so.</div></div>}
-    {errors.length===1&&<div className="rq-callout bad" role="alert" id={`block-${info.id}`} title={errors[0].message}>{formatDiagnosticMessage(errors[0].message)}</div>}
-    {errors.length>1&&<div className="rq-callout bad" role="alert" id={`block-${info.id}`}><ul>{errors.map((item,index)=><li key={index} title={item.message}>{formatDiagnosticMessage(item.message)}</li>)}</ul></div>}
+    {faceErrors.length>0&&<div className="rq-callout bad" role="alert" id={`block-${info.id}`}>
+      <div>
+        <b>{faceErrors.length===1?'A picked face could not be identified':'Picked faces could not be identified'}</b>
+        {faceErrors.length===1
+          ?<p title={faceErrors[0].message}>{formatDiagnosticMessage(faceErrors[0].message)}</p>
+          :<ul>{faceErrors.map((item,index)=><li key={index} title={item.message}>{formatDiagnosticMessage(item.message)}</li>)}</ul>}
+        {actions.pickFaceAgain&&<div className="rq-actions"><button type="button" className="primary-button" disabled={actions.agentBusy} onClick={()=>actions.pickFaceAgain?.(info)}>Pick face again</button></div>}
+      </div>
+    </div>}
+    {otherErrors.length===1&&<div className="rq-callout bad" role="alert" id={faceErrors.length?undefined:`block-${info.id}`} title={otherErrors[0].message}>{formatDiagnosticMessage(otherErrors[0].message)}</div>}
+    {otherErrors.length>1&&<div className="rq-callout bad" role="alert" id={faceErrors.length?undefined:`block-${info.id}`}><ul>{otherErrors.map((item,index)=><li key={index} title={item.message}>{formatDiagnosticMessage(item.message)}</li>)}</ul></div>}
     {warnings.map((item,index)=><div key={index} className="rq-callout warn" role="note"><div title={item.message}>{formatDiagnosticMessage(item.message)}</div></div>)}
     <PlacementFixes info={info} actions={actions}/>
     {edited&&diff.length>0&&<><span className="rq-label">What changed since you approved</span><DiffTable rows={diff}/></>}
@@ -335,7 +348,7 @@ function ReviewCard({info,actions,previous,hideTitleProse}:{info:RequirementInfo
       {fixable.length>0
         ?<button type="button" className="primary-button" disabled={actions.agentBusy} onClick={()=>void actions.ask(fixPrompt(info,fixable),info)}>Fix</button>
         :<button type="button" className="primary-button" disabled={!!block||actions.busy===info.id} title={block??undefined} aria-describedby={block?`block-${info.id}`:undefined} onClick={()=>actions.approve(info)}>{actions.busy===info.id?'Approving…':edited?'Re-approve':'Approve'}</button>}
-      {actions.preview&&<PreviewButton info={info} preview={actions.preview} disabled={hasErrors}/>}
+      {actions.preview&&info.previewable!==false&&<PreviewButton info={info} preview={actions.preview} disabled={hasErrors}/>}
       <button type="button" className="subtle-button rq-ghost" disabled={actions.agentBusy} onClick={()=>actions.editWording(info)}>Edit wording</button>
     </div>
     {block&&!hasErrors&&<p className="rq-hint" id={`block-${info.id}`}>{block}</p>}
@@ -418,7 +431,7 @@ function NeedsReviewCard({info,result,actions}:{info:RequirementInfo;result:Resu
     <PlacementFixes info={info} actions={actions}/>
     <div className="rq-actions">
       <button type="button" className="primary-button" disabled={!!block||actions.busy===info.id} aria-describedby={block?`block-${info.id}`:undefined} onClick={()=>actions.approve(info)}>{actions.busy===info.id?'Approving…':'Re-approve'}</button>
-      {actions.preview&&<PreviewButton info={info} preview={actions.preview} disabled={errorsOf(info.diagnostics).length>0}/>}
+      {actions.preview&&info.previewable!==false&&<PreviewButton info={info} preview={actions.preview} disabled={errorsOf(info.diagnostics).length>0}/>}
       <button type="button" disabled={actions.agentBusy} onClick={()=>actions.editWording(info)}>Edit wording</button>
     </div>
     {block&&<p className="rq-hint" id={`block-${info.id}`}>{block}</p>}
@@ -522,7 +535,7 @@ function ResultBody({info,result,previous,actions}:{info:RequirementInfo;result:
     {shown==='inconclusive'&&<><p className="rq-headline">Cadpad could not decide.</p>
       <p className="rq-kv">{slow.length===1?'One check ran out of time':`${slow.length||'Some'} checks ran out of time`}, so nothing is claimed for {slow.length===1?'it':'them'}. The other checks are reported as usual.</p>
       {slow.length>0&&<ul className="rq-slow">{slow.slice(0,5).map((item,index)=><li key={index}>{pairText(item.pair)} at {item.state_label}{item.reason?`: ${item.reason}`:''}</li>)}{slow.length>5&&<li>and {slow.length-5} more</li>}</ul>}</>}
-    {shown==='error'&&<><p className="rq-headline">The check hit an error.</p>{issues.slice(0,3).map((item,index)=><p key={index} className="rq-kv">{item}</p>)}</>}
+    {shown==='error'&&<><p className="rq-headline">The check hit an error.</p>{(issues.length?issues:result.reasons).slice(0,4).map((item,index)=><p key={index} className="rq-kv">{item.replace(/^E_FACE_UNIDENTIFIED(?:\s+at\s+[^:]+)?:\s*/,'')}</p>)}</>}
     {!['met','met_partial','not_met','inconclusive','error'].includes(shown)&&<p className="rq-kv">Last result: {shown}.</p>}
     {!previous&&extraFindings.length>0&&<FindingsList info={info} findings={extraFindings} actions={actions}/>}
     <details className="rq-fine"><summary>Details</summary><div className="rq-detail">
@@ -559,10 +572,9 @@ const StopGlyph=()=><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden=
 
 /** Play or stop one requirement, or (with `all`) a set of them. */
 const PlayAllGlyph=()=><svg width="14" height="12" viewBox="0 0 14 12" aria-hidden="true"><path d="M1.5 1.8v8.4a.6.6 0 0 0 .9.5l6.2-4.2a.6.6 0 0 0 0-1L2.4 1.3a.6.6 0 0 0-.9.5z" fill="currentColor"/><path d="M7 2.4l5.1 3.1a.6.6 0 0 1 0 1L7 9.6" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round"/></svg>;
-const StopAllGlyph=()=><svg width="14" height="12" viewBox="0 0 14 12" aria-hidden="true"><rect x="1" y="3" width="5.5" height="6" rx="1" fill="currentColor"/><rect x="7.5" y="3" width="5.5" height="6" rx="1" fill="currentColor"/></svg>;
 export function RunButton({running,onRun,onStop,disabled,label,all=false}:{running:boolean;onRun:()=>void;onStop:()=>void;disabled?:boolean;label:string;all?:boolean}){
   return running
-    ?<button type="button" className="icon-button rq-run-button is-stop" aria-label={`Stop ${label}`} title={all?'Stop all':'Stop'} onClick={onStop}>{all?<StopAllGlyph/>:<StopGlyph/>}</button>
+    ?<button type="button" className="icon-button rq-run-button is-stop" aria-label={`Stop ${label}`} title={all?'Stop all':'Stop'} onClick={onStop}><StopGlyph/></button>
     :<button type="button" className="icon-button rq-run-button" aria-label={`Run ${label}`} title={all?'Run all':'Run'} disabled={disabled} onClick={onRun}>{all?<PlayAllGlyph/>:<PlayGlyph/>}</button>;
 }
 
@@ -601,9 +613,21 @@ function TestRow({info,result,actions}:{info:RequirementInfo;result:ResultView|n
       </div>
     </div>
     {open&&hasDetails&&<div className="rq-test-body">
-      {state==='error'&&!result&&<p className="rq-lede">Cadpad couldn’t check this requirement. Fix the model, then run it again.</p>}
+      {state==='error'&&(()=>{
+        const reasons=(result?.reasons??[]).map(line=>line.replace(/^E_FACE_UNIDENTIFIED(?:\s+at\s+[^:]+)?:\s*/,''));
+        const faceLost=(result?.reasons??[]).some(line=>line.includes('E_FACE_UNIDENTIFIED')||line.includes('face the requirement relies on'));
+        return <div className="rq-callout bad" role="alert">
+          <div>
+            <b>{faceLost?'A picked face could not be found in the current model':'Cadpad couldn’t check this requirement'}</b>
+            {reasons.length>0
+              ?reasons.slice(0,4).map((line,index)=><p key={index}>{line}</p>)
+              :<p>Fix the model, then run it again.</p>}
+            {faceLost&&actions.pickFaceAgain&&<div className="rq-actions"><button type="button" className="primary-button" disabled={actions.agentBusy||active} onClick={()=>actions.pickFaceAgain?.(info)}>Pick face again</button></div>}
+          </div>
+        </div>;
+      })()}
       {unplaced&&<PlacementState info={info} result={result} actions={actions}/>}
-      {result&&<ResultBody info={info} result={result} previous={state==='stale'||unplaced||active} actions={actions}/>}
+      {result&&<ResultBody info={info} result={result} previous={state==='stale'||unplaced||active||state==='error'} actions={actions}/>}
     </div>}
   </article>;
 }

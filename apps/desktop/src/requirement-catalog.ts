@@ -87,14 +87,28 @@ export function useRequirementCatalog(project?:string){
   /** The core runs one requirement per project at a time; the rest wait here, in order, and start as the previous run ends. */
   const [queue,setQueue]=useState<{id:string;workspace?:string}[]>([]);
   useEffect(()=>{setQueue([]);},[project]);
-  const enqueue=(items:{id:string;workspace?:string}[])=>setQueue(current=>[...current,...items.filter(item=>!current.some(queued=>queued.id===item.id)&&!(activeState(reply?.run)&&reply?.run?.requirement_id===item.id))]);
-  const dequeue=(id?:string)=>setQueue(current=>id?current.filter(item=>item.id!==id):[]);
+  const enqueue=(items:{id:string;workspace?:string}[])=>setQueue(current=>[...current,...items.filter(item=>!current.some(queued=>queued.id===item.id)&&item.id!==starting&&!(activeState(reply?.run)&&reply?.run?.requirement_id===item.id))]);
+  /** The requirement whose `start_run` is in flight: shown as queued at once, so the row reacts on click rather than when the core answers. */
+  const [starting,setStarting]=useState<string|null>(null);
+  const stopWhenStarted=useRef<string|null>(null);
+  useEffect(()=>{setStarting(null);stopWhenStarted.current=null;},[project]);
+  const dequeue=(id?:string)=>{
+    if(starting&&(!id||id===starting))stopWhenStarted.current=starting;
+    setQueue(current=>id?current.filter(item=>item.id!==id):[]);
+  };
   useEffect(()=>{
-    if(!reply||!queue.length||activeState(reply.run)||busy)return;
+    if(!reply||!queue.length||activeState(reply.run)||busy||starting)return;
     const [next,...rest]=queue;
-    setQueue(rest);
-    void startRun(next.id,next.workspace);
-  },[reply,queue,busy]);
+    setQueue(rest);setStarting(next.id);
+    void startRun(next.id,next.workspace).finally(()=>{
+      setStarting(null);
+      // Stop was pressed while the run was being started: cancel it as soon as it exists.
+      if(stopWhenStarted.current!==next.id)return;
+      stopWhenStarted.current=null;
+      const run=current.current?.run;
+      if(run&&activeState(run)&&run.requirement_id===next.id)void cancelRun(run.id);
+    });
+  },[reply,queue,busy,starting]);
   const crossCheck=(info:RequirementInfo,workspace=project??'')=>requestAdvisory(workspace,info);
-  return {requirements:reply?.requirements??[],run:reply?.run??null,loaded:!!reply,error,busy,approve,remove,startRun,cancelRun,crossCheck,clearError:()=>setError(''),refresh:()=>refreshNow.current(),queued:queue.map(item=>item.id),enqueue,dequeue};
+  return {requirements:reply?.requirements??[],run:reply?.run??null,loaded:!!reply,error,busy,approve,remove,startRun,cancelRun,crossCheck,clearError:()=>setError(''),refresh:()=>refreshNow.current(),queued:starting&&!queue.some(item=>item.id===starting)?[starting,...queue.map(item=>item.id)]:queue.map(item=>item.id),enqueue,dequeue};
 }
