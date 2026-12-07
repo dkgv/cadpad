@@ -99,7 +99,13 @@ impl Core {
             let overrides = overrides.clone();
             pending.spawn(async move {
                 let built = if current {
-                    core.requirement_model_snapshot(&workspace, &model).await
+                    // Never the model as it was: a build of the tab that is
+                    // still queued or running is the model now, so wait for
+                    // it before reading the tab's built revision.
+                    match core.await_pending_builds(&workspace).await {
+                        Ok(()) => core.requirement_model_snapshot(&workspace, &model).await,
+                        Err(message) => Err(message),
+                    }
                 } else {
                     let opened = core
                         .open_requirement_model(
@@ -202,6 +208,43 @@ impl Core {
             crate::project_entry::inputs_model_entry(&stored.current_revision().inputs)
                 .map(|(entry, builder)| ModelRef { entry, builder })
         }))
+    }
+
+    /// Wait until no build of `workspace` is queued or running (with the
+    /// same patience as [`Self::read_built_view`]), so what is read next is
+    /// the newest build. A failed build is left for the snapshot to report.
+    pub(crate) async fn await_pending_builds(
+        &self,
+        workspace: &str,
+    ) -> std::result::Result<(), String> {
+        let patience = Duration::from_millis(
+            self.config
+                .limits
+                .operation_timeout_ms
+                .saturating_mul(4)
+                .max(30_000),
+        );
+        tokio::time::timeout(patience, async {
+            let mut pause = Duration::from_millis(2);
+            loop {
+                let busy = {
+                    let all = self.workspace(workspace).await.map_err(|e| e.to_string())?;
+                    all.get(workspace).is_some_and(|ws| {
+                        ws.stored.jobs.values().any(|job| {
+                            job.kind == crate::JobKind::Build
+                                && matches!(job.state, JobState::Queued | JobState::Running)
+                        })
+                    })
+                };
+                if !busy {
+                    return Ok(());
+                }
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(Duration::from_millis(20));
+            }
+        })
+        .await
+        .map_err(|_| "the model is still building".to_string())?
     }
 
     /// Wait for the build job of a model view, then read it. Returns the view

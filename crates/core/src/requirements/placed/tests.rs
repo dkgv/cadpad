@@ -1102,10 +1102,7 @@ fn a_step_beam_goes_end_to_end_on_the_picked_face_of_an_stl_slab() {
         .unwrap();
     let ask = PlacementAsk {
         intent: PlacementIntent::EndToEnd,
-        faces: vec![FaceRef {
-            model: model("slab.stl"),
-            face: end.face.clone(),
-        }],
+        faces: vec![FaceRef::new(model("slab.stl"), end.face.clone())],
     };
     let o = suggest_placements(
         &world,
@@ -1138,10 +1135,7 @@ fn a_step_beam_goes_end_to_end_on_the_picked_face_of_an_stl_slab() {
     // Without the face, a wrong face id is refused in plain words.
     let wrong = PlacementAsk {
         intent: PlacementIntent::Any,
-        faces: vec![FaceRef {
-            model: model("slab.stl"),
-            face: "end_edge".into(),
-        }],
+        faces: vec![FaceRef::new(model("slab.stl"), "end_edge")],
     };
     let err = suggest_placements(
         &world,
@@ -1349,10 +1343,7 @@ fn several_fixed_faces_ask_for_the_cavity_they_bound() {
                 && f.center[1].abs() < 7.0
                 && f.center[2] > 0.0
         })
-        .map(|f| FaceRef {
-            model: model("block.stl"),
-            face: f.face.clone(),
-        })
+        .map(|f| FaceRef::new(model("block.stl"), f.face.clone()))
         .collect();
     assert_eq!(walls.len(), 4, "{faces:#?}");
     let ask_of = |faces: Vec<FaceRef>| PlacementAsk {
@@ -1386,10 +1377,291 @@ fn several_fixed_faces_ask_for_the_cavity_they_bound() {
 
     // An unknown face still errors.
     let mut bad = walls.clone();
-    bad.push(FaceRef {
-        model: model("block.stl"),
-        face: "plane_99".into(),
-    });
+    bad.push(FaceRef::new(model("block.stl"), "plane_99"));
     let err = run(bad).unwrap_err().to_string();
     assert!(err.contains("has no face plane_99"), "{err}");
+}
+
+#[test]
+fn an_existing_placement_away_from_the_picked_face_is_not_used_in_its_place() {
+    use crate::requirements::ir::FaceRef;
+
+    let (dir, _, nut) = placed_nut();
+    let world = world_of(dir.path());
+    let snap = snapshot(dir.path(), &["screw.stl", "nut.stl", "washer.stl"]);
+    // The screw face the nut was mated to: the placement honours it.
+    let record = world.find(&nut).unwrap();
+    let mated = record.partners()[0].mates[0].fixed.id.clone();
+    // A flat screw face far from where the nut sits: it does not.
+    let at = world.pose(&nut).unwrap().apply(glam::DVec3::ZERO);
+    let faces = super::faces::model_faces(&world, &model("screw.stl")).unwrap();
+    let far = faces
+        .faces
+        .iter()
+        .filter(|f| f.kind == "plane")
+        .max_by(|a, b| {
+            let d = |f: &super::faces::FaceInfo| (glam::DVec3::from_array(f.center) - at).length();
+            d(a).total_cmp(&d(b))
+        })
+        .unwrap()
+        .face
+        .clone();
+    let with = |face: &str| {
+        let mut req = nut_vs_screw("no_overlap", json!({}));
+        req.claims[0].placement_faces = vec![FaceRef::new(model("screw.stl"), face)];
+        compiled(&req, &snap)
+    };
+    let c = with(&mated);
+    assert!(!c.has_errors(), "{:#?}", c.diagnostics);
+    let c = with(&far);
+    let d = c
+        .diagnostics
+        .iter()
+        .find(|d| d.code == DiagnosticCode::ENeedsPlacement)
+        .unwrap_or_else(|| panic!("E_NEEDS_PLACEMENT for {far}: {:#?}", c.diagnostics));
+    assert!(d.message.contains("does not touch that face"), "{}", d.message);
+    assert!(d.message.contains(&nut), "it names the nut to place again: {}", d.message);
+    assert!(c.plan.is_none());
+}
+
+fn world_of(dir: &Path) -> PlacementWorld {
+    PlacementWorld::load(dir).unwrap()
+}
+
+#[test]
+fn faces_picked_but_not_identified_block_the_claim_instead_of_being_dropped() {
+    let (dir, _, _) = placed_nut();
+    let snap = snapshot(dir.path(), &["screw.stl", "nut.stl", "washer.stl"]);
+    let mut req = nut_vs_screw("no_overlap", json!({}));
+    // A face chip on the screw with no engine id: the lookup failed.
+    req.text.push_str(" @[screw.stl](face:A@screw.stl#$file/screw.stl)");
+    let n = req.text.chars().count();
+    req.claims[0].span = Some([0, n]);
+    let c = compiled(&req, &snap);
+    let d = c
+        .diagnostics
+        .iter()
+        .find(|d| d.code == DiagnosticCode::ENeedsPlacement)
+        .unwrap_or_else(|| panic!("E_NEEDS_PLACEMENT: {:#?}", c.diagnostics));
+    assert!(d.message.contains("A (on screw.stl)"), "{}", d.message);
+    assert!(c.plan.is_none());
+    // Coverage does not count the face chip as a mention of the screw.
+    assert!(codes(&c).contains(&DiagnosticCode::ECoverMention), "{:#?}", c.diagnostics);
+}
+
+// ---------------------------------------------------------------- face identity
+//
+// Faces a requirement keeps are found again by identity on every compile.
+// Tests marked NEEDS MATCHER depend on the real `placements::identity`
+// matcher (the stub never re-identifies anything).
+
+/// The nut/screw project with a no_overlap claim that keeps the screw face the
+/// nut was mated to, and that face's id.
+fn keeping_face() -> (tempfile::TempDir, Requirement, String) {
+    let (dir, _, nut) = placed_nut();
+    let world = world_of(dir.path());
+    let face = world.find(&nut).unwrap().partners()[0].mates[0]
+        .fixed
+        .id
+        .clone();
+    let mut req = nut_vs_screw("no_overlap", json!({}));
+    req.claims[0].placement_faces = vec![crate::requirements::ir::FaceRef::new(
+        model("screw.stl"),
+        face.clone(),
+    )];
+    (dir, req, face)
+}
+
+const ALL_FILES: [&str; 3] = ["screw.stl", "nut.stl", "washer.stl"];
+
+fn face_errors(c: &Compiled) -> Vec<&crate::requirements::diagnostics::Diagnostic> {
+    c.diagnostics
+        .iter()
+        .filter(|d| d.code == DiagnosticCode::EFaceUnidentified)
+        .collect()
+}
+
+/// What the compiler saved is what a later compile reads: through JSON.
+fn stored(c: &Compiled) -> Requirement {
+    serde_json::from_value(serde_json::to_value(&c.requirement).unwrap()).unwrap()
+}
+
+#[test]
+fn compiling_captures_the_identity_of_a_kept_face_and_saves_it() {
+    let (dir, req, face) = keeping_face();
+    let snap = snapshot(dir.path(), &ALL_FILES);
+    assert!(req.claims[0].placement_faces[0].identity.is_none());
+    let c = compiled(&req, &snap);
+    let kept = &c.requirement.claims[0].placement_faces[0];
+    assert!(kept.identity.is_some(), "captured: {kept:#?}");
+    assert_eq!(kept.face, face, "the stored id is the one picked");
+    assert_eq!(kept.id(), face);
+    // It is part of the saved IR (what a draft stores), resolved is not.
+    let json = serde_json::to_value(&c.requirement).unwrap();
+    let saved = &json["claims"][0]["placement_faces"][0];
+    assert!(saved["identity"].is_object(), "{saved}");
+    assert!(saved.get("resolved").is_none(), "{saved}");
+    assert_eq!(stored(&c).claims[0].placement_faces[0].identity, kept.identity);
+}
+
+#[test]
+fn a_face_id_that_is_not_in_the_geometry_cannot_be_kept() {
+    let (dir, mut req, _) = keeping_face();
+    req.claims[0].placement_faces[0].face = "plane_9999".into();
+    let snap = snapshot(dir.path(), &ALL_FILES);
+    let c = compiled(&req, &snap);
+    let errors = face_errors(&c);
+    assert_eq!(errors.len(), 1, "{:#?}", c.diagnostics);
+    assert!(errors[0].message.contains("plane_9999"), "{}", errors[0].message);
+    assert!(c.plan.is_none());
+}
+
+#[test]
+fn recompiling_unchanged_geometry_keeps_the_face_and_the_hashes() {
+    // NEEDS MATCHER: identical geometry re-identifies to the same face.
+    let (dir, req, face) = keeping_face();
+    let snap = snapshot(dir.path(), &ALL_FILES);
+    let first = compiled(&req, &snap);
+    assert!(!first.has_errors(), "{:#?}", first.diagnostics);
+    let again = compiled(&stored(&first), &snap);
+    assert!(!again.has_errors(), "{:#?}", again.diagnostics);
+    let kept = &again.requirement.claims[0].placement_faces[0];
+    assert_eq!(kept.id(), face);
+    assert_eq!(first.hashes, again.hashes);
+    assert_eq!(first.requirement.content_hash(), again.requirement.content_hash());
+}
+
+#[test]
+fn a_removed_face_fails_the_requirement_naming_the_face() {
+    // NEEDS MATCHER: a deleted face re-identifies to Missing.
+    use crate::mates::test_meshes::cuboid;
+    let (dir, req, face) = keeping_face();
+    let snap = snapshot(dir.path(), &ALL_FILES);
+    let first = compiled(&req, &snap);
+    assert!(!first.has_errors(), "{:#?}", first.diagnostics);
+    // The screw is replaced by a plain block: its thread face is gone.
+    std::fs::write(dir.path().join("screw.stl"), stl(&cuboid(40.0, 12.0, 12.0))).unwrap();
+    let snap = snapshot(dir.path(), &ALL_FILES);
+    let c = compiled(&stored(&first), &snap);
+    let errors = face_errors(&c);
+    assert_eq!(errors.len(), 1, "{:#?}", c.diagnostics);
+    assert!(errors[0].message.contains(&face), "{}", errors[0].message);
+    assert!(errors[0].message.contains("screw.stl"), "{}", errors[0].message);
+    assert!(c.plan.is_none() && c.hashes.is_none());
+}
+
+#[test]
+fn a_renumbered_face_is_found_again_and_approval_does_not_move() {
+    // NEEDS MATCHER: the same geometry written in another triangle order
+    // may number its faces differently; the face is the same one.
+    let (dir, req, _) = keeping_face();
+    let snap = snapshot(dir.path(), &ALL_FILES);
+    let first = compiled(&req, &snap);
+    assert!(!first.has_errors(), "{:#?}", first.diagnostics);
+    let before = {
+        let world = world_of(dir.path());
+        let id = first.requirement.claims[0].placement_faces[0].id().to_string();
+        let faces = super::faces::model_faces(&world, &model("screw.stl")).unwrap();
+        faces.faces.into_iter().find(|f| f.face == id).unwrap()
+    };
+    let original = iso_screw(48, 0.0);
+    let reordered = Mesh {
+        vertices: original.vertices.clone(),
+        triangles: original.triangles.iter().rev().cloned().collect(),
+    };
+    std::fs::write(dir.path().join("screw.stl"), stl(&reordered)).unwrap();
+    let snap = snapshot(dir.path(), &ALL_FILES);
+    let again = compiled(&stored(&first), &snap);
+    assert!(face_errors(&again).is_empty(), "{:#?}", again.diagnostics);
+    let kept = &again.requirement.claims[0].placement_faces[0];
+    assert!(kept.resolved.is_some(), "{kept:#?}");
+    // What is stored (and approved) did not move, whatever the id is now.
+    assert_eq!(kept.face, first.requirement.claims[0].placement_faces[0].face);
+    assert_eq!(kept.identity, first.requirement.claims[0].placement_faces[0].identity);
+    assert_eq!(
+        first.requirement.content_hash(),
+        again.requirement.content_hash(),
+        "re-identifying to another id is not an edit"
+    );
+    // The face it resolved to is the same piece of the part.
+    let world = world_of(dir.path());
+    let faces = super::faces::model_faces(&world, &model("screw.stl")).unwrap();
+    let now = faces
+        .faces
+        .into_iter()
+        .find(|f| f.face == kept.id())
+        .expect("a current face");
+    assert_eq!(now.kind, before.kind);
+    assert!((now.area_mm2 - before.area_mm2).abs() < 0.5, "{now:?} vs {before:?}");
+}
+
+#[test]
+fn an_approved_requirement_whose_face_was_removed_fails_with_the_reason() {
+    // NEEDS MATCHER.
+    use crate::mates::test_meshes::cuboid;
+    use crate::requirements::dispatch::LiveSnapshot;
+    use crate::requirements::run::{assemble, prepare};
+    use crate::requirements::storage::Approved;
+
+    let (dir, req, face) = keeping_face();
+    let settings = ProjectSettings::default();
+    let snap = snapshot(dir.path(), &ALL_FILES);
+    let c = compile(&req, &snap, &settings);
+    assert!(!c.has_errors(), "{:#?}", c.diagnostics);
+    let approved = Approved {
+        requirement: c.requirement.clone(),
+        manifest: c.manifest.clone().unwrap(),
+        plan: c.plan.clone().unwrap(),
+        print: c.print.clone().unwrap(),
+        hashes: c.hashes.as_ref().unwrap().into(),
+        library_version: crate::requirements::library_version().to_owned(),
+        settings_hash: settings.content_hash(),
+    };
+    std::fs::write(dir.path().join("screw.stl"), stl(&cuboid(40.0, 12.0, 12.0))).unwrap();
+    let live = LiveSnapshot {
+        snapshot: snapshot(dir.path(), &ALL_FILES),
+        views: Default::default(),
+    };
+    let p = prepare("r1", &approved, false, &live, &settings);
+    assert!(p.run.is_none(), "must not evaluate");
+    assert!(p.bind_failed);
+    let result = assemble(&p, None, None);
+    let status = result["status"].as_str().unwrap().to_string();
+    assert!(
+        !matches!(status.as_str(), "met" | "met_partial" | "pending"),
+        "{result:#}"
+    );
+    let reasons = result["reasons"].to_string();
+    assert_eq!(status, "error", "{reasons}");
+    assert!(reasons.contains("E_FACE_UNIDENTIFIED") && reasons.contains(&face), "{status}: {reasons}");
+}
+
+#[test]
+fn a_resaved_draft_without_identities_keeps_the_stored_ones() {
+    use crate::mates::test_meshes::cuboid;
+    use crate::requirements::catalog::{Catalog, Saved};
+    use crate::requirements::storage::{RequirementEntry, carry_face_identities};
+    let (dir, req, _) = keeping_face();
+    let snap = snapshot(dir.path(), &ALL_FILES);
+    let first = compiled(&req, &snap);
+    assert!(!first.has_errors(), "{:#?}", first.diagnostics);
+    let mut catalog = Catalog::new();
+    catalog.insert(
+        req.id.clone(),
+        Saved::Requirement(Box::new(RequirementEntry::new_draft(&first))),
+    );
+    // The model changes, then the assistant re-saves the IR it wrote first
+    // (no identity): the stored identity is carried over, so the lost face
+    // fails instead of being captured again under its old id.
+    std::fs::write(dir.path().join("screw.stl"), stl(&cuboid(40.0, 12.0, 12.0))).unwrap();
+    let snap = snapshot(dir.path(), &ALL_FILES);
+    let carried = carry_face_identities(&req, &catalog);
+    assert_eq!(
+        carried.claims[0].placement_faces[0].identity,
+        first.requirement.claims[0].placement_faces[0].identity
+    );
+    let c = compiled(&carried, &snap);
+    assert_eq!(face_errors(&c).len(), 1, "{:#?}", c.diagnostics);
+    // A requirement that is not stored yet is only normalized.
+    assert_eq!(carry_face_identities(&req, &Catalog::new()), super::normalize_fits(&req));
 }

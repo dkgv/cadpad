@@ -56,11 +56,11 @@ pub fn entity_key(entity: EntityKind) -> &'static str {
 /// semantic name and a same-spelled history name cannot alias each other.
 pub fn feature_ref_key(f: &FeatureRef) -> Option<String> {
     let (part, suffix) = match f {
-        FeatureRef::Explicit { part, name } => (part, name.clone()),
+        FeatureRef::Explicit { part, name, .. } => (part, name.clone()),
         FeatureRef::History { part, name, .. } => (part, format!("history:{name}")),
-        FeatureRef::Geometric { part, entity, hash } => {
-            (part, format!("geometric:{}:{hash}", entity_key(*entity)))
-        }
+        FeatureRef::Geometric {
+            part, entity, hash, ..
+        } => (part, format!("geometric:{}:{hash}", entity_key(*entity))),
     };
     let PartName::Name(name) = &part.part else {
         return None;
@@ -108,6 +108,10 @@ pub struct Chip {
     /// (`face:A=plane_3@entry#builder/part`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub face: Option<String>,
+    /// The letter of a face chip (`A` in `face:A@…`), resolved or not: a
+    /// face chip names a face, never just its part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_letter: Option<String>,
 }
 
 /// Everything binding resolved. Keys are stable strings (see [`part_ref_key`],
@@ -310,16 +314,17 @@ pub fn parse_chips(text: &str) -> Vec<Chip> {
                 // names the part it lies on. `face:A` alone names no model.
                 // Once resolved it also carries the engine's face id:
                 // `face:A=plane_3@entry#builder/part`.
-                let (target, face) = match raw.strip_prefix("face:") {
+                let (target, face, face_letter) = match raw.strip_prefix("face:") {
                     Some(face) => {
                         let (head, target) = face.split_once('@').unwrap_or((face, ""));
-                        let id = head
-                            .split_once('=')
-                            .map(|(_, id)| unescape_target(id))
-                            .filter(|id| !id.is_empty());
-                        (target, id)
+                        let (letter, id) = match head.split_once('=') {
+                            Some((letter, id)) => (letter, Some(unescape_target(id))),
+                            None => (head, None),
+                        };
+                        let id = id.filter(|id| !id.is_empty());
+                        (target, id, Some(letter.to_string()))
                     }
-                    None => (raw.as_str(), None),
+                    None => (raw.as_str(), None, None),
                 };
                 if let Some((entry, rest)) = target.split_once('#') {
                     let (entry, rest) = (unescape_target(entry), unescape_target(rest));
@@ -338,6 +343,7 @@ pub fn parse_chips(text: &str) -> Vec<Chip> {
                             },
                             part,
                             face,
+                            face_letter,
                         });
                         i = end + 1;
                         continue;
@@ -861,12 +867,12 @@ fn bind_feature(
     out: &mut Vec<Diagnostic>,
 ) {
     let (part, requested_name) = match f {
-        FeatureRef::Explicit { part, name } | FeatureRef::History { part, name, .. } => {
+        FeatureRef::Explicit { part, name, .. } | FeatureRef::History { part, name, .. } => {
             (part, name.clone())
         }
-        FeatureRef::Geometric { part, entity, hash } => {
-            (part, format!("geometric:{}:{hash}", entity_key(*entity)))
-        }
+        FeatureRef::Geometric {
+            part, entity, hash, ..
+        } => (part, format!("geometric:{}:{hash}", entity_key(*entity))),
     };
     let PartName::Name(part_name) = &part.part else {
         out.push(Diagnostic::new(
@@ -967,6 +973,51 @@ fn bind_feature(
             );
         }
         None => {
+            // Fallback: if persistent geometric identity matching uniquely
+            // re-identified this feature (for Geometric, or when History /
+            // Explicit lookup failed), bind to the resolved feature/face.
+            if let Some(resolved_id) = f.resolved() {
+                if let Some(matched) = built
+                    .features
+                    .iter()
+                    .find(|x| x.part == *part_name && x.name == resolved_id)
+                {
+                    b.features.insert(
+                        feature_ref_key(f).unwrap_or_else(|| {
+                            format!("{}/{part_name}#{requested_name}", model_key(&part.model))
+                        }),
+                        BoundFeature {
+                            part: bound_part,
+                            name: matched.name.clone(),
+                            entity: matched.entity,
+                            count: matched.count,
+                            hash: matched.hash.clone(),
+                            source: matched.source,
+                            positional: matched.positional,
+                        },
+                    );
+                    return;
+                }
+                let entity = match f {
+                    FeatureRef::Geometric { entity, .. } => *entity,
+                    _ => EntityKind::Face,
+                };
+                b.features.insert(
+                    feature_ref_key(f).unwrap_or_else(|| {
+                        format!("{}/{part_name}#{requested_name}", model_key(&part.model))
+                    }),
+                    BoundFeature {
+                        part: bound_part,
+                        name: resolved_id.to_owned(),
+                        entity,
+                        count: 1,
+                        hash: resolved_id.to_owned(),
+                        source: FeatureSource::Geometric,
+                        positional: false,
+                    },
+                );
+                return;
+            }
             let names: Vec<String> = built
                 .features
                 .iter()

@@ -259,7 +259,9 @@ pub(crate) async fn live_for_requirement(
         .live_snapshot(workspace_id, actor, Some(&referenced))
         .await?;
     if live.snapshot.models.is_empty() {
-        return Err(invalid("Build the project's models to preview this requirement"));
+        return Err(invalid(
+            "Build the project's models to preview this requirement",
+        ));
     }
     hydrate_history_features(core, actor, &mut live, requirement).await?;
     attach_reference_signatures(core, workspace_id, requirement, &mut live.snapshot).await;
@@ -404,7 +406,9 @@ pub(super) async fn hydrate_history_features(
             FeatureRef::History { part, name, .. } => {
                 (part, json!({"kind":"history", "name":name}))
             }
-            FeatureRef::Geometric { part, entity, hash } => (
+            FeatureRef::Geometric {
+                part, entity, hash, ..
+            } => (
                 part,
                 json!({"kind":"geometric", "entity":entity, "hash":hash}),
             ),
@@ -773,7 +777,10 @@ impl Core {
             }
         }
         let (_, latest) = self.requirement_catalog(actor, workspace_id).await?;
-        Ok(Some(self.draft_refresh_key(workspace_id, &owner, &latest).await?))
+        Ok(Some(
+            self.draft_refresh_key(workspace_id, &owner, &latest)
+                .await?,
+        ))
     }
 
     pub async fn control_requirements(&self, actor: &str, args: Control) -> Result<Reply> {
@@ -814,6 +821,7 @@ impl Core {
                 None,
             ),
             Command::Compile { ir } => {
+                let ir = super::storage::carry_face_identities(&ir, &current);
                 let snapshot = snapshot_for(self, workspace_id, actor, &ir).await?;
                 let compiled = compile(&ir, &snapshot, &super::storage::settings_in(&current));
                 let report = CompileReport::new(compiled);
@@ -826,6 +834,7 @@ impl Core {
                         "Save needs expected_catalog from list",
                     ));
                 }
+                let ir = super::storage::carry_face_identities(&ir, &current);
                 let snapshot = snapshot_for(self, workspace_id, actor, &ir).await?;
                 let compiled = compile(&ir, &snapshot, &super::storage::settings_in(&current));
                 let stored = self

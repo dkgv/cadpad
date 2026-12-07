@@ -189,7 +189,10 @@ impl MountFit {
                 -self.margin
             )
         } else {
-            format!("every bolt passes with at least {:.2} mm of play", self.margin)
+            format!(
+                "every bolt passes with at least {:.2} mm of play",
+                self.margin
+            )
         };
         format!(
             "Best fit: {} seated on {} with {bolts}; {fit}{suffix}.",
@@ -233,10 +236,17 @@ fn outline(shape: &Shape) -> Vec<[f64; 2]> {
         Shape::Polygon(pts) => pts.clone(),
         Shape::Capsule(k) => {
             let d = sub(k.q, k.p);
-            let base = if norm(d) > 1e-9 { d[1].atan2(d[0]) } else { 0.0 };
+            let base = if norm(d) > 1e-9 {
+                d[1].atan2(d[0])
+            } else {
+                0.0
+            };
             let half = 16;
             let mut out = Vec::with_capacity(2 * half + 2);
-            for (centre, start) in [(k.q, base - std::f64::consts::FRAC_PI_2), (k.p, base + std::f64::consts::FRAC_PI_2)] {
+            for (centre, start) in [
+                (k.q, base - std::f64::consts::FRAC_PI_2),
+                (k.p, base + std::f64::consts::FRAC_PI_2),
+            ] {
                 for i in 0..=half {
                     let t = start + std::f64::consts::PI * i as f64 / half as f64;
                     out.push([centre[0] + k.r * t.cos(), centre[1] + k.r * t.sin()]);
@@ -308,7 +318,12 @@ impl MountFit {
         let rotated_origin: [f64; 3] = std::array::from_fn(|r| dot3(rotation[r], fb.origin));
         let translation = sub3(origin_b_in_a, rotated_origin);
         let lift = |x: [f64; 2]| add3(fa.origin, add3(scale3(ua, x[0]), scale3(va, x[1])));
-        let ca: Vec<Shape> = fa.openings.iter().take(MAX_OPENINGS).map(Shape::of).collect();
+        let ca: Vec<Shape> = fa
+            .openings
+            .iter()
+            .take(MAX_OPENINGS)
+            .map(Shape::of)
+            .collect();
         let cb: Vec<Shape> = fb
             .openings
             .iter()
@@ -316,7 +331,11 @@ impl MountFit {
             .map(|o| pose.shape(&Shape::of(o)))
             .collect();
         let bolt = (bolt_diameter / 2.0).max(0.0);
-        let (smaller, other) = if cb.len() < ca.len() { (&cb, &ca) } else { (&ca, &cb) };
+        let (smaller, other) = if cb.len() < ca.len() {
+            (&cb, &ca)
+        } else {
+            (&ca, &cb)
+        };
         let fits: Vec<Vec<f64>> = smaller
             .iter()
             .map(|x| other.iter().map(|y| bolt_clearance(x, y, bolt)).collect())
@@ -331,15 +350,22 @@ impl MountFit {
                 clearance: fits[i][j],
             })
             .collect();
-        let name = |f: &MountFace, i: usize| f.label.clone().unwrap_or_else(|| format!("face {}", i + 1));
+        let name =
+            |f: &MountFace, i: usize| f.label.clone().unwrap_or_else(|| format!("face {}", i + 1));
         MountSeat {
             rotation,
             translation,
             normal: na,
             face_a: name(fa, self.face_a),
             face_b: name(fb, self.face_b),
-            holes_a: ca.iter().map(|k| outline(k).into_iter().map(lift).collect()).collect(),
-            holes_b: cb.iter().map(|k| outline(k).into_iter().map(lift).collect()).collect(),
+            holes_a: ca
+                .iter()
+                .map(|k| outline(k).into_iter().map(lift).collect())
+                .collect(),
+            holes_b: cb
+                .iter()
+                .map(|k| outline(k).into_iter().map(lift).collect())
+                .collect(),
             bolts,
             bolt_diameter,
         }
@@ -1042,11 +1068,19 @@ mod tests {
         // Face 0 pair: three holes each, patterns that cannot line up.
         // Face 1 pair: two holes 40 mm apart on both, a clean fit.
         let a = side(vec![
-            vec![hole(0.0, 0.0, 4.5), hole(50.0, 0.0, 4.5), hole(0.0, 50.0, 4.5)],
+            vec![
+                hole(0.0, 0.0, 4.5),
+                hole(50.0, 0.0, 4.5),
+                hole(0.0, 50.0, 4.5),
+            ],
             vec![hole(0.0, 0.0, 4.5), hole(40.0, 0.0, 4.5)],
         ]);
         let b = side(vec![
-            vec![hole(0.0, 0.0, 4.5), hole(30.0, 0.0, 4.5), hole(0.0, 80.0, 4.5)],
+            vec![
+                hole(0.0, 0.0, 4.5),
+                hole(30.0, 0.0, 4.5),
+                hole(0.0, 80.0, 4.5),
+            ],
             vec![hole(0.0, 0.0, 4.5), hole(40.0, 0.0, 4.5)],
         ]);
         let fit = solve(&a, &b, 8.0).unwrap();
@@ -1136,7 +1170,11 @@ mod tests {
         for bolt in &seat.bolts {
             assert!(bolt.clearance >= fit.margin - 1e-6, "{bolt:?} {fit:?}");
         }
-        let min = seat.bolts.iter().map(|b| b.clearance).fold(f64::INFINITY, f64::min);
+        let min = seat
+            .bolts
+            .iter()
+            .map(|b| b.clearance)
+            .fold(f64::INFINITY, f64::min);
         assert!((min - fit.margin).abs() < 1e-6, "{min} vs {}", fit.margin);
 
         let r = seat.rotation;
@@ -1431,4 +1469,3 @@ mod tests {
         assert!(!fit.interferes);
     }
 }
-

@@ -22,6 +22,10 @@ pub struct PartGeometry {
     pub mesh: Mesh,
     pub features: Vec<Feature>,
     pub signatures: Vec<FeatureSignature>,
+    /// Optional stable anchor names per fitted feature (`face_names[i]` belongs
+    /// to `features[i]`), e.g. `explicit:<part>:<name>` or `history:<part>:<name>`
+    /// for code models. Empty for STL/STEP files.
+    pub face_names: Vec<Vec<String>>,
 }
 
 impl PartGeometry {
@@ -31,11 +35,19 @@ impl PartGeometry {
             .iter()
             .map(|f| signature(&mesh, f, &frame))
             .collect();
+        let face_names = vec![Vec::new(); features.len()];
         Self {
             mesh,
             features,
             signatures,
+            face_names,
         }
+    }
+
+    pub fn with_face_names(mut self, face_names: Vec<Vec<String>>) -> Self {
+        self.face_names = face_names;
+        self.face_names.resize_with(self.features.len(), Vec::new);
+        self
     }
 
     pub fn fit(mesh: Mesh, options: &FitOptions) -> Self {
@@ -98,6 +110,23 @@ pub fn is_step_path(path: &str) -> bool {
 /// keyed by the STEP file's content, so it never goes stale.
 pub fn tessellation_path(directory: &Path, fingerprint: &str) -> PathBuf {
     directory.join(format!("{fingerprint}.stl"))
+}
+
+/// Optional sidecar file next to a code model's tessellation that records
+/// explicit (`features=`) and history names mapped by geometric probe.
+pub fn tessellation_names_path(directory: &Path, fingerprint: &str) -> PathBuf {
+    directory.join(format!("{fingerprint}.names.json"))
+}
+
+/// One named BRep face recorded when tessellating a code model, matched back
+/// to fitted faces when [`PartGeometry`] is loaded.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct NamedFaceAnchor {
+    pub names: Vec<String>,
+    pub point: [f64; 3],
+    pub normal: Option<[f64; 3]>,
+    pub radius: Option<f64>,
+    pub planar: bool,
 }
 
 /// Reads STL files below a project directory, fits them, caches by
@@ -181,10 +210,7 @@ impl FileFeatureSource {
 
     /// The directory STEP tessellations are read from.
     pub fn use_tessellations(&self, directory: PathBuf) {
-        *self
-            .tessellations
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(directory);
+        *self.tessellations.lock().unwrap_or_else(|e| e.into_inner()) = Some(directory);
     }
 
     /// The bytes of the STL that stands for the file: the file itself, or a
@@ -245,10 +271,44 @@ impl FileFeatureSource {
             .iter()
             .map(|c| [c[0], c[1], c[2]])
             .collect();
-        Ok(Some(PartGeometry::fit(
-            Mesh::from_soup(&soup),
-            &self.options,
-        )))
+        let mut geometry = PartGeometry::fit(Mesh::from_soup(&soup), &self.options);
+        if split_code_key(path).is_some()
+            && let Some(directory) = self.tessellation_dir()
+            && let Ok(raw) = std::fs::read(tessellation_names_path(&directory, fingerprint))
+            && let Ok(anchors) = serde_json::from_slice::<Vec<NamedFaceAnchor>>(&raw)
+        {
+            attach_named_anchors(&mut geometry, &anchors);
+        }
+        Ok(Some(geometry))
+    }
+}
+
+/// Attach code-model `features=` and history names from sidecar probes to
+/// matching fitted faces in `geometry`.
+fn attach_named_anchors(geometry: &mut PartGeometry, anchors: &[NamedFaceAnchor]) {
+    use crate::requirements::placed::faces::{FaceProbe, faces_at};
+    use glam::DVec3;
+    for anchor in anchors {
+        if anchor.names.is_empty() {
+            continue;
+        }
+        let probe = FaceProbe {
+            point: DVec3::from_array(anchor.point),
+            normal: anchor.normal.map(DVec3::from_array),
+            radius: anchor.radius,
+            planar: anchor.planar,
+        };
+        let (hits, _) = faces_at(geometry, &probe);
+        if let [idx] = hits.as_slice()
+            && let Some(slot) = geometry.face_names.get_mut(*idx)
+        {
+            for name in &anchor.names {
+                if !slot.contains(name) {
+                    slot.push(name.clone());
+                }
+            }
+            slot.sort();
+        }
     }
 }
 

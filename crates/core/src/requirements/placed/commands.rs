@@ -149,6 +149,9 @@ pub struct PlaceModelArgs {
     /// The `faces` suggest_placements was called with.
     #[serde(default)]
     pub faces: Vec<FaceRef>,
+    /// Optional existing instance id to replace in one atomic step.
+    #[serde(default)]
+    pub replace: Option<String>,
 }
 
 impl PlaceModelArgs {
@@ -309,8 +312,51 @@ pub fn place_model(
     ask: &PlacementAsk,
     chosen_by: ChosenBy,
 ) -> Result<Placed> {
+    place_model_replacing(
+        directory,
+        world,
+        candidate_id,
+        moving,
+        fixed,
+        ask,
+        chosen_by,
+        None,
+    )
+}
+
+/// Like [`place_model`], optionally replacing an existing instance in one
+/// atomic step (the old placement is removed only after the new one is saved
+/// and verified).
+#[allow(clippy::too_many_arguments)]
+pub fn place_model_replacing(
+    directory: &Path,
+    world: &PlacementWorld,
+    candidate_id: &str,
+    moving: &ModelRef,
+    fixed: &FixedRef,
+    ask: &PlacementAsk,
+    chosen_by: ChosenBy,
+    replace: Option<&str>,
+) -> Result<Placed> {
+    let old_placement = if let Some(inst) = replace {
+        let existing = world
+            .find(inst)
+            .ok_or_else(|| invalid(format!("{inst} is not a placed instance")))?;
+        let deps = world.dependents_of(inst);
+        if !deps.is_empty() {
+            let names: Vec<&str> = deps.iter().map(|p| p.instance.as_str()).collect();
+            return Err(invalid(format!(
+                "cannot replace {inst} while {} depend on it",
+                names.join(", ")
+            )));
+        }
+        Some(existing.clone())
+    } else {
+        None
+    };
     let suggestion: Arc<Suggestion> =
-        suggest_between(world, moving, fixed, ask).map_err(invalid)?;
+        super::candidates::suggest_between_replacing(world, moving, fixed, ask, replace)
+            .map_err(invalid)?;
     let Some(detail) = suggestion.details.iter().find(|d| d.id == candidate_id) else {
         return Err(invalid(format!(
             "{candidate_id} is not a candidate for {} on this fixed side (candidates change when files or placements change); call suggest_placements again",
@@ -337,7 +383,12 @@ pub fn place_model(
     }
     let mut saved = Vec::new();
     let mut models = BTreeSet::new();
-    let mut all: Vec<Placement> = world.placements.clone();
+    let mut all: Vec<Placement> = world
+        .placements
+        .iter()
+        .filter(|p| replace != Some(p.instance.as_str()))
+        .cloned()
+        .collect();
     // Name the owner of each fixed feature: placed instances keep their id;
     // a fixed part that is not placed yet becomes the ground of the assembly.
     let mut owners: Vec<(Option<String>, &PartnerSetup)> = Vec::new();
@@ -420,6 +471,10 @@ pub fn place_model(
         return Err(invalid(format!(
             "the saved placement did not reproduce the chosen pose ({why}); nothing was kept"
         )));
+    }
+    if let Some(old) = &old_placement {
+        models.insert(old.part.last_path.clone());
+        let _ = remove_record(directory, old);
     }
     Ok(Placed {
         instance: placement.instance,
@@ -645,12 +700,37 @@ impl Core {
         ask: PlacementAsk,
         chosen_by: ChosenBy,
     ) -> Result<PlaceReply> {
+        self.place_model_replacing(
+            actor,
+            workspace_id,
+            candidate_id,
+            moving,
+            fixed,
+            ask,
+            chosen_by,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn place_model_replacing(
+        &self,
+        actor: &str,
+        workspace_id: &str,
+        candidate_id: String,
+        moving: ModelRef,
+        fixed: FixedRef,
+        ask: PlacementAsk,
+        chosen_by: ChosenBy,
+        replace: Option<String>,
+    ) -> Result<PlaceReply> {
         self.prepare_step_files(actor, workspace_id, &moving, &fixed)
             .await?;
         let (directory, world) = self.placement_context(workspace_id).await?;
         let dir = directory.clone();
         let placed = tokio::task::spawn_blocking(move || {
-            place_model(
+            place_model_replacing(
                 &dir,
                 &world,
                 &candidate_id,
@@ -658,6 +738,7 @@ impl Core {
                 &fixed,
                 &ask,
                 chosen_by,
+                replace.as_deref(),
             )
         })
         .await
@@ -752,6 +833,16 @@ impl Core {
             return Err(invalid("a preview shows between 1 and 16 parts"));
         }
         let owner = self.requirement_owner(workspace_id).await?;
+        let code_paths: Vec<String> = parts
+            .iter()
+            .map(|p| p.path.clone())
+            .filter(|p| crate::placements::split_code_key(p).is_some())
+            .collect();
+        if !code_paths.is_empty() {
+            let _ = self
+                .ensure_tessellations(&owner, "local-user", &code_paths)
+                .await;
+        }
         let directory = self.project_directory(&owner).await?;
         let tessellations = self.tessellation_dir();
         let source = self.placement_source(&directory);

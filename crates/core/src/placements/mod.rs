@@ -9,6 +9,7 @@
 pub mod assembly;
 pub mod geometry;
 pub mod hint;
+pub mod identity;
 pub mod reconcile;
 pub mod signature;
 pub mod store;
@@ -17,8 +18,8 @@ mod tests;
 pub mod types;
 
 pub use geometry::{
-    DerivedModel, FeatureSource, FileFeatureSource, PartGeometry, code_key, is_step_path,
-    split_code_key, tessellation_path,
+    DerivedModel, FeatureSource, FileFeatureSource, NamedFaceAnchor, PartGeometry, code_key,
+    is_step_path, split_code_key, tessellation_names_path, tessellation_path,
 };
 pub use hint::{PoseHint, context_of};
 pub use reconcile::{Change, ChangeKind, CurrentFiles, Reconciled, reconcile, world_poses};

@@ -232,48 +232,23 @@ pub fn typecheck(
             }
         }
         let models = claim_models(req, i);
-        // `mounts` solves its own seat from mounting openings, so it may
-        // span models; every other claim needs one scene.
-        let spans_models = claim.rule == "mounts"
-            || (claim.rule == "measure"
-                && matches!(claim.args.get("fn"), Some(Arg::Text(name)) if name == "mount_fit"));
-        if super::placed::is_placed_claim(claim) {
-            // Between placed STL files: checked on the meshes, in Rust,
-            // once the files are placed together.
-            out.extend(super::placed::resolve::check_claim(req, i, snap));
-        } else if models.len() > 1 && !spans_models {
-            let mesh_only = super::placed::all_mesh(&models);
-            let names: Vec<_> = models
-                .iter()
-                .map(|m| {
-                    let file = m.entry.rsplit('/').next().unwrap_or(&m.entry);
-                    if m.builder == "$file" {
-                        file.to_string()
-                    } else {
-                        format!("{} ({file})", m.builder)
-                    }
-                })
-                .collect();
-            let message = if mesh_only {
-                format!(
-                    "{} are separate mesh files; claims between them are checked on the meshes for a single no_overlap, clear_of or moves_freely between one part of each (this rule or these arguments are not supported)",
-                    names.join(" and ")
-                )
-            } else {
-                format!(
-                    "{} are in different models, so they need an assembly that places them together",
-                    names.join(" and ")
-                )
-            };
-            out.push(
+        // One decision for the compiler and for `list_checks_between_models`.
+        match super::route::route(claim, &models) {
+            super::route::Route::PlacedTogether => {
+                // Checked on the meshes, in Rust, once the models are placed
+                // together.
+                out.extend(super::placed::resolve::check_claim(req, i, snap));
+            }
+            super::route::Route::Refused { message, assembly } => out.push(
                 Diagnostic::new(DiagnosticCode::ETypeKind, &at, message).with_fix_opt(
-                    if mesh_only {
-                        None
-                    } else {
+                    if assembly {
                         super::assembly::cross_model_fix(req, i, snap)
+                    } else {
+                        None
                     },
                 ),
-            );
+            ),
+            super::route::Route::OneModel | super::route::Route::SpansModels => {}
         }
         let subject = b.subjects.get(&claim.id);
         for (name, arg) in &claim.args {

@@ -1468,6 +1468,8 @@ fn feature_ref(name: &str) -> FeatureRef {
             instance: None,
         },
         name: name.into(),
+        identity: None,
+        resolved: None,
     }
 }
 

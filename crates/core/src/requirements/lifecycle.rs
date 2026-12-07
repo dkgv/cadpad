@@ -5,7 +5,9 @@
 //! Precedence, first match wins:
 //!
 //! 1. `draft`: has errors, or never approved;
-//!    then `needs_placement` / `needs_review`: a placement the requirement
+//!    then `error` when a face the requirement keeps cannot be found again
+//!    (`E_FACE_UNIDENTIFIED`; the notes name the face and say why), then
+//!    `needs_placement` / `needs_review`: a placement the requirement
 //!    depends on is missing, dormant (file gone) or needs review, with the
 //!    placement's reason;
 //! 2. `error`: the subject fails to build;
@@ -37,6 +39,9 @@ pub struct StatusInputs<'a> {
     pub build_failed: bool,
     /// Some binding failed to resolve on the current build.
     pub bind_failed: bool,
+    /// A face the requirement keeps cannot be found again in the model: the
+    /// model does not conform to the requirement, whatever else changed.
+    pub faces_lost: bool,
     /// Queued or running now.
     pub running: bool,
     /// Relink against the approved manifest, when done.
@@ -96,6 +101,12 @@ pub fn compute_status(i: &StatusInputs) -> StatusReport {
             "the requirement is not approved yet"
         };
         return mk(RequirementStatus::Draft, vec![why.into()]);
+    }
+    if i.faces_lost {
+        return mk(
+            RequirementStatus::Error,
+            vec!["a face the requirement relies on cannot be found in the model any more".into()],
+        );
     }
     if let Some(p) = i.placement {
         if !p.needs_placement.is_empty() {

@@ -371,6 +371,101 @@ pub fn faces_at(g: &PartGeometry, probe: &FaceProbe) -> (Vec<usize>, bool) {
     (nearest.into_iter().collect(), false)
 }
 
+/// Why two placed instances are not together the way the picked faces say,
+/// or `None` when they are. The faces of one side say where the other side
+/// sits: with two or more, its posed centre lies in the box of those faces
+/// (plus [`super::candidates::REGION_TOLERANCE_MM`]), as for a candidate;
+/// with one, the other part touches that face. A placement made before the
+/// faces were picked (or from other faces) is therefore never used silently
+/// in their place.
+pub fn placement_misses_faces(
+    world: &PlacementWorld,
+    sides: [&crate::placements::Placement; 2],
+    faces: &[crate::requirements::ir::FaceRef],
+) -> Option<String> {
+    let mut posed = Vec::new();
+    for p in sides {
+        let geometry = world.geometry(p)?;
+        let pose = world.pose(&p.instance).ok()?;
+        posed.push((p, geometry, pose));
+    }
+    for (k, (side, geometry, pose)) in posed.iter().enumerate() {
+        let picked: Vec<&crate::requirements::ir::FaceRef> = faces
+            .iter()
+            .filter(|f| super::placement_key(&f.model) == side.part.last_path)
+            .collect();
+        if picked.is_empty() {
+            continue;
+        }
+        let (other, other_geometry, other_pose) = &posed[1 - k];
+        let mut triangles: Vec<[DVec3; 3]> = Vec::new();
+        for face in &picked {
+            let Some(i) = geometry.index_of(&face.face) else {
+                return Some(format!(
+                    "{} has no face {} any more; pick the face again",
+                    face.model.entry, face.face
+                ));
+            };
+            for &t in &geometry.features[i].triangles {
+                triangles.push(geometry.mesh.corners(t as usize).map(|c| pose.apply(c)));
+            }
+        }
+        let labels = picked
+            .iter()
+            .map(|f| f.face.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let name = |p: &crate::placements::Placement| super::display_name(&p.part.last_path);
+        let misses = if picked.len() > 1 {
+            let (mut lo, mut hi) = (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY));
+            for c in triangles.iter().flatten() {
+                lo = lo.min(*c);
+                hi = hi.max(*c);
+            }
+            let pad = DVec3::splat(super::candidates::REGION_TOLERANCE_MM);
+            let centre = other_pose.apply(
+                crate::placements::signature::PartFrame::of(&other_geometry.mesh).centroid,
+            );
+            !(centre.cmpge(lo - pad).all() && centre.cmple(hi + pad).all())
+        } else {
+            let tol = 0.05_f64.max(
+                0.002 * crate::placements::signature::PartFrame::of(&other_geometry.mesh).diagonal,
+            );
+            !other_geometry.mesh.vertices.iter().any(|v| {
+                let v = other_pose.apply(*v);
+                triangles
+                    .iter()
+                    .any(|[a, b, c]| (closest_on_triangle(v, *a, *b, *c) - v).length() <= tol)
+            })
+        };
+        if misses {
+            // The one to place again is the one mated to the other.
+            let mated_to = |p: &crate::placements::Placement, q: &crate::placements::Placement| {
+                p.partners().iter().any(|r| r.instance == q.instance)
+            };
+            let moving = if mated_to(side, other) && !mated_to(other, side) {
+                *side
+            } else {
+                *other
+            };
+            return Some(format!(
+                "{} is already placed ({}), but not where the faces picked on {} ({labels}) say: {}. The placement was made without these faces, so it cannot stand in for them. Remove it (remove_placement {}) and place {} again with these faces, or pick other faces",
+                name(moving),
+                moving.instance,
+                name(side),
+                if picked.len() > 1 {
+                    "it is outside the region they bound"
+                } else {
+                    "it does not touch that face"
+                },
+                moving.instance,
+                name(moving),
+            ));
+        }
+    }
+    None
+}
+
 impl Core {
     /// `describe_model_faces`.
     pub async fn describe_model_faces(
@@ -409,50 +504,11 @@ impl Core {
             )));
         }
         let entity = &args.entity;
-        let reply = self
-            .query_as_actor(
-                actor,
-                &args.workspace_id,
-                &entity.revision,
-                "inspect",
-                serde_json::json!({
-                    "workspace_id": args.workspace_id,
-                    "revision": entity.revision,
-                    "entities": [entity],
-                }),
-            )
-            .await?;
-        let item = &reply["entities"][0];
-        if item["kind"] != "face" {
-            return Err(invalid(format!(
-                "{} is a {}, not a face; select a face",
-                entity.entity_id,
-                item["kind"].as_str().unwrap_or("selection")
-            )));
-        }
-        let vec = |v: &serde_json::Value| -> Option<DVec3> {
-            let a = v.as_array()?;
-            Some(DVec3::new(
-                a.first()?.as_f64()?,
-                a.get(1)?.as_f64()?,
-                a.get(2)?.as_f64()?,
-            ))
-        };
-        // A model file's tab shows the file in its own frame: the world
-        // coordinates of the view are the file's.
-        let point = vec(&item["world_center"])
-            .or_else(|| vec(&item["center"]))
-            .ok_or_else(|| invalid("the selected face has no measurable centre".into()))?;
-        let planar = item["surface_type"].as_str().is_none_or(|t| t == "PLANE");
-        let probe = FaceProbe {
-            point,
-            normal: if planar {
-                vec(&item["world_normal"]).or_else(|| vec(&item["normal"]))
-            } else {
-                None
-            },
-            radius: item["radius"].as_f64(),
-            planar,
+        // Picking is version-agnostic: measure the face from the stored
+        // display mesh of the selection's revision (no worker, no rebuild).
+        let probe = match self.display_face_probe(&args.workspace_id, entity).await {
+            Some(probe) => probe,
+            None => self.inspect_face_probe(actor, &args.workspace_id, entity).await?,
         };
         self.ensure_tessellations(&args.workspace_id, actor, &[super::placement_key(&model)])
             .await?;
@@ -477,6 +533,74 @@ impl Core {
         .await
         .map_err(|e| Error::domain("RUN_INTERRUPTED", e.to_string()))?
         .map_err(invalid)
+    }
+
+    /// The probe of a picked face from the worker's `inspect`, for when the
+    /// display mesh cannot be read. Never asks for a rebuild: a revision the
+    /// worker cannot be recovered for is reported as a face that could not be
+    /// measured.
+    async fn inspect_face_probe(
+        &self,
+        actor: &str,
+        workspace_id: &str,
+        entity: &crate::tools::Entity,
+    ) -> Result<FaceProbe> {
+        let invalid = |m: String| Error::domain("INVALID_PLACEMENT", m);
+        let reply = self
+            .query_as_actor(
+                actor,
+                workspace_id,
+                &entity.revision,
+                "inspect",
+                serde_json::json!({
+                    "workspace_id": workspace_id,
+                    "revision": entity.revision,
+                    "entities": [entity],
+                }),
+            )
+            .await
+            .map_err(|e| {
+                if e.code().starts_with("RECOVERY_") {
+                    invalid(format!(
+                        "the face {} could not be measured; reopen the model",
+                        entity.entity_id
+                    ))
+                } else {
+                    e
+                }
+            })?;
+        let item = &reply["entities"][0];
+        if item["kind"] != "face" {
+            return Err(invalid(format!(
+                "{} is a {}, not a face; select a face",
+                entity.entity_id,
+                item["kind"].as_str().unwrap_or("selection")
+            )));
+        }
+        let vec = |v: &serde_json::Value| -> Option<DVec3> {
+            let a = v.as_array()?;
+            Some(DVec3::new(
+                a.first()?.as_f64()?,
+                a.get(1)?.as_f64()?,
+                a.get(2)?.as_f64()?,
+            ))
+        };
+        // A model file's tab shows the file in its own frame: the world
+        // coordinates of the view are the file's.
+        let point = vec(&item["world_center"])
+            .or_else(|| vec(&item["center"]))
+            .ok_or_else(|| invalid("the selected face has no measurable centre".into()))?;
+        let planar = item["surface_type"].as_str().is_none_or(|t| t == "PLANE");
+        Ok(FaceProbe {
+            point,
+            normal: if planar {
+                vec(&item["world_normal"]).or_else(|| vec(&item["normal"]))
+            } else {
+                None
+            },
+            radius: item["radius"].as_f64(),
+            planar,
+        })
     }
 
     async fn placement_world_of(&self, workspace_id: &str) -> Result<PlacementWorld> {

@@ -53,8 +53,13 @@ pub fn compile(
 ) -> Compiled {
     // "Fits in the slot" between separate models: `inside` is rewritten to
     // `no_overlap` before anything reads the claims.
-    let req = &super::placed::normalize_fits(req);
+    let mut normalized = super::placed::normalize_fits(req);
+    // Faces the claims rely on are captured (first compile) or found again
+    // (every compile) by identity; one that cannot be is an error.
+    let face_errors = super::placed::identify::identify_faces(&mut normalized, snap);
+    let req = &normalized;
     let (bindings, mut diagnostics) = bind(req, snap);
+    diagnostics.extend(face_errors);
     let (requirement, downgrades) = check_provenance(req, &bindings, snap, settings);
     diagnostics.extend(settings.validate());
     diagnostics.extend(typecheck(&requirement, &bindings, snap, settings));

@@ -126,7 +126,7 @@ pub fn current_files(directory: &Path) -> Result<CurrentFiles> {
         let file = portable::checked_path(directory, &path)?;
         // Streamed: one oversized model (a full-machine STEP) must not
         // fail every placement and face lookup in the project.
-        files.insert(path, portable::file_hash(&file)?);
+        files.insert(path, portable::file_hash_cached(&file)?);
     }
     Ok(files)
 }

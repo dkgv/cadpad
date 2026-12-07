@@ -33,7 +33,7 @@ use super::assembly::{Fixed, PlacedPartner, Verifier, holds_at, solutions};
 use super::geometry::{FeatureSource, PartGeometry};
 use super::hint::{HintFrame, PoseHint, context_digest, nearest_to_hint};
 use super::signature::{PartFrame, Resolved, describe, matches, resolve};
-use super::types::{Anchor, FeatureKey, PartRef, Partner, Placement, Status, key_of};
+use super::types::{Anchor, FeatureKey, PartRef, Partner, Placement, Status, keys_of};
 use crate::mates::types::Pose;
 use glam::DVec3;
 use std::cell::{Cell, RefCell};
@@ -352,19 +352,24 @@ impl<'a> Engine<'a> {
                         partner.instance, outcome.record.part.last_path
                     )
                 })?;
-            let mut options = Vec::new();
-            for mate in &partner.mates {
-                let m = resolve_key(&mate.moving, &moving, &record.part.fingerprint, fingerprint)
-                    .map_err(|e| format!("in the part: {e}"))?;
-                let f = resolve_key(
-                    &mate.fixed,
-                    &geometry,
-                    &partner.part_fingerprint,
-                    &outcome.record.part.fingerprint,
-                )
-                .map_err(|e| format!("in {}: {e}", partner.instance))?;
-                options.push((m, f));
-            }
+            let moving_keys: Vec<&FeatureKey> = partner.mates.iter().map(|m| &m.moving).collect();
+            let fixed_keys: Vec<&FeatureKey> = partner.mates.iter().map(|m| &m.fixed).collect();
+            let moving_opts = resolve_keys(
+                &moving_keys,
+                &moving,
+                &record.part.fingerprint,
+                fingerprint,
+            )
+            .map_err(|e| format!("in the part: {e}"))?;
+            let fixed_opts = resolve_keys(
+                &fixed_keys,
+                &geometry,
+                &partner.part_fingerprint,
+                &outcome.record.part.fingerprint,
+            )
+            .map_err(|e| format!("in {}: {e}", partner.instance))?;
+            let options: Vec<(Vec<usize>, Vec<usize>)> =
+                moving_opts.into_iter().zip(fixed_opts).collect();
             infos.push(PartnerInfo {
                 fingerprint: outcome.record.part.fingerprint.clone(),
                 geometry,
@@ -425,21 +430,31 @@ impl<'a> Engine<'a> {
                 partners: partners
                     .iter()
                     .zip(&infos)
-                    .map(|(partner, info)| Partner {
-                        instance: partner.instance.clone(),
-                        part_fingerprint: info.fingerprint.clone(),
-                        mates: partner
-                            .mates
-                            .iter()
-                            .zip(&info.options)
-                            .map(|(mate, (m, f))| {
-                                let mut stored = mate.clone();
-                                stored.moving = key_of(&moving, m[combo[slot]]);
-                                stored.fixed = key_of(&info.geometry, f[combo[slot + 1]]);
-                                slot += 2;
-                                stored
-                            })
-                            .collect(),
+                    .map(|(partner, info)| {
+                        let mut m_indices = Vec::with_capacity(partner.mates.len());
+                        let mut f_indices = Vec::with_capacity(partner.mates.len());
+                        for (m, f) in &info.options {
+                            m_indices.push(m[combo[slot]]);
+                            f_indices.push(f[combo[slot + 1]]);
+                            slot += 2;
+                        }
+                        let m_keys = keys_of(&moving, &m_indices);
+                        let f_keys = keys_of(&info.geometry, &f_indices);
+                        Partner {
+                            instance: partner.instance.clone(),
+                            part_fingerprint: info.fingerprint.clone(),
+                            mates: partner
+                                .mates
+                                .iter()
+                                .zip(m_keys.into_iter().zip(f_keys))
+                                .map(|(mate, (mk, fk))| {
+                                    let mut stored = mate.clone();
+                                    stored.moving = mk;
+                                    stored.fixed = fk;
+                                    stored
+                                })
+                                .collect(),
+                        }
                     })
                     .collect(),
             }
@@ -610,11 +625,47 @@ struct Solved {
     note: Option<String>,
 }
 
+/// Find the current features for a batch of stored keys on one part.
+/// Uses the fast id+signature check while the part fingerprint is unchanged;
+/// otherwise re-identifies stored [`FaceIdentity`]s jointly with the pose-free
+/// matcher (falling back to legacy `signature::resolve` for old records).
+fn resolve_keys(
+    keys: &[&FeatureKey],
+    geometry: &PartGeometry,
+    stored_fingerprint: &str,
+    current_fingerprint: &str,
+) -> Result<Vec<Vec<usize>>, String> {
+    if stored_fingerprint != current_fingerprint
+        && !keys.is_empty()
+        && keys.iter().all(|k| k.identity.is_some())
+    {
+        let identities: Vec<_> = keys
+            .iter()
+            .filter_map(|k| k.identity.clone())
+            .collect();
+        let results = super::identity::reidentify(&identities, geometry);
+        let mut out = Vec::with_capacity(keys.len());
+        for r in results {
+            match r {
+                super::identity::Reidentified::Unique { index } => out.push(vec![index]),
+                super::identity::Reidentified::Ambiguous { candidates, .. } => out.push(candidates),
+                super::identity::Reidentified::Missing { reason } => {
+                    return Err(format!("no feature matches: {reason}"));
+                }
+            }
+        }
+        return Ok(out);
+    }
+    keys.iter()
+        .map(|key| resolve_key(key, geometry, stored_fingerprint, current_fingerprint))
+        .collect()
+}
+
 /// Find the current feature for a stored key. While the geometry is the one
 /// the key was saved against (`stored_fingerprint == current_fingerprint`)
 /// the saved id is used if it still carries the stored signature; otherwise
-/// the features matching the signature are returned (several when it is
-/// ambiguous: the caller must show the alternatives are equivalent).
+/// the pose-free [`FaceIdentity`] matcher is used (falling back to legacy
+/// centroid-relative signatures for older placement records).
 fn resolve_key(
     key: &FeatureKey,
     geometry: &PartGeometry,
@@ -626,6 +677,15 @@ fn resolve_key(
         && matches(&key.signature, &geometry.signatures[i])
     {
         return Ok(vec![i]);
+    }
+    if let Some(id) = &key.identity {
+        return match &super::identity::reidentify(&[id.clone()], geometry)[0] {
+            super::identity::Reidentified::Unique { index } => Ok(vec![*index]),
+            super::identity::Reidentified::Ambiguous { candidates, .. } => Ok(candidates.clone()),
+            super::identity::Reidentified::Missing { reason } => {
+                Err(format!("no feature matches: {reason}"))
+            }
+        };
     }
     match resolve(&key.signature, &geometry.signatures) {
         Resolved::Unique(i) => Ok(vec![i]),

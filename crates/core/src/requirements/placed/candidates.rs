@@ -54,7 +54,7 @@ impl PlacementAsk {
     pub fn of_claim(claim: &Claim) -> Self {
         Self {
             intent: claim.placement,
-            faces: claim.placement_faces.clone(),
+            faces: claim.placement_faces.iter().map(FaceRef::current).collect(),
         }
     }
 
@@ -274,6 +274,16 @@ pub fn partners_of(
     world: &PlacementWorld,
     fixed: &FixedRef,
 ) -> Result<(Vec<PartnerSetup>, FixedRef), String> {
+    partners_of_excluding(world, fixed, None)
+}
+
+/// Like [`partners_of`], excluding `exclude_instance` (used when replacing an
+/// existing placement in one step so it does not collide with itself).
+pub fn partners_of_excluding(
+    world: &PlacementWorld,
+    fixed: &FixedRef,
+    exclude_instance: Option<&str>,
+) -> Result<(Vec<PartnerSetup>, FixedRef), String> {
     let anchor: Option<String> = match fixed {
         FixedRef::Instance { instance } => {
             world
@@ -282,7 +292,11 @@ pub fn partners_of(
             Some(instance.clone())
         }
         FixedRef::Model { model } => {
-            let instances = world.instances_of(&super::placement_key(model));
+            let instances: Vec<_> = world
+                .instances_of(&super::placement_key(model))
+                .into_iter()
+                .filter(|p| exclude_instance != Some(p.instance.as_str()))
+                .collect();
             match instances.as_slice() {
                 [] => None,
                 [one] => Some(one.instance.clone()),
@@ -303,6 +317,9 @@ pub fn partners_of(
         Some(id) => {
             let mut out = Vec::new();
             for inst in world.component_of(&id) {
+                if exclude_instance == Some(inst.as_str()) {
+                    continue;
+                }
                 let p = world.find(&inst).expect("component members exist");
                 if let Some(problem) = world.problem(p) {
                     return Err(problem);
@@ -595,6 +612,18 @@ pub fn suggest_between(
     fixed: &FixedRef,
     ask: &PlacementAsk,
 ) -> Result<Arc<Suggestion>, String> {
+    suggest_between_replacing(world, moving, fixed, ask, None)
+}
+
+/// Like [`suggest_between`], excluding `replace` (an existing instance to be
+/// replaced in one step) from the fixed assembly.
+pub fn suggest_between_replacing(
+    world: &PlacementWorld,
+    moving: &ModelRef,
+    fixed: &FixedRef,
+    ask: &PlacementAsk,
+    replace: Option<&str>,
+) -> Result<Arc<Suggestion>, String> {
     let fingerprint = world
         .files
         .get(&super::placement_key(moving))
@@ -614,13 +643,14 @@ pub fn suggest_between(
                 moving.entry
             ))
         })?;
-    let (partners, resolved) = partners_of(world, fixed)?;
+    let (partners, resolved) = partners_of_excluding(world, fixed, replace)?;
     let key = portable::bytes_hash(
         format!(
             // Paths too: the outcome names them, and two models may share
             // geometry (a copied file, a code model built like a file).
-            "{fingerprint}|{}|{}|{}",
+            "{fingerprint}|{}|{}|{}|{}",
             super::placement_key(moving),
+            replace.unwrap_or(""),
             serde_json::to_string(ask).unwrap_or_default(),
             partners
                 .iter()

@@ -79,6 +79,11 @@ pub struct FeatureKey {
     /// is unchanged.
     pub id: String,
     pub signature: FeatureSignature,
+    /// Persistent pose-free face identity (survives part growth where
+    /// `signature`'s centroid-relative metrics break). Absent only on legacy
+    /// placement records saved before face identities existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<super::identity::FaceIdentity>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -113,7 +118,25 @@ pub(crate) fn key_of(geometry: &PartGeometry, index: usize) -> FeatureKey {
     FeatureKey {
         id: geometry.features[index].id.clone(),
         signature: geometry.signatures[index].clone(),
+        identity: super::identity::capture(geometry, &[index])
+            .into_iter()
+            .next(),
     }
+}
+
+/// Capture keys for a batch of feature indices on one part jointly, so their
+/// `FaceIdentity`s carry set relations between them.
+pub(crate) fn keys_of(geometry: &PartGeometry, indices: &[usize]) -> Vec<FeatureKey> {
+    let identities = super::identity::capture(geometry, indices);
+    indices
+        .iter()
+        .zip(identities)
+        .map(|(&index, identity)| FeatureKey {
+            id: geometry.features[index].id.clone(),
+            signature: geometry.signatures[index].clone(),
+            identity: Some(identity),
+        })
+        .collect()
 }
 
 /// Keeps a signature in step with a feature when the caller has only the
@@ -125,6 +148,7 @@ pub fn key_from_feature(
     FeatureKey {
         id: feature.id.clone(),
         signature: signature(mesh, feature, &super::signature::PartFrame::of(mesh)),
+        identity: None,
     }
 }
 

@@ -70,6 +70,20 @@ fn index_of(key: &FeatureKey, g: &PartGeometry) -> Result<usize, String> {
     {
         return Ok(i);
     }
+    if let Some(id) = &key.identity {
+        match &crate::placements::identity::reidentify(&[id.clone()], g)[0] {
+            crate::placements::identity::Reidentified::Unique { index } => return Ok(*index),
+            crate::placements::identity::Reidentified::Ambiguous { candidates, .. }
+                if !candidates.is_empty() =>
+            {
+                return Ok(candidates[0]);
+            }
+            crate::placements::identity::Reidentified::Missing { reason } => {
+                return Err(reason.clone());
+            }
+            _ => {}
+        }
+    }
     match resolve(&key.signature, &g.signatures) {
         Resolved::Unique(i) => Ok(i),
         Resolved::Ambiguous(hits) => Ok(hits[0]),

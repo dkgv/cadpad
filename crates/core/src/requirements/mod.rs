@@ -35,6 +35,7 @@ pub mod quantity;
 pub mod refs;
 pub mod relink;
 pub mod replay;
+pub mod route;
 pub mod run;
 pub mod settings;
 pub mod simulation;

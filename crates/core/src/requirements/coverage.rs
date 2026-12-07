@@ -41,6 +41,18 @@ fn chip_used(req: &Requirement, chip: &Chip) -> bool {
     {
         return true;
     }
+    // A face picked on a model that a placed claim relates says where the
+    // models go together: only that claim's `placement_faces` uses it. Naming
+    // the part the face lies on does not (the face would be silently dropped).
+    if chip.face_letter.is_some()
+        && req.claims.iter().any(|claim| {
+            super::placed::is_placed_claim(claim)
+                && super::placed::sides_of(claim)
+                    .is_some_and(|sides| sides.iter().any(|side| side.model == chip.model))
+        })
+    {
+        return false;
+    }
     let mut used = false;
     refs::walk(req, &mut |site| {
         let hit = |model: &super::ir::ModelRef, part: Option<&PartName>| {
@@ -82,10 +94,20 @@ pub fn check_coverage(req: &Requirement, b: &Bindings) -> Vec<Diagnostic> {
                 Diagnostic::new(
                     DiagnosticCode::ECoverMention,
                     "text",
-                    format!(
-                        "@{} is mentioned, but no claim checks it and it isn't marked unsupported",
-                        chip.label
-                    ),
+                    match (&chip.face_letter, &chip.face) {
+                        (Some(letter), None) => format!(
+                            "face {letter} picked on {} was not identified by the engine, so no claim can use it; pick the face again",
+                            chip.model.entry
+                        ),
+                        (Some(letter), Some(id)) => format!(
+                            "face {letter} ({id}) picked on {} is not in any claim's placement_faces, so it does not decide where the parts go",
+                            chip.model.entry
+                        ),
+                        _ => format!(
+                            "@{} is mentioned, but no claim checks it and it isn't marked unsupported",
+                            chip.label
+                        ),
+                    },
                 )
                 .with_span(Some(chip.span)),
             );

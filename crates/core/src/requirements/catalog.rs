@@ -25,6 +25,10 @@ pub enum Saved {
     Requirement(Box<crate::requirements::storage::RequirementEntry>),
     ProjectSettings(crate::requirements::settings::ProjectSettingsRecord),
 }
+/// Error code of a run result refused because a measured model was rebuilt
+/// during the run.
+pub(crate) const MODEL_CHANGED: &str = "MODEL_CHANGED";
+
 impl Saved {
     pub fn requirement(&self) -> Option<&crate::requirements::storage::RequirementEntry> {
         match self {
@@ -36,7 +40,9 @@ impl Saved {
 
 /// Reads a catalog, dropping entries of the retired motion-test feature
 /// (a `definition` without `kind`) instead of failing the whole catalog.
-pub(crate) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Catalog, D::Error> {
+pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Catalog, D::Error> {
     let raw = BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
     let mut catalog = Catalog::new();
     for (id, value) in raw {
@@ -49,7 +55,9 @@ pub(crate) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> std::re
     Ok(catalog)
 }
 fn decode(bytes: &[u8]) -> Result<Catalog> {
-    Ok(deserialize(&mut serde_json::Deserializer::from_slice(bytes))?)
+    Ok(deserialize(&mut serde_json::Deserializer::from_slice(
+        bytes,
+    ))?)
 }
 
 pub(crate) fn fingerprint<T: Serialize>(value: &T) -> Result<String> {
@@ -131,7 +139,9 @@ pub(crate) fn load(metadata: &Path, stored: Option<Stored<'_>>) -> Result<Catalo
     }
     let bytes = portable::read_bounded(&portable::checked_path(metadata, &path)?, MAX_BYTES)?;
     if portable::bytes_hash(&bytes) != digest {
-        return Err(invalid("Requirements file does not match its recorded digest"));
+        return Err(invalid(
+            "Requirements file does not match its recorded digest",
+        ));
     }
     let mut catalog = decode(&bytes)?;
     // Imported outcomes remain historical. A fresh CAD build/run is necessary
@@ -320,6 +330,9 @@ impl Core {
         Ok((addressed.owner, catalog))
     }
     /// Replace the owner's catalog if it still has the `expected` fingerprint.
+    /// A run's result is refused with [`MODEL_CHANGED`] when a model it
+    /// measured was rebuilt meanwhile: the run is then repeated on the
+    /// current models (`run_requirement_inner`).
     pub(crate) async fn commit_requirement_catalog(
         &self,
         actor: &str,
@@ -342,7 +355,7 @@ impl Core {
                     .is_none_or(|ws| ws.stored.current != view.revision)
             }) {
                 return Err(Error::domain(
-                    "STALE_ENTITY",
+                    MODEL_CHANGED,
                     "The model changed before the result could be saved",
                 ));
             }

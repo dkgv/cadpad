@@ -5,8 +5,8 @@ use super::ir::ModelRef;
 use super::manifest::Manifest;
 use super::plan::Plan;
 use super::snapshot::WorkspaceSnapshot;
-use super::storage::StoredHashes;
 use super::states::{ConcreteState, StateValue};
+use super::storage::StoredHashes;
 use super::worker_plan::{split_part_key, worker_state};
 use crate::requirements::catalog::Saved;
 use crate::{Core, Error, JobKind, JobState, Result};
@@ -177,7 +177,7 @@ impl Core {
                     .get(&claim.id)
                     .map(|states| states.iter().map(super::evaluate::state_label).collect())
                     .unwrap_or_default(),
-                previewable: claim.primitive != "mount_fit",
+                previewable: !super::route::spans_models_primitive(&claim.primitive),
             })
             .collect();
         let claim = match &request.primitive_id {
@@ -185,11 +185,11 @@ impl Core {
             None => plan
                 .claims
                 .iter()
-                .find(|claim| claim.primitive != "mount_fit")
+                .find(|claim| !super::route::spans_models_primitive(&claim.primitive))
                 .or(plan.claims.first()),
         }
         .ok_or_else(|| invalid("The draft has no such check"))?;
-        if claim.primitive == "mount_fit" {
+        if super::route::spans_models_primitive(&claim.primitive) {
             return Err(invalid(
                 "Where the bolts land is worked out when the check runs, so a bolted fit \
                  can't be previewed. Approve and check it to see the fit.",
@@ -248,8 +248,10 @@ impl Core {
         let (_, prepared, result) = self
             .prepare_requirement(actor, workspace, requirement_id, &cancel)
             .await?;
+        // A status refresh re-stores the last measurements with `ran: false`; they are
+        // still current when the plan hash and subjects below match, as the status says.
         let result = result
-            .filter(|result| result["ran"] == true)
+            .filter(|result| result["body"].is_object() && result["show_previous"] != true)
             .ok_or_else(|| invalid("The requirement has no current result to replay"))?;
         let run = prepared
             .run
@@ -546,8 +548,7 @@ impl Core {
                     .as_ref()
                     .is_some_and(|approved| approved.hashes == prepared.approved.hashes)
                 && entry.last_result.as_ref().is_some_and(|now| {
-                    now["ran"] == true
-                        && now["result_hash"] == result["result_hash"]
+                    now["result_hash"] == result["result_hash"]
                         && now["subjects"] == result["subjects"]
                 })
         }) {

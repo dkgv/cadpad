@@ -323,6 +323,45 @@
         }
       ]
     },
+    "AxisIdentity": {
+      "description": "Persistent identity of a geometric axis: derived either from a host face\n(cylinder/cone/torus axis, or plane normal) or from the intersection line\nof two planar faces (an edge).",
+      "oneOf": [
+        {
+          "description": "Axis of a cylinder, cone, or torus face, or normal of a plane face.",
+          "properties": {
+            "host": {
+              "$ref": "#/$defs/FaceIdentity"
+            },
+            "source": {
+              "const": "face",
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "host"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Intersection line of two non-parallel planar faces forming an edge.",
+          "properties": {
+            "edge": {
+              "$ref": "#/$defs/EdgeIdentity"
+            },
+            "source": {
+              "const": "edge",
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "edge"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "AxisRef": {
       "description": "Axis or direction of a rigid state space.",
       "oneOf": [
@@ -642,6 +681,87 @@
       ],
       "type": "object"
     },
+    "EdgeIdentity": {
+      "description": "Persistent identity of a feature edge, defined by the pair of adjacent\nfitted faces whose intersection forms the edge.",
+      "properties": {
+        "convexity": {
+          "description": "`1` convex, `-1` concave, `0` smooth or mixed.",
+          "format": "int8",
+          "maximum": 127,
+          "minimum": -128,
+          "type": "integer"
+        },
+        "face_a": {
+          "$ref": "#/$defs/FaceIdentity",
+          "description": "The two adjacent faces forming this edge, captured jointly."
+        },
+        "face_b": {
+          "$ref": "#/$defs/FaceIdentity"
+        },
+        "length_um": {
+          "description": "Total length of mesh edges shared by `(face_a, face_b)` in micrometres.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version",
+        "face_a",
+        "face_b",
+        "convexity",
+        "length_um"
+      ],
+      "type": "object"
+    },
+    "EntityIdentity": {
+      "description": "Unified persistent identity for faces, edges, and axes in requirements.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/FaceIdentity",
+          "properties": {
+            "entity_kind": {
+              "const": "face",
+              "type": "string"
+            }
+          },
+          "required": [
+            "entity_kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/EdgeIdentity",
+          "properties": {
+            "entity_kind": {
+              "const": "edge",
+              "type": "string"
+            }
+          },
+          "required": [
+            "entity_kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/AxisIdentity",
+          "properties": {
+            "entity_kind": {
+              "const": "axis",
+              "type": "string"
+            }
+          },
+          "required": [
+            "entity_kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "EntityKind": {
       "description": "Kind of a geometric entity.",
       "enum": [
@@ -651,12 +771,159 @@
       ],
       "type": "string"
     },
+    "FaceIdentity": {
+      "description": "What a face is, stored so it can be found again. Every number is an\ninteger in fixed units, so the value is `Eq`, hashes deterministically and\nround-trips through JSON exactly.",
+      "properties": {
+        "area_um2": {
+          "description": "Square micrometres.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "axial_um": {
+          "description": "Length of the span along the axis; `0` for none.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "half_angle_micro": {
+          "description": "Cone half angle, millionths of a radian.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "kind": {
+          "description": "`0` plane, `1` cylinder, `2` cone, `3` sphere, `4` torus.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "minor_radius_um": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "names": {
+          "description": "Stable anchor names for code-model faces (`explicit:<part>:<name>` or\n`history:<part>:<name>`). Matched first when present.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "neighbour_chirality": {
+          "description": "Signed handedness `(p, q, sign)` of pairs of neighbours around this\nface's signed normal, so mirror-image twins are told apart.",
+          "items": {
+            "maxItems": 3,
+            "minItems": 3,
+            "prefixItems": [
+              {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "format": "int8",
+                "maximum": 127,
+                "minimum": -128,
+                "type": "integer"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "neighbours": {
+          "description": "Adjacent faces, in a canonical order.",
+          "items": {
+            "$ref": "#/$defs/Neighbour"
+          },
+          "type": "array"
+        },
+        "pitch_um": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "position_ppm": {
+          "description": "Face centre in the part's bounding box, millionths of its extent per\naxis. Not pose-free: a tie-break for listing candidates only.",
+          "items": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "radius_um": {
+          "description": "Cylinder, sphere radius; torus major radius. Micrometres.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "set": {
+          "$ref": "#/$defs/SetContext"
+        },
+        "side": {
+          "description": "`0` none (plane), `1` outward, `2` inward.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "thread_hand": {
+          "default": 0,
+          "description": "`1` right-hand thread, `-1` left-hand thread, `0` none/unknown.",
+          "format": "int8",
+          "maximum": 127,
+          "minimum": -128,
+          "type": "integer"
+        },
+        "threaded": {
+          "type": "boolean"
+        },
+        "version": {
+          "description": "Format version of this descriptor.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version",
+        "kind",
+        "side",
+        "radius_um",
+        "minor_radius_um",
+        "half_angle_micro",
+        "threaded",
+        "pitch_um",
+        "area_um2",
+        "axial_um",
+        "neighbours",
+        "set",
+        "position_ppm"
+      ],
+      "type": "object"
+    },
     "FaceRef": {
       "additionalProperties": false,
-      "description": "One face of a model file that a placement must use: the face the user\npointed at (\"this face sits on that one\", a face selected in the\nviewer). `face` is a face id from `describe_model_faces` or\n`find_model_face` (`plane_3`, `cylinder_0`), valid for the file's\ncurrent content.",
+      "description": "One face of a model file that a placement must use: the face the user\npointed at (\"this face sits on that one\", a face selected in the\nviewer). `face` is a face id from `describe_model_faces` or\n`find_model_face` (`plane_3`, `cylinder_0`), valid for the file's\ncurrent content when it was picked.\n\nA face id only names a face of one version of the file, so the reference\nalso keeps the face's [`FaceIdentity`] (captured by the compiler on first\ncompile and saved with the draft). Every compile finds the face again by\nthat identity: the id used downstream is the one it has now (`resolved`),\nor the compile fails naming the face (`E_FACE_UNIDENTIFIED`). `face` and\n`identity` are what the user approved and never change with the model.",
       "properties": {
         "face": {
           "type": "string"
+        },
+        "identity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FaceIdentity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the face is, captured by the compiler; absent on an agent's\nfirst draft."
         },
         "model": {
           "$ref": "#/$defs/ModelRef"
@@ -669,12 +936,23 @@
       "type": "object"
     },
     "FeatureRef": {
-      "description": "A feature (face/edge, or a set of them) of a published part:\n`@cabinet/door#hinge_hole`. Resolution order on each build: explicit name,\nthen history name, then exact geometric reference. Each resolves exactly or\nfails; there is no closest match.",
+      "description": "A feature (face/edge, or a set of them) of a published part:\n`@cabinet/door#hinge_hole`. Resolution order on each build: explicit name,\nthen history name, then exact geometric reference, falling back to\npersistent geometric identity matching (`identity`) when a hash or name\nlookup fails. Each resolves uniquely or fails; there is no closest match.",
       "oneOf": [
         {
           "additionalProperties": false,
           "description": "Published by the source: `show(..., features={\"hinge_hole\": ...})`.",
           "properties": {
+            "identity": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/EntityIdentity"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Persistent geometric identity captured for fallback when the\nexplicit name is renamed or removed."
+            },
             "kind": {
               "const": "explicit",
               "type": "string"
@@ -700,6 +978,17 @@
             "hash": {
               "description": "Exact group hash returned by opt-in history tracing.",
               "type": "string"
+            },
+            "identity": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/EntityIdentity"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Persistent geometric identity captured for fallback when history\nlookup fails after a model change."
             },
             "kind": {
               "const": "history",
@@ -727,13 +1016,24 @@
         },
         {
           "additionalProperties": false,
-          "description": "Exact geometric reference for imported geometry: SHA-256 of the\nentity's geometry. Never matched approximately.",
+          "description": "Geometric reference for imported or unnamed geometry: SHA-256 of the\nentity's geometry, paired with a persistent [`EntityIdentity`] so the\nreference survives model edits.",
           "properties": {
             "entity": {
               "$ref": "#/$defs/EntityKind"
             },
             "hash": {
               "type": "string"
+            },
+            "identity": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/EntityIdentity"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Persistent geometric identity of the referenced face, edge, or axis."
             },
             "kind": {
               "const": "geometric",
@@ -918,6 +1218,70 @@
         "stiffness",
         "damping",
         "max_force"
+      ],
+      "type": "object"
+    },
+    "Neighbour": {
+      "description": "A face next to the described one.",
+      "properties": {
+        "area_um2": {
+          "default": 0,
+          "description": "Neighbour's surface area in square micrometres (soft tie-breaker only,\nnever a hard filter, so resizes still match while asymmetric neighbours\ncan be told apart for chirality).",
+          "format": "int64",
+          "type": "integer"
+        },
+        "convexity": {
+          "description": "`1` convex edge, `-1` concave, `0` smooth, mixed or only touching.",
+          "format": "int8",
+          "maximum": 127,
+          "minimum": -128,
+          "type": "integer"
+        },
+        "half_angle_micro": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "kind": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "names": {
+          "description": "Stable anchor names of this neighbour (code models only).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "radius_um": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "relation": {
+          "$ref": "#/$defs/Relation"
+        },
+        "ring2": {
+          "description": "Faces adjacent to this neighbour (one ring further out).",
+          "items": {
+            "$ref": "#/$defs/Ring2Neighbour"
+          },
+          "type": "array"
+        },
+        "side": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "side",
+        "radius_um",
+        "half_angle_micro",
+        "relation",
+        "convexity"
       ],
       "type": "object"
     },
@@ -1173,6 +1537,111 @@
       ],
       "type": "string"
     },
+    "Relation": {
+      "description": "How a neighbour (or another face of the set) sits against a face. Angles\nin millionths of a radian, distances in micrometres.",
+      "properties": {
+        "angle_micro": {
+          "description": "Angle between the two directions (plane normals, axes): `0..pi` for\ntwo planes (their normals are signed), `0..pi/2` otherwise. Absent\nwhen one has no direction (a sphere).",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "offset_um": {
+          "description": "Signed offset along a plane's normal (parallel planes, an axis parallel\nto a plane, a centre against a plane), or the distance between axes,\na point and an axis, or two points. Absent when it has no meaning\n(a plane crossing another).",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Ring2Neighbour": {
+      "description": "A face one step beyond a direct neighbour (excluding the described face\nitself): enough to tell two otherwise-identical adjacent walls apart.",
+      "properties": {
+        "angle_micro": {
+          "description": "Angle between the 1-ring neighbour and this 2-ring face.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "convexity": {
+          "description": "`1` convex edge, `-1` concave, `0` smooth, mixed or only touching.",
+          "format": "int8",
+          "maximum": 127,
+          "minimum": -128,
+          "type": "integer"
+        },
+        "half_angle_micro": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "kind": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "radius_um": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "side": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "side",
+        "radius_um",
+        "half_angle_micro",
+        "convexity"
+      ],
+      "type": "object"
+    },
+    "SetContext": {
+      "description": "What a face captured together with others knows about them.",
+      "properties": {
+        "id": {
+          "description": "Names the capture call; relations only apply between identities of\nthe same one.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "index": {
+          "description": "Position in the call's `faces`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "relations": {
+          "items": {
+            "$ref": "#/$defs/SetRelation"
+          },
+          "type": "array"
+        },
+        "triples": {
+          "items": {
+            "$ref": "#/$defs/SetTriple"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "index",
+        "relations"
+      ],
+      "type": "object"
+    },
     "SetDef": {
       "additionalProperties": false,
       "description": "`let name = set(...)`.",
@@ -1209,6 +1678,74 @@
     "SetRef": {
       "description": "A named set from the requirement's `sets` table (`let turntable = ...`).",
       "type": "string"
+    },
+    "SetRelation": {
+      "description": "How a face sits against another face captured in the same call.",
+      "properties": {
+        "chiral_sign": {
+          "default": 0,
+          "description": "Signed handedness `sign((n_a × n_b) · (c_b - c_a))` for two\nnon-parallel planes, `0` when undefined. Reversed by reflection.",
+          "format": "int8",
+          "maximum": 127,
+          "minimum": -128,
+          "type": "integer"
+        },
+        "gap_um": {
+          "description": "Distance between the two face centres.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "relation": {
+          "$ref": "#/$defs/Relation"
+        },
+        "with": {
+          "description": "Position of the other face in the call's `faces`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "with",
+        "relation",
+        "gap_um"
+      ],
+      "type": "object"
+    },
+    "SetTriple": {
+      "description": "Signed handedness of a triple `(this, b, c)` of faces in one capture call,\npreserved by proper rigid motions and reversed by mirror reflections.",
+      "properties": {
+        "b": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "c": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "description": "`0` = `(n_a × n_b) · n_c` (three planes),\n`1` = `(n_a × (c_b - c_a)) · (c_c - c_a)` (plane + two centroids).",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sign": {
+          "format": "int8",
+          "maximum": 127,
+          "minimum": -128,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "b",
+        "c",
+        "kind",
+        "sign"
+      ],
+      "type": "object"
     },
     "SimulationState": {
       "additionalProperties": false,

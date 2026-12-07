@@ -100,10 +100,17 @@ pub enum DiagnosticCode {
     /// that model file.
     #[serde(rename = "E_INSTANCE_UNKNOWN")]
     EInstanceUnknown,
+    /// A face a requirement relies on (picked on the canvas, or named in
+    /// `placement_faces`) cannot be found again in the model as it is now:
+    /// it was removed or changed beyond recognition, several faces fit it
+    /// equally well, or it never existed in the geometry it was picked on.
+    /// The claim is not checked; the user picks the face again.
+    #[serde(rename = "E_FACE_UNIDENTIFIED")]
+    EFaceUnidentified,
 }
 
 impl DiagnosticCode {
-    pub const ALL: [DiagnosticCode; 25] = [
+    pub const ALL: [DiagnosticCode; 26] = [
         DiagnosticCode::ESchema,
         DiagnosticCode::EBindModelMissing,
         DiagnosticCode::EBindPartMissing,
@@ -129,6 +136,7 @@ impl DiagnosticCode {
         DiagnosticCode::ENeedsPlacement,
         DiagnosticCode::EInstanceAmbiguous,
         DiagnosticCode::EInstanceUnknown,
+        DiagnosticCode::EFaceUnidentified,
     ];
     /// The code as it appears in JSON and in the spec.
     pub fn as_str(self) -> &'static str {
@@ -158,6 +166,7 @@ impl DiagnosticCode {
             DiagnosticCode::ENeedsPlacement => "E_NEEDS_PLACEMENT",
             DiagnosticCode::EInstanceAmbiguous => "E_INSTANCE_AMBIGUOUS",
             DiagnosticCode::EInstanceUnknown => "E_INSTANCE_UNKNOWN",
+            DiagnosticCode::EFaceUnidentified => "E_FACE_UNIDENTIFIED",
         }
     }
     /// `W_*` codes warn; everything else is an error.
@@ -248,6 +257,10 @@ pub enum Fix {
         /// How the app names what it is placed on (`slab5 (frame.py)`).
         #[serde(default, skip_serializing_if = "String::is_empty")]
         fixed_name: String,
+        /// When set, choosing a candidate replaces this existing instance in
+        /// one step (saving the new placement first, then removing the old).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replace: Option<String>,
     },
 }
 

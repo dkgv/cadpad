@@ -28,7 +28,7 @@
 //! ```
 use super::bind::model_key;
 use super::compile::{Compiled, compile};
-use super::diagnostics::Diagnostic;
+use super::diagnostics::{Diagnostic, DiagnosticCode};
 use super::dispatch::{LiveSnapshot, ModelView, execute_compiled_chunk};
 use super::evaluate::{EvalResult, ResultBody, evaluate};
 use super::ir::{Arg, AxisRef, ModelRef, PartName, Requirement};
@@ -46,9 +46,9 @@ use super::worker_plan::{
     ChunkOptions, ChunkRequest, EvalError, JobOutcome, MeasStatus, PlanExecutor, RawChunk,
     RawResults, parse_chunk_response, run_plan,
 };
-use crate::run_queue::{self as queue, Lease, State, Status};
 use crate::requirements::catalog::{Saved, fingerprint};
 use crate::requirements::simulation::SimulationState;
+use crate::run_queue::{self as queue, Lease, State, Status};
 use crate::{Core, Error, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -220,6 +220,9 @@ pub struct Prepared {
     pub run: Option<RunPlan>,
     pub build_failed: bool,
     pub bind_failed: bool,
+    /// A face the requirement keeps cannot be found again in the model
+    /// (`E_FACE_UNIDENTIFIED`); the notes name it and say why.
+    pub faces_lost: bool,
     /// Why, in addition to the status reasons (build errors, diagnostics).
     pub notes: Vec<String>,
     pub views: BTreeMap<String, ModelView>,
@@ -335,12 +338,24 @@ pub fn substitute_relinks(
     serde_json::from_value(value).map_err(|e| e.to_string())
 }
 
+fn note_of(d: &Diagnostic) -> String {
+    format!("{} at {}: {}", d.code, d.at, d.message)
+}
+
 fn error_notes(c: &Compiled) -> Vec<String> {
     c.diagnostics
         .iter()
         .filter(|d| d.is_error())
         .take(5)
-        .map(|d: &Diagnostic| format!("{} at {}: {}", d.code, d.at, d.message))
+        .map(note_of)
+        .collect()
+}
+
+fn error_notes_of(c: &Compiled, code: DiagnosticCode) -> Vec<String> {
+    c.diagnostics
+        .iter()
+        .filter(|d| d.code == code)
+        .map(note_of)
         .collect()
 }
 
@@ -368,6 +383,11 @@ pub fn prepare(
         }
     }
     let fresh = compile(&approved.requirement, snap, settings);
+    // A face the requirement relies on that cannot be found again fails the
+    // requirement with the reason, whatever else is going on (a requirement
+    // is the spec; the model has to conform to it).
+    let face_failures = error_notes_of(&fresh, DiagnosticCode::EFaceUnidentified);
+    notes.extend(face_failures.iter().cloned());
     let build = BuildIndex::from_snapshot(snap);
     let report = relink(
         &approved.manifest,
@@ -387,7 +407,8 @@ pub fn prepare(
         relink: Some(report.clone()),
         run: None,
         build_failed,
-        bind_failed: false,
+        bind_failed: !face_failures.is_empty(),
+        faces_lost: !face_failures.is_empty(),
         notes,
         views,
         subjects,
@@ -416,7 +437,11 @@ pub fn prepare(
     };
     if compiled.has_errors() {
         out.bind_failed = true;
-        out.notes.extend(error_notes(&compiled));
+        for note in error_notes(&compiled) {
+            if !out.notes.contains(&note) {
+                out.notes.push(note);
+            }
+        }
     } else if let (Some(plan), Some(manifest)) = (compiled.plan, compiled.manifest) {
         if !report.relinks.is_empty() {
             let mut rebound = relink(&approved.manifest, Some(&manifest), &build, settings);
@@ -897,6 +922,7 @@ pub fn assemble(p: &Prepared, eval: Option<&EvalResult>, previous: Option<&Value
         edited_since_approval: p.edited,
         build_failed: p.build_failed,
         bind_failed: p.bind_failed,
+        faces_lost: p.faces_lost,
         running: false,
         relink: p.relink.as_ref(),
         current_plan_hash: plan_hash.as_deref(),
@@ -977,6 +1003,10 @@ pub struct FailedRequirement {
     pub code: String,
     pub message: String,
 }
+
+/// Runs started over at most this many times in all when the models change
+/// under them.
+const MODEL_CHANGE_RETRIES: usize = 3;
 
 impl Core {
     pub(crate) fn requirement_run_status(&self, owner: &str) -> Option<RunInfo> {
@@ -1070,25 +1100,41 @@ impl Core {
         cancel: &watch::Receiver<bool>,
     ) -> Result<(String, Prepared, Option<Value>)> {
         let (owner, entry, settings) = self.approved_entry(actor, workspace, id).await?;
-        let approved = entry.approved.clone().expect("checked approved");
-        let edited = entry.approval() == super::storage::Approval::EditedSinceApproval;
         if *cancel.borrow() {
             return Err(Error::domain("CANCELLED", "Requirement run cancelled"));
         }
-        let models = referenced_models(&approved);
-        let mut live = self
+        let approved = entry.approved.as_ref().expect("checked approved");
+        let models = referenced_models(approved);
+        let live = self
             .live_snapshot(
                 workspace,
                 actor,
                 (!models.is_empty()).then_some(models.as_slice()),
             )
             .await?;
+        let prepared = self
+            .prepare_on_snapshot(actor, id, &entry, &settings, live)
+            .await?;
+        Ok((owner, prepared, entry.last_result))
+    }
+
+    /// Prepare `entry` against a snapshot already taken (one that covers the
+    /// models it references), so several requirements can share one.
+    async fn prepare_on_snapshot(
+        &self,
+        actor: &str,
+        id: &str,
+        entry: &RequirementEntry,
+        settings: &ProjectSettings,
+        mut live: LiveSnapshot,
+    ) -> Result<Prepared> {
+        let approved = entry.approved.as_ref().expect("checked approved");
+        let edited = entry.approval() == super::storage::Approval::EditedSinceApproval;
         super::tool::hydrate_history_features(self, actor, &mut live, &approved.requirement)
             .await?;
         live.snapshot
             .attach_reference_signatures(&approved.manifest.signature_map());
-        let prepared = prepare(id, &approved, edited, &live, &settings);
-        Ok((owner, prepared, entry.last_result))
+        Ok(prepare(id, approved, edited, &live, settings))
     }
 
     /// Replace the stored result under the catalog's compare-and-swap.
@@ -1240,11 +1286,44 @@ impl Core {
         cancel: watch::Receiver<bool>,
         lease: Option<Lease>,
     ) -> Result<RunOutcome> {
-        let (_owner, prepared, _) = self
-            .prepare_requirement(actor, workspace, id, &cancel)
-            .await?;
-        self.finish_requirement(actor, workspace, prepared, opts, cancel, lease)
-            .await
+        // A requirement is checked against the models as they are now: when
+        // one is rebuilt while the run is going (an edit, a tab opening its
+        // build), the result would describe a model that no longer exists,
+        // so the run starts over on the current models.
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let (_owner, prepared, _) = self
+                .prepare_requirement(actor, workspace, id, &cancel)
+                .await?;
+            match self
+                .finish_requirement(
+                    actor,
+                    workspace,
+                    prepared,
+                    opts,
+                    cancel.clone(),
+                    lease.clone(),
+                )
+                .await
+            {
+                Err(error)
+                    if error.code() == super::catalog::MODEL_CHANGED
+                        && attempt < MODEL_CHANGE_RETRIES =>
+                {
+                    continue;
+                }
+                Err(error) if error.code() == super::catalog::MODEL_CHANGED => {
+                    return Err(Error::domain(
+                        super::catalog::MODEL_CHANGED,
+                        format!(
+                            "The models kept changing while the check ran ({attempt} tries); run it again once they have finished rebuilding"
+                        ),
+                    ));
+                }
+                other => return other,
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1509,12 +1588,48 @@ impl Core {
             .map(|(id, _)| id.clone())
             .collect();
         let (_idle, idle_cancel) = watch::channel(false);
-        for id in ids {
-            let prepared = match self
-                .prepare_requirement(actor, workspace_id, &id, &idle_cancel)
+        // One snapshot of every model the requirements reference, shared by
+        // all of them: a model save refreshes each requirement, and a snapshot
+        // (builds, tessellations, placements) per requirement held the
+        // snapshot lock for seconds, stalling replays and runs behind it.
+        let referenced: Vec<Vec<ModelRef>> = ids
+            .iter()
+            .filter_map(|id| catalog.get(id).and_then(Saved::requirement))
+            .filter_map(|entry| entry.approved.as_ref())
+            .map(referenced_models)
+            .collect();
+        // A requirement naming no model reads every model, as on its own.
+        let union: Option<Vec<ModelRef>> = (!referenced.iter().any(Vec::is_empty)).then(|| {
+            referenced
+                .into_iter()
+                .flatten()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        });
+        let shared = if ids.len() > 1 {
+            self.live_snapshot(workspace_id, actor, union.as_deref())
                 .await
-            {
-                Ok((_, prepared, _)) => prepared,
+                .ok()
+        } else {
+            None
+        };
+        for id in ids {
+            let prepared = match &shared {
+                Some(live) => match self.approved_entry(actor, workspace_id, &id).await {
+                    Ok((_, entry, settings)) => {
+                        self.prepare_on_snapshot(actor, &id, &entry, &settings, live.clone())
+                            .await
+                    }
+                    Err(error) => Err(error),
+                },
+                None => self
+                    .prepare_requirement(actor, workspace_id, &id, &idle_cancel)
+                    .await
+                    .map(|(_, prepared, _)| prepared),
+            };
+            let prepared = match prepared {
+                Ok(prepared) => prepared,
                 Err(error) => {
                     report.failed.push(failure(&id, &error));
                     continue;

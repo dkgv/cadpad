@@ -53,6 +53,55 @@ pub(crate) fn settings_in(catalog: &Catalog) -> ProjectSettings {
         .unwrap_or_default()
 }
 
+/// `ir` with each face that lacks an identity given the one already stored
+/// for it (same claim id, model and face id, in the saved draft or the
+/// approved IR). A re-saved draft never loses what pins its faces: without
+/// this, a face would be captured again from the *current* geometry under
+/// its old id, which may be another face after a model change. Chip faces
+/// are taken into `placement_faces` first, as the compiler does.
+pub(crate) fn carry_face_identities(ir: &Requirement, catalog: &Catalog) -> Requirement {
+    let mut out = super::placed::normalize_fits(ir);
+    let Some(Saved::Requirement(entry)) = catalog.get(&ir.id) else {
+        return out;
+    };
+    let stored: Vec<&Requirement> = std::iter::once(&entry.draft)
+        .chain(entry.approved.as_ref().map(|a| &a.requirement))
+        .collect();
+    for claim in &mut out.claims {
+        for face in claim.placement_faces.iter_mut().filter(|f| f.identity.is_none()) {
+            face.identity = stored
+                .iter()
+                .flat_map(|r| r.claims.iter().filter(|c| c.id == claim.id))
+                .flat_map(|c| c.placement_faces.iter())
+                .find(|f| f.model == face.model && f.face == face.face && f.identity.is_some())
+                .and_then(|f| f.identity.clone());
+        }
+        // Carry single-model FeatureRef identities (faces, edges, axes) too.
+        for (arg_name, arg) in &mut claim.args {
+            let target = match arg {
+                super::ir::Arg::Feature(f) | super::ir::Arg::Axis(super::ir::AxisRef::Feature(f)) => f,
+                _ => continue,
+            };
+            if target.identity().is_some() {
+                continue;
+            }
+            let key = super::bind::feature_ref_key(target);
+            *target.identity_mut() = stored
+                .iter()
+                .flat_map(|r| r.claims.iter().filter(|c| c.id == claim.id))
+                .filter_map(|c| c.args.get(arg_name))
+                .filter_map(|a| match a {
+                    super::ir::Arg::Feature(f)
+                    | super::ir::Arg::Axis(super::ir::AxisRef::Feature(f)) => Some(f),
+                    _ => None,
+                })
+                .find(|f| f.identity().is_some() && super::bind::feature_ref_key(f) == key)
+                .and_then(|f| f.identity().cloned());
+        }
+    }
+    out
+}
+
 fn settings_key(catalog: &Catalog) -> String {
     (0u32..)
         .map(|n| {
@@ -299,6 +348,11 @@ pub struct RequirementInfo {
     pub rendered: Option<String>,
     /// Diagnostics of the draft's last compile (errors block approval).
     pub diagnostics: Vec<Diagnostic>,
+    /// Some check of the draft can be shown in the viewer before it runs.
+    /// False when every check relates parts each read in its own model (a
+    /// bolted fit): where they meet is only worked out by the run.
+    #[serde(default = "previewable_default")]
+    pub previewable: bool,
     /// The approved version, which is what runs.
     pub approved: Option<ApprovedInfo>,
     pub last_result: Option<Value>,
@@ -343,6 +397,11 @@ impl RequirementInfo {
             print: entry.draft_print.clone(),
             rendered: entry.draft_print.as_ref().map(Print::render),
             diagnostics: entry.draft_diagnostics.clone(),
+            previewable: entry
+                .draft
+                .claims
+                .iter()
+                .any(|claim| !super::route::spans_models(claim)),
             approved: entry.approved.as_ref().map(|a| ApprovedInfo {
                 hashes: a.hashes.clone(),
                 rendered: a.print.render(),
@@ -353,6 +412,10 @@ impl RequirementInfo {
             run: None,
         }
     }
+}
+
+fn previewable_default() -> bool {
+    true
 }
 
 pub fn infos(catalog: &Catalog) -> Vec<RequirementInfo> {
@@ -633,8 +696,8 @@ pub(crate) fn reply(owner: String, catalog: &Catalog) -> Result<CatalogReply> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::requirements::catalog::{FILE, Stored, encode, load};
     use crate::requirements::WorkspaceSnapshot;
+    use crate::requirements::catalog::{FILE, Stored, encode, load};
     use std::collections::BTreeMap;
 
     fn compiled() -> Compiled {
@@ -722,7 +785,10 @@ mod tests {
         assert!(entry.last_result.is_some());
         assert!(entry.approved.is_some());
         assert_eq!(infos(&loaded).len(), 1);
-        assert_eq!(serde_json::to_value(&catalog).unwrap()[&id]["kind"], "requirement");
+        assert_eq!(
+            serde_json::to_value(&catalog).unwrap()[&id]["kind"],
+            "requirement"
+        );
         assert_eq!(
             load(dir.path(), Some(Stored::Current(&"0".repeat(64))))
                 .unwrap_err()
@@ -745,7 +811,11 @@ mod tests {
         let digest = crate::portable::bytes_hash(&bytes);
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("motion-tests")).unwrap();
-        std::fs::write(dir.path().join(format!("motion-tests/{digest}.json")), &bytes).unwrap();
+        std::fs::write(
+            dir.path().join(format!("motion-tests/{digest}.json")),
+            &bytes,
+        )
+        .unwrap();
         let loaded = load(dir.path(), Some(Stored::Legacy(&digest))).unwrap();
         assert_eq!(loaded.keys().collect::<Vec<_>>(), [&id]);
     }

@@ -284,10 +284,12 @@ impl Ctx<'_> {
 
     fn feature(&self, f: &FeatureRef) -> String {
         match f {
-            FeatureRef::Explicit { part, name } | FeatureRef::History { part, name, .. } => {
+            FeatureRef::Explicit { part, name, .. } | FeatureRef::History { part, name, .. } => {
                 format!("{name} of {}", self.part(part))
             }
-            FeatureRef::Geometric { part, entity, hash } => format!(
+            FeatureRef::Geometric {
+                part, entity, hash, ..
+            } => format!(
                 "{entity:?} {} of {}",
                 &hash[..hash.len().min(8)],
                 self.part(part)

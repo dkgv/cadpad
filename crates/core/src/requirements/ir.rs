@@ -172,13 +172,24 @@ pub enum EntityKind {
 
 /// A feature (face/edge, or a set of them) of a published part:
 /// `@cabinet/door#hinge_hole`. Resolution order on each build: explicit name,
-/// then history name, then exact geometric reference. Each resolves exactly or
-/// fails; there is no closest match.
+/// then history name, then exact geometric reference, falling back to
+/// persistent geometric identity matching (`identity`) when a hash or name
+/// lookup fails. Each resolves uniquely or fails; there is no closest match.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FeatureRef {
     /// Published by the source: `show(..., features={"hinge_hole": ...})`.
-    Explicit { part: PartRef, name: String },
+    Explicit {
+        part: PartRef,
+        name: String,
+        /// Persistent geometric identity captured for fallback when the
+        /// explicit name is renamed or removed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity: Option<crate::placements::identity::EntityIdentity>,
+        /// Current feature/face id resolved by the matcher when fallback ran.
+        #[serde(skip)]
+        resolved: Option<String>,
+    },
     /// History name: the operation that created the entity, e.g.
     /// `make_door/hole#1/wall`.
     History {
@@ -189,14 +200,70 @@ pub enum FeatureRef {
         /// Positional names are diagnostic evidence only, never stable refs.
         #[serde(default)]
         positional: bool,
+        /// Persistent geometric identity captured for fallback when history
+        /// lookup fails after a model change.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity: Option<crate::placements::identity::EntityIdentity>,
+        /// Current feature/face id resolved by the matcher when fallback ran.
+        #[serde(skip)]
+        resolved: Option<String>,
     },
-    /// Exact geometric reference for imported geometry: SHA-256 of the
-    /// entity's geometry. Never matched approximately.
+    /// Geometric reference for imported or unnamed geometry: SHA-256 of the
+    /// entity's geometry, paired with a persistent [`EntityIdentity`] so the
+    /// reference survives model edits.
     Geometric {
         part: PartRef,
         entity: EntityKind,
         hash: String,
+        /// Persistent geometric identity of the referenced face, edge, or axis.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity: Option<crate::placements::identity::EntityIdentity>,
+        /// Current feature/face id resolved by the matcher.
+        #[serde(skip)]
+        resolved: Option<String>,
     },
+}
+
+impl FeatureRef {
+    pub fn part(&self) -> &PartRef {
+        match self {
+            FeatureRef::Explicit { part, .. }
+            | FeatureRef::History { part, .. }
+            | FeatureRef::Geometric { part, .. } => part,
+        }
+    }
+
+    pub fn identity(&self) -> Option<&crate::placements::identity::EntityIdentity> {
+        match self {
+            FeatureRef::Explicit { identity, .. }
+            | FeatureRef::History { identity, .. }
+            | FeatureRef::Geometric { identity, .. } => identity.as_ref(),
+        }
+    }
+
+    pub fn identity_mut(&mut self) -> &mut Option<crate::placements::identity::EntityIdentity> {
+        match self {
+            FeatureRef::Explicit { identity, .. }
+            | FeatureRef::History { identity, .. }
+            | FeatureRef::Geometric { identity, .. } => identity,
+        }
+    }
+
+    pub fn resolved(&self) -> Option<&str> {
+        match self {
+            FeatureRef::Explicit { resolved, .. }
+            | FeatureRef::History { resolved, .. }
+            | FeatureRef::Geometric { resolved, .. } => resolved.as_deref(),
+        }
+    }
+
+    pub fn set_resolved(&mut self, value: Option<String>) {
+        match self {
+            FeatureRef::Explicit { resolved, .. }
+            | FeatureRef::History { resolved, .. }
+            | FeatureRef::Geometric { resolved, .. } => *resolved = value,
+        }
+    }
 }
 
 /// Axis or direction of a rigid state space.
@@ -706,9 +773,7 @@ impl Token {
 /// more than that they touch. It narrows the candidate placements the
 /// engine proposes to the ones that fit the words; the engine still finds
 /// them and the user still chooses between several.
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema,
-)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PlacementIntent {
     /// Every placement the engine finds (the default).
@@ -731,12 +796,50 @@ impl PlacementIntent {
 /// pointed at ("this face sits on that one", a face selected in the
 /// viewer). `face` is a face id from `describe_model_faces` or
 /// `find_model_face` (`plane_3`, `cylinder_0`), valid for the file's
-/// current content.
+/// current content when it was picked.
+///
+/// A face id only names a face of one version of the file, so the reference
+/// also keeps the face's [`FaceIdentity`] (captured by the compiler on first
+/// compile and saved with the draft). Every compile finds the face again by
+/// that identity: the id used downstream is the one it has now (`resolved`),
+/// or the compile fails naming the face (`E_FACE_UNIDENTIFIED`). `face` and
+/// `identity` are what the user approved and never change with the model.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FaceRef {
     pub model: ModelRef,
     pub face: String,
+    /// What the face is, captured by the compiler; absent on an agent's
+    /// first draft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<crate::placements::identity::FaceIdentity>,
+    /// The face id in the file's current geometry, set by the compiler after
+    /// re-identifying `identity`. Never stored, never hashed.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub resolved: Option<String>,
+}
+
+impl FaceRef {
+    pub fn new(model: ModelRef, face: impl Into<String>) -> Self {
+        Self {
+            model,
+            face: face.into(),
+            identity: None,
+            resolved: None,
+        }
+    }
+
+    /// The face id to use against the current geometry.
+    pub fn id(&self) -> &str {
+        self.resolved.as_deref().unwrap_or(&self.face)
+    }
+
+    /// This face as a plain reference to the current geometry (the id is the
+    /// current one, nothing else is carried): what placement is asked for.
+    pub fn current(&self) -> FaceRef {
+        FaceRef::new(self.model.clone(), self.id())
+    }
 }
 
 /// One checkable statement: a library rule or primitive applied to arguments.

@@ -364,7 +364,12 @@ async fn draft_preview_shows_planned_states_before_approval() {
     assert!(!shown.replay.view.as_ref().unwrap().temporary);
     assert_eq!(shown.replay.moves[0]["op"], "rotate");
     // The five moving parts, each against the base.
-    assert_eq!(shown.pair[0].len() + shown.pair[1].len(), 6, "{:?}", shown.pair);
+    assert_eq!(
+        shown.pair[0].len() + shown.pair[1].len(),
+        6,
+        "{:?}",
+        shown.pair
+    );
     // Nothing ran and nothing was approved.
     let listed = entry(&p.list().await, &id);
     assert_eq!(listed["approval"], "draft");
@@ -404,7 +409,10 @@ async fn draft_preview_rebuilds_a_parameter_state() {
     assert!(view.temporary);
     let model = p.core.get_project(&view.workspace).await.unwrap();
     assert_eq!(model["model"]["parameters"]["door_angle"]["value"], 110.0);
-    p.core.close_requirement_replay(&view.workspace).await.unwrap();
+    p.core
+        .close_requirement_replay(&view.workspace)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1645,7 +1653,10 @@ async fn an_stl_nut_is_placed_in_the_pocket_of_a_code_model() {
     let id = p.approve(&ir).await;
     let result = p.run(&id).await;
     assert_eq!(result["status"], "met", "{result}");
-    assert_eq!(result["body"]["primitives"][0]["primitive"], "placed_overlap");
+    assert_eq!(
+        result["body"]["primitives"][0]["primitive"],
+        "placed_overlap"
+    );
     let reason = result["body"]["primitives"][0]["worst"]["reason"].to_string();
     assert!(reason.contains("held with play"), "{reason}");
 
@@ -1655,7 +1666,9 @@ async fn an_stl_nut_is_placed_in_the_pocket_of_a_code_model() {
     let narrow = p.run(&id).await;
     assert_eq!(narrow["status"], "needs_review", "{narrow}");
     assert!(
-        narrow["reasons"].to_string().contains("overlaps its partners"),
+        narrow["reasons"]
+            .to_string()
+            .contains("overlaps its partners"),
         "{}",
         narrow["reasons"]
     );

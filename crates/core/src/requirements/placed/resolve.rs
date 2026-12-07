@@ -6,13 +6,13 @@
 //! References are ids. A reference to a model file that has exactly one
 //! placed instance means that instance, with no further concept shown; one
 //! with several must carry an instance id.
-use super::candidates::{FixedRef, PlacementAsk, mover_between, suggest_between};
+use super::candidates::{FixedRef, PlacementAsk, mover_between};
 use super::world::PlacementWorld;
 use super::{is_placed_claim, side_args, sides_of};
 use crate::placements::signature::{PartFrame, describe};
 use crate::placements::{Anchor, Placement, Status};
 use crate::requirements::diagnostics::{Diagnostic, DiagnosticCode, Fix, InstanceChoice, IrEdit};
-use crate::requirements::ir::{Arg, ModelRef, PartRef, Requirement, StateSpace};
+use crate::requirements::ir::{Arg, FaceRef, ModelRef, PartRef, Requirement, StateSpace};
 use crate::requirements::lifecycle::PlacementProblems;
 use crate::requirements::snapshot::WorkspaceSnapshot;
 use serde_json::json;
@@ -145,6 +145,36 @@ pub fn check_claim(req: &Requirement, claim: usize, snap: &WorkspaceSnapshot) ->
             ));
         }
     }
+    // A face that cannot be found again was reported by `identify_faces`:
+    // the claim is not checked against a different one.
+    if snap.placements.is_some()
+        && c.placement_faces
+            .iter()
+            .any(|f| f.identity.is_some() && f.resolved.is_none())
+    {
+        return out;
+    }
+    // Faces picked on these models that the engine could not identify: the
+    // placement cannot follow them, and must not quietly ignore them.
+    if c.placement_faces.is_empty() {
+        let unresolved: Vec<String> = crate::requirements::bind::parse_chips(&req.text)
+            .into_iter()
+            .filter(|chip| chip.face.is_none() && (chip.model == a.model || chip.model == b.model))
+            .filter_map(|chip| chip.face_letter.map(|l| (l, chip.model)))
+            .map(|(letter, model)| format!("{letter} (on {})", super::display_name(&super::placement_key(&model))))
+            .collect();
+        if !unresolved.is_empty() {
+            out.push(Diagnostic::new(
+                DiagnosticCode::ENeedsPlacement,
+                &at,
+                format!(
+                    "the faces picked on the canvas, {}, were not identified by the engine (the face lookup failed when the request was sent), so they cannot decide where the parts go and the claim is not checked without them. Pick the faces again; if the model's tab says it must be rebuilt, rebuild it first",
+                    unresolved.join(", ")
+                ),
+            ));
+            return out;
+        }
+    }
     let Some(world) = snap.placements.as_deref() else {
         out.push(Diagnostic::new(
             DiagnosticCode::ENeedsPlacement,
@@ -184,6 +214,53 @@ pub fn check_claim(req: &Requirement, claim: usize, snap: &WorkspaceSnapshot) ->
                     "{} ({}) and {} ({}) are placed in separate assemblies; they have to be placed together",
                     x.instance, x.part.last_path, y.instance, y.part.last_path
                 )));
+            }
+            if out.is_empty()
+                && !c.placement_faces.is_empty()
+                && let Some(why) = super::faces::placement_misses_faces(
+                    world,
+                    [x, y],
+                    &c.placement_faces
+                        .iter()
+                        .map(FaceRef::current)
+                        .collect::<Vec<_>>(),
+                )
+            {
+                // Offer one-step replacement when one side has no dependents
+                // (prefer replacing a mated instance over the ground one).
+                let replaceable = match (
+                    matches!(x.anchor, Anchor::Ground),
+                    matches!(y.anchor, Anchor::Ground),
+                ) {
+                    (true, false) if world.dependents_of(&y.instance).is_empty() => {
+                        Some((&b.model, x.instance.clone(), y.instance.clone()))
+                    }
+                    (false, true) if world.dependents_of(&x.instance).is_empty() => {
+                        Some((&a.model, y.instance.clone(), x.instance.clone()))
+                    }
+                    _ if world.dependents_of(&y.instance).is_empty() => {
+                        Some((&b.model, x.instance.clone(), y.instance.clone()))
+                    }
+                    _ if world.dependents_of(&x.instance).is_empty() => {
+                        Some((&a.model, y.instance.clone(), x.instance.clone()))
+                    }
+                    _ => None,
+                };
+                if let Some((moving_model, fixed_inst, replace_inst)) = replaceable {
+                    out.push(candidates_diag_replacing(
+                        world,
+                        &at,
+                        &PlacementAsk::of_claim(c),
+                        moving_model,
+                        FixedRef::Instance {
+                            instance: fixed_inst,
+                        },
+                        Some(replace_inst),
+                        Some(why),
+                    ));
+                } else {
+                    out.push(needs(why));
+                }
             }
         }
         (Resolved::Instance(x), Resolved::Unplaced) => {
@@ -250,6 +327,18 @@ fn candidates_diag(
     moving: &ModelRef,
     fixed: FixedRef,
 ) -> Diagnostic {
+    candidates_diag_replacing(world, at, ask, moving, fixed, None, None)
+}
+
+fn candidates_diag_replacing(
+    world: &PlacementWorld,
+    at: &str,
+    ask: &PlacementAsk,
+    moving: &ModelRef,
+    fixed: FixedRef,
+    replace: Option<String>,
+    reason_prefix: Option<String>,
+) -> Diagnostic {
     let fixed_text = match &fixed {
         FixedRef::Model { model } => model.entry.clone(),
         FixedRef::Instance { instance } => world.find(instance).map_or(instance.clone(), |p| {
@@ -263,31 +352,57 @@ fn candidates_diag(
             |p| super::display_name(&p.part.last_path),
         ),
     };
-    match suggest_between(world, moving, &fixed, ask) {
+    match super::candidates::suggest_between_replacing(
+        world,
+        moving,
+        &fixed,
+        ask,
+        replace.as_deref(),
+    ) {
         Err(e) => Diagnostic::new(
             DiagnosticCode::ENeedsPlacement,
             at,
-            format!(
-                "{} and {fixed_text} are not placed together, and no placement could be computed: {e}",
-                moving.entry
-            ),
+            match reason_prefix {
+                Some(why) => format!("{why} (and no replacement placement could be computed: {e})"),
+                None => format!(
+                    "{} and {fixed_text} are not placed together, and no placement could be computed: {e}",
+                    moving.entry
+                ),
+            },
         ),
         Ok(s) => {
             let o = &s.outcome;
-            let message = format!(
-                "{} and {fixed_text} are not placed together. The engine found {} candidate placement(s), {} valid{}. Placement is the user's decision: only a single valid candidate may be placed without asking.",
-                moving.entry,
-                o.candidates.len(),
-                o.valid,
-                if o.equivalents_collapsed > 0 {
-                    format!(" ({} equivalent ones collapsed)", o.equivalents_collapsed)
-                } else {
-                    String::new()
-                },
-            );
+            let message = match reason_prefix {
+                Some(why) => format!(
+                    "{why} The engine found {} replacement candidate(s), {} valid{}.",
+                    o.candidates.len(),
+                    o.valid,
+                    if o.equivalents_collapsed > 0 {
+                        format!(" ({} equivalent ones collapsed)", o.equivalents_collapsed)
+                    } else {
+                        String::new()
+                    },
+                ),
+                None => format!(
+                    "{} and {fixed_text} are not placed together. The engine found {} candidate placement(s), {} valid{}. Placement is the user's decision: only a single valid candidate may be placed without asking.",
+                    moving.entry,
+                    o.candidates.len(),
+                    o.valid,
+                    if o.equivalents_collapsed > 0 {
+                        format!(" ({} equivalent ones collapsed)", o.equivalents_collapsed)
+                    } else {
+                        String::new()
+                    },
+                ),
+            };
+            let question = if replace.is_some() {
+                format!("Replace placement of {} on {fixed_text}?", moving.entry)
+            } else {
+                format!("How does {} sit on {fixed_text}?", moving.entry)
+            };
             Diagnostic::new(DiagnosticCode::ENeedsPlacement, at, message).with_fix(
                 Fix::ChoosePlacement {
-                    question: format!("How does {} sit on {fixed_text}?", moving.entry),
+                    question,
                     moving: moving.clone(),
                     fixed: o.fixed.clone(),
                     candidates: o.candidates.clone(),
@@ -297,6 +412,7 @@ fn candidates_diag(
                     auto_place: o.auto_place.clone(),
                     moving_name: super::display_name(&super::placement_key(moving)),
                     fixed_name,
+                    replace,
                 },
             )
         }

@@ -19,6 +19,8 @@
 //!   the meshes with `crate::mates::measure`.
 //! * [`commands`]: `list_placements`, `suggest_placements`, `place_model`,
 //!   `remove_placement`.
+//! * [`identify`]: faces a requirement keeps by identity, captured on first
+//!   compile and found again on every compile.
 //! * [`fixes`]: applying the user's choice of a placed copy to the saved
 //!   draft, and the placement choices of a requirement without a stored fix.
 //! * [`sync`]: bookkeeping after files change (`placements_changed`).
@@ -27,6 +29,7 @@ pub mod commands;
 pub mod eval;
 pub mod faces;
 pub mod fixes;
+pub mod identify;
 pub mod intent;
 pub mod motion;
 pub mod replay;
@@ -162,10 +165,7 @@ fn take_chip_faces(req: &mut Requirement) {
         let mut faces: Vec<FaceRef> = Vec::new();
         let mut span: Option<[usize; 2]> = claim.span;
         for chip in chips.iter().filter(|c| c.model == a || c.model == b) {
-            let face = FaceRef {
-                model: chip.model.clone(),
-                face: chip.face.clone().unwrap_or_default(),
-            };
+            let face = FaceRef::new(chip.model.clone(), chip.face.clone().unwrap_or_default());
             if !faces.contains(&face) {
                 faces.push(face);
             }
@@ -257,14 +257,8 @@ mod chip_face_tests {
         assert_eq!(
             claim.placement_faces,
             vec![
-                FaceRef {
-                    model: model("frame.py", "slab"),
-                    face: "plane_3".into()
-                },
-                FaceRef {
-                    model: model("frame.py", "slab"),
-                    face: "plane_7".into()
-                },
+                FaceRef::new(model("frame.py", "slab"), "plane_3"),
+                FaceRef::new(model("frame.py", "slab"), "plane_7"),
             ]
         );
         // From the claim's own start to the end of the last chip it took.
