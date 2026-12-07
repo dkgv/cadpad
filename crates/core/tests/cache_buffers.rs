@@ -292,7 +292,9 @@ def controlled_mesh(self, *args, **kwargs):
         else:
             raise RuntimeError('Expected a zero component in box normals')
         result['buffers']['normals'] = self.artifact(bytes(data), '.bin')
-        (cache / 'remesh-entered').write_text(result['buffers']['normals']['handle'])
+        tmp = cache / 'remesh-entered.tmp'
+        tmp.write_text(result['buffers']['normals']['handle'])
+        tmp.replace(cache / 'remesh-entered')
         deadline = time.monotonic() + 30
         while not (cache / 'release-remesh').exists():
             if time.monotonic() > deadline:

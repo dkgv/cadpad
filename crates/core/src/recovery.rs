@@ -18,6 +18,7 @@ pub(crate) fn contract(model: &Value) -> Value {
         for part in parts {
             if let Some(part) = part.as_object_mut() {
                 part.remove("mesh");
+                part.remove("revision");
             }
         }
     }
@@ -121,6 +122,16 @@ fn verify(expected: &Value, actual: &Value) -> Result<()> {
         return Ok(());
     }
     align_derived_rows(&expected, &mut actual, "constants", "values");
+    if let (Some(before), Some(after)) = (
+        expected["annotations"].as_array(),
+        actual["annotations"].as_array_mut(),
+    ) {
+        for (before, after) in before.iter().zip(after) {
+            for field in ["start", "end", "center", "vertex", "value"] {
+                align_derived_field(before, after, field);
+            }
+        }
+    }
     if let (Some(before), Some(after)) =
         (expected["parts"].as_array(), actual["parts"].as_array_mut())
     {
@@ -286,6 +297,14 @@ impl Core {
             Ok(share) => share,
             Err(error) => {
                 let _ = worker.stop().await;
+                if matches!(
+                    error.code(),
+                    "RECOVERY_GEOMETRY_CHANGED" | "RECOVERY_VERIFICATION_REQUIRED"
+                ) && let Ok(mut workspaces) = self.workspace(workspace).await
+                    && let Some(ws) = workspaces.get_mut(workspace)
+                {
+                    ws.recovery_drifted.insert(revision.to_owned());
+                }
                 return Err(error);
             }
         };
@@ -657,6 +676,58 @@ mod cancellation_tests {
                 .worker
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(current, &worker))
+        );
+    }
+
+    #[test]
+    fn verify_tolerates_annotation_ulp_drift_and_legacy_part_revision() {
+        let sha = "a".repeat(64);
+        let stored = json!({
+            "revision": "rev-1",
+            "parts": [{
+                "instance_id": "model",
+                "revision": "rev-1",
+                "geometry_fingerprint": { "format": FORMAT, "sha256": sha },
+                "mesh": { "format": "old" }
+            }],
+            "annotations": [{
+                "id": "automatic:1",
+                "start": [20.75, 104.5, 12.127644401727895_f64],
+                "end": [29.25, 104.5, 12.127644401727895_f64],
+                "value": 8.5
+            }]
+        });
+        let rebuilt = json!({
+            "revision": "rev-1",
+            "parts": [{
+                "instance_id": "model",
+                "geometry_fingerprint": { "format": FORMAT, "sha256": sha }
+            }],
+            "annotations": [{
+                "id": "automatic:1",
+                "start": [20.75, 104.5, 12.127644401727897_f64],
+                "end": [29.25, 104.5, 12.127644401727897_f64],
+                "value": 8.5
+            }]
+        });
+        assert!(verify(&stored, &rebuilt).is_ok());
+
+        let drifted = json!({
+            "revision": "rev-1",
+            "parts": [{
+                "instance_id": "model",
+                "geometry_fingerprint": { "format": FORMAT, "sha256": sha }
+            }],
+            "annotations": [{
+                "id": "automatic:1",
+                "start": [20.75, 104.5, 13.0_f64],
+                "end": [29.25, 104.5, 12.127644401727897_f64],
+                "value": 8.5
+            }]
+        });
+        assert_eq!(
+            verify(&stored, &drifted).unwrap_err().code(),
+            "RECOVERY_GEOMETRY_CHANGED"
         );
     }
 }

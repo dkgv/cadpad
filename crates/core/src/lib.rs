@@ -9,6 +9,7 @@ pub mod collision;
 pub mod constraints;
 mod construction;
 mod containment;
+mod display_probe;
 mod display_reuse;
 pub mod dynamics;
 pub mod events;
@@ -32,8 +33,8 @@ pub mod project_result;
 pub mod projects;
 pub mod recovery;
 pub mod requirements;
-pub mod run_queue;
 pub mod revert;
+pub mod run_queue;
 pub mod runtime;
 mod snapshots;
 mod source_files;
@@ -144,6 +145,8 @@ pub struct Draft {
     pub python_origin: Option<origins::Origin>,
     #[serde(default)]
     pub restore_revision: Option<String>,
+    #[serde(default)]
+    pub fresh_build: bool,
 }
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -167,11 +170,13 @@ pub struct Job {
     pub kind: JobKind,
     pub id: String,
     pub draft_id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_id: Option<String>,
     pub actor: String,
     pub state: JobState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resulting_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
     pub diagnostics: Value,
     #[serde(default)]
     pub created_at: u64,
@@ -203,7 +208,11 @@ struct StoredWorkspace {
     #[serde(default)]
     recording_imports: BTreeMap<String, portable_recordings::Import>,
     /// Project requirement catalog (see `requirements::catalog`).
-    #[serde(default, alias = "motion_tests", deserialize_with = "requirements::catalog::deserialize")]
+    #[serde(
+        default,
+        alias = "motion_tests",
+        deserialize_with = "requirements::catalog::deserialize"
+    )]
     requirements: requirements::catalog::Catalog,
     #[serde(default)]
     geometry_cache: Value,
@@ -243,6 +252,7 @@ struct Workspace {
     worker: Option<Arc<Mutex<Worker>>>,
     worker_last_used: u64,
     cancellation: HashMap<String, watch::Sender<bool>>,
+    recovery_drifted: std::collections::HashSet<String>,
 }
 /// App-data ownership includes entered cache work after the final Core drops.
 /// Explicit unlock is necessary because forked children can briefly retain a
@@ -428,9 +438,7 @@ impl Core {
             attachments: Arc::default(),
             requirement_status_refreshes: Arc::default(),
             requirement_draft_refreshes: Arc::default(),
-            requirement_runs: Arc::new(run_queue::Runs::new(
-                run_queue::Kind::REQUIREMENT,
-            )),
+            requirement_runs: Arc::new(run_queue::Runs::new(run_queue::Kind::REQUIREMENT)),
             actor_tokens: Arc::new(std::sync::Mutex::new(HashMap::new())),
             _process_lock: process_lock,
             views: views::ViewService::default(),
@@ -528,6 +536,7 @@ impl Core {
                 worker: None,
                 worker_last_used: 0,
                 cancellation: HashMap::new(),
+                recovery_drifted: std::collections::HashSet::new(),
             },
         );
         Ok(workspace_id)
@@ -712,6 +721,7 @@ impl Core {
                 external_fingerprint: None,
                 python_origin: None,
                 restore_revision: None,
+                fresh_build: false,
             }
         };
         // Running builds own clones, so later edits never mutate running inputs.
@@ -735,6 +745,47 @@ impl Core {
     ) -> Result<Job> {
         self.queue_job(workspace_id, base, draft_id, actor, JobKind::Build, true)
             .await
+    }
+    /// Force a fresh native rebuild of the current revision's inputs, bypassing
+    /// skip-source authoritative reuse so recovery drift can be accepted.
+    pub async fn rebuild(&self, workspace_id: &str, base: &str, actor: &str) -> Result<Job> {
+        let _memory = self.pin_workspace(workspace_id).await?;
+        let draft = {
+            let mut workspaces = self.workspace(workspace_id).await?;
+            self.ensure_actor_active(actor)?;
+            let ws = workspaces
+                .get_mut(workspace_id)
+                .ok_or_else(|| Error::domain("APP_UNAVAILABLE", "Unknown workspace"))?;
+            if ws.stored.current != base {
+                return Err(Error::domain(
+                    "REVISION_CONFLICT",
+                    "Expected base is no longer current",
+                ));
+            }
+            let inputs = ws.stored.current_revision().inputs.clone();
+            let draft = Draft {
+                id: id(),
+                base_revision: base.into(),
+                source_hashes: inputs
+                    .files
+                    .iter()
+                    .map(|(p, s)| (p.clone(), hash(s)))
+                    .collect(),
+                inputs,
+                actor: actor.into(),
+                external_fingerprint: None,
+                python_origin: None,
+                restore_revision: None,
+                fresh_build: true,
+            };
+            portable::validate_inputs(&draft.inputs)?;
+            let mut next = ws.stored.clone();
+            next.drafts.insert(draft.id.clone(), draft.clone());
+            self.persist(&next).await?;
+            ws.stored = next;
+            draft
+        };
+        self.build(workspace_id, base, &draft.id, actor).await
     }
     pub(crate) async fn queue_job(
         &self,
@@ -957,28 +1008,30 @@ impl Core {
                 let motion = motion::State::new(&draft.inputs, &model)?;
                 return Ok((None, json!({"data":model}), motion, Vec::new()));
             }
-            if let Some(reused) = self
-                .try_authoritative_rebuild(
-                    workspace_id,
-                    &draft.base_revision,
-                    &revision_id,
-                    &draft,
-                    cancel.clone(),
-                )
-                .await?
+            if !draft.fresh_build
+                && let Some(reused) = self
+                    .try_authoritative_rebuild(
+                        workspace_id,
+                        &draft.base_revision,
+                        &revision_id,
+                        &draft,
+                        cancel.clone(),
+                    )
+                    .await?
             {
                 recording_publication = Some(self.blob_publication.read().await);
                 return Ok((None, reused.result, reused.motion, reused.rebound));
             }
-            if let Some(reused) = self
-                .try_annotation_only_rebuild(
-                    workspace_id,
-                    &draft.base_revision,
-                    &revision_id,
-                    &draft,
-                    cancel.clone(),
-                )
-                .await?
+            if !draft.fresh_build
+                && let Some(reused) = self
+                    .try_annotation_only_rebuild(
+                        workspace_id,
+                        &draft.base_revision,
+                        &revision_id,
+                        &draft,
+                        cancel.clone(),
+                    )
+                    .await?
             {
                 recording_publication = Some(self.blob_publication.read().await);
                 return Ok((None, reused.result, reused.motion, reused.rebound));
@@ -1108,6 +1161,9 @@ impl Core {
         let mut next = ws.stored.clone();
         let mut candidate = None;
         let mut candidate_motion = None;
+        // What this build was asked to produce, to tell a build overtaken by
+        // another build of the same inputs from a real conflict.
+        let draft_digest = portable::fingerprint(&draft.inputs).ok();
         // P2.23: the before/after geometry guard for the committed model, so a
         // client can tell a naming/metadata edit from a normal code change
         // (`requirements::auto_edits::classify_edit`).
@@ -1231,6 +1287,24 @@ impl Core {
                     "logs_truncated":result["logs_truncated"],
                     "auto_edit":auto_edit});
             }
+            // Another build of the same inputs committed first (two builds of
+            // one model started together, as on a reload): the model it asked
+            // for is the current revision, so it succeeded, with that one.
+            // Anyone waiting on this job reads the current model.
+            Err(error)
+                if error.code() == "REVISION_CONFLICT"
+                    && draft_digest.as_ref().is_some_and(|digest| {
+                        next.revisions
+                            .header(&next.current)
+                            .is_some_and(|current| &current.input_fingerprint == digest)
+                    }) =>
+            {
+                job.state = JobState::Succeeded;
+                job.resulting_revision = Some(next.current.clone());
+                job.diagnostics = json!({
+                    "superseded": "Another build of the same model finished first; this is its revision",
+                });
+            }
             Err(error) => {
                 job.state = if error.code() == "CANCELLED" {
                     JobState::Cancelled
@@ -1288,6 +1362,27 @@ impl Core {
             .and_then(|ws| ws.stored.jobs.get(job_id))
             .cloned()
             .ok_or_else(|| Error::domain("INVALID_REQUEST", "Unknown workspace/job"))
+    }
+    pub async fn wait_job(
+        &self,
+        workspace_id: &str,
+        job_id: &str,
+        wait: std::time::Duration,
+        actor: &str,
+    ) -> Result<Job> {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            self.ensure_actor_active(actor)?;
+            let job = self.get_job(workspace_id, job_id).await?;
+            if !matches!(job.state, JobState::Queued | JobState::Running) {
+                return Ok(job);
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Ok(job);
+            }
+            tokio::time::sleep((deadline - now).min(std::time::Duration::from_millis(50))).await;
+        }
     }
     pub async fn cancel_job(&self, workspace_id: &str, job_id: &str) -> Result<Job> {
         let workspaces = self.workspaces.lock().await;
@@ -1501,6 +1596,7 @@ impl Core {
                 external_fingerprint: None,
                 python_origin: None,
                 restore_revision: None,
+                fresh_build: false,
             };
             let mut next = ws.stored.clone();
             next.drafts.insert(draft.id.clone(), draft.clone());
@@ -1599,6 +1695,7 @@ impl Core {
                 external_fingerprint: None,
                 python_origin: None,
                 restore_revision: Some(restore_revision),
+                fresh_build: false,
             };
             let mut next = ws.stored.clone();
             next.drafts.insert(draft.id.clone(), draft.clone());

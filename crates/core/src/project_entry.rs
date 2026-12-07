@@ -1273,6 +1273,7 @@ impl Core {
                     worker: None,
                     worker_last_used: 0,
                     cancellation: std::collections::HashMap::new(),
+                    recovery_drifted: std::collections::HashSet::new(),
                 },
             );
             completed

@@ -235,7 +235,9 @@ impl Core {
         model["annotations"] = annotations;
         if let Some(parts) = model["parts"].as_array_mut() {
             for part in parts {
-                if let Some(object) = part.as_object_mut() {
+                if let Some(object) = part.as_object_mut()
+                    && object.contains_key("revision")
+                {
                     object.insert("revision".into(), json!(revision));
                 }
             }
@@ -402,6 +404,7 @@ impl Core {
                 .headers()
                 .find(|(id, prior)| {
                     prior.input_fingerprint == digest
+                        && !ws.recovery_drifted.contains(*id)
                         && !prior.protected
                         && prior.part_count > 0
                         && !prior.mesh_handles.is_empty()
@@ -434,7 +437,9 @@ impl Core {
         // the candidate so later recovery compares equal contracts.
         if let Some(parts) = model["parts"].as_array_mut() {
             for part in parts {
-                if let Some(object) = part.as_object_mut() {
+                if let Some(object) = part.as_object_mut()
+                    && object.contains_key("revision")
+                {
                     object.insert("revision".into(), json!(revision));
                 }
             }

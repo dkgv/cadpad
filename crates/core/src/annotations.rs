@@ -742,6 +742,7 @@ impl Core {
                 external_fingerprint: None,
                 python_origin: None,
                 restore_revision: None,
+                fresh_build: false,
             };
             let mut next = ws.stored.clone();
             next.drafts.insert(draft.id.clone(), draft.clone());

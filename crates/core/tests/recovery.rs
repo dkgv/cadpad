@@ -423,6 +423,52 @@ async fn old_display_format_with_valid_checksums_requires_verified_same_revision
     assert_eq!(std::fs::read_to_string(marker).unwrap(), "2");
 }
 
+#[tokio::test]
+async fn rebuild_after_recovery_geometry_changed_unblocks_stl_export_with_intact_mesh_cache() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("app");
+    let flag = temp.path().join("changed");
+    let code = format!(
+        "from pathlib import Path\nimport cadquery as cq\nx=10 if Path({}).exists() else -10\nshow(cq.Workplane().box(50,30,6).faces('>Z').workplane().pushPoints([(x,0)]).hole(4),name='part')",
+        quoted(&flag)
+    );
+    let core = Core::open(root.clone(), config()).await.unwrap();
+    let (ws, rev) = model(&core, code).await;
+    let before = core.get_project(&ws).await.unwrap();
+    drop(core);
+
+    std::fs::write(flag, b"changed").unwrap();
+    let core = Core::open(root, config()).await.unwrap();
+    let failed = core
+        .query(&ws, &rev, "export", json!({"format": "STL", "pose_version": 0}))
+        .await
+        .unwrap_err();
+    assert_eq!(failed.code(), "RECOVERY_GEOMETRY_CHANGED");
+
+    // Mesh cache files remain intact on disk; explicit rebuild must still run
+    // the worker fresh instead of cloning the drifted revision.
+    let job = core.rebuild(&ws, &rev, "user").await.unwrap();
+    let next = loop {
+        let current = core.get_job(&ws, &job.id).await.unwrap();
+        if !matches!(current.state, JobState::Queued | JobState::Running) {
+            assert_eq!(current.state, JobState::Succeeded, "{:?}", current.diagnostics);
+            break current.resulting_revision.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let after = core.get_project(&ws).await.unwrap();
+    assert_ne!(next, rev);
+    assert_ne!(
+        after["model"]["parts"][0]["geometry_fingerprint"],
+        before["model"]["parts"][0]["geometry_fingerprint"]
+    );
+    let exported = core
+        .query(&ws, &next, "export", json!({"format": "STL", "pose_version": 0}))
+        .await
+        .unwrap();
+    assert!(exported["handle"].as_str().unwrap().ends_with(".stl"));
+}
+
 /// Reads a workspace journal with every revision model inlined. Models live in
 /// the workspace source store; inline bodies remain a valid journal format, so
 /// a test may edit and write the result back.

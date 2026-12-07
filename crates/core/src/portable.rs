@@ -202,6 +202,33 @@ pub fn file_hash(path: &Path) -> Result<String> {
     std::io::copy(&mut file, &mut hasher)?;
     Ok(format!("{:x}", hasher.finalize()))
 }
+/// [`file_hash`], remembered per path while the file's metadata identity is
+/// unchanged. Placement lookups fingerprint every model file in the project on
+/// each read; without this a large project re-hashes gigabytes every time.
+pub fn file_hash_cached(path: &Path) -> Result<String> {
+    use std::sync::{LazyLock, Mutex};
+    static HASHES: LazyLock<Mutex<std::collections::HashMap<PathBuf, (String, String)>>> =
+        LazyLock::new(Default::default);
+    let mut file = open_regular_project_file(path)?;
+    let identity = crate::artifacts::content_id(&file.metadata()?);
+    if let Some((known, hash)) = HASHES.lock().unwrap().get(path)
+        && *known == identity
+    {
+        return Ok(hash.clone());
+    }
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher)?;
+    let hash = format!("{:x}", hasher.finalize());
+    // Written to while being read: do not remember a hash of mixed contents.
+    if crate::artifacts::content_id(&file.metadata()?) == identity {
+        let mut hashes = HASHES.lock().unwrap();
+        if hashes.len() >= 65_536 {
+            hashes.clear();
+        }
+        hashes.insert(path.to_path_buf(), (identity, hash.clone()));
+    }
+    Ok(hash)
+}
 pub fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     open_regular_project_file(path)?

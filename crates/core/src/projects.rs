@@ -49,6 +49,7 @@ impl Core {
             external_fingerprint: None,
             python_origin: None,
             restore_revision: None,
+            fresh_build: false,
         }
     }
     /// Opening stages source; execution is an explicit subsequent build command.
@@ -185,6 +186,7 @@ impl Core {
                 worker: None,
                 worker_last_used: 0,
                 cancellation: HashMap::new(),
+                recovery_drifted: std::collections::HashSet::new(),
             },
         );
         Ok(OpenedProject {

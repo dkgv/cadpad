@@ -9,6 +9,7 @@ use std::{
     io::BufReader,
     path::Path,
     sync::Arc,
+    time::SystemTime,
 };
 use tokio::sync::{Mutex, MutexGuard};
 
@@ -105,11 +106,14 @@ fn stub(stored: &StoredWorkspace) -> StoredWorkspace {
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Stamp {
     bytes: u64,
-    modified: std::time::SystemTime,
+    modified: SystemTime,
     #[cfg(unix)]
     device: u64,
     #[cfg(unix)]
     inode: u64,
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    changed: Option<(i64, i64)>,
 }
 impl Stamp {
     pub(crate) fn read(path: &Path) -> Result<Self> {
@@ -128,7 +132,46 @@ impl Stamp {
             device: metadata.dev(),
             #[cfg(unix)]
             inode: metadata.ino(),
+            #[cfg(target_os = "macos")]
+            changed: Some((metadata.ctime(), metadata.ctime_nsec())),
         })
+    }
+
+    pub(crate) fn matches_sidecar(&self, journal: &Self, _sidecar: &File) -> bool {
+        #[cfg(not(target_os = "macos"))]
+        {
+            self == journal
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if self.bytes != journal.bytes
+                || self.modified != journal.modified
+                || self.inode != journal.inode
+            {
+                return false;
+            }
+            // macOS can assign a different device number to the same volume
+            // after a reboot. Compare the journal's change time across mounts.
+            if let Some(changed) = self.changed {
+                return journal.changed == Some(changed);
+            }
+            if self.device == journal.device {
+                return true;
+            }
+            // Older sidecars have no change time. A journal copied onto a new
+            // volume or replaced since publication has a newer change time.
+            let Some(changed) = journal.changed else {
+                return false;
+            };
+            _sidecar
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .is_some_and(|time| {
+                    changed <= (time.as_secs() as i64, i64::from(time.subsec_nanos()))
+                })
+        }
     }
 }
 #[derive(Serialize, Deserialize)]
@@ -161,25 +204,26 @@ impl CatalogFile {
 pub(crate) fn read_catalog(path: &Path) -> Result<Workspace> {
     let stamp = Stamp::read(path)?;
     let directory = path.parent().unwrap();
-    let cached = File::open(directory.join("workspace.catalog.json"))
-        .ok()
-        .and_then(|file| serde_json::from_reader::<_, CatalogFile>(BufReader::new(file)).ok());
-    if let Some(mut cached) = cached {
-        if cached.version == 1 && cached.stamp == stamp && cached.stored.schema_version == 1 {
-            recover_jobs(&mut cached.stored.jobs);
-            return Ok(Workspace {
-                stored: cached.stored,
-                archived: Some(cached.catalog),
-                memory: Arc::new(()),
-                saved_pose: None,
-                motion: None,
-                recovery: Arc::new(Mutex::new(())),
-                display_epoch: Arc::new(crate::id()),
-                worker: None,
-                worker_last_used: 0,
-                cancellation: HashMap::new(),
-            });
-        }
+    if let Ok(file) = File::open(directory.join("workspace.catalog.json"))
+        && let Ok(mut cached) = serde_json::from_reader::<_, CatalogFile>(BufReader::new(&file))
+        && cached.version == 1
+        && cached.stamp.matches_sidecar(&stamp, &file)
+        && cached.stored.schema_version == 1
+    {
+        recover_jobs(&mut cached.stored.jobs);
+        return Ok(Workspace {
+            stored: cached.stored,
+            archived: Some(cached.catalog),
+            memory: Arc::new(()),
+            saved_pose: None,
+            motion: None,
+            recovery: Arc::new(Mutex::new(())),
+            display_epoch: Arc::new(crate::id()),
+            worker: None,
+            worker_last_used: 0,
+            cancellation: HashMap::new(),
+            recovery_drifted: std::collections::HashSet::new(),
+        });
     }
     let mut workspace = read_catalog_projection(path)?;
     if Stamp::read(path)? != stamp {
@@ -218,6 +262,7 @@ fn read_catalog_projection(path: &Path) -> Result<Workspace> {
         worker: None,
         worker_last_used: 0,
         cancellation: HashMap::new(),
+        recovery_drifted: std::collections::HashSet::new(),
     })
 }
 
@@ -331,6 +376,34 @@ impl Core {
 mod tests {
     use super::*;
     use crate::{Inputs, Revision, worker::WorkerConfig};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sidecar_stamp_survives_device_renumbering_and_checks_journal_changes() {
+        use std::{fs::FileTimes, time::Duration};
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("workspace.json");
+        std::fs::write(&path, b"journal").unwrap();
+        let journal = Stamp::read(&path).unwrap();
+        let sidecar = File::create(temp.path().join("workspace.index.json")).unwrap();
+        let mut saved = Stamp::read(&path).unwrap();
+        saved.device ^= 1;
+
+        assert!(saved.matches_sidecar(&journal, &sidecar));
+        saved.changed.as_mut().unwrap().0 -= 1;
+        assert!(!saved.matches_sidecar(&journal, &sidecar));
+
+        saved.changed = None;
+        sidecar
+            .set_times(FileTimes::new().set_modified(journal.modified + Duration::from_secs(1)))
+            .unwrap();
+        assert!(saved.matches_sidecar(&journal, &sidecar));
+        sidecar
+            .set_times(FileTimes::new().set_modified(journal.modified - Duration::from_secs(1)))
+            .unwrap();
+        assert!(!saved.matches_sidecar(&journal, &sidecar));
+    }
 
     async fn core(root: &Path) -> Core {
         Core::open(root.to_path_buf(), WorkerConfig::bundled("unused".into()))

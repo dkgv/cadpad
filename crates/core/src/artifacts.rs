@@ -59,7 +59,9 @@ fn handle_valid(handle: &str) -> bool {
         .or_else(|| handle.strip_suffix(".stl"))
         .is_some_and(|stem| stem.len() == 32 && stem.bytes().all(|b| b.is_ascii_hexdigit()))
 }
-fn content_id(metadata: &std::fs::Metadata) -> String {
+/// Identity of a file's current contents from its metadata (inode, size, times):
+/// it changes on any write, so equal identities mean unchanged bytes.
+pub(crate) fn content_id(metadata: &std::fs::Metadata) -> String {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -207,6 +209,24 @@ impl Core {
         }
         Ok(())
     }
+
+    pub(crate) async fn check_artifact_revision_exists(
+        &self,
+        workspace: &str,
+        revision: &str,
+    ) -> Result<()> {
+        let workspaces = self.workspaces.lock().await;
+        let ws = workspaces
+            .get(workspace)
+            .ok_or_else(|| Error::domain("APP_UNAVAILABLE", "Unknown workspace"))?;
+        if !ws.stored.revisions.contains_key(revision) {
+            return Err(Error::domain(
+                "STALE_ENTITY",
+                "Artifact revision does not exist in workspace",
+            ));
+        }
+        Ok(())
+    }
     /// Actor identity comes from the authenticated app transport, not a URI.
     pub async fn export_resource(
         &self,
@@ -273,6 +293,31 @@ impl Core {
         revision: &str,
         handle: &str,
     ) -> Result<Vec<u8>> {
+        self.read_artifact_checked(workspace, revision, handle, true)
+            .await
+    }
+
+    /// Like [`read_artifact`], but allows reading display buffers of any
+    /// retained revision of the workspace (not only the current one), so a
+    /// face picked on an older version can still be measured without calling
+    /// the worker.
+    pub(crate) async fn read_revision_artifact(
+        &self,
+        workspace: &str,
+        revision: &str,
+        handle: &str,
+    ) -> Result<Vec<u8>> {
+        self.read_artifact_checked(workspace, revision, handle, false)
+            .await
+    }
+
+    async fn read_artifact_checked(
+        &self,
+        workspace: &str,
+        revision: &str,
+        handle: &str,
+        require_current: bool,
+    ) -> Result<Vec<u8>> {
         if handle.is_empty()
             || handle.ends_with(".brep")
             || handle.len() > 68
@@ -283,7 +328,12 @@ impl Core {
         {
             return Err(invalid("Invalid artifact handle"));
         }
-        self.check_artifact_revision(workspace, revision).await?;
+        if require_current {
+            self.check_artifact_revision(workspace, revision).await?;
+        } else {
+            self.check_artifact_revision_exists(workspace, revision)
+                .await?;
+        }
         let root = self.root.clone();
         let names = [workspace.to_owned(), revision.to_owned(), handle.to_owned()];
         let data = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -311,7 +361,12 @@ impl Core {
         })
         .await
         .map_err(|_| invalid("Artifact read task failed"))??;
-        self.check_artifact_revision(workspace, revision).await?;
+        if require_current {
+            self.check_artifact_revision(workspace, revision).await?;
+        } else {
+            self.check_artifact_revision_exists(workspace, revision)
+                .await?;
+        }
         self.display_use.touch(workspace, revision);
         Ok(data)
     }

@@ -8,7 +8,7 @@ use crate::{Draft, Error, Inputs, Result, Revision, SourceFiles, StoredWorkspace
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io::{self, BufRead, BufReader, Read, Write},
     marker::PhantomData,
@@ -55,9 +55,16 @@ pub(crate) trait Snapshot:
     Clone + Serialize + DeserializeOwned + Send + Sync + 'static
 {
     fn snapshot_id(&self) -> &str;
-    fn summary(&self) -> Summary;
+    fn inputs(&self) -> &Inputs;
+    fn summarize(&self, summary: Summary) -> Summary;
+
+    fn summary(&self) -> Summary {
+        let inputs = self.inputs();
+        let fingerprint = portable::fingerprint(inputs).expect("serializable inputs");
+        self.summarize(input_summary(inputs, fingerprint))
+    }
 }
-fn input_summary(id: &str, actor: &str, inputs: &Inputs) -> Summary {
+fn input_summary(inputs: &Inputs, input_fingerprint: String) -> Summary {
     let source_hashes: SourceFiles = inputs
         .files
         .iter()
@@ -65,9 +72,7 @@ fn input_summary(id: &str, actor: &str, inputs: &Inputs) -> Summary {
         .collect::<BTreeMap<_, _>>()
         .into();
     Summary {
-        id: id.into(),
-        actor: actor.into(),
-        input_fingerprint: portable::fingerprint(inputs).expect("serializable inputs"),
+        input_fingerprint,
         content_fingerprint: content_fingerprint(inputs),
         entry_point: inputs.entry_point.clone(),
         generated: inputs.files.get(&inputs.entry_point).is_some_and(|s| {
@@ -88,12 +93,10 @@ impl Snapshot for Revision {
     fn snapshot_id(&self) -> &str {
         &self.id
     }
-    fn summary(&self) -> Summary {
-        self.summarize_revision(input_summary(&self.id, &self.actor, &self.inputs))
+    fn inputs(&self) -> &Inputs {
+        &self.inputs
     }
-}
-impl Revision {
-    fn summarize_revision(&self, mut summary: Summary) -> Summary {
+    fn summarize(&self, mut summary: Summary) -> Summary {
         summary.id.clone_from(&self.id);
         summary.actor.clone_from(&self.actor);
         summary.parent = self.parent.clone();
@@ -134,8 +137,13 @@ impl Snapshot for Draft {
     fn snapshot_id(&self) -> &str {
         &self.id
     }
-    fn summary(&self) -> Summary {
-        input_summary(&self.id, &self.actor, &self.inputs)
+    fn inputs(&self) -> &Inputs {
+        &self.inputs
+    }
+    fn summarize(&self, mut summary: Summary) -> Summary {
+        summary.id.clone_from(&self.id);
+        summary.actor.clone_from(&self.actor);
+        summary
     }
 }
 
@@ -379,7 +387,7 @@ impl Snapshots<Revision> {
         revision: Revision,
         input_summary: Summary,
     ) {
-        let summary = revision.summarize_revision(input_summary);
+        let summary = revision.summarize(input_summary);
         self.insert_summary(revision.id.clone(), revision, summary);
     }
 }
@@ -457,15 +465,16 @@ fn restore<T: Snapshot>(
     entries: BTreeMap<String, IndexedEntry>,
     file: &Arc<File>,
     store: &Arc<SourceStore>,
+    maps: &mut HashMap<String, SourceFiles>,
 ) -> Result<Snapshots<T>> {
     let mut restored = BTreeMap::new();
     for (id, mut e) in entries {
         if let Some(digest) = e.source_hashes {
-            e.summary.source_hashes = store.get_map(&digest)?.into();
+            e.summary.source_hashes = restore_map(maps, store, &digest)?;
             e.summary.source_hashes_digest = digest;
         }
         if let Some(digest) = e.assets {
-            e.summary.assets = store.get_map(&digest)?;
+            e.summary.assets = (*restore_map(maps, store, &digest)?).clone();
         }
         restored.insert(
             id,
@@ -486,6 +495,19 @@ fn restore<T: Snapshot>(
         parking: None,
         entries: restored,
     })
+}
+
+fn restore_map(
+    maps: &mut HashMap<String, SourceFiles>,
+    store: &SourceStore,
+    digest: &str,
+) -> Result<SourceFiles> {
+    if let Some(map) = maps.get(digest) {
+        return Ok(map.clone());
+    }
+    let map = SourceFiles::from(store.get_map(digest)?);
+    maps.insert(digest.to_owned(), map.clone());
+    Ok(map)
 }
 fn indexed<T: Snapshot>(
     entries: &Snapshots<T>,
@@ -629,36 +651,42 @@ impl Scanner {
         let mut string = false;
         let mut escape = false;
         loop {
-            let Some(c) = self.peek()? else {
-                break;
-            };
-            if !string && depth == 0 && (c == b',' || c == b'}' || c.is_ascii_whitespace()) {
+            let buffer = self.reader.fill_buf()?;
+            if buffer.is_empty() {
                 break;
             }
-            self.byte()?;
-            if string {
-                if c == b'"' && !escape {
-                    string = false;
+            let mut consumed = 0;
+            for &c in buffer {
+                if !string && depth == 0 && (c == b',' || c == b'}' || c.is_ascii_whitespace()) {
+                    break;
                 }
-                if c == b'\\' && !escape {
-                    escape = true;
-                } else {
-                    escape = false;
-                }
-            } else {
-                match c {
-                    b'"' => string = true,
-                    b'{' | b'[' => depth += 1,
-                    b'}' | b']' => {
-                        if depth == 0 {
-                            return Err(Error::domain("INVALID_REQUEST", "Unbalanced journal"));
-                        }
-                        depth -= 1;
+                consumed += 1;
+                if string {
+                    if c == b'"' && !escape {
+                        string = false;
                     }
-                    _ => {}
+                    escape = c == b'\\' && !escape;
+                } else {
+                    match c {
+                        b'"' => string = true,
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            if depth == 0 {
+                                return Err(Error::domain("INVALID_REQUEST", "Unbalanced journal"));
+                            }
+                            depth -= 1;
+                        }
+                        _ => {}
+                    }
+                }
+                if depth == 0 && !string && !primitive {
+                    break;
                 }
             }
-            if depth == 0 && !string && !primitive {
+            let complete = consumed < buffer.len() || (depth == 0 && !string && !primitive);
+            self.reader.consume(consumed);
+            self.offset += consumed as u64;
+            if complete {
                 break;
             }
         }
@@ -686,6 +714,7 @@ impl Scanner {
         self.expect(b'{')?;
         self.ws()?;
         let mut entries = BTreeMap::new();
+        let mut previous: Option<Summary> = None;
         if self.peek()? == Some(b'}') {
             self.byte()?;
             return Ok(Snapshots {
@@ -705,7 +734,17 @@ impl Scanner {
             };
             let (value, compact) = range.decode::<T>()?;
             range.compact = compact;
-            let summary = value.summary();
+            // Legacy journals repeat the same inputs in successive builds.
+            // Keep just the last summary so recovery stays bounded in memory.
+            let inputs = value.inputs();
+            let fingerprint = portable::fingerprint(inputs)?;
+            if previous
+                .as_ref()
+                .is_none_or(|last| last.input_fingerprint != fingerprint)
+            {
+                previous = Some(input_summary(inputs, fingerprint));
+            }
+            let summary = value.summarize(previous.as_ref().unwrap().clone());
             if summary.id != id || entries.contains_key(&id) {
                 return Err(Error::domain(
                     "INVALID_REQUEST",
@@ -736,16 +775,17 @@ pub(crate) fn open(path: &Path) -> Result<StoredWorkspace> {
     let stamp = crate::workspace_memory::Stamp::of(&file)?;
     let store = SourceStore::for_workspace(path.parent().unwrap());
     if let Ok(index_file) = File::open(path.with_file_name("workspace.index.json"))
-        && let Ok(index) = serde_json::from_reader::<_, Index>(BufReader::new(index_file))
+        && let Ok(index) = serde_json::from_reader::<_, Index>(BufReader::new(&index_file))
         && index.version == 1
-        && index.stamp == stamp
+        && index.stamp.matches_sidecar(&stamp, &index_file)
     {
         let mut stored = index.metadata;
         let restored = (|| -> Result<_> {
+            let mut maps = HashMap::new();
             Ok((
-                restore(index.revisions, &file, &store)?,
-                restore(index.drafts, &file, &store)?,
-                restore(index.job_snapshots, &file, &store)?,
+                restore(index.revisions, &file, &store, &mut maps)?,
+                restore(index.drafts, &file, &store, &mut maps)?,
+                restore(index.job_snapshots, &file, &store, &mut maps)?,
             ))
         })();
         // An index whose store references are unreadable falls back to the scan.
@@ -989,6 +1029,24 @@ impl Publication {
 mod tests {
     use super::*;
     use crate::worker::WorkerConfig;
+
+    #[test]
+    fn journal_spans_preserve_values_across_buffer_refills() {
+        let body = br#"["quote: \" and slash: \\", {"nested": [1, null]}]"#;
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(body).unwrap();
+        file.write_all(b", true}").unwrap();
+        std::io::Seek::rewind(&mut file).unwrap();
+        let mut scan = Scanner {
+            reader: BufReader::with_capacity(3, file),
+            offset: 0,
+        };
+        assert_eq!(scan.span().unwrap(), (0, body.len() as u64));
+        assert!(scan.separator().unwrap());
+        assert_eq!(scan.span().unwrap(), (body.len() as u64 + 2, 4));
+        assert!(!scan.separator().unwrap());
+    }
+
     #[tokio::test]
     async fn history_is_metadata_only_and_historical_reads_do_not_expand_the_current_cache() {
         let temp = tempfile::tempdir().unwrap();
