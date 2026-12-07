@@ -11,6 +11,8 @@ import {ProjectEntry,type EntrySelection} from './project-entry';
 import {rememberRecentModel} from './quick-model';
 import {SidebarSections} from './sidebar-sections';
 import {AppAlert} from './app-alert';
+import {StatusBar} from './status-bar';
+import {toggleGridVisible,useGridVisible} from './grid-preference';
 import './workbench.css';
 
 type Area='canvas'|'left'|'right';
@@ -126,6 +128,7 @@ export function Workbench(){
     }catch(error){setFailure(describeError(error));}finally{setOpening(false);}
   }
   const [layout,setLayout]=useState<Layout|null>(null),[failure,setFailure]=useState('');
+  const [status,setStatus]=useState<HTMLElement|null>(null);
   const [selections,setSelections]=useState<Record<string,SelectionContext>>({});
   const [referenceOffset,setReferenceOffset]=useState(0);
   const [known,setKnown]=useState<{workspace_id:string;name:string;running:number;model_parent?:string;project_directory?:string|null}[]>([]);
@@ -162,7 +165,9 @@ export function Workbench(){
   }
   function publish(next:Layout){state.current=next;setLayout(next);}
   function update(fn:(current:Layout)=>Layout){if(state.current)publish(fn(state.current));}
-  useEffect(()=>{let active=true;Promise.all([invoke<Project>('initialize'),invoke<typeof known>('workspaces')]).then(async([project,all])=>{
+  useEffect(()=>{let active=true;invoke<Project>('initialize').then(async project=>{
+    if(!active)return;
+    const all=await invoke<typeof known>('workspaces');
     if(!active)return;
     // Older builds could leave a model-view workspace focused; always restore from the project root.
     let root=project;
@@ -205,7 +210,8 @@ export function Workbench(){
     void invoke('focus_project',{workspace:focusedWorkspace}).catch(error=>{if(active)setFailure(describeError(error));});
     return()=>{active=false;};
   },[focusedWorkspace]);
-  useEffect(()=>{if(!layout||layout.documents.length)return;void invoke('update_native_menu',{status:{has_project:false,has_parts:false,working:false,busy:false,can_undo:false,editing:false,dimensions:false,advanced:false,document_name:'Cadpad',inspector:'',model_browser_open:false,motion_panel_open:false,has_selection:false,has_hidden_parts:false,selection_mode:'face',dimension_scope:'selected',workspaces:known.filter(ws=>!ws.model_parent).map(ws=>({id:ws.workspace_id,name:ws.name,selected:false,running:!!ws.running}))}}).catch(()=>{});},[layout?.documents.length,known]);
+  const showGrid=useGridVisible();
+  useEffect(()=>{if(!layout||layout.documents.length)return;void invoke('update_native_menu',{status:{has_project:false,has_parts:false,working:false,busy:false,can_undo:false,editing:false,dimensions:false,grid:showGrid,advanced:false,document_name:'Cadpad',inspector:'',model_browser_open:false,motion_panel_open:false,has_selection:false,has_hidden_parts:false,selection_mode:'face',dimension_scope:'selected',workspaces:known.filter(ws=>!ws.model_parent).map(ws=>({id:ws.workspace_id,name:ws.name,selected:false,running:!!ws.running}))}}).catch(()=>{});},[layout?.documents.length,known,showGrid]);
   function focus(area:Area,groupId:string,tab:string){
     update(current=>{
       const node=groups(current[area]).find(g=>g.id===groupId);if(node?.active===tab&&(area!=='canvas'||current.focus===tab))return current;
@@ -582,7 +588,7 @@ export function Workbench(){
       const draft=await invoke<Project>('new_scratchpad');
       if(resolved==='new-project'){
         const created=await invoke<Project&{cancelled?:boolean}>('save_project',{workspace:draft.workspace_id,revision:draft.revision,saveAs:true});
-        if(!created.cancelled)openProject(created);
+        if(!created.cancelled)openProject(created,{replace:true});
       }else openProject(draft);
     }catch(error){waitingAction.current=null;setFailure(describeError(error));}
   }
@@ -595,6 +601,7 @@ export function Workbench(){
   function ensureMenu(){
     if(!menuConnected.current){const bridge=menuBridge.current=new Channel<string>();bridge.onmessage=command=>{
       if(command==='close-tab'){closeActiveTab();return;}
+      if(command==='grid'){toggleGridVisible();return;}
       if(command==='split-right'||command==='split-down'){const current=state.current;const owner=current?groups(current.canvas).find(g=>g.tabs.includes(current.focus)):null;if(owner)split('canvas',owner.id,command==='split-right'?'horizontal':'vertical');return;}
       if(command.startsWith('workspace:')){void openWorkspace(command.slice(10));return;}
       const active=state.current?.focus;const target=(active?menus.current.get(active):null)??menus.current.get(chromeId.current||'');if(target)target.onmessage(command);else void action(command);
@@ -647,7 +654,7 @@ export function Workbench(){
     // Closed model views can hold large scene metadata; reopening fetches a fresh project.
     for(const workspace of projects.current.keys())if(!workspaces.has(workspace)&&workspace!==layout?.projectWorkspace)projects.current.delete(workspace);
   },[layout?.documents]);
-  if(!layout)return <div className="cadpad-startup" role="status">{failure||<div className="cadpad-loading"><span className="cadpad-loading-mark" aria-hidden="true"/><span>Cadpad</span></div>}</div>;
+  if(!layout)return <div className="cadpad-startup" role={failure?'alert':'status'}>{failure||<div className="cadpad-loading"><span className="cadpad-loading-mark" aria-hidden="true"/><span>Opening your workspace…</span></div>}</div>;
   const activeGroups=groups(layout.canvas),visible=new Set(activeGroups.map(g=>g.active));
   const visibleTools=layout.expanded.filter(id=>groups(layout.left).concat(groups(layout.right)).some(g=>g.tabs.includes(id)));
   const docs=Object.fromEntries(layout.documents.map(doc=>[doc.id,{id:doc.id,title:doc.name,dirty:doc.dirty,icon:doc.kind==='changes'?'file' as const:'cube' as const}]));
@@ -694,6 +701,7 @@ export function Workbench(){
         <section className="workspace" aria-label="Project canvas"><div className="empty"><h1>No model open</h1><p>Choose a model in Explorer to open it here.</p></div></section>)}{!layout.documents.length&&<div className="dock-welcome"><div className="dock-welcome-card"><h1>Cadpad</h1><p>Create a project, open a project folder, or continue a recent project.</p><div className="dock-welcome-actions"><button onClick={()=>void action('new-project')}><Icon name="plus" size={15}/>New project…</button><button className="primary-button" onClick={()=>void action('open')}><Icon name="folder" size={15}/>Open project…</button></div>{!!known.length&&<div className="dock-welcome-recent"><div className="dock-welcome-recent-heading"><h2>Recent</h2><button type="button" className="subtle-button" onClick={()=>void clearRecent()}>Clear all</button></div><ul>{known.filter(ws=>!ws.model_parent).slice(0,8).map(ws=><li key={ws.workspace_id}><button type="button" className="dock-welcome-open" onClick={()=>void openWorkspace(ws.workspace_id)}><Icon name="cube" size={16}/><span className="dock-welcome-project"><span>{ws.name||'Untitled'}</span>{ws.project_directory&&<span className="dock-welcome-path" title={ws.project_directory}>{ws.project_directory}</span>}</span>{!!ws.running&&<small>Working</small>}</button><button type="button" className="icon-button" aria-label={`Remove ${ws.name||'Untitled'} from recent`} onClick={()=>void forgetRecent(ws.workspace_id)}><Icon name="close" size={14}/></button></li>)}</ul></div>}</div></div>}</div>
       {!!layout.documents.length&&groups(layout.right).some(g=>g.tabs.length)&&<><WidthDivider side="right" value={layout.rightWidth} onChange={width=>update(current=>({...current,rightWidth:width}))}/><div className="docked-sidebar right" style={{width:layout.rightWidth}}>{area('right')}</div></>}
     </div>
+    <StatusBar barRef={setStatus}/>
     {layout.documents.filter(doc=>doc.opening).map(doc=>{
       const preview=previews.current.get(doc.id);
       return <DockContent key={`opening:${doc.id}`} host={host(doc.id)}>
@@ -713,7 +721,7 @@ export function Workbench(){
         projectWorkspace,focusWorkspace,focusModelEntry:focusDoc?.modelEntry,openingModel:focusDoc?.opening||focusDoc?.checkingSource?focusDoc.modelEntry:undefined,focusSelection:selections[focusWorkspace],allSelections,faceCanvases,referenceOffset,onReferenceOffset:setReferenceOffset,
         onSelection:context=>setSelections(current=>({...current,[context.workspace]:context})),initialProject:projects.current.get(doc.workspace),
         changes:host('$changes'),openChanges,closeChanges,
-        header,rail,notices,tools:toolHosts,visibleTools,showTool,onOpen:openProject,onOpenWorkspace:workspace=>void openWorkspace(workspace),
+        header,rail,notices,status,tools:toolHosts,visibleTools,showTool,onOpen:openProject,onOpenWorkspace:workspace=>void openWorkspace(workspace),
         onOpeningSettled:doc.opening?()=>update(current=>({
           ...current,documents:current.documents.map(item=>item.id===doc.id&&item.workspace===doc.workspace?{...item,opening:false}:item),
         })):undefined,

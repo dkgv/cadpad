@@ -15,6 +15,7 @@ pub struct NativeMenus {
     channel: Mutex<Option<Channel<String>>>,
     actions: HashMap<&'static str, MenuItem<Wry>>,
     dimensions: CheckMenuItem<Wry>,
+    grid: CheckMenuItem<Wry>,
     advanced: CheckMenuItem<Wry>,
     inspectors: Vec<(&'static str, CheckMenuItem<Wry>)>,
     selection: Vec<(&'static str, CheckMenuItem<Wry>)>,
@@ -111,6 +112,14 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
         true,
         false,
         Some("CmdOrCtrl+Shift+M"),
+    )?;
+    let grid = CheckMenuItem::with_id(
+        app,
+        "cadpad.grid",
+        "Show Grid",
+        true,
+        true,
+        Some("CmdOrCtrl+Shift+G"),
     )?;
     let advanced = CheckMenuItem::with_id(
         app,
@@ -232,6 +241,7 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
             &camera,
             &dimensions,
             &scope_menu,
+            &grid,
             &advanced,
             &PredefinedMenuItem::separator(app)?,
             &inspector,
@@ -277,6 +287,7 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
         channel: Mutex::new(None),
         actions,
         dimensions,
+        grid,
         advanced,
         inspectors,
         selection,
@@ -315,6 +326,8 @@ pub struct MenuStatus {
     pub can_undo: bool,
     pub editing: bool,
     pub dimensions: bool,
+    #[serde(default)]
+    pub grid: bool,
     pub advanced: bool,
     pub document_name: String,
     #[serde(default)]
@@ -375,6 +388,10 @@ pub fn update_native_menu(
     state
         .dimensions
         .set_checked(status.dimensions)
+        .map_err(|e| e.to_string())?;
+    state
+        .grid
+        .set_checked(status.grid)
         .map_err(|e| e.to_string())?;
     state
         .advanced

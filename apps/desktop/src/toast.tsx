@@ -13,7 +13,8 @@ export function Toast({message,onDismiss}:{message:string;onDismiss?:()=>void}){
     const timer=setTimeout(()=>dismiss.current?.(),Math.min(10_000,4_000+message.length*40));
     return()=>clearTimeout(timer);
   },[message,paused,dismissible]);
-  return createPortal(<div className="app-toast" role="status" aria-live="polite" onMouseEnter={()=>setPaused(true)} onMouseLeave={()=>setPaused(false)} onFocus={()=>setPaused(true)} onBlur={()=>setPaused(false)}>
+  return createPortal(<div className={`app-toast${dismissible?'':' is-busy'}`} role="status" aria-live="polite" onMouseEnter={()=>setPaused(true)} onMouseLeave={()=>setPaused(false)} onFocus={()=>setPaused(true)} onBlur={()=>setPaused(false)}>
+    {!dismissible&&<span className="status-signal-dot" aria-hidden="true"/>}
     <p className="notice">{message}</p>
     {onDismiss&&<button type="button" className="icon-button" aria-label="Dismiss notification" onClick={onDismiss}><Icon name="close" size={12}/></button>}
   </div>,document.body);

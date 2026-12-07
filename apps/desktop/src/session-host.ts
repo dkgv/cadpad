@@ -45,6 +45,7 @@ export type SessionHost={
   openTiming?:(stage:OpenStage)=>ModelOpenFrame|undefined;
   changes:HTMLElement;openChanges:()=>void;closeChanges:()=>void;
   header:HTMLElement;rail:HTMLElement;notices:HTMLElement;tools:Record<ToolTab,HTMLElement>;
+  status:HTMLElement|null;
   visibleTools:ToolTab[];
   onProject:(project:Project)=>void;onOpen:(project:Project,options?:{replace?:boolean})=>void;onOpenWorkspace:(workspace:string)=>void;
   showTool:(tool:ToolTab,toggle?:boolean)=>void;

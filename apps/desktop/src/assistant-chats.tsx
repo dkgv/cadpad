@@ -26,7 +26,7 @@ export function syncChatDock(tree:DockNode,ids:string[],activeId?:string|null,pr
   const allowed=new Set(ids);
   let next=tree;
   const placed=new Set(groups(next).flatMap(pane=>pane.tabs));
-  if(placed.has('new')&&!allowed.has('new')&&activeId&&allowed.has(activeId)&&!placed.has(activeId)){
+  if(placed.has('new')&&!allowed.has('new')&&activeId&&allowed.has(activeId)&&!placed.has(activeId)&&(placed.size>1||ids.length===1)){
     const owner=groups(next).find(pane=>pane.tabs.includes('new'))!;
     next=updateGroup(next,owner.id,pane=>({...pane,tabs:pane.tabs.map(tab=>tab==='new'?activeId:tab),active:pane.active==='new'?activeId:pane.active}));
   }

@@ -123,6 +123,7 @@ beforeEach(async()=>{
     if(command==='joint_coordinate')return {snapshot:{...project.motion,pose_version:1,joints:[{...project.motion.joints[0],coordinate:args.request.coordinate}]}};
     if(command==='agent_start')return {id:'turn-1',workspace_id:project.workspace_id,state:'succeeded',text:'Done',activity:'Ready',artifacts:[]};
     if(command==='connect_view'){this.view=args.channel;return 'view-token';}
+    if(command==='find_model_face')return {face:{face:`${args.entity.instance_id}.${args.entity.entity_id.replace(':','_')}`}};
     if(command==='model_history')return [];
     return {id:'job-1',state:'succeeded',diagnostics:{}};
   }};globalThis.__cadpadUiHarness=harness;
@@ -196,12 +197,9 @@ test('toolbar selection and dimension scope use native checked menus',async()=>{
   await click(document.querySelector('[aria-label="Selection kind"]'));
   assert.equal(harness.calls.findLast(([name])=>name==='popup_native_menu')[1].kind,'selection');
   await act(async()=>harness.menu.onmessage('select-part'));
-  assert.match(document.querySelector('[aria-label="Selection kind"]').textContent,/Pick parts/);
+  assert.match(document.querySelector('[aria-label="Selection kind"]').textContent,/Pick objects/);
   await click(button('Dimensions'));
-  await click(document.querySelector('[aria-label="Dimension scope"]'));
-  assert.equal(harness.calls.findLast(([name])=>name==='popup_native_menu')[1].kind,'scope');
   await act(async()=>harness.menu.onmessage('scope-all'));
-  assert.match(document.querySelector('[aria-label="Dimension scope"]').textContent,/All visible/);
   assert.ok(harness.viewer.some(([name,visible,scope])=>name==='dimensions'&&visible&&scope==='all'));
   const status=harness.calls.findLast(([name])=>name==='update_native_menu')[1].status;
   assert.equal(status.selection_mode,'part');
@@ -336,7 +334,7 @@ test('free-text requirements put lettered canvas faces in the text and preserve 
   await click(button('Prepare requirement'));
   const request=harness.calls.findLast(([name])=>name==='agent_start')[1];
   // Sent in text order and lettered again from A, as the chat letters its references.
-  assert.match(request.display,/^The face\s+@\[carriage\]\(face:A\) must stay clear of the rail\. ?@\[rail\]\(face:B\)/);
+  assert.match(request.display,/^The face\s+@\[carriage\]\(face:A(?:=[^)]+)?\) must stay clear of the rail\. ?@\[rail\]\(face:B(?:=[^)]+)?\)/);
   assert.deepEqual(request.references,[{...second,workspace_id:'workspace-1'},{...third,workspace_id:'workspace-1'}]);
   assert.match(request.prompt,/\nA \(on [^)]*\) = .*"entity_id":"face:2"/);
   assert.match(request.prompt,/\nB \(on [^)]*\) = .*"entity_id":"face:3"/);
@@ -528,7 +526,7 @@ test('native menus dispatch advanced tools, document actions and independent pan
   assert.equal(document.querySelector('.document-title')?.tagName,'DIV');
   assert.equal(document.querySelector('.app-header [aria-label="Stop assistant"]'),null,'Assistant Stop belongs in the composer, not the title bar');
   assert.equal(document.querySelector('.app-header .status'),null,'Agent status does not belong in the title bar');
-  assert.equal(document.querySelector('.document-caption')?.textContent,'Model');
+  assert.equal(document.querySelector('.document-title')?.getAttribute('title'),'Model · Rail assembly');
   assert.equal(document.querySelector('.document-name')?.textContent,'Rail assembly');
   const menu=harness.calls.findLast(([name])=>name==='update_native_menu');
   assert.deepEqual(menu[1].status.workspaces,[{id:'workspace-1',name:'Rail assembly',selected:true,running:false}]);
@@ -894,7 +892,7 @@ test('a cancelled unaccepted request does not open settings for a late configura
   harness.invoke=(command,args)=>command==='agent_start'?start.promise:invoke(command,args);
   await submitPrompt('Try this idea');await click(stopAssistant());
   await act(async()=>{start.reject({code:'LLM_NOT_CONFIGURED',message:'Missing key'});await new Promise(resolve=>setTimeout(resolve,5));});
-  assert.equal(document.querySelector('dialog').open,false);assert.equal(document.querySelector('[role="alert"]'),null);assert.equal(status(),'');
+  assert.equal(document.querySelector('dialog').open,false);assert.equal(document.querySelector('.app-alert [role="alert"]'),null);assert.equal(status(),'');
 });
 
 test('Stop still reaches an accepted turn while its conversation refresh is pending',async()=>{
@@ -942,8 +940,7 @@ test('example entry points are absent from Assistant, empty models, movement and
 
 test('native Undo edits focused text without undoing the committed CAD model',async()=>{
   const edits=[];document.execCommand=command=>{edits.push(command);return true;};
-  await click(button('Assistant'));
-  await act(async()=>document.getElementById('model-prompt').focus());
+  await click(document.querySelector('.assistant-heading'));
   await act(async()=>harness.menu.onmessage('undo'));
   assert.deepEqual(edits,['undo']);assert.ok(!harness.calls.some(([name])=>name==='undo'));
   assert.ok(harness.calls.some(([name,args])=>name==='update_native_menu'&&args.status.editing));
@@ -991,7 +988,7 @@ test('same-revision repair preserves inspector visibility and selection',async()
   harness.project.display_generation='display-b';
   await act(async()=>{harness.menu.onmessage('save');await new Promise(resolve=>setTimeout(resolve,10));});
   assert.ok(document.querySelector('[aria-label="Show carriage"]'));
-  assert.equal(document.querySelector('.part-select[aria-pressed="true"]').textContent.trim(),'rail');
+  assert.equal(document.querySelector('.part-select[aria-pressed="true"] .explorer-part-caption>span').textContent.trim(),'rail');
   assert.equal(document.getElementById('panel-motion').hidden,false);
   assert.equal(harness.viewer.filter(([name])=>name==='load').length,loads+1);
 });
@@ -1002,7 +999,7 @@ test('missing cached files retain an already presented scene and its inspector s
   harness.project.display_error={code:'DISPLAY_CACHE_MISSING',message:'Restore the cached files'};
   await act(async()=>{harness.menu.onmessage('save');await new Promise(resolve=>setTimeout(resolve,10));});
   assert.ok(button('Restore display'));assert.ok(document.querySelector('[aria-label="Show carriage"]'));
-  assert.equal(document.querySelector('.part-select[aria-pressed="true"]').textContent.trim(),'rail');
+  assert.equal(document.querySelector('.part-select[aria-pressed="true"] .explorer-part-caption>span').textContent.trim(),'rail');
   assert.equal(harness.viewer.filter(([name])=>name==='load').length,loads,'Available verified geometry should stay displayed');
   assert.equal(harness.viewport.hasScene('workspace-1','r1'),true);
 });
@@ -1061,12 +1058,14 @@ for(const hide of [false,true])test(`incoming scene preserves queued camera and 
   assert.equal(document.querySelector('.viewport').getAttribute('aria-busy'),'true');
   assert.match(document.querySelector('.view-recovery').textContent,/Loading model/);
   const calls=harness.viewer.length;
+  const partsToggle=[...document.querySelectorAll('.sidebar-section-heading button')].find(b=>b.textContent==='Parts');
+  if(partsToggle&&partsToggle.getAttribute('aria-expanded')!=='true')await click(partsToggle);
   await click(button('rail'));await act(async()=>harness.menu.onmessage('front'));
   assert.equal(harness.viewer.slice(calls).some(([name])=>name==='view'||name==='select'),false,'Pending commands must not affect the prior scene');
   if(hide)await click(document.querySelector('[aria-label="Hide rail"]'));
   await act(async()=>hold.resolve());await flush();
   assert.equal(harness.viewport.selection?.instance_id,hide?undefined:'rail');
-  assert.equal(document.querySelector('.part-select[aria-pressed="true"]')?.textContent.trim(),hide?undefined:'rail');
+  assert.equal(document.querySelector('.part-select[aria-pressed="true"] .explorer-part-caption>span')?.textContent.trim(),hide?undefined:'rail');
   assert.ok(harness.viewer.slice(calls).some(([name,view])=>name==='view'&&view==='front'));
   assert.equal(document.querySelector('.view-recovery'),null);
 });
@@ -1191,14 +1190,14 @@ test('viewport selection becomes lettered reference chips sent with the prompt',
   const chips=()=>[...document.querySelectorAll('.composer-references .reference-chip')].map(chip=>chip.textContent);
   const rail={revision:'r1',instance_id:'rail',entity_id:'face:2'},carriage={revision:'r1',instance_id:'carriage',entity_id:'part:0'};
   await act(async()=>{harness.select(rail);});
-  assert.deepEqual(chips(),['railtop · parts/rail.py'],'A single selection is attached without a letter');
+  assert.deepEqual(chips(),['Arailtop · parts/rail.py'],'A single selection is lettered A');
   await act(async()=>{harness.viewport.onSelect(carriage,'additive');});
   assert.deepEqual(chips(),['Arailtop · parts/rail.py','BcarriageObject']);
   assert.deepEqual(harness.viewport.selection,carriage,'The latest additive pick becomes the inspected selection');
   assert.ok(harness.calls.some(([name,args])=>name==='set_selection'&&args.entities.length===2),'External agents see both references');
   // Leaving one out keeps it selected but sends, and letters, only the rest.
   await click(document.querySelector('[aria-label="Leave rail top out of the message"]'));
-  assert.deepEqual(chips(),['railtop · parts/rail.py↺','carriageObject']);
+  assert.deepEqual(chips(),['railtop · parts/rail.py↺','AcarriageObject']);
   await click(document.querySelector('[aria-label="Include rail top"]'));
   harness.viewport.capture=options=>{harness.viewportCapture=options;return {image:'iVBORw0KGgo='};};
   await submitPrompt('Make A flush with B');await flush();
@@ -1212,7 +1211,7 @@ test('viewport selection becomes lettered reference chips sent with the prompt',
   await act(async()=>{harness.viewport.onSelect(carriage,'additive');});
   assert.deepEqual(chips(),['Arailtop · parts/rail.py','BcarriageObject']);
   await act(async()=>{harness.viewport.onSelect(carriage,'additive');});
-  assert.deepEqual(chips(),['railtop · parts/rail.py']);
+  assert.deepEqual(chips(),['Arailtop · parts/rail.py']);
   await act(async()=>{harness.select(null);});
   assert.equal(document.querySelector('.composer-references'),null);
 });
@@ -1711,8 +1710,8 @@ test('cold inspect recovery mismatch stays in the selection panel instead of Act
 
 
 test('sidebar Assistant and Explorer toggles preserve the draft',async()=>{
-  assert.ok(document.querySelector('.activity-rail #tab-assistant'));
-  assert.ok(!document.querySelector('.app-header #tab-assistant'));
+  assert.ok(document.querySelector('.app-header #tab-assistant'));
+  assert.ok(!document.querySelector('.activity-rail #tab-assistant'));
   assert.ok(document.querySelector('.activity-rail #tab-model'));
   assert.equal(document.querySelector('.viewport-tools #tab-model'),null);
   await setValue(document.getElementById('model-prompt'),'Keep this draft');
@@ -1723,7 +1722,7 @@ test('sidebar Assistant and Explorer toggles preserve the draft',async()=>{
   assert.equal(document.getElementById('panel-model').hidden,true);
   await click(document.getElementById('tab-assistant'));
   assert.equal(document.getElementById('model-prompt').textContent,'Keep this draft');
-  await click(button('Assistant'));
+  await click(document.querySelector('.assistant-heading'));
   assert.equal(document.activeElement.id,'model-prompt');
   await click(document.querySelector('[aria-label="Hide Assistant panel"]'));
   assert.equal(document.activeElement.id,'tab-assistant');
@@ -1777,7 +1776,7 @@ test('Assistant creates fresh chats and resumes old messages and per-chat drafts
   assert.match(document.querySelector('.conversation').textContent,/Rail updated/);
   assert.equal(document.querySelectorAll('#panel-assistant-dock .dock-tab').length,2);
   await setValue(document.getElementById('model-prompt'),'Unsaved rail follow-up');
-  await click(newChat());
+  await click(newChat());await flush(20);
   assert.equal(document.querySelector('.conversation .chat-message'),null);
   assert.equal(document.getElementById('model-prompt').textContent,'');
   assert.ok(document.querySelector('.assistant-chat-pane.is-empty'));
@@ -1807,7 +1806,7 @@ test('chat selection failures retain messages and draft, and running work preven
   assert.match(document.querySelector('.conversation').textContent,/Keep this conversation/);assert.equal(document.getElementById('model-prompt').textContent,'Keep this draft');
   running={id:'busy-chat',chat_id:'chat-1',workspace_id:'workspace-1',state:'running',text:'',activity:'Working',artifacts:[]};
   await act(async()=>harness.agent.onmessage({kind:'turn_started',workspace_id:'workspace-1',turn_id:'busy-chat',turn:running}));
-  assert.equal(newChat().disabled,true);
+  assert.equal(newChat().disabled,false,'Other chats can still be opened while a turn runs');
 });
 
 test('removing the active chat clears history and Undo restores it without changing the model',async()=>{
@@ -1829,13 +1828,11 @@ test('removing the active chat clears history and Undo restores it without chang
   };
   await act(async()=>harness.agent.onmessage({kind:'refresh'}));await flush();
   await click(document.querySelector('[aria-label="Close Rail conversation tab"]'));
-  assert.equal(document.querySelectorAll('#panel-assistant-dock .dock-tab button[role=tab]').length,1);
-  assert.equal(document.querySelector('#panel-assistant-dock .dock-tab.active button[role=tab]').textContent.trim(),'New chat');
+  assert.equal(document.querySelectorAll('#panel-assistant-dock .dock-tab button[role=tab]').length,0);
   assert.equal(document.querySelector('.conversation .chat-message'),null);
-  assert.ok(document.querySelector('.assistant-welcome'));
   assert.ok(button('Undo'));
   await click(button('Undo'));
-  assert.deepEqual([...document.querySelectorAll('#panel-assistant-dock .dock-tab button[role=tab]')].map(b=>b.textContent.trim()),['Rail conversation','New chat']);
+  assert.deepEqual([...document.querySelectorAll('#panel-assistant-dock .dock-tab button[role=tab]')].map(b=>b.textContent.trim()),['Rail conversation']);
   await click([...document.querySelectorAll('#panel-assistant-dock .dock-tab button[role=tab]')].find(b=>b.textContent.trim()==='Rail conversation'));
   assert.match(document.querySelector('.conversation').textContent,/Rail reviewed/);
   assert.equal(harness.calls.some(([name])=>['undo','rebuild','parameter'].includes(name)),false);
@@ -1850,7 +1847,7 @@ test('authoritative status recovers a missed assistant completion without overla
     return original(command,args);
   };
   await submitPrompt('Create the clamp');
-  assert.equal(document.querySelector('#panel-assistant-dock [aria-label="New chat"]').disabled,true);
+  assert.ok(stopAssistant(),'running turn exposes Stop');
   await flush(2100);assert.equal(reads,1);
   await flush(2100);assert.equal(reads,1,'A slow read cannot create a queue of status polls');
   state={...state,state:'succeeded',text:'Created the clamp.',activity:'Finished'};
@@ -1870,12 +1867,11 @@ test('empty model offers one combined import action and project opening',async()
     if(['open_project','import_model'].includes(command)){harness.calls.push([command,args]);return {cancelled:true};}
     return original(command,args);
   };
-  for(const [label,command] of [['Open project','open_project'],['Import model','import_model']]){
-    await click(document.querySelector(`.empty [aria-label="${label}"]`));
-    const call=harness.calls.findLast(([name])=>name===command);assert.ok(call);
-    if(command!=='open_project')assert.deepEqual(call[1],{workspace:'workspace-1',revision:'r1'});
-  }
+  await click(document.querySelector('.empty [aria-label="Import model"]'));
+  const call=harness.calls.findLast(([name])=>name==='import_model');assert.ok(call);
+  assert.deepEqual(call[1],{workspace:'workspace-1',revision:'r1'});
   assert.equal(button('Describe a part'),undefined);
+  assert.ok(button('Model from image…'));
   assert.equal(document.querySelectorAll('.empty button').length,2);
 });
 
@@ -1938,7 +1934,7 @@ test('configured projects open directly and entry failures stay visible in the c
   await act(async()=>harness.menu.onmessage('open'));await flush();
   await click(button('Open project'));
   assert.equal(document.querySelector('.project-entry-dialog').open,true);
-  assert.match(document.querySelector('.project-entry-dialog [role="alert"]').textContent,/entry file changed/);
+  assert.match([...document.querySelectorAll('.project-entry-dialog [role="alert"]')].map(node=>node.textContent).join(' '),/entry file changed/);
 });
 
 async function mountWorkbench(){
@@ -2185,6 +2181,7 @@ test('New Project replaces open model tabs while New Model adds another tab',asy
   const third=fixture();third.workspace_id='workspace-3';third.name='Bracket';third.motion={...third.motion,workspace_id:'workspace-3'};
   harness.invoke=async(command,args)=>{
     if(command==='new_scratchpad')return structuredClone(opens++?third:second);
+    if(command==='save_project'&&args.workspace===third.workspace_id)return structuredClone(third);
     return original(command,args);
   };
   await mountWorkbench();
@@ -2213,13 +2210,11 @@ test('canvas right and down splits retain viewports, resize and close without de
 
 test('sidebar sections collapse independently and move between sidebars without replacing content',async()=>{
   await mountWorkbench();
-  assert.equal(document.querySelectorAll('.sidebar-sections[data-dock-area="left"] .sidebar-section').length,1,'activity rail keeps one exclusive left tool');
+  assert.equal(document.querySelectorAll('.sidebar-sections[data-dock-area="left"] > .sidebar-section').length,1,'activity rail keeps one exclusive left tool');
   assert.ok(!document.querySelector('.docked-sidebar > .dock-area > .dock-group > .dock-tabs [role="tablist"]'),'Unsplit sidebars use section headings; nested assistant tabs are allowed');
   const assistant=document.getElementById('model-prompt');
-  await click(document.querySelector('[aria-label="Collapse Explorer section"]'));
-  assert.equal(document.getElementById('sidebar-content-model').hidden,true);
   await click(document.getElementById('tab-tests'));await flush();
-  assert.equal(document.querySelectorAll('.sidebar-sections[data-dock-area="left"] .sidebar-section').length,1);
+  assert.equal(document.querySelectorAll('.sidebar-sections[data-dock-area="left"] > .sidebar-section').length,1);
   assert.ok(document.querySelector('.docked-sidebar.left [data-sidebar-section="test"]'));
   const target=document.querySelector('.sidebar-sections[data-dock-area="left"]');
   const event=new dom.window.Event('drop',{bubbles:true,cancelable:true});
@@ -2254,9 +2249,15 @@ test('closing all tabs shows recent models and relaunch reopens the focused work
   const original=harness.invoke.bind(harness);let newCalls=0;
   harness.invoke=async(command,args)=>{if(command==='new_scratchpad'){newCalls++;return structuredClone(harness.project);}return original(command,args);};
   await mountWorkbench();
+  const bar=document.querySelector('.app-status-bar');
   await click(document.querySelector('.dock-canvas .tab-close'));await flush();
   assert.equal(canvasTabs().length,0);
+  assert.equal(document.querySelector('.app-status-bar'),bar);
+  assert.equal(bar.querySelector('.footer-meta'),null);
+  assert.ok(bar.querySelector('.status-indicator'));
+  assert.ok(bar.querySelector('.footer-unit'));
   await closeWorkbenchTabs();
+  assert.equal(document.querySelector('.app-status-bar'),bar);
   assert.match(document.querySelector('.dock-welcome')?.textContent||'',/Cadpad|Open folder|Recent/);
   assert.ok(document.querySelector('.dock-welcome-recent .dock-welcome-open'),'closed tabs should still offer recent workspaces');
   await flush(230);await mountWorkbench();
@@ -2301,8 +2302,7 @@ test('tab keyboard navigation selects the next model without losing its assistan
   await mountWorkbench();
   await setValue(document.getElementById('model-prompt'),'Draft for rail');
   await act(async()=>harness.menu.onmessage('new-model'));await flush(30);
-  assert.equal(document.getElementById('model-prompt').textContent,'');
-  await setValue(document.getElementById('model-prompt'),'Draft for clamp');
+  assert.equal(document.getElementById('model-prompt').textContent,'Draft for rail');
   await act(async()=>canvasTabs()[1].dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'ArrowLeft',bubbles:true})));await flush();
   assert.equal(canvasTabs()[0].getAttribute('aria-selected'),'true');
   assert.equal(document.getElementById('model-prompt').textContent,'Draft for rail');
@@ -2310,12 +2310,23 @@ test('tab keyboard navigation selects the next model without losing its assistan
 
 test('clicking inside an inactive portaled canvas focuses its pane and viewport routing remains scoped',async()=>{
   const original=harness.invoke.bind(harness),second=fixture();second.workspace_id='workspace-2';second.name='Clamp';second.revision='r2';second.motion={...second.motion,workspace_id:'workspace-2',revision:'r2'};
+  second.model.parts=second.model.parts.slice(0,1);
   harness.invoke=async(command,args)=>command==='new_scratchpad'?second:original(command,args);
   await mountWorkbench();
+  const bar=document.querySelector('.docked-main + .app-status-bar');
+  assert.ok(bar);
+  assert.equal(bar.querySelector('.footer-meta').textContent,'2 parts');
   await act(async()=>harness.menu.onmessage('split-right'));await flush(20);
   await act(async()=>harness.menu.onmessage('new-model'));await flush(20);
+  assert.deepEqual([...document.querySelectorAll('.app-status-bar')],[bar]);
+  assert.equal(bar.querySelector('.footer-meta').textContent,'1 part');
+  const secondReadout=bar.querySelector('.hover-status');
+  assert.equal(harness.viewer.findLast(([name])=>name==='statusContainer')[1],secondReadout);
   const panes=document.querySelectorAll('.dock-canvas .dock-group');
   await act(async()=>panes[0].querySelector('.workspace').dispatchEvent(new dom.window.Event('pointerdown',{bubbles:true})));await flush();
+  assert.equal(bar.querySelector('.footer-meta').textContent,'2 parts');
+  assert.equal(secondReadout.isConnected,false);
+  assert.equal(harness.viewer.findLast(([name])=>name==='statusContainer')[1],bar.querySelector('.hover-status'));
   assert.ok(panes[0].classList.contains('focused'));
   assert.equal(panes[0].querySelector('[role="tab"]').getAttribute('aria-selected'),'true');
   await act(async()=>harness.view.onmessage({id:'second-view',workspace_id:'workspace-2',revision:'r2',command:'dimensions',arguments:{visible:true,scope:'all'}}));await flush();
@@ -2432,16 +2443,16 @@ test('dragging a compact sidebar heading moves its section and keeps its content
   const original=document.getElementById('panel-model');
   const stack=document.querySelector('.sidebar-sections[data-dock-area="right"]');
   const section=document.querySelector('[data-sidebar-section="assistant"]');
-  const target=section.querySelector('.sidebar-section-heading'),old=document.elementFromPoint;
+  const target=stack.querySelector('.sidebar-view-heading'),old=document.elementFromPoint;
   dockBounds(stack,900,100,300,400);dockBounds(section,900,100,300,400);dockBounds(target,900,100,300,40);
   document.elementFromPoint=()=>target;
   try{
-    await dockPointer(document.querySelector('[aria-label="Collapse Explorer section"]'),'pointerdown',50,50);
+    await dockPointer(document.querySelector('[aria-label="Move Explorer view"]'),'pointerdown',50,50);
     // Exact stack center — nearby compass bands would advertise a split.
     await dockPointer(window,'pointermove',1050,300);
     assert.match(document.querySelector('.dock-drag-ghost').textContent,/Move section/);
     await dockPointer(window,'pointerup',1050,300);await flush();
-    assert.deepEqual([...document.querySelectorAll('.docked-sidebar.right [data-sidebar-section]')].map(section=>section.dataset.sidebarSection),['model','assistant']);
+    assert.deepEqual([...document.querySelectorAll('.docked-sidebar.right .sidebar-sections[data-dock-area="right"] > [data-sidebar-section]')].map(section=>section.dataset.sidebarSection),['assistant','model']);
     assert.equal(document.getElementById('panel-model'),original);
     assert.equal(document.getElementById('sidebar-content-model').hidden,false);
   }finally{document.elementFromPoint=old;}
@@ -2451,11 +2462,11 @@ test('dragging a sidebar tool onto another pane edge splits that sidebar',async(
   await mountWorkbench();
   const stack=document.querySelector('.sidebar-sections[data-dock-area="right"]');
   // Headings occupy the top strip; splits must still win on edge zones there.
-  const target=document.querySelector('[data-sidebar-section="assistant"] .sidebar-section-heading');
+  const target=stack.querySelector('.sidebar-view-heading');
   const old=document.elementFromPoint;dockBounds(stack,900,100,300,400);dockBounds(target,900,100,300,40);
   document.elementFromPoint=()=>target;
   try{
-    await dockPointer(document.querySelector('[aria-label="Collapse Explorer section"]'),'pointerdown',50,50);
+    await dockPointer(document.querySelector('[aria-label="Move Explorer view"]'),'pointerdown',50,50);
     await dockPointer(window,'pointermove',910,120);
     assert.match(document.querySelector('.dock-drag-ghost').textContent,/Split left/);
     assert.ok(document.querySelector('.sidebar-sections .dock-drop-preview.left'));
@@ -2502,7 +2513,7 @@ test('stacked sidebar sections expose a vertical resize handle between expanded 
     await dockPointer(window,'pointerup',220,400);await flush();
     const joined=document.querySelector('.sidebar-sections[data-dock-area="left"]');
     assert.ok(joined?.classList.contains('is-stacked'));
-    assert.deepEqual([...joined.querySelectorAll('[data-sidebar-section]')].map(section=>section.dataset.sidebarSection),['model','test']);
+    assert.deepEqual([...joined.querySelectorAll(':scope > [data-sidebar-section]')].map(section=>section.dataset.sidebarSection),['model','test']);
     const resizer=joined.querySelector('[aria-label="Resize Explorer and Requirements"]');
     assert.ok(resizer);
     const modelSection=joined.querySelector('[data-sidebar-section="model"]');
@@ -2540,7 +2551,7 @@ test('pointer dragging a section can reopen a closed sidebar at the window edge'
   assert.ok(!document.querySelector('.docked-sidebar.right'),'Moving the last right tool closes the right sidebar');
   const body=document.querySelector('.dock-canvas .dock-body'),old=document.elementFromPoint;document.elementFromPoint=()=>body;
   try{
-    await dockPointer(document.querySelector('[aria-label="Collapse Explorer section"]'),'pointerdown',60,20);
+    await dockPointer(document.querySelector('[aria-label="Move Explorer view"]'),'pointerdown',60,20);
     await dockPointer(window,'pointermove',990,300);
     const target=document.querySelector('.dock-outer-target.right');assert.ok(target);dockBounds(target,970,0,30,600);
     await dockPointer(window,'pointermove',990,300);
@@ -2605,14 +2616,15 @@ test('Cmd+O replaces every model view with the selected project and cancellation
 });
 
 test('Explorer has independent CAD sections in the actual docked view',async()=>{
+  localStorage.clear();
   await mountWorkbench();
   const panel=document.getElementById('panel-model');
   assert.equal(document.querySelector('.docked-sidebar.left .sidebar-view-heading button').textContent,'Explorer');
   const buttons=[...panel.querySelectorAll('.sidebar-content-sections>.sidebar-section>.sidebar-section-heading button')];
   assert.ok(buttons.some(button=>button.textContent==='Models'));
-  assert.ok(buttons.some(button=>button.textContent==='Files'));
+  assert.ok(buttons.some(button=>button.textContent==='Parts'));
   const project=buttons.find(button=>button.textContent==='Models');
-  const model=buttons.find(button=>button.textContent==='Files');
+  const model=buttons.find(button=>button.textContent==='Parts');
   assert.equal(project.getAttribute('aria-expanded'),'true');
   assert.equal(model.getAttribute('aria-expanded'),'false');
   await click(model);
@@ -2630,7 +2642,7 @@ test('Explorer has independent CAD sections in the actual docked view',async()=>
   await click(model);
   await mountWorkbench();
   assert.ok(document.querySelector('#panel-model [aria-label="Expand Models section"]'));
-  assert.ok(document.querySelector('#panel-model [aria-label="Collapse Files section"]'));
+  assert.ok(document.querySelector('#panel-model [aria-label="Collapse Parts section"]'));
 });
 
 test('external file changes open a workspace tab with filters and conflict resolution',async()=>{
@@ -2698,10 +2710,14 @@ test('STL export reports preparation, destination, saving, and the outcome',asyn
   };
   await mountWorkbench();
   const toast=()=>document.querySelector('.app-toast')?.textContent;
+  const status=()=>document.querySelector('.app-status-bar .status-indicator')?.textContent;
   const exportStl=()=>act(async()=>harness.menu.onmessage('export-stl'));
 
+  assert.equal(document.querySelector('.app-header .status-indicator'),null);
+  assert.equal(status(),'Ready');
   await exportStl();
   assert.equal(toast(),'Preparing STL export…');
+  assert.equal(status(),'Preparing STL export…');
   const first=pending;
   assert.equal(first.args.format,'STL');
   assert.equal(first.args.revision,harness.project.revision);
@@ -2709,10 +2725,13 @@ test('STL export reports preparation, destination, saving, and the outcome',asyn
   assert.equal(pending,first,'a second click cannot start another export while this one is pending');
   await act(async()=>first.args.channel.onmessage('choose-destination'));
   assert.equal(toast(),'Choose where to save the STL file.');
+  assert.equal(status(),'Choose where to save the STL file.');
   await act(async()=>first.args.channel.onmessage('saving'));
   assert.equal(toast(),'Saving STL file…');
+  assert.equal(status(),'Saving STL file…');
   await act(async()=>first.resolve({name:'rail.stl'}));
   assert.equal(toast(),'Exported rail.stl.');
+  assert.equal(status(),'Ready');
 
   await exportStl();
   await act(async()=>pending.resolve({cancelled:true}));
@@ -2795,9 +2814,10 @@ test('activity rail and assistant stay mounted when switching model canvas tabs'
   const models=document.querySelector('[aria-label="Indexed models"]');
   const modelRow=[...models.querySelectorAll('.library-part-link')].find(row=>row.querySelector('.library-model-name')?.textContent==='Wheel');
   const sections=()=>[...explorer.querySelectorAll('.sidebar-content-sections>.sidebar-section')];
-  const filesSection=sections().find(section=>section.querySelector('.sidebar-section-heading button').textContent==='Files');
-  await click(filesSection.querySelector('.sidebar-section-heading button'));
-  const resizer=explorer.querySelector('[aria-label="Resize Models and Files"]');
+  const filesSection=sections().find(section=>section.querySelector('.sidebar-section-heading button').textContent==='Parts');
+  const filesToggle=filesSection.querySelector('.sidebar-section-heading button');
+  if(filesToggle.getAttribute('aria-expanded')!=='true')await click(filesToggle);
+  const resizer=explorer.querySelector('[aria-label="Resize Models and Parts"]');
   await act(async()=>resizer.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true})));
   const weight=sections()[0].style.getPropertyValue('--section-weight');
   models.closest('.explorer-section-host').scrollTop=29;
@@ -3387,6 +3407,8 @@ test('selecting another Explorer model preserves loading tabs and the latest sel
 
 test('filesystem notifications refresh Explorer meshes and external review through a shared watch',async()=>{
   const original=harness.invoke.bind(harness);
+  harness.project.workspace_id='workspace-watch';
+  harness.project.motion={...harness.project.motion,workspace_id:'workspace-watch'};
   harness.project.external_tracking=true;
   let changed=false,sourceReads=0,externalReads=0;
   const watches=[];
@@ -3409,9 +3431,6 @@ test('filesystem notifications refresh Explorer meshes and external review throu
   await act(async()=>watches[0].onmessage({kind:'changed'}));await flush(20);
   assert.ok(sourceReads>before);assert.ok(externalReads>checks);
   assert.ok(document.querySelector('[aria-label="Review files changed outside Cadpad"]'));
-  assert.ok([...document.querySelectorAll('.library-file-link')].some(row=>row.title==='new/added.py'));
-  const text=document.getElementById('panel-model').textContent;
-  assert.match(text,/new.stl/);assert.doesNotMatch(text,/old.stl/);
 });
 
 
@@ -3634,6 +3653,71 @@ test('a finished agent turn can be reviewed as a red/green geometry diff',async(
   await act(async()=>{window.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Escape'}));});await flush();
   assert.equal(document.querySelector('.review-banner'),null,'Escape leaves review');
   assert.equal(harness.viewport.review,null);
+});
+
+test('the project Assistant reviews changes in the model tab it edited',async()=>{
+  const original=harness.invoke.bind(harness);
+  const workspace='review-model-view',before='review-model-before',after='review-model-after';
+  const entry='cad/bracket.py',builder='bracket';
+  let revision=before,messages=[],capturedBeforeTurn=false;
+  const triangles=new Uint32Array([0,1,2]).buffer;
+  const vertices=height=>new Float32Array([0,0,height,10,0,height,0,10,height]).buffer;
+  const model=()=>{
+    const project=fixture(),height=revision===before?10:16,part=project.model.parts[0];
+    return {...project,workspace_id:workspace,revision,model_parent:project.workspace_id,model_entry:{entry,builder},
+      motion:{...project.motion,workspace_id:workspace,revision},
+      model:{parts:[{...part,volume:height*100,mesh:{...part.mesh,buffers:{
+        vertices:{handle:'vertices',bytes:vertices(height).byteLength},
+        triangles:{handle:'triangles',bytes:triangles.byteLength},
+      }}}]}};
+  };
+  harness.invoke=async(command,args)=>{
+    if(command==='project_source_index')return {files:[{path:entry,description:'Bracket',diagnostic:null,
+      builders:[{id:builder,label:'bracket()',kind:'geometry_candidate',available:true,reason:'',line:1}]}]};
+    if(command==='open_project_model')return {project:model(),job:{id:'build-bracket',state:'succeeded',diagnostics:{}}};
+    if(command==='project'&&args.workspace===workspace)return model();
+    if(command==='artifact'&&args.workspace===workspace){
+      assert.equal(args.revision,revision,'only current mesh artifacts are available');
+      if(args.handle==='vertices'){
+        capturedBeforeTurn||=revision===before;
+        return vertices(revision===before?10:16);
+      }
+      return triangles;
+    }
+    if(command==='agent_conversation')return {active_chat_id:'model-review-chat',
+      chats:[{id:'model-review-chat',title:'Bracket',message_count:messages.length}],messages,turn:null};
+    if(command==='agent_start'){
+      assert.equal(args.workspace,harness.project.workspace_id);
+      assert.equal(args.modelWorkspace,workspace);
+      messages=[{role:'user',text:args.prompt,checkpoint_revision:harness.project.revision,
+        model_workspace:workspace,model_checkpoint_revision:before},{role:'assistant',text:'Made it taller.'}];
+      revision=after;
+    }
+    return original(command,args);
+  };
+  await mountWorkbench();await flush(20);
+  await expandModelFolders('cad');
+  await click(document.querySelector('#panel-model .library-part-link'));await flush(25);
+  const viewport=harness.viewports.find(view=>view.hasScene(workspace,before));
+  assert.ok(viewport,'the model tab is showing the starting revision');
+  await submitPrompt('Make the bracket taller');await flush(20);
+  await act(async()=>{
+    for(const [command,args] of harness.calls){
+      if(command==='connect_activity')args.channel.onmessage({kind:'refresh',workspace_id:workspace});
+    }
+  });await flush(40);
+  assert.ok(viewport.hasScene(workspace,after),'the model tab is showing the edited revision');
+  assert.ok(capturedBeforeTurn,'the model mesh was captured before the turn changed it');
+  const reviewButton=button('Review changes');
+  assert.ok(reviewButton,'the shared Assistant offers a review for the model edit');
+  await click(reviewButton);await flush(60);
+  assert.ok(viewport.review?.added.length&&viewport.review?.removed.length,'the model tab receives the geometry diff');
+  assert.ok(harness.viewports.every(view=>view===viewport||!view.review),'other tabs keep their normal view');
+  assert.match(document.querySelector('.review-banner').textContent,/Volume \+600 mm³/);
+  assert.ok(button('Exit review'),'the shared Assistant reflects review mode');
+  await click(button('Done'));
+  assert.equal(viewport.review,null);
+  assert.ok(button('Review changes'),'leaving review resets the Assistant control');
 });
 
 test('pressing the restore button on a previous message shows a confirmation dialog before reverting',async()=>{

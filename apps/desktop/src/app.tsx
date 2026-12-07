@@ -7,17 +7,18 @@ import {connectNativeStream,messageChannel} from './native-stream';
 import {createPortal} from 'react-dom';
 import type {SessionHost,ToolTab} from './session-host';
 import {MAX_REFERENCES,type FacePickCanvas,type RequirementFace} from './session-host';
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { invoke, Channel } from '@tauri-apps/api/core';
 import { CadViewport, diffSurfaces, type ReviewDiff, sceneEntity, sameEntity, referenceLetter, recordedFrameAt, type Inspection, type Entity, type SceneModel, type SelectionMode, type Scope, type MotionSnapshot } from '@cadpad/viewer';
 import './style.css';
 import {Icon,humanLabel,errorSummary,ModelOpening,PropertySummary,type IconName} from './ui';
 import {Requirements,useProjectModels} from './requirements';
 import {ChipText,QuestionFlow} from './requirement-cards';
+import {ChipPreviewWorkspace} from './chip-preview';
 import {useRequirementCatalog} from './requirement-catalog';
 import {placementAffected,placementNotice,type PlacementsScan} from './placement-review';
 import {questionsOf} from './requirement-review';
-import {mentionedModels} from './requirement-tokens';
+import {mentionedModels,parseTokens} from './requirement-tokens';
 import {PanelResizeHandle,usePanelSizes} from './panel-resize';
 import {AssistantChatDock,chatTabIds,type ChatOrigin,type ChatSummary} from './assistant-chats';
 import {BuildDiagnostics} from './build-diagnostics';
@@ -25,7 +26,9 @@ import {ProjectEntry,type EntrySelection} from './project-entry';
 import {ModelHistory} from './model-history';
 import {captureSurfaces,rememberSnapshot,reviewSnapshot,volumeChange} from './model-review';
 import {ExternalChangesPanel} from './external-changes';
-import {LENGTH_UNIT_LABEL,formatLength,setLengthUnit,useLengthUnit} from './units';
+import {formatLength,useLengthUnit} from './units';
+import {toggleGridVisible,useGridVisible} from './grid-preference';
+import {StatusBar} from './status-bar';
 import {AppAlert} from './app-alert';
 import {Toast} from './toast';
 import {ConfirmDialog} from './confirm-dialog';
@@ -74,7 +77,7 @@ export type Project = { project_directory?:string|null; unsaved_changes?:boolean
 export function hasUnsavedChanges(project:Project){
   return project.unsaved_changes??(project.model_parent?!!project.model_source_dirty:project.dirty);
 }
-type Job = { id:string;state:string;diagnostics:unknown;actor?:string };
+type Job = { id:string;kind?:string;state:string;diagnostics:unknown;actor?:string };
 /** `context_tokens`/`context_window` are levels (latest request); the rest are sums over the chat. */
 type TokenUsage = {input_tokens:number;output_tokens:number;cached_input_tokens?:number;context_tokens?:number;context_window?:number};
 /** Composer label and tooltip: how full the context is, with what the chat has processed in the tooltip. */
@@ -105,7 +108,14 @@ type AgentTurn = {id:string;workspace_id:string;chat_id?:string;state:'running'|
 type PendingAgentStart={workspace:string;cancelRequested:boolean;turn?:AgentTurn;stopping?:Promise<AgentTurn>};
 type AttachedEntity=Entity&{workspace_id?:string;fill_entities?:Entity[]};
 type ChatReference={letter:string;instance_id:string;entity_id:string;part:string;label:string;file?:string;line?:number;workspace_id?:string};
-type ChatMessage = {image?:string;images?:string[];checkpoint_revision?:string;/** The turn's actor; present when the chat can undo only its own changes. */actor?:string;role:string;text:string;/** The user's own words when `text` wraps them in app instructions. */display?:string;references?:ChatReference[];folders?:string[];steps?:AgentStep[];state?:AgentTurn['state'];error?:AgentTurn['error']};
+type ChatMessage = {image?:string;images?:string[];checkpoint_revision?:string;model_workspace?:string;model_checkpoint_revision?:string;/** The turn's actor; present when the chat can undo only its own changes. */actor?:string;role:string;text:string;/** The user's own words when `text` wraps them in app instructions. */display?:string;references?:ChatReference[];folders?:string[];steps?:AgentStep[];state?:AgentTurn['state'];error?:AgentTurn['error']};
+type ReviewTarget={workspace:string;before:string;after:string};
+/** A message's geometry references not already shown as face chips in its text (as requirement drafts write them). */
+function unlistedReferences(message:ChatMessage):ChatReference[]{
+  if(!message.references?.length)return [];
+  const inline=new Set(parseTokens(message.display??message.text).flatMap(segment=>segment.kind==='face'?[segment.letter]:[]));
+  return inline.size?message.references.filter(reference=>!inline.has(reference.letter)):message.references;
+}
 type QueuedPrompt={id:number;workspace:string;chatId?:string;submission:string;display?:string;origin?:ChatOrigin;modelWorkspace?:string;message:ChatMessage;references:AttachedEntity[];image:string|null;images:string[];imageIsReference:boolean;folders:string[];revision:string};
 type MessageEdit=Pick<ChatMessage,'image'|'images'|'references'|'folders'|'text'|'checkpoint_revision'|'display'>&{chatId:string;index:number;/** The sent prompt when only `display` was shown for editing. */wrapped?:string};
 /** Replace the shown words inside an app-wrapped prompt, keeping its instructions. */
@@ -147,8 +157,14 @@ export function App({host}:{host?:SessionHost}={}) {
   const [panelSizes,resizePanel]=usePanelSizes();
   const hoverStatus=useRef<HTMLSpanElement>(null);
   const lengthUnit=useLengthUnit(),lengthUnitRef=useRef(lengthUnit);lengthUnitRef.current=lengthUnit;
+  const gridVisible=useGridVisible(),gridVisibleRef=useRef(gridVisible);gridVisibleRef.current=gridVisible;
   const container = useRef<HTMLDivElement>(null), viewer = useRef<CadViewport|null>(null);
+  const attachHoverStatus=useCallback((node:HTMLSpanElement|null)=>{
+    hoverStatus.current=node;
+    if(node)viewer.current?.setStatusContainer(node);
+  },[]);
   useEffect(()=>{viewer.current?.setLengthUnit(lengthUnit);},[lengthUnit]);
+  useEffect(()=>{viewer.current?.setGrid(gridVisible);},[gridVisible]);
   const sessionAlive=useRef(true);
   useEffect(()=>{sessionAlive.current=true;return()=>{sessionAlive.current=false;};},[]);
   const [project,setProject] = useState<Project|null>(null), [job,setJob] = useState<Job|null>(null);
@@ -202,7 +218,9 @@ export function App({host}:{host?:SessionHost}={}) {
   const [startupError,setStartupError]=useState(''),[viewportAttempt,setViewportAttempt]=useState(0);
   const [viewStatus,setViewStatus]=useState<ViewStatus|null>(null),[viewAttempt,setViewAttempt]=useState(0);
   // Geometry review compares a captured pre-turn surface with the presented revision.
-  const [review,setReview]=useState<{workspace:string;before:string;after:string;diff:ReviewDiff|null;error?:string}|null>(null),[,setSnapshotGeneration]=useState(0);
+  const [review,setReview]=useState<(ReviewTarget&{diff:ReviewDiff|null;error?:string})|null>(null);
+  const [remoteReview,setRemoteReview]=useState<ReviewTarget|null>(null);
+  const reviewRequest=useRef(0);
   const cameraIntent=useRef<{workspace:string;revision:string;action:CameraAction}|null>(null);
   const [properties,setProperties] = useState<Inspection|null>(null);
   const [inspectStatus,setInspectStatus]=useState('');
@@ -272,7 +290,21 @@ export function App({host}:{host?:SessionHost}={}) {
   const displayRetry = useRef(false);
   const [notice,setNotice] = useState('');
   const [exportStatus,setExportStatus]=useState<{workspace:string;message:string}|null>(null);
+  const [sharedExportStatus,setSharedExportStatus]=useState<{workspace:string;message:string}|null>(null);
+  const [focusJob,setFocusJob]=useState<{workspace:string;job:Job}|null>(null);
   const exporting=useRef(false);
+  function publishExportStatus(next:{workspace:string;message:string}|null){
+    setExportStatus(next);
+    if(typeof window!=='undefined'&&typeof CustomEvent==='function'){
+      window.dispatchEvent(new CustomEvent('cadpad-export-status',{detail:next}));
+    }
+  }
+  useEffect(()=>{
+    if(!host?.chrome)return;
+    const onExportStatus=(event:Event)=>setSharedExportStatus((event as CustomEvent<{workspace:string;message:string}|null>).detail??null);
+    window.addEventListener('cadpad-export-status',onExportStatus);
+    return()=>window.removeEventListener('cadpad-export-status',onExportStatus);
+  },[host?.chrome]);
   /** Bumped when the agent re-presents the canvas, so a cosmetic makeover plays once. */
   const [makeover,setMakeover]=useState(0);
   const makeoverTimer=useRef<number|null>(null);
@@ -524,7 +556,8 @@ export function App({host}:{host?:SessionHost}={}) {
     try{
       const result=await invoke<{messages:ChatMessage[];turn:AgentTurn|null;active_chat_id:string;chats:ChatSummary[]}>('agent_chat',{workspace,action,chatId:id??null});
       if(chatScope()!==workspace)return false;
-      acceptChat(workspace,result);if(action==='remove'&&id)updateQueued(list=>{const next=list.filter(item=>item.chatId!==id);if(!next.some(item=>item.workspace===workspace))queueBlocked.current.delete(workspace);return next;});if(action==='new'){setPrompt('');setAttachedImage(null);}setOmitted(new Set());focusPromptPending.current=true;requestAnimationFrame(()=>{const input=document.getElementById('model-prompt');if(input){focusPromptPending.current=false;input.focus();}});return true;
+      const previousChatId=selectedChat.current?.id;
+      acceptChat(workspace,result);if(action==='remove'&&id)updateQueued(list=>{const next=list.filter(item=>item.chatId!==id);if(!next.some(item=>item.workspace===workspace))queueBlocked.current.delete(workspace);return next;});if(action==='new'){setPrompt('');setAttachedImage(null);}setOmitted(new Set());focusPromptPending.current=true;if(result.active_chat_id===previousChatId)requestAnimationFrame(()=>{const input=document.getElementById('model-prompt');if(input){focusPromptPending.current=false;input.focus();}});return true;
     }catch(error){if(chatScope()===workspace)setError(message(error));return false;}
     finally{chatChangePending.current=null;setChatBusy(false);}
   }
@@ -632,16 +665,16 @@ export function App({host}:{host?:SessionHost}={}) {
         captureSurfaces(current.workspace_id,current.revision,current.model,loadArtifact(current.workspace_id,current.revision)),
         new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error('Snapshot timed out')),3000);}),
       ]);
-      rememberSnapshot(snapshot);setSnapshotGeneration(n=>n+1);
+      rememberSnapshot(snapshot);
     }catch{/* Review is optional; the turn starts without a baseline. */}
     finally{clearTimeout(timer);}
   }
-  async function startReview(before:string){
+  async function startReview(target:ReviewTarget){
     const current=currentProject.current;
-    const baseline=current&&reviewSnapshot(current.workspace_id,before);
-    if(!current||!baseline)return;
-    const target={workspace:current.workspace_id,before,after:current.revision};
-    const same=(state:typeof review)=>state?.workspace===target.workspace&&state.before===before&&state.after===target.after;
+    if(current?.workspace_id!==target.workspace||current.revision!==target.after)return;
+    const baseline=reviewSnapshot(target.workspace,target.before);
+    if(!baseline)return;
+    const request=++reviewRequest.current;
     viewer.current?.setReview(null);setReview({...target,diff:null});
     try{
       const after=await captureSurfaces(target.workspace,target.after,current.model,loadArtifact(target.workspace,target.after));
@@ -649,13 +682,20 @@ export function App({host}:{host?:SessionHost}={}) {
       await new Promise(resolve=>setTimeout(resolve,16));
       const diff=diffSurfaces(baseline.parts,after.parts);
       const now=currentProject.current,viewport=viewer.current;
-      if(now?.workspace_id!==target.workspace||now.revision!==target.after)return;
+      if(!sessionAlive.current||request!==reviewRequest.current||now?.workspace_id!==target.workspace||now.revision!==target.after)return;
       if(!viewport?.hasScene(target.workspace,target.after))throw new Error('The model view is not ready.');
       viewport.setReview(diff);
-      setReview(state=>same(state)?{...target,diff}:state);
-    }catch(error){setReview(state=>same(state)?{...target,diff:null,error:message(error)}:state);}
+      setReview({...target,diff});
+    }catch(error){if(sessionAlive.current&&request===reviewRequest.current)setReview({...target,diff:null,error:message(error)});}
   }
-  function endReview(){viewer.current?.setReview(null);setReview(null);}
+  function endReview(){reviewRequest.current++;viewer.current?.setReview(null);setReview(null);}
+  function toggleReview(target:ReviewTarget,open:boolean){
+    if(currentProject.current?.workspace_id===target.workspace){
+      if(open)void startReview(target);else endReview();
+    }else{
+      window.dispatchEvent(new CustomEvent('cadpad-canvas-review',{detail:{target,open}}));
+    }
+  }
   async function sendPrompt(submission?:string,chatId?:string,edit?:MessageEdit,modelWorkspace?:string,queued?:QueuedPrompt,options:{display?:string;image?:string;references?:AttachedEntity[];origin?:ChatOrigin;onTurn?:(turn:AgentTurn)=>void}={}):Promise<boolean>{
     const {display,origin}=queued??options;
     const latest=currentProject.current;
@@ -734,7 +774,9 @@ export function App({host}:{host?:SessionHost}={}) {
       if(!queued)setScrollTrigger(n=>n+1);
     }
     if(!edit&&!queued)clearDraft(targetChat,submitted);
-    if(workspace===current.workspace_id&&(modelWorkspace??current.workspace_id)===current.workspace_id)await rememberBeforeTurn(current);
+    const targetWorkspace=modelWorkspace??current.workspace_id;
+    if(targetWorkspace===current.workspace_id)await rememberBeforeTurn(current);
+    else await invoke<Project>('project',{workspace:targetWorkspace}).then(rememberBeforeTurn).catch(()=>{});
     try{
       const turn=await invoke<AgentTurn>('agent_start',{workspace,...((modelWorkspace??current.workspace_id)!==workspace?{modelWorkspace:modelWorkspace??current.workspace_id}:{}),prompt:submitted,references:attached,image,...(images.length>1?{images}:{}),folders,...(display?{display}:{}),...(origin?{origin}:{}),...(targetChat&&targetChat!=='new'?{chatId:targetChat}:{})});
       if(turn.workspace_id!==workspace)throw new Error('Agent reply belongs to another workspace');
@@ -900,8 +942,11 @@ export function App({host}:{host?:SessionHost}={}) {
     channel.onmessage=event=>{
       const current=currentProject.current;
       const focusWs=hostRef.current?.chrome?hostRef.current.focusWorkspace:'';
-      if(focusWs&&event.workspace_id===focusWs&&focusWs!==current?.workspace_id&&(event.kind==='refresh'||event.job&&!['queued','running'].includes(event.job.state))){
-        invoke<Project>('project',{workspace:focusWs}).then(next=>{if(hostRef.current?.focusWorkspace===focusWs)setFocusProject(next);}).catch(()=>{});
+      if(focusWs&&event.workspace_id===focusWs&&focusWs!==current?.workspace_id){
+        if(event.job)setFocusJob({workspace:focusWs,job:event.job});
+        if(event.kind==='refresh'||event.job&&!['queued','running'].includes(event.job.state)){
+          invoke<Project>('project',{workspace:focusWs}).then(next=>{if(hostRef.current?.focusWorkspace===focusWs)setFocusProject(next);}).catch(()=>{});
+        }
       }
       if(!current || event.workspace_id!==current.workspace_id&&event.kind!=='refresh')return;
       if(event.job){liveJob.current=event.job;setJob(event.job);}
@@ -1156,7 +1201,7 @@ export function App({host}:{host?:SessionHost}={}) {
         }
         if(origin==='replacement'&&current&&intendedSelection(current))return;setSelection(entity,origin!=='replacement');},item=>{if(!active||!item.parameter)return;const current=currentProject.current;if(!current||!viewport.hasScene(current.workspace_id,current.revision))return;setPanel('model');requestAnimationFrame(()=>document.getElementById(`parameter:${item.parameter}`)?.focus());},state=>{if(!active)return;setGraphicsLost(state==='lost');if(state==='restored')setViewAttempt(attempt=>attempt+1);},()=>hostRef.current?.openTiming?.('pick'));
       hostRef.current?.openTiming?.('renderer');
-      viewer.current=viewport;viewport.setLengthUnit(lengthUnitRef.current);if(hoverStatus.current)viewport.setStatusContainer(hoverStatus.current);setGraphicsLost(false);
+      viewer.current=viewport;viewport.setLengthUnit(lengthUnitRef.current);viewport.setGrid(gridVisibleRef.current);if(hoverStatus.current)viewport.setStatusContainer(hoverStatus.current);setGraphicsLost(false);
       return()=>{active=false;viewer.current=null;viewport.dispose();};
     }catch(error){viewer.current=null;setStartupError(message(error));return()=>{active=false;};}
   },[viewportAttempt]);
@@ -1201,7 +1246,33 @@ export function App({host}:{host?:SessionHost}={}) {
     return () => { active=false;viewport.cancelLoad(); };
   },[project?.workspace_id,project?.revision,project?.display_generation,project?.display_error?.code,viewAttempt,graphicsLost,viewportAttempt,host?.visible]);
   // Any scene replacement drops the overlay; the review state follows it.
-  useEffect(()=>{viewer.current?.setReview(null);setReview(null);},[project?.workspace_id,project?.revision,project?.display_generation,viewAttempt,viewportAttempt,graphicsLost]);
+  useEffect(()=>{endReview();},[project?.workspace_id,project?.revision,project?.display_generation,viewAttempt,viewportAttempt,graphicsLost,host?.active]);
+  useEffect(()=>{
+    if(!host?.active)return;
+    const request=(event:Event)=>{
+      const {target,open}=(event as CustomEvent<{target:ReviewTarget;open:boolean}>).detail;
+      const current=currentProject.current;
+      if(current?.workspace_id!==target.workspace||current.revision!==target.after)return;
+      if(open)void startReview(target);else endReview();
+    };
+    window.addEventListener('cadpad-canvas-review',request);
+    return()=>window.removeEventListener('cadpad-canvas-review',request);
+  },[host?.active]);
+  useEffect(()=>{
+    if(!host?.chrome)return;
+    const receive=(event:Event)=>{
+      const {workspace,target}=(event as CustomEvent<{workspace:string;target:ReviewTarget|null}>).detail;
+      if(workspace===hostRef.current?.focusWorkspace)setRemoteReview(target);
+    };
+    window.addEventListener('cadpad-canvas-review-changed',receive);
+    return()=>window.removeEventListener('cadpad-canvas-review-changed',receive);
+  },[host?.chrome]);
+  useEffect(()=>{
+    if(!host?.active||host.chrome||!project)return;
+    const publish=(target:ReviewTarget|null)=>window.dispatchEvent(new CustomEvent('cadpad-canvas-review-changed',{detail:{workspace:project.workspace_id,target}}));
+    publish(review);
+    return()=>{if(review)publish(null);};
+  },[host?.active,host?.chrome,project?.workspace_id,review?.before,review?.after]);
   useEffect(()=>{
     if(!review)return;
     const leave=(event:KeyboardEvent)=>{if(event.key==='Escape'&&!event.defaultPrevented){event.preventDefault();endReview();}};
@@ -1413,10 +1484,10 @@ export function App({host}:{host?:SessionHost}={}) {
     exporting.current=true;
     const {workspace,format}=args;
     const channel=new Channel<'choose-destination'|'saving'>();
-    channel.onmessage=phase=>setExportStatus({workspace,message:phase==='saving'?`Saving ${format} file…`:`Choose where to save the ${format} file.`});
+    channel.onmessage=phase=>publishExportStatus({workspace,message:phase==='saving'?`Saving ${format} file…`:`Choose where to save the ${format} file.`});
     setError('');
     setNotice('');
-    setExportStatus({workspace,message:`Preparing ${format} export…`});
+    publishExportStatus({workspace,message:`Preparing ${format} export…`});
     try {
       const result=await invoke<{cancelled:true}|{name:string}>('export',{...args,channel});
       if(activeWorkspace.current===workspace){
@@ -1430,7 +1501,7 @@ export function App({host}:{host?:SessionHost}={}) {
     }finally{
       channel.onmessage=()=>{};
       exporting.current=false;
-      setExportStatus(null);
+      publishExportStatus(null);
     }
   }
   async function download(format:string){
@@ -1491,7 +1562,7 @@ export function App({host}:{host?:SessionHost}={}) {
       const draft=await invoke<Project>('new_scratchpad');
       const created=await invoke<Project&{cancelled?:boolean}>('save_project',{workspace:draft.workspace_id,revision:draft.revision,saveAs:true});
       if(created.cancelled)return;
-      if(hostRef.current){hostRef.current.onOpen(created);return;}
+      if(hostRef.current){hostRef.current.onOpen(created,{replace:true});return;}
       adopt(created);setJob(null);setSelection(null);setExternal(null);setNotice('');
     }catch(error){setError(message(error));}finally{setBusy(false);}
   }
@@ -1624,7 +1695,7 @@ export function App({host}:{host?:SessionHost}={}) {
     const mentions=mentioned.length>1||others.length?`\nThe requirement mentions these project models (as @[Label](entry#builder) tokens): ${mentioned.map(describeModel).join('; ')}. Consider every one of them when inspecting and writing checks.`:'';
     const references=faces.map(({revision,instance_id,entity_id,workspace_id})=>({revision,instance_id,entity_id,workspace_id}));
     const faceContext=faces.length?`\nFaces the user picked on the canvas appear in the text as @[File / Part](face:A) tokens (the part may follow, as face:A@file#builder/part; keep tokens exactly as written). A token with =id, as face:A=plane_3@file#builder/part, is already resolved: that id is the engine's face id, so use it as written in placement_faces and do not look it up again, lettered like the attached geometry references. Each line below names the model the face was picked on. For a face on a model file (STL or STEP), or on a code model in a claim with a model file, call find_model_face with that model and the face's workspace_id to get its face id; faces that show where one model sits in the other (a slot, pocket or seat) go in the claim's placement_faces (the face the part rests on). A face lies only on the model it was picked on: if that model is not one the requirement is about, do not bind the face to another model or guess a substitute; tell me which model it is on and ask me to pick it again on the model I mean. Use the resolved geometry to bind the intended faces:\n${faces.map((face,index)=>`${face.letter} (on ${face.model?describeModel(face.model):'the model shown in the canvas'}) = ${JSON.stringify(references[index])}`).join('\n')}`:'';
-    const request=(id?`Edit the requirement with ID ${id} for ${target}. Call list_requirements first and read its print, then compile_requirement with the changed IR.\n`:`Create a requirement for ${target} from this free-text requirement:\n`)+intent+mentions+faceContext+'\nUse compile_requirement on the IR (keep @[Label](entry#builder) chips as written and give every number a source), apply edit_ir fixes and propose edit_source changes (for attachments across models, use mounts directly; a claim between a model file (STL or STEP) and another model is checked by placing them together: keep it between the two parts, write "fits in a slot, pocket or hole" as no_overlap (not inside) and put the face the part rests on in placement_faces; any other claim that names parts of several code models needs an assembly: follow its skeleton, publishing each part with origin="entry.py#builder" and placing it with place(), then retarget the claim). If ask_user or E_VAGUE remains, save_requirement_draft with its diagnostics so I can answer in Requirements. When compilation succeeds, save_requirement_draft for review. Never invent numbers: take them from my text, the model or the library, or propose them marked inferred. Do not run it and do not approve it: I review the print and approve it myself. Explain the requirement only from its print. Geometry only.';
+    const request=(id?`Edit the requirement with ID ${id} for ${target}. Call list_requirements first and read its print, then compile_requirement with the changed IR.\n`:`Create a requirement for ${target} from this free-text requirement:\n`)+intent+mentions+faceContext+'\nUse compile_requirement on the IR (keep @[Label](entry#builder) chips as written and give every number a source), apply edit_ir fixes and propose edit_source changes (for a claim across models, first call list_checks_between_models with them and pick the rule whose summary matches what I meant; a claim it reports as placed_together is checked by placing the models together: keep it between the two parts, write "fits in a slot, pocket or hole" as no_overlap (not inside) and put the face the part rests on in placement_faces; any other claim that names parts of several code models needs an assembly: follow its skeleton, publishing each part with origin="entry.py#builder" and placing it with place(), then retarget the claim). If ask_user or E_VAGUE remains, save_requirement_draft with its diagnostics so I can answer in Requirements. When compilation succeeds, save_requirement_draft for review. Never invent numbers: take them from my text, the model or the library, or propose them marked inferred. Do not run it and do not approve it: I review the print and approve it myself. Explain the requirement only from its print. Geometry only.';
     // A new requirement opens its own chat so it is not mixed with an open conversation.
     // Several can be drafted at once, each in its own chat.
     if(!id&&selectedChat.current?.id&&!await changeChat('new'))throw new Error('Couldn’t open a new chat for this requirement. Try again.');
@@ -1686,6 +1757,7 @@ export function App({host}:{host?:SessionHost}={}) {
       case 'select-fill':setFillSelection(value=>!value);break;
       case 'scope-selected':setScope('selected');break;case 'scope-pinned':setScope('pinned');break;case 'scope-all':setScope('all');break;
       case 'dimensions':setDimensions(value=>!value);break;
+      case 'grid':toggleGridVisible();break;
       case 'advanced':setAdvancedView(value=>!value);break;
       case 'isolate':isolatePart();break;
       case 'show-all':showAllParts();break;
@@ -1702,7 +1774,7 @@ export function App({host}:{host?:SessionHost}={}) {
     const refresh=()=>setEditing(!!document.activeElement?.matches('input:not([type=range]):not([type=checkbox]),textarea,[contenteditable=true]'));
     document.addEventListener('focusin',refresh);document.addEventListener('focusout',refresh);return()=>{document.removeEventListener('focusin',refresh);document.removeEventListener('focusout',refresh);};
   },[]);
-  useEffect(()=>{if(host&&!host.active)return;void invoke('update_native_menu',{status:{has_project:!!project,has_parts:!!project?.model.parts.length,working,busy,can_undo:!!project?.activity.some(job=>job.state==='succeeded'),editing,dimensions,advanced:advancedView,document_name:project?.name||'Untitled',inspector:panel,model_browser_open:modelOpen,motion_panel_open:motionOpen,has_selection:!!selection,has_hidden_parts:!!hidden.size,selection_mode:selectionMode,fill_selection:fillSelection,dimension_scope:scope,workspaces:workspaces.filter(ws=>!ws.model_parent).map(ws=>({id:ws.workspace_id,name:ws.name,selected:ws.workspace_id===(project?.model_parent||project?.workspace_id),running:!!ws.running}))}}).catch(e=>setError(message(e)));},[project?.workspace_id,project?.name,project?.revision,project?.model.parts.length,working,busy,editing,dimensions,advancedView,panel,modelOpen,motionOpen,selection,hidden,selectionMode,fillSelection,scope,workspaces,host?.active]);
+  useEffect(()=>{if(host&&!host.active)return;void invoke('update_native_menu',{status:{has_project:!!project,has_parts:!!project?.model.parts.length,working,busy,can_undo:!!project?.activity.some(job=>job.state==='succeeded'),editing,dimensions,grid:gridVisible,advanced:advancedView,document_name:project?.name||'Untitled',inspector:panel,model_browser_open:modelOpen,motion_panel_open:motionOpen,has_selection:!!selection,has_hidden_parts:!!hidden.size,selection_mode:selectionMode,fill_selection:fillSelection,dimension_scope:scope,workspaces:workspaces.filter(ws=>!ws.model_parent).map(ws=>({id:ws.workspace_id,name:ws.name,selected:ws.workspace_id===(project?.model_parent||project?.workspace_id),running:!!ws.running}))}}).catch(e=>setError(message(e)));},[project?.workspace_id,project?.name,project?.revision,project?.model.parts.length,working,busy,editing,dimensions,gridVisible,advancedView,panel,modelOpen,motionOpen,selection,hidden,selectionMode,fillSelection,scope,workspaces,host?.active]);
   useEffect(()=>{
     const dialog=settingsDialog.current;if(!dialog)return;
     if(providerOpen&&!dialog.open)dialog.showModal();else if(!providerOpen&&dialog.open)dialog.close();
@@ -1764,6 +1836,31 @@ export function App({host}:{host?:SessionHost}={}) {
     invoke<typeof modelHistory>('model_history',{workspace:project.workspace_id}).then(items=>{if(active)setModelHistory(items);}).catch(()=>{});
     return()=>{active=false;};
   },[project?.workspace_id,project?.revision]);
+  const exportMessage=exportStatus?.workspace===project?.workspace_id?exportStatus?.message:undefined;
+  const resolveStatusSignal=(targetProject:Project|null,targetJob:Job|null|undefined,targetExport:string|undefined,includeView:boolean):{tone:'working'|'error'|'warn'|'ready';label:string;detail?:string}|null=>{
+    if(targetExport)return {tone:'working',label:targetExport};
+    if(cloudGenerating)return {tone:'working',label:'Generating model…'};
+    if(targetJob&&['queued','running'].includes(targetJob.state))return {tone:'working',label:targetJob.kind==='repair_display'?'Restoring display…':'Building model…'};
+    if(agentWorking||agentSending)return {tone:'working',label:agentActivity||'Assistant working…'};
+    if(busy)return {tone:'working',label:'Working…'};
+    if(error)return {tone:'error',label:'Action needed',detail:errorSummary(error)};
+    if(targetJob?.state==='failed')return {tone:'error',label:'Build failed'};
+    if(targetProject?.display_error)return {tone:'warn',label:'Display needs restore',detail:targetProject.display_error.message};
+    if(includeView&&scenePhase==='loading')return {tone:'working',label:'Loading 3D view…'};
+    if(includeView&&scenePhase==='failed')return {tone:'error',label:'3D view error',detail:startupError||viewStatus?.message};
+    if(includeView&&scenePhase==='lost')return {tone:'warn',label:'Graphics interrupted'};
+    if(targetProject)return {tone:'ready',label:'Ready'};
+    return null;
+  };
+  const statusTargetJob=host?.chrome&&displayProject&&displayProject.workspace_id!==project?.workspace_id
+    ?(focusJob?.workspace===displayProject.workspace_id?focusJob.job:displayProject.activity.at(-1))
+    :job;
+  const statusExportMessage=sharedExportStatus?.workspace===displayProject?.workspace_id?sharedExportStatus?.message:exportMessage;
+  const statusSignal=resolveStatusSignal(displayProject,statusTargetJob,statusExportMessage,!remoteSelection);
+  const statusIndicator=statusSignal&&<div className={`status-indicator is-${statusSignal.tone}`} role="status" aria-live="polite" title={statusSignal.detail||statusSignal.label}>
+    <span className="status-signal-dot" aria-hidden="true"/>
+    <span className="status-indicator-label">{statusSignal.label}</span>
+  </div>;
   const headerBar=(    <header className="app-header" data-tauri-drag-region>
       <div className="document-title" data-tauri-drag-region title={projectBound?`Open project folder · ${project?.name||'Untitled'}`:`Model · ${project?.name||'Untitled'}`}>
         <Icon name={projectBound?'folder':'cube'} size={16}/>
@@ -1868,12 +1965,15 @@ export function App({host}:{host?:SessionHost}={}) {
       return thumbnail?{...item,thumbnail}:item;
     }),
   ];
-  const selectedMesh=explorer?.model.parts.some(part=>part.instance_id===selection?.instance_id&&part.accuracy==='mesh');
+  const explorerSelection=host?.chrome&&!host.active
+    ?(host.focusSelection&&explorer&&host.focusSelection.workspace===explorer.workspace_id&&host.focusSelection.revision===explorer.revision?host.focusSelection.entities.at(-1)??null:null)
+    :selection;
+  const selectedMesh=explorer?.model.parts.some(part=>part.instance_id===explorerSelection?.instance_id&&part.accuracy==='mesh');
   const modelPanel=(          <aside className="model-browser explorer-panel inspector-page" id="panel-model" aria-label="Explorer" hidden={!host&&!modelOpen}>
             {!host&&<PanelResizeHandle panel="model" value={panelSizes.model} onChange={value=>resizePanel('model',value)}/>}
             {!host&&<header className="dock-heading"><strong>Explorer</strong><button className="icon-button" aria-label="Close Explorer" onClick={()=>{setModelOpen(false);requestAnimationFrame(()=>document.getElementById('tab-model')?.focus());}}><Icon name="close" size={16}/></button></header>}
             <div className="model-browser-content">
-          {explorer?<ProjectExplorer catalogWorkspace={host?.chrome?project?.workspace_id:undefined} catalogRevision={host?.chrome?project?.revision:undefined} activeModel={host?.chrome?host.focusModelEntry:host?.modelEntry} openingModel={host?.openingModel} selectionPanel={selection?<div><p className="selection-name">{explorer.model.parts.find(part=>part.instance_id===selection.instance_id)?.name||selection.instance_id}<span>{selection.entity_id.startsWith('part:')?'Object':selectedMesh&&selection.entity_id.startsWith('face:')?'Surface':humanLabel(selection.entity_id.split(':')[0])}</span></p><button onClick={isolatePart}>Isolate object</button><p className="muted">{selectedMesh?'Measured from STL triangles.':'Measured on the current model.'}</p>{inspectStatus?<><p className="muted">{inspectStatus}</p><button disabled={working} onClick={()=>run('rebuild')}>Rebuild as new revision</button></>:<> <PropertySummary inspection={properties}/> {!selectedMesh&&['face','edge'].some(kind=>selection.entity_id.startsWith(`${kind}:`))&&<button disabled={historyTraceBusy||working} onClick={()=>void traceSelectedHistory()}>{historyTraceBusy?'Tracing CAD history…':'Trace CAD history'}</button>}{properties?.entities?.[0]?.history_references?.length?<ul className="history-reference-list">{properties.entities[0].history_references.map(reference=><li key={reference.name}><code>{reference.name}</code><small>{reference.positional?'Positional name · exact hash required':reference.basis.replaceAll('_',' ')}</small></li>)}</ul>:properties?.entities?.[0]?.history_references_status==='unavailable'&&<p className="muted">{properties.entities[0].history_references_reason||'No reliable history name is available.'}</p>}</>}</div>:undefined} workspace={explorer.workspace_id} revision={explorer.revision} builderDisabled={modelPickerBusy} onChooseBuilder={(entry,builder)=>void openModelEntry(entry,builder)} onReferenceFolder={referenceFolder} parts={generatedProjectView&&explorer.workspace_id===project?.workspace_id&&!host?.focusModelEntry?[]:explorer.model.parts} parameters={Object.entries(explorer.parameters).map(([name,p])=><label className="parameter" key={`${explorer.revision}:${name}`}><span title={p.description}>{humanLabel(name)}</span><input id={`parameter:${name}`} type="number" defaultValue={p.value} min={p.minimum??undefined} max={p.maximum??undefined} disabled={working} onBlur={e=>{const value=Number(e.target.value);if(value!==p.value)run('parameter',{parameter:name,value,unit:p.unit});}} onKeyDown={e=>{if(e.key==='Enter')e.currentTarget.blur();}}/><small>{p.unit}</small></label>)} selected={selection?.instance_id} hidden={hidden} onShowAll={showAllParts} onSelect={id=>{const entity={revision:explorer.revision,instance_id:id,entity_id:'part:0'};if(viewer.current?.hasScene(explorer.workspace_id,explorer.revision))viewer.current.select(id);else window.dispatchEvent(new CustomEvent('cadpad-canvas-select',{detail:{workspace:explorer.workspace_id,revision:explorer.revision,instanceId:id}}));setSelection(entity);}} onToggleVisibility={id=>{const next=new Set(hiddenIntent.current);if(next.has(id))next.delete(id);else next.add(id);applyVisibility(next);window.dispatchEvent(new CustomEvent('cadpad-canvas-visibility',{detail:{workspace:explorer.workspace_id,hidden:[...next]}}));}}/>:<div className="panel-empty"><h3>No project open</h3><p>Open a project to browse its models and parts.</p><button disabled={working} onClick={()=>open('open_project')}>Open a project</button></div>}
+          {explorer?<ProjectExplorer catalogWorkspace={host?.chrome?project?.workspace_id:undefined} catalogRevision={host?.chrome?project?.revision:undefined} activeModel={host?.chrome?host.focusModelEntry:host?.modelEntry} openingModel={host?.openingModel} selectionPanel={explorerSelection?<div><p className="selection-name">{explorer.model.parts.find(part=>part.instance_id===explorerSelection.instance_id)?.name||explorerSelection.instance_id}<span>{explorerSelection.entity_id.startsWith('part:')?'Object':selectedMesh&&explorerSelection.entity_id.startsWith('face:')?'Surface':humanLabel(explorerSelection.entity_id.split(':')[0])}</span></p><button onClick={isolatePart}>Isolate object</button><p className="muted">{selectedMesh?'Measured from STL triangles.':'Measured on the current model.'}</p>{inspectStatus?<><p className="muted">{inspectStatus}</p><button disabled={working} onClick={()=>run('rebuild')}>Rebuild as new revision</button></>:<> <PropertySummary inspection={properties}/> {!selectedMesh&&['face','edge'].some(kind=>explorerSelection.entity_id.startsWith(`${kind}:`))&&<button disabled={historyTraceBusy||working} onClick={()=>void traceSelectedHistory()}>{historyTraceBusy?'Tracing CAD history…':'Trace CAD history'}</button>}{properties?.entities?.[0]?.history_references?.length?<ul className="history-reference-list">{properties.entities[0].history_references.map(reference=><li key={reference.name}><code>{reference.name}</code><small>{reference.positional?'Positional name · exact hash required':reference.basis.replaceAll('_',' ')}</small></li>)}</ul>:properties?.entities?.[0]?.history_references_status==='unavailable'&&<p className="muted">{properties.entities[0].history_references_reason||'No reliable history name is available.'}</p>}</>}</div>:undefined} workspace={explorer.workspace_id} revision={explorer.revision} builderDisabled={modelPickerBusy} onChooseBuilder={(entry,builder)=>void openModelEntry(entry,builder)} onReferenceFolder={referenceFolder} parts={generatedProjectView&&explorer.workspace_id===project?.workspace_id&&!host?.focusModelEntry?[]:explorer.model.parts} parameters={Object.entries(explorer.parameters).map(([name,p])=><label className="parameter" key={`${explorer.revision}:${name}`}><span title={p.description}>{humanLabel(name)}</span><input id={`parameter:${name}`} type="number" defaultValue={p.value} min={p.minimum??undefined} max={p.maximum??undefined} disabled={working} onBlur={e=>{const value=Number(e.target.value);if(value!==p.value)run('parameter',{parameter:name,value,unit:p.unit});}} onKeyDown={e=>{if(e.key==='Enter')e.currentTarget.blur();}}/><small>{p.unit}</small></label>)} selected={explorerSelection?.instance_id} hidden={hidden} onShowAll={showAllParts} onSelect={id=>{const entity={revision:explorer.revision,instance_id:id,entity_id:'part:0'};if(viewer.current?.hasScene(explorer.workspace_id,explorer.revision))viewer.current.select(id);else window.dispatchEvent(new CustomEvent('cadpad-canvas-select',{detail:{workspace:explorer.workspace_id,revision:explorer.revision,instanceId:id}}));setSelection(entity);}} onToggleVisibility={id=>{const next=new Set(hiddenIntent.current);if(next.has(id))next.delete(id);else next.add(id);applyVisibility(next);window.dispatchEvent(new CustomEvent('cadpad-canvas-visibility',{detail:{workspace:explorer.workspace_id,hidden:[...next]}}));}}/>:<div className="panel-empty"><h3>No project open</h3><p>Open a project to browse its models and parts.</p><button disabled={working} onClick={()=>open('open_project')}>Open a project</button></div>}
 
         </div>
           </aside>);
@@ -1890,6 +1990,7 @@ export function App({host}:{host?:SessionHost}={}) {
       {modelInCanvas&&<nav className="viewport-tools" aria-label="Model tools">
         <div className="tool-group"><Icon name="cube" size={16}/><button className="native-picker" aria-label="Selection kind" title={`Click picks one item. Shift-drag selects by rectangle. ⌘/Ctrl-click adds or removes.`} aria-haspopup="menu" onClick={event=>nativePopup('selection',event.currentTarget)}>Pick {({face:'faces',edge:'edges',part:'objects'})[selectionMode]}<Icon name="chevron" size={10}/></button>{selectionMode==='face'&&<button className={fillSelection?'active':''} aria-pressed={fillSelection} title="Fill to edges: clicking a face also selects every face around it, up to the drawn edges" onClick={()=>setFillSelection(!fillSelection)}><Icon name="fill" size={16}/>Fill</button>}</div><span className="tool-divider"/>
         <button className={dimensions?'active':''} aria-pressed={dimensions} onClick={()=>setDimensions(!dimensions)}><Icon name="measure" size={16}/>Dimensions</button><span className="tool-divider"/>
+        <button className={gridVisible?'active':''} aria-pressed={gridVisible} title="Grid: show or hide the 3D ground grid" onClick={toggleGridVisible}><Icon name="grid" size={16}/>Grid</button><span className="tool-divider"/>
         <button className={seeThrough?'active':''} aria-pressed={seeThrough} title="See through: make components translucent so you can look inside" onClick={()=>setSeeThrough(!seeThrough)}><Icon name="seeThrough" size={16}/>See through</button>
 
       </nav>}
@@ -1927,8 +2028,18 @@ export function App({host}:{host?:SessionHost}={}) {
       {!project?.model.parts.length&&job?.state==='failed'&&<div className="build-empty"><strong>Model could not build</strong><p>Review the error below to continue.</p></div>}
       </div>
       {job?.state==='failed'&&!agentWorking&&!agentSending&&<BuildDiagnostics key={job.id} diagnostics={job.diagnostics} onRetry={()=>void run('rebuild')} onSetup={project?.external_tracking?()=>void setupProjectEntry():undefined}/>}
-      <footer><span><button type="button" className="footer-unit" title={`Show lengths in ${lengthUnit==='mm'?'inches':'millimetres'}`} onClick={()=>setLengthUnit(lengthUnit==='mm'?'in':'mm')}>{LENGTH_UNIT_LABEL[lengthUnit]}</button> <span className="footer-dot">·</span> {generatedProjectView?0:project?.model.parts.length||0} parts{openFrame?.previewMs!==undefined&&<> <span className="footer-dot">·</span> <span title="Click to first visible STL preview">Preview in {openFrame.previewMs.toLocaleString()} ms</span></>}{openFrame&&<> <span className="footer-dot">·</span> <span data-model-open-time title={openFrame.reusedWorkspace?'Click to first visible frame, reused workspace':'Click to first visible frame, new workspace'}>Opened in {openFrame.ms.toLocaleString()} ms</span></>}</span><span className="hover-status" aria-label="Hovered geometry" ref={hoverStatus}/><span>Drag to orbit <span className="footer-dot">·</span> ⇧ drag to pan <span className="footer-dot">·</span> Scroll to zoom</span></footer>
     </section>);
+  const partCount=generatedProjectView?0:project?.model.parts.length??0;
+  const modelStatus=<>
+    <span className="footer-left">
+      <span className="footer-dot">·</span>
+      <span className="footer-meta">{partCount} {partCount===1?'part':'parts'}</span>
+      {openFrame?.previewMs!==undefined&&<span className="footer-meta footer-timing" title="Click to first visible STL preview"><span className="footer-dot">·</span> Preview in {openFrame.previewMs.toLocaleString()} ms</span>}
+      {openFrame&&<span className="footer-timing"><span className="footer-dot">·</span> <span className="footer-meta" data-model-open-time title={openFrame.reusedWorkspace?'Click to first visible frame, reused workspace':'Click to first visible frame, new workspace'}>Opened in {openFrame.ms.toLocaleString()} ms</span></span>}
+    </span>
+    <span className="hover-status" aria-label="Hovered geometry" ref={attachHoverStatus}/>
+    <span className="footer-hints">Drag to orbit <span className="footer-dot">·</span> ⇧ drag to pan <span className="footer-dot">·</span> Scroll to zoom</span>
+  </>;
   const openChatIds=chatTabIds(chatList,activeChatId);
   const chatHostMap=Object.fromEntries(openChatIds.map(id=>[id,chatHost(id)]));
   const assistantPanel=(      <aside className={`inspector assistant-panel${imageDropDepth?' is-image-drop':''}`} id="panel-assistant-dock" aria-label="Assistant" hidden={!host&&!assistantOpen} onDragEnter={event=>imageDrag(event,'enter')} onDragOver={event=>imageDrag(event,'over')} onDragLeave={event=>imageDrag(event,'leave')} onDrop={event=>imageDrag(event,'drop')}>
@@ -1961,7 +2072,14 @@ export function App({host}:{host?:SessionHost}={}) {
             const showQuestion=!!(activePane&&askingRequirement&&(questionChatId&&!questionClosed?chatId===questionChatId:questionClosed?!messages.length&&!questionDismissedInNew:!(questionDismissedInNew&&chatId==='new')));
             const emptyChat=!messages.length&&!live&&!queued.length&&!showQuestion;
             const lastUser=[...messages].reverse().find(entry=>entry.role==='user');
-            const reviewBase=!live&&project&&lastUser?.checkpoint_revision&&lastUser.checkpoint_revision!==project.revision&&reviewSnapshot(project.workspace_id,lastUser.checkpoint_revision)?lastUser.checkpoint_revision:null;
+            const reviewWorkspace=lastUser?.model_workspace??project?.workspace_id;
+            const reviewBase=lastUser?.model_workspace?lastUser.model_checkpoint_revision:lastUser?.checkpoint_revision;
+            const reviewTarget=!live&&displayProject&&displayProject.workspace_id===reviewWorkspace&&reviewBase&&
+              reviewBase!==displayProject.revision&&reviewSnapshot(displayProject.workspace_id,reviewBase)
+              ?{workspace:displayProject.workspace_id,before:reviewBase,after:displayProject.revision}:null;
+            const activeReview=reviewTarget?.workspace===project?.workspace_id?review:remoteReview;
+            const reviewing=!!reviewTarget&&activeReview?.workspace===reviewTarget.workspace&&
+              activeReview.before===reviewTarget.before&&activeReview.after===reviewTarget.after;
             const visibleFolders=folderReferences.filter(path=>!textMentionsFolder(draft,path));
             const chatCommands:SlashCommand[]=[
               {id:'new-chat',name:'clear',aliases:['new'],description:'Start a new chat',icon:'plus',disabled:!project||chatBusy||agentSending,disabledReason:'Wait for the assistant to finish or stop it first',run:()=>{
@@ -1977,12 +2095,12 @@ export function App({host}:{host?:SessionHost}={}) {
                   {messages.map((entry,index)=>{
                     const summaryFolders=(entry.folders??[]).filter(path=>!textMentionsFolder(entry.text,path));
                     const knownFolders=entry.folders?.length?[...new Set([...folderOptions,...entry.folders])]:folderOptions;
-                    return <div key={`${project?.workspace_id}:${chatId}:${index}`} className={`chat-message ${entry.role}`}><strong>{entry.role==='user'?'You':'Cadpad'}</strong>{entry.role==='user'?<>{editingMessage?.chatId===chatId&&editingMessage.index===index?<div className="message-edit"><textarea aria-label="Edit message" onKeyDown={event=>{if(event.key==='Escape'&&!editingMessageBusy){event.preventDefault();setEditingMessage(null);requestAnimationFrame(()=>document.getElementById('model-prompt')?.focus());}else if(event.key==='Enter'&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();if(!editingMessageBusy&&editingMessage.text.trim())void submitMessageEdit();}}} value={editingMessage.text} onChange={event=>setEditingMessage({...editingMessage,text:event.target.value})}/><p>Sending replaces this message and removes all later replies and messages.</p><button disabled={editingMessageBusy} onClick={()=>setEditingMessage(null)}>Cancel</button><button className="primary-button" disabled={editingMessageBusy||!editingMessage.text.trim()} onClick={()=>void submitMessageEdit()}>{editingMessageBusy?'Restoring…':'Send'}</button></div>:<p><ChipText raw={entry.display??entry.text} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel} knownFiles={projectPaths} knownFolders={knownFolders}/></p>}{(()=>{const imgs=entry.images?.length?entry.images:entry.image?[entry.image]:[];return imgs.length>1?<div className="message-images">{imgs.map((img,i)=><ChatImage key={i} image={img}/>)}</div>:imgs.length===1?<ChatImage image={imgs[0]}/>:null;})()}<button className="message-revert" disabled={busy||working||agentWorking||agentSending||editingMessageBusy} onClick={()=>setEditingMessage({...entry,text:entry.display??entry.text,wrapped:entry.display?entry.text:undefined,chatId,index})}><Icon name="edit" size={13}/>Edit</button>{(entry.checkpoint_revision||entry.actor)&&<button className="message-revert" title="Undo this chat's model changes from this message on" disabled={busy||working||agentWorking||agentSending||restoringMessage} onClick={()=>setPendingRestore({checkpoint_revision:entry.checkpoint_revision,chatId,index})}><Icon name="undo" size={13}/>Restore</button>}</>:(()=>{const failureMessage=entry.state==='failed'||entry.error?(entry.error?.message||'The agent could not finish this change.'):'';const cancelled=entry.state==='cancelled';const replyText=failureMessage&&entry.text.trim()===failureMessage.trim()?'':cancelled&&entry.text.trim()==='Stopped.'?'':entry.text;return <><FinishedReply text={replyText} steps={entry.steps} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel}/>{failureMessage&&<p className="agent-failure" title={entry.error?.code||undefined}>{failureMessage}</p>}{cancelled&&<p className="muted">Stopped. The last committed model is still available.</p>}{reviewBase&&index===messages.length-1&&<button className="message-review" aria-pressed={review?.before===reviewBase} onClick={()=>review?.before===reviewBase?endReview():void startReview(reviewBase)}><Icon name="history" size={13}/>{review?.before===reviewBase?'Exit review':'Review changes'}</button>}</>;})()}{!!entry.references?.length&&<ul className="message-references" aria-label="Referenced geometry">{entry.references.map(chip=>{
+                    return <div key={`${project?.workspace_id}:${chatId}:${index}`} className={`chat-message ${entry.role}`}><strong>{entry.role==='user'?'You':'Cadpad'}</strong>{entry.role==='user'?<>{editingMessage?.chatId===chatId&&editingMessage.index===index?<div className="message-edit"><textarea aria-label="Edit message" onKeyDown={event=>{if(event.key==='Escape'&&!editingMessageBusy){event.preventDefault();setEditingMessage(null);requestAnimationFrame(()=>document.getElementById('model-prompt')?.focus());}else if(event.key==='Enter'&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();if(!editingMessageBusy&&editingMessage.text.trim())void submitMessageEdit();}}} value={editingMessage.text} onChange={event=>setEditingMessage({...editingMessage,text:event.target.value})}/><p>Sending replaces this message and removes all later replies and messages.</p><button disabled={editingMessageBusy} onClick={()=>setEditingMessage(null)}>Cancel</button><button className="primary-button" disabled={editingMessageBusy||!editingMessage.text.trim()} onClick={()=>void submitMessageEdit()}>{editingMessageBusy?'Restoring…':'Send'}</button></div>:<p><ChipPreviewWorkspace.Provider value={project?.workspace_id}><ChipText raw={entry.display??entry.text} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel} knownFiles={projectPaths} knownFolders={knownFolders}/></ChipPreviewWorkspace.Provider></p>}{(()=>{const imgs=entry.images?.length?entry.images:entry.image?[entry.image]:[];return imgs.length>1?<div className="message-images">{imgs.map((img,i)=><ChatImage key={i} image={img}/>)}</div>:imgs.length===1?<ChatImage image={imgs[0]}/>:null;})()}<button className="message-revert" disabled={busy||working||agentWorking||agentSending||editingMessageBusy} onClick={()=>setEditingMessage({...entry,text:entry.display??entry.text,wrapped:entry.display?entry.text:undefined,chatId,index})}><Icon name="edit" size={13}/>Edit</button>{(entry.checkpoint_revision||entry.actor)&&<button className="message-revert" title="Undo this chat's model changes from this message on" disabled={busy||working||agentWorking||agentSending||restoringMessage} onClick={()=>setPendingRestore({checkpoint_revision:entry.checkpoint_revision,chatId,index})}><Icon name="undo" size={13}/>Restore</button>}</>:(()=>{const failureMessage=entry.state==='failed'||entry.error?(entry.error?.message||'The agent could not finish this change.'):'';const cancelled=entry.state==='cancelled';const replyText=failureMessage&&entry.text.trim()===failureMessage.trim()?'':cancelled&&entry.text.trim()==='Stopped.'?'':entry.text;return <><FinishedReply text={replyText} steps={entry.steps} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel}/>{failureMessage&&<p className="agent-failure" title={entry.error?.code||undefined}>{failureMessage}</p>}{cancelled&&<p className="muted">Stopped. The last committed model is still available.</p>}{reviewTarget&&index===messages.length-1&&<button className="message-review" aria-pressed={reviewing} onClick={()=>toggleReview(reviewTarget,!reviewing)}><Icon name="history" size={13}/>{reviewing?'Exit review':'Review changes'}</button>}</>;})()}{(()=>{const references=unlistedReferences(entry);return !!references.length&&<ul className="message-references" aria-label="Referenced geometry">{references.map(chip=>{
                     const target=chip.file?resolveModelForFile(chip.file):undefined;
                     const title=`${chip.part} · ${chip.entity_id}${chip.file?` · ${chip.file}:${chip.line}`:''}`;
                     const content=<>{chip.letter&&<b className="reference-letter">{chip.letter}</b>}<span className="reference-part">{chip.part}</span><span className="reference-detail">{chip.label}</span></>;
                     return <li key={`${chip.instance_id}:${chip.entity_id}`} className={target?'reference-chip-item':'reference-chip'} title={target?undefined:title}>{target?<button type="button" className="reference-chip is-link" title={title} onClick={()=>openReferencedModel(target.entry,target.builder)}>{content}</button>:content}</li>;
-                  })}</ul>}{!!summaryFolders.length&&<ul className="message-references" aria-label="Referenced folders">{summaryFolders.map(path=><li key={path} className="reference-chip folder-chip" title={path}><Icon name="folder" size={12}/><span className="reference-part">{path}</span></li>)}</ul>}</div>;
+                  })}</ul>;})()}{!!summaryFolders.length&&<ul className="message-references" aria-label="Referenced folders">{summaryFolders.map(path=><li key={path} className="reference-chip folder-chip" title={path}><Icon name="folder" size={12}/><span className="reference-part">{path}</span></li>)}</ul>}</div>;
                   })}
                   {activePane&&!!agentChromeStatus&&<span className="visually-hidden" data-agent-chrome-status role="status">{agentChromeStatus}</span>}
                   {live&&<div className="chat-message assistant streaming" aria-live="polite"><strong>Cadpad</strong>{agentWorking&&agentTurn.steps?.length?<LiveReply steps={agentTurn.steps} activity={agentTurn.activity} startedAt={agentTurn.started_at} stopping={agentStartCancelling||agentTurn.state==='cancelling'} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel}/>:agentWorking&&agentTurn.text?<><Markdown text={agentTurn.text} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel}/><LiveReply steps={[]} activity={agentTurn.activity} startedAt={agentTurn.started_at} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel}/></>:<LiveReply steps={[]} activity={agentStartCancelling?'Stopping':agentWorking?agentTurn.activity:'Starting'} startedAt={agentWorking?agentTurn.started_at:undefined} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel}/>}</div>}
@@ -2011,7 +2129,6 @@ export function App({host}:{host?:SessionHost}={}) {
   const externalReview=(<>{(host?.chrome||externalReviewOpen)&&<ExternalChangesPanel changes={external?.changed?external.changes:{}} conflicts={external?.changed?external.conflicts:[]} resolutions={externalResolutions} reloadFailed={externalReloadFailed} busy={working} onResolve={(path,value)=>setExternalResolutions(values=>({...values,[path]:value}))} onClose={()=>{if(host)host.closeChanges();else setExternalReviewOpen(false);}} onReload={()=>{void reloadExternal();}}/>}</>);
   const restoreDialog=(pendingRestore&&<ConfirmDialog title="Restore model?" message="Undo the model changes this chat made from this message on? Changes from other chats and your own edits are kept. This message and all later replies will be removed." confirmLabel={restoringMessage?'Restoring…':'Restore'} busy={restoringMessage} onConfirm={()=>void confirmMessageRestore()} onCancel={()=>{if(!restoringMessage)setPendingRestore(null);}}/>)
     ||(revertConflict&&<ConfirmDialog title="Changes overlap" message={`${revertConflict.text} Restore the whole model to its state before this message instead? That also removes the later changes.`} confirmLabel={resolvingConflict?'Restoring…':'Restore everything'} busy={resolvingConflict} onConfirm={()=>void confirmRevertConflict()} onCancel={()=>{if(!resolvingConflict)setRevertConflict(null);}}/>);
-  const exportMessage=exportStatus?.workspace===project?.workspace_id?exportStatus?.message:undefined;
   const dialogs=(<>{error&&<AppAlert message={error} active={!host||host.active} onDismiss={()=>setError('')}/>}{(!host||host.active)&&(exportMessage?<Toast message={exportMessage}/>:notice&&<Toast message={notice} onDismiss={()=>setNotice('')}/>)}{project&&<QuickModelSelector open={quickModelOpen} workspace={project.workspace_id} revision={project.revision} historyWorkspace={host?.projectWorkspace} activeEntry={host?.modelEntry?.entry} activeBuilder={host?.modelEntry?.builder} busy={modelPickerBusy} onClose={()=>setQuickModelOpen(false)} onChoose={(entry,builder)=>void openModelEntry(entry,builder)}/>}    {entrySelection&&<ProjectEntry key={entrySelection.request_id} selection={entrySelection} busy={busy} error={entryError} onOpen={(entry,adapter)=>void openSelectedEntry(entry,adapter)} onCancel={()=>void openSelectedEntry()}/>}</>);
   const providerDialog=(<SettingsDialog
       open={providerOpen}
@@ -2049,6 +2166,8 @@ export function App({host}:{host?:SessionHost}={}) {
     {host.chrome&&createPortal(requirementsPanel,host.tools.test,'test')}
     {host.chrome&&createPortal(imagePanel,host.tools.image,'image')}
     {host.chrome&&createPortal(assistantPanel,host.tools.assistant)}
+    {host.chrome&&host.status&&createPortal(statusIndicator,host.status)}
+    {host.active&&host.visible&&host.status&&createPortal(modelStatus,host.status)}
     {canvasPanel}{host.chrome&&createPortal(externalReview,host.changes)}{host.active&&dialogs}{host.active&&importSetup&&createPortal(importSetup,document.body)}
     {/* Shared chrome can outlive the canvas tab that owns its settings. */}
     {(host.active||host.chrome)&&createPortal(restoreDialog,document.body)}
@@ -2071,6 +2190,7 @@ export function App({host}:{host?:SessionHost}={}) {
       </div>
       {assistantPanel}
     </main>
+    <StatusBar>{statusIndicator}{modelStatus}</StatusBar>
     {externalReview}{dialogs}{restoreDialog}{providerDialog}
   </div>;
 }

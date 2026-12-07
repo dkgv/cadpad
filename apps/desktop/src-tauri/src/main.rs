@@ -17,8 +17,8 @@ mod subscriptions;
 use agents::{
     approve_requirement, clean_cache, close_requirement_replay, complete_view, connect_activity,
     connect_motion, connect_view, cross_check_requirement, delete_requirement, disconnect_external,
-    mcp_settings, motion, rebuild, repair_display, requirement_draft_preview, requirement_replay, requirements,
-    set_requirement_settings, set_selection,
+    mcp_settings, motion, rebuild, repair_display, requirement_draft_preview, requirement_replay,
+    requirements, set_requirement_settings, set_selection,
 };
 use cadpad_core::{Core, error_value, worker::WorkerConfig};
 use files::{
@@ -27,13 +27,37 @@ use files::{
     workspaces,
 };
 use serde_json::{Value, json};
-use tauri::{Manager, State};
+use tauri::{AppHandle, Manager, State};
+use tokio::sync::watch;
+
+struct Startup(watch::Receiver<Option<Result<(), String>>>);
+
+impl Startup {
+    async fn wait(&self) -> Result<(), Value> {
+        let mut status = self.0.clone();
+        status
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| {
+                error(cadpad_core::Error::domain(
+                    "APP_UNAVAILABLE",
+                    "Cadpad startup ended unexpectedly",
+                ))
+            })?
+            .as_ref()
+            .expect("startup result is ready")
+            .clone()
+            .map_err(|message| error(cadpad_core::Error::domain("APP_UNAVAILABLE", message)))
+    }
+}
 
 fn error(error: cadpad_core::Error) -> Value {
     error_value(&error)
 }
 #[tauri::command]
-async fn initialize(core: State<'_, Core>) -> Result<Value, Value> {
+async fn initialize(app: AppHandle, startup: State<'_, Startup>) -> Result<Value, Value> {
+    startup.wait().await?;
+    let core = app.state::<Core>();
     let mut workspaces = core.list_workspaces().await;
     workspaces.sort();
     let focused = core.focused_workspace().await;
@@ -226,57 +250,64 @@ async fn artifact(
         .map(tauri::ipc::Response::new)
         .map_err(error)
 }
+async fn start_services(app: &AppHandle) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let app_data = app.path().app_data_dir()?;
+    let (config, mcp_executable) = if cfg!(debug_assertions) {
+        let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .canonicalize()?;
+        (
+            WorkerConfig::development(&repo),
+            repo.join("target/debug/cadpad-mcp"),
+        )
+    } else {
+        let runtime = cadpad_core::runtime::PackagedRuntime::open(&app.path().resource_dir()?)?;
+        (runtime.worker_config(), runtime.bridge)
+    };
+    let core = Core::open(app_data.clone(), config).await?;
+    let server = cadpad_mcp::AppServer::start(core.clone(), app_data.join("mcp")).await?;
+    let agent = cadpad_agent::service::AgentService::open_with_bridge(
+        core.clone(),
+        app_data.join("agent"),
+        std::sync::Arc::new(cadpad_agent::credentials::SystemCredentials),
+        std::sync::Arc::new(cadpad_agent::service::DefaultProviderFactory),
+        cadpad_agent::runner::Limits::default(),
+        Some(cadpad_agent::cli::Bridge {
+            mcp_executable,
+            connection_file: server.connection_file().to_path_buf(),
+        }),
+    )
+    .await?;
+    let cloud = cadpad_agent::cloud::CloudService::open(std::sync::Arc::new(
+        cadpad_agent::credentials::CadpadCloudCredentials,
+    ))
+    .await?;
+    app.manage(agent);
+    app.manage(cloud);
+    app.manage(server);
+    app.manage(core);
+    Ok(())
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .on_menu_event(menus::dispatch)
         .setup(|app| {
             menus::install(app)?;
-            let config = if cfg!(debug_assertions) {
-                WorkerConfig::development(
-                    &std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                        .join("../../..")
-                        .canonicalize()?,
-                )
-            } else {
-                cadpad_core::runtime::PackagedRuntime::open(&app.path().resource_dir()?)?
-                    .worker_config()
-            };
-            let core =
-                tauri::async_runtime::block_on(Core::open(app.path().app_data_dir()?, config))?;
-            let server = tauri::async_runtime::block_on(cadpad_mcp::AppServer::start(
-                core.clone(),
-                app.path().app_data_dir()?.join("mcp"),
-            ))?;
-            let mcp_executable = if cfg!(debug_assertions) {
-                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../../target/debug/cadpad-mcp")
-            } else {
-                cadpad_core::runtime::PackagedRuntime::open(&app.path().resource_dir()?)?.bridge
-            };
-            let agent = tauri::async_runtime::block_on(
-                cadpad_agent::service::AgentService::open_with_bridge(
-                    core.clone(),
-                    app.path().app_data_dir()?.join("agent"),
-                    std::sync::Arc::new(cadpad_agent::credentials::SystemCredentials),
-                    std::sync::Arc::new(cadpad_agent::service::DefaultProviderFactory),
-                    cadpad_agent::runner::Limits::default(),
-                    Some(cadpad_agent::cli::Bridge {
-                        mcp_executable,
-                        connection_file: server.connection_file().to_path_buf(),
-                    }),
-                ),
-            )?;
-            let cloud = tauri::async_runtime::block_on(cadpad_agent::cloud::CloudService::open(
-                std::sync::Arc::new(cadpad_agent::credentials::CadpadCloudCredentials),
-            ))?;
-            app.manage(agent);
-            app.manage(cloud);
-            app.manage(server);
-            app.manage(core);
             app.manage(files::PendingProjectFolder::default());
             app.manage(subscriptions::Subscriptions::default());
             app.manage(project_watch::ProjectWatchers::default());
+            let (finished, status) = watch::channel(None);
+            app.manage(Startup(status));
+            let handle = app.handle().clone();
+            // Workspace recovery can be slow. Return from setup so the webview can paint.
+            tauri::async_runtime::spawn(async move {
+                let result = start_services(&handle)
+                    .await
+                    .map_err(|error| error.to_string());
+                finished.send_replace(Some(result));
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
