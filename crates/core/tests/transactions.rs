@@ -332,13 +332,17 @@ async fn reverting_one_actor_keeps_later_changes_by_others() {
         let workspace = &workspace;
         async move {
             let draft = stage(core, workspace, &base, source, actor).await;
-            let job = core.build(workspace, &base, &draft.id, actor).await.unwrap();
+            let job = core
+                .build(workspace, &base, &draft.id, actor)
+                .await
+                .unwrap();
             let job = terminal(core, workspace, &job).await;
             assert_eq!(job.state, JobState::Succeeded, "{:?}", job.diagnostics);
             job.resulting_revision.unwrap()
         }
     };
-    let start = "import cadquery as cq\nw=10\n\nh=20\n\nshow(cq.Workplane().box(w,h,30),name='box')";
+    let start =
+        "import cadquery as cq\nw=10\n\nh=20\n\nshow(cq.Workplane().box(w,h,30),name='box')";
     let chat = "import cadquery as cq\nw=40\n\nh=20\n\nshow(cq.Workplane().box(w,h,30),name='box')";
     let other = "import cadquery as cq\nw=40\n\nh=5\n\nshow(cq.Workplane().box(w,h,30),name='box')";
     let first = commit(base, start, "user").await;

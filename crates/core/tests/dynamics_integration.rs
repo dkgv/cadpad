@@ -72,9 +72,15 @@ async fn control(
     version: u64,
     command: Value,
 ) -> cadpad_core::Result<Value> {
-    let result=crate::motion_calls::motion_call(&core, &(&ToolContext {
+    let result = crate::motion_calls::motion_call(
+        &core,
+        &(&ToolContext {
             actor: "external:dynamics".into(),
-        }).actor, "control_simulation", json!({"workspace_id":ws,"revision":rev,"expected_pose_version":version,"command":command}))
+        })
+            .actor,
+        "control_simulation",
+        json!({"workspace_id":ws,"revision":rev,"expected_pose_version":version,"command":command}),
+    )
     .await;
     let value = match &result {
         Ok(value) => value.clone(),

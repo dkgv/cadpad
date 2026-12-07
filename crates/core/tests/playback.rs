@@ -84,15 +84,27 @@ async fn playback(
     version: u64,
     command: Value,
 ) -> cadpad_core::Result<Value> {
-    crate::motion_calls::motion_call(&core, &(&ToolContext {
+    crate::motion_calls::motion_call(
+        &core,
+        &(&ToolContext {
             actor: "user".into(),
-        }).actor, "control_playback", json!({"workspace_id":ws,"revision":rev,"expected_pose_version":version,"command":command}))
+        })
+            .actor,
+        "control_playback",
+        json!({"workspace_id":ws,"revision":rev,"expected_pose_version":version,"command":command}),
+    )
     .await
 }
 async fn simulate(core: &Core, ws: &str, rev: &str, version: u64, command: Value) -> Value {
-    crate::motion_calls::motion_call(&core, &(&ToolContext {
+    crate::motion_calls::motion_call(
+        &core,
+        &(&ToolContext {
             actor: "user".into(),
-        }).actor, "control_simulation", json!({"workspace_id":ws,"revision":rev,"expected_pose_version":version,"command":command}))
+        })
+            .actor,
+        "control_simulation",
+        json!({"workspace_id":ws,"revision":rev,"expected_pose_version":version,"command":command}),
+    )
     .await
     .unwrap()
 }
@@ -864,9 +876,15 @@ async fn active_recording_blocks_mode_switch_and_cancel_discards_without_saving(
     .await
     .unwrap();
     assert!(
-        crate::motion_calls::motion_call(&core, &(&ToolContext {
+        crate::motion_calls::motion_call(
+            &core,
+            &(&ToolContext {
                 actor: "user".into()
-            }).actor, "control_simulation", json!({"workspace_id":ws,"revision":rev,"expected_pose_version":1,"command":start()}))
+            })
+                .actor,
+            "control_simulation",
+            json!({"workspace_id":ws,"revision":rev,"expected_pose_version":1,"command":start()})
+        )
         .await
         .is_err()
     );
