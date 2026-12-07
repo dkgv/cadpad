@@ -168,7 +168,7 @@ async fn authenticated_connections_share_real_projects_and_revoke_pending_work()
     let job = client
         .call(
             "build",
-            json!({"workspace_id":ws,"expected_base_revision":revision,"draft_id":slow["id"]}),
+            json!({"workspace_id":ws,"expected_base_revision":revision,"draft_id":slow["id"],"wait_ms":0}),
         )
         .await
         .unwrap();
@@ -733,7 +733,7 @@ async fn real_stdio_mcp_negotiates_schemas_and_returns_actionable_tool_errors() 
     let pending = sdk(
         mcp.peer(),
         "build",
-        json!({"workspace_id":ws,"expected_base_revision":revision,"draft_id":slow["id"]}),
+        json!({"workspace_id":ws,"expected_base_revision":revision,"draft_id":slow["id"],"wait_ms":0}),
     )
     .await;
     child.kill().await.unwrap();
@@ -795,7 +795,7 @@ async fn stdio_job_capacity_errors_are_structured_retryable_and_do_not_disable_c
         let job = sdk(
             mcp.peer(),
             "build",
-            json!({"workspace_id":ws,"expected_base_revision":revision,"draft_id":draft["id"]}),
+            json!({"workspace_id":ws,"expected_base_revision":revision,"draft_id":draft["id"],"wait_ms":0}),
         )
         .await;
         if index < 2 {
@@ -980,7 +980,7 @@ async fn multi_view_capture_and_comparison_deliver_labeled_mcp_images() {
         let job = sdk(
             mcp.peer(),
             "build",
-            json!({"workspace_id":ws,"expected_base_revision":revision,"draft_id":draft["id"]}),
+            json!({"workspace_id":ws,"expected_base_revision":revision,"draft_id":draft["id"],"wait_ms":0}),
         )
         .await;
         revision = tokio::time::timeout(Duration::from_secs(60), async {

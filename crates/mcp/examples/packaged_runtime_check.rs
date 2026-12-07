@@ -60,7 +60,7 @@ async fn candidate(
     call(
         peer,
         "build",
-        json!({"workspace_id":ws,"expected_base_revision":revision,"draft_id":draft["id"]}),
+        json!({"workspace_id":ws,"expected_base_revision":revision,"draft_id":draft["id"],"wait_ms":0}),
     )
     .await
 }

@@ -7,14 +7,30 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 pub const PROTOCOL_VERSION: u32 = 1;
+const DEFAULT_JOB_WAIT_MS: u64 = 30_000;
+const MAX_JOB_WAIT_MS: u64 = 30_000;
 pub struct ToolContext {
     pub actor: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectSection {
+    Model,
+    Parameters,
+    Annotations,
+    Mechanism,
+    Motion,
+    Activity,
+    Recordings,
+    Assets,
+}
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GetProject {
     pub workspace_id: Option<String>,
+    /// Optional list of heavy sections to include (`model`, `parameters`, `annotations`, `mechanism`, `motion`, `activity`, `recordings`, `assets`). Omit for full project context; pass `[]` for a lightweight header (revision, files, status) when polling.
+    pub sections: Option<Vec<ProjectSection>>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -178,12 +194,26 @@ pub struct Build {
     pub workspace_id: String,
     pub expected_base_revision: String,
     pub draft_id: String,
+    /// Optional long-poll duration in milliseconds (0–30000). Defaults to 30000 so builds finish in one call; pass 0 to return the queued job immediately.
+    pub wait_ms: Option<u64>,
+    /// Include raw worker stdout/stderr logs in diagnostics when the build finishes within wait_ms. Defaults to false on succeeded builds and true on failed or cancelled builds.
+    pub include_logs: Option<bool>,
 }
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Job {
     pub workspace_id: String,
     pub job_id: String,
+}
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetJob {
+    pub workspace_id: String,
+    pub job_id: String,
+    /// Optional long-poll duration in milliseconds (0–30000). Defaults to 30000 so calls wait for completion instead of rapid polling; pass 0 for a non-blocking status check.
+    pub wait_ms: Option<u64>,
+    /// Include raw worker stdout/stderr logs in diagnostics. Defaults to false on succeeded jobs (non-empty logs are indicated via logs_omitted/logs_bytes) and true on failed or cancelled jobs.
+    pub include_logs: Option<bool>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -422,7 +452,7 @@ fn spec<T: JsonSchema>(name: &str, description: &str) -> ToolSpec {
 /// What every requirement tool shares (spec §8).
 const REQUIREMENTS_INTRO: &str = "Requirements are compiled, checkable design statements for a project (for example \"the lid never touches the base through its whole travel\"): each compiles into an exact plan of geometric checks that the user reviews and approves in the app, and runs only when the user asks (never automatically after an edit or a new requirement). Requirements belong to the project; any of its workspaces addresses the same catalog. There is no approve tool: only the user approves, in the app.";
 /// How to draft a requirement (spec §8), on compile and save.
-const REQUIREMENTS_DRAFTING: &str = "Drafting loop: list_requirements first; turn the user's prose into IR against get_requirement_schema, keeping @[Label](entry#builder) chips as written, with `source` on every number (text, model, library or inferred); compile_requirement; fix every diagnostic whose fix is edit_ir by applying its edits; for ask_user and E_VAGUE save the draft with its diagnostics so the app can show each question and its suggested answers; record the user's answers in the IR; for edit_source propose the source change (a claim that names parts of more than one model gets an assembly skeleton: it lists each tagged model's parts and features, the origin= each part must record and the show(place(...), origin=...) form, so create that assembly and then retarget the claim to its parts); when compile is ok, save_requirement_draft, then tell the user to review the print and approve it. Chips map to assembly parts and are verified on every build: the covered part must record the tagged entry#builder as its origin and agree on shared parameters, so a missing or wrong origin is E_BIND_CHIP_MISMATCH with the origin= argument to add. A claim between a model file (STL or STEP) and another model file or a code model is checked by placing them together, not with an assembly; a part that fits in a slot, pocket or hole of the other is no_overlap between them (not inside). For such a claim, say how they go together on the claim rather than in feature names: placement \"end_to_end\" for \"their ends together / in a line\", placement_faces [{model, face}] for faces the user named or selected, with face ids from describe_model_faces or find_model_face only (never invented). A referenced place()ment becomes an inferred seated claim in the print; a raw-transform placement that no contact claim verifies warns W_PLACEMENT_UNVERIFIED. Never invent numbers: a clearance, tolerance or size comes from the user's text, the model or the library, otherwise propose it marked inferred and say so. Never edit, approve or weaken an approved requirement: saving over an approved requirement only creates a draft that stays needs_review until the user approves it, and the approved version keeps running. Up to 64 requirements, 1 MiB each, within the 8 MiB catalog.";
+const REQUIREMENTS_DRAFTING: &str = "Drafting loop: list_requirements first; turn the user's prose into IR against get_requirement_schema, keeping @[Label](entry#builder) chips as written, with `source` on every number (text, model, library or inferred); compile_requirement; fix every diagnostic whose fix is edit_ir by applying its edits; for ask_user and E_VAGUE save the draft with its diagnostics so the app can show each question and its suggested answers; record the user's answers in the IR; for edit_source propose the source change (a claim that names parts of more than one model gets an assembly skeleton: it lists each tagged model's parts and features, the origin= each part must record and the show(place(...), origin=...) form, so create that assembly and then retarget the claim to its parts); when compile is ok, save_requirement_draft, then tell the user to review the print and approve it. Chips map to assembly parts and are verified on every build: the covered part must record the tagged entry#builder as its origin and agree on shared parameters, so a missing or wrong origin is E_BIND_CHIP_MISMATCH with the origin= argument to add. Before writing a claim that names more than one model, call list_checks_between_models with them: it says, from the compiler, which rules are checkable between them and how, so choose the rule whose summary matches what the user meant instead of assuming. A claim checked placed_together (a model file, STL or STEP, with another model) needs the models placed, not an assembly; a part that fits in a slot, pocket or hole of the other is no_overlap between them (not inside). For such a claim, say how they go together on the claim rather than in feature names: placement \"end_to_end\" for \"their ends together / in a line\", placement_faces [{model, face}] for faces the user named or selected, with face ids from describe_model_faces or find_model_face only (never invented). The compiler keeps each such face by identity and re-identifies it on every compile, so the requirement survives model changes; a face that cannot be found again (removed, or several equally good matches) fails the requirement with E_FACE_UNIDENTIFIED: report its reason and ask the user to pick the face again, never substitute another. A referenced place()ment becomes an inferred seated claim in the print; a raw-transform placement that no contact claim verifies warns W_PLACEMENT_UNVERIFIED. Never invent numbers: a clearance, tolerance or size comes from the user's text, the model or the library, otherwise propose it marked inferred and say so. Never edit, approve or weaken an approved requirement: saving over an approved requirement only creates a draft that stays needs_review until the user approves it, and the approved version keeps running. Up to 64 requirements, 1 MiB each, within the 8 MiB catalog.";
 /// How to run a requirement (spec §8), on the run tools.
 const REQUIREMENTS_RUNNING: &str = "Evaluates the approved version of one requirement; approval is required first. Call it only when the user asks for a run: after design edits, report that results are pending instead of running them. Inconclusive means nothing is claimed for a check that hit its time limit. Explain a result only from the requirement's print and the result. When a requirement fails, report it plainly and propose fixes; do not change geometry just to make it pass unless the user asks. Geometry only; this is not a certification.";
 fn requirement_spec<T: JsonSchema>(name: &str, description: &str, guide: &str) -> ToolSpec {
@@ -437,7 +467,7 @@ fn build_definitions() -> Vec<ToolSpec> {
     let mut tools = vec![
         spec::<GetProject>(
             "get_project",
-            "List workspaces, or inspect one explicit workspace and its committed revision, parameters, parts and activity.",
+            "List workspaces, or inspect one explicit workspace and its committed revision, parameters, parts and activity. Prefer passing sections (for example sections=[] for a lightweight header when polling, or only the specific sections you need) instead of omitting sections, which returns the full project payload.",
         ),
         spec::<GetSelection>(
             "get_selection",
@@ -489,15 +519,15 @@ fn build_definitions() -> Vec<ToolSpec> {
         ),
         spec::<Build>(
             "build",
-            "Build an immutable draft snapshot in a separate worker. Returns a job immediately; only valid success on an unchanged base commits. The job's diagnostics.auto_edit records whether the edit was naming/metadata only or changed geometry (see get_job).",
+            "Build an immutable draft snapshot in a separate worker and wait up to wait_ms (default 30000, max 30000; pass 0 to return immediately) for completion. Only valid success on an unchanged base commits. Succeeded builds omit raw worker logs by default (pass include_logs=true to fetch them). If still queued or running when wait_ms elapses, follow up with get_job or cancel_job. The job's diagnostics.auto_edit records whether the edit was naming/metadata only or changed geometry.",
         ),
         spec::<crate::recovery::RepairDisplay>(
             "repair_display",
             "Restore missing/corrupt display buffers in a cancellable job, with explicit workspace and current revision. Reuses a live native worker or rebuilds committed inputs without tessellation, verifies exact geometry/publication fingerprints, then regenerates buffers. Does not change design revision, saved state or live poses. A changed recovery result fails and requires an explicit new build revision; context reads never execute model code for cache repair. Returns the ordinary job contract; use get_job/cancel_job.",
         ),
-        spec::<Job>(
+        spec::<GetJob>(
             "get_job",
-            "Poll build state and bounded diagnostics. snapshot_id identifies the durable immutable inputs readable through read_source; draft_id remains the editable repair target. Failed drafts and original job snapshots survive recovery. A succeeded build's diagnostics.auto_edit is {\"decision\":\"apply\"} when every part's geometry hash is unchanged (the edit only renamed parts or changed metadata) or {\"decision\":\"needs_review\",\"reason\":...} when geometry moved.",
+            "Poll or long-poll build state and bounded diagnostics. Defaults to waiting up to 30000 ms for completion (pass wait_ms=0 for a non-blocking check, up to 30000). Succeeded jobs omit raw worker logs by default (reporting logs_omitted/logs_bytes when non-empty); pass include_logs=true to fetch them. snapshot_id identifies the durable immutable inputs readable through read_source; draft_id remains the editable repair target. Failed drafts and original job snapshots survive recovery. A succeeded build's diagnostics.auto_edit is {\"decision\":\"apply\"} when every part's geometry hash is unchanged (the edit only renamed parts or changed metadata) or {\"decision\":\"needs_review\",\"reason\":...} when geometry moved.",
         ),
         spec::<Job>(
             "cancel_job",
@@ -575,6 +605,10 @@ fn build_definitions() -> Vec<ToolSpec> {
             "Cancel an active requirement run; the previous result is kept.",
             "",
         ),
+        spec::<crate::requirements::route::ChecksBetweenArgs>(
+            "list_checks_between_models",
+            "What the requirement engine can check between parts of the given models (model files and code models, as in the requirement's chips): every rule and measure primitive of the library, each with whether a claim of it between parts of these models is checkable, how (one_model, spans_models: the check relates the parts itself, each read in its own model; placed_together: on the meshes once the models are placed together), and otherwise the compiler's reason and whether an assembly would make it checkable. Read-only, computed by the same routing the compiler uses. Call it before writing a claim that names more than one model, pick the rule whose summary says what the user meant, and never tell the user something cannot be checked without it.",
+        ),
         spec::<crate::requirements::placed::commands::ListPlacementsArgs>(
             "list_placements",
             "List the project's placed STL instances: instance id (inst_...), model file, status (ok, needs_review or dormant, with the reason), who chose it, what it is mated to and the motion it leaves free with ranges. Read-only. Requirements about two STL files refer to these ids; a reference to a file with exactly one instance needs no id.",
@@ -589,7 +623,7 @@ fn build_definitions() -> Vec<ToolSpec> {
         ),
         spec::<crate::requirements::placed::faces::DescribeModelFacesArgs>(
             "describe_model_faces",
-            "List the faces the placement engine fitted on one model file (STL, or STEP through its tessellation): face id (plane_3, cylinder_0), kind, plain description, area, centre, normal or axis, radius, shaft/bore, and role (end: an end of the part, what end_to_end places against; outer: a flat face on the outside), largest first, with the part's long axis and bounds, in the file's own mm coordinates. Read-only. Use it to turn the user's words (\"the top face\", \"its end\", \"the hole\") into face ids for suggest_placements faces and requirement placement_faces; when the words fit several faces, ask the user to select the face in the viewer instead of guessing.",
+            "List the faces the placement engine fitted on one model file (STL, or STEP through its tessellation): face id (plane_3, cylinder_0), kind, plain description, area, centre, normal or axis, radius, shaft/bore, and role (end: an end of the part, what end_to_end places against; outer: a flat face on the outside), largest first, with the part's long axis and bounds, in the file's own mm coordinates. Read-only. Use it to turn the user's words (\"the top face\", \"its end\", \"the hole\") into face ids for suggest_placements faces and requirement placement_faces; a requirement keeps the face by identity, not by id, so the id only has to be right now; when the words fit several faces, ask the user to select the face in the viewer instead of guessing.",
         ),
         spec::<crate::requirements::placed::faces::FindModelFaceArgs>(
             "find_model_face",
@@ -630,15 +664,18 @@ fn build_definitions() -> Vec<ToolSpec> {
             name if crate::requirements::tool::TOOL_NAMES.contains(&name) => {
                 Some(result_schema::<crate::requirements::tool::Reply>())
             }
+            "list_checks_between_models" => {
+                Some(result_schema::<crate::requirements::route::ChecksReply>())
+            }
             "list_placements" => Some(result_schema::<
                 crate::requirements::placed::commands::ListPlacementsReply,
             >()),
             "describe_model_faces" => Some(result_schema::<
                 crate::requirements::placed::faces::ModelFacesReply,
             >()),
-            "find_model_face" => Some(result_schema::<
-                crate::requirements::placed::faces::FoundFace,
-            >()),
+            "find_model_face" => {
+                Some(result_schema::<crate::requirements::placed::faces::FoundFace>())
+            }
             "suggest_placements" => Some(result_schema::<
                 crate::requirements::placed::candidates::SuggestOutcome,
             >()),
@@ -654,9 +691,7 @@ fn build_definitions() -> Vec<ToolSpec> {
             "update_source" => Some(result_schema::<SourceUpdate>()),
             "set_dimensions" => Some(result_schema::<crate::views::DimensionsReply>()),
             "redraw_canvas" => Some(result_schema::<crate::views::RedrawReply>()),
-            "view_attachments" => {
-                Some(result_schema::<crate::attachments::AttachmentsReply>())
-            }
+            "view_attachments" => Some(result_schema::<crate::attachments::AttachmentsReply>()),
             "get_selection" => Some(result_schema::<crate::geometry::SelectionReply>()),
             "trace_mesh_edges" => Some(result_schema::<crate::stl_model::EdgeTraceReply>()),
             "trace_cad_edge" => Some(result_schema::<CadEdgeTraceReply>()),
@@ -676,9 +711,7 @@ fn build_definitions() -> Vec<ToolSpec> {
         tool.mcp_output_schema = match tool.name.as_str() {
             "capture_views" => Some(result_schema::<crate::views::CaptureToolMetadata>()),
             "compare_views" => Some(result_schema::<crate::views::ViewsMetadata>()),
-            "view_attachments" => {
-                Some(result_schema::<crate::attachments::AttachmentsMetadata>())
-            }
+            "view_attachments" => Some(result_schema::<crate::attachments::AttachmentsMetadata>()),
             "export" => Some(result_schema::<crate::artifacts::McpExportReply>()),
             _ => None,
         };
@@ -839,8 +872,36 @@ impl Core {
                                 }
                             }
                         }
-                        let project: crate::project_result::Project =
+                        let mut project: crate::project_result::Project =
                             serde_json::from_value(project)?;
+                        if let Some(sections) = args.sections {
+                            let has = |section: ProjectSection| sections.contains(&section);
+                            if !has(ProjectSection::Model) {
+                                project.model = None;
+                            }
+                            if !has(ProjectSection::Parameters) {
+                                project.parameters = None;
+                            }
+                            if !has(ProjectSection::Annotations) {
+                                project.annotations = None;
+                            }
+                            if !has(ProjectSection::Mechanism) {
+                                project.mechanism = None;
+                            }
+                            if !has(ProjectSection::Motion) {
+                                project.motion = None;
+                            }
+                            if !has(ProjectSection::Activity) {
+                                project.activity = None;
+                            }
+                            if !has(ProjectSection::Recordings) {
+                                project.recordings = None;
+                            }
+                            if !has(ProjectSection::Assets) {
+                                project.assets = None;
+                                project.dependencies = None;
+                            }
+                        }
                         Ok(json!(project))
                     }
                     None => Ok(json!(crate::project_result::WorkspaceListing {
@@ -1166,15 +1227,33 @@ impl Core {
             }
             "build" => {
                 let args: Build = parse(arguments)?;
-                Ok(json!(
-                    self.build(
+                let wait_ms = args.wait_ms.unwrap_or(DEFAULT_JOB_WAIT_MS);
+                if wait_ms > MAX_JOB_WAIT_MS {
+                    return Err(Error::domain(
+                        "INVALID_REQUEST",
+                        "wait_ms must be between 0 and 30000",
+                    ));
+                }
+                let mut job = self
+                    .build(
                         &args.workspace_id,
                         &args.expected_base_revision,
                         &args.draft_id,
-                        &context.actor
+                        &context.actor,
                     )
-                    .await?
-                ))
+                    .await?;
+                if wait_ms > 0 {
+                    job = self
+                        .wait_job(
+                            &args.workspace_id,
+                            &job.id,
+                            std::time::Duration::from_millis(wait_ms),
+                            &context.actor,
+                        )
+                        .await?;
+                }
+                project_job_diagnostics(&mut job, args.include_logs);
+                Ok(json!(job))
             }
             "transform_mesh" => {
                 let args: crate::mesh_ops::TransformMesh = parse(arguments)?;
@@ -1198,8 +1277,27 @@ impl Core {
                 Ok(json!(self.repair_display(&context.actor, args).await?))
             }
             "get_job" => {
-                let args: Job = parse(arguments)?;
-                Ok(json!(self.get_job(&args.workspace_id, &args.job_id).await?))
+                let args: GetJob = parse(arguments)?;
+                let wait_ms = args.wait_ms.unwrap_or(DEFAULT_JOB_WAIT_MS);
+                if wait_ms > MAX_JOB_WAIT_MS {
+                    return Err(Error::domain(
+                        "INVALID_REQUEST",
+                        "wait_ms must be between 0 and 30000",
+                    ));
+                }
+                let mut job = if wait_ms > 0 {
+                    self.wait_job(
+                        &args.workspace_id,
+                        &args.job_id,
+                        std::time::Duration::from_millis(wait_ms),
+                        &context.actor,
+                    )
+                    .await?
+                } else {
+                    self.get_job(&args.workspace_id, &args.job_id).await?
+                };
+                project_job_diagnostics(&mut job, args.include_logs);
+                Ok(json!(job))
             }
             "cancel_job" => {
                 let args: Job = parse(arguments)?;
@@ -1354,6 +1452,13 @@ impl Core {
                     self.control_requirements(&context.actor, args).await?
                 ))
             }
+            "list_checks_between_models" => {
+                let args: crate::requirements::route::ChecksBetweenArgs = parse(arguments)?;
+                Ok(json!(
+                    crate::requirements::route::checks_between(&args.models)
+                        .map_err(|e| Error::domain("INVALID_REQUEST", e))?
+                ))
+            }
             "list_placements" => {
                 let args: crate::requirements::placed::commands::ListPlacementsArgs =
                     parse(arguments)?;
@@ -1378,7 +1483,7 @@ impl Core {
             "place_model" => {
                 let args: crate::requirements::placed::commands::PlaceModelArgs = parse(arguments)?;
                 Ok(json!(
-                    self.place_model(
+                    self.place_model_replacing(
                         &context.actor,
                         &args.workspace_id,
                         args.candidate_id.clone(),
@@ -1386,6 +1491,7 @@ impl Core {
                         args.fixed.clone(),
                         args.ask(),
                         crate::placements::ChosenBy::Engine,
+                        args.replace.clone(),
                     )
                     .await?
                 ))
@@ -1399,8 +1505,7 @@ impl Core {
                 ))
             }
             "find_model_face" => {
-                let args: crate::requirements::placed::faces::FindModelFaceArgs =
-                    parse(arguments)?;
+                let args: crate::requirements::placed::faces::FindModelFaceArgs = parse(arguments)?;
                 Ok(json!(self.find_model_face(&context.actor, args).await?))
             }
             "remove_placement" => {
@@ -1446,6 +1551,52 @@ impl Core {
                 "UNSUPPORTED_OPERATION",
                 format!("Unknown tool: {name}"),
             )),
+        }
+    }
+}
+
+fn project_job_diagnostics(job: &mut crate::Job, include_logs: Option<bool>) {
+    let Some(diagnostics) = job.diagnostics.as_object_mut() else {
+        return;
+    };
+    if job.state == crate::JobState::Succeeded {
+        if diagnostics.get("auto_edit").is_some_and(Value::is_null) {
+            diagnostics.remove("auto_edit");
+        }
+        if diagnostics.get("logs_truncated") == Some(&Value::Bool(false)) {
+            diagnostics.remove("logs_truncated");
+        }
+        let show_logs = include_logs.unwrap_or(false);
+        if !show_logs {
+            let removed = diagnostics.remove("logs");
+            match removed.as_ref().and_then(Value::as_str) {
+                Some(text) if !text.is_empty() => {
+                    diagnostics.insert("logs_omitted".into(), Value::Bool(true));
+                    diagnostics.insert("logs_bytes".into(), json!(text.len()));
+                }
+                _ => {
+                    diagnostics.remove("logs_truncated");
+                }
+            }
+        } else if diagnostics.get("logs").and_then(Value::as_str) == Some("") {
+            diagnostics.remove("logs");
+            diagnostics.remove("logs_truncated");
+        }
+        if diagnostics.is_empty() {
+            job.diagnostics = Value::Null;
+        }
+    } else if include_logs == Some(false)
+        && let Some(details) = diagnostics.get_mut("details").and_then(Value::as_object_mut)
+    {
+        let removed = details.remove("logs");
+        match removed.as_ref().and_then(Value::as_str) {
+            Some(text) if !text.is_empty() => {
+                details.insert("logs_omitted".into(), Value::Bool(true));
+                details.insert("logs_bytes".into(), json!(text.len()));
+            }
+            _ => {
+                details.remove("logs_truncated");
+            }
         }
     }
 }

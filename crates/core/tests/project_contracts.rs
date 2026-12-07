@@ -57,8 +57,33 @@ async fn context(core: &Core, ws: &str) -> Value {
         activity.drain(..activity.len() - 20);
     }
     for job in activity {
-        job["diagnostics"] =
-            json!({"code":job["diagnostics"]["code"],"message":job["diagnostics"]["message"]});
+        let mut diag = serde_json::Map::new();
+        for key in ["code", "message"] {
+            if !job["diagnostics"][key].is_null() {
+                diag.insert(key.into(), job["diagnostics"][key].clone());
+            }
+        }
+        job["diagnostics"] = Value::Object(diag);
+        if let Some(obj) = job.as_object_mut() {
+            for key in ["snapshot_id", "resulting_revision"] {
+                if obj.get(key).is_some_and(Value::is_null) {
+                    obj.remove(key);
+                }
+            }
+        }
+    }
+    if let Some(obj) = expected.as_object_mut() {
+        for key in [
+            "display_error",
+            "model_entry",
+            "name",
+            "project_directory",
+            "saved_revision",
+        ] {
+            if obj.get(key).is_some_and(Value::is_null) {
+                obj.remove(key);
+            }
+        }
     }
     let value = core
         .dispatch(&actor(), "get_project", json!({"workspace_id":ws}))
@@ -96,7 +121,10 @@ async fn listing_and_empty_scratchpad_are_typed_without_inventing_portable_defau
     assert!(schema.is_valid(&listing));
     assert_eq!(listing["workspace_ids"], json!([ws]));
     // The full tool list, `redraw_canvas` included.
-    assert_eq!(listing["tools"].as_array().unwrap().len(), 33);
+    assert_eq!(
+        listing["tools"].as_array().unwrap().len(),
+        tools::definitions().len()
+    );
     let project = context(&core, &ws).await;
     assert_eq!(project["model"], json!({"parts":[]}));
     assert_eq!(project["mechanism"], json!({}));

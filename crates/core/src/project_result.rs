@@ -44,21 +44,76 @@ impl<T: JsonSchema> JsonSchema for Source<T> {
     fn schema_id() -> Cow<'static, str> {
         format!("cadpad::Source<{}>", T::schema_id()).into()
     }
-    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         // Source is emitted as originally accepted: serde defaults stay optional.
-        // These portable types are acyclic. Inline their subschemas so their
-        // references cannot collide with the outer result's serialization defs.
+        // Generate with deserialize settings and merge its $defs into the outer
+        // generator under a Deser_ namespace so shared subschemas are not
+        // duplicated inline and cannot collide with outer serialize defs.
         let mut schema = SchemaSettings::draft2020_12()
             .for_deserialize()
-            .with(|settings| settings.inline_subschemas = true)
             .into_generator()
             .into_root_schema_for::<T>();
-        assert!(
-            schema.get("$defs").is_none(),
-            "Portable source schema must be acyclic"
-        );
         schema.remove("$schema");
-        schema
+        let mut value = serde_json::to_value(&schema).expect("source schema serialization");
+        if let Some(Value::Object(defs)) = value.as_object_mut().and_then(|o| o.remove("$defs")) {
+            let scope = Self::schema_name();
+            let mut rename: BTreeMap<String, String> = defs
+                .keys()
+                .map(|k| (k.clone(), format!("Deser_{k}")))
+                .collect();
+            let rewrite_all = |mapping: &BTreeMap<String, String>,
+                               defs: &serde_json::Map<String, Value>| {
+                defs.iter()
+                    .map(|(k, v)| {
+                        let mut v = v.clone();
+                        rewrite_refs(&mut v, mapping);
+                        (k.clone(), v)
+                    })
+                    .collect::<BTreeMap<String, Value>>()
+            };
+            let mut rewritten = rewrite_all(&rename, &defs);
+            let mut changed = false;
+            for (orig, candidate) in &rewritten {
+                let target = &rename[orig];
+                if let Some(existing) = generator.definitions().get(target)
+                    && existing != candidate
+                {
+                    rename.insert(orig.clone(), format!("Deser_{scope}_{orig}"));
+                    changed = true;
+                }
+            }
+            if changed {
+                rewritten = rewrite_all(&rename, &defs);
+            }
+            rewrite_refs(&mut value, &rename);
+            let out_defs = generator.definitions_mut();
+            for (orig, def) in rewritten {
+                out_defs.entry(rename[&orig].clone()).or_insert(def);
+            }
+        }
+        serde_json::from_value(value).expect("source schema value")
+    }
+}
+
+fn rewrite_refs(value: &mut Value, rename: &BTreeMap<String, String>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::String(r)) = map.get_mut("$ref")
+                && let Some(name) = r.strip_prefix("#/$defs/")
+                && let Some(new_name) = rename.get(name)
+            {
+                *r = format!("#/$defs/{new_name}");
+            }
+            for v in map.values_mut() {
+                rewrite_refs(v, rename);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                rewrite_refs(item, rename);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -184,7 +239,9 @@ pub struct Model {
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct Diagnostics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -192,9 +249,11 @@ pub struct Activity {
     pub kind: JobKind,
     pub id: String,
     pub draft_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_id: Option<String>,
     pub actor: String,
     pub state: JobState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resulting_revision: Option<String>,
     pub diagnostics: Diagnostics,
     pub created_at: u64,
@@ -209,25 +268,39 @@ pub struct Project {
     pub workspace_id: String,
     pub revision: String,
     pub display_generation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_error: Option<Source<tools::ToolFailure>>,
     pub files: Vec<String>,
-    pub parameters: Source<BTreeMap<String, ParameterValue>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<Source<BTreeMap<String, ParameterValue>>>,
     pub entry_point: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_entry: Option<ModelEntry>,
-    pub model: Source<Model>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<Source<Model>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(max = 20))]
-    pub activity: Vec<Activity>,
+    pub activity: Option<Vec<Activity>>,
     pub total_jobs: usize,
     pub protocol_version: u32,
-    pub assets: BTreeMap<String, String>,
-    pub dependencies: BTreeMap<String, String>,
-    pub annotations: Source<Vec<annotations::Annotation>>,
-    pub mechanism: Source<kinematics::Definition>,
-    pub motion: motion::Snapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assets: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependencies: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<Source<Vec<annotations::Annotation>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mechanism: Option<Source<kinematics::Definition>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion: Option<motion::Snapshot>,
     pub external_tracking: bool,
-    pub recordings: Vec<playback::Metadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recordings: Option<Vec<playback::Metadata>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_directory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_revision: Option<String>,
     pub unsaved_changes: bool,
     pub dirty: bool,
