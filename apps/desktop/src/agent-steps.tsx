@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { createContext, useContext, useEffect, useState } from 'react';
 
 /** Mirrors `runner::Step` in crates/agent. */
 export type AgentStep =
@@ -15,8 +15,49 @@ type ModelLinkProps = {
   onOpenModel?: (entry: string, builder: string) => void;
 };
 
+/** Host actions behind `cadpad:` links in replies; provided by the chat pane. */
+export type ChatLinkActions = { onSaveExport?: (revision: string, handle: string) => void };
+export const ChatLinks = createContext<ChatLinkActions>({});
+
+export type ChatLinkTarget =
+  | { kind: 'export'; revision: string; handle: string }
+  | { kind: 'model'; entry: string; builder?: string };
+
+/**
+ * The in-app link targets the agent is told to use (see SYSTEM in
+ * crates/agent/src/runner.rs). Anything else is not a target and stays inert.
+ *   cadpad:export/<revision>/<handle>   an export handle, saved via the Save dialog
+ *   cadpad:model/<entry>[#<builder>]    a project model, opened in the canvas
+ */
+export function parseChatLink(href: string): ChatLinkTarget | undefined {
+  const exported = href.match(/^cadpad:(?:\/\/)?export\/([\w.-]+)\/([0-9a-fA-F]{32}\.(?:step|stl))$/);
+  if (exported) return { kind: 'export', revision: exported[1], handle: exported[2] };
+  const model = href.match(/^cadpad:(?:\/\/)?model\/([^#]+)(?:#(.+))?$/);
+  if (model) {
+    try {
+      const entry = decodeURIComponent(model[1]).replace(/^\.\//, '');
+      if (entry && !entry.split('/').includes('..')) return { kind: 'model', entry, builder: model[2] && decodeURIComponent(model[2]) };
+    } catch { /* malformed escapes stay inert */ }
+  }
+  return undefined;
+}
+
+function ChatLink({ label, href, link }: { label: string; href: string; link?: ModelLinkProps }) {
+  const actions = useContext(ChatLinks);
+  const target = parseChatLink(href);
+  if (target?.kind === 'export' && actions.onSaveExport) {
+    const format = target.handle.toLowerCase().endsWith('.step') ? 'STEP' : 'STL';
+    return <button type="button" className="md-link is-action" title={`Save the ${format} file…`} onClick={() => actions.onSaveExport!(target.revision, target.handle)}>{label}</button>;
+  }
+  if (target?.kind === 'model' && link?.resolveModel && link.onOpenModel) {
+    const model = link.resolveModel(target.entry);
+    if (model) return <button type="button" className="md-link is-action" title={`Open ${model.entry}`} onClick={() => link.onOpenModel!(model.entry, target.builder ?? model.builder)}>{label}</button>;
+  }
+  return <span className="md-link">{label}</span>;
+}
+
 function inline(text: string, key: string, link?: ModelLinkProps): React.ReactNode[] {
-  // `code`, **bold**, *em* / _em_, [label](url) (label only; links never navigate the app).
+  // `code`, **bold**, *em* / _em_, [label](url). Only `cadpad:` targets act; other links render as their label.
   const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\s][^*\n]*\*|_[^_\s][^_\n]*_|\[[^\]\n]+\]\([^)\s]+\))/g;
   const out: React.ReactNode[] = [];
   let last = 0, match: RegExpExecArray | null, index = 0;
@@ -33,7 +74,7 @@ function inline(text: string, key: string, link?: ModelLinkProps): React.ReactNo
       }
     }
     else if (token.startsWith('**')) out.push(<strong key={k}>{inline(token.slice(2, -2), k, link)}</strong>);
-    else if (token.startsWith('[')) out.push(<span key={k} className="md-link">{token.slice(1, token.indexOf(']'))}</span>);
+    else if (token.startsWith('[')) { const end = token.indexOf(']'); out.push(<ChatLink key={k} label={token.slice(1, end)} href={token.slice(end + 2, -1)} link={link} />); }
     else out.push(<em key={k}>{inline(token.slice(1, -1), k, link)}</em>);
     last = match.index + token.length;
   }

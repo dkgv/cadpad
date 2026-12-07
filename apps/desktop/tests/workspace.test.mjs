@@ -1436,6 +1436,38 @@ test('clicking model references in chat messages reopens the referenced model',a
     {entry:'parts/rail.py',builder:'rail'},
   ]);
 });
+test('cadpad: links in assistant replies save exports and open models; other links stay inert',async()=>{
+  const original=harness.invoke.bind(harness);
+  const opened=[],exported=[];
+  const handle='0123456789abcdef0123456789abcdef.stl';
+  harness.invoke=async(command,args)=>{
+    if(command==='project_source_index')return {files:[{path:'parts/rail.py',description:'Rail',builders:[{id:'rail',label:'rail',available:true,reason:'',line:1,kind:'part'}],diagnostic:null}]};
+    if(command==='work_on_project_builder'){opened.push({entry:args.entry,builder:args.builder});return {id:'open-job',state:'succeeded'};}
+    if(command==='export'){exported.push({revision:args.revision,handle:args.handle,format:args.format});return {name:'knob.stl'};}
+    if(command==='agent_conversation')return {
+      active_chat_id:'link-chat',
+      chats:[{id:'link-chat',title:'Links',message_count:2}],
+      messages:[
+        {role:'user',text:'Export it'},
+        {role:'assistant',text:`[Save the knob STL](cadpad:export/rev-7/${handle}) · [Open the rail](cadpad:model/parts/rail.py#rail) · [Elsewhere](https://example.com) · [Bad](cadpad://w/r/${handle})`},
+      ],
+      turn:null,
+    };
+    return original(command,args);
+  };
+  await act(async()=>root.unmount());
+  root=createRoot(document.getElementById('root'));
+  await act(async()=>{root.render(React.createElement(App));});await flush(30);
+  await act(async()=>harness.agent.onmessage({kind:'refresh'}));await flush();
+  const assistant=document.querySelector('.chat-message.assistant');
+  const actions=[...assistant.querySelectorAll('button.md-link.is-action')];
+  assert.deepEqual(actions.map(link=>link.textContent),['Save the knob STL','Open the rail']);
+  assert.deepEqual([...assistant.querySelectorAll('span.md-link')].map(link=>link.textContent),['Elsewhere','Bad']);
+  await click(actions[0]);await flush();
+  await click(actions[1]);await flush();
+  assert.deepEqual(exported,[{revision:'rev-7',handle,format:'STL'}]);
+  assert.deepEqual(opened,[{entry:'parts/rail.py',builder:'rail'}]);
+});
 test('inline folder mentions render in the message text without repeating a summary chip at the end',async()=>{
   const original=harness.invoke.bind(harness);
   harness.invoke=async(command,args)=>{
