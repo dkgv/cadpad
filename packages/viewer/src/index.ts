@@ -19,6 +19,7 @@ export {selectedAnchor,selectedCircle} from './references';
 export type {Inspection} from './references';
 import {framedZoom,projectedHalfExtent} from './fit-zoom';
 import {mountOverlay,seatMatrix,type MountSeat} from './mount-overlay';
+import {GroundGrid} from './ground-grid';
 export type {MountSeat} from './mount-overlay';
 export {MOUNT_COLORS} from './mount-overlay';
 import type {ReviewDiff} from './review-diff';
@@ -119,6 +120,8 @@ export class CadViewport {
   private hoverStatusElement:HTMLElement|null=null;
   private motionStatusElement:HTMLElement|null=null;
   private annotationGroup = new THREE.Group();
+  private groundGrid: GroundGrid;
+  private gridTarget = new THREE.Vector3();
   /** Review overlay: added surfaces in green, removed surfaces as a red ghost. */
   private reviewGroup = new THREE.Group();
   private resize: ResizeObserver;
@@ -159,6 +162,7 @@ export class CadViewport {
   private selected: string | null = null;
   private visible = new Set<string>();
   private dimensions = false;
+  private grid = true;
   private transparent = false;
   private advancedTools=false;
   private labelRenderFrame = -1;
@@ -246,6 +250,12 @@ export class CadViewport {
       container.addEventListener('lostpointercapture',this.pointerCancel,true);
       this.resize = allocatedResize = new ResizeObserver(() => this.resizeViewport());
       this.resize.observe(container);
+      this.groundGrid = new GroundGrid(() => {
+        if (!this.presented) return null;
+        const t = this.viewer.getCameraLocationSettings().target;
+        return this.gridTarget.set(t[0], t[1], t[2]);
+      }, () => this.redraw());
+      this.groundGrid.visible = this.grid;
     }catch(error){
       // Keep the first failure while attempting every acquired cleanup. Display
       // exists before Viewer attempts WebGL creation, so its document listeners
@@ -273,8 +283,9 @@ export class CadViewport {
   setLengthUnit(unit:'mm'|'in'){
     if(unit===this.lengthUnit)return;
     this.lengthUnit=unit;
+    this.groundGrid.setUnit(unit);
     for(const visual of this.visuals)if(visual.element.firstChild)visual.element.firstChild.textContent=dimensionText({...visual.annotation,value:visual.value},unit);
-    if(this.visuals.length)this.redraw();
+    if(this.visuals.length||this.grid)this.redraw();
   }
 
   /** Keep the dependency's full hover readout, but outside the drawing area. */
@@ -302,6 +313,7 @@ export class CadViewport {
     this.suspended=true;this.presented=false;this.cancelLoad();this.cancelCameraFrame();
     this.clearPressMarker();this.cancelDrag();this.cancelSimulationFrame();this.cancelHover();
     this.hovered=null;this.clearHighlights();this.releaseHoverOverlay();this.clearBadges();this.clearAnnotations();this.clearReview();
+    this.groundGrid.mesh.removeFromParent();
     this.renderStorage?.dispose();this.renderStorage=null;
     this.renderedBuffers?.dispose();this.renderedBuffers=null;
     for(const geometry of this.pickGeometry.values())geometry.dispose();
@@ -382,6 +394,7 @@ export class CadViewport {
     if(revision!==this.revision)this.references=this.references.filter(entity=>entity.revision===revision);
     for(const item of this.pickGeometry.values())item.dispose();
     this.clearAnnotations();this.clearReview();
+    this.groundGrid.mesh.removeFromParent();
     if(!workspace||workspace!==this.pickingWorkspace){this.renderStorage?.dispose();this.renderStorage=null;}
     this.renderStorage?.beginSwap();
     this.renderedBuffers?.dispose();this.renderedBuffers=null;
@@ -410,6 +423,8 @@ export class CadViewport {
     controls.removeChangeListener();
     controls.addChangeListener(this.queueCameraFrame);
     this.viewer.scene.add(this.annotationGroup);
+    this.groundGrid.visible=this.grid;
+    this.viewer.scene.add(this.groundGrid.mesh);
     // A repair resumes at the current canonical pose; it must not replay a
     // paused simulation's previous interpolation interval.
     if(this.motion)this.applyPoses(this.motion.poses);
@@ -942,6 +957,12 @@ export class CadViewport {
     if (this.presented) this.viewer.update(true);
   }
   setDimensions(visible: boolean, scope: Scope) { this.dimensions = visible; this.scope = scope; this.refreshAnnotations(); if (this.presented) this.viewer.update(true); }
+  setGrid(visible: boolean) {
+    if (visible === this.grid) return;
+    this.grid = visible;
+    this.groundGrid.visible = visible;
+    if (this.presented && !this.disposed && !this.contextLost) this.viewer.update(true);
+  }
   setTransparent(transparent: boolean) {
     this.transparent = transparent;
     if (this.presented && !this.disposed && !this.contextLost) {
@@ -1024,10 +1045,11 @@ export class CadViewport {
   capture(options: {entities?:Entity[];width?:number;height?:number;dimensions?:boolean;trimTransparentMargins?:boolean;camera_preset?:'iso'|'front'|'rear'|'top'|'bottom'|'left'|'right';camera?:{position:Vec3;quaternion:[number,number,number,number];target:Vec3;zoom:number;orthographic:boolean}} = {}) {
     if (!this.presented) throw Object.assign(new Error('No committed geometry is displayed'),{code:'VIEW_NOT_READY'});
     const savedCamera=this.viewer.getCameraLocationSettings(), savedOrtho=this.viewer.ortho;
-    const savedDimensions=this.dimensions, savedScope=this.scope;
+    const savedDimensions=this.dimensions, savedScope=this.scope, savedGrid=this.groundGrid.visible;
     const targets=options.entities??[];
     const hidden:THREE.Object3D[]=[];
     try {
+      this.groundGrid.visible=false;
       // Captures are tagged with the canonical pose version, never an
       // intermediate display interpolation or an unvalidated drag preview.
       this.cancelSimulationFrame();if(this.motion)this.applyPoses(this.motion.poses);
@@ -1111,8 +1133,9 @@ export class CadViewport {
       if(this.contextLost){
         // A capture's temporary camera must not become the user's recovery view.
         this.repairCamera={position:[...savedCamera.position] as Vec3,quaternion:[...savedCamera.quaternion] as [number,number,number,number],target:[...savedCamera.target] as Vec3,zoom:savedCamera.zoom,orthographic:savedOrtho};
-        this.dimensions=savedDimensions;this.scope=savedScope;
+        this.dimensions=savedDimensions;this.scope=savedScope;this.groundGrid.visible=savedGrid;
       }else{
+        this.groundGrid.visible=savedGrid;
         this.viewer.switchCamera(savedOrtho);this.viewer.setCameraLocationSettings(savedCamera.position as Vec3,savedCamera.quaternion as [number,number,number,number],savedCamera.target as Vec3,savedCamera.zoom);
         this.setDimensions(savedDimensions,savedScope);this.viewer.update(true);
       }
@@ -1266,7 +1289,7 @@ export class CadViewport {
     this.renderedBuffers?.dispose();this.renderedBuffers=null;
     this.clearHighlights();this.releaseHoverOverlay();for(const item of this.pickGeometry.values())item.dispose();this.pickGeometry.clear();
     for(const material of this.materials.values())material.dispose();this.materials.clear();
-    this.resize.disconnect(); this.clearAnnotations();this.clearReview();
+    this.resize.disconnect(); this.clearAnnotations();this.clearReview();this.groundGrid?.dispose();
     this.cancelDrag();this.cancelMarquee();
     this.detachListeners();
     this.hoverStatusElement?.remove();this.hoverStatusElement=null;this.motionStatusElement?.remove();this.motionStatusElement=null;
