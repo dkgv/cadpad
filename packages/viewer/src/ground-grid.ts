@@ -48,26 +48,27 @@ const forward = new THREE.Vector3();
 /** Compute XY ground-plane coverage and fade parameters for either ortho or perspective cameras. */
 export function gridCameraMetrics(camera: THREE.Camera, target?: THREE.Vector3 | null): GridCameraMetrics {
   forward.set(0, 0, -1).applyQuaternion(camera.quaternion).normalize();
-  if (camera instanceof THREE.OrthographicCamera) {
-    const zoom = Math.max(camera.zoom, 1e-6);
-    const viewHeight = Math.max(Math.abs(camera.top - camera.bottom) / zoom, 1e-3);
-    const viewWidth = Math.max(Math.abs(camera.right - camera.left) / zoom, 1e-3);
+  if ((camera as { isOrthographicCamera?: boolean }).isOrthographicCamera) {
+    const ortho = camera as THREE.OrthographicCamera;
+    const zoom = Math.max(ortho.zoom, 1e-6);
+    const viewHeight = Math.max(Math.abs(ortho.top - ortho.bottom) / zoom, 1e-3);
+    const viewWidth = Math.max(Math.abs(ortho.right - ortho.left) / zoom, 1e-3);
     const worldSpan = Math.max(viewHeight, viewWidth);
-    let centerX = target?.x ?? camera.position.x;
-    let centerY = target?.y ?? camera.position.y;
+    let centerX = target?.x ?? ortho.position.x;
+    let centerY = target?.y ?? ortho.position.y;
     if (!target && Math.abs(forward.z) > 1e-4) {
-      const t = -camera.position.z / forward.z;
-      centerX = camera.position.x + forward.x * t;
-      centerY = camera.position.y + forward.y * t;
+      const t = -ortho.position.z / forward.z;
+      centerX = ortho.position.x + forward.x * t;
+      centerY = ortho.position.y + forward.y * t;
     }
-    const fadeRadius = worldSpan * 1.15;
+    const fadeRadius = worldSpan * 0.65;
     return {
       viewHeight,
       worldSpan,
       centerX,
       centerY,
       fadeRadius,
-      quadSize: Math.max(fadeRadius * 2.6, worldSpan * 4, 10),
+      quadSize: Math.max(fadeRadius * 2.6, worldSpan * 3.5, 10),
       isOrtho: true,
       cameraDirZ: forward.z,
     };
