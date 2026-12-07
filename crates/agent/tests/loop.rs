@@ -1131,10 +1131,12 @@ async fn viewport_references_reach_the_model_with_component_source_exact_propert
             .is_some_and(|entities| !entities.is_empty()),
         "model references resolve in their own workspace: {references}"
     );
-    assert_eq!(
-        service.conversation(&ws, None).unwrap()["messages"][2]["references"][0]["part"],
-        "plate"
-    );
+    let history = service.conversation(&ws, None).unwrap();
+    let prompt = &history["messages"][2];
+    assert_eq!(prompt["references"][0]["part"], "plate");
+    assert_eq!(prompt["checkpoint_revision"], revision);
+    assert_eq!(prompt["model_workspace"], model_workspace);
+    assert_eq!(prompt["model_checkpoint_revision"], model_revision);
     let unrelated = core.create_workspace("user").await.unwrap();
     assert_eq!(
         service

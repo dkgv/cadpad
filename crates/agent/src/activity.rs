@@ -26,7 +26,8 @@ pub fn describe(tool: &str, input: Option<&Value>) -> Described {
         | "place_model"
         | "remove_placement"
         | "describe_model_faces"
-        | "find_model_face" => requirement(tool, input),
+        | "find_model_face"
+        | "list_checks_between_models" => requirement(tool, input),
         "read_source" => read_source(input),
         "update_source" => update_source(input),
         "inspect" => inspect(input),
@@ -48,6 +49,7 @@ fn requirement(tool: &str, input: Option<&Value>) -> Described {
         "remove_placement" => "Removing a placement",
         "describe_model_faces" => "Reading a model's faces",
         "find_model_face" => "Finding the selected face",
+        "list_checks_between_models" => "Checking what can be checked",
         _ => "Cancelling a requirement run",
     };
     let detail = match tool {

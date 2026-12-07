@@ -986,6 +986,16 @@ impl AgentService {
         let checkpoint = self.inner.core.get_project(&workspace).await?["revision"]
             .as_str()
             .map(str::to_owned);
+        let model_checkpoint = if model_workspace != workspace {
+            self.inner
+                .core
+                .get_project(&model_workspace)
+                .await
+                .ok()
+                .and_then(|model| model["revision"].as_str().map(str::to_owned))
+        } else {
+            None
+        };
         let letter_offset = {
             let state = self.inner.state.lock().unwrap();
             state
@@ -1140,6 +1150,7 @@ impl AgentService {
                 checkpoint_revision: checkpoint,
                 actor: Some(turn.actor.clone()),
                 model_workspace: (model_workspace != workspace).then(|| model_workspace.clone()),
+                model_checkpoint_revision: model_checkpoint,
                 image: all_images.first().cloned(),
                 images: if all_images.len() > 1 {
                     all_images.clone()
@@ -1613,6 +1624,7 @@ impl AgentService {
                 checkpoint_revision: None,
                 actor: None,
                 model_workspace: None,
+                model_checkpoint_revision: None,
                 image: None,
                 images: vec![],
                 role: "assistant".into(),
@@ -1923,6 +1935,7 @@ fn activity(tool: &str) -> String {
         "remove_placement" => "Removing a placement",
         "describe_model_faces" => "Reading a model's faces",
         "find_model_face" => "Finding the selected face",
+        "list_checks_between_models" => "Checking what can be checked",
         "capture_views" => "Capturing model views",
         "compare_views" => "Comparing before and after",
         "redraw_canvas" => "Redrawing the canvas",
