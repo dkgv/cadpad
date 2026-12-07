@@ -339,6 +339,11 @@ export function App({host}:{host?:SessionHost}={}) {
   const displayProject=host?.chrome&&host.focusWorkspace&&host.focusWorkspace!==(project?.workspace_id||'')&&focusProject?.workspace_id===host.focusWorkspace?focusProject:project;
   const remoteSelection=host?.chrome&&host.focusWorkspace!==project?.workspace_id;
   const focusedSelection=remoteSelection&&displayProject&&host?.focusSelection&&host.focusSelection.workspace===displayProject.workspace_id&&host.focusSelection.revision===displayProject.revision?host.focusSelection:undefined;
+  /** Explorer follows the focused canvas, so its selection panel inspects that canvas's workspace. */
+  const explorer=displayProject||project;
+  const explorerSelection=host?.chrome&&!host.active
+    ?(host.focusSelection&&explorer&&host.focusSelection.workspace===explorer.workspace_id&&host.focusSelection.revision===explorer.revision?host.focusSelection.entities.at(-1)??null:null)
+    :selection;
   const selectionContexts=host?.chrome&&host.allSelections
     ?host.allSelections
     :remoteSelection
@@ -1286,11 +1291,14 @@ export function App({host}:{host?:SessionHost}={}) {
   useEffect(()=>{viewer.current?.setAdvancedTools(advancedView);},[advancedView,viewportAttempt]);
   useEffect(() => {
     setProperties(null);setInspectStatus('');
-    if (!selection || !project) return;
+    const target=explorerSelection,workspace=explorer?.workspace_id;
+    if (!target || !workspace) return;
     let active=true;
-    const version=motion?.pose_version||0;
-    const timer=setTimeout(()=>invoke<Inspection>('inspect',{workspace:project.workspace_id,revision:selection.revision,args:{entities:[selection],pose_version:version}})
-      .then(result => { if(active&&currentMotion.current?.pose_version===version){setInspectStatus('');setProperties(result);} }).catch(e=>{
+    // Pose tracking belongs to this window's own project; a focused remote canvas inspects its rest pose.
+    const local=workspace===project?.workspace_id;
+    const version=local?motion?.pose_version||0:0;
+    const timer=setTimeout(()=>invoke<Inspection>('inspect',{workspace,revision:target.revision,args:{entities:[target],pose_version:version}})
+      .then(result => { if(active&&(!local||(currentMotion.current?.pose_version||0)===version)){setInspectStatus('');setProperties(result);} }).catch(e=>{
         if(!active)return;
         // Restored selection / cold worker recovery must not look like the user broke an action.
         const code=errorCode(e);
@@ -1303,7 +1311,7 @@ export function App({host}:{host?:SessionHost}={}) {
         setError(message(e));
       }),150);
     return () => {active=false;clearTimeout(timer);};
-  },[selection,project?.revision,motion?.pose_version]);
+  },[explorerSelection?.instance_id,explorerSelection?.entity_id,explorerSelection?.revision,explorer?.workspace_id,explorer?.revision,motion?.pose_version]);
   async function traceSelectedHistory(){
     if(!selection||!project||selectedMesh||!['face','edge'].some(kind=>selection.entity_id.startsWith(`${kind}:`)))return;
     const selected={...selection};
@@ -1949,7 +1957,6 @@ export function App({host}:{host?:SessionHost}={}) {
       if(own&&!open(own)&&own!==activeChatId){if(open(activeChatId))void changeChat('new');}
       else{const targetChat=open(chatId)?chatId:open(questionChatId)?questionChatId:activeChatId;if(targetChat&&targetChat!=='new'&&targetChat!==activeChatId)void changeChat('select',targetChat);}requestAnimationFrame(()=>document.querySelector('#panel-assistant .rq-question')?.scrollIntoView({behavior:'smooth',block:'nearest'}));}} onCreate={(intent,model,mentioned,image,faces)=>prepareRequirement(intent,model,undefined,mentioned,image,faces)} onEdit={(id,intent,model,mentioned,faces)=>prepareRequirement(intent,model,id,mentioned,undefined,faces)} onAsk={askAboutRequirement}/>;
   const requirementsPanel=(<aside className="motion-sidebar inspector-page" id="panel-test" aria-label="Requirements"><div className="motion-sidebar-content requirements-content">{requirementsBody}</div></aside>);
-  const explorer=displayProject||project;
   const projectPaths=projectFiles([...(explorer?.files??[]),...requirementModels.map(item=>item.model.entry)]);
   const folderOptions=projectFolders(projectPaths);
   // Quick-render STL rows only for saved projects; scratchpads have no folder to read.
@@ -1970,9 +1977,6 @@ export function App({host}:{host?:SessionHost}={}) {
       return thumbnail?{...item,thumbnail}:item;
     }),
   ];
-  const explorerSelection=host?.chrome&&!host.active
-    ?(host.focusSelection&&explorer&&host.focusSelection.workspace===explorer.workspace_id&&host.focusSelection.revision===explorer.revision?host.focusSelection.entities.at(-1)??null:null)
-    :selection;
   const selectedMesh=explorer?.model.parts.some(part=>part.instance_id===explorerSelection?.instance_id&&part.accuracy==='mesh');
   const modelPanel=(          <aside className="model-browser explorer-panel inspector-page" id="panel-model" aria-label="Explorer" hidden={!host&&!modelOpen}>
             {!host&&<PanelResizeHandle panel="model" value={panelSizes.model} onChange={value=>resizePanel('model',value)}/>}
