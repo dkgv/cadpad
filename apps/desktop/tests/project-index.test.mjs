@@ -60,6 +60,12 @@ test('source candidates use generic labels and shared Explorer sections',async()
   assert.ok(summary('yoke.py').classList.contains('git-new'));
   assert.equal(summary('axle.py').classList.contains('git-modified'),false);
   assert.equal(summary('axle.py').querySelector('.git-dot'),null);
+  await act(async()=>summary('brake.py').dispatchEvent(new dom.window.MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:18,clientY:24})));
+  assert.equal(document.querySelector('.explorer-menu')?.getAttribute('role'),'menu');
+  assert.equal(document.querySelector('.explorer-menu [role="menuitem"]')?.textContent,'Reveal in Finder');
+  await act(async()=>document.querySelector('.explorer-menu [role="menuitem"]').click());
+  assert.deepEqual(calls.at(-1),['reveal_in_finder',{workspace:'ws',path:'cad/brake.py'}]);
+  assert.equal(document.querySelector('.explorer-menu'),null,'choosing Reveal in Finder closes the menu');
   await act(async()=>root.render(React.createElement(SourceCatalog,{workspace:'ws',revision:'r1',compact:true,onChoose:(...args)=>chosen.push(args)})));
   const pin=[...document.querySelectorAll('.catalog-compact .library-part-link')].find(button=>button.querySelector('.library-model-name')?.textContent==='Pin');
   assert.ok(pin);
@@ -146,6 +152,30 @@ test('source candidates use generic labels and shared Explorer sections',async()
   await expandModelFolder('nested');
   assert.deepEqual([...modelsTree.querySelectorAll('.library-part-link')].map(modelName),['Axle','Brake body','Pin','Yoke'],'Explorer models sort alphabetically');
   assert.deepEqual([...modelsTree.querySelectorAll('.library-source-file')].map(node=>node.textContent),['axle.py','brake.py','brake.py','yoke.py'],'Explorer models show which file sourced them');
+  const openFinderMenu=async target=>act(async()=>target.dispatchEvent(new dom.window.MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:30,clientY:40})));
+  const finderItem=()=>document.querySelector('.explorer-menu [role="menuitem"]');
+  const finderPin=[...modelsTree.querySelectorAll('.library-part-link')].find(row=>modelName(row)==='Pin');
+  const cadFolder=[...modelsTree.querySelectorAll('summary')].find(node=>node.textContent==='cad');
+  assert.equal(cadFolder.parentElement.open,true);
+  await openFinderMenu(finderPin);
+  assert.equal(finderItem().textContent,'Reveal in Finder');
+  assert.equal(cadFolder.parentElement.open,true,'right-click does not collapse the folder');
+  await act(async()=>finderItem().click());
+  assert.deepEqual(calls.at(-1),['reveal_in_finder',{workspace:'ws',path:'cad/brake.py'}]);
+  await openFinderMenu(cadFolder);
+  await act(async()=>finderItem().click());
+  assert.deepEqual(calls.at(-1),['reveal_in_finder',{workspace:'ws',path:'cad'}],'a folder reveals that directory');
+  await openFinderMenu(finderPin);
+  await act(async()=>document.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Escape',bubbles:true})));
+  assert.equal(document.querySelector('.explorer-menu'),null);
+  const previousInvoke=globalThis.__indexInvoke;
+  globalThis.__indexInvoke=async(...args)=>{if(args[0]==='reveal_in_finder')throw new Error('Could not reveal this file in Finder');return previousInvoke(...args);};
+  await openFinderMenu(finderPin);
+  await act(async()=>{finderItem().click();});
+  await act(async()=>undefined);
+  assert.equal(document.querySelector('.explorer-reveal-error')?.textContent,'Could not reveal this file in Finder');
+  assert.ok(document.querySelector('[aria-label="Indexed models"]'),'a reveal failure keeps the explorer tree');
+  globalThis.__indexInvoke=previousInvoke;
   assert.equal(calls.filter(call=>call[0]==='project_source_index').length,1,'typing filters the existing index without another worker request');
   assert.ok(document.querySelector('[aria-label="Indexed models"] .library-part-link'));
   assert.equal(document.querySelector('[aria-label="Indexed models"] .git-dot'),null);
@@ -279,10 +309,10 @@ test('source candidates use generic labels and shared Explorer sections',async()
 
   // The same revision must follow disk changes in the Models section.
   const diskFile={path:'new/nested/added.py',source:'# fresh disk source\n',description:'New',diagnostic:null,builders:[{id:'added',kind:'geometry_candidate',label:'added()',available:true,reason:'',line:1}]};
-  const diskCalls=[];let fingerprint='disk-1',hold=false,release;
+  const diskCalls=[];let fingerprint='disk-1',directories=[],hold=false,release;
   globalThis.__indexInvoke=async(command,args)=>{
     diskCalls.push([command,args]);
-    if(command==='project_source_index'){const result=args.fingerprint===fingerprint?{unchanged:true,fingerprint}:{files:[{...diskFile}],fingerprint};return hold?new Promise(resolve=>{release=()=>resolve(result);}):result;}
+    if(command==='project_source_index'){const result=args.fingerprint===fingerprint?{unchanged:true,fingerprint}:{files:[{...diskFile}],directories,fingerprint};return hold?new Promise(resolve=>{release=()=>resolve(result);}):result;}
     if(command==='connect_project_files'||command==='disconnect_stream')return;
     if(command==='project_meshes')return {files:[]};
     if(command==='project_git_status')return {repo:false,entries:[]};
@@ -318,8 +348,80 @@ test('source candidates use generic labels and shared Explorer sections',async()
     await act(async()=>{watch.onmessage({kind:'changed'});release();});
     assert.equal(diskRow().title.split(':')[0],'final/added.py','a change arriving during a read triggers another read instead of being lost');
 
+    const searchDisk=value=>act(async()=>{
+      Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype,'value').set.call(diskSearch,value);
+      diskSearch.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+    });
+    const folderBranch=path=>document.querySelector(`[aria-label="Indexed models"] [data-branch="folder:${path}"]`);
+    await searchDisk('');
+    fingerprint='disk-5';directories=['drafts','drafts/new'];
+    await act(async()=>watch.onmessage({kind:'changed'}));
+    assert.ok(folderBranch('drafts'),'a directory with no models appears without changing revisions');
+    await act(async()=>folderBranch('drafts').querySelector('summary').click());
+    assert.ok(folderBranch('drafts/new'),'nested empty folders appear when expanded');
+    await searchDisk('new');
+    assert.ok(folderBranch('drafts/new'),'Explorer search finds folders with no indexed files');
+    fingerprint='disk-6';directories=['drafts','drafts/renamed'];
+    await act(async()=>watch.onmessage({kind:'changed'}));
+    assert.equal(folderBranch('drafts/new'),null);
+    await searchDisk('');
+    assert.ok(folderBranch('drafts/renamed'),'the expanded folder shows its renamed child');
+    fingerprint='disk-7';directories=[];
+    await act(async()=>watch.onmessage({kind:'changed'}));
+    assert.equal(folderBranch('drafts'),null,'removed folders disappear after notification');
+
   }finally{window.setInterval=realInterval;window.clearInterval=realClear;}
 
+  const mesh=path=>({path,description:'CAD file',diagnostic:null,builders:[{id:'$file',kind:'model_file',label:path.split('/').at(-1),available:true,reason:'',line:1}]});
+  globalThis.__indexInvoke=async(command)=>{
+    if(command==='project_source_index')return {files:[
+      mesh('parts/assemblies/print_oriented/v1/flared_head_last_side.stl'),
+      mesh('parts/assemblies/print_oriented/v1/flared_head_middle_side.stl'),
+      mesh('parts/assemblies/print_oriented/v1/track_foot_side.stl'),
+      mesh('parts/assemblies/full_machine/v1/assembly.step'),
+      mesh('parts/spare_parts_bracket.stl'),
+      mesh('models/wheel.stl'),
+    ],directories:['parts','parts/assemblies','parts/assemblies/print_oriented','parts/assemblies/print_oriented/v1']};
+    if(command==='project_git_status')return {repo:false,entries:[]};
+    if(command==='project_meshes')return {files:[]};
+    return {files:[]};
+  };
+  await act(async()=>root.render(React.createElement(ProjectExplorer,{...explorer,workspace:'rank-ws',revision:'name-rank',parts:[]})));
+  await act(async()=>undefined);
+  const rankSearch=document.querySelector('[aria-label="Search Explorer"]');
+  const searchRank=value=>act(async()=>{
+    Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype,'value').set.call(rankSearch,value);
+    rankSearch.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+  });
+  const modelLabels=()=>[...document.querySelectorAll('[aria-label="Indexed models"] .tree-label, [aria-label="Indexed models"] .library-model-name')].map(node=>node.textContent);
+  await searchRank('parts');
+  assert.deepEqual(modelLabels(),['parts','assemblies','spare_parts_bracket.stl'],'a filename match is revealed and the matching folder opens one level');
+  assert.equal(modelLabels().some(label=>label.includes('flared')||label==='print_oriented'||label==='wheel.stl'),false,'files that match only through an ancestor path stay collapsed');
+  await searchRank('full_machine');
+  assert.deepEqual(modelLabels(),['parts','assemblies','full_machine'],'a folder-name match does not list the files inside it');
+  await searchRank('flared');
+  assert.deepEqual(modelLabels(),['parts','assemblies','print_oriented','v1','flared_head_last_side.stl','flared_head_middle_side.stl'],'a filename match opens only the path to that file');
+  await searchRank('print flared');
+  assert.deepEqual(modelLabels(),['parts','assemblies','print_oriented','v1','flared_head_last_side.stl','flared_head_middle_side.stl'],'a path token plus a filename token still finds the file');
+
+  globalThis.__indexInvoke=async(...args)=>{
+    calls.push(args);
+    if(args[0]==='project_source_index')return {files:[
+      {path:'parts/rail.step',description:'CAD file',diagnostic:null,builders:[{id:'file',kind:'model_file',label:'rail.step',available:true,reason:'',line:0}]},
+      {path:'parts/rail.stl',description:'CAD file',diagnostic:null,builders:[{id:'file',kind:'model_file',label:'rail.stl',available:true,reason:'',line:0}]},
+    ],directories:['parts']};
+    return {files:[]};
+  };
+  await act(async()=>root.render(React.createElement(SourceCatalog,{workspace:'formats',revision:'r1',compact:true,onChoose:()=>{}})));
+  const partsFolder=[...document.querySelectorAll('[aria-label="Indexed models"] summary')].find(node=>node.textContent==='parts');
+  assert.ok(partsFolder);
+  if(!partsFolder.parentElement.open)await act(async()=>partsFolder.click());
+  const rail=[...document.querySelectorAll('[aria-label="Indexed models"] summary')].find(node=>node.textContent==='rail');
+  assert.ok(rail,'a step/stl pair is one Explorer row');
+  const openFormatsMenu=async target=>act(async()=>target.dispatchEvent(new dom.window.MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:30,clientY:40})));
+  await openFormatsMenu(rail);
+  await act(async()=>document.querySelector('.explorer-menu [role="menuitem"]').click());
+  assert.deepEqual(calls.findLast(call=>call[0]==='reveal_in_finder'),['reveal_in_finder',{workspace:'formats',path:'parts/rail.step'}],'the collapsed format row reveals a file');
 
  }finally{await act(async()=>root.unmount());dom.window.close();await rm(directory,{recursive:true,force:true});delete globalThis.__indexInvoke;}
 });

@@ -1,5 +1,7 @@
-import React,{useEffect,useMemo,useRef,useState,useSyncExternalStore} from 'react';
+import React,{useEffect,useLayoutEffect,useMemo,useRef,useState,useSyncExternalStore} from 'react';
+import {createPortal} from 'react-dom';
 import {invoke} from '@tauri-apps/api/core';
+import {Menu} from '@tauri-apps/api/menu';
 import {Icon,errorText} from './ui';
 import {SourcePreview} from './source-preview';
 import {watchProjectFiles} from './project-files';
@@ -8,7 +10,7 @@ import {fuzzyMatch} from './fuzzy-match';
 export type Builder={id:string;label:string;available:boolean;reason:string;line:number;kind?:'geometry_candidate'|'part'|'assembly'|'function'|'model_file'};
 export type SourceFile={path:string;description:string;builders:Builder[];diagnostic:string|null;recommended?:string|null;source?:string};
 export type IndexedModel={file:SourceFile;builder:Builder};
-type SourceIndex={files:SourceFile[];fingerprint?:string};
+type SourceIndex={files:SourceFile[];directories?:string[];fingerprint?:string};
 type BranchOverrides=Record<string,{context:string;open:boolean}>;
 function readBranches(key:string):BranchOverrides{
   try{
@@ -30,7 +32,7 @@ export function loadSourceIndex(requestId?:string,workspace?:string,revision?:st
   let request=indexes.get(key);
   if(!request){
     if(indexes.size>=16)indexes.delete(indexes.keys().next().value!);
-    request=invoke<{files:SourceFile[]}>('project_source_index',{requestId,workspace,revision}).then(result=>{
+    request=invoke<SourceIndex>('project_source_index',{requestId,workspace,revision}).then(result=>{
       if(!Array.isArray(result.files))throw new Error('Project index is unavailable');return result;
     }).catch(error=>{indexes.delete(key);throw error;});
     indexes.set(key,request);
@@ -77,6 +79,31 @@ export function indexedModels(files:SourceFile[]):IndexedModel[]{
 }
 const title=(name:string)=>name.replace(/\.py$/,'').replace(/_/g,' ').replace(/^./,letter=>letter.toUpperCase());
 const byName=new Intl.Collator(undefined,{sensitivity:'base'}).compare;
+const baseName=(path:string)=>path.split('/').pop()||path;
+/** True when some ancestor path already satisfies `query`, so this node matched only by inheritance. */
+function pathCoveredByAncestor(query:string,path:string){
+  const segments=path.split('/').filter(Boolean);
+  let prefix='';
+  for(let index=0;index<segments.length-1;index++){
+    prefix=prefix?`${prefix}/${segments[index]}`:segments[index];
+    if(fuzzyMatch(query,prefix))return true;
+  }
+  return false;
+}
+/** 0 = own name, 1 = this node's path or description, 2 = inherited from an ancestor. Lower sorts first. */
+function folderRank(query:string,name:string,path:string){
+  if(!query)return 1;
+  if(fuzzyMatch(query,name))return 0;
+  if(fuzzyMatch(query,path)&&!pathCoveredByAncestor(query,path))return 1;
+  return 2;
+}
+function fileRank(query:string,file:SourceFile){
+  if(!query)return 1;
+  if(fuzzyMatch(query,baseName(file.path)))return 0;
+  if(file.builders.some(builder=>fuzzyMatch(query,builder.label)||fuzzyMatch(query,modelCaption(builder))))return 0;
+  if(!pathCoveredByAncestor(query,file.path)&&(fuzzyMatch(query,file.path)||fuzzyMatch(query,file.description)))return 1;
+  return 2;
+}
 const GIT_CHANGES=['modified','added','untracked','deleted','conflict'] as const;
 export type GitChange=(typeof GIT_CHANGES)[number];
 export type GitEntry={path:string;change:GitChange;directory:boolean};
@@ -122,11 +149,43 @@ export function fileGit(path:string,git:ReturnType<typeof indexGit>){
 export function folderGit(path:string,git:ReturnType<typeof indexGit>){return git.folders.get(path);}
 /** Drag payload for an Explorer folder dropped on the Assistant. */
 export const FOLDER_DRAG_TYPE='application/x-cadpad-folder';
+// The desktop shell uses the OS menu, like the editor tabs. Tests and the browser build use the in-page menu.
+const nativeMenus=typeof window!=='undefined'&&'__TAURI_INTERNALS__' in window;
+let nativeFileMenu:Menu|null=null;
+async function popupFinderMenu(onReveal:()=>void){
+  void nativeFileMenu?.close().catch(()=>{});
+  const menu=nativeFileMenu=await Menu.new({items:[{id:'reveal-in-finder',text:'Reveal in Finder',action:onReveal}]});
+  await menu.popup();
+}
+function FinderMenu({x,y,onReveal,onDismiss}:{x:number;y:number;onReveal:()=>void;onDismiss:()=>void}){
+  const ref=useRef<HTMLDivElement>(null);
+  useLayoutEffect(()=>{
+    const node=ref.current;if(!node)return;
+    const rect=node.getBoundingClientRect();
+    node.style.left=`${Math.max(8,Math.min(x,window.innerWidth-rect.width-8))}px`;
+    node.style.top=`${Math.max(8,Math.min(y,window.innerHeight-rect.height-8))}px`;
+    node.querySelector<HTMLButtonElement>('button')?.focus();
+  },[x,y]);
+  useEffect(()=>{
+    const down=(event:PointerEvent)=>{if(!ref.current?.contains(event.target as Node))onDismiss();};
+    const key=(event:KeyboardEvent)=>{if(event.key==='Escape'){event.preventDefault();onDismiss();}};
+    document.addEventListener('pointerdown',down,true);
+    document.addEventListener('keydown',key);
+    window.addEventListener('resize',onDismiss);
+    return()=>{document.removeEventListener('pointerdown',down,true);document.removeEventListener('keydown',key);window.removeEventListener('resize',onDismiss);};
+  },[onDismiss]);
+  return <div ref={ref} className="explorer-menu" role="menu" aria-label="Explorer" style={{left:x,top:y}} onContextMenu={event=>{event.preventDefault();event.stopPropagation();}}>
+    <button type="button" role="menuitem" onClick={onReveal}>Reveal in Finder</button>
+  </div>;
+}
 function gitMark(change?:GitChange){if(!change)return '';return change==='added'||change==='untracked'?'git-new':`git-${change}`;}
 export function SourceCatalog({requestId,workspace,revision,disabled,onChoose,compact=false,filterQuery,compactView='models',onLoadingChange,activeModel,openingModel,visible=true,onReferenceFolder,revealToken=0}:{onReferenceFolder?:(path:string)=>void;requestId?:string;workspace?:string;revision?:string;disabled?:boolean;onChoose:(path:string,builder:string)=>void;compact?:boolean;filterQuery?:string;compactView?:'models'|'files';onLoadingChange?:(loading:boolean)=>void;activeModel?:{entry:string;builder:string};openingModel?:{entry:string;builder:string};visible?:boolean;/** Increment to scroll to and focus the active model, like IntelliJ's scope button. */revealToken?:number}){
   const [sourcePath,setSourcePath]=useState<string|null>(null);
+  const [finderMenu,setFinderMenu]=useState<{path:string;x:number;y:number}|null>(null);
+  const [revealError,setRevealError]=useState('');
   const catalog=useRef<HTMLDivElement>(null);
-  const [files,setFiles]=useState<SourceFile[]>([]),[loading,setLoading]=useState(true),[error,setError]=useState('');
+  const [index,setIndex]=useState<SourceIndex>({files:[]}),[loading,setLoading]=useState(true),[error,setError]=useState('');
+  const {files,directories}=index;
   const hasFiles=useRef(false);
   const loadingCallback=useRef(onLoadingChange);loadingCallback.current=onLoadingChange;
   useEffect(()=>{loadingCallback.current?.(loading);},[loading]);
@@ -151,7 +210,7 @@ export function SourceCatalog({requestId,workspace,revision,disabled,onChoose,co
   useEffect(()=>{
     let active=true;
     if(!hasFiles.current){setLoading(true);setError('');setSourcePath(null);}
-    loadSourceIndex(requestId,workspace,revision).then(result=>{if(!active)return;hasFiles.current=true;setFiles(result.files);setError('');})
+    loadSourceIndex(requestId,workspace,revision).then(result=>{if(!active)return;hasFiles.current=true;setIndex(result);setError('');})
       .catch(error=>{if(active)setError(errorText(error));}).finally(()=>{if(active)setLoading(false);});
     return()=>{active=false;};
   },[requestId,workspace,revision,attempt,catalogEpoch]);
@@ -241,51 +300,100 @@ export function SourceCatalog({requestId,workspace,revision,disabled,onChoose,co
   const selected=groups.find(file=>'file:'+file.path===location||location.startsWith('entry:'+file.path+'#'));
   const activeFolder=compact&&highlighted?highlighted.entry.split('/').slice(0,-1).join('/'):'';
   const folder=selected?selected.path.split('/').slice(0,-1).join('/'):location.startsWith('folder:')?location.slice(7):'';
-  const parts=(search?groups:selected?[selected]:[]).flatMap(file=>file.builders.map(builder=>({file,builder})));
-  type Tree={folders:Map<string,Tree>;files:SourceFile[];count:number};
+  const parts=(search?groups:selected?[selected]:[]).flatMap(file=>file.builders.map(builder=>({file,builder}))).filter(item=>!search||fileRank(search,item.file)<2);
+  type Tree={folders:Map<string,Tree>;files:SourceFile[];count:number;direct:boolean;reveal:boolean};
   const tree=useMemo(()=>{
-    const root:Tree={folders:new Map(),files:[],count:0};
-    for(const file of showGit?matching:groups){
-      const segments=file.path.split('/');segments.pop();
+    const root:Tree={folders:new Map(),files:[],count:0,direct:false,reveal:false};
+    const ensureFolder=(segments:string[],count=0)=>{
       let node=root;
-      node.count+=file.builders.length;
+      node.count+=count;
+      const chain=[node];
       for(const segment of segments){
         let child=node.folders.get(segment);
-        if(!child){child={folders:new Map(),files:[],count:0};node.folders.set(segment,child);}
-        node=child;node.count+=file.builders.length;
+        if(!child){child={folders:new Map(),files:[],count:0,direct:false,reveal:false};node.folders.set(segment,child);}
+        node=child;node.count+=count;
+        chain.push(node);
       }
+      return {node,chain};
+    };
+    // A folder is a direct hit when its own name (or its own path, not an ancestor's)
+    // matches. That opens the branch up to the folder and leaves its contents collapsed.
+    const markFolders=(chain:Tree[],segments:string[])=>{
+      if(!search)return;
+      let prefix='';
+      segments.forEach((segment,index)=>{
+        prefix=prefix?`${prefix}/${segment}`:segment;
+        if(folderRank(search,segment,prefix)>=2)return;
+        chain[index+1].direct=true;
+        for(const ancestor of chain.slice(0,index+1))ancestor.reveal=true;
+      });
+    };
+    if(lazyModels||showGit){
+      for(const path of directories??[]){
+        if(!search||fuzzyMatch(search,path)){
+          const segments=path.split('/').filter(Boolean);
+          markFolders(ensureFolder(segments).chain,segments);
+        }
+      }
+    }
+    for(const file of showGit?matching:groups){
+      const segments=file.path.split('/').filter(Boolean);segments.pop();
+      const {node,chain}=ensureFolder(segments,file.builders.length);
       node.files.push(file);
+      markFolders(chain,segments);
+      if(search&&fileRank(search,file)<2)for(const ancestor of chain)ancestor.reveal=true;
     }
     return root;
-  },[groups,matching,showGit]);
+  },[directories,groups,matching,lazyModels,search,showGit]);
   const caption=modelCaption;
   const openEntry=(file:SourceFile,builder:Builder)=>{
     locations.set(key,'entry:'+file.path+'#'+builder.id);for(const listener of listeners)listener();
     onChoose(file.path,builder.id);
   };
+  const reveal=(path:string)=>{
+    setFinderMenu(null);
+    if(!workspace)return;
+    void invoke('reveal_in_finder',{workspace,path}).catch(error=>setRevealError(errorText(error)));
+  };
+  const showFinderMenu=(event:React.MouseEvent,path:string)=>{
+    if(!workspace||!path)return;
+    event.preventDefault();
+    event.stopPropagation();
+    const x=event.clientX,y=event.clientY;
+    setRevealError('');
+    if(nativeMenus){
+      void popupFinderMenu(()=>reveal(path)).catch(()=>setFinderMenu({path,x,y}));
+      return;
+    }
+    setFinderMenu({path,x,y});
+  };
+  useEffect(()=>{setFinderMenu(null);setRevealError('');},[workspace]);
   let current=tree;for(const segment of folder.split('/').filter(Boolean))current=current.folders.get(segment)||current;
-  const sortedFolders=(node:Tree)=>[...node.folders].sort(([a],[b])=>byName(a,b));
-  const sortedFiles=(node:Tree)=>[...node.files].sort((a,b)=>byName(a.path,b.path));
-  const sortedModels=(node:Tree)=>sortedFiles(node).flatMap(file=>file.builders.map(builder=>({file,builder}))).sort((a,b)=>byName(caption(a.builder),caption(b.builder))||byName(a.file.path,b.file.path)||byName(a.builder.id,b.builder.id));
+  const sortedFolders=(node:Tree,prefix:string)=>[...node.folders].sort(([a],[b])=>search?folderRank(search,a,prefix+a)-folderRank(search,b,prefix+b)||byName(a,b):byName(a,b));
+  const sortedFiles=(node:Tree)=>[...node.files].sort((a,b)=>(search?fileRank(search,a)-fileRank(search,b):0)||byName(a.path,b.path));
+  const modelRank=(file:SourceFile,builder:Builder)=>!search?1:fuzzyMatch(search,caption(builder))||fuzzyMatch(search,builder.label)||fuzzyMatch(search,baseName(file.path))?0:fileRank(search,file);
+  const sortedModels=(node:Tree)=>sortedFiles(node).flatMap(file=>file.builders.map(builder=>({file,builder}))).sort((a,b)=>modelRank(a.file,a.builder)-modelRank(b.file,b.builder)||byName(caption(a.builder),caption(b.builder))||byName(a.file.path,b.file.path)||byName(a.builder.id,b.builder.id));
   const branchContext=search||JSON.stringify([highlighted?.entry,highlighted?.builder]);
-  const branch=(id:string,automatic:boolean,summary:React.ReactNode,render:()=>React.ReactNode,attributes?:React.HTMLAttributes<HTMLElement>)=>{
+  const branch=(id:string,automatic:boolean,summary:React.ReactNode,render:(showAll:boolean)=>React.ReactNode,attributes?:React.HTMLAttributes<HTMLElement>)=>{
     const override=(search?searchBranches:branches)[id];
     const manual=override?.context===branchContext;
     const open=manual?override.open:automatic||!!override?.open;
     return <details open={open} data-branch={id} data-manually-collapsed={manual&&!open?'':undefined}>
       <summary {...attributes} onClick={event=>{
         event.preventDefault();
+        if(event.ctrlKey||event.button!==0)return;
         const change={context:branchContext,open:!open};
         if(search){setSearchBranches(current=>({...current,[id]:change}));return;}
         const next={...branches,[id]:change};
         setBranches(next);
         if(branchStorage)try{window.localStorage.setItem(branchStorage,JSON.stringify(next));}catch{}
       }}>{summary}</summary>
-      {(open||!lazyModels)&&render()}
+      {(open||!lazyModels)&&render(open)}
     </details>;
   };
-  const modelTree=(node:Tree,prefix:string)=>{
-    const entries=sortedModels(node);
+  const modelTree=(node:Tree,prefix:string,showAll=false)=>{
+    const visible:Tree={...node,files:node.files.filter(file=>!search||showAll||fileRank(search,file)<2)};
+    const entries=sortedModels(visible);
     const groups=new Map<string,IndexedModel[]>();
     for(const model of entries){
       if(model.builder.kind!=='model_file')continue;
@@ -293,7 +401,7 @@ export function SourceCatalog({requestId,workspace,revision,disabled,onChoose,co
       const group=groups.get(stem)??[];
       group.push(model);groups.set(stem,group);
     }
-    const row=({file,builder}:IndexedModel)=><li key={`${file.path}:${builder.id}`}><button type="button" className="library-part-link" aria-busy={openingModel?.entry===file.path&&openingModel.builder===builder.id||undefined} title={builder.kind==='model_file'?file.path:`${file.path}:${builder.line} · ${builder.label}`} aria-current={highlighted?.entry===file.path&&highlighted.builder===builder.id?'true':undefined} disabled={disabled} onClick={()=>openEntry(file,builder)}><Icon name="cube" size={13}/><span className="library-model-name">{caption(builder)}</span>{builder.kind!=='model_file'&&<small className="library-source-file">{file.path.split('/').at(-1)}</small>}{openingModel?.entry===file.path&&openingModel.builder===builder.id&&<small className="library-opening-status" role="status" aria-label={`Opening ${caption(builder)}`}>Opening…</small>}</button></li>;
+    const row=({file,builder}:IndexedModel)=><li key={`${file.path}:${builder.id}`} onContextMenu={event=>showFinderMenu(event,file.path)}><button type="button" className="library-part-link" aria-busy={openingModel?.entry===file.path&&openingModel.builder===builder.id||undefined} title={builder.kind==='model_file'?file.path:`${file.path}:${builder.line} · ${builder.label}`} aria-current={highlighted?.entry===file.path&&highlighted.builder===builder.id?'true':undefined} disabled={disabled} onClick={event=>{if(event.ctrlKey||event.button!==0)return;openEntry(file,builder);}}><Icon name="cube" size={13}/><span className="library-model-name">{caption(builder)}</span>{builder.kind!=='model_file'&&<small className="library-source-file">{file.path.split('/').at(-1)}</small>}</button></li>;
     return entries.map(model=>{
       if(model.builder.kind!=='model_file')return row(model);
       const stem=model.builder.label.replace(/\.[^.]+$/,'');
@@ -301,25 +409,29 @@ export function SourceCatalog({requestId,workspace,revision,disabled,onChoose,co
       if(group.length===1)return row(model);
       if(group[0]!==model)return null;
       const selected=group.some(({file,builder})=>highlighted?.entry===file.path&&highlighted.builder===builder.id);
-      return <li key={`formats:${stem}`}>{branch(`formats:${prefix}${stem}`,!!search||selected,
+      return <li key={`formats:${stem}`} onContextMenu={event=>showFinderMenu(event,group[0].file.path)}>{branch(`formats:${prefix}${stem}`,!!search||selected,
         <><Icon name="cube" size={13}/><span className="tree-label">{stem}</span></>,()=> <ul>{group.map(row)}</ul>)}</li>;
     });
   };
-  const fileTree=(node:Tree,prefix=''):React.ReactNode=><ul>{sortedFolders(node).map(([name,child])=>{
+  const fileTree=(node:Tree,prefix='',showAll=false):React.ReactNode=>{
+    const folders=sortedFolders(node,prefix).filter(([,child])=>!search||showAll||child.direct||child.reveal);
+    const visibleFiles=sortedFiles(node).filter(file=>!search||showAll||fileRank(search,file)<2);
+    return <ul>{folders.map(([name,child])=>{
     const path=prefix+name,change=showGit?folderGit(path,git):undefined,mark=gitMark(change);
-    const automatic=!!search||activeFolder===path||activeFolder.startsWith(path+'/')||folder===path||folder.startsWith(path+'/');
+    const automatic=search?child.reveal:activeFolder===path||activeFolder.startsWith(path+'/')||folder===path||folder.startsWith(path+'/');
     const summary=<><Icon name="folder" size={14}/><span className="tree-label">{name}</span>{mark?<i className="git-dot" aria-hidden="true"/>:null}</>;
-    return <li key={name}>{compact?branch(`folder:${path}`,automatic,summary,()=>fileTree(child,path+'/'),{
+    return <li key={name} onContextMenu={event=>showFinderMenu(event,path)}>{branch(`folder:${path}`,automatic,summary,childShowAll=>fileTree(child,path+'/',childShowAll),{
       className:mark||undefined,title:change?GIT_LABEL[change]:undefined,'aria-label':change?`${name}, ${GIT_LABEL[change]}`:undefined,
       ...(onReferenceFolder?{draggable:true,onDragStart:event=>{event.dataTransfer.setData(FOLDER_DRAG_TYPE,path);event.dataTransfer.setData('text/plain',path);event.dataTransfer.effectAllowed='copy';}}:{}),
-    }):
-      <details open={automatic}><summary className={mark||undefined} title={change?GIT_LABEL[change]:undefined}
-        aria-label={change?`${name}, ${GIT_LABEL[change]}`:undefined}>{summary}</summary>{fileTree(child,path+'/')}</details>}</li>;
-  })}{lazyModels?modelTree(node,prefix):sortedFiles(node).map(file=>{
+    })}</li>;
+  })}{lazyModels?modelTree(node,prefix,showAll):visibleFiles.map(file=>{
     const name=file.path.split('/').at(-1)!,change=showGit?fileGit(file.path,git):undefined,mark=gitMark(change);
-    return <li key={file.path}>{compact?<button type="button" className={`library-file-link${mark?` ${mark}`:''}`} aria-current={activeModel?.entry===file.path?'true':undefined} title={file.path} aria-label={change?`${name}, ${GIT_LABEL[change]}`:undefined} disabled={file.builders[0]?.kind==='model_file'&&disabled} onClick={()=>{const builder=file.builders[0];if(builder?.kind==='model_file')openEntry(file,builder);else setSourcePath(file.path);}}><Icon name="file" size={14}/><span className="tree-label">{name}</span>{mark?<i className="git-dot" aria-hidden="true"/>:null}</button>:<details open={!!search}><summary className={mark||undefined} title={change?`${file.description} · ${GIT_LABEL[change]}`:file.description} aria-label={change?`${name}, ${GIT_LABEL[change]}`:undefined}><span className="tree-label">{name}</span>{mark?<i className="git-dot" aria-hidden="true"/>:null}</summary>{file.diagnostic&&<p role="status">{file.diagnostic}</p>}<ul>{[...file.builders].sort((a,b)=>byName(a.label,b.label)||byName(a.id,b.id)).map(builder=><li key={builder.id}><button type="button" disabled={disabled||!builder.available} title={builder.reason||`Line ${builder.line}`} onClick={()=>onChoose(file.path,builder.id)}>{builder.label}</button></li>)}</ul></details>}</li>;
+    return <li key={file.path} onContextMenu={event=>showFinderMenu(event,file.path)}>{compact?<button type="button" className={`library-file-link${mark?` ${mark}`:''}`} aria-current={activeModel?.entry===file.path?'true':undefined} title={file.path} aria-label={change?`${name}, ${GIT_LABEL[change]}`:undefined} disabled={file.builders[0]?.kind==='model_file'&&disabled} onClick={event=>{if(event.ctrlKey||event.button!==0)return;const builder=file.builders[0];if(builder?.kind==='model_file')openEntry(file,builder);else setSourcePath(file.path);}}><Icon name="file" size={14}/><span className="tree-label">{name}</span>{mark?<i className="git-dot" aria-hidden="true"/>:null}</button>:<details open={!!search}><summary onClick={event=>{if(event.ctrlKey||event.button!==0)event.preventDefault();}} className={mark||undefined} title={change?`${file.description} · ${GIT_LABEL[change]}`:file.description} aria-label={change?`${name}, ${GIT_LABEL[change]}`:undefined}><span className="tree-label">{name}</span>{mark?<i className="git-dot" aria-hidden="true"/>:null}</summary>{file.diagnostic&&<p role="status">{file.diagnostic}</p>}<ul>{[...file.builders].sort((a,b)=>byName(a.label,b.label)||byName(a.id,b.id)).map(builder=><li key={builder.id}><button type="button" disabled={disabled||!builder.available} title={builder.reason||`Line ${builder.line}`} onClick={()=>onChoose(file.path,builder.id)}>{builder.label}</button></li>)}</ul></details>}</li>;
   })}</ul>;
-  if(compact)return <div ref={catalog} className="source-catalog catalog-compact" aria-busy={loading}>{error?<p role="alert">{error}</p>:<nav aria-label={compactView==='models'?'Indexed models':'Project source files'}>{fileTree(tree)}{!!search&&!(compactView==='models'?groups.length:matching.length)&&<p className="muted" role="status">{compactView==='models'?'No matching models.':'No matching files.'}</p>}</nav>}{sourcePath&&workspace&&revision&&<SourcePreview workspace={workspace} revision={revision} path={sourcePath} source={files.find(file=>file.path===sourcePath)?.source} onClose={()=>setSourcePath(null)}/>}</div>;
+  };
+  const finderMenuNode=finderMenu&&createPortal(<FinderMenu x={finderMenu.x} y={finderMenu.y} onReveal={()=>reveal(finderMenu.path)} onDismiss={()=>setFinderMenu(null)}/>,document.body);
+  const revealNotice=!error&&revealError?<p className="explorer-reveal-error" role="alert">{revealError}</p>:null;
+  if(compact)return <div ref={catalog} className="source-catalog catalog-compact" aria-busy={loading}>{error?<p role="alert">{error}</p>:<nav aria-label={compactView==='models'?'Indexed models':'Project source files'}>{fileTree(tree)}{!!search&&!tree.files.length&&!tree.folders.size&&<p className="muted" role="status">{compactView==='models'?'No matching models.':'No matching files.'}</p>}</nav>}{revealNotice}{finderMenuNode}{sourcePath&&workspace&&revision&&<SourcePreview workspace={workspace} revision={revision} path={sourcePath} source={files.find(file=>file.path===sourcePath)?.source} onClose={()=>setSourcePath(null)}/>}</div>;
   return <div className="source-catalog">
     <div className="library-toolbar"><div className="catalog-view" role="group" aria-label="Project library view"><button type="button" aria-pressed={view==='parts'} onClick={()=>{setView('parts');setLimit(60);}}>Geometry candidates</button><button type="button" aria-pressed={view==='files'} onClick={()=>setView('files')}>Files</button></div>
     <input type="search" className="explorer-search" aria-label="Search project" placeholder="Search entries…" value={query} onChange={event=>{setQuery(event.target.value);setLimit(60);}}/></div>
@@ -329,11 +441,12 @@ export function SourceCatalog({requestId,workspace,revision,disabled,onChoose,co
       <nav className="library-breadcrumbs" aria-label="Library location"><button type="button" onClick={()=>go('')}>Geometry candidates</button>{folder.split('/').filter(Boolean).map((segment,index,array)=><React.Fragment key={index}><span>/</span><button type="button" onClick={()=>go('folder:'+array.slice(0,index+1).join('/'))}>{segment}</button></React.Fragment>)}{selected&&<><span>/</span><span>{title(selected.path.split('/').at(-1)!)}</span></>}</nav>
       <p className="library-inference">Entries are inferred from source. Building an entry determines the geometry it produces.</p>
       <header className="library-heading"><h2>{search?'Search results':selected?title(selected.path.split('/').at(-1)!):title(folder.split('/').at(-1)||'Geometry candidates')}</h2><p>{search?`${parts.length} matches`:selected?selected.description:`${current.folders.size} folders · ${current.count} geometry candidates`}</p></header>
-      {search||selected?<ul className="library-part-list" aria-label="Source entries">{[...parts].sort((a,b)=>byName(caption(a.builder),caption(b.builder))||byName(a.file.path,b.file.path)||byName(a.builder.id,b.builder.id)).slice(0,limit).map(({file,builder})=><li key={`${file.path}:${builder.id}`}><Icon name="cube" size={17}/><div><strong>{caption(builder)}</strong><small>{search?file.path.split('/').at(-1)!:'Geometry candidate'}</small></div><button type="button" disabled={disabled} aria-label={`Open ${caption(builder)}`} onClick={()=>onChoose(file.path,builder.id)}>Open</button></li>)}</ul>:<ul className="library-group-list" aria-label="Source groups">{sortedFolders(current).map(([name,child])=><li key={name}><button type="button" onClick={()=>go('folder:'+(folder?folder+'/':'')+name)}><Icon name="folder" size={18}/><strong>{title(name)}</strong><small>{child.count} entries</small><span>›</span></button></li>)}{sortedModels(current).map(({file,builder})=><li key={`${file.path}:${builder.id}`}><button type="button" disabled={disabled} title={`${file.path}:${builder.line}`} onClick={()=>openEntry(file,builder)}><Icon name="cube" size={18}/><strong>{caption(builder)}</strong><small>Geometry candidate</small><span>Open</span></button></li>)}</ul>}
+      {search||selected?<ul className="library-part-list" aria-label="Source entries">{[...parts].sort((a,b)=>modelRank(a.file,a.builder)-modelRank(b.file,b.builder)||byName(caption(a.builder),caption(b.builder))||byName(a.file.path,b.file.path)||byName(a.builder.id,b.builder.id)).slice(0,limit).map(({file,builder})=><li key={`${file.path}:${builder.id}`}><Icon name="cube" size={17}/><div><strong>{caption(builder)}</strong><small>{search?file.path.split('/').at(-1)!:'Geometry candidate'}</small></div><button type="button" disabled={disabled} aria-label={`Open ${caption(builder)}`} onClick={()=>onChoose(file.path,builder.id)}>Open</button></li>)}</ul>:<ul className="library-group-list" aria-label="Source groups">{sortedFolders(current,folder?`${folder}/`:'').map(([name,child])=><li key={name}><button type="button" onClick={()=>go('folder:'+(folder?folder+'/':'')+name)}><Icon name="folder" size={18}/><strong>{title(name)}</strong><small>{child.count} entries</small><span>›</span></button></li>)}{sortedModels(current).map(({file,builder})=><li key={`${file.path}:${builder.id}`}><button type="button" disabled={disabled} title={`${file.path}:${builder.line}`} onClick={()=>openEntry(file,builder)}><Icon name="cube" size={18}/><strong>{caption(builder)}</strong><small>Geometry candidate</small><span>Open</span></button></li>)}</ul>}
       {parts.length>limit&&<button type="button" onClick={()=>setLimit(value=>value+60)}>Show more entries</button>}
       {search&&!parts.length&&<p role="status">No matching entries.</p>}
       {!groups.length&&!search&&<p role="status">No geometry candidates found. Browse Files to inspect the source.</p>}
     </>)}
-
+    {revealNotice}
+    {finderMenuNode}
   </div>;
 }
