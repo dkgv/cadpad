@@ -11,6 +11,7 @@ export {sceneEntity,sameEntity,referenceLetter} from './entities';
 import {revisionBuffers,type BufferDescriptor} from './buffers';
 import {shareRenderBuffers,revisionRenderBuffers} from './render-buffers';
 import {PickGeometry,scenePicking,pickTopology,pickTopologyInRect,type SelectionMode,type MeshBuffers} from './picking';
+import {closestSegments,closestTriangles,edgeSoup,faceSoup,type MeasureSpan} from './measure';
 export type {SelectionMode} from './picking';
 import { partMotion, manipulationJoint, interpolateSimulation, previewJoint, applyRequirementMoves, sliderDelta, hingeDelta, unwrapStep, pathCoordinate, sliderScreenMap, hingeScreenMap, type MotionSnapshot, type JointState, type Ray, type RequirementMove, type Pose } from './motion';
 export type {MotionSnapshot,JointState} from './motion';
@@ -31,7 +32,10 @@ export interface Entity { revision: string; instance_id: string; entity_id: stri
 /** `additive` is a ⌘/Ctrl click that adds or removes a reference; `marquee` is Shift+drag rectangle selection (Bambu-style); `fill` is a face click with fill-to-edges on, batching every face up to the drawn edges; `mode` is a pick-mode change. */
 export type SelectOrigin='replacement'|'additive'|'mode'|'marquee'|'marquee-add'|'fill'|'fill-add';
 export type SelectHandler=(entity:Entity|null,origin?:SelectOrigin,batch?:Entity[])=>void;
-type HighlightKind='capture'|'hover'|'selected'|'reference'|'motion';
+type HighlightKind='capture'|'hover'|'selected'|'reference'|'motion'|'measure';
+type SurfaceHit={instance:string;local:THREE.Vector3;world:THREE.Vector3};
+type RulerAnchor={kind:'face'|'edge';entity:Entity}|{kind:'point';point:SurfaceHit};
+type RulerReading={kind:'face'|'edge'|'point';start:{instance:string;local:THREE.Vector3};end:{instance:string;local:THREE.Vector3};entities?:[Entity,Entity]};
 type FaceBadge={entity:Entity;label:string};
 export interface Part {
   accuracy?:string;
@@ -183,7 +187,7 @@ export class CadViewport {
   private pointerStart: Vec3 = [0, 0, 0];
   private raycaster = new THREE.Raycaster();
   private onSelect: SelectHandler;
-  private facePicker:{pick:(entity:Entity,keepPicking:boolean)=>FaceBadge[];faces:FaceBadge[]}|null=null;
+  private facePicker:{pick:(entity:Entity,keepPicking:boolean)=>FaceBadge[];faces:FaceBadge[];mode:SelectionMode}|null=null;
   private motion:MotionSnapshot|null=null;
   private simulationFrame:number|null=null;
   private manipulate=false;
@@ -194,6 +198,21 @@ export class CadViewport {
   private pressMarker=document.createElement('div');
   private pressedPointer:number|null=null;
   private contextLost=false;
+  /** Transient canvas measurement. Clicks follow the pick control; a drag reads two surface points. */
+  private ruler=false;
+  private rulerAnchor:RulerAnchor|null=null;
+  private rulerReading:RulerReading|null=null;
+  private rulerDrag:{pointer:number;start:SurfaceHit;last:SurfaceHit|null;moved:boolean}|null=null;
+  private rulerGroup=new THREE.Group();
+  private rulerLine:ReturnType<typeof dimensionStroke>|null=null;
+  private rulerLeader:ReturnType<typeof dimensionStroke>|null=null;
+  private rulerLabel:HTMLSpanElement|null=null;
+  private rulerHook:THREE.Mesh|null=null;
+  private rulerMid=new THREE.Vector3();
+  private rulerHint=document.createElement('div');
+  private rulerMark=document.createElement('div');
+  private rulerMarkPoint=new THREE.Vector3();
+  private rulerFrame:number|null=null;
 
   constructor(private container: HTMLElement, onSelect: SelectHandler, private onAnnotation: (annotation:Annotation)=>void = ()=>{}, private onGraphics:(state:'lost'|'restored')=>void=()=>{}, private onPick:()=>void=()=>{}) {
     this.onSelect = onSelect;
@@ -241,6 +260,10 @@ export class CadViewport {
       container.appendChild(this.marqueeElement);
       this.pressMarker.className='canvas-press-marker';this.pressMarker.hidden=true;this.pressMarker.setAttribute('aria-hidden','true');
       container.appendChild(this.pressMarker);
+      this.rulerHint.className='ruler-hint';this.rulerHint.hidden=true;this.rulerHint.setAttribute('role','status');
+      container.appendChild(this.rulerHint);
+      this.rulerMark.className='ruler-point';this.rulerMark.hidden=true;this.rulerMark.setAttribute('aria-hidden','true');
+      container.appendChild(this.rulerMark);
       container.addEventListener('pointerdown', this.pointerDown,true);
       container.addEventListener('pointerup', this.pointerUp,true);
       container.addEventListener('pointermove',this.pointerMove,true);
@@ -265,7 +288,7 @@ export class CadViewport {
       try{allocatedResize?.disconnect();}catch{}
       try{allocatedViewer?.dispose();}catch{}
       try{allocatedDisplay?.dispose();}catch{}
-      this.host.remove();this.overlay.remove();this.badgeLayer.remove();this.marqueeElement.remove();this.pressMarker.remove();
+      this.host.remove();this.overlay.remove();this.badgeLayer.remove();this.marqueeElement.remove();this.pressMarker.remove();this.rulerHint.remove();this.rulerMark.remove();this.rulerLabel?.remove();
       throw error;
     }
   }
@@ -285,7 +308,8 @@ export class CadViewport {
     this.lengthUnit=unit;
     this.groundGrid.setUnit(unit);
     for(const visual of this.visuals)if(visual.element.firstChild)visual.element.firstChild.textContent=dimensionText({...visual.annotation,value:visual.value},unit);
-    if(this.visuals.length||this.grid)this.redraw();
+    this.syncRuler();
+    if(this.visuals.length||this.grid||this.rulerReading)this.redraw();
   }
 
   /** Keep the dependency's full hover readout, but outside the drawing area. */
@@ -394,6 +418,7 @@ export class CadViewport {
     if(revision!==this.revision)this.references=this.references.filter(entity=>entity.revision===revision);
     for(const item of this.pickGeometry.values())item.dispose();
     this.clearAnnotations();this.clearReview();
+    if(!preserve)this.clearRulerMeasurement();
     this.groundGrid.mesh.removeFromParent();
     if(!workspace||workspace!==this.pickingWorkspace){this.renderStorage?.dispose();this.renderStorage=null;}
     this.renderStorage?.beginSwap();
@@ -411,7 +436,7 @@ export class CadViewport {
     this.selectedEntity=retainedSelection;this.selected=retainedSelection?.instance_id??null;this.hovered=null;
     if(clearSelection)this.onSelect(null,'replacement');
     this.visible = new Set(model.parts.filter(part=>!hidden.has(part.instance_id)).map(part=>part.instance_id));
-    if (!shapes.length){this.renderStorage?.finishSwap();this.setAdvancedTools(this.advancedTools);bufferPlan.commit();bufferPlan.discard();if(this.cancelBufferPlan===releasePlan)this.cancelBufferPlan=null;return;}
+    if (!shapes.length){this.clearRulerMeasurement();this.renderStorage?.finishSwap();this.setAdvancedTools(this.advancedTools);bufferPlan.commit();bufferPlan.discard();if(this.cancelBufferPlan===releasePlan)this.cancelBufferPlan=null;return;}
     this.preparingRender=true;
     try{this.viewer.render({ version: 3, id: '/model', name: 'Model', parts: shapes,
       loc: [[0, 0, 0], [0, 0, 0, 1]] }, { edgeColor: 0x8a9099, metalness: 0.15, roughness: 0.65 },
@@ -423,6 +448,7 @@ export class CadViewport {
     controls.removeChangeListener();
     controls.addChangeListener(this.queueCameraFrame);
     this.viewer.scene.add(this.annotationGroup);
+    this.viewer.scene.add(this.rulerGroup);
     this.groundGrid.visible=this.grid;
     this.viewer.scene.add(this.groundGrid.mesh);
     // A repair resumes at the current canonical pose; it must not replay a
@@ -439,6 +465,8 @@ export class CadViewport {
     this.drawMotionHints();
     this.drawReferences();
     this.refreshAnnotations();
+    this.syncRuler();
+    this.paintMeasure(false);
     this.cancelCameraFrame();
     this.viewer.update(true);
     onStage?.('draw');
@@ -472,6 +500,8 @@ export class CadViewport {
     if(this.selectionMode===mode)return;
     this.selectionMode=mode;this.cancelHover();this.setHover(null);
     if(this.selectedEntity&&!this.selectedEntity.entity_id.startsWith(`${mode}:`)){this.selectEntity(null);this.onSelect(null,'mode');}
+    if(this.rulerAnchor)this.clearRulerAnchor();
+    else this.updateRulerHint();
   }
   private clearHighlights(kind?:HighlightKind){
     if(kind===undefined||kind==='hover')this.hideHoverOverlay();
@@ -566,7 +596,7 @@ export class CadViewport {
     const target=this.highlightTarget(entity);if(!target)return null;
     const {parent,geometry,kind,index}=target,hover=kindOf==='hover',motionHint=kindOf==='motion';
     const capability=entity&&this.motion?partMotion(this.motion,entity.instance_id):null;
-    const color=motionHint?'#0b9b83':hover&&this.manipulate?(capability?.kind==='draggable'?'#0b9b83':capability?.kind==='linked'?'#b88830':'#8591a0'):hover?'#f4c76c':'#2484c5';
+    const color=kindOf==='measure'?'#c45c26':motionHint?'#0b9b83':hover&&this.manipulate?(capability?.kind==='draggable'?'#0b9b83':capability?.kind==='linked'?'#b88830':'#8591a0'):hover?'#f4c76c':'#2484c5';
     const mesh=geometry.overlay(kind,index);if(!mesh)return null;
     // Hover is a per-frame preview across potentially tens of thousands of
     // surfaces. Anchors and boundary strokes are only consumed by committed
@@ -578,7 +608,7 @@ export class CadViewport {
       this.addHighlight(parent,this.overlayStroke(stroke,color,kind==='edge'?3.2:2.2),kindOf,false);
       return {parent,anchor};
     }
-    const opacity=motionHint?0.10:kind==='face'?(hover?0.38:0.5):(hover?0.22:0.32);
+    const opacity=kindOf==='measure'?0.42:motionHint?0.10:kind==='face'?(hover?0.38:0.5):(hover?0.22:0.32);
     const material=this.cachedMaterial(`fill:${color}:${opacity}`,()=>new THREE.MeshBasicMaterial({color,transparent:true,opacity,depthWrite:false,side:THREE.DoubleSide,polygonOffset:true,polygonOffsetFactor:-2,polygonOffsetUnits:-2}));
     const fill=new THREE.Mesh(mesh,material);
     fill.renderOrder=motionHint?8:10;this.addHighlight(parent,fill,kindOf,false);
@@ -626,10 +656,10 @@ export class CadViewport {
     this.drawReferences();
     if(this.presented)this.viewer.update(true);
   }
-  /** Temporarily route face clicks and badges to a composer without changing the viewport selection. */
-  beginFacePicking(faces:FaceBadge[],pick:(entity:Entity,keepPicking:boolean)=>FaceBadge[]){
+  /** Temporarily route clicks of `mode` and badges to a composer without changing the viewport selection. */
+  beginFacePicking(faces:FaceBadge[],pick:(entity:Entity,keepPicking:boolean)=>FaceBadge[],mode:SelectionMode='face'){
     this.cancelDrag();this.cancelMarquee();
-    const picker={faces,pick};
+    const picker={faces,pick,mode};
     this.facePicker=picker;
     const refresh=()=>{
       this.cancelHover();this.setHover(null);
@@ -701,8 +731,8 @@ export class CadViewport {
     this.hovered=entity;this.updateMotionStatus(entity);this.highlight(!this.facePicker&&(sameEntity(entity,this.selectedEntity)||this.references.some(item=>sameEntity(item,entity)))?null:entity,true);if(this.presented)paint();
   }
   private cancelHover(){if(this.hoverFrame!==null)cancelAnimationFrame(this.hoverFrame);this.hoverFrame=null;this.hoverEvent=null;}
-  private pointerLeave=()=>{this.cancelHover();this.setHover(null);this.updateMotionStatus(null);if(!this.drag){this.manipulationCursor('');if(!this.marquee)this.clearPressMarker();}};
-  private manipulationCursor(cursor:string){this.host.style.cursor=this.facePicker?'crosshair':cursor;this.viewer.renderer.domElement.style.cursor=this.host.style.cursor;}
+  private pointerLeave=()=>{this.cancelHover();this.setHover(null);this.updateMotionStatus(null);if(!this.drag&&!this.rulerDrag){this.manipulationCursor('');if(!this.marquee)this.clearPressMarker();}};
+  private manipulationCursor(cursor:string){const next=this.facePicker||(this.ruler&&!this.manipulate&&!cursor)?'crosshair':cursor;this.host.style.cursor=next;this.viewer.renderer.domElement.style.cursor=next;}
 
   private pickInstances(){
     return [...this.paths].filter(([,part])=>this.visible.has(part.instance_id)).flatMap(([path,part])=>{
@@ -732,7 +762,7 @@ export class CadViewport {
       this.marquee={pointer:event.pointerId,startX:event.clientX,startY:event.clientY,currentX:event.clientX,currentY:event.clientY,active:false,additive:event.metaKey||event.ctrlKey};
       return;
     }
-    if(!this.manipulate||event.button!==0||!this.motion||this.motion.mode!=='manipulate'||this.motion.playback)return;
+    if(!this.manipulate||event.button!==0||!this.motion||this.motion.mode!=='manipulate'||this.motion.playback){this.tryRulerDown(event);return;}
     // Move mode owns primary dragging, including misses. Never silently hand a
     // failed part pick to the camera controller. Topology filters are for inspect.
     event.preventDefault();event.stopPropagation();
@@ -751,6 +781,17 @@ export class CadViewport {
   };
   private pointerMove=(event:PointerEvent)=>{
     if(!this.presented)return;
+    if(this.rulerDrag&&event.pointerId===this.rulerDrag.pointer){
+      event.preventDefault();event.stopPropagation();
+      if(!this.rulerDrag.moved&&Math.hypot(event.clientX-this.pointerStart[0],event.clientY-this.pointerStart[1])>4)this.rulerDrag.moved=true;
+      if(!this.rulerDrag.moved)return;
+      const end=this.pickSurface(event);
+      if(!end)return;
+      this.rulerDrag.last=end;
+      this.layoutRuler(this.rulerDrag.start.world,end.world,'point');
+      this.queueRulerFrame();
+      return;
+    }
     if(this.marquee&&event.pointerId===this.marquee.pointer){
       event.preventDefault();event.stopPropagation();
       this.marquee.currentX=event.clientX;this.marquee.currentY=event.clientY;
@@ -764,7 +805,7 @@ export class CadViewport {
       if(event.buttons||(event.target as Element).closest?.('.dimension-inspect')){this.cancelHover();this.setHover(null);return;}
       this.hoverEvent=event;
       if(this.hoverFrame===null)this.hoverFrame=requestAnimationFrame(()=>{this.hoverFrame=null;const pointer=this.hoverEvent;this.hoverEvent=null;if(pointer&&!this.disposed&&this.parts.length){
-        const entity=this.facePicker&&pointer.target!==this.viewer.renderer.domElement?null:this.pick(pointer,this.facePicker?'face':this.manipulate?'part':this.selectionMode);
+        const entity=this.facePicker&&pointer.target!==this.viewer.renderer.domElement?null:this.pick(pointer,this.facePicker?this.facePicker.mode:this.manipulate?'part':this.selectionMode);
         this.setHover(entity);
         if(this.manipulate)this.manipulationCursor(entity&&this.motion&&manipulationJoint(this.motion,entity.instance_id)?'grab':entity?'not-allowed':'default');
       }});
@@ -799,6 +840,7 @@ export class CadViewport {
     if(this.pressedPointer===event.pointerId)this.clearPressMarker();
     if(!this.presented)return;
     if((event.target as Element).closest?.('.dimension-inspect'))return;
+    if(this.finishRulerGesture(event))return;
     if(this.marquee?.pointer===event.pointerId){
       event.preventDefault();event.stopPropagation();
       const marquee=this.marquee;this.cancelMarquee();
@@ -814,13 +856,14 @@ export class CadViewport {
     const picker=this.facePicker;
     if(picker){
       if(event.target!==this.viewer.renderer.domElement)return;
-      const face=this.pick(event,'face');
-      if(face){
-        picker.faces=picker.pick(face,event.shiftKey||event.metaKey||event.ctrlKey);
+      const picked=this.pick(event,picker.mode);
+      if(picked){
+        picker.faces=picker.pick(picked,event.shiftKey||event.metaKey||event.ctrlKey);
         if(this.facePicker===picker){this.drawReferences();this.viewer.update(true);}
       }
       return;
     }
+    if(this.ruler){if(!event.altKey&&!event.shiftKey)this.onRulerClick(event,null);return;}
     const entity=this.pick(event),additive=event.metaKey||event.ctrlKey;
     if(entity)this.onPick();
     if(entity&&this.selectFill(entity,additive))return;
@@ -830,6 +873,7 @@ export class CadViewport {
   };
   private pointerCancel=(event:PointerEvent)=>{
     if(this.pressedPointer===event.pointerId)this.clearPressMarker();
+    if(this.rulerDrag?.pointer===event.pointerId){const moved=this.rulerDrag.moved;this.cancelRulerGesture();if(moved)this.syncRuler();return;}
     if(this.marquee?.pointer===event.pointerId){this.cancelMarquee();return;}
     if(this.drag?.pointer===event.pointerId){const drag=this.drag;this.cancelDrag();this.onJointTarget(drag.joint.id,drag.target,drag.joint.unit,true);if(this.motion)this.applyPoses(this.motion.poses);}
   };
@@ -957,6 +1001,28 @@ export class CadViewport {
     if (this.presented) this.viewer.update(true);
   }
   setDimensions(visible: boolean, scope: Scope) { this.dimensions = visible; this.scope = scope; this.refreshAnnotations(); if (this.presented) this.viewer.update(true); }
+  /** Own left-clicks for measuring. ⌥-drag still orbits. Turning the tool off drops the reading immediately. */
+  setRuler(enabled:boolean){
+    if(this.ruler===enabled)return;
+    this.ruler=enabled;
+    this.cancelRulerGesture();
+    if(!enabled)this.clearRulerMeasurement();
+    this.host.dataset.ruler=String(enabled);
+    this.manipulationCursor(this.manipulate?'default':'');
+    this.updateRulerHint();
+    if(this.presented)this.viewer.update(true);
+  }
+  /** Drop the in-progress pick, or the reading when nothing is in progress. */
+  dismissRuler(){
+    if(this.rulerAnchor){this.clearRulerAnchor();return true;}
+    if(!this.rulerReading)return false;
+    this.rulerReading=null;
+    this.hideRulerLine();
+    this.paintMeasure();
+    this.updateRulerHint();
+    if(this.presented)this.viewer.update(true);
+    return true;
+  }
   setGrid(visible: boolean) {
     if (visible === this.grid) return;
     this.grid = visible;
@@ -979,7 +1045,7 @@ export class CadViewport {
     if(!visible&&this.selected===instance){this.selectEntity(null);this.onSelect(null);}
     else if(visible&&this.selected===instance)this.highlight(this.selectedEntity,false);
     else this.drawReferences();
-    this.setHover(null);this.drawMotionHints();this.refreshAnnotations(); if(this.presented)this.viewer.update(true);
+    this.setHover(null);this.drawMotionHints();this.refreshAnnotations();this.syncRuler(); if(this.presented)this.viewer.update(true);
   }
   setAdvancedTools(visible:boolean){
     this.advancedTools=visible;
@@ -1045,11 +1111,14 @@ export class CadViewport {
   capture(options: {entities?:Entity[];width?:number;height?:number;dimensions?:boolean;trimTransparentMargins?:boolean;camera_preset?:'iso'|'front'|'rear'|'top'|'bottom'|'left'|'right';camera?:{position:Vec3;quaternion:[number,number,number,number];target:Vec3;zoom:number;orthographic:boolean}} = {}) {
     if (!this.presented) throw Object.assign(new Error('No committed geometry is displayed'),{code:'VIEW_NOT_READY'});
     const savedCamera=this.viewer.getCameraLocationSettings(), savedOrtho=this.viewer.ortho;
-    const savedDimensions=this.dimensions, savedScope=this.scope, savedGrid=this.groundGrid.visible;
+    const savedDimensions=this.dimensions, savedScope=this.scope, savedGrid=this.groundGrid.visible, savedRuler=this.rulerGroup.visible;
     const targets=options.entities??[];
     const hidden:THREE.Object3D[]=[];
+    const hiddenMeasure:THREE.Object3D[]=[];
     try {
       this.groundGrid.visible=false;
+      this.rulerGroup.visible=false;
+      for(const item of this.highlights)if(item.kind==='measure'&&item.object.visible){hiddenMeasure.push(item.object);item.object.visible=false;}
       // Captures are tagged with the canonical pose version, never an
       // intermediate display interpolation or an unvalidated drag preview.
       this.cancelSimulationFrame();if(this.motion)this.applyPoses(this.motion.poses);
@@ -1126,6 +1195,8 @@ export class CadViewport {
       }
       return {...(targets.length?{highlighted_entities:targets}:{}),image:imageCanvas.toDataURL('image/png').split(',')[1],camera:{...this.viewer.getCameraLocationSettings(),orthographic:this.viewer.ortho},revision:this.revision,pose_version:this.motion?.pose_version||0,visible_part_ids:[...this.visible]};
     }finally{
+      this.rulerGroup.visible=savedRuler;
+      for(const object of hiddenMeasure)object.visible=true;
       if(targets.length){
         this.clearHighlights('capture');
         for(const overlay of hidden)overlay.visible=true;
@@ -1234,6 +1305,7 @@ export class CadViewport {
     return placeAnnotation(annotation,transforms,this.localAngleLayouts);
   }
   private updateAnnotationPoses(){
+    this.syncRuler();
     if(!this.visuals.length)return;
     const transforms=new Map([...this.paths].map(([path,part])=>[part.instance_id,this.viewer.nestedGroup.groups[path]?.matrixWorld]));
     for(const visual of this.visuals){
@@ -1269,6 +1341,281 @@ export class CadViewport {
     });
   }
 
+  private tryRulerDown(event:PointerEvent){
+    if(!this.ruler||event.button!==0||event.altKey||event.shiftKey||!this.parts.length||this.facePicker)return;
+    const point=this.pickSurface(event);
+    if(!point)return;
+    event.preventDefault();event.stopPropagation();
+    this.container.setPointerCapture(event.pointerId);
+    this.rulerDrag={pointer:event.pointerId,start:point,last:null,moved:false};
+  }
+  private finishRulerGesture(event:PointerEvent){
+    const drag=this.rulerDrag;
+    if(!drag||drag.pointer!==event.pointerId)return false;
+    event.preventDefault();event.stopPropagation();
+    this.rulerDrag=null;
+    if(this.container.hasPointerCapture(drag.pointer))this.container.releasePointerCapture(drag.pointer);
+    if(drag.moved){
+      const end=this.pickSurface(event)??drag.last;
+      if(end&&end.world.distanceTo(drag.start.world)>1e-4)this.commitPoints(drag.start,end);
+      else this.syncRuler();
+      if(this.presented)this.viewer.update(true);
+      return true;
+    }
+    this.onRulerClick(event,drag.start);
+    return true;
+  }
+  private cancelRulerGesture(){
+    const drag=this.rulerDrag;
+    this.rulerDrag=null;
+    this.cancelRulerFrame();
+    if(drag&&this.container.hasPointerCapture(drag.pointer))this.container.releasePointerCapture(drag.pointer);
+  }
+  private onRulerClick(event:PointerEvent,surface:SurfaceHit|null){
+    const mode=this.selectionMode;
+    if(mode==='face'||mode==='edge'){
+      const entity=this.pick(event,mode);
+      if(!entity){this.clearRulerAnchor();return;}
+      if(this.rulerAnchor?.kind===mode&&sameEntity(this.rulerAnchor.entity,entity))return;
+      if(!this.rulerAnchor||this.rulerAnchor.kind!==mode){
+        this.rulerAnchor={kind:mode,entity:{...entity}};
+        this.rulerMark.hidden=true;
+        this.paintMeasure();
+        this.updateRulerHint();
+        return;
+      }
+      const span=this.measurePair(this.rulerAnchor.entity,entity);
+      if(span)this.commitSpan(mode,span,this.rulerAnchor.entity,entity);
+      return;
+    }
+    const point=surface??this.pickSurface(event);
+    if(!point){this.clearRulerAnchor();return;}
+    if(!this.rulerAnchor||this.rulerAnchor.kind!=='point'){
+      this.rulerAnchor={kind:'point',point};
+      this.rulerMark.hidden=false;
+      this.rulerMarkPoint.copy(point.world);
+      this.ensureRulerGroup();
+      this.paintMeasure();
+      this.updateRulerHint();
+      this.queueRulerFrame();
+      return;
+    }
+    this.commitPoints(this.rulerAnchor.point,point);
+  }
+  private commitSpan(kind:'face'|'edge',span:MeasureSpan,a:Entity,b:Entity){
+    const start=this.localOn(a.instance_id,span.start),end=this.localOn(b.instance_id,span.end);
+    if(!start||!end)return;
+    this.rulerReading={kind,start:{instance:a.instance_id,local:start},end:{instance:b.instance_id,local:end},entities:[{...a},{...b}]};
+    this.finishReading();
+  }
+  private commitPoints(a:SurfaceHit,b:SurfaceHit){
+    this.rulerReading={kind:'point',start:{instance:a.instance,local:a.local.clone()},end:{instance:b.instance,local:b.local.clone()}};
+    this.finishReading();
+  }
+  private finishReading(){
+    this.rulerAnchor=null;
+    this.rulerMark.hidden=true;
+    this.syncRuler();
+    this.paintMeasure();
+    this.updateRulerHint();
+  }
+  private measurePair(a:Entity,b:Entity):MeasureSpan|null{
+    const geometryA=this.pickGeometry.get(a.instance_id),geometryB=this.pickGeometry.get(b.instance_id);
+    const matrixA=this.entityMatrix(a.instance_id),matrixB=this.entityMatrix(b.instance_id);
+    if(!geometryA||!geometryB||!matrixA||!matrixB)return null;
+    if(a.entity_id.startsWith('face:')){
+      const soupA=faceSoup(geometryA,a.entity_id),soupB=faceSoup(geometryB,b.entity_id);
+      return soupA&&soupB?closestTriangles(soupA,matrixA,soupB,matrixB):null;
+    }
+    const soupA=edgeSoup(geometryA,a.entity_id,matrixA),soupB=edgeSoup(geometryB,b.entity_id,matrixB);
+    return soupA&&soupB?closestSegments(soupA,soupB):null;
+  }
+  private entityMatrix(instance:string){
+    const path=this.instancePaths.get(instance);
+    const group=path&&this.viewer.nestedGroup.groups[path];
+    if(!group)return null;
+    group.updateWorldMatrix(true,false);
+    return group.matrixWorld;
+  }
+  private localOn(instance:string,world:THREE.Vector3){
+    const matrix=this.entityMatrix(instance);
+    return matrix?world.clone().applyMatrix4(matrix.clone().invert()):null;
+  }
+  private worldOf(point:{instance:string;local:THREE.Vector3}){
+    if(!this.visible.has(point.instance))return null;
+    const matrix=this.entityMatrix(point.instance);
+    return matrix?point.local.clone().applyMatrix4(matrix):null;
+  }
+  private pickSurface(event:PointerEvent):SurfaceHit|null{
+    if(!this.presented)return null;
+    const rect=this.viewer.renderer.domElement.getBoundingClientRect();
+    if(rect.width<=0||rect.height<=0)return null;
+    const camera=this.viewer.camera.getCamera();
+    this.raycaster.setFromCamera(new THREE.Vector2((event.clientX-rect.left)/rect.width*2-1,-(event.clientY-rect.top)/rect.height*2+1),camera);
+    const instances=this.pickInstances();
+    const meshes=instances.map(instance=>{
+      const path=this.instancePaths.get(instance.instance_id);
+      this.viewer.nestedGroup.groups[path??'']?.updateWorldMatrix(true,false);
+      instance.geometry.surface.matrixWorld.copy(instance.matrix);
+      return instance.geometry.surface;
+    });
+    const hit=this.raycaster.intersectObjects(meshes,false).find(item=>{const z=item.point.clone().project(camera).z;return z>=-1&&z<=1;});
+    if(!hit)return null;
+    const instance=instances.find(item=>item.geometry.surface===hit.object);
+    if(!instance)return null;
+    const world=hit.point.clone();
+    return {instance:instance.instance_id,world,local:world.clone().applyMatrix4(instance.matrix.clone().invert())};
+  }
+  private syncRuler(){
+    if(this.rulerDrag?.moved)return;
+    if(this.rulerAnchor?.kind==='point'&&this.presented){
+      const world=this.worldOf(this.rulerAnchor.point);
+      if(world)this.rulerMarkPoint.copy(world);
+    }
+    const reading=this.rulerReading;
+    if(!reading){this.hideRulerLine();return;}
+    if(!this.presented)return;
+    const start=this.worldOf(reading.start),end=this.worldOf(reading.end);
+    if(!start||!end){this.hideRulerLine();return;}
+    this.layoutRuler(start,end,reading.kind);
+  }
+  private layoutRuler(start:THREE.Vector3,end:THREE.Vector3,kind:RulerReading['kind']){
+    this.ensureRulerVisual();
+    moveDimensionStroke(this.rulerLine!,[{start,end,arrows:true}]);
+    this.rulerMid.copy(start).add(end).multiplyScalar(.5);
+    moveDimensionStroke(this.rulerLeader!,[{start:this.rulerMid,end:this.rulerMid}]);
+    const distance=start.distanceTo(end);
+    const label=kind==='face'?'Faces':kind==='edge'?'Edges':'Points';
+    this.rulerLabel!.textContent=dimensionText({label,kind:'distance',value:distance},this.lengthUnit);
+    this.rulerLabel!.title=distance<0.005?'These meet':`Shortest distance between the two ${label.toLowerCase()}`;
+    this.rulerLabel!.style.display='';
+    this.rulerLine!.visible=true;
+    this.rulerLeader!.visible=true;
+    this.ensureRulerGroup();
+  }
+  private hideRulerLine(){
+    if(this.rulerLine)this.rulerLine.visible=false;
+    if(this.rulerLeader){this.rulerLeader.visible=false;this.rulerLeader.material.uniforms.enabled.value=0;}
+    if(this.rulerLabel)this.rulerLabel.style.display='none';
+  }
+  private ensureRulerVisual(){
+    if(this.rulerLine&&this.rulerLeader&&this.rulerLabel)return;
+    const origin=new THREE.Vector3();
+    this.rulerLine=dimensionStroke([{start:origin,end:origin.clone(),arrows:true}]);
+    this.rulerLeader=dimensionStroke([{start:origin,end:origin.clone()}]);
+    for(const mesh of [this.rulerLine,this.rulerLeader])mesh.material.uniforms.color.value.set('#c45c26');
+    this.rulerLine.material.uniforms.width.value=1.35;
+    this.rulerLeader.material.uniforms.enabled.value=0;
+    this.rulerGroup.add(this.rulerLine,this.rulerLeader);
+    this.rulerLabel=document.createElement('span');
+    this.rulerLabel.className='dimension-label ruler-label';
+    this.rulerLabel.style.display='none';
+    this.container.appendChild(this.rulerLabel);
+    this.ensureRulerGroup();
+  }
+  private ensureRulerGroup(){
+    if(!this.rulerHook){
+      const geometry=new THREE.BufferGeometry();
+      geometry.setAttribute('position',new THREE.Float32BufferAttribute([0,0,0,1,0,0,0,1,0],3));
+      const material=new THREE.MeshBasicMaterial({transparent:true,opacity:0,depthWrite:false,depthTest:false});
+      material.colorWrite=false;
+      const mesh=new THREE.Mesh(geometry,material);
+      mesh.frustumCulled=false;mesh.raycast=()=>{};mesh.name='ruler-hook';
+      mesh.onBeforeRender=()=>this.projectRuler();
+      this.rulerGroup.add(mesh);
+      this.rulerHook=mesh;
+    }
+    if(this.presented&&!this.rulerGroup.parent)this.viewer.scene.add(this.rulerGroup);
+  }
+  private projectRuler(){
+    if(!this.presented)return;
+    const canvas=this.viewer.renderer.domElement.getBoundingClientRect();
+    const host=this.container.getBoundingClientRect();
+    const camera=this.viewer.camera.getCamera();
+    if(!this.rulerMark.hidden){
+      const eye=this.rulerMarkPoint.clone().applyMatrix4(camera.matrixWorldInverse);
+      const projected=this.rulerMarkPoint.clone().project(camera);
+      const visible=eye.z<0&&Math.abs(projected.x)<=1.05&&Math.abs(projected.y)<=1.05;
+      this.rulerMark.style.visibility=visible?'visible':'hidden';
+      if(visible){
+        const x=(projected.x+1)*canvas.width/2,y=(1-projected.y)*canvas.height/2;
+        this.rulerMark.style.transform=`translate(${x+canvas.left-host.left}px, ${y+canvas.top-host.top}px) translate(-50%, -50%)`;
+      }
+    }
+    const label=this.rulerLabel,leader=this.rulerLeader;
+    if(!label||!leader||label.style.display==='none')return;
+    const eye=this.rulerMid.clone().applyMatrix4(camera.matrixWorldInverse);
+    const projected=this.rulerMid.clone().project(camera);
+    const request={x:(projected.x+1)*canvas.width/2,y:(1-projected.y)*canvas.height/2,w:label.offsetWidth||110,h:label.offsetHeight||22,depth:eye.z>=0?Infinity:projected.z,offset:[0,-18] as [number,number]};
+    const [box]=placeDimensionLabels([request],canvas.width,canvas.height);
+    label.style.visibility=box?'visible':'hidden';
+    leader.material.uniforms.enabled.value=Number(!!box&&Math.hypot(box.x-request.x,box.y-request.y)>4);
+    if(!box)return;
+    label.style.transform=`translate(${box.x+canvas.left-host.left}px, ${box.y+canvas.top-host.top}px) translate(-50%, -50%)`;
+    leader.material.uniforms.endOffset.value.set(box.x-request.x,request.y-box.y);
+  }
+  private paintMeasure(redraw=true){
+    this.clearHighlights('measure');
+    const seen=new Set<string>();
+    const draw=(entity:Entity)=>{
+      const key=`${entity.instance_id}:${entity.entity_id}`;
+      if(seen.has(key))return;
+      seen.add(key);
+      this.drawEntity(entity,'measure');
+    };
+    if(this.rulerAnchor&&this.rulerAnchor.kind!=='point')draw(this.rulerAnchor.entity);
+    for(const entity of this.rulerReading?.entities??[])draw(entity);
+    if(redraw&&this.presented)this.viewer.update(true);
+  }
+  private clearRulerAnchor(){
+    this.rulerAnchor=null;
+    this.rulerMark.hidden=true;
+    this.paintMeasure();
+    this.updateRulerHint();
+  }
+  private clearRulerMeasurement(){
+    this.cancelRulerGesture();
+    this.rulerAnchor=null;
+    this.rulerReading=null;
+    this.rulerMark.hidden=true;
+    this.hideRulerLine();
+    this.clearHighlights('measure');
+    this.updateRulerHint();
+  }
+  private updateRulerHint(){
+    const hint=this.rulerHint;
+    if(!this.ruler){hint.hidden=true;return;}
+    const anchor=this.rulerAnchor;
+    if(anchor?.kind==='face')hint.textContent='Click the second face';
+    else if(anchor?.kind==='edge')hint.textContent='Click the second edge';
+    else if(anchor?.kind==='point')hint.textContent='Click the second point';
+    else if(this.rulerReading){hint.hidden=true;return;}
+    else if(this.selectionMode==='edge')hint.textContent='Click two edges, or drag between two points';
+    else if(this.selectionMode==='part')hint.textContent='Click or drag between two points';
+    else hint.textContent='Click two faces, or drag between two points';
+    hint.hidden=false;
+  }
+  private queueRulerFrame(){
+    if(!this.presented||this.rulerFrame!==null)return;
+    this.rulerFrame=requestAnimationFrame(()=>{this.rulerFrame=null;if(this.presented)this.viewer.update(true);});
+  }
+  private cancelRulerFrame(){
+    if(this.rulerFrame!==null)cancelAnimationFrame(this.rulerFrame);
+    this.rulerFrame=null;
+  }
+  private disposeRuler(){
+    this.cancelRulerFrame();
+    this.cancelRulerGesture();
+    this.rulerAnchor=null;
+    this.rulerReading=null;
+    this.rulerLine?.geometry.dispose();this.rulerLine?.material.dispose();
+    this.rulerLeader?.geometry.dispose();this.rulerLeader?.material.dispose();
+    this.rulerHook?.geometry.dispose();
+    (this.rulerHook?.material as THREE.Material|undefined)?.dispose();
+    this.rulerGroup.removeFromParent();
+    this.rulerHint.remove();this.rulerMark.remove();this.rulerLabel?.remove();
+    this.rulerLine=null;this.rulerLeader=null;this.rulerLabel=null;this.rulerHook=null;
+  }
   private detachListeners(){
     this.viewer?.renderer?.domElement?.removeEventListener('webglcontextlost',this.graphicsLost);
     this.viewer?.renderer?.domElement?.removeEventListener('webglcontextrestored',this.graphicsRestored);
@@ -1290,7 +1637,7 @@ export class CadViewport {
     this.clearHighlights();this.releaseHoverOverlay();for(const item of this.pickGeometry.values())item.dispose();this.pickGeometry.clear();
     for(const material of this.materials.values())material.dispose();this.materials.clear();
     this.resize.disconnect(); this.clearAnnotations();this.clearReview();this.groundGrid?.dispose();
-    this.cancelDrag();this.cancelMarquee();
+    this.cancelDrag();this.cancelMarquee();this.disposeRuler();
     this.detachListeners();
     this.hoverStatusElement?.remove();this.hoverStatusElement=null;this.motionStatusElement?.remove();this.motionStatusElement=null;
     this.viewer.dispose(); this.display.dispose(); this.host.remove(); this.overlay.remove();this.badgeLayer.remove();this.marqueeElement.remove();this.pressMarker.remove();
