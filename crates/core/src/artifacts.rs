@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::{Read, Seek, SeekFrom},
-    path::Path,
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
 };
 
 pub(crate) const MESH_FORMAT: &str = "cadpad-mesh-v2";
@@ -349,7 +349,7 @@ impl Core {
             }
             let identity = content_id(&metadata);
             let mut data = Vec::new();
-            file.by_ref()
+            Read::by_ref(&mut file)
                 .take(EXPORT_LIMIT + 1)
                 .read_to_end(&mut data)?;
             if data.len() as u64 != metadata.len() || content_id(&file.metadata()?) != identity {
@@ -380,51 +380,75 @@ pub struct FrozenExport {
     bytes: u64,
     _lease: crate::cache::Lease,
 }
+fn staged_destination(destination: &Path) -> Result<(PathBuf, PathBuf)> {
+    if std::fs::symlink_metadata(destination).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(invalid("Export destination cannot be a symlink"));
+    }
+    let parent = destination
+        .parent()
+        .ok_or_else(|| invalid("Export destination needs a parent directory"))?
+        .canonicalize()?;
+    let destination = parent.join(
+        destination
+            .file_name()
+            .ok_or_else(|| invalid("Export destination needs a file name"))?,
+    );
+    let temporary = parent.join(format!(".cadpad-export-{}.tmp", crate::id()));
+    Ok((destination, temporary))
+}
 impl FrozenExport {
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
-    /// The native dialog authorizes this destination. Copy uses bounded buffers
-    /// and replaces the destination only after a complete, unchanged source copy.
-    pub fn save_to(mut self, destination: &Path) -> Result<()> {
-        use std::io::Write;
-        if std::fs::symlink_metadata(destination).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err(invalid("Export destination cannot be a symlink"));
+    /// Read the frozen artifact once. A change during the read is rejected.
+    pub fn read_bytes(&mut self) -> Result<Vec<u8>> {
+        if self.bytes > EXPORT_LIMIT {
+            return Err(invalid("Export exceeds 1 GiB"));
         }
         if content_id(&self.file.metadata()?) != self.identity {
             return Err(changed());
         }
-        let parent = destination
-            .parent()
-            .ok_or_else(|| invalid("Export destination needs a parent directory"))?
-            .canonicalize()?;
-        let destination = parent.join(
-            destination
-                .file_name()
-                .ok_or_else(|| invalid("Export destination needs a file name"))?,
-        );
-        let temporary = parent.join(format!(".cadpad-export-{}.tmp", crate::id()));
+        self.file.rewind()?;
+        let mut data = vec![0u8; self.bytes as usize];
+        self.file.read_exact(&mut data)?;
+        if content_id(&self.file.metadata()?) != self.identity {
+            return Err(changed());
+        }
+        Ok(data)
+    }
+    /// The native dialog authorizes this destination. Copy uses bounded buffers
+    /// and replaces the destination only after a complete, unchanged source copy.
+    pub fn save_to(mut self, destination: &Path) -> Result<()> {
+        let (destination, temporary) = staged_destination(destination)?;
         let result = (|| -> Result<()> {
             let mut output = std::fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
                 .open(&temporary)?;
-            let mut buffer = [0u8; 65536];
-            let mut copied = 0u64;
-            loop {
-                let count = self.file.read(&mut buffer)?;
-                if count == 0 {
-                    break;
-                }
-                copied += count as u64;
-                if copied > self.bytes {
-                    return Err(changed());
-                }
-                output.write_all(&buffer[..count])?;
-            }
-            if copied != self.bytes || content_id(&self.file.metadata()?) != self.identity {
-                return Err(changed());
-            }
+            self.copy_to(&mut output)?;
+            drop(output);
+            std::fs::rename(&temporary, destination)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(temporary);
+        }
+        result
+    }
+    /// Replace the destination with `bytes` using the same symlink and rename rules as [`Self::save_to`].
+    pub fn save_bytes(self, destination: &Path, bytes: &[u8]) -> Result<()> {
+        // Hold the artifact lease until the replacement is in place.
+        let _held = self;
+        if bytes.len() as u64 > EXPORT_LIMIT {
+            return Err(invalid("Export exceeds 1 GiB"));
+        }
+        let (destination, temporary) = staged_destination(destination)?;
+        let result = (|| -> Result<()> {
+            let mut output = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&temporary)?;
+            output.write_all(bytes)?;
             output.sync_all()?;
             drop(output);
             std::fs::rename(&temporary, destination)?;
@@ -434,6 +458,18 @@ impl FrozenExport {
             let _ = std::fs::remove_file(temporary);
         }
         result
+    }
+
+    pub(crate) fn copy_to(&mut self, output: &mut File) -> Result<()> {
+        if content_id(&self.file.metadata()?) != self.identity {
+            return Err(changed());
+        }
+        let copied = std::io::copy(&mut (&mut self.file).take(self.bytes + 1), output)?;
+        if copied != self.bytes || content_id(&self.file.metadata()?) != self.identity {
+            return Err(changed());
+        }
+        output.sync_all()?;
+        Ok(())
     }
 }
 impl Core {

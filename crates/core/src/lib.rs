@@ -42,6 +42,7 @@ mod source_files;
 mod source_store;
 mod stl_model;
 pub use stl_model::StlPreviewSink;
+pub mod threemf;
 pub mod tools;
 pub mod views;
 pub mod worker;
