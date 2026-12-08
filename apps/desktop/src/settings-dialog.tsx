@@ -20,6 +20,12 @@ const providers:[string,string][]=[
   ['cadpad_cloud','Cadpad Cloud'],
 ];
 
+/** Closed composer label when a CLI keeps its own model, e.g. "Cursor CLI default". */
+export function providerDefaultLabel(backend?:string){
+  const name=providers.find(([value])=>value===backend)?.[1];
+  return name?`${name} default`:'Provider default';
+}
+
 type SettingsTab='agent'|'units'|'cloud'|'storage';
 
 const settingsTabs:{id:SettingsTab;label:string;icon:IconName}[]=[

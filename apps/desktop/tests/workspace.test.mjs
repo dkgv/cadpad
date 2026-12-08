@@ -61,7 +61,7 @@ async function setValue(element,value,event='input'){
 
 before(async()=>{
   await mkdir(path.join(repo,'target'),{recursive:true});directory=await mkdtemp(path.join(repo,'target/ui-tests-'));
-  const result=await build({stdin:{contents:`export {App} from './app';export {Workbench} from './workbench';export * from './dock-layout';export {buildErrorInfo} from './build-diagnostics';export {dockEdgeAt} from './dock-drag';export {resetSourceCatalogCache} from './source-catalog';`,resolveDir:path.join(repo,'apps/desktop/src'),loader:'tsx'},bundle:true,platform:'node',format:'esm',jsx:'automatic',write:false,loader:{'.css':'empty'},external:['react','react/jsx-runtime','react-dom'],plugins:[{
+  const result=await build({stdin:{contents:`export {App} from './app';export {Workbench} from './workbench';export * from './dock-layout';export {buildErrorInfo} from './build-diagnostics';export {dockEdgeAt} from './dock-drag';export {resetSourceCatalogCache} from './source-catalog';export {meshBytes,trackMesh,noteMeshBytes,reclaimHiddenMeshes,resetMeshResidency,MESH_RESIDENT_BUDGET} from './mesh-residency';`,resolveDir:path.join(repo,'apps/desktop/src'),loader:'tsx'},bundle:true,platform:'node',format:'esm',jsx:'automatic',write:false,loader:{'.css':'empty'},external:['react','react/jsx-runtime','react-dom'],plugins:[{
     name:'isolated-native-and-webgl',setup(builder){
       builder.onResolve({filter:/^(@cadpad\/viewer(?:\/stl-preview)?|@tauri-apps\/api\/core)$/},args=>({path:args.path,namespace:'harness'}));
       builder.onLoad({filter:/.*/,namespace:'harness'},args=>({loader:'js',resolveDir:repo,contents:args.path.startsWith('@tauri')?
@@ -78,8 +78,8 @@ before(async()=>{
          export class CadViewport{constructor(container,onSelect,onAnnotation,onGraphics){const host=globalThis.__cadpadUiHarness;host.constructions=(host.constructions||0)+1;(host.viewports??=[]).push(this);if(host.startupFailures){host.startupFailures--;throw new Error('Synthetic WebGL initialization failure');}globalThis.__cadpadUiHarness.graphics=state=>{if(state==='lost'){this.presented=null;this.cancelLoad();}onGraphics(state);};this.onSelect=onSelect;this.hidden=new Set();this.selection=null;globalThis.__cadpadUiHarness.viewport=this;globalThis.__cadpadUiHarness.select=entity=>{this.selection=entity;onSelect(entity);};globalThis.__cadpadUiHarness.annotation=onAnnotation;}
            async load(...args){const sequence=this.sequence=(this.sequence||0)+1;this.call('load',...args);await globalThis.__cadpadUiHarness.load?.(...args);if(sequence===this.sequence){if(!args[0].parts.length||!this.sceneState(args[3],args[1])){this.hidden.clear();this.selection=null;this.onSelect(null,'replacement');}this.logical=args[0].parts.length?{workspace:args[3],revision:args[1]}:null;this.presented=this.logical;}}
            hasScene(workspace,revision){return this.presented?.workspace===workspace&&this.presented?.revision===revision;} sceneState(workspace,revision){return this.logical?.workspace===workspace&&this.logical?.revision===revision?{hidden:[...this.hidden],selection:this.selection}:null;} cancelLoad(){this.sequence=(this.sequence||0)+1;} suspend(){this.cancelLoad();this.presented=null;this.call('suspend');} call(name,...args){globalThis.__cadpadUiHarness.viewer.push([name,...args]);}
-           setStatusContainer(...a){this.call('statusContainer',...a);} setLengthUnit(...a){this.call('lengthUnit',...a);} setDimensions(...a){this.call('dimensions',...a);} setTransparent(...a){this.call('transparent',...a);} redraw(){this.call('redraw');} setMotion(...a){} setSelectionMode(...a){this.call('selectionMode',...a);} setFillSelection(...a){this.call('fillSelection',...a);} setManipulation(...a){this.call('manipulation',...a);} setReview(diff){this.review=diff;this.call('review',diff);} dispose(){this.cancelLoad();this.presented=null;this.logical=null;this.call('dispose');}
-           beginFacePicking(faces,pick){this.faceBadges=faces;const click=(entity,keepPicking=false)=>{const picked=pick(entity,keepPicking);if(this.pickFace===click)this.faceBadges=picked;};this.pickFace=click;return ()=>{this.pickFace=null;this.faceBadges=[];};}
+           setStatusContainer(...a){this.call('statusContainer',...a);} setLengthUnit(...a){this.call('lengthUnit',...a);} setGrid(...a){this.call('grid',...a);} setDimensions(...a){this.call('dimensions',...a);} setRuler(...a){this.call('ruler',...a);} dismissRuler(){return false;} setTransparent(...a){this.call('transparent',...a);} redraw(){this.call('redraw');} setMotion(...a){} setSelectionMode(...a){this.call('selectionMode',...a);} setFillSelection(...a){this.call('fillSelection',...a);} setManipulation(...a){this.call('manipulation',...a);} setReview(diff){this.review=diff;this.call('review',diff);} dispose(){this.cancelLoad();this.presented=null;this.logical=null;this.call('dispose');}
+           beginFacePicking(faces,pick,mode='face'){this.facePickMode=mode;this.faceBadges=faces;const click=(entity,keepPicking=false)=>{const picked=pick(entity,keepPicking);if(this.pickFace===click)this.faceBadges=picked;};this.pickFace=click;return ()=>{this.pickFace=null;this.faceBadges=[];};}
            selectEntity(entity){this.selection=entity;this.call('selectEntity',entity);} setReferences(...a){this.references=a[0];this.referenceLabels=a[2];this.call('references',...a);} select(...a){this.selection=a[0]?{revision:this.presented?.revision,instance_id:a[0],entity_id:'part:0'}:null;this.call('select',...a);} setVisible(...a){a[1]?this.hidden.delete(a[0]):this.hidden.add(a[0]);this.call('visible',...a);} view(...a){this.call('view',...a);} cameraQuaternion(){return [0,0,0,1];} capture(){globalThis.__cadpadUiHarness.captureCalls=(globalThis.__cadpadUiHarness.captureCalls||0)+1;throw new Error('Unexpected fixture capture');} resetView(){this.call('fit');} setAdvancedTools(...a){this.call('advanced',...a);} previewCoordinate(...a){this.call('preview',...a);}
          }`}));
     }
@@ -123,6 +123,8 @@ beforeEach(async()=>{
     if(command==='joint_coordinate')return {snapshot:{...project.motion,pose_version:1,joints:[{...project.motion.joints[0],coordinate:args.request.coordinate}]}};
     if(command==='agent_start')return {id:'turn-1',workspace_id:project.workspace_id,state:'succeeded',text:'Done',activity:'Ready',artifacts:[]};
     if(command==='connect_view'){this.view=args.channel;return 'view-token';}
+    // The backend's ModelRef denies unknown fields: only entry and builder may be sent.
+    if(command==='find_model_face'&&args.model&&Object.keys(args.model).some(key=>key!=='entry'&&key!=='builder'))throw `invalid args \`model\` for command \`find_model_face\`: unknown field`;
     if(command==='find_model_face')return {face:{face:`${args.entity.instance_id}.${args.entity.entity_id.replace(':','_')}`}};
     if(command==='model_history')return [];
     return {id:'job-1',state:'succeeded',diagnostics:{}};
@@ -134,6 +136,7 @@ beforeEach(async()=>{
 afterEach(async()=>{
   await flush();
   await act(async()=>root.unmount());
+  docking?.resetMeshResidency?.();
   harness.viewer.length=0;harness.calls.length=0;harness.viewports=[];
   globalThis.__cadpadUiHarness=harness;
 });
@@ -221,12 +224,23 @@ test('dimension overlays toggle without a Measure inspector',async()=>{
   });
   assert.ok(harness.viewer.some(call=>call[0]==='dimensions'&&call[1]===false&&call[2]==='pinned'));
 });
-test('see through mode sits next to dimensions with a vertical divider and toggles transparency',async()=>{
-  const seeThrough=button('See through');
+test('ruler toggles on the canvas toolbar',async()=>{
+  const ruler=button('Ruler');
+  assert.equal(ruler.getAttribute('aria-pressed'),'false');
+  assert.match(ruler.getAttribute('title'),/two faces/);
+  await click(ruler);
+  assert.equal(ruler.getAttribute('aria-pressed'),'true');
+  assert.ok(harness.viewer.some(([name,enabled])=>name==='ruler'&&enabled===true));
+  await click(ruler);
+  assert.equal(ruler.getAttribute('aria-pressed'),'false');
+  assert.ok(harness.viewer.some(([name,enabled])=>name==='ruler'&&enabled===false));
+});
+test('xray mode sits next to the grid with a vertical divider and toggles transparency',async()=>{
+  const seeThrough=button('Xray');
   assert.ok(seeThrough);
   assert.equal(seeThrough.getAttribute('aria-pressed'),'false');
   assert.equal(seeThrough.previousElementSibling?.className,'tool-divider');
-  assert.equal(seeThrough.previousElementSibling?.previousElementSibling,button('Dimensions'));
+  assert.equal(seeThrough.previousElementSibling?.previousElementSibling,button('Grid'));
   await click(seeThrough);
   assert.equal(seeThrough.getAttribute('aria-pressed'),'true');
   assert.ok(harness.viewer.some(([name,enabled])=>name==='transparent'&&enabled===true));
@@ -306,7 +320,7 @@ test('free-text requirements put lettered canvas faces in the text and preserve 
   editor.focus();
   const selection=window.getSelection();
   selection.collapse(editor.firstChild,8);
-  await click(button('Pick face from canvas'));
+  await click(document.querySelector('.rq-pick-faces'));
   assert.equal(active(editor),false);
   const first={revision:'r1',instance_id:'rail',entity_id:'face:0'};
   const second={revision:'r1',instance_id:'carriage',entity_id:'face:2'};
@@ -324,7 +338,7 @@ test('free-text requirements put lettered canvas faces in the text and preserve 
   // Deleting a chip from the text drops its face.
   await act(async()=>{editor.querySelector('[data-face="A"]').remove();editor.dispatchEvent(new dom.window.Event('input',{bubbles:true}));});
   selection.selectAllChildren(editor);selection.collapseToEnd();
-  await click(button('Pick face from canvas'));
+  await click(document.querySelector('.rq-pick-faces'));
   assert.deepEqual(harness.viewport.faceBadges,[{entity:second,label:'B'}]);
   const third={revision:'r1',instance_id:'rail',entity_id:'face:3'};
   await act(async()=>harness.viewport.pickFace(third));
@@ -339,6 +353,28 @@ test('free-text requirements put lettered canvas faces in the text and preserve 
   assert.match(request.prompt,/\nA \(on [^)]*\) = .*"entity_id":"face:2"/);
   assert.match(request.prompt,/\nB \(on [^)]*\) = .*"entity_id":"face:3"/);
   assert.deepEqual(harness.viewport.selection,unrelated);
+  assert.equal(harness.viewport.facePickMode,'face');
+});
+test('requirement picking uses the kind chosen beside the pick button',async()=>{
+  await openMotion();await chooseMotionTask('Requirements');
+  await click(document.querySelector('button[aria-label="New requirement"]'));
+  await setValue(document.getElementById('test-intent'),'The picked edge must stay clear of the rail.');
+  await click(document.querySelector('.rq-pick-kind'));
+  await click([...document.querySelectorAll('.rq-pick-menu button')].find(item=>item.textContent==='Pick Edges'));
+  assert.equal(document.querySelector('.rq-pick-kind').getAttribute('aria-expanded'),'false');
+  assert.equal(document.querySelector('.rq-pick-kind').textContent,'Pick edges');
+  await click(document.querySelector('.rq-pick-faces'));
+  assert.equal(harness.viewport.facePickMode,'edge');
+  const edge={revision:'r1',instance_id:'rail',entity_id:'edge:1'};
+  await act(async()=>harness.viewport.pickFace(edge));
+  assert.match(document.getElementById('test-intent').textContent,/Edge on rail/);
+  assert.doesNotMatch(document.getElementById('test-intent').textContent,/Face/);
+  await click(button('Prepare requirement'));
+  const request=harness.calls.findLast(([name])=>name==='agent_start')[1];
+  assert.deepEqual(request.references,[{...edge,workspace_id:'workspace-1'}]);
+  assert.equal(harness.calls.some(([name])=>name==='find_model_face'),false);
+  assert.match(request.prompt,/entity_id says what was picked/);
+  assert.match(request.prompt,/"entity_id":"edge:1"/);
 });
 test('new requirement for a standalone file model omits $file from target and mentions',async()=>{
   const original=harness.invoke.bind(harness);
@@ -468,7 +504,7 @@ test('editing a failed requirement shows it as a pending draft until the assista
   await click(document.querySelector('button[aria-label="Edit requirement Beam attaches"]'));
   assert.equal(document.getElementById('rq-setup-title').textContent,'Edit requirement');
   await setValue(document.getElementById('test-intent'),'The beam attaches to the slab with M6 bolts.');
-  await click(button('Pick face from canvas'));
+  await click(document.querySelector('.rq-pick-faces'));
   const face={revision:'r1',instance_id:'rail',entity_id:'face:0'};
   await act(async()=>harness.viewport.pickFace(face));
   await click(button('Update checks'));await flush();
@@ -597,6 +633,7 @@ test('agent settings lists provider models and saves the selected one',async()=>
     return original(command,args);
   };
   await act(async()=>harness.menu.onmessage('settings'));await flush(30);
+  assert.equal(document.querySelector('[aria-label="Assistant model"] .searchable-select-label').textContent,'Cursor CLI default');
   const model=document.querySelector('[aria-label="Model"]');
   await click(model);
   assert.deepEqual([...document.querySelectorAll('.searchable-select-option')].map(option=>option.dataset.value),['','gpt-5.6-sol-high','composer-2.5','__custom__']);
@@ -1242,7 +1279,8 @@ test('Assistant @ mentions show shorthand inline chips without a top folder summ
   assert.ok(picker,'Typing @ opens the file and folder picker');
   const options=[...picker.querySelectorAll('.mention-option')].map(option=>option.textContent);
   assert.ok(options.some(option=>option.startsWith('parts')&&option.endsWith('folder')),'The project folder is offered');
-  assert.ok(options.some(option=>option.includes('parts/rail.py')),'Files inside the folder are offered too');
+  const rail=[...picker.querySelectorAll('.mention-option')].find(option=>option.querySelector('.mention-option-name')?.textContent==='rail.py');
+  assert.equal(rail?.querySelector('.mention-option-path')?.textContent,'parts','A file row shows its name above its directory');
   await click(picker.querySelector('.mention-option'));
   assert.equal(document.querySelector('.mention-picker'),null,'Choosing a path closes the picker');
   const folderChip=prompt.querySelector('.req-chip.folder-chip');
@@ -1255,7 +1293,7 @@ test('Assistant @ mentions show shorthand inline chips without a top folder summ
   assert.equal(start.prompt,'Tidy @parts ');
   assert.deepEqual(start.folders,['parts']);
   await setValue(prompt,'Inspect @rail');
-  const fileOption=[...document.querySelectorAll('.mention-picker .mention-option')].find(option=>option.textContent.includes('parts/rail.py'));
+  const fileOption=[...document.querySelectorAll('.mention-picker .mention-option')].find(option=>option.getAttribute('title')==='parts/rail.py');
   assert.ok(fileOption,'Files inside the folder are selectable');
   await click(fileOption);
   const fileChip=prompt.querySelector('.req-chip');
@@ -1676,6 +1714,36 @@ test('agent replies stream thinking, tool hints and markdown, then collapse into
   assert.equal(reply.querySelector('details.step-tool-group summary').textContent,'2 tool calls54ms · 1 needed another try');
   assert.equal(reply.querySelector('.markdown > p:last-child strong').textContent,'stop');
   assert.equal(panel().querySelector('.agent-status'),null,'No live status after the turn ends');
+});
+
+test('assistant replies render markdown tables instead of raw pipes',async()=>{
+  let messages=[];
+  const panel=()=>document.getElementById('panel-assistant');
+  const invoke=harness.invoke.bind(harness);
+  harness.invoke=async(command,args)=>command==='agent_conversation'?{messages,turn:null}:invoke(command,args);
+  messages=[
+    {role:'user',text:'How many triangles?'},
+    {role:'assistant',text:'The twelve parts are saved.\n\n| File | Triangles |\n|---|---|\n| `printed_M8x12_bolt_v2.stl` | 8,878 |\n| `printed_M8_nut_v2.stl` | 6,184 |\n\nThe v1 files are unchanged. Quote one as name | count.\n\n```\n| A | B |\n|---|---|\n| 1 | 2 |\n```\n'},
+  ];
+  await act(async()=>{harness.agent.onmessage({kind:'turn_finished',workspace_id:'workspace-1',turn_id:'table-1'});await flush();});
+  const reply=[...panel().querySelectorAll('.chat-message.assistant')].pop();
+  const table=reply.querySelector('table.md-table');
+  assert.equal(reply.querySelectorAll('table.md-table').length,1);
+  assert.deepEqual([...table.querySelectorAll('th')].map(cell=>cell.textContent),['File','Triangles']);
+  assert.equal(table.querySelector('th').dataset.align,'left');
+  assert.equal(table.querySelector('th:last-child').dataset.align,'right','A column of counts lines up on the right');
+  const rows=[...table.querySelectorAll('tbody tr')];
+  assert.equal(rows.length,2);
+  assert.equal(rows[0].querySelector('code').textContent,'printed_M8x12_bolt_v2.stl');
+  assert.equal(rows[0].querySelector('td:last-child').textContent,'8,878');
+  assert.equal(rows[0].querySelector('td:last-child').dataset.align,'right');
+  assert.equal(rows[1].querySelector('td:last-child').textContent,'6,184');
+  assert.doesNotMatch(table.textContent,/\|---/,'The separator row is structure, not text');
+  const prose=[...reply.querySelectorAll('.markdown > p')].map(node=>node.textContent);
+  assert.match(prose[0],/twelve parts are saved/);
+  assert.match(prose.at(-1),/unchanged/);
+  assert.match(prose.at(-1),/name \| count/,'A pipe in a sentence stays a sentence');
+  assert.match(reply.querySelector('pre.md-code').textContent,/\| A \| B \|/,'A fenced table stays a code block');
 });
 
 test('failed and cancelled turns stay visible with their reason after finishing',async()=>{
@@ -2205,6 +2273,91 @@ test('right-clicking a tab can close it, the other tabs in its strip, or the who
   assert.equal(document.querySelectorAll('.dock-canvas .dock-group').length,1);
   assert.equal(canvasTabs().length,1);
   assert.equal(canvasTabs()[0].textContent,'Bracket');
+});
+
+test('Ctrl+Tab shows a switcher until Ctrl is released',async()=>{
+  const original=harness.invoke.bind(harness);
+  const models=['Clamp','Bracket'].map((name,index)=>{const model=fixture();model.workspace_id=`workspace-${index+2}`;model.name=name;model.motion={...model.motion,workspace_id:model.workspace_id};return model;});
+  let created=0;
+  harness.invoke=async(command,args)=>{
+    if(command==='new_scratchpad')return structuredClone(models[Math.min(created++,models.length-1)]);
+    if(command==='project'){const model=models.find(item=>item.workspace_id===args.workspace);if(model)return structuredClone(model);}
+    return original(command,args);
+  };
+  await mountWorkbench();
+  const selected=()=>canvasTabs().find(tab=>tab.getAttribute('aria-selected')==='true').textContent;
+  const highlighted=()=>document.querySelector('.tab-switcher [aria-selected="true"] span')?.textContent;
+  const down=(shift=false)=>act(async()=>window.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Tab',code:'Tab',ctrlKey:true,shiftKey:shift,bubbles:true,cancelable:true})));
+  const up=()=>act(async()=>window.dispatchEvent(new dom.window.KeyboardEvent('keyup',{key:'Control',code:'ControlLeft',bubbles:true})));
+  assert.equal(selected(),'Rail assembly');
+  await down();await flush();
+  assert.equal(document.querySelector('.tab-switcher'),null,'one open tab does not open the switcher');
+  await act(async()=>harness.menu.onmessage('new-model'));await flush(30);
+  await act(async()=>harness.menu.onmessage('new-model'));await flush(30);
+  assert.deepEqual(canvasTabs().map(tab=>tab.textContent),['Rail assembly','Clamp','Bracket']);
+  assert.equal(selected(),'Bracket');
+  await down();await flush();
+  assert.equal(selected(),'Bracket','the open tab stays put while Ctrl is held');
+  assert.equal(highlighted(),'Rail assembly');
+  assert.match(document.querySelector('.tab-switcher p').textContent,/Release to switch/);
+  await act(async()=>window.dispatchEvent(new dom.window.KeyboardEvent('keyup',{key:'Tab',code:'Tab',ctrlKey:true,bubbles:true})));await flush();
+  assert.equal(highlighted(),'Rail assembly','releasing Tab leaves the switcher open');
+  await flush(20);
+  await down();await flush();
+  assert.equal(highlighted(),'Clamp');
+  await up();await flush();
+  assert.equal(document.querySelector('.tab-switcher'),null);
+  assert.equal(selected(),'Clamp');
+  await down(true);await flush();
+  assert.equal(selected(),'Clamp');
+  assert.equal(highlighted(),'Rail assembly','Ctrl+Shift+Tab moves backward in the switcher');
+  await act(async()=>window.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true})));await flush();
+  assert.equal(document.querySelector('.tab-switcher'),null);
+  assert.equal(selected(),'Clamp','Escape dismisses the switcher without changing tabs');
+  await act(async()=>window.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:']',code:'BracketRight',metaKey:true,shiftKey:true,bubbles:true,cancelable:true})));await flush();
+  assert.equal(document.querySelector('.tab-switcher'),null);
+  assert.equal(selected(),'Bracket','Command-Shift-] still switches immediately');
+  await act(async()=>window.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Control',code:'ControlLeft',ctrlKey:true,bubbles:true})));
+  await act(async()=>harness.menu.onmessage('next-tab'));await flush();
+  assert.equal(selected(),'Bracket');
+  assert.equal(highlighted(),'Rail assembly','the menu shortcut opens the switcher while Ctrl is held');
+  await up();await flush();
+  assert.equal(selected(),'Rail assembly');
+  document.getElementById('model-prompt').focus();
+  await flush(20);
+  await down();await flush();
+  assert.equal(selected(),'Rail assembly');
+  assert.equal(highlighted(),'Clamp','Ctrl+Tab still opens the switcher from the composer');
+  await up();await flush();
+  assert.equal(selected(),'Clamp');
+});
+
+test('Ctrl+Tab shows the assistant switcher until Ctrl is released',async()=>{
+  const chats=[
+    {id:'chat-1',title:'First chat',created_at:1,updated_at:1,message_count:1},
+    {id:'chat-2',title:'Second chat',created_at:2,updated_at:2,message_count:1},
+    {id:'chat-3',title:'Third chat',created_at:3,updated_at:3,message_count:1},
+  ];
+  let activeId='chat-3';
+  const original=harness.invoke.bind(harness);
+  harness.invoke=async(command,args)=>{
+    if(command==='agent_chat'&&args.action==='select')activeId=args.chatId;
+    if(command==='agent_conversation'||command==='agent_chat')return {active_chat_id:activeId,chats:structuredClone(chats),messages:[{role:'user',text:'Hello'}],turn:null};
+    return original(command,args);
+  };
+  await mountWorkbench();
+  const selected=()=>document.querySelector('.assistant-chat-dock [role="tab"][aria-selected="true"]').dataset.tab;
+  assert.equal(selected(),'chat-3');
+  await dockPointer(document.querySelector('.assistant-chat-dock .dock-body'),'pointerdown',30,80);
+  await act(async()=>window.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Tab',code:'Tab',ctrlKey:true,bubbles:true,cancelable:true})));
+  await flush();
+  assert.equal(selected(),'chat-3','the chat stays put while Ctrl is held');
+  assert.equal(document.querySelector('.tab-switcher [aria-selected="true"] span').textContent,'First chat');
+  await act(async()=>window.dispatchEvent(new dom.window.KeyboardEvent('keyup',{key:'Control',code:'ControlLeft',bubbles:true})));
+  await flush();
+  assert.equal(document.querySelector('.tab-switcher'),null);
+  assert.equal(selected(),'chat-1');
+  assert.equal(canvasTabs().find(tab=>tab.getAttribute('aria-selected')==='true').textContent,'Rail assembly','chat cycling leaves the model tab alone');
 });
 
 test('New Project replaces open model tabs while New Model adds another tab',async()=>{
@@ -2911,7 +3064,7 @@ test('the project requirement editor picks from the focused model tab',async()=>
   await chooseMotionTask('Requirements');
   await click(document.querySelector('button[aria-label="New requirement"]'));
   await setValue(document.getElementById('test-intent'),'Face 1 must stay level.');
-  await click(button('Pick face from canvas'));
+  await click(document.querySelector('.rq-pick-faces'));
   const face={revision:'axle-r',instance_id:'rail',entity_id:'face:1'};
   await act(async()=>axle.pickFace(face));
   // Hovering the face chip previews the part it lies on, like model and part chips.
@@ -3523,6 +3676,41 @@ test('Explorer accepts a model click during a disk reload and opens against the 
   assert.equal(canvasTabs().find(tab=>tab.getAttribute('aria-selected')==='true')?.textContent,'bracket.stl');
 });
 
+test('a running assistant leaves Explorer selection and the rest of the shell usable',async()=>{
+  const original=harness.invoke.bind(harness),views=new Map();
+  const files=[{path:'cad/widgets.py',description:'Widgets',diagnostic:null,builders:['wheel','pin'].map(id=>({id,label:id+'()',kind:'geometry_candidate',available:true,reason:'',line:1}))}];
+  harness.invoke=async(command,args)=>{
+    if(command==='project_source_index')return {files};
+    if(command==='open_project_model'){
+      harness.calls.push([command,args]);
+      const project=fixture();project.workspace_id='view-'+args.builder;project.model_parent='workspace-1';project.model_entry={entry:args.entry,builder:args.builder};
+      project.model.parts=[{...project.model.parts[0],id:args.builder,instance_id:args.builder,name:args.builder}];
+      project.activity=[{id:'build-'+args.builder,state:'succeeded',diagnostics:{}}];
+      views.set(project.workspace_id,project);
+      return {project:structuredClone(project),job:project.activity[0]};
+    }
+    if(command==='project'&&views.has(args.workspace))return structuredClone(views.get(args.workspace));
+    if(command==='agent_turn')return agentTurn('shell-open','workspace-1');
+    if(command==='agent_conversation')return {messages:[],turn:agentTurn('shell-open','workspace-1')};
+    return original(command,args);
+  };
+  await mountWorkbench();await flush(20);
+  await expandModelFolders('cad');
+  const turn=agentTurn('shell-open','workspace-1');
+  await act(async()=>harness.agent.onmessage({kind:'turn_started',workspace_id:'workspace-1',turn_id:turn.id,turn}));
+  await flush(20);
+  const row=[...document.querySelectorAll('#panel-model .library-part-link')].find(button=>button.querySelector('.library-model-name')?.textContent==='Pin');
+  assert.equal(row.disabled,false,'Explorer models stay selectable while the assistant works');
+  assert.equal(document.getElementById('parameter:rail_length').disabled,false);
+  assert.equal(document.querySelector('[aria-label="Rail length slider"]').disabled,false);
+  const menu=harness.calls.filter(([name])=>name==='update_native_menu').at(-1)[1].status;
+  assert.equal(menu.working,false,'an assistant turn does not mark the shell busy');
+  assert.ok(document.querySelector('[aria-label="Stop assistant"]'));
+  await click(row);
+  assert.deepEqual(harness.calls.filter(([name])=>name==='open_project_model').map(([,args])=>[args.entry,args.builder]),[['cad/widgets.py','pin']]);
+  assert.equal(canvasTabs().find(tab=>tab.getAttribute('aria-selected')==='true')?.textContent,'Pin');
+});
+
 test('disk changes reload automatically once and clear the stale change indicator',async()=>{
   const original=harness.invoke.bind(harness);
   harness.project.external_tracking=true;
@@ -3867,4 +4055,79 @@ test('a restored model tab whose view lost its model entry reopens that model',a
   const saved=JSON.parse(localStorage.getItem('cadpad.dock-layout.v2'));
   assert.equal(saved.documents.find(doc=>doc.modelEntry?.builder==='wheel').workspace,'view-wheel-2');
   harness.invoke=original;
+});
+
+test('export dialog starts from the open model and can add another as 3MF',async()=>{
+  harness.project.model_entry={entry:'parts/rail.py',builder:'rail'};
+  const original=harness.invoke.bind(harness);
+  harness.invoke=async(command,args)=>{
+    if(command==='project_source_index')return {files:[
+      {path:'parts/rail.py',description:'',diagnostic:null,builders:[{id:'rail',label:'rail',available:true,reason:'',line:1,kind:'part'}]},
+      {path:'parts/carriage.py',description:'',diagnostic:null,builders:[{id:'carriage',label:'carriage',available:true,reason:'',line:4,kind:'part'}]},
+    ]};
+    if(command==='export_files'){harness.calls.push([command,args]);return {names:['Rail.3mf','Carriage.3mf']};}
+    if(command==='open_project_model')return {project:{workspace_id:'view-carriage',revision:'r-carriage',model:{parts:[{id:'carriage'}]},activity:[]},job:{id:'job-carriage',state:'succeeded'}};
+    return original(command,args);
+  };
+  await mountWorkbench();
+  const tools=document.querySelector('.app-header .titlebar-tools');
+  assert.equal(tools.querySelector('[aria-label="Export models"]').nextElementSibling.id,'tab-assistant');
+  await click(tools.querySelector('[aria-label="Export models"]'));
+  await flush();
+  const dialog=document.querySelector('.export-dialog');
+  assert.ok(dialog,'export dialog opens');
+  const rail=dialog.querySelector('[aria-label="Include Rail"]');
+  const carriage=dialog.querySelector('[aria-label="Include Carriage"]');
+  assert.equal(rail.checked,true,'the open model starts selected');
+  assert.equal(carriage.checked,false);
+  assert.match(dialog.querySelector('.export-preview').textContent,/Rail/);
+  assert.equal(dialog.querySelector('[role="radio"][aria-checked="true"]').textContent,'STEP');
+  await click(carriage);
+  await click([...dialog.querySelectorAll('[role="radio"]')].find(item=>item.textContent==='3MF'));
+  await click(button('Export 2'));
+  await flush();
+  const call=harness.calls.find(([name])=>name==='export_files');
+  assert.equal(call[1].format,'3MF');
+  assert.deepEqual(call[1].targets.map(target=>target.name),['Rail','Carriage']);
+  assert.equal(document.querySelector('.app-toast')?.textContent,'Exported 2 files.');
+  assert.equal(document.querySelector('.export-dialog'),null);
+});
+
+test('hidden tabs release the largest mesh once open tabs pass the resident budget',async()=>{
+  const mb=1024*1024;
+  docking.resetMeshResidency();
+  const hidden={suspended:0,suspend(){this.suspended++;}};
+  const visiblePeer={suspended:0,suspend(){this.suspended++;}};
+  docking.trackMesh(hidden,false);
+  docking.noteMeshBytes(hidden,600*mb);
+  docking.trackMesh(visiblePeer,true);
+  docking.noteMeshBytes(visiblePeer,500*mb);
+  docking.reclaimHiddenMeshes(100*mb);
+  assert.equal(hidden.suspended,1,'the hidden mesh is released to make room');
+  assert.equal(visiblePeer.suspended,0,'a visible tab stays loaded');
+  assert.equal(docking.meshBytes({parts:[{mesh:{buffers:{vertices:{handle:'same',bytes:12},obj_vertices:{handle:'same',bytes:12}}}}]}),12);
+
+  docking.resetMeshResidency();
+  const small={suspended:0,suspend(){this.suspended++;},bytes:40*mb};
+  const large={suspended:0,suspend(){this.suspended++;}};
+  docking.trackMesh(small,false);
+  docking.noteMeshBytes(small,40*mb);
+  docking.trackMesh(large,false);
+  docking.noteMeshBytes(large,400*mb);
+  docking.reclaimHiddenMeshes(700*mb);
+  assert.equal(large.suspended,1,'the larger hidden mesh goes first');
+  assert.equal(small.suspended,0,'a smaller hidden mesh stays while the budget still fits');
+
+  docking.resetMeshResidency();
+  harness.viewer.length=0;
+  const background={suspended:0,suspend(){this.suspended++;}};
+  docking.trackMesh(background,false);
+  docking.noteMeshBytes(background,600*mb);
+  harness.project.revision='r2';
+  harness.project.model.parts[0].mesh.buffers={vertices:{handle:'tower',bytes:500*mb,sha256:'b'.repeat(64)}};
+  await act(async()=>{harness.activity.onmessage({workspace_id:'workspace-1',kind:'refresh'});});
+  await flush(40);
+  assert.equal(background.suspended,1,'opening another large mesh offloads a hidden tab');
+  assert.equal(harness.viewer.some(([name])=>name==='suspend'),false,'the tab being opened is not offloaded');
+  assert.ok(harness.viewer.some(([name])=>name==='load'),'the visible tab still loads');
 });
