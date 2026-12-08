@@ -22,7 +22,7 @@ test('face tokens carry a letter, survive round trips and relabel together',asyn
   const text=`${faceToken({label:'rail',letter:'C'})} stays clear of ${faceToken({label:'carriage [left]',letter:'A'})} on @[Rig](rig.py#rig)`;
   const segments=parseTokens(text);
   assert.deepEqual(segments.map(item=>item.kind),['face','text','face','text','token']);
-  assert.deepEqual({...segments[2],raw:undefined},{kind:'face',label:'carriage left',letter:'A',raw:undefined});
+  assert.deepEqual({...segments[2],raw:undefined},{kind:'face',geometry:'face',label:'carriage left',letter:'A',raw:undefined});
   assert.equal(serializeTokens(segments),text);
   // Faces are not models.
   assert.deepEqual(mentionedModels(text),[{entry:'rig.py',builder:'rig'}]);
@@ -73,6 +73,13 @@ test('a face token carries the engine face id, escaped, and older tokens still r
   assert.equal(relabelFaces(token,new Map([['A','C']])),token.replace('face:A','face:C'));
   assert.equal(parseTokens('@[m](face:A@frame.py#slab)')[0].faceId,undefined);
   assert.equal(parseTokens('@[m](face:A)')[0].faceId,undefined);
+  const object=faceToken({label:'grip_head.stl',letter:'A',geometry:'object',target:{entry:'grip_head.stl',builder:'$file',part:'grip_head.stl'}});
+  assert.equal(object,'@[grip_head.stl](object:A@grip_head.stl#$file/grip_head.stl)');
+  assert.equal(parseTokens(object)[0].geometry,'object');
+  assert.equal(serializeTokens(parseTokens(object)),object);
+  const edge=faceToken({label:'lip',letter:'B',geometry:'edge',target});
+  assert.equal(edge,'@[lip](edge:B@frame.py#slab/model)');
+  assert.equal(parseTokens(edge)[0].geometry,'edge');
   const old='@[m](face:A@frame.py#slab) and @[n](face:B)';
   assert.equal(withFaceIds(old,new Map([['A','plane_1']])),'@[m](face:A=plane_1@frame.py#slab) and @[n](face:B)');
  }finally{await cleanup();}
@@ -231,6 +238,10 @@ test('composer: picker, chips, keyboard, paste, stale chips',async()=>{
   await rerender({models:[models[0]]});
   assert.equal(document.querySelector('.req-chip').classList.contains('unresolved'),true);
   assert.equal(value,'@[Door](door.py#door)');
+  value='@[grip_head.stl](object:A@grip_head.stl#$file/grip_head.stl)';
+  await rerender({models});
+  assert.equal(document.querySelector('.req-face-chip').textContent,'AObject on grip_head.stl');
+  assert.equal(document.querySelector('.req-face-chip').getAttribute('aria-label'),'Object A on grip_head.stl');
  }finally{
   console.error=error;
   await act(async()=>root.unmount());dom.window.close();await cleanup();

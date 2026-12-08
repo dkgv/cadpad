@@ -1,7 +1,7 @@
 export type MessageSink<T>={onmessage:(message:T)=>void};
 import type {Project} from './app';
 import type {ModelOpenFrame,OpenStage} from './model-open-timing';
-import type {Entity} from '@cadpad/viewer';
+import type {Entity,SelectionMode} from '@cadpad/viewer';
 export type AttachedEntity=Entity&{workspace_id?:string;fill_entities?:Entity[]};
 export const MAX_REFERENCES=64;
 /** A face picked for a requirement; `letter` (A, B…) is its chip in the text and its badge on the canvas. */
@@ -10,7 +10,8 @@ export type FacePickCanvas={
   workspace:string;revision:string;
   /** The project model shown in the canvas, when it is one. */
   model?:{entry:string;builder:string};
-  begin:(faces:RequirementFace[],pick:(entity:Entity,part:string,keepPicking:boolean)=>RequirementFace[])=>void|(()=>void);
+  /** `mode` is what a click selects: a face, an edge, or a whole object (`part`). */
+  begin:(faces:RequirementFace[],pick:(entity:Entity,part:string,keepPicking:boolean)=>RequirementFace[],mode:SelectionMode)=>void|(()=>void);
 };
 export type SelectionContext={workspace:string;revision:string;entities:AttachedEntity[];omitted:Set<string>;parts?:Project['model']['parts'];modelLabel?:string;capture:()=>string|null;toggleOmitted:(entity:Entity)=>void;clear:()=>void;faceCanvas?:FacePickCanvas};
 export type ToolTab='model'|'test'|'image'|'assistant';

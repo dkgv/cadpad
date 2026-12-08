@@ -5,7 +5,7 @@ import {Icon} from './ui';
 import {ConfirmDialog} from './confirm-dialog';
 import {indexedModels,loadSourceIndex,modelCaption,useSourceCatalogEpoch} from './source-catalog';
 import {RequirementComposer,type ComposerHandle,type RequirementPart} from './requirement-composer';
-import {faceLabel,faceLetters,mentionedModels,relabelFaces,withFaceIds} from './requirement-tokens';
+import {faceLabel,faceLetters,geometryOf,mentionedModels,relabelFaces,withFaceIds} from './requirement-tokens';
 import {encodeReferenceImage,type AttachedImage} from './reference-image';
 import './requirements.css';
 import {useRequirementCatalog} from './requirement-catalog';
@@ -13,7 +13,7 @@ import {ChipText,RequirementCard,RunButton,type CardActions} from './requirement
 import {RequirementReplayPanel,type DraftPreviewReply,type RequirementReplay} from './requirement-replay';
 import {pairText,readResult,reviewHashes,statusRank,statusOf,type RequirementInfo} from './requirement-review';
 import {MAX_REFERENCES,type FacePickCanvas,type RequirementFace} from './session-host';
-import {referenceLetter,sameEntity} from '@cadpad/viewer';
+import {referenceLetter,sameEntity,type SelectionMode} from '@cadpad/viewer';
 import {ChipPreviewWorkspace} from './chip-preview';
 
 
@@ -37,6 +37,27 @@ export type RequirementModel={model:ModelRef;label:string;detail?:string};
 export type ModelRef={entry:string;builder:string};
 type ProjectPartsReply={model?:{parts?:{name?:string;source?:{file?:string};builder_function?:string}[]}};
 const sameModel=(a?:ModelRef|null,b?:ModelRef|null)=>{const key=(model?:ModelRef|null)=>model?JSON.stringify([model.entry,model.builder]):'';return key(a)===key(b);};
+/** Same choices as the canvas Pick menu, in the same order. */
+const PICK_KINDS:{mode:SelectionMode;menu:string;button:string;noun:string;plural:string}[]=[
+  {mode:'face',menu:'Pick Faces',button:'Pick faces',noun:'face',plural:'faces'},
+  {mode:'edge',menu:'Pick Edges',button:'Pick edges',noun:'edge',plural:'edges'},
+  {mode:'part',menu:'Pick Objects',button:'Pick objects',noun:'object',plural:'objects'},
+];
+const pickKindOf=(mode:SelectionMode)=>PICK_KINDS.find(item=>item.mode===mode)??PICK_KINDS[0];
+/** Place the kind menu in the viewport. The setup dialog clips overflow, and the control sits on its bottom edge. */
+function placePickMenu(anchor:HTMLElement){
+  const rect=anchor.getBoundingClientRect();
+  const margin=8,gap=4,width=Math.max(148,rect.width);
+  const estimated=8+PICK_KINDS.length*29;
+  const spaceBelow=window.innerHeight-rect.bottom-gap-margin;
+  const spaceAbove=rect.top-gap-margin;
+  const openUp=spaceBelow<estimated&&spaceAbove>spaceBelow;
+  const maxHeight=Math.max(40,openUp?spaceAbove:spaceBelow);
+  const height=Math.min(estimated,maxHeight);
+  const top=Math.max(margin,Math.min(openUp?rect.top-gap-height:rect.bottom+gap,window.innerHeight-margin-height));
+  const left=Math.max(margin,Math.min(rect.left,window.innerWidth-margin-width));
+  return {top,left,width,maxHeight};
+}
 /**
  * Placeholder card where the requirement will appear once the assistant saves
  * it. Same frame as a real card: the sentence the user wrote leads, a badge
@@ -138,10 +159,18 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
   const [faces,setFaces]=useState<RequirementFace[]>([]);
   const liveFaces=faces.filter(face=>faceLetters(intent).includes(face.letter));
   const [picking,setPicking]=useState(false);
+  /** What a click selects once Pick is pressed. Faces, matching the canvas default. */
+  const [pickMode,setPickMode]=useState<SelectionMode>('face');
+  const [pickMenu,setPickMenu]=useState(false);
+  const pickKindRef=useRef<HTMLDivElement>(null);
+  const pickKindButton=useRef<HTMLButtonElement>(null);
+  const pickMenuNode=useRef<HTMLDivElement>(null);
+  const [menuBox,setMenuBox]=useState<ReturnType<typeof placePickMenu>|null>(null);
+  const pickKind=pickKindOf(pickMode);
   const pickCenter=useCanvasCenter(picking);
   const [faceError,setFaceError]=useState('');
-  /** The live picking session: faces so far, free letters, and the canvases it runs on (by workspace and revision). */
-  const facePick=useRef<{selected:RequirementFace[];foreign:string[];canvases:Map<string,()=>void>}|null>(null);
+  /** The live picking session: faces so far, free letters, the kind of click, and the canvases it runs on. */
+  const facePick=useRef<{selected:RequirementFace[];foreign:string[];mode:SelectionMode;canvases:Map<string,()=>void>}|null>(null);
   const composer=useRef<ComposerHandle|null>(null);
   /** The faces in the text when picking began, to tell which chips to add or take out when it ends. */
   const pickStart=useRef<RequirementFace[]|null>(null);
@@ -163,7 +192,7 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
     if(!before)return;
     // Picked faces become chips where the caret was; faces clicked off lose theirs.
     const added=faces.filter(face=>!before.includes(face)),removed=before.filter(face=>!faces.includes(face));
-    composer.current?.insertFaces(added.map(face=>({letter:face.letter,part:face.part,label:faceLabel(face.model,face.part),model:face.model})),range);
+    composer.current?.insertFaces(added.map(face=>({letter:face.letter,part:face.part,geometry:geometryOf(face.entity_id),label:faceLabel(face.model,face.part),model:face.model})),range);
     composer.current?.removeFaces(removed.map(face=>face.letter));
   },[picking]);
 
@@ -194,17 +223,18 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
         setFaces(session.selected);
         if(!keepPicking)finishFacePicking();
         return session.selected;
-      });
+      },session.mode);
       if(stop)session.canvases.set(key,stop);
     }
     return session.canvases.size>0;
   }
   function startFacePicking(){
     if(!faceCanvases.length)return;
+    setPickMenu(false);
     const start=liveFaces;
     // Letters already in the text that no picked face owns (an earlier draft's) stay taken.
     const foreign=faceLetters(intent).filter(letter=>!start.some(face=>face.letter===letter));
-    facePick.current={selected:start,foreign,canvases:new Map()};
+    facePick.current={selected:start,foreign,mode:pickMode,canvases:new Map()};
     if(!syncFaceCanvases()){facePick.current=null;setFaceError('The canvas is still loading. Try again when the model is visible.');return;}
     const editor=document.getElementById('test-intent'),selection=window.getSelection();
     if(editor){
@@ -228,6 +258,7 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
   },[creating]);
 
   function closeSetup(){
+    setPickMenu(false);
     finishFacePicking();
     resumeEditor.current=null;
     pickStart.current=null;
@@ -396,8 +427,10 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
     const resolved=new Map<string,string>();
     const failed:string[]=[];
     await Promise.all(sent.map(async face=>{
+      // Only a face has an engine face id. An edge or a whole object stays the entity that was picked.
+      if(!face.entity_id.startsWith('face:'))return;
       try{
-        const found=await invoke<{face:{face:string}}>('find_model_face',{workspace:face.workspace_id,entity:{revision:face.revision,instance_id:face.instance_id,entity_id:face.entity_id},model:face.model??null});
+        const found=await invoke<{face:{face:string}}>('find_model_face',{workspace:face.workspace_id,entity:{revision:face.revision,instance_id:face.instance_id,entity_id:face.entity_id},model:face.model?{entry:face.model.entry,builder:face.model.builder}:null});
         if(found?.face?.face)resolved.set(face.letter,found.face.face);
         else failed.push(`${face.letter}: no matching face`);
       }catch(value){failed.push(`${face.letter}: ${errorText(value)}`);}
@@ -458,12 +491,31 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
     if(!creating)return;
     const onKey=(event:KeyboardEvent)=>{
       if(event.key!=='Escape'||event.defaultPrevented)return;
+      if(pickMenu){event.preventDefault();setPickMenu(false);return;}
       if(picking){event.preventDefault();finishFacePicking();}
       else closeSetup();
     };
     window.addEventListener('keydown',onKey,picking);
     return()=>window.removeEventListener('keydown',onKey,picking);
-  },[creating,picking]);
+  },[creating,picking,pickMenu]);
+  useLayoutEffect(()=>{
+    if(!pickMenu){setMenuBox(null);return;}
+    const place=()=>{const anchor=pickKindButton.current;if(anchor)setMenuBox(placePickMenu(anchor));};
+    place();
+    window.addEventListener('resize',place);
+    window.addEventListener('scroll',place,true);
+    return()=>{window.removeEventListener('resize',place);window.removeEventListener('scroll',place,true);};
+  },[pickMenu]);
+  useEffect(()=>{
+    if(!pickMenu)return;
+    const close=(event:PointerEvent)=>{
+      const target=event.target;
+      if(target instanceof Node&&(pickKindRef.current?.contains(target)||pickMenuNode.current?.contains(target)))return;
+      setPickMenu(false);
+    };
+    document.addEventListener('pointerdown',close);
+    return()=>document.removeEventListener('pointerdown',close);
+  },[pickMenu]);
   const sortedRequirements=[...reqs].sort((a,b)=>statusRank(statusOf(a))-statusRank(statusOf(b)));
   // A requirement being edited shows as its pending edit, not its old result.
   const beingEdited=new Set(pendings.flatMap(item=>item.editOf?[item.editOf]:[]));
@@ -509,10 +561,10 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
     {error&&<p role="alert" className="error test-alert">{error}</p>}
     {catalog.error&&catalog.error!==error&&<p role="alert" className="error test-alert">{catalog.error}</p>}
   </section>{creating&&createPortal(<>
-    {picking&&<div className="rq-face-pick" role="region" aria-label="Select requirement faces" style={pickCenter===null?undefined:{left:pickCenter}}>
+    {picking&&<div className="rq-face-pick" role="region" aria-label={`Select requirement ${pickKind.plural}`} style={pickCenter===null?undefined:{left:pickCenter}}>
       <span className="rq-face-pick-icon" aria-hidden="true"><Icon name="scope" size={18}/></span>
-      <div><strong>Click a face to attach it and return</strong><span>⌘-click each face to pick several, in any open model tab</span></div>
-      {!!faces.length&&<span className="rq-face-count" role="status">{faces.length===MAX_REFERENCES?`Limit of ${MAX_REFERENCES} faces reached`:`${faces.length} selected`}</span>}
+      <div><strong>Click {pickKind.noun==='face'?'a':'an'} {pickKind.noun} to attach it and return</strong><span>⌘-click each {pickKind.noun} to pick several, in any open model tab</span></div>
+      {!!faces.length&&<span className="rq-face-count" role="status">{faces.length===MAX_REFERENCES?`Limit of ${MAX_REFERENCES} ${pickKind.plural} reached`:`${faces.length} selected`}</span>}
       <button type="button" className="primary-button" autoFocus onClick={finishFacePicking}>Done</button>
     </div>}
     <div className="rq-setup-backdrop" hidden={picking} onMouseDown={event=>{if(event.target===event.currentTarget)closeSetup();}}>
@@ -531,8 +583,15 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
           {!!imageDropDepth&&<div className="assistant-image-drop" aria-hidden="true">Drop image to attach</div>}
           <RequirementComposer handle={composer} pickedFaces={Object.fromEntries(liveFaces.map(face=>[face.letter,{part:face.part,model:face.model}]))} workspace={project} id="test-intent" label="What should the model do?" value={intent} onChange={setIntent} models={models} parts={partSuggestions} openModels={modelViews().map(view=>({entry:view.entry,builder:view.builder}))} autoFocus onSubmit={()=>{if(canSubmit)void submit({preventDefault(){}} as React.FormEvent);}} placeholder="@ a model or part: it should move at least 50 mm."/>
           <div className="rq-face-attachments">
-            <button type="button" className="rq-pick-faces" disabled={!faceCanvases.length} title={faceCanvases.length?undefined:'Open a model in the canvas to pick a face'}
-              onMouseDown={event=>event.preventDefault()} onClick={startFacePicking}><Icon name="scope" size={15}/>Pick face from canvas</button>
+            <div className="rq-pick-pair" ref={pickKindRef}>
+              <button ref={pickKindButton} type="button" className="rq-pick-kind" aria-label="What to pick" aria-haspopup="menu" aria-expanded={pickMenu} aria-controls="rq-pick-kind-menu" disabled={!faceCanvases.length} title="Choose whether the next pick selects faces, edges, or objects"
+                onMouseDown={event=>event.preventDefault()} onClick={()=>setPickMenu(open=>!open)}>{pickKind.button}<Icon name="chevron" size={10}/></button>
+              {pickMenu&&menuBox&&createPortal(<div ref={pickMenuNode} id="rq-pick-kind-menu" className="rq-pick-menu" role="menu" aria-label="What to pick" style={{top:menuBox.top,left:menuBox.left,width:menuBox.width,maxHeight:menuBox.maxHeight}}>
+                {PICK_KINDS.map(kind=><button type="button" key={kind.mode} role="menuitemradio" aria-checked={kind.mode===pickMode} onMouseDown={event=>event.preventDefault()} onClick={()=>{setPickMode(kind.mode);setPickMenu(false);}}>{kind.menu}</button>)}
+              </div>,document.body)}
+              <button type="button" className="rq-pick-faces" disabled={!faceCanvases.length} title={faceCanvases.length?`Pick ${pickKind.plural} on the canvas`:`Open a model in the canvas to pick ${pickKind.noun==='face'?'a':'an'} ${pickKind.noun}`}
+                onMouseDown={event=>event.preventDefault()} onClick={startFacePicking}><Icon name="scope" size={15}/>Pick</button>
+            </div>
           </div>
           {faceError&&<p role="status" className="rq-hint">{faceError}</p>}
           <div className="test-composer-actions">

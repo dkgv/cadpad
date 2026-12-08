@@ -3,7 +3,7 @@ import {Channel} from '@tauri-apps/api/core';
 import {connectNativeStream} from './native-stream';
 import {createPortal} from 'react-dom';
 import type {RequirementModel} from './requirements';
-import {faceTargetOf,faceToken,parseTokens,tokenFor} from './requirement-tokens';
+import {faceTargetOf,faceToken,parseTokens,pickWord,tokenFor,type PickGeometry} from './requirement-tokens';
 import {MentionList,clampIndex,filterMentions,matchesMention,mentionPopupPosition,orderMentions,useMentionSelection,type MentionChoice} from './mention-list';
 import {PART_FORMAT_ORDER,parsePartFile,partFileKey} from './part-files';
 
@@ -32,7 +32,7 @@ type Props={
   pickedFaces?:Record<string,{part:string;model?:RequirementModel['model']}>;
 };
 /** A face picked on the canvas: `letter` as in the Assistant's references, `part` the part it lies on. */
-export type FaceChipTarget={letter:string;part:string;faceId?:string;model?:RequirementModel['model'];
+export type FaceChipTarget={letter:string;part:string;geometry?:PickGeometry;faceId?:string;model?:RequirementModel['model'];
   /** Chip text, kept in the token; the part when absent. */
   label?:string};
 export type ComposerHandle={
@@ -123,15 +123,17 @@ function makeFaceChip(face:FaceChipTarget){
   const label=face.label??face.part;
   chip.dataset.face=face.letter;chip.dataset.label=label;
   if(face.faceId)chip.dataset.faceId=face.faceId;
+  if(face.geometry&&face.geometry!=='face')chip.dataset.geometry=face.geometry;
   if(face.model){
     chip.dataset.entry=face.model.entry;chip.dataset.builder=face.model.builder;chip.dataset.part=face.part;chip.dataset.state='ok';
   }
-  chip.title=`Face ${face.letter} on ${label}`;
-  chip.setAttribute('aria-label',`Face ${face.letter} on ${label}`);
-  // Reads as a face, not a mention of its file: "Face A", then the part it lies on, muted.
+  const word=pickWord(face.geometry);
+  chip.title=`${word} ${face.letter} on ${label}`;
+  chip.setAttribute('aria-label',`${word} ${face.letter} on ${label}`);
+  // Reads as the thing that was picked, not a mention of its file: "Object A", then where it lies, muted.
   const letter=document.createElement('b');letter.className='reference-letter';letter.textContent=face.letter;
   const on=document.createElement('span');on.className='req-face-on';on.textContent=` on ${label.length>32?`${label.slice(0,31)}…`:label}`;
-  chip.append(letter,document.createTextNode('Face'),on);
+  chip.append(letter,document.createTextNode(word),on);
   return chip;
 }
 
@@ -171,12 +173,13 @@ function textNodes(text:string):Node[]{
   return nodes;
 }
 /** A face picked this session uses its pick; saved text carries its part in the token, or (older text) only its label. */
-function faceChipFor(seg:{letter:string;label:string;faceId?:string;target?:{entry:string;builder:string;part?:string}},models:RequirementModel[],pickedFaces:NonNullable<Props['pickedFaces']>):FaceChipTarget{
+function faceChipFor(seg:{letter:string;label:string;geometry?:PickGeometry;faceId?:string;target?:{entry:string;builder:string;part?:string}},models:RequirementModel[],pickedFaces:NonNullable<Props['pickedFaces']>):FaceChipTarget{
+  const geometry=seg.geometry??'face';
   const picked=pickedFaces[seg.letter];
-  if(picked)return {letter:seg.letter,label:seg.label,part:picked.part,model:picked.model,...(seg.faceId?{faceId:seg.faceId}:{})};
-  if(seg.target)return {letter:seg.letter,label:seg.label,part:seg.target.part??seg.label,model:{entry:seg.target.entry,builder:seg.target.builder},...(seg.faceId?{faceId:seg.faceId}:{})};
+  if(picked)return {letter:seg.letter,label:seg.label,geometry,part:picked.part,model:picked.model,...(seg.faceId?{faceId:seg.faceId}:{})};
+  if(seg.target)return {letter:seg.letter,label:seg.label,geometry,part:seg.target.part??seg.label,model:{entry:seg.target.entry,builder:seg.target.builder},...(seg.faceId?{faceId:seg.faceId}:{})};
   const found=faceTargetOf(seg.label,models.map(item=>item.model));
-  return {letter:seg.letter,label:seg.label,part:found?.part??seg.label,model:found?.model,...(seg.faceId?{faceId:seg.faceId}:{})};
+  return {letter:seg.letter,label:seg.label,geometry,part:found?.part??seg.label,model:found?.model,...(seg.faceId?{faceId:seg.faceId}:{})};
 }
 const nodesFor=(text:string,models:RequirementModel[],pickedFaces:NonNullable<Props['pickedFaces']>={})=>parseTokens(text).flatMap(seg=>seg.kind==='text'?textNodes(seg.text):seg.kind==='face'?[makeFaceChip(faceChipFor(seg,models,pickedFaces))]:[makeChip(seg,models)]);
 
@@ -186,7 +189,8 @@ function serialize(root:Node):string{
     if(child.nodeType===Node.TEXT_NODE)out+=(child.textContent??'').replace(/ /g,' ');
     else if(isChip(child)&&child.dataset.face){
       const {entry,builder,part}=child.dataset;
-      out+=faceToken({label:child.dataset.label??'',letter:child.dataset.face,faceId:child.dataset.faceId,target:entry&&builder?{entry,builder,part}:undefined});
+      const geometry=child.dataset.geometry==='edge'||child.dataset.geometry==='object'?child.dataset.geometry:undefined;
+      out+=faceToken({label:child.dataset.label??'',letter:child.dataset.face,geometry,faceId:child.dataset.faceId,target:entry&&builder?{entry,builder,part}:undefined});
     }
     else if(isChip(child))out+=tokenFor({label:child.dataset.label??'',entry:child.dataset.entry??'',builder:child.dataset.builder??'',part:child.dataset.part});
     else if(child.nodeName==='BR'){if(!isPad(child))out+='\n';}
@@ -255,7 +259,22 @@ export function RequirementComposer({workspace,id,value,onChange,models,parts=[]
   /** Keep a spare <br> after a trailing newline: browsers do not draw an empty last line otherwise. */
   function padTrailing(root:HTMLElement){
     root.querySelectorAll(':scope>br[data-pad]').forEach(node=>node.remove());
-    if(root.lastChild?.nodeName==='BR'){const pad=document.createElement('br');pad.dataset.pad='1';root.append(pad);}
+    // WebKit's insertNode at the end of a text node leaves an empty text node after the
+    // break. That node is lastChild, so the spare <br> was never added and the first
+    // Shift+Enter drew no new line.
+    const selection=window.getSelection();
+    let caretInRemoved=false;
+    while(root.lastChild?.nodeType===Node.TEXT_NODE&&!(root.lastChild.textContent??'')){
+      if(selection?.anchorNode===root.lastChild)caretInRemoved=true;
+      root.lastChild.remove();
+    }
+    if(root.lastChild?.nodeName==='BR'){
+      const pad=document.createElement('br');pad.dataset.pad='1';root.append(pad);
+      if(caretInRemoved&&selection){
+        const range=document.createRange();range.setStartBefore(pad);range.collapse(true);
+        selection.removeAllRanges();selection.addRange(range);
+      }
+    }
   }
   function fill(root:HTMLElement,text:string){
     root.replaceChildren(...nodesFor(text,models,pickedFaces));padTrailing(root);

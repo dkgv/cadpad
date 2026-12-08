@@ -13,7 +13,13 @@ export type ModelTarget={entry:string;builder:string};
 export type TokenTarget=ModelTarget&{part?:string};
 export type TextSegment={kind:'text';text:string};
 export type TokenSegment={kind:'token';label:string;entry:string;builder:string;part?:string;raw:string};
-export type FaceSegment={kind:'face';label:string;letter:string;faceId?:string;target?:TokenTarget;raw:string};
+/** What a canvas pick was: a face, an edge, or a whole object. */
+export type PickGeometry='face'|'edge'|'object';
+export type FaceSegment={kind:'face';label:string;letter:string;geometry:PickGeometry;faceId?:string;target?:TokenTarget;raw:string};
+/** The word a chip shows for a picked face, edge, or object. */
+export function pickWord(geometry?:PickGeometry){return geometry==='edge'?'Edge':geometry==='object'?'Object':'Face';}
+/** The chip kind of a picked entity id (`face:0`, `edge:1`, `part:0`). */
+export function geometryOf(entityId:string):PickGeometry{return entityId.startsWith('edge:')?'edge':entityId.startsWith('part:')?'object':'face';}
 export type Segment=TextSegment|TokenSegment|FaceSegment;
 
 const TOKEN=/@\[([^\]\n]*)\]\(([^()\n]*)\)/g;
@@ -30,7 +36,7 @@ export function tokenFor(target:TokenTarget&{label:string}):string{
   return `@[${cleanLabel(target.label)}](${targetText(target)})`;
 }
 
-const FACE=/^face:([A-Z]+)(?:=([^@]*))?(?:@(.+))?$/;
+const PICK=/^(face|edge|object):([A-Z]+)(?:=([^@]*))?(?:@(.+))?$/;
 /** A face chip's label: the model file it was picked on, then its part, so a face on the wrong model is visible. */
 export function faceLabel(model:ModelTarget|undefined,part:string):string{
   if(!model)return part;
@@ -48,9 +54,10 @@ export function faceTargetOf(label:string,models:ModelTarget[]):{model:ModelTarg
   // Several builders in one file: the label can't tell them apart, so prefer none to a wrong preview.
   return matches.length===1&&part?{model:matches[0],part}:undefined;
 }
-/** The token text for one picked face: `label` names its part, `letter` the reference, `target` the part it lies on. */
-export function faceToken(face:{label:string;letter:string;faceId?:string;target?:TokenTarget}):string{
-  return `@[${cleanLabel(face.label)}](face:${face.letter}${face.faceId?'='+escapeId(face.faceId):''}${face.target?'@'+targetText(face.target):''})`;
+/** The token text for one canvas pick: `label` names its part, `letter` the reference, `target` the part it lies on. */
+export function faceToken(face:{label:string;letter:string;geometry?:PickGeometry;faceId?:string;target?:TokenTarget}):string{
+  const geometry=face.geometry??'face';
+  return `@[${cleanLabel(face.label)}](${geometry}:${face.letter}${geometry==='face'&&face.faceId?'='+escapeId(face.faceId):''}${face.target?'@'+targetText(face.target):''})`;
 }
 const targetText=(target:TokenTarget)=>`${escapeTarget(target.entry)}#${escapeTarget(target.part?`${target.builder}/${target.part}`:target.builder)}`;
 
@@ -68,12 +75,13 @@ function targetOf(body:string):TokenTarget|null{
 export function parseTokens(text:string):Segment[]{
   const segments:Segment[]=[];let last=0;
   for(const match of text.matchAll(TOKEN)){
-    const face=FACE.exec(match[2]),target=face?(face[3]?targetOf(face[3]):null):targetOf(match[2]);
-    // A face whose part doesn't parse is malformed, like any other token.
-    if(face?face[3]!==undefined&&!target:!target)continue;
+    const picked=PICK.exec(match[2]),target=picked?(picked[4]?targetOf(picked[4]):null):targetOf(match[2]);
+    // A pick whose part doesn't parse is malformed, like any other token.
+    if(picked?picked[4]!==undefined&&!target:!target)continue;
     const index=match.index??0;
     if(index>last)segments.push({kind:'text',text:text.slice(last,index)});
-    segments.push(face?{kind:'face',label:match[1],letter:face[1],...(face[2]?{faceId:unescapeId(face[2])}:{}),...(target?{target}:{}),raw:match[0]}:{kind:'token',label:match[1],...target!,raw:match[0]});
+    const geometry=picked?.[1]==='edge'||picked?.[1]==='object'?picked[1]:'face';
+    segments.push(picked?{kind:'face',geometry,label:match[1],letter:picked[2],...(geometry==='face'&&picked[3]?{faceId:unescapeId(picked[3])}:{}),...(target?{target}:{}),raw:match[0]}:{kind:'token',label:match[1],...target!,raw:match[0]});
     last=index+match[0].length;
   }
   if(last<text.length)segments.push({kind:'text',text:text.slice(last)});

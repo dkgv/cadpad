@@ -1,6 +1,6 @@
 import React,{useCallback,useEffect,useMemo,useRef,useState} from 'react';
 import {MentionTextarea,type MentionItem} from './mention-textarea';
-import {parseTokens} from './requirement-tokens';
+import {parseTokens,pickWord,type PickGeometry} from './requirement-tokens';
 import {useChipHover} from './chip-preview';
 import {useLengthUnit} from './units';
 import {Icon} from './ui';
@@ -72,9 +72,10 @@ function renderTextWithMentions(
   return out.length?out:[<React.Fragment key={keyPrefix}>{text}</React.Fragment>];
 }
 
-/** A face picked on the canvas, drawn like the Assistant's geometry references: its letter, then its part. */
-export function FaceChip({letter,part,...hover}:{letter:string;part:string}&React.HTMLAttributes<HTMLSpanElement>){
-  return <span className="req-chip req-face-chip" title={`Face ${letter} on ${part}`} {...hover}><b className="reference-letter">{letter}</b>Face<span className="req-face-on"> on {part}</span></span>;
+/** A canvas pick, drawn like the Assistant's geometry references: its letter, then where it lies. */
+export function FaceChip({letter,part,geometry,...hover}:{letter:string;part:string;geometry?:PickGeometry}&React.HTMLAttributes<HTMLSpanElement>){
+  const word=pickWord(geometry);
+  return <span className="req-chip req-face-chip" title={`${word} ${letter} on ${part}`} {...hover}><b className="reference-letter">{letter}</b>{word}<span className="req-face-on"> on {part}</span></span>;
 }
 
 /** Requirement text with `@[Label](entry#builder)` tokens (and optional `@path` model/file/folder mentions) drawn as chips. */
@@ -85,7 +86,7 @@ export function ChipText({raw,resolveModel,onOpenModel,knownFiles,knownFolders}:
   return <>{parseTokens(raw).map((segment,index)=>segment.kind==='text'
     ?<React.Fragment key={index}>{renderTextWithMentions(segment.text,resolveModel,onOpenModel,fileSet,folderSet,`seg-${index}`)}</React.Fragment>
     :segment.kind==='face'
-      ?<FaceChip key={index} letter={segment.letter} part={segment.label} {...hover(segment.target)}/>
+      ?<FaceChip key={index} letter={segment.letter} part={segment.label} geometry={segment.geometry} {...hover(segment.target)}/>
     :onOpenModel
       ?<button type="button" key={index} className="req-chip is-link" title={segment.part?`${segment.entry} / ${segment.part}`:segment.entry} onClick={()=>onOpenModel(segment.entry,segment.builder)} {...hover(segment)}>{segment.label}</button>
       :<span key={index} className="req-chip" title={segment.part?`${segment.entry} / ${segment.part}`:segment.entry} {...hover(segment)}>{segment.label}</span>)}{node}</>;

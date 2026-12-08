@@ -310,21 +310,28 @@ pub fn parse_chips(text: &str) -> Vec<Chip> {
             {
                 let label: String = c[i + 2..close].iter().collect();
                 let raw: String = c[close + 2..end].iter().collect();
-                // A face picked on the canvas is `face:A@entry#builder/part`: it
-                // names the part it lies on. `face:A` alone names no model.
-                // Once resolved it also carries the engine's face id:
-                // `face:A=plane_3@entry#builder/part`.
-                let (target, face, face_letter) = match raw.strip_prefix("face:") {
-                    Some(face) => {
-                        let (head, target) = face.split_once('@').unwrap_or((face, ""));
-                        let (letter, id) = match head.split_once('=') {
-                            Some((letter, id)) => (letter, Some(unescape_target(id))),
-                            None => (head, None),
-                        };
-                        let id = id.filter(|id| !id.is_empty());
-                        (target, id, Some(letter.to_string()))
-                    }
-                    None => (raw.as_str(), None, None),
+                // A canvas pick is `face:A@entry#builder/part`, or `edge:A` /
+                // `object:A` for an edge or a whole object. It names the part
+                // it lies on. The prefix alone names no model. A resolved face
+                // also carries the engine's face id:
+                // `face:A=plane_3@entry#builder/part`. An edge or object is
+                // not a face, so it does not become a face letter.
+                let (target, face, face_letter) = if let Some(rest) = raw.strip_prefix("face:") {
+                    let (head, target) = rest.split_once('@').unwrap_or((rest, ""));
+                    let (letter, id) = match head.split_once('=') {
+                        Some((letter, id)) => (letter, Some(unescape_target(id))),
+                        None => (head, None),
+                    };
+                    let id = id.filter(|id| !id.is_empty());
+                    (target, id, Some(letter.to_string()))
+                } else if let Some(rest) = raw
+                    .strip_prefix("edge:")
+                    .or_else(|| raw.strip_prefix("object:"))
+                {
+                    let (_head, target) = rest.split_once('@').unwrap_or((rest, ""));
+                    (target, None, None)
+                } else {
+                    (raw.as_str(), None, None)
                 };
                 if let Some((entry, rest)) = target.split_once('#') {
                     let (entry, rest) = (unescape_target(entry), unescape_target(rest));
@@ -1184,6 +1191,20 @@ mod tests {
         assert_eq!(chips[1].face.as_deref(), Some("we@ird=%"));
         // An empty id is no id; an id without a part names no model, so no chip.
         assert_eq!(chips[2].face, None);
+    }
+
+    #[test]
+    fn object_and_edge_chips_name_the_model_not_a_face() {
+        let text = "@[grip_head.stl](object:A@grip_head.stl#$file/grip_head.stl) @[e](edge:B@a.py#part/lip)";
+        let chips = parse_chips(text);
+        assert_eq!(chips.len(), 2);
+        assert_eq!(chips[0].model, m("grip_head.stl", "$file"));
+        assert_eq!(chips[0].part.as_deref(), Some("grip_head.stl"));
+        assert_eq!(chips[0].face, None);
+        assert_eq!(chips[0].face_letter, None);
+        assert_eq!(chips[1].model, m("a.py", "part"));
+        assert_eq!(chips[1].part.as_deref(), Some("lip"));
+        assert_eq!(chips[1].face_letter, None);
     }
 
     #[test]
