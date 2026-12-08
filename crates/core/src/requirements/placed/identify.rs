@@ -195,7 +195,9 @@ pub fn identify_faces(req: &mut Requirement, snap: &WorkspaceSnapshot) -> Vec<Di
 
 /// Visit every mutable [`FeatureRef`] in a claim's arguments (both direct
 /// `Arg::Feature` and `Arg::Axis(AxisRef::Feature)`).
-fn claim_feature_refs_mut(claim: &mut crate::requirements::ir::Claim) -> Vec<(String, &mut FeatureRef)> {
+fn claim_feature_refs_mut(
+    claim: &mut crate::requirements::ir::Claim,
+) -> Vec<(String, &mut FeatureRef)> {
     let mut out = Vec::new();
     for (k, arg) in &mut claim.args {
         match arg {
@@ -232,9 +234,7 @@ fn identify_single_model_features(
                     FeatureRef::Explicit { name, .. } => {
                         Some(format!("explicit:{part_name}:{name}"))
                     }
-                    FeatureRef::History { name, .. } => {
-                        Some(format!("history:{part_name}:{name}"))
-                    }
+                    FeatureRef::History { name, .. } => Some(format!("history:{part_name}:{name}")),
                     FeatureRef::Geometric { .. } => None,
                 };
                 if let Some(tag) = tag {
@@ -333,10 +333,10 @@ fn identify_single_model_features(
                 EntityIdentity::Axis(axis_id) => match reidentify_axis(&axis_id, &geometry) {
                     ReidentifiedAxis::Unique { feature_index, .. } => {
                         let resolved = feature_index
-                            .and_then(|idx| resolve_face_to_feature_name(&geometry, idx, &part_name))
-                            .or_else(|| {
-                                feature_index.map(|idx| geometry.features[idx].id.clone())
+                            .and_then(|idx| {
+                                resolve_face_to_feature_name(&geometry, idx, &part_name)
                             })
+                            .or_else(|| feature_index.map(|idx| geometry.features[idx].id.clone()))
                             .unwrap_or_else(|| "axis".into());
                         f.set_resolved(Some(resolved));
                     }

@@ -440,7 +440,12 @@ async fn rebuild_after_recovery_geometry_changed_unblocks_stl_export_with_intact
     std::fs::write(flag, b"changed").unwrap();
     let core = Core::open(root, config()).await.unwrap();
     let failed = core
-        .query(&ws, &rev, "export", json!({"format": "STL", "pose_version": 0}))
+        .query(
+            &ws,
+            &rev,
+            "export",
+            json!({"format": "STL", "pose_version": 0}),
+        )
         .await
         .unwrap_err();
     assert_eq!(failed.code(), "RECOVERY_GEOMETRY_CHANGED");
@@ -451,7 +456,12 @@ async fn rebuild_after_recovery_geometry_changed_unblocks_stl_export_with_intact
     let next = loop {
         let current = core.get_job(&ws, &job.id).await.unwrap();
         if !matches!(current.state, JobState::Queued | JobState::Running) {
-            assert_eq!(current.state, JobState::Succeeded, "{:?}", current.diagnostics);
+            assert_eq!(
+                current.state,
+                JobState::Succeeded,
+                "{:?}",
+                current.diagnostics
+            );
             break current.resulting_revision.unwrap();
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -463,7 +473,12 @@ async fn rebuild_after_recovery_geometry_changed_unblocks_stl_export_with_intact
         before["model"]["parts"][0]["geometry_fingerprint"]
     );
     let exported = core
-        .query(&ws, &next, "export", json!({"format": "STL", "pose_version": 0}))
+        .query(
+            &ws,
+            &next,
+            "export",
+            json!({"format": "STL", "pose_version": 0}),
+        )
         .await
         .unwrap();
     assert!(exported["handle"].as_str().unwrap().ends_with(".stl"));

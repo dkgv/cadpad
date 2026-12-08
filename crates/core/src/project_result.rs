@@ -61,16 +61,16 @@ impl<T: JsonSchema> JsonSchema for Source<T> {
                 .keys()
                 .map(|k| (k.clone(), format!("Deser_{k}")))
                 .collect();
-            let rewrite_all = |mapping: &BTreeMap<String, String>,
-                               defs: &serde_json::Map<String, Value>| {
-                defs.iter()
-                    .map(|(k, v)| {
-                        let mut v = v.clone();
-                        rewrite_refs(&mut v, mapping);
-                        (k.clone(), v)
-                    })
-                    .collect::<BTreeMap<String, Value>>()
-            };
+            let rewrite_all =
+                |mapping: &BTreeMap<String, String>, defs: &serde_json::Map<String, Value>| {
+                    defs.iter()
+                        .map(|(k, v)| {
+                            let mut v = v.clone();
+                            rewrite_refs(&mut v, mapping);
+                            (k.clone(), v)
+                        })
+                        .collect::<BTreeMap<String, Value>>()
+                };
             let mut rewritten = rewrite_all(&rename, &defs);
             let mut changed = false;
             for (orig, candidate) in &rewritten {

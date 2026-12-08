@@ -161,7 +161,12 @@ pub fn check_claim(req: &Requirement, claim: usize, snap: &WorkspaceSnapshot) ->
             .into_iter()
             .filter(|chip| chip.face.is_none() && (chip.model == a.model || chip.model == b.model))
             .filter_map(|chip| chip.face_letter.map(|l| (l, chip.model)))
-            .map(|(letter, model)| format!("{letter} (on {})", super::display_name(&super::placement_key(&model))))
+            .map(|(letter, model)| {
+                format!(
+                    "{letter} (on {})",
+                    super::display_name(&super::placement_key(&model))
+                )
+            })
             .collect();
         if !unresolved.is_empty() {
             out.push(Diagnostic::new(

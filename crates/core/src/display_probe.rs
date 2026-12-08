@@ -148,7 +148,10 @@ fn cylinder_radius(corners: &[DVec3], normals: &[(DVec3, f64)]) -> Option<f64> {
     let radius = r2.sqrt();
     // Every vertex must sit on that circle.
     pts.iter()
-        .all(|(x, y)| (((x - mx - a).powi(2) + (y - my - b).powi(2)).sqrt() - radius).abs() <= 0.01 * radius + 1e-6)
+        .all(|(x, y)| {
+            (((x - mx - a).powi(2) + (y - my - b).powi(2)).sqrt() - radius).abs()
+                <= 0.01 * radius + 1e-6
+        })
         .then_some(radius)
 }
 
@@ -193,10 +196,17 @@ impl Core {
                 .await
                 .ok()
         };
-        let (vertices, triangles, per_face) =
-            tokio::join!(read("vertices"), read("triangles"), read("triangles_per_face"));
+        let (vertices, triangles, per_face) = tokio::join!(
+            read("vertices"),
+            read("triangles"),
+            read("triangles_per_face")
+        );
         let at = part["position"].as_array();
-        let coordinate = |i: usize| at.and_then(|a| a.get(i)).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let coordinate = |i: usize| {
+            at.and_then(|a| a.get(i))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+        };
         probe_from_buffers(
             &vertices?,
             &triangles?,
@@ -243,7 +253,12 @@ mod tests {
         let ids = ["face:3", "face:0", "face:5", "face:1", "face:4", "face:2"]
             .map(String::from)
             .to_vec();
-        (bytes_f(&vertices), bytes_u(&triangles), bytes_u(&[2; 6]), ids)
+        (
+            bytes_f(&vertices),
+            bytes_u(&triangles),
+            bytes_u(&[2; 6]),
+            ids,
+        )
     }
 
     #[test]

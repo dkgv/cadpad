@@ -423,9 +423,8 @@ pub fn placement_misses_faces(
                 hi = hi.max(*c);
             }
             let pad = DVec3::splat(super::candidates::REGION_TOLERANCE_MM);
-            let centre = other_pose.apply(
-                crate::placements::signature::PartFrame::of(&other_geometry.mesh).centroid,
-            );
+            let centre = other_pose
+                .apply(crate::placements::signature::PartFrame::of(&other_geometry.mesh).centroid);
             !(centre.cmpge(lo - pad).all() && centre.cmple(hi + pad).all())
         } else {
             let tol = 0.05_f64.max(
@@ -508,7 +507,10 @@ impl Core {
         // display mesh of the selection's revision (no worker, no rebuild).
         let probe = match self.display_face_probe(&args.workspace_id, entity).await {
             Some(probe) => probe,
-            None => self.inspect_face_probe(actor, &args.workspace_id, entity).await?,
+            None => {
+                self.inspect_face_probe(actor, &args.workspace_id, entity)
+                    .await?
+            }
         };
         self.ensure_tessellations(&args.workspace_id, actor, &[super::placement_key(&model)])
             .await?;

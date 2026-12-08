@@ -351,8 +351,11 @@ impl Core {
                     .await
                     .ok()
             };
-            let (vertices, triangles, per_face) =
-                tokio::join!(read("vertices"), read("triangles"), read("triangles_per_face"));
+            let (vertices, triangles, per_face) = tokio::join!(
+                read("vertices"),
+                read("triangles"),
+                read("triangles_per_face")
+            );
             let (Some(v), Some(t), Some(c)) = (vertices, triangles, per_face) else {
                 continue;
             };
@@ -366,9 +369,9 @@ impl Core {
             for (eid, mut names) in names_by_face {
                 names.sort();
                 names.dedup();
-                if let Ok(probe) = crate::display_probe::probe_from_buffers(
-                    &v, &t, &c, &face_ids, &eid, offset,
-                ) {
+                if let Ok(probe) =
+                    crate::display_probe::probe_from_buffers(&v, &t, &c, &face_ids, &eid, offset)
+                {
                     out.push(NamedFaceAnchor {
                         names,
                         point: probe.point.to_array(),

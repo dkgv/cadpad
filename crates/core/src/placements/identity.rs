@@ -283,9 +283,17 @@ pub struct EdgeIdentity {
 /// Result of re-identifying a stored [`EdgeIdentity`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReidentifiedEdge {
-    Unique { face_a: usize, face_b: usize },
-    Missing { reason: String },
-    Ambiguous { candidates: Vec<(usize, usize)>, reason: String },
+    Unique {
+        face_a: usize,
+        face_b: usize,
+    },
+    Missing {
+        reason: String,
+    },
+    Ambiguous {
+        candidates: Vec<(usize, usize)>,
+        reason: String,
+    },
 }
 
 /// Persistent identity of a geometric axis: derived either from a host face
@@ -1565,13 +1573,8 @@ impl Search<'_> {
     }
 
     fn triples_ok(&self, a: usize, ca: usize) -> bool {
-        let get = |idx: usize| -> Option<usize> {
-            if idx == a {
-                Some(ca)
-            } else {
-                self.assign[idx]
-            }
-        };
+        let get =
+            |idx: usize| -> Option<usize> { if idx == a { Some(ca) } else { self.assign[idx] } };
         for &(i, j, k, kind, want) in &self.triples_by_face[a] {
             let (Some(ci), Some(cj), Some(ck)) = (get(i), get(j), get(k)) else {
                 continue;
@@ -2013,8 +2016,9 @@ pub fn reidentify_edge(stored: &EdgeIdentity, current: &PartGeometry) -> Reident
                     }
                 }
                 Some(_) => ReidentifiedEdge::Missing {
-                    reason: "the two faces still exist, but the edge between them changed convexity"
-                        .into(),
+                    reason:
+                        "the two faces still exist, but the edge between them changed convexity"
+                            .into(),
                 },
                 None => ReidentifiedEdge::Missing {
                     reason: "the two faces no longer meet at an edge".into(),
@@ -2031,9 +2035,7 @@ pub fn reidentify_edge(stored: &EdgeIdentity, current: &PartGeometry) -> Reident
                 candidates: ca,
                 reason: ra,
             },
-            Reidentified::Ambiguous {
-                candidates: cb, ..
-            },
+            Reidentified::Ambiguous { candidates: cb, .. },
         ) => {
             let part = Part::new(current);
             let mut pairs = Vec::new();
@@ -2060,8 +2062,20 @@ pub fn reidentify_edge(stored: &EdgeIdentity, current: &PartGeometry) -> Reident
                 }
             }
         }
-        (Reidentified::Unique { index: a }, Reidentified::Ambiguous { candidates: cb, reason })
-        | (Reidentified::Ambiguous { candidates: cb, reason }, Reidentified::Unique { index: a }) => {
+        (
+            Reidentified::Unique { index: a },
+            Reidentified::Ambiguous {
+                candidates: cb,
+                reason,
+            },
+        )
+        | (
+            Reidentified::Ambiguous {
+                candidates: cb,
+                reason,
+            },
+            Reidentified::Unique { index: a },
+        ) => {
             let part = Part::new(current);
             let pairs: Vec<(usize, usize)> = cb
                 .iter()
@@ -2831,7 +2845,10 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
-        assert!(unique_count >= 5, "expected most single walls unique with 2-ring, got {unique_count}");
+        assert!(
+            unique_count >= 5,
+            "expected most single walls unique with 2-ring, got {unique_count}"
+        );
     }
 
     #[test]

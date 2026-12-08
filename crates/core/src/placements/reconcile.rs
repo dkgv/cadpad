@@ -354,13 +354,9 @@ impl<'a> Engine<'a> {
                 })?;
             let moving_keys: Vec<&FeatureKey> = partner.mates.iter().map(|m| &m.moving).collect();
             let fixed_keys: Vec<&FeatureKey> = partner.mates.iter().map(|m| &m.fixed).collect();
-            let moving_opts = resolve_keys(
-                &moving_keys,
-                &moving,
-                &record.part.fingerprint,
-                fingerprint,
-            )
-            .map_err(|e| format!("in the part: {e}"))?;
+            let moving_opts =
+                resolve_keys(&moving_keys, &moving, &record.part.fingerprint, fingerprint)
+                    .map_err(|e| format!("in the part: {e}"))?;
             let fixed_opts = resolve_keys(
                 &fixed_keys,
                 &geometry,
@@ -639,10 +635,7 @@ fn resolve_keys(
         && !keys.is_empty()
         && keys.iter().all(|k| k.identity.is_some())
     {
-        let identities: Vec<_> = keys
-            .iter()
-            .filter_map(|k| k.identity.clone())
-            .collect();
+        let identities: Vec<_> = keys.iter().filter_map(|k| k.identity.clone()).collect();
         let results = super::identity::reidentify(&identities, geometry);
         let mut out = Vec::with_capacity(keys.len());
         for r in results {

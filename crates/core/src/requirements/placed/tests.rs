@@ -1419,8 +1419,16 @@ fn an_existing_placement_away_from_the_picked_face_is_not_used_in_its_place() {
         .iter()
         .find(|d| d.code == DiagnosticCode::ENeedsPlacement)
         .unwrap_or_else(|| panic!("E_NEEDS_PLACEMENT for {far}: {:#?}", c.diagnostics));
-    assert!(d.message.contains("does not touch that face"), "{}", d.message);
-    assert!(d.message.contains(&nut), "it names the nut to place again: {}", d.message);
+    assert!(
+        d.message.contains("does not touch that face"),
+        "{}",
+        d.message
+    );
+    assert!(
+        d.message.contains(&nut),
+        "it names the nut to place again: {}",
+        d.message
+    );
     assert!(c.plan.is_none());
 }
 
@@ -1434,7 +1442,8 @@ fn faces_picked_but_not_identified_block_the_claim_instead_of_being_dropped() {
     let snap = snapshot(dir.path(), &["screw.stl", "nut.stl", "washer.stl"]);
     let mut req = nut_vs_screw("no_overlap", json!({}));
     // A face chip on the screw with no engine id: the lookup failed.
-    req.text.push_str(" @[screw.stl](face:A@screw.stl#$file/screw.stl)");
+    req.text
+        .push_str(" @[screw.stl](face:A@screw.stl#$file/screw.stl)");
     let n = req.text.chars().count();
     req.claims[0].span = Some([0, n]);
     let c = compiled(&req, &snap);
@@ -1446,7 +1455,11 @@ fn faces_picked_but_not_identified_block_the_claim_instead_of_being_dropped() {
     assert!(d.message.contains("A (on screw.stl)"), "{}", d.message);
     assert!(c.plan.is_none());
     // Coverage does not count the face chip as a mention of the screw.
-    assert!(codes(&c).contains(&DiagnosticCode::ECoverMention), "{:#?}", c.diagnostics);
+    assert!(
+        codes(&c).contains(&DiagnosticCode::ECoverMention),
+        "{:#?}",
+        c.diagnostics
+    );
 }
 
 // ---------------------------------------------------------------- face identity
@@ -1501,7 +1514,10 @@ fn compiling_captures_the_identity_of_a_kept_face_and_saves_it() {
     let saved = &json["claims"][0]["placement_faces"][0];
     assert!(saved["identity"].is_object(), "{saved}");
     assert!(saved.get("resolved").is_none(), "{saved}");
-    assert_eq!(stored(&c).claims[0].placement_faces[0].identity, kept.identity);
+    assert_eq!(
+        stored(&c).claims[0].placement_faces[0].identity,
+        kept.identity
+    );
 }
 
 #[test]
@@ -1512,7 +1528,11 @@ fn a_face_id_that_is_not_in_the_geometry_cannot_be_kept() {
     let c = compiled(&req, &snap);
     let errors = face_errors(&c);
     assert_eq!(errors.len(), 1, "{:#?}", c.diagnostics);
-    assert!(errors[0].message.contains("plane_9999"), "{}", errors[0].message);
+    assert!(
+        errors[0].message.contains("plane_9999"),
+        "{}",
+        errors[0].message
+    );
     assert!(c.plan.is_none());
 }
 
@@ -1528,7 +1548,10 @@ fn recompiling_unchanged_geometry_keeps_the_face_and_the_hashes() {
     let kept = &again.requirement.claims[0].placement_faces[0];
     assert_eq!(kept.id(), face);
     assert_eq!(first.hashes, again.hashes);
-    assert_eq!(first.requirement.content_hash(), again.requirement.content_hash());
+    assert_eq!(
+        first.requirement.content_hash(),
+        again.requirement.content_hash()
+    );
 }
 
 #[test]
@@ -1546,7 +1569,11 @@ fn a_removed_face_fails_the_requirement_naming_the_face() {
     let errors = face_errors(&c);
     assert_eq!(errors.len(), 1, "{:#?}", c.diagnostics);
     assert!(errors[0].message.contains(&face), "{}", errors[0].message);
-    assert!(errors[0].message.contains("screw.stl"), "{}", errors[0].message);
+    assert!(
+        errors[0].message.contains("screw.stl"),
+        "{}",
+        errors[0].message
+    );
     assert!(c.plan.is_none() && c.hashes.is_none());
 }
 
@@ -1560,7 +1587,9 @@ fn a_renumbered_face_is_found_again_and_approval_does_not_move() {
     assert!(!first.has_errors(), "{:#?}", first.diagnostics);
     let before = {
         let world = world_of(dir.path());
-        let id = first.requirement.claims[0].placement_faces[0].id().to_string();
+        let id = first.requirement.claims[0].placement_faces[0]
+            .id()
+            .to_string();
         let faces = super::faces::model_faces(&world, &model("screw.stl")).unwrap();
         faces.faces.into_iter().find(|f| f.face == id).unwrap()
     };
@@ -1576,8 +1605,14 @@ fn a_renumbered_face_is_found_again_and_approval_does_not_move() {
     let kept = &again.requirement.claims[0].placement_faces[0];
     assert!(kept.resolved.is_some(), "{kept:#?}");
     // What is stored (and approved) did not move, whatever the id is now.
-    assert_eq!(kept.face, first.requirement.claims[0].placement_faces[0].face);
-    assert_eq!(kept.identity, first.requirement.claims[0].placement_faces[0].identity);
+    assert_eq!(
+        kept.face,
+        first.requirement.claims[0].placement_faces[0].face
+    );
+    assert_eq!(
+        kept.identity,
+        first.requirement.claims[0].placement_faces[0].identity
+    );
     assert_eq!(
         first.requirement.content_hash(),
         again.requirement.content_hash(),
@@ -1592,7 +1627,10 @@ fn a_renumbered_face_is_found_again_and_approval_does_not_move() {
         .find(|f| f.face == kept.id())
         .expect("a current face");
     assert_eq!(now.kind, before.kind);
-    assert!((now.area_mm2 - before.area_mm2).abs() < 0.5, "{now:?} vs {before:?}");
+    assert!(
+        (now.area_mm2 - before.area_mm2).abs() < 0.5,
+        "{now:?} vs {before:?}"
+    );
 }
 
 #[test]
@@ -1633,7 +1671,10 @@ fn an_approved_requirement_whose_face_was_removed_fails_with_the_reason() {
     );
     let reasons = result["reasons"].to_string();
     assert_eq!(status, "error", "{reasons}");
-    assert!(reasons.contains("E_FACE_UNIDENTIFIED") && reasons.contains(&face), "{status}: {reasons}");
+    assert!(
+        reasons.contains("E_FACE_UNIDENTIFIED") && reasons.contains(&face),
+        "{status}: {reasons}"
+    );
 }
 
 #[test]
@@ -1663,5 +1704,8 @@ fn a_resaved_draft_without_identities_keeps_the_stored_ones() {
     let c = compiled(&carried, &snap);
     assert_eq!(face_errors(&c).len(), 1, "{:#?}", c.diagnostics);
     // A requirement that is not stored yet is only normalized.
-    assert_eq!(carry_face_identities(&req, &Catalog::new()), super::normalize_fits(&req));
+    assert_eq!(
+        carry_face_identities(&req, &Catalog::new()),
+        super::normalize_fits(&req)
+    );
 }

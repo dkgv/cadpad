@@ -68,7 +68,11 @@ pub(crate) fn carry_face_identities(ir: &Requirement, catalog: &Catalog) -> Requ
         .chain(entry.approved.as_ref().map(|a| &a.requirement))
         .collect();
     for claim in &mut out.claims {
-        for face in claim.placement_faces.iter_mut().filter(|f| f.identity.is_none()) {
+        for face in claim
+            .placement_faces
+            .iter_mut()
+            .filter(|f| f.identity.is_none())
+        {
             face.identity = stored
                 .iter()
                 .flat_map(|r| r.claims.iter().filter(|c| c.id == claim.id))
@@ -79,7 +83,8 @@ pub(crate) fn carry_face_identities(ir: &Requirement, catalog: &Catalog) -> Requ
         // Carry single-model FeatureRef identities (faces, edges, axes) too.
         for (arg_name, arg) in &mut claim.args {
             let target = match arg {
-                super::ir::Arg::Feature(f) | super::ir::Arg::Axis(super::ir::AxisRef::Feature(f)) => f,
+                super::ir::Arg::Feature(f)
+                | super::ir::Arg::Axis(super::ir::AxisRef::Feature(f)) => f,
                 _ => continue,
             };
             if target.identity().is_some() {
