@@ -68,7 +68,13 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
     let model_from_image = action("model-from-image", "Model from Image…", None)?;
     let export_step = action("export-step", "STEP…", None)?;
     let export_stl = action("export-stl", "STL…", None)?;
-    let export = Submenu::with_items(app, "Export", true, &[&export_step, &export_stl])?;
+    let export_3mf = action("export-3mf", "3MF…", None)?;
+    let export = Submenu::with_items(
+        app,
+        "Export",
+        true,
+        &[&export_step, &export_stl, &export_3mf],
+    )?;
     let rebuild = action("rebuild", "Rebuild Model", Some("CmdOrCtrl+R"))?;
     let close_tab = action("close-tab", "Close Tab", Some("CmdOrCtrl+W"))?;
     let file = Submenu::with_items(
@@ -269,11 +275,19 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
             &rebuild,
         ],
     )?;
+    // Control, not Command: Command-Tab is the system app switcher. WKWebView
+    // does not deliver Control-Tab to the page, so the menu accelerator is what
+    // makes the shortcut reach the webview's tab logic.
+    let next_tab = action("next-tab", "Next Tab", Some("Ctrl+Tab"))?;
+    let previous_tab = action("previous-tab", "Previous Tab", Some("Ctrl+Shift+Tab"))?;
     let window = Submenu::with_items(
         app,
         "Window",
         true,
         &[
+            &next_tab,
+            &previous_tab,
+            &PredefinedMenuItem::separator(app)?,
             &PredefinedMenuItem::minimize(app, None)?,
             &PredefinedMenuItem::maximize(app, None)?,
             &PredefinedMenuItem::fullscreen(app, None)?,
@@ -351,13 +365,13 @@ pub struct MenuStatus {
 }
 fn enabled(id: &str, status: &MenuStatus) -> bool {
     match id {
-        // Cmd+W must always reach the webview's tab logic; a disabled menu item
-        // would swallow the shortcut whenever the focused pane reports no project.
-        "close-tab" => true,
+        // Tab shortcuts must stay enabled. A disabled menu item swallows the
+        // accelerator, and Control-Tab never reaches the page on its own.
+        "close-tab" | "next-tab" | "previous-tab" => true,
         "split-right" | "split-down" => status.has_project,
         "save" | "save-as" => status.has_project && !status.busy,
         "import" | "model-from-image" | "rebuild" => status.has_project && !status.working,
-        "export-step" | "export-stl" | "fit" | "iso" | "front" | "top" | "right" => {
+        "export-step" | "export-stl" | "export-3mf" | "fit" | "iso" | "front" | "top" | "right" => {
             status.has_parts
         }
         "undo" => status.editing || status.can_undo && !status.working,
@@ -516,7 +530,11 @@ pub fn popup_native_menu(
         ),
         "export" => Menu::with_items(
             &window,
-            &[&state.actions["export-step"], &state.actions["export-stl"]],
+            &[
+                &state.actions["export-step"],
+                &state.actions["export-stl"],
+                &state.actions["export-3mf"],
+            ],
         ),
         _ => return Err("Unknown native menu".into()),
     }
@@ -569,16 +587,26 @@ mod tests {
             "save-as",
             "export-step",
             "export-stl",
+            "export-3mf",
         ] {
             assert!(enabled(id, &status), "{id}");
         }
         for id in ["import", "model-from-image", "rebuild", "undo"] {
             assert!(!enabled(id, &status), "{id}");
         }
+        assert!(enabled("next-tab", &status));
+        assert!(enabled("previous-tab", &status));
         status.busy = true;
         for id in ["new-model", "new-project", "open", "save", "save-as"] {
             assert!(!enabled(id, &status), "{id}");
         }
+    }
+    #[test]
+    fn tab_cycling_shortcuts_stay_enabled_without_a_project() {
+        let status = MenuStatus::default();
+        assert!(enabled("next-tab", &status));
+        assert!(enabled("previous-tab", &status));
+        assert!(enabled("close-tab", &status));
     }
     #[test]
     fn text_undo_is_independent_of_model_undo_and_empty_models_cannot_export() {
@@ -593,7 +621,7 @@ mod tests {
         status.working = false;
         status.can_undo = true;
         assert!(enabled("undo", &status));
-        for id in ["save", "export-step", "export-stl", "fit"] {
+        for id in ["save", "export-step", "export-stl", "export-3mf", "fit"] {
             assert!(!enabled(id, &status), "{id}");
         }
     }

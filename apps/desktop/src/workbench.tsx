@@ -27,6 +27,10 @@ function modelJob(job:unknown):{id:string;state:string}|undefined{
 type Layout={projectWorkspace?:string;canvas:DockNode;left:DockNode;right:DockNode;documents:DocumentTab[];focus:string;leftWidth:number;rightWidth:number;expanded:ToolTab[];locations:Partial<Record<ToolTab,Area>>;sectionWeights:Partial<Record<ToolTab,number>>};
 const key='cadpad.dock-layout.v2';
 const describeError=(error:unknown)=>error&&typeof error==='object'&&'message' in error?String(error.message):String(error);
+function removedFile(error:unknown){
+  const code=error&&typeof error==='object'&&'code' in error?String((error as {code:unknown}).code):'';
+  return code==='NOT_FOUND'||describeError(error)==='No such file or directory (os error 2)';
+}
 const titleCase=(name:string)=>name.replace(/_/g,' ').replace(/^./,letter=>letter.toUpperCase());
 /** Explorer entry names stay stable even when an adapter publishes a generic model root. */
 function modelTabTitle(project:Project|undefined,fallback:string,entry?:{builder:string;entry?:string}){
@@ -134,6 +138,13 @@ export function Workbench(){
   const [known,setKnown]=useState<{workspace_id:string;name:string;running:number;model_parent?:string;project_directory?:string|null}[]>([]);
   const state=useRef(layout);state.current=layout;
   const activePane=useRef<HTMLElement|null>(null);
+  type SwitcherTab={id:string;title:string;dirty:boolean;icon:'cube'|'file'|'chat'};
+  type Switcher={area:'canvas'|'chats';groupId:string;tabs:SwitcherTab[];index:number;origin:string};
+  const [switcher,setSwitcher]=useState<Switcher|null>(null);
+  const switcherRef=useRef<Switcher|null>(null);
+  const ctrlDown=useRef(false);
+  const advanceAt=useRef(0);
+  const advanceOffset=useRef(0);
   const chatTabs=useRef(0);
   const projects=useRef(new Map<string,Project>());
   const menus=useRef(new Map<string,MessageSink<string>>()),views=useRef(new Map<string,MessageSink<any>>());
@@ -400,7 +411,7 @@ export function Workbench(){
         update(layout=>({...layout,documents:layout.documents.map(doc=>doc.id===open.docId?{...doc,workspace:result.project.workspace_id,pending:false,opening:true,dirty:hasUnsavedChanges(result.project)}:doc)}));
         if(open.cancelled)releaseOpen(open);
       }catch(error){
-        if(!open.cancelled&&state.current?.projectWorkspace===project)setFailure(describeError(error));
+        if(!open.cancelled&&state.current?.projectWorkspace===project&&!removedFile(error))setFailure(describeError(error));
         if(!existing)closeDocument(open.docId);
       }finally{
         if(openingModels.current.get(identity)===open){
@@ -470,6 +481,58 @@ export function Workbench(){
       groups(next.canvas).find(pane=>pane.id===owner?.id)?.active??groups(next.canvas).map(pane=>pane.active).find(Boolean)??documents[0]?.id??'';
     return {...next,documents,focus};
   });}
+  function resolveTabStrip(){
+    const current=state.current;if(!current)return null;
+    const pane=activePane.current?.isConnected?activePane.current:null;
+    const dock=pane?.matches('[data-dock-group]')?pane:pane?.closest<HTMLElement>('[data-dock-group]')??null;
+    const area=dock?.closest<HTMLElement>('[data-dock-area]')?.dataset.dockArea;
+    if(area==='chats'&&dock){
+      const buttons=[...dock.querySelectorAll<HTMLElement>(':scope > .dock-tabs [role="tab"]')];
+      if(buttons.length>=2){
+        const selected=buttons.find(button=>button.getAttribute('aria-selected')==='true')?.dataset.tab||buttons[0].dataset.tab||'';
+        return {area:'chats' as const,groupId:dock.dataset.dockGroup||'',selected,tabs:buttons.map(button=>({id:button.dataset.tab||'',title:button.querySelector('span')?.textContent?.trim()||'Chat',dirty:false,icon:'chat' as const}))};
+      }
+    }
+    const focused=area==='canvas'&&dock?.dataset.dockGroup?groups(current.canvas).find(group=>group.id===dock.dataset.dockGroup):undefined;
+    const owner=focused??groups(current.canvas).find(group=>group.tabs.includes(current.focus));
+    if(!owner||owner.tabs.length<2)return null;
+    const selected=(focused?.active&&owner.tabs.includes(focused.active)?focused.active:undefined)??(owner.tabs.includes(current.focus)?current.focus:owner.active??owner.tabs[0]);
+    if(!selected)return null;
+    return {area:'canvas' as const,groupId:owner.id,selected,tabs:owner.tabs.map(id=>{const doc=current.documents.find(item=>item.id===id);return {id,title:doc?.name||'Tab',dirty:!!doc?.dirty,icon:(doc?.kind==='changes'?'file':'cube') as const};})};
+  }
+  function activateTab(area:'canvas'|'chats',groupId:string,id:string){
+    if(area==='chats'){
+      const group=[...document.querySelectorAll<HTMLElement>('[data-dock-area="chats"] [data-dock-group]')].find(node=>node.dataset.dockGroup===groupId);
+      [...group?.querySelectorAll<HTMLElement>('[role="tab"]')||[]].find(button=>button.dataset.tab===id)?.click();
+      return;
+    }
+    focus('canvas',groupId,id);
+  }
+  function showSwitcher(next:Switcher|null){switcherRef.current=next;setSwitcher(next);}
+  function advanceSwitcher(offset:number){
+    const now=performance.now();
+    // The menu accelerator and the keydown can both report one Ctrl+Tab.
+    if(offset===advanceOffset.current&&now-advanceAt.current<16)return;
+    advanceAt.current=now;advanceOffset.current=offset;
+    const open=switcherRef.current;
+    if(open){showSwitcher({...open,index:(open.index+offset+open.tabs.length)%open.tabs.length});return;}
+    const strip=resolveTabStrip();if(!strip)return;
+    const currentIndex=Math.max(0,strip.tabs.findIndex(tab=>tab.id===strip.selected));
+    showSwitcher({area:strip.area,groupId:strip.groupId,tabs:strip.tabs,origin:strip.selected,index:(currentIndex+offset+strip.tabs.length)%strip.tabs.length});
+  }
+  function commitSwitcher(){
+    const open=switcherRef.current;if(!open)return;
+    showSwitcher(null);
+    const tab=open.tabs[open.index];
+    if(tab&&tab.id!==open.origin)activateTab(open.area,open.groupId,tab.id);
+  }
+  function cancelSwitcher(){if(switcherRef.current)showSwitcher(null);}
+  function cycleImmediately(offset:number){
+    const strip=resolveTabStrip();if(!strip)return;
+    const index=Math.max(0,strip.tabs.findIndex(tab=>tab.id===strip.selected));
+    const tab=strip.tabs[(index+offset+strip.tabs.length)%strip.tabs.length];
+    if(tab&&tab.id!==strip.selected)activateTab(strip.area,strip.groupId,tab.id);
+  }
   function closeActiveTab(){
     const current=state.current;if(!current)return;
     const pane=activePane.current?.isConnected?activePane.current:null;
@@ -601,6 +664,7 @@ export function Workbench(){
   function ensureMenu(){
     if(!menuConnected.current){const bridge=menuBridge.current=new Channel<string>();bridge.onmessage=command=>{
       if(command==='close-tab'){closeActiveTab();return;}
+      if(command==='next-tab'||command==='previous-tab'){const offset=command==='previous-tab'?-1:1;if(ctrlDown.current||switcherRef.current)advanceSwitcher(offset);else cycleImmediately(offset);return;}
       if(command==='grid'){toggleGridVisible();return;}
       if(command==='split-right'||command==='split-down'){const current=state.current;const owner=current?groups(current.canvas).find(g=>g.tabs.includes(current.focus)):null;if(owner)split('canvas',owner.id,command==='split-right'?'horizontal':'vertical');return;}
       if(command.startsWith('workspace:')){void openWorkspace(command.slice(10));return;}
@@ -624,9 +688,37 @@ export function Workbench(){
     return viewConnected.current;
   }
   useEffect(()=>{
-    const shortcuts=(event:KeyboardEvent)=>{if(!(event.metaKey||event.ctrlKey)||!state.current)return;if(event.code==='Backslash'||event.key==='\\'||event.key==='|'){event.preventDefault();const owner=groups(state.current.canvas).find(g=>g.tabs.includes(state.current!.focus));if(owner)split('canvas',owner.id,event.shiftKey?'vertical':'horizontal');}else if(event.ctrlKey&&event.key==='Tab'||event.metaKey&&event.shiftKey&&['BracketLeft','BracketRight'].includes(event.code)){event.preventDefault();const owner=groups(state.current.canvas).find(g=>g.tabs.includes(state.current!.focus));if(owner){const offset=event.key==='Tab'?(event.shiftKey?-1:1):event.code==='BracketLeft'?-1:1;focus('canvas',owner.id,owner.tabs[(owner.tabs.indexOf(state.current.focus)+offset+owner.tabs.length)%owner.tabs.length]);}}else if(event.key.toLowerCase()==='w'){event.preventDefault();closeActiveTab();}};
-    window.addEventListener('keydown',shortcuts);return()=>window.removeEventListener('keydown',shortcuts);
+    const shortcuts=(event:KeyboardEvent)=>{
+      if(!state.current)return;
+      if(event.key==='Control'||event.code==='ControlLeft'||event.code==='ControlRight'){ctrlDown.current=true;return;}
+      if(switcherRef.current&&event.key==='Escape'){event.preventDefault();event.stopPropagation();cancelSwitcher();return;}
+      const tab=event.ctrlKey&&!event.metaKey&&!event.altKey&&(event.key==='Tab'||event.code==='Tab');
+      const bracket=event.metaKey&&event.shiftKey&&!event.ctrlKey&&!event.altKey&&(event.code==='BracketLeft'||event.code==='BracketRight');
+      if(tab||bracket){
+        event.preventDefault();event.stopPropagation();
+        if(tab){ctrlDown.current=true;advanceSwitcher(event.shiftKey?-1:1);}
+        else{cancelSwitcher();cycleImmediately(event.code==='BracketLeft'?-1:1);}
+        return;
+      }
+      if(switcherRef.current&&!['Shift','Alt','Meta','Control'].includes(event.key)){if(event.ctrlKey||event.metaKey||event.altKey)cancelSwitcher();else commitSwitcher();}
+      if(!(event.metaKey||event.ctrlKey))return;
+      if(event.code==='Backslash'||event.key==='\\'||event.key==='|'){event.preventDefault();const owner=groups(state.current.canvas).find(g=>g.tabs.includes(state.current!.focus));if(owner)split('canvas',owner.id,event.shiftKey?'vertical':'horizontal');}
+      else if(event.key.toLowerCase()==='w'){event.preventDefault();closeActiveTab();}
+    };
+    const release=(event:KeyboardEvent)=>{
+      if(event.key!=='Control'&&event.code!=='ControlLeft'&&event.code!=='ControlRight')return;
+      ctrlDown.current=false;
+      commitSwitcher();
+    };
+    // Capture: Control-Tab must win over a composer that treats Tab as "accept".
+    const pointer=(event:PointerEvent)=>{if(!switcherRef.current||event.ctrlKey)return;ctrlDown.current=false;commitSwitcher();};
+    window.addEventListener('keydown',shortcuts,true);
+    window.addEventListener('keyup',release,true);
+    window.addEventListener('blur',commitSwitcher);
+    window.addEventListener('pointerdown',pointer,true);
+    return()=>{window.removeEventListener('keydown',shortcuts,true);window.removeEventListener('keyup',release,true);window.removeEventListener('blur',commitSwitcher);window.removeEventListener('pointerdown',pointer,true);};
   },[]);
+  useLayoutEffect(()=>{document.getElementById('tab-switcher-active')?.scrollIntoView({block:'nearest'});},[switcher?.index,switcher?.groupId]);
   useEffect(()=>()=>{
     if(menuBridge.current)menuBridge.current.onmessage=()=>{};
     const view=viewBridge.current;
@@ -701,6 +793,11 @@ export function Workbench(){
         <section className="workspace" aria-label="Project canvas"><div className="empty"><h1>No model open</h1><p>Choose a model in Explorer to open it here.</p></div></section>)}{!layout.documents.length&&<div className="dock-welcome"><div className="dock-welcome-card"><h1>Cadpad</h1><p>Create a project, open a project folder, or continue a recent project.</p><div className="dock-welcome-actions"><button onClick={()=>void action('new-project')}><Icon name="plus" size={15}/>New project…</button><button className="primary-button" onClick={()=>void action('open')}><Icon name="folder" size={15}/>Open project…</button></div>{!!known.length&&<div className="dock-welcome-recent"><div className="dock-welcome-recent-heading"><h2>Recent</h2><button type="button" className="subtle-button" onClick={()=>void clearRecent()}>Clear all</button></div><ul>{known.filter(ws=>!ws.model_parent).slice(0,8).map(ws=><li key={ws.workspace_id}><button type="button" className="dock-welcome-open" onClick={()=>void openWorkspace(ws.workspace_id)}><Icon name="cube" size={16}/><span className="dock-welcome-project"><span>{ws.name||'Untitled'}</span>{ws.project_directory&&<span className="dock-welcome-path" title={ws.project_directory}>{ws.project_directory}</span>}</span>{!!ws.running&&<small>Working</small>}</button><button type="button" className="icon-button" aria-label={`Remove ${ws.name||'Untitled'} from recent`} onClick={()=>void forgetRecent(ws.workspace_id)}><Icon name="close" size={14}/></button></li>)}</ul></div>}</div></div>}</div>
       {!!layout.documents.length&&groups(layout.right).some(g=>g.tabs.length)&&<><WidthDivider side="right" value={layout.rightWidth} onChange={width=>update(current=>({...current,rightWidth:width}))}/><div className="docked-sidebar right" style={{width:layout.rightWidth}}>{area('right')}</div></>}
     </div>
+    {switcher&&<div className="tab-switcher" role="listbox" aria-label="Open tabs" aria-activedescendant="tab-switcher-active">
+      {switcher.tabs.map((tab,index)=><div key={tab.id} id={index===switcher.index?'tab-switcher-active':undefined} role="option" aria-selected={index===switcher.index} className={index===switcher.index?'active':''}><Icon name={tab.icon} size={14}/><span>{tab.title}</span>{tab.dirty&&<i className="tab-dirty" aria-label="Unsaved changes"/>}</div>)}
+      <p>Release to switch</p>
+      <span className="visually-hidden" role="status">{switcher.tabs[switcher.index]?.title}</span>
+    </div>}
     <StatusBar barRef={setStatus}/>
     {layout.documents.filter(doc=>doc.opening).map(doc=>{
       const preview=previews.current.get(doc.id);

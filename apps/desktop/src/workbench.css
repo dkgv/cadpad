@@ -37,6 +37,13 @@
 @media(prefers-reduced-motion:reduce){.dock-tab .tab-spinner{animation:none}}
 .dock-tab .tab-close{align-self:center;width:20px;min-width:20px;height:20px;min-height:20px;margin:0 5px 0 0;padding:4px;border-radius:4px;opacity:0}
 .dock-tab:hover .tab-close,.dock-tab:focus-within .tab-close,.dock-tab.active .tab-close{opacity:1}
+.tab-switcher{position:fixed;z-index:90;left:50%;top:16%;transform:translateX(-50%);width:min(320px,calc(100vw - 48px));max-height:min(420px,62vh);overflow:auto;padding:6px;border:1px solid var(--border);border-radius:12px;background:var(--surface);color:var(--text);box-shadow:0 18px 50px #17243b40;pointer-events:none}
+.tab-switcher [role=option]{display:flex;align-items:center;gap:8px;min-height:32px;padding:6px 10px;border-radius:7px;font-size:13px;color:var(--text)}
+.tab-switcher [role=option] svg{width:14px;height:14px;flex:none;color:var(--muted)}
+.tab-switcher [role=option].active{background:var(--selected);color:var(--selected-text)}
+.tab-switcher [role=option].active svg{color:var(--selected-text)}
+.tab-switcher [role=option] span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tab-switcher>p{margin:4px 10px 2px;font-size:11px;color:var(--muted)}
 .tab-menu{position:fixed;z-index:80;min-width:168px;display:flex;flex-direction:column;gap:1px;padding:4px;border:1px solid var(--border);border-radius:8px;background:var(--surface);box-shadow:0 8px 24px #17243b2e}
 .tab-menu button{justify-content:space-between;gap:16px;border:0;background:transparent;border-radius:5px;min-height:28px;padding:5px 10px;font-size:12px;font-weight:500;color:var(--text)}
 .tab-menu-shortcut{color:var(--muted);font-size:11px;font-weight:450}
