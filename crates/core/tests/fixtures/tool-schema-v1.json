@@ -7463,6 +7463,162 @@
       }
     },
     {
+      "description": "Move or rename one regular file on disk within an explicit saved project (macOS). Use project-relative source and destination paths. The destination directory must exist. Absolute paths, traversal, links, Cadpad metadata and overwrites are refused. The move takes effect immediately on disk; imports, file references and the committed revision are unchanged.",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "destination": {
+            "description": "New file path relative to the same folder, including its filename.",
+            "type": "string"
+          },
+          "source": {
+            "description": "Existing file's path relative to the project folder.",
+            "type": "string"
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "source",
+          "destination"
+        ],
+        "title": "MoveFile",
+        "type": "object"
+      },
+      "name": "move_file",
+      "output_schema": {
+        "$defs": {
+          "MoveFile": {
+            "additionalProperties": false,
+            "properties": {
+              "destination": {
+                "description": "New file path relative to the same folder, including its filename.",
+                "type": "string"
+              },
+              "source": {
+                "description": "Existing file's path relative to the project folder.",
+                "type": "string"
+              },
+              "workspace_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "workspace_id",
+              "source",
+              "destination"
+            ],
+            "type": "object"
+          },
+          "ToolFailure": {
+            "description": "Machine-readable execution failure. Non-domain errors omit details.",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "details": true,
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/MoveFile"
+          },
+          {
+            "$ref": "#/$defs/ToolFailure"
+          }
+        ],
+        "description": "MCP keeps isError outside structuredContent; both structured variants must\nsatisfy outputSchema. Native dispatch still returns Result, without wrapping.",
+        "title": "StructuredResult",
+        "type": "object"
+      }
+    },
+    {
+      "description": "Create one empty directory on disk within an explicit saved project (macOS). Use a project-relative path with an existing parent directory. Rejects absolute paths, traversal, symbolic links, Cadpad metadata and existing destinations.",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "Path of the new directory, relative to the project folder.",
+            "type": "string"
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "path"
+        ],
+        "title": "CreateDirectory",
+        "type": "object"
+      },
+      "name": "create_directory",
+      "output_schema": {
+        "$defs": {
+          "CreateDirectory": {
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "description": "Path of the new directory, relative to the project folder.",
+                "type": "string"
+              },
+              "workspace_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "workspace_id",
+              "path"
+            ],
+            "type": "object"
+          },
+          "ToolFailure": {
+            "description": "Machine-readable execution failure. Non-domain errors omit details.",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "details": true,
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/CreateDirectory"
+          },
+          {
+            "$ref": "#/$defs/ToolFailure"
+          }
+        ],
+        "description": "MCP keeps isError outside structuredContent; both structured variants must\nsatisfy outputSchema. Native dispatch still returns Result, without wrapping.",
+        "title": "StructuredResult",
+        "type": "object"
+      }
+    },
+    {
       "description": "Build an immutable draft snapshot in a separate worker and wait up to wait_ms (default 30000, max 30000; pass 0 to return immediately) for completion. Only valid success on an unchanged base commits. Succeeded builds omit raw worker logs by default (pass include_logs=true to fetch them). If still queued or running when wait_ms elapses, follow up with get_job or cancel_job. The job's diagnostics.auto_edit records whether the edit was naming/metadata only or changed geometry.",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -51440,6 +51596,204 @@
         "anyOf": [
           {
             "$ref": "#/$defs/ExportReply"
+          },
+          {
+            "$ref": "#/$defs/ToolFailure"
+          }
+        ],
+        "description": "MCP keeps isError outside structuredContent; both structured variants must\nsatisfy outputSchema. Native dispatch still returns Result, without wrapping.",
+        "title": "StructuredResult",
+        "type": "object"
+      }
+    },
+    {
+      "description": "Save 1 to 64 binary STL files from the current committed model directly into its saved project folder (macOS). Supply outputs with .stl paths relative to the project root or to the optional project-relative directory, and optional instance_id values from get_project. Omit instance_id for the entire posed assembly. Individual parts export in part-local coordinates, without the published position or mechanism pose. For mechanisms pass the current pose_version from get_motion. Destination directories must exist; use create_directory if needed. Existing files are preserved. Geometry is generated before saving, and filesystem failures are reported per file. Use export for a downloadable artifact.",
+      "input_schema": {
+        "$defs": {
+          "StlOutput": {
+            "additionalProperties": false,
+            "properties": {
+              "instance_id": {
+                "description": "Published instance_id from get_project. Omit for the entire posed assembly.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "path": {
+                "description": "Relative output path ending in .stl. Results report the full project-relative path.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "directory": {
+            "description": "Optional common destination directory, relative to the project folder.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outputs": {
+            "description": "Paths are relative to directory when supplied, otherwise to the project root.\nEach destination parent must already exist.",
+            "items": {
+              "$ref": "#/$defs/StlOutput"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          },
+          "pose_version": {
+            "description": "Required for mechanisms. Use the current pose_version from get_motion.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "revision": {
+            "description": "Current committed revision to export.",
+            "type": "string"
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "revision",
+          "outputs"
+        ],
+        "title": "ExportStl",
+        "type": "object"
+      },
+      "name": "export_stl",
+      "output_schema": {
+        "$defs": {
+          "ExportStlReply": {
+            "properties": {
+              "files": {
+                "items": {
+                  "$ref": "#/$defs/StlFile"
+                },
+                "type": "array"
+              },
+              "pose_version": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "revision": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "revision",
+              "pose_version",
+              "files"
+            ],
+            "type": "object"
+          },
+          "StlFile": {
+            "properties": {
+              "instance_id": {
+                "description": "Published instance_id from get_project. Omit for the entire posed assembly.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "path": {
+                "description": "Relative output path ending in .stl. Results report the full project-relative path.",
+                "type": "string"
+              },
+              "result": {
+                "$ref": "#/$defs/StlFileResult"
+              }
+            },
+            "required": [
+              "path",
+              "instance_id",
+              "result"
+            ],
+            "type": "object"
+          },
+          "StlFileResult": {
+            "oneOf": [
+              {
+                "properties": {
+                  "bytes": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "sha256": {
+                    "type": "string"
+                  },
+                  "status": {
+                    "const": "saved",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "status",
+                  "bytes",
+                  "sha256"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "code": {
+                    "type": "string"
+                  },
+                  "message": {
+                    "type": "string"
+                  },
+                  "status": {
+                    "const": "failed",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "status",
+                  "code",
+                  "message"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "ToolFailure": {
+            "description": "Machine-readable execution failure. Non-domain errors omit details.",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "details": true,
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ExportStlReply"
           },
           {
             "$ref": "#/$defs/ToolFailure"

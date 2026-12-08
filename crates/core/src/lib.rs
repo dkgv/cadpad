@@ -29,6 +29,7 @@ pub mod portable;
 mod portable_recordings;
 pub mod printability;
 pub mod project_entry;
+mod project_files;
 pub mod project_result;
 pub mod projects;
 pub mod recovery;

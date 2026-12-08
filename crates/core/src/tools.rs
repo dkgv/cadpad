@@ -517,6 +517,14 @@ fn build_definitions() -> Vec<ToolSpec> {
             "update_source",
             "Stage full file replacements in a candidate draft. Does not execute or alter the committed scene. Relative Python paths only; no implicit deletion.",
         ),
+        spec::<crate::project_files::MoveFile>(
+            "move_file",
+            "Move or rename one regular file on disk within an explicit saved project (macOS). Use project-relative source and destination paths. The destination directory must exist. Absolute paths, traversal, links, Cadpad metadata and overwrites are refused. The move takes effect immediately on disk; imports, file references and the committed revision are unchanged.",
+        ),
+        spec::<crate::project_files::CreateDirectory>(
+            "create_directory",
+            "Create one empty directory on disk within an explicit saved project (macOS). Use a project-relative path with an existing parent directory. Rejects absolute paths, traversal, symbolic links, Cadpad metadata and existing destinations.",
+        ),
         spec::<Build>(
             "build",
             "Build an immutable draft snapshot in a separate worker and wait up to wait_ms (default 30000, max 30000; pass 0 to return immediately) for completion. Only valid success on an unchanged base commits. Succeeded builds omit raw worker logs by default (pass include_logs=true to fetch them). If still queued or running when wait_ms elapses, follow up with get_job or cancel_job. The job's diagnostics.auto_edit records whether the edit was naming/metadata only or changed geometry.",
@@ -641,6 +649,10 @@ fn build_definitions() -> Vec<ToolSpec> {
             "export",
             "Export the committed model to STEP or STL at the authoritative motion pose; return an opaque artifact handle. Moving mechanisms require the current pose_version from get_motion. STL uses binary float32 millimetre coordinates and private fresh tessellation with absolute linear deflection setting 0.025 mm and angular setting 0.1 rad. Nonzero facets that collapse/reverse under float32 or triangulation vertices rounded by more than 0.025 mm reject the export without publication; use STEP or explicitly reposition the design. Degenerate kernel seams are removed and normals match exported vertices. These are meshing settings, not a certified universal surface-error bound; exact CAD geometry is unchanged. STEP retains exact CAD surfaces.",
         ),
+        spec::<crate::project_files::ExportStl>(
+            "export_stl",
+            "Save 1 to 64 binary STL files from the current committed model directly into its saved project folder (macOS). Supply outputs with .stl paths relative to the project root or to the optional project-relative directory, and optional instance_id values from get_project. Omit instance_id for the entire posed assembly. Individual parts export in part-local coordinates, without the published position or mechanism pose. For mechanisms pass the current pose_version from get_motion. Destination directories must exist; use create_directory if needed. Existing files are preserved. Geometry is generated before saving, and filesystem failures are reported per file. Use export for a downloadable artifact.",
+        ),
         spec::<Undo>(
             "undo",
             "Build a previous successful input state as a new revision, preserving history and current geometry on failure.",
@@ -689,6 +701,8 @@ fn build_definitions() -> Vec<ToolSpec> {
             "find_symbol" => Some(result_schema::<SymbolReply>()),
             "search_source" => Some(result_schema::<SourceMatches>()),
             "update_source" => Some(result_schema::<SourceUpdate>()),
+            "move_file" => Some(result_schema::<crate::project_files::MoveFile>()),
+            "create_directory" => Some(result_schema::<crate::project_files::CreateDirectory>()),
             "set_dimensions" => Some(result_schema::<crate::views::DimensionsReply>()),
             "redraw_canvas" => Some(result_schema::<crate::views::RedrawReply>()),
             "view_attachments" => Some(result_schema::<crate::attachments::AttachmentsReply>()),
@@ -705,6 +719,7 @@ fn build_definitions() -> Vec<ToolSpec> {
             "capture_views" => Some(result_schema::<crate::views::CaptureToolReply>()),
             "compare_views" => Some(result_schema::<crate::views::ViewsReply>()),
             "export" => Some(result_schema::<crate::artifacts::ExportReply>()),
+            "export_stl" => Some(result_schema::<crate::project_files::ExportStlReply>()),
             "get_project" => Some(result_schema::<crate::project_result::Reply>()),
             _ => None,
         };
@@ -1225,6 +1240,14 @@ impl Core {
                     actor: draft.actor,
                 }))
             }
+            "move_file" => Ok(json!(
+                self.move_project_file(parse(arguments)?, &context.actor)
+                    .await?
+            )),
+            "create_directory" => Ok(json!(
+                self.create_project_directory(parse(arguments)?, &context.actor)
+                    .await?
+            )),
             "build" => {
                 let args: Build = parse(arguments)?;
                 let wait_ms = args.wait_ms.unwrap_or(DEFAULT_JOB_WAIT_MS);
@@ -1536,6 +1559,10 @@ impl Core {
                 let reply: crate::artifacts::ExportReply = serde_json::from_value(result)?;
                 Ok(json!(reply))
             }
+            "export_stl" => Ok(json!(
+                self.export_stl_files(parse(arguments)?, &context.actor)
+                    .await?
+            )),
             "undo" => {
                 let args: Undo = parse(arguments)?;
                 Ok(json!(
@@ -1586,7 +1613,9 @@ fn project_job_diagnostics(job: &mut crate::Job, include_logs: Option<bool>) {
             job.diagnostics = Value::Null;
         }
     } else if include_logs == Some(false)
-        && let Some(details) = diagnostics.get_mut("details").and_then(Value::as_object_mut)
+        && let Some(details) = diagnostics
+            .get_mut("details")
+            .and_then(Value::as_object_mut)
     {
         let removed = details.remove("logs");
         match removed.as_ref().and_then(Value::as_str) {

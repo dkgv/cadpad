@@ -1310,9 +1310,16 @@ class Model:
         format = args.get("format", "STEP").upper()
         if format not in ("STEP", "STL"):
             raise DomainError("UNSUPPORTED_OPERATION", f"Cannot export {format}")
-        poses = args.get("poses", {})
-        shapes = [part.shape.moved(self.location(poses.get(name, dict(position=part.position))))
-                  for name, part in self.parts.items()]
+        instance_id = args.get("instance_id")
+        if instance_id is None:
+            poses = args.get("poses", {})
+            shapes = [part.shape.moved(self.location(poses.get(name, dict(position=part.position))))
+                      for name, part in self.parts.items()]
+        else:
+            part = self.parts.get(instance_id)
+            if part is None:
+                raise DomainError("INVALID_REQUEST", f"Unknown part instance: {instance_id}")
+            shapes = [part.shape]
         compound = cq.Compound.makeCompound(shapes)
         handle = uuid.uuid4().hex + "." + format.lower()
         path = self.cache / handle

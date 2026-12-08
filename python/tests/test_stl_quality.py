@@ -36,6 +36,27 @@ def triangles(data):
         yield values[:3], (values[3:6], values[6:9], values[9:12])
 
 
+def test_export_one_instance_uses_part_local_coordinates(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "model.py").write_text(
+        "import cadquery as cq\n"
+        "show(cq.Workplane().box(2, 4, 6), name='bolt', position=(20, 0, 0))\n"
+        "show(cq.Workplane().box(4, 4, 2), name='nut', position=(50, 0, 0))\n"
+    )
+    model = Model(tmp_path / "cache")
+    model.build({"source_root": str(source)}, "stl-reference")
+    args = {"format": "STL", "poses": {"bolt": {"position": [30, 0, 0]}}}
+    part = model.export({**args, "instance_id": "bolt"})
+    assembly = model.export(args)
+    part_facets = list(triangles((model.cache / part["handle"]).read_bytes()))
+    assembly_facets = list(triangles((model.cache / assembly["handle"]).read_bytes()))
+    assert len(part_facets) == 12
+    assert len(assembly_facets) == 24
+    assert {point[0] for _, vertices in part_facets for point in vertices} == {-1, 1}
+    assert {point[0] for _, vertices in assembly_facets for point in vertices} == {29, 31, 48, 52}
+
+
 @pytest.mark.parametrize("kind,radius,minor", [
     ("sphere", 0.5, 0), ("sphere", 20, 0), ("sphere", 200, 0), ("torus", 20, 3), ("hollow", 20, 15),
 ])

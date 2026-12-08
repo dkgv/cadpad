@@ -744,6 +744,11 @@ impl Core {
     ) -> Result<Value> {
         check_cancel(&cancel)?;
         if method == "export" {
+            if !args["instance_id"].is_null()
+                && args["instance_id"] != model["parts"][0]["instance_id"]
+            {
+                return Err(Error::domain("INVALID_REQUEST", "Unknown part instance"));
+            }
             let format = args["format"]
                 .as_str()
                 .unwrap_or("STEP")

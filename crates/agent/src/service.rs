@@ -1068,11 +1068,7 @@ impl AgentService {
             actor,
             state: TurnState::Running,
             text: String::new(),
-            activity: if settings.backend.is_cli() {
-                format!("Starting {}", settings.backend.label())
-            } else {
-                "Connecting to the model".into()
-            },
+            activity: format!("Waiting for {}", settings.backend.label()),
             error: None,
             tool_calls: 0,
             rounds: 0,
@@ -1906,6 +1902,8 @@ fn activity(tool: &str) -> String {
         "search_source" => "Searching the source",
         "read_source_lines" | "read_source" => "Reading the source",
         "update_source" => "Updating the design",
+        "move_file" => "Moving a project file",
+        "create_directory" => "Creating a project folder",
         "build" => "Building geometry",
         "get_job" => "Waiting for the build",
         "cancel_job" => "Cancelling a build",
@@ -1916,6 +1914,7 @@ fn activity(tool: &str) -> String {
         "check_interference" => "Checking clearances",
         "set_parameter" => "Changing a parameter",
         "export" => "Preparing an export",
+        "export_stl" => "Saving STL files",
         "undo" => "Restoring the model",
         "set_dimensions" => "Showing dimensions",
         "set_annotation" => "Saving a dimension",

@@ -30,6 +30,257 @@ async fn terminal(client: &Client, ws: &str, job: &Value) -> Value {
     .await
     .unwrap()
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn project_file_tools_stay_inside_the_named_project() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    let sibling = temp.path().join("project-sibling");
+    fs::create_dir_all(project.join("parts")).unwrap();
+    fs::create_dir_all(project.join("assets")).unwrap();
+    fs::create_dir(&sibling).unwrap();
+    fs::write(project.join("main.py"), "# project entry").unwrap();
+    fs::write(project.join("original.step"), "original data").unwrap();
+    fs::write(project.join("second.step"), "second file").unwrap();
+    fs::write(project.join("occupied.step"), "keep this").unwrap();
+    fs::write(sibling.join("external.step"), "outside the project").unwrap();
+    fs::write(sibling.join("root-check.step"), "original root check").unwrap();
+    cadpad_core::portable::initialize_folder(&project, "main.py").unwrap();
+    symlink(&sibling, project.join("outside")).unwrap();
+    symlink(sibling.join("external.step"), project.join("link.step")).unwrap();
+    symlink(sibling.join("missing.step"), project.join("dangling.step")).unwrap();
+    symlink("parts", project.join("parts-link")).unwrap();
+    fs::hard_link(sibling.join("external.step"), project.join("hard.step")).unwrap();
+
+    let core = Core::open(temp.path().join("app"), config()).await.unwrap();
+    let opened = core.open_project(project.clone(), "user").await.unwrap();
+    fs::write(project.join("parameters.json"), "metadata marker").unwrap();
+    let ws = &opened.workspace_id;
+    let scratch = core.create_workspace("user").await.unwrap();
+    core.focus_workspace(&scratch).await.unwrap();
+    let app = AppServer::start(core.clone(), temp.path().join("mcp"))
+        .await
+        .unwrap();
+    let (server_transport, client_transport) = tokio::io::duplex(16 * 1024);
+    let bridge =
+        cadpad_mcp::mcp::Bridge::new(app.connection_file().into(), "File tools test".into());
+    let server = tokio::spawn(async move { bridge.serve(server_transport).await.unwrap() });
+    let client = ().serve(client_transport).await.unwrap();
+    let server = server.await.unwrap();
+    let catalog = client.peer().list_tools(None).await.unwrap();
+    let tool = catalog
+        .tools
+        .iter()
+        .find(|tool| tool.name == "move_file")
+        .unwrap();
+    let move_file = async |workspace: &str, source: &str, destination: &str| {
+        client
+            .peer()
+            .call_tool(
+                CallToolRequestParams::new("move_file").with_arguments(
+                    json!({"workspace_id":workspace,"source":source,"destination":destination})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            )
+            .await
+            .unwrap()
+    };
+    let create_directory = async |workspace: &str, path: &str| {
+        client
+            .peer()
+            .call_tool(
+                CallToolRequestParams::new("create_directory").with_arguments(
+                    json!({"workspace_id":workspace,"path":path})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            )
+            .await
+            .unwrap()
+    };
+
+    let outside_directory = sibling.join("escape");
+    for path in [
+        "",
+        "../project-sibling/escape",
+        outside_directory.to_str().unwrap(),
+        "parts/../../project-sibling/escape",
+        "outside/escape",
+        "parts-link/via-link",
+        "dangling.step/escape",
+        ".cadpad/nested",
+        "parameterſ.json",
+        "parts",
+        "occupied.step",
+        "missing/nested",
+    ] {
+        let result = create_directory(ws, path).await;
+        assert_eq!(result.is_error, Some(true), "{path:?}: {result:?}");
+    }
+    assert_eq!(
+        create_directory(&scratch, "unsaved").await.is_error,
+        Some(true)
+    );
+    assert!(!outside_directory.exists());
+    assert!(!project.join("parts/via-link").exists());
+    assert!(!project.join("missing").exists());
+    assert!(!project.join(".cadpad/nested").exists());
+
+    let (first, second) = tokio::join!(
+        create_directory(ws, "parts/new"),
+        create_directory(ws, "parts/new"),
+    );
+    let (success, failure) = if first.is_error == Some(true) {
+        (second, first)
+    } else {
+        (first, second)
+    };
+    assert_ne!(success.is_error, Some(true), "{success:?}");
+    assert_eq!(failure.is_error, Some(true));
+    let created = success.structured_content.unwrap();
+    assert_eq!(created, json!({"workspace_id":ws,"path":"parts/new"}));
+    let create_tool = catalog
+        .tools
+        .iter()
+        .find(|tool| tool.name == "create_directory")
+        .unwrap();
+    let schema = json!(create_tool.output_schema);
+    assert!(
+        jsonschema::validator_for(&schema)
+            .unwrap()
+            .is_valid(&created)
+    );
+    assert_eq!(fs::read_dir(project.join("parts/new")).unwrap().count(), 0);
+    assert!(fs::read_dir(&project).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".cadpad-mkdir-")
+    }));
+
+    let outside = sibling.join("external.step");
+    for (source, destination) in [
+        ("../project-sibling/external.step", "parts/moved.step"),
+        ("original.step", "parts/../../project-sibling/moved.step"),
+        (outside.to_str().unwrap(), "parts/moved.step"),
+        ("original.step", outside.to_str().unwrap()),
+        ("original.step", r"..\project-sibling\moved.step"),
+        ("original.step", "C:/outside.step"),
+        ("original.step", "parts//moved.step"),
+        ("original.step", "parts/bad\0.step"),
+        ("outside/external.step", "parts/moved.step"),
+        ("original.step", "outside/missing.step"),
+        ("link.step", "parts/moved.step"),
+        ("hard.step", "parts/moved.step"),
+        ("original.step", "link.step"),
+        ("original.step", "dangling.step"),
+        ("original.step", "parts-link/moved.step"),
+        ("original.step", "occupied.step"),
+        ("original.step", "missing/moved.step"),
+        ("parts", "other-parts"),
+        (".cadpad/project.json", "parts/moved.step"),
+        ("parameterſ.json", "parts/moved.step"),
+        ("original.step", "PROJECT.JSON"),
+    ] {
+        let result = move_file(ws, source, destination).await;
+        assert_eq!(
+            result.is_error,
+            Some(true),
+            "{source:?} -> {destination:?}: {result:?}"
+        );
+    }
+    assert_eq!(
+        move_file(&scratch, "original.step", "parts/moved.step")
+            .await
+            .is_error,
+        Some(true)
+    );
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "outside the project");
+    assert!(!sibling.join("missing.step").exists());
+    assert_eq!(
+        fs::read_to_string(project.join("occupied.step")).unwrap(),
+        "keep this"
+    );
+    assert_eq!(
+        fs::read_to_string(project.join("parameters.json")).unwrap(),
+        "metadata marker"
+    );
+
+    let (first, second) = tokio::join!(
+        move_file(ws, "original.step", "assets/moved.step"),
+        move_file(ws, "second.step", "assets/moved.step")
+    );
+    let (success, failure) = if first.is_error == Some(true) {
+        (second, first)
+    } else {
+        (first, second)
+    };
+    assert_eq!(failure.is_error, Some(true));
+    assert_ne!(success.is_error, Some(true), "{success:?}");
+    let reply = success.structured_content.unwrap();
+    let schema = json!(tool.output_schema);
+    assert!(jsonschema::validator_for(&schema).unwrap().is_valid(&reply));
+    assert_eq!(reply["workspace_id"], ws.as_str());
+    assert_eq!(reply["destination"], "assets/moved.step");
+    let (moved, moved_contents, untouched, untouched_contents) =
+        if reply["source"] == "original.step" {
+            (
+                "original.step",
+                "original data",
+                "second.step",
+                "second file",
+            )
+        } else {
+            assert_eq!(reply["source"], "second.step");
+            (
+                "second.step",
+                "second file",
+                "original.step",
+                "original data",
+            )
+        };
+    assert_eq!(
+        fs::read_to_string(project.join("assets/moved.step")).unwrap(),
+        moved_contents
+    );
+    assert!(!project.join(moved).exists());
+    assert_eq!(
+        fs::read_to_string(project.join(untouched)).unwrap(),
+        untouched_contents
+    );
+    assert_eq!(
+        core.get_project(ws).await.unwrap()["revision"],
+        opened.base_revision
+    );
+
+    // Swapping the configured root itself for a symlink must also fail.
+    fs::rename(&project, temp.path().join("old-project")).unwrap();
+    symlink(&sibling, &project).unwrap();
+    assert_eq!(create_directory(ws, "escape").await.is_error, Some(true));
+    assert!(!outside_directory.exists());
+    assert_eq!(
+        move_file(ws, "root-check.step", "renamed.step")
+            .await
+            .is_error,
+        Some(true)
+    );
+    assert_eq!(
+        fs::read_to_string(sibling.join("root-check.step")).unwrap(),
+        "original root check"
+    );
+    assert!(!sibling.join("renamed.step").exists());
+    client.cancel().await.unwrap();
+    server.cancel().await.unwrap();
+    app.shutdown().await;
+}
+
 #[tokio::test]
 async fn authenticated_connections_share_real_projects_and_revoke_pending_work() {
     let root = tempfile::tempdir().unwrap();
@@ -636,6 +887,70 @@ async fn real_stdio_mcp_negotiates_schemas_and_returns_actionable_tool_errors() 
     assert!(export_validator.is_valid(&stl));
     assert_eq!(stl["format"], "STL");
     assert!(stl["resource_uri"].as_str().unwrap().ends_with(".stl"));
+    #[cfg(target_os = "macos")]
+    {
+        let directory = root.path().join("stl-project");
+        core.save_project(&ws, revision, Some(directory.clone()))
+            .await
+            .unwrap();
+        std::fs::create_dir(directory.join("parts")).unwrap();
+        std::fs::write(directory.join("parts/existing.stl"), b"keep").unwrap();
+        std::os::unix::fs::symlink(root.path(), directory.join("parts/linked")).unwrap();
+        let saved = sdk(
+            mcp.peer(),
+            "export_stl",
+            json!({"workspace_id":ws,"revision":revision,"directory":"parts","outputs":[
+                {"path":"plate.stl","instance_id":"plate"},
+                {"path":"assembly.stl"},
+                {"path":"existing.stl"},
+                {"path":"linked/escape.stl"}
+            ]}),
+        )
+        .await;
+        let schema = live_tools
+            .tools
+            .iter()
+            .find(|tool| tool.name == "export_stl")
+            .unwrap()
+            .output_schema
+            .as_ref()
+            .unwrap();
+        let schema = serde_json::to_value(schema).unwrap();
+        assert!(
+            jsonschema::validator_for(&schema).unwrap().is_valid(&saved),
+            "{saved}"
+        );
+        assert_eq!(saved["revision"], revision);
+        for (index, path) in ["parts/plate.stl", "parts/assembly.stl"]
+            .into_iter()
+            .enumerate()
+        {
+            let bytes = std::fs::read(directory.join(path)).unwrap();
+            assert_eq!(bytes.len(), 84 + 50 * 12);
+            assert_eq!(saved["files"][index]["path"], path);
+            assert_eq!(saved["files"][index]["result"]["status"], "saved");
+            assert_eq!(saved["files"][index]["result"]["bytes"], bytes.len());
+            assert_eq!(
+                saved["files"][index]["result"]["sha256"],
+                cadpad_core::portable::bytes_hash(&bytes)
+            );
+        }
+        for index in [2, 3] {
+            assert_eq!(saved["files"][index]["result"]["status"], "failed");
+        }
+        assert_eq!(
+            std::fs::read(directory.join("parts/existing.stl")).unwrap(),
+            b"keep"
+        );
+        assert!(!root.path().join("escape.stl").exists());
+        assert!(std::fs::read_dir(&directory).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".cadpad-export-")
+        }));
+    }
     let resource = mcp
         .peer()
         .read_resource(rmcp::model::ReadResourceRequestParams::new(

@@ -52,6 +52,8 @@ Saving changes to a bound project folder is detected automatically. Agents that 
 
 Other agents can connect through **Settings → External agents** using the supplied MCP configuration. This exposes Cadpad's tools to an MCP-compatible client without adding that client's harness to the built-in Assistant.
 
+Use `export_stl` to save binary STL files from a committed revision directly into a saved project. Pass `workspace_id`, `revision`, and an `outputs` list such as `[{"path":"parts/bolt.stl","instance_id":"bolt"},{"path":"assembly.stl"}]`. Use instance IDs from `get_project` to export individual parts in local coordinates. An output without an instance ID exports the posed assembly. Set `directory` to a project-relative folder to use a shared destination for the batch. Supply the current `pose_version` for mechanisms. Parent directories must exist, and each file result reports whether it was saved. Use `export` for downloadable STEP or STL files.
+
 ## Development
 
 The app is Tauri + React, with a Rust core and a Python CadQuery worker.
