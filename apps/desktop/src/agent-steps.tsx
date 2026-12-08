@@ -82,6 +82,79 @@ function inline(text: string, key: string, link?: ModelLinkProps): React.ReactNo
   return out;
 }
 
+/** Split a GFM row on unescaped pipes that sit outside inline code. */
+function splitTableRow(line: string): string[] | null {
+  const trimmed = line.trim();
+  if (!trimmed.includes('|')) return null;
+  let body = trimmed.startsWith('|') ? trimmed.slice(1) : trimmed;
+  if (body.endsWith('|') && !body.endsWith('\\|')) body = body.slice(0, -1);
+  const cells: string[] = [];
+  let current = '', code = false;
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (ch === '`') { code = !code; current += ch; continue; }
+    if (!code && ch === '\\' && body[i + 1] === '|') { current += '|'; i++; continue; }
+    if (!code && ch === '|') { cells.push(current.trim()); current = ''; continue; }
+    current += ch;
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+type ColumnAlign = 'left' | 'center' | 'right';
+type ColumnSpec = { align: ColumnAlign; explicit: boolean };
+
+const TABLE_RULE = /^:?-+:?$/;
+const NUMERIC_CELL = /^-?\d[\d,]*(?:\.\d+)?(?:\s*[A-Za-z%°µ/]+)?$/;
+
+function tableSeparator(line: string): ColumnSpec[] | null {
+  const cells = splitTableRow(line);
+  if (!cells?.length || !line.trim().startsWith('|')) return null;
+  const spec: ColumnSpec[] = [];
+  for (const cell of cells) {
+    if (!TABLE_RULE.test(cell)) return null;
+    const left = cell.startsWith(':'), right = cell.endsWith(':');
+    spec.push({ align: left && right ? 'center' : right ? 'right' : 'left', explicit: left || right });
+  }
+  return spec;
+}
+
+function startsTable(lines: string[], index: number) {
+  const header = lines[index]?.trim().startsWith('|') ? splitTableRow(lines[index]) : null;
+  const spec = tableSeparator(lines[index + 1] ?? '');
+  return !!header && !!spec && header.length >= 2 && header.length === spec.length;
+}
+
+function readTable(lines: string[], index: number) {
+  if (!startsTable(lines, index)) return null;
+  const header = splitTableRow(lines[index])!;
+  const spec = tableSeparator(lines[index + 1])!;
+  const rows: string[][] = [];
+  let next = index + 2;
+  while (next < lines.length && lines[next].trim() && !/^\s*```/.test(lines[next]) && !/^#{1,4}\s/.test(lines[next]) && !startsTable(lines, next)) {
+    const cells = splitTableRow(lines[next]);
+    if (!cells) break;
+    rows.push(cells);
+    next++;
+  }
+  return { header, spec, rows, next };
+}
+
+function MarkdownTable({ header, spec, rows, link, id }: { header: string[]; spec: ColumnSpec[]; rows: string[][]; link?: ModelLinkProps; id: string }) {
+  const width = Math.max(header.length, spec.length, ...rows.map(row => row.length));
+  const cells = (row: string[]) => Array.from({ length: width }, (_, col) => row[col] ?? '');
+  const align: ColumnAlign[] = Array.from({ length: width }, (_, col) => {
+    const column = spec[col];
+    if (column && (column.explicit || column.align !== 'left')) return column.align;
+    const values = rows.map(row => (row[col] ?? '').trim()).filter(Boolean);
+    return values.length > 0 && values.every(value => NUMERIC_CELL.test(value)) ? 'right' : 'left';
+  });
+  return <div className="md-table-wrap"><table className="md-table">
+    <thead><tr>{cells(header).map((cell, col) => <th key={col} scope="col" data-align={align[col]}>{inline(cell, `${id}-h${col}`, link)}</th>)}</tr></thead>
+    {rows.length > 0 && <tbody>{rows.map((row, r) => <tr key={r}>{cells(row).map((cell, col) => <td key={col} data-align={align[col]}>{inline(cell, `${id}-${r}-${col}`, link)}</td>)}</tr>)}</tbody>}
+  </table></div>;
+}
+
 export function Markdown({ text, resolveModel, onOpenModel }: { text: string } & ModelLinkProps) {
   const link = resolveModel && onOpenModel ? { resolveModel, onOpenModel } : undefined;
   const lines = text.replace(/\r\n?/g, '\n').split('\n');
@@ -115,8 +188,14 @@ export function Markdown({ text, resolveModel, onOpenModel }: { text: string } &
       blocks.push(ordered ? <ol key={key++}>{children}</ol> : <ul key={key++}>{children}</ul>);
       continue;
     }
+    const table = readTable(lines, i);
+    if (table) {
+      blocks.push(<MarkdownTable key={key++} header={table.header} spec={table.spec} rows={table.rows} link={link} id={`t${key}`} />);
+      i = table.next;
+      continue;
+    }
     const paragraph: string[] = [];
-    while (i < lines.length && lines[i].trim() && !/^\s*```/.test(lines[i]) && !/^#{1,4}\s/.test(lines[i]) && !/^\s*([-*•]|\d+[.)])\s+/.test(lines[i])) paragraph.push(lines[i++]);
+    while (i < lines.length && lines[i].trim() && !/^\s*```/.test(lines[i]) && !/^#{1,4}\s/.test(lines[i]) && !/^\s*([-*•]|\d+[.)])\s+/.test(lines[i]) && !startsTable(lines, i)) paragraph.push(lines[i++]);
     blocks.push(<p key={key++}>{paragraph.flatMap((part, n) => n ? [<br key={`br${n}`} />, ...inline(part, `p${key}-${n}`, link)] : inline(part, `p${key}-${n}`, link))}</p>);
   }
   return <div className="markdown">{blocks}</div>;
