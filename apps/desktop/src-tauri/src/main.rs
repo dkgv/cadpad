@@ -22,7 +22,7 @@ use agents::{
 };
 use cadpad_core::{Core, error_value, worker::WorkerConfig};
 use files::{
-    check_external, export, forget_workspace, forget_workspaces, import_model, import_step,
+    check_external, export, export_files, forget_workspace, forget_workspaces, import_model, import_step,
     import_stl, new_scratchpad, open_project, reload_project, save_project, switch_project,
     workspaces,
 };
@@ -331,6 +331,7 @@ fn main() {
             annotation,
             inspect,
             export,
+            export_files,
             artifact,
             new_scratchpad,
             open_project,
@@ -358,6 +359,7 @@ fn main() {
             forget_workspaces,
             switch_project,
             files::focus_project,
+            files::reveal_in_finder,
             connect_view,
             complete_view,
             set_selection,

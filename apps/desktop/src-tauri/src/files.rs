@@ -1,5 +1,6 @@
 //! Native file authorization belongs to the desktop transport, not CAD tools.
-use cadpad_core::{Core, error_value, portable};
+use cadpad_core::{Core, artifacts::FrozenExport, error_value, portable, threemf};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::{collections::BTreeMap, path::PathBuf};
@@ -753,6 +754,209 @@ pub async fn import_stl(
     };
     build_import(&core, &workspace, &revision, draft, name, ImportKind::Stl).await
 }
+fn export_format(format: &str) -> Result<&str, Value> {
+    match format {
+        "STEP" | "STL" | "3MF" => Ok(format),
+        _ => Err(dialog_error("Choose STEP, STL, or 3MF")),
+    }
+}
+/// 3MF is the STL mesh in a slicer package. Geometry is still produced as STL.
+fn geometry_format(format: &str) -> &str {
+    if format == "3MF" { "STL" } else { format }
+}
+fn write_frozen(mut frozen: FrozenExport, format: &str, path: PathBuf) -> cadpad_core::Result<()> {
+    if format == "3MF" {
+        let mesh = frozen.read_bytes()?;
+        let package = threemf::package_stl(&mesh)
+            .map_err(|message| cadpad_core::Error::domain("INVALID_GEOMETRY", message))?;
+        frozen.save_bytes(&path, &package)
+    } else {
+        frozen.save_to(&path)
+    }
+}
+/// File name stem safe to join onto a user-chosen directory.
+fn export_stem(name: &str) -> String {
+    let base = Path::new(name)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("model");
+    let (stem, extension) = base.rsplit_once('.').unwrap_or((base, ""));
+    let stem = if matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "step" | "stp" | "stl" | "3mf"
+    ) {
+        stem
+    } else {
+        base
+    };
+    let mut cleaned = String::new();
+    for character in stem.chars() {
+        if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | ' ') {
+            cleaned.push(character);
+        } else if !cleaned.ends_with('-') {
+            cleaned.push('-');
+        }
+        if cleaned.len() >= 80 {
+            break;
+        }
+    }
+    let cleaned = cleaned.trim_matches(|character: char| character == '-' || character == ' ');
+    if cleaned.is_empty() {
+        "model".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+fn unique_export_path(directory: &Path, stem: &str, extension: &str) -> PathBuf {
+    let candidate = directory.join(format!("{stem}.{extension}"));
+    if !candidate.exists() {
+        return candidate;
+    }
+    for index in 2..1000 {
+        let candidate = directory.join(format!("{stem}-{index}.{extension}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    directory.join(format!("{stem}-export.{extension}"))
+}
+async fn folder_path(app: &AppHandle, title: &str) -> Result<Option<PathBuf>, Value> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title(title)
+        .pick_folder(move |path| {
+            let _ = send.send(path);
+        });
+    receive
+        .await
+        .map_err(dialog_error)?
+        .map(|path| path.into_path().map_err(dialog_error))
+        .transpose()
+}
+async fn prepare_export(
+    core: &Core,
+    workspace: &str,
+    revision: &str,
+    format: &str,
+    pose_version: Option<u64>,
+) -> Result<FrozenExport, Value> {
+    let pose_version = match pose_version {
+        Some(version) => version,
+        None => {
+            core.get_motion(workspace, revision)
+                .await
+                .map_err(error_value_owned)?
+                .pose_version
+        }
+    };
+    let exported = core
+        .query(
+            workspace,
+            revision,
+            "export",
+            json!({"format": geometry_format(format), "pose_version": pose_version}),
+        )
+        .await
+        .map_err(error_value_owned)?;
+    let handle = exported["handle"]
+        .as_str()
+        .ok_or_else(|| dialog_error("The geometry worker did not return an export file"))?;
+    core.freeze_export(workspace, revision, handle)
+        .await
+        .map_err(error_value_owned)
+}
+#[derive(Deserialize)]
+pub struct ExportTarget {
+    workspace: String,
+    revision: String,
+    name: String,
+    pose_version: Option<u64>,
+}
+#[tauri::command]
+pub async fn export_files(
+    app: AppHandle,
+    core: State<'_, Core>,
+    format: String,
+    targets: Vec<ExportTarget>,
+    channel: tauri::ipc::Channel<String>,
+) -> Result<Value, Value> {
+    let format = export_format(&format)?.to_string();
+    if targets.is_empty() || targets.len() > 32 {
+        return Err(dialog_error("Choose 1 to 32 models to export"));
+    }
+    let mut prepared = Vec::with_capacity(targets.len());
+    for target in &targets {
+        let _ = channel.send(format!("Preparing {}…", export_stem(&target.name)));
+        let frozen = prepare_export(
+            &core,
+            &target.workspace,
+            &target.revision,
+            &format,
+            target.pose_version,
+        )
+        .await?;
+        prepared.push((export_stem(&target.name), frozen));
+    }
+    let extension = format.to_lowercase();
+    let _ = channel.send(if prepared.len() == 1 {
+        format!("Choose where to save the {format} file.")
+    } else {
+        format!("Choose a folder for {} {format} files.", prepared.len())
+    });
+    if prepared.len() == 1 {
+        let (stem, frozen) = prepared.pop().expect("one prepared export");
+        let Some(path) = file_path(
+            &app,
+            &format!("Export {format}"),
+            &[&extension],
+            true,
+            &format!("{stem}.{extension}"),
+        )
+        .await?
+        else {
+            return Ok(json!({"cancelled": true}));
+        };
+        let name = path
+            .file_name()
+            .ok_or_else(|| dialog_error("Choose a file name for the export"))?
+            .to_string_lossy()
+            .into_owned();
+        let _ = channel.send(format!("Saving {name}…"));
+        let saved_format = format.clone();
+        tauri::async_runtime::spawn_blocking(move || write_frozen(frozen, &saved_format, path))
+            .await
+            .map_err(dialog_error)?
+            .map_err(error_value_owned)?;
+        return Ok(json!({"names": [name], "format": format, "units": "mm"}));
+    }
+    let Some(directory) = folder_path(&app, &format!("Export {format} files")).await? else {
+        return Ok(json!({"cancelled": true}));
+    };
+    let _ = channel.send(format!("Saving {} files…", prepared.len()));
+    let saved_format = format.clone();
+    let names =
+        tauri::async_runtime::spawn_blocking(move || -> cadpad_core::Result<Vec<String>> {
+            let mut names = Vec::with_capacity(prepared.len());
+            for (stem, frozen) in prepared {
+                let path = unique_export_path(&directory, &stem, &extension);
+                let name = path
+                    .file_name()
+                    .ok_or_else(|| {
+                        cadpad_core::Error::domain("IO_ERROR", "Choose a file name for the export")
+                    })?
+                    .to_string_lossy()
+                    .into_owned();
+                write_frozen(frozen, &saved_format, path)?;
+                names.push(name);
+            }
+            Ok(names)
+        })
+        .await
+        .map_err(dialog_error)?
+        .map_err(error_value_owned)?;
+    Ok(json!({"names": names, "format": format, "units": "mm"}))
+}
 #[tauri::command]
 pub async fn export(
     app: AppHandle,
@@ -764,7 +968,8 @@ pub async fn export(
     pose_version: Option<u64>,
     channel: tauri::ipc::Channel<&'static str>,
 ) -> Result<Value, Value> {
-    let exported = if let Some(handle) = handle {
+    let format = export_format(&format)?.to_string();
+    let frozen = if let Some(handle) = handle {
         if !matches!(format.as_str(), "STEP" | "STL")
             || !handle.ends_with(&format!(".{}", format.to_lowercase()))
         {
@@ -772,33 +977,12 @@ pub async fn export(
                 json!({"code":"INVALID_REQUEST","message":"Invalid export format or artifact handle"}),
             );
         }
-        json!({"handle":handle,"revision":revision,"format":format})
+        core.freeze_export(&workspace, &revision, &handle)
+            .await
+            .map_err(error_value_owned)?
     } else {
-        let pose_version = match pose_version {
-            Some(version) => version,
-            None => {
-                core.get_motion(&workspace, &revision)
-                    .await
-                    .map_err(error_value_owned)?
-                    .pose_version
-            }
-        };
-        core.query(
-            &workspace,
-            &revision,
-            "export",
-            json!({"format":format,"pose_version":pose_version}),
-        )
-        .await
-        .map_err(error_value_owned)?
+        prepare_export(&core, &workspace, &revision, &format, pose_version).await?
     };
-    let handle = exported["handle"]
-        .as_str()
-        .ok_or_else(|| dialog_error("The geometry worker did not return an export file"))?;
-    let frozen = core
-        .freeze_export(&workspace, &revision, handle)
-        .await
-        .map_err(error_value_owned)?;
     let extension = format.to_lowercase();
     let _ = channel.send("choose-destination");
     let Some(path) = file_path(
@@ -812,14 +996,14 @@ pub async fn export(
     else {
         return Ok(json!({"cancelled":true}));
     };
-    // Retain the selected export across the dialog without loading it into RAM.
     let name = path
         .file_name()
         .ok_or_else(|| dialog_error("Choose a file name for the export"))?
         .to_string_lossy()
         .into_owned();
     let _ = channel.send("saving");
-    tauri::async_runtime::spawn_blocking(move || frozen.save_to(&path))
+    let saved_format = format.clone();
+    tauri::async_runtime::spawn_blocking(move || write_frozen(frozen, &saved_format, path))
         .await
         .map_err(dialog_error)?
         .map_err(error_value_owned)?;
@@ -865,6 +1049,81 @@ pub async fn focus_project(core: State<'_, Core>, workspace: String) -> Result<(
         .map_err(error_value_owned)
 }
 
+/// Show a project file or folder in Finder. A missing file reveals the nearest
+/// existing directory. The path stays inside the saved project and symlinks are
+/// not followed, so this cannot open a location outside the project folder.
+fn reveal_target(root: &Path, relative: &str) -> Result<PathBuf, &'static str> {
+    let relative = relative.trim().trim_matches('/');
+    if relative.is_empty()
+        || relative.len() > 1024
+        || relative.contains(['\\', ':'])
+        || relative.chars().any(char::is_control)
+    {
+        return Err("Choose a file inside this project");
+    }
+    let mut path = root.to_path_buf();
+    for segment in relative.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err("Choose a file inside this project");
+        }
+        path.push(segment);
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err("Project symlinks are not followed");
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                path.pop();
+                return if path.starts_with(root) && path.is_dir() {
+                    Ok(path)
+                } else {
+                    Err("This file is not in the project folder")
+                };
+            }
+            Err(_) => return Err("This file is not in the project folder"),
+        }
+    }
+    Ok(path)
+}
+
+#[tauri::command]
+pub async fn reveal_in_finder(
+    core: State<'_, Core>,
+    workspace: String,
+    path: String,
+) -> Result<(), Value> {
+    if !cfg!(target_os = "macos") {
+        return Err(json!({
+            "code": "UNSUPPORTED",
+            "message": "Reveal in Finder is available on macOS"
+        }));
+    }
+    let root = core
+        .project_directory(&workspace)
+        .await
+        .map_err(error_value_owned)?;
+    let target = reveal_target(&root, &path)
+        .map_err(|message| json!({"code": "INVALID_REQUEST", "message": message}))?;
+    // The click is delivered while AppKit is still tracking the context menu.
+    // `open -R` during that loop loses: dismissing the menu reactivates Cadpad
+    // and covers the Finder window. Wait until tracking has finished.
+    let status = tauri::async_runtime::spawn_blocking(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::process::Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg(&target)
+            .status()
+    })
+    .await
+    .map_err(dialog_error)?
+    .map_err(dialog_error)?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(dialog_error("Could not reveal this file in Finder"))
+    }
+}
+
 #[cfg(test)]
 mod import_tests {
     use super::*;
@@ -878,6 +1137,62 @@ mod import_tests {
         }
         assert!(import_kind("model.obj").is_err());
         assert!(import_kind("model").is_err());
+    }
+    #[test]
+    fn export_names_drop_paths_and_format_extensions() {
+        assert_eq!(export_stem("parts/Brake Caliper.step"), "Brake Caliper");
+        assert_eq!(export_stem("../wheel.STL"), "wheel");
+        assert_eq!(export_stem("a/b/pin.3mf"), "pin");
+        assert_eq!(export_stem("model.py"), "model-py");
+        assert_eq!(export_stem(".."), "model");
+        assert_eq!(export_stem("a/b/"), "b");
+    }
+}
+
+#[cfg(test)]
+mod reveal_tests {
+    use super::reveal_target;
+    use std::fs;
+
+    #[test]
+    fn reveal_stays_inside_the_project_and_falls_back_to_the_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let cad = root.path().join("cad");
+        fs::create_dir(&cad).unwrap();
+        fs::write(cad.join("brake.py"), b"print('brake')").unwrap();
+
+        assert_eq!(
+            reveal_target(root.path(), "cad/brake.py").unwrap(),
+            cad.join("brake.py")
+        );
+        assert_eq!(reveal_target(root.path(), "cad/missing.py").unwrap(), cad);
+        assert_eq!(
+            reveal_target(root.path(), "cad/missing/deeper.py").unwrap(),
+            cad
+        );
+        assert_eq!(reveal_target(root.path(), "cad").unwrap(), cad);
+        assert_eq!(
+            reveal_target(root.path(), "/cad/brake.py").unwrap(),
+            cad.join("brake.py")
+        );
+        assert!(reveal_target(root.path(), "cad/brake.py/extra").is_err());
+        for path in [
+            "",
+            "..",
+            "../secret",
+            "cad/../../etc",
+            "cad/../secret",
+            r"cad\brake.py",
+        ] {
+            assert!(reveal_target(root.path(), path).is_err(), "{path}");
+        }
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/etc", root.path().join("link")).unwrap();
+            assert!(reveal_target(root.path(), "link").is_err());
+            assert!(reveal_target(root.path(), "link/passwd").is_err());
+        }
     }
 }
 
