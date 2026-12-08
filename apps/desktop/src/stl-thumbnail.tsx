@@ -81,13 +81,13 @@ function errorText(value:unknown){
   return String(value);
 }
 
-/** Queue one backend render; concurrent rows share one request per file. */
-export function loadStlThumbnail(workspace:string,path:string,signal?:AbortSignal):Promise<Result>{
-  const key=`${workspace}\n${path}`;
-  const pixels=decoded.get(key);
-  if(pixels){
-    decoded.delete(key);decoded.set(key,pixels);
-    return Promise.resolve(pixels);
+/** Queue one backend render; concurrent rows share one request per file and size. */
+export function loadStlThumbnail(workspace:string,path:string,signal?:AbortSignal,pixels=THUMB_PIXELS):Promise<Result>{
+  const key=`${workspace}\n${pixels}\n${path}`;
+  const cached=decoded.get(key);
+  if(cached){
+    decoded.delete(key);decoded.set(key,cached);
+    return Promise.resolve(cached);
   }
   const dismissed={error:'Preview dismissed'};
   if(signal?.aborted)return Promise.resolve(dismissed);
@@ -129,7 +129,7 @@ export function loadStlThumbnail(workspace:string,path:string,signal?:AbortSigna
       catch(error){finish({error:errorText(error)});}
     };
     disconnect=connectNativeStream('connect_mesh_thumbnail',channel,error=>finish({error:errorText(error)}),
-      {workspace,path,size:THUMB_PIXELS});
+      {workspace,path,size:pixels});
   }
   cache.set(key,{promise,subscribe});
   subscribe(signal);queue.add(start);schedulePump();
@@ -143,7 +143,7 @@ function inheritedColor(element:Element):[number,number,number]{
 }
 
 /** Shaded quick-render of a project STL, showing `loading` while fetching and `fallback` on failure. */
-export function StlThumbnail({workspace,path,fallback,loading,onError}:{workspace:string;path:string;fallback:ReactNode;loading?:ReactNode;onError?:(message:string)=>void}){
+export function StlThumbnail({workspace,path,fallback,loading,onError,pixels=THUMB_PIXELS}:{workspace:string;path:string;fallback:ReactNode;loading?:ReactNode;onError?:(message:string)=>void;pixels?:number}){
   const canvas=useRef<HTMLCanvasElement>(null);
   const [thumb,setThumb]=useState<Thumb|null>(null);
   const [failed,setFailed]=useState(false);
@@ -154,7 +154,7 @@ export function StlThumbnail({workspace,path,fallback,loading,onError}:{workspac
       pending?.abort();
       const controller=new AbortController();
       pending=controller;
-      void loadStlThumbnail(workspace,path,controller.signal).then(result=>{
+      void loadStlThumbnail(workspace,path,controller.signal,pixels).then(result=>{
         if(controller.signal.aborted)return;
         if('error' in result){setThumb(null);setFailed(true);onError?.(result.error);}
         else {setFailed(false);setThumb(result);}
@@ -163,7 +163,7 @@ export function StlThumbnail({workspace,path,fallback,loading,onError}:{workspac
     const stop=watchThumbnails(workspace,refresh);
     refresh();
     return ()=>{pending?.abort();stop();};
-  },[workspace,path]);
+  },[workspace,path,pixels]);
   useEffect(()=>{
     const node=canvas.current;if(!node||!thumb)return;
     const context=node.getContext('2d');if(!context)return;

@@ -91,6 +91,11 @@ test('chat mention picker auto-selects the first entry and inserts shorthand inl
  const error=console.error;console.error=()=>{};
  try{
   await act(async()=>{root.render(React.createElement(Harness));});
+  assert.equal(editor().getAttribute('spellcheck'),'false');
+  assert.equal(editor().getAttribute('autocorrect'),'off');
+  assert.equal(editor().getAttribute('autocapitalize'),'off');
+  assert.equal(editor().getAttribute('autocomplete'),'off');
+  assert.equal(editor().getAttribute('writingsuggestions'),'false');
   await type('@');
   assert.deepEqual(options().map(item=>item.querySelector('span').textContent),['cabinet.py','door.py','drawer.py']);
   // First entry is auto-selected when the picker opens.
@@ -170,6 +175,10 @@ test('embedded nested files, grouped STL+STEP parts, and folders show shorthand 
 
   // Pick a grouped STL + STEP part -> single shorthand chip "beam_near" with full paths in value & tooltip.
   await type('Check @beam');
+  const row=document.querySelector('.mention-option');
+  assert.equal(row.querySelector('.mention-option-name').textContent,'beam_near');
+  assert.equal(row.querySelector('.mention-option-path').textContent,'parts/base/frame/v5/assembled');
+  assert.equal(row.querySelector('small').textContent,'STL + STEP');
   await key('Enter');
   assert.equal(latest,'Check @parts/base/frame/v5/assembled/beam_near.stl @parts/base/frame/v5/assembled/beam_near.step ');
   let chips=[...editor().querySelectorAll('.req-chip')];
@@ -184,6 +193,13 @@ test('embedded nested files, grouped STL+STEP parts, and folders show shorthand 
   assert.equal(chips[1].title,'parts/base/frame/v5/rail.py');
   assert.equal(chips[2].title,'parts/base/frame/v5');
   assert.ok(chips[2].classList.contains('folder-chip'));
+  // A type mark is always in the chip; hover only swaps it for the remove button.
+  assert.deepEqual(chips.map(chip=>chip.querySelector('.req-chip-type').dataset.icon),['cube','file','folder']);
+  for(const chip of chips){
+    const mark=chip.querySelector('.req-chip-mark');
+    assert.ok(mark.querySelector('.req-chip-type'));
+    assert.equal(mark.querySelector('.req-chip-remove').parentElement,mark);
+  }
 
   // Backspace right after the last chip removes the whole chip as a single unit.
   await act(async()=>{
@@ -194,6 +210,18 @@ test('embedded nested files, grouped STL+STEP parts, and folders show shorthand 
   await key('Backspace');
   assert.equal(latest,'Compare @parts/base/frame/v5/assembled/beam_near.stl @parts/base/frame/v5/assembled/beam_near.step with @parts/base/frame/v5/rail.py in ');
   assert.deepEqual([...editor().querySelectorAll('.req-chip')].map(chip=>chip.textContent),['beam_near','rail.py']);
+
+  // The dismiss control sits on the chip and drops that embedded file, including the space after it.
+  const beam=editor().querySelector('.req-chip');
+  const remove=beam.querySelector('.req-chip-remove');
+  assert.equal(remove.getAttribute('aria-label'),'Remove beam_near');
+  assert.equal(remove.type,'button');
+  await act(async()=>{
+    remove.dispatchEvent(new dom.window.MouseEvent('mousedown',{bubbles:true,cancelable:true}));
+    remove.dispatchEvent(new dom.window.MouseEvent('click',{bubbles:true,cancelable:true}));
+  });
+  assert.equal(latest,'Compare with @parts/base/frame/v5/rail.py in ');
+  assert.deepEqual([...editor().querySelectorAll('.req-chip')].map(chip=>chip.textContent),['rail.py']);
  }finally{
   console.error=error;
   await act(async()=>root.unmount());dom.window.close();await cleanup();
@@ -314,6 +342,60 @@ test('typing /new or /clear opens the same command and Enter runs it instead of 
   await key('Enter');
   assert.equal(runs,1);assert.equal(sent,1);assert.equal(latest,'/new');
  }finally{
+  console.error=error;
+  await act(async()=>root.unmount());dom.window.close();await cleanup();
+ }
+});
+
+test('Shift+Enter adds one visible line on the first press',async()=>{
+ const {module:{MentionTextarea},cleanup}=await load('../src/mention-textarea.tsx');
+ const dom=setupDom();
+ const {createRoot}=await import('react-dom/client');
+ const root=createRoot(document.getElementById('root'));
+ let latest='',sent=0;
+ function Harness(){
+  const [value,setValue]=React.useState('');
+  latest=value;
+  return React.createElement(MentionTextarea,{value,onValueChange:setValue,items:[],'aria-label':'Describe your model',onKeyDown:event=>{if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sent++;}}});
+ }
+ const editor=()=>document.querySelector('[role=textbox]');
+ const type=async text=>act(async()=>{
+  const el=editor();
+  const node=el.appendChild(dom.window.document.createTextNode(text));
+  const range=dom.window.document.createRange();
+  range.setStart(node,text.length);range.collapse(true);
+  dom.window.getSelection().removeAllRanges();dom.window.getSelection().addRange(range);
+  el.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+ });
+ const key=async(name,init={})=>act(async()=>{editor().dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:name,bubbles:true,cancelable:true,...init}));});
+ // WebKit splits a text node when inserting a break at its end and leaves an empty
+ // text node after the <br>. That node used to hide the spare pad, so the line
+ // only appeared on the second Shift+Enter.
+ const original=dom.window.Range.prototype.insertNode;
+ dom.window.Range.prototype.insertNode=function(node){
+  const atEndOfText=this.startContainer.nodeType===dom.window.Node.TEXT_NODE&&this.startOffset===(this.startContainer.textContent??'').length;
+  original.call(this,node);
+  if(atEndOfText&&this.startContainer.parentNode)this.startContainer.parentNode.appendChild(this.startContainer.ownerDocument.createTextNode(''));
+ };
+ const error=console.error;console.error=()=>{};
+ try{
+  await act(async()=>{root.render(React.createElement(Harness));});
+  await act(async()=>{editor().focus();});
+  await type('hello');
+  await key('Enter');
+  assert.equal(sent,1);
+  assert.equal(latest,'hello');
+  await key('Enter',{shiftKey:true});
+  assert.equal(sent,1);
+  assert.equal(latest,'hello\n');
+  assert.equal(editor().querySelectorAll('br:not([data-pad])').length,1);
+  assert.ok(editor().querySelector('br[data-pad]'),'a spare break keeps the new line visible');
+  assert.equal(editor().lastChild?.nodeName,'BR');
+  await key('Enter',{shiftKey:true});
+  assert.equal(latest,'hello\n\n');
+  assert.ok(editor().querySelector('br[data-pad]'));
+ }finally{
+  dom.window.Range.prototype.insertNode=original;
   console.error=error;
   await act(async()=>root.unmount());dom.window.close();await cleanup();
  }

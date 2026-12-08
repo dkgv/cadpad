@@ -10,6 +10,8 @@ export type MentionChoice={
   /** Stable identity for React keys and for mapping a choice back to its source. */
   key:string;
   label:string;
+  /** Secondary line under the label, such as a file's directory. */
+  note?:string;
   detail?:string;
   /** Optional leading icon, e.g. folder/file in the Assistant composer. */
   icon?:React.ReactNode;
@@ -28,7 +30,7 @@ const MAX_SCORE=Number.MAX_SAFE_INTEGER;
 export const normalizeMention=normalizeFuzzy;
 
 function mentionFields(choice:MentionChoice):FuzzyFields{
-  return {label:choice.label,detail:choice.detail,search:choice.search??`${choice.label} ${choice.detail??''}`};
+  return {label:choice.label,detail:choice.detail,search:choice.search??[choice.label,choice.note,choice.detail].filter(Boolean).join(' ')};
 }
 
 /** True when `choice` satisfies `query` (any word order, fuzzy longer tokens). */
@@ -177,7 +179,10 @@ export function MentionList({id,label,choices,activeIndex,optionId,className,opt
       onPointerMove:()=>onHover(index),
       onClick:()=>{if(!choice.disabled)onChoose(choice);},
     };
-    const body=<>{choice.icon}<span>{choice.label}</span>{choice.detail&&<small>{choice.detail}</small>}</>;
+    const copy=choice.note
+      ?<span className="mention-option-copy"><span className="mention-option-name">{choice.label}</span><span className="mention-option-path">{choice.note}</span></span>
+      :<span>{choice.label}</span>;
+    const body=<>{choice.icon}{copy}{choice.detail&&<small>{choice.detail}</small>}</>;
     return optionAs==='button'
       ?<button key={choice.key} type="button" {...common}>{body}</button>
       :<div key={choice.key} {...common}>{body}</div>;

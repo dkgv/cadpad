@@ -51,6 +51,14 @@ export function mentionShortLabel(item:MentionItem):string{
   return source.split('/').at(-1)||source;
 }
 
+/** Picker row: the file or folder name, with its directory on the line below. */
+function mentionLines(item:MentionItem){
+  const full=item.label??item.path;
+  const slash=full.lastIndexOf('/');
+  if(slash<0)return {label:full};
+  return {label:full.slice(slash+1),note:full.slice(0,slash)};
+}
+
 /**
  * File rows for the mention list. `part.stl` and `part.step` are two exports of
  * the same part, so they become one row (detail "STL + STEP") that inserts both
@@ -81,10 +89,49 @@ export function projectFileMentions(files:string[]=[]):MentionItem[]{
 const isChip=(node:Node|null|undefined):node is HTMLElement=>node?.nodeType===1&&(node as HTMLElement).classList.contains('req-chip');
 const isPad=(node:Node)=>(node as HTMLElement).dataset?.pad==='1';
 
+const CHIP_ICON_PATHS:Record<string,string[]>={
+  folder:['M3 7V4h6l2 3h10v13H3Z'],
+  file:['M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Z','M14 3v6h6'],
+  cube:['M12 3 3 8v9l9 5 9-5V8Z','m3 8 9 5 9-5','M12 13v9','m7.5 5.5 9 5'],
+  image:['M3 5h18v14H3Z','M10 9.5a1.5 1.5 0 1 0-3 0 1.5 1.5 0 0 0 3 0','m21 15-5-5-11 9'],
+  close:['m6 6 12 12','M18 6 6 18'],
+};
+const MESH_EXT=new Set(['stl','step','stp']);
+const IMAGE_EXT=new Set(['png','jpg','jpeg','gif','webp','svg']);
+
+function fileExtension(path:string){
+  const name=path.split('/').pop()??path;
+  const dot=name.lastIndexOf('.');
+  return dot>0?name.slice(dot+1).toLowerCase():'';
+}
+
+/** Folder, mesh, image, or plain file — the mark shown beside an embedded chip. */
+function chipIconName(item:MentionItem){
+  if(item.kind==='folder')return 'folder';
+  const extensions=(item.paths??[item.path]).map(fileExtension);
+  if(extensions.some(extension=>MESH_EXT.has(extension)))return 'cube';
+  if(extensions.some(extension=>IMAGE_EXT.has(extension)))return 'image';
+  return 'file';
+}
+
+function chipSvg(name:string,stroke:string){
+  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+  svg.setAttribute('width','12');svg.setAttribute('height','12');svg.setAttribute('viewBox','0 0 24 24');
+  svg.setAttribute('fill','none');svg.setAttribute('stroke','currentColor');svg.setAttribute('stroke-width',stroke);
+  svg.setAttribute('stroke-linecap','round');svg.setAttribute('stroke-linejoin','round');svg.setAttribute('aria-hidden','true');
+  for(const d of CHIP_ICON_PATHS[name]){
+    const path=document.createElementNS('http://www.w3.org/2000/svg','path');
+    path.setAttribute('d',d);svg.append(path);
+  }
+  return svg;
+}
+
 function makeChip(item:MentionItem){
   const chip=document.createElement('span');
   const paths=item.paths??[item.path];
   const label=mentionShortLabel(item);
+  const shown=label.length>48?`${label.slice(0,47)}…`:label;
+  const icon=chipIconName(item);
   chip.className=item.kind==='folder'?'req-chip folder-chip':'req-chip';
   chip.setAttribute('contenteditable','false');
   chip.dataset.raw=paths.map(path=>`@${path}`).join(' ');
@@ -94,7 +141,22 @@ function makeChip(item:MentionItem){
   if(thumbnail)chip.dataset.thumbnail=thumbnail;
   chip.title=paths.join(' · ');
   chip.setAttribute('aria-label',item.kind==='folder'?`Folder ${item.path}`:`File ${paths.join(', ')}`);
-  chip.textContent=label.length>48?`${label.slice(0,47)}…`:label;
+  const mark=document.createElement('span');
+  mark.className='req-chip-mark';
+  const type=document.createElement('span');
+  type.className='req-chip-type';
+  type.dataset.icon=icon;
+  type.setAttribute('aria-hidden','true');
+  type.append(chipSvg(icon,'1.75'));
+  const remove=document.createElement('button');
+  remove.type='button';
+  remove.className='req-chip-remove';
+  remove.tabIndex=-1;
+  remove.setAttribute('contenteditable','false');
+  remove.setAttribute('aria-label',`Remove ${shown}`);
+  remove.append(chipSvg('close','2.25'));
+  mark.append(type,remove);
+  chip.append(mark,document.createTextNode(shown));
   return chip;
 }
 
@@ -203,6 +265,13 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
   const [focused,setFocused]=useState(false);
   const [slashDismissed,setSlashDismissed]=useState<string|null>(null);
   const editor=useRef<HTMLDivElement>(null),popup=useRef<HTMLDivElement>(null);
+  // Leave part names as typed. Spellcheck and writing suggestions rewrite them.
+  useLayoutEffect(()=>{
+    const node=editor.current;
+    if(!node)return;
+    node.setAttribute('autocomplete','off');
+    node.setAttribute('writingsuggestions','false');
+  },[]);
   const lastValue=useRef<string|null>(null);
   const dismissed=useRef<{node:Node;start:number}|null>(null);
   const id=useId();
@@ -235,9 +304,32 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
 
   const preview=useChipPreview(workspace);
   function hoverChip(event:React.MouseEvent){
-    const chip=(event.target as HTMLElement|null)?.closest?.('.req-chip');
+    const target=event.target as HTMLElement|null;
+    if(target?.closest?.('.req-chip-remove')){preview.hide();return;}
+    const chip=target?.closest?.('.req-chip');
     if(!isChip(chip)||!chip.dataset.thumbnail){preview.hide();return;}
     preview.show(chip,chip.dataset.thumbnail);
+  }
+  /** Drop an embedded chip and the space the picker left after it. */
+  function removeEmbedded(chip:HTMLElement){
+    const next=chip.nextSibling;
+    if(next?.nodeType===Node.TEXT_NODE){
+      const text=next.textContent??'';
+      if(text.startsWith(' ')||text.startsWith('\u00a0')){
+        next.textContent=text.slice(1);
+        if(!next.textContent)next.remove();
+      }
+    }
+    const parent=chip.parentNode;
+    const offset=parent?[...parent.childNodes].indexOf(chip):-1;
+    chip.remove();
+    const root=editor.current;
+    if(root&&parent&&offset>=0&&parent.isConnected){
+      const range=document.createRange();
+      range.setStart(parent,Math.min(offset,parent.childNodes.length));range.collapse(true);
+      const selection=window.getSelection();selection?.removeAllRanges();selection?.addRange(range);
+    }
+    preview.hide();emit();
   }
 
   // Files of open tabs (and their folders) come first until the user narrows the
@@ -247,12 +339,16 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
     for(const path of item.paths??[item.path])openModels.forEach((entry,index)=>{if(entry===path||entry.startsWith(`${path}/`))best=Math.min(best,index);});
     return best;
   };
-  const baseChoice=(item:MentionItem):MentionChoice=>({key:`${item.kind}:${item.path}`,label:item.label??item.path,detail:item.detail??item.kind,title:(item.paths??[item.path]).join(' · '),search:[...new Set([item.path,...(item.paths??[])])].join(' ')});
+  const baseChoice=(item:MentionItem):MentionChoice=>({key:`${item.kind}:${item.path}`,...mentionLines(item),detail:item.detail??item.kind,title:(item.paths??[item.path]).join(' · '),search:[...new Set([item.path,...(item.paths??[])])].join(' ')});
   // Only build rows while the picker is open; a large project index stays untouched otherwise.
   const icon=(item:MentionItem)=>{
-    const fallback=<Icon name={item.kind==='folder'?'folder':'file'} size={14}/>;
     const stl=item.kind==='file'&&workspace?(item.paths??[item.path]).find(path=>parsePartFile(path)?.extension==='stl'):undefined;
-    return stl?<span className="mention-thumb"><StlThumbnail workspace={workspace!} path={stl} fallback={fallback}/></span>:fallback;
+    const step=!stl&&item.kind==='file'&&parsePartFile(item.path)?.format==='STEP';
+    const tile=item.kind==='folder'||step;
+    const glyph=<Icon name={item.kind==='folder'?'folder':step?'cube':'file'} size={tile?22:14}/>;
+    // 40 CSS px on a 2x display is 80 device px; 128 keeps a little extra detail when the browser scales it down.
+    if(stl)return <span className="mention-thumb"><StlThumbnail workspace={workspace!} path={stl} pixels={128} fallback={glyph}/></span>;
+    return tile?<span className="mention-thumb">{glyph}</span>:glyph;
   };
   const sources=open?items.map(item=>({choice:{...baseChoice(item),rank:openRank(item),icon:icon(item)},item})):[];
   const filtered=filterMentions(sources.map(source=>source.choice),query);
@@ -288,7 +384,22 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
   /** Keep a spare <br> after a trailing newline: browsers do not draw an empty last line otherwise. */
   function padTrailing(root:HTMLElement){
     root.querySelectorAll(':scope>br[data-pad]').forEach(node=>node.remove());
-    if(root.lastChild?.nodeName==='BR'){const pad=document.createElement('br');pad.dataset.pad='1';root.append(pad);}
+    // WebKit's insertNode at the end of a text node leaves an empty text node after the
+    // break. That node is lastChild, so the spare <br> was never added and the first
+    // Shift+Enter drew no new line.
+    const selection=window.getSelection();
+    let caretInRemoved=false;
+    while(root.lastChild?.nodeType===Node.TEXT_NODE&&!(root.lastChild.textContent??'')){
+      if(selection?.anchorNode===root.lastChild)caretInRemoved=true;
+      root.lastChild.remove();
+    }
+    if(root.lastChild?.nodeName==='BR'){
+      const pad=document.createElement('br');pad.dataset.pad='1';root.append(pad);
+      if(caretInRemoved&&selection){
+        const range=document.createRange();range.setStartBefore(pad);range.collapse(true);
+        selection.removeAllRanges();selection.addRange(range);
+      }
+    }
   }
   function fill(root:HTMLElement,text:string){
     root.replaceChildren(...nodesFor(text,items));padTrailing(root);
@@ -474,13 +585,23 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
     <div {...props} ref={editor} className={className?`mention-editor ${className}`:'mention-editor'} role="textbox" aria-multiline="true"
       aria-haspopup="listbox" aria-expanded={popupOpen} aria-controls={popupOpen?`${id}-results`:undefined}
       aria-autocomplete="list" aria-activedescendant={open&&choices.length&&activeIndex>=0?`${id}-option-${activeIndex}`:slashOpen&&slashIndex>=0?`${id}-option-${slashIndex}`:undefined}
-      contentEditable suppressContentEditableWarning spellCheck tabIndex={0}
+      contentEditable suppressContentEditableWarning spellCheck={false} autoCorrect="off" autoCapitalize="off" tabIndex={0}
       data-empty={empty||undefined} data-placeholder={placeholder}
       onMouseOver={hoverChip} onMouseLeave={preview.hide} onKeyDownCapture={preview.hide}
+      onMouseDown={event=>{if((event.target as HTMLElement|null)?.closest?.('.req-chip-remove'))event.preventDefault();}}
       onInput={()=>{emit();detect();}}
       onKeyDown={handleKeyDown}
       onKeyUp={event=>{if(event.key!=='ArrowDown'&&event.key!=='ArrowUp')detect();}}
-      onClick={event=>{detect();onClick?.(event);}}
+      onClick={event=>{
+        const button=(event.target as HTMLElement|null)?.closest?.('.req-chip-remove');
+        if(button){
+          event.preventDefault();event.stopPropagation();
+          const chip=button.closest('.req-chip');
+          if(isChip(chip))removeEmbedded(chip);
+          return;
+        }
+        detect();onClick?.(event);
+      }}
       onPaste={handlePaste}
       onCopy={handleCopy}
       onCut={handleCut}
