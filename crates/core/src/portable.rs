@@ -17,14 +17,68 @@ pub const GENERATED_ENTRY_HEADER: &str = "# Generated Cadpad entry point.";
 /// they do not clutter the user's source tree. Revisions still key them by
 /// their plain file name, so builds, fingerprints and history are unchanged.
 const ENTRIES_DIRECTORY: &str = "entries";
+/// Logical asset key for a project STL/STEP opened outside `assets/`. A worker
+/// run still materializes `imports/project/<sha256 of the path>.<ext>` under
+/// its private `assets/` directory. The project folder does not keep that copy:
+/// the original file is the source, and the blob store holds the bytes for the
+/// current session.
+pub(crate) fn is_generated_project_import(name: &str) -> bool {
+    let Some(file) = name.strip_prefix("imports/project/") else {
+        return false;
+    };
+    !file.is_empty() && !file.contains('/') && relative(name).is_ok()
+}
+
+const MODEL_FILE_COMMENT: &str = "# Project model file: ";
+
+/// Project path named by a generated model-file entry, when that path is not
+/// already a managed asset under `assets/`.
+fn imported_project_model(source: &str) -> Option<String> {
+    if !source.starts_with(GENERATED_ENTRY_HEADER) {
+        return None;
+    }
+    let encoded = source.lines().nth(1)?.strip_prefix(MODEL_FILE_COMMENT)?;
+    let entry: String = serde_json::from_str(encoded).ok()?;
+    if entry.starts_with("assets/") || model_file_format(&entry).is_none() {
+        return None;
+    }
+    Some(entry)
+}
+
+pub(crate) fn project_import_key(entry: &str) -> Option<String> {
+    let extension = model_file_format(entry)?;
+    let name = format!("imports/project/{}.{extension}", crate::hash(entry));
+    is_generated_project_import(&name).then_some(name)
+}
+
+/// Entry path whose generated adapter imports `asset`, when `asset` is a
+/// project-file copy key.
+pub(crate) fn original_model_for_import(
+    files: &BTreeMap<String, String>,
+    asset: &str,
+) -> Option<String> {
+    files.values().find_map(|source| {
+        let entry = imported_project_model(source)?;
+        let key = project_import_key(&entry)?;
+        (key == asset).then_some(entry)
+    })
+}
+
+fn original_import_is_present(root: &Path, inputs: &Inputs, asset: &str) -> bool {
+    original_model_for_import(&inputs.files, asset)
+        .and_then(|entry| checked_path(root, &entry).ok())
+        .is_some_and(|path| path.is_file())
+}
 
 /// Entry points Cadpad wrote itself: build adapters and the project browser.
 pub fn is_generated_entry(source: &str) -> bool {
     source.starts_with(GENERATED_ENTRY_HEADER) || source == PROJECT_BROWSER_SOURCE
 }
 pub const SOURCE_LIMIT: usize = 1024 * 1024;
-pub const ASSET_LIMIT: usize = 64 * 1024 * 1024;
-const TOTAL_LIMIT: usize = 256 * 1024 * 1024;
+/// One managed mesh. Printed hardware STLs routinely sit above 64 MiB.
+pub const ASSET_LIMIT: usize = 256 * 1024 * 1024;
+/// Every managed mesh in one project, together.
+pub(crate) const TOTAL_LIMIT: usize = 1024 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -268,6 +322,35 @@ fn json_file<T: for<'de> Deserialize<'de>>(root: &Path, path: &str) -> Result<T>
         SOURCE_LIMIT,
     )?)?)
 }
+fn file_gone(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound
+}
+
+/// A project file removed outside Cadpad, including between a directory listing and the read.
+pub(crate) fn is_missing(error: &Error) -> bool {
+    match error {
+        Error::Io(error) => file_gone(error),
+        _ => false,
+    }
+}
+
+/// `Ok(None)` when the file was deleted after it was discovered.
+pub(crate) fn read_if_present(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
+    match read_bounded(path, limit) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if is_missing(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn hash_if_present(path: &Path, limit: usize) -> Result<Option<(String, usize)>> {
+    match hash_bounded(path, limit) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if is_missing(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 fn scan_files(
     root: &Path,
     directory: &Path,
@@ -275,14 +358,38 @@ fn scan_files(
     sources_only: bool,
     excluded: Option<&Path>,
 ) -> Result<()> {
+    scan_files_at(root, directory, files, sources_only, excluded, false)
+}
+
+fn scan_files_at(
+    root: &Path,
+    directory: &Path,
+    files: &mut Vec<String>,
+    sources_only: bool,
+    excluded: Option<&Path>,
+    nested: bool,
+) -> Result<()> {
     if directory.strip_prefix(root).unwrap().components().count() > 16 {
         return Err(Error::domain(
             "INVALID_REQUEST",
             "Project directories exceed 16 nested levels",
         ));
     }
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
+    // Finder deletes a file or folder out from under the listing. A nested
+    // directory that is already gone contributes no files; the project root
+    // disappearing is still a failure so an empty read cannot look like every
+    // file was deleted.
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if nested && file_gone(&error) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if file_gone(&error) => continue,
+            Err(error) => return Err(error.into()),
+        };
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if name.starts_with('.')
@@ -296,14 +403,18 @@ fn scan_files(
         if excluded.is_some_and(|path| entry.path() == path) {
             continue;
         }
-        let kind = entry.file_type()?;
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(error) if file_gone(&error) => continue,
+            Err(error) => return Err(error.into()),
+        };
         // Unrelated links must not prevent loading regular project files.
         // Explicit reads and writes still reject links through checked_path.
         if kind.is_symlink() {
             continue;
         }
         if kind.is_dir() {
-            scan_files(root, &entry.path(), files, sources_only, excluded)?;
+            scan_files_at(root, &entry.path(), files, sources_only, excluded, true)?;
         } else if kind.is_file() && (!sources_only || name.ends_with(".py")) {
             let relative = entry
                 .path()
@@ -342,6 +453,7 @@ pub fn list_mesh_files(directory: &Path) -> Result<Vec<String>> {
         &mut files,
         |path| mesh_path(path).is_ok(),
         256,
+        None,
     )?;
     files.sort();
     Ok(files)
@@ -360,6 +472,26 @@ pub(crate) fn model_file_format(path: &str) -> Option<&'static str> {
     }
 }
 pub(crate) fn list_model_files(directory: &Path) -> Result<Vec<String>> {
+    scan_model_files(directory, None)
+}
+
+pub(crate) fn list_project_model_tree(directory: &Path) -> Result<(Vec<String>, Vec<String>)> {
+    let mut directories = Vec::new();
+    let models = scan_model_files(directory, Some(&mut directories))?;
+    // `assets` was entered only to reach generated import copies.
+    if !models.iter().any(|path| path.starts_with("assets/"))
+        && !directories.iter().any(|path| path.starts_with("assets/"))
+    {
+        directories.retain(|path| path != "assets");
+    }
+    directories.sort();
+    Ok((models, directories))
+}
+
+fn scan_model_files(
+    directory: &Path,
+    directories: Option<&mut Vec<String>>,
+) -> Result<Vec<String>> {
     let root = directory.canonicalize()?;
     let mut files = Vec::new();
     walk_model_files(
@@ -368,6 +500,7 @@ pub(crate) fn list_model_files(directory: &Path) -> Result<Vec<String>> {
         &mut files,
         |path| model_file_format(path).is_some(),
         usize::MAX,
+        directories,
     )?;
     files.sort();
     Ok(files)
@@ -378,16 +511,25 @@ fn walk_model_files(
     files: &mut Vec<String>,
     accepts: fn(&str) -> bool,
     limit: usize,
+    mut directories: Option<&mut Vec<String>>,
 ) -> Result<()> {
-    if files.len() >= limit
-        || directory
-            .strip_prefix(root)
-            .unwrap_or(directory)
-            .components()
-            .count()
-            > 16
-    {
+    let relative_directory = directory.strip_prefix(root).unwrap();
+    if files.len() >= limit || relative_directory.components().count() > 16 {
         return Ok(());
+    }
+    // Older saves left generated copies in assets/imports/project/. The original
+    // file is already in the tree; a save deletes the copy while that file exists.
+    let relative_path = relative_directory.to_string_lossy().replace('\\', "/");
+    if relative_path == "assets/imports" || relative_path.starts_with("assets/imports/") {
+        return Ok(());
+    }
+    if let Some(paths) = directories.as_deref_mut()
+        && let Some(path) = relative_directory.to_str()
+    {
+        let path = path.replace(std::path::MAIN_SEPARATOR, "/");
+        if path == "assets" || relative(path.strip_prefix("assets/").unwrap_or(&path)).is_ok() {
+            paths.push(path);
+        }
     }
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
@@ -415,7 +557,14 @@ fn walk_model_files(
             continue;
         }
         if kind.is_dir() {
-            walk_model_files(root, &entry.path(), files, accepts, limit)?;
+            walk_model_files(
+                root,
+                &entry.path(),
+                files,
+                accepts,
+                limit,
+                directories.as_deref_mut(),
+            )?;
         } else if kind.is_file() {
             let relative = entry
                 .path()
@@ -746,7 +895,9 @@ fn read_project_with_assets(directory: &Path, retain_blobs: bool) -> Result<Load
     inputs.files.clear();
     let mut total = 0;
     for path in paths {
-        let bytes = read_bounded(&checked_path(&root, &path)?, SOURCE_LIMIT)?;
+        let Some(bytes) = read_if_present(&checked_path(&root, &path)?, SOURCE_LIMIT)? else {
+            continue;
+        };
         if !manifest.source_files.contains(&path)
             && manifest.retained_sources.get(&path) == Some(&bytes_hash(&bytes))
         {
@@ -787,35 +938,83 @@ fn read_project_with_assets(directory: &Path, retain_blobs: bool) -> Result<Load
             ));
         }
     }
+    let mut staged = Vec::new();
+    // A leftover hash copy is read only when the project file it duplicates is
+    // gone. While that file is present, its bytes are adopted below.
+    if metadata != root {
+        let imports = checked_path(&metadata, "imports")?;
+        if imports.is_dir() {
+            let mut nested = Vec::new();
+            scan_files(&imports, &imports, &mut nested, false, None)?;
+            for relative_path in nested {
+                let asset = format!("imports/{relative_path}");
+                if is_generated_project_import(&asset)
+                    && manifest.assets.iter().any(|name| name == &asset)
+                    && !original_import_is_present(&root, &inputs, &asset)
+                {
+                    staged.push((
+                        asset,
+                        checked_path(&metadata, &format!("imports/{relative_path}"))?,
+                    ));
+                }
+            }
+        }
+    }
     for asset in &asset_paths {
-        relative(asset)?;
-        if inputs.assets.contains_key(asset) {
+        if metadata != root && is_generated_project_import(asset) {
+            if original_import_is_present(&root, &inputs, asset)
+                || !manifest.assets.iter().any(|name| name == asset)
+            {
+                continue;
+            }
+            if checked_path(&metadata, asset)?.is_file() {
+                continue;
+            }
+        }
+        staged.push((
+            asset.clone(),
+            checked_path(&root, &format!("assets/{asset}"))?,
+        ));
+    }
+    for (asset, path) in staged {
+        relative(&asset)?;
+        if inputs.assets.contains_key(&asset) {
             return Err(Error::domain("INVALID_REQUEST", "Duplicate managed asset"));
         }
-        let path = checked_path(&root, &format!("assets/{asset}"))?;
         let (hash, size, bytes) = if retain_blobs {
-            let bytes = read_bounded(&path, ASSET_LIMIT)?;
+            let Some(bytes) = read_if_present(&path, ASSET_LIMIT)? else {
+                continue;
+            };
             (bytes_hash(&bytes), bytes.len(), Some(bytes))
         } else {
-            let (hash, size) = hash_bounded(&path, ASSET_LIMIT)?;
+            let Some((hash, size)) = hash_if_present(&path, ASSET_LIMIT)? else {
+                continue;
+            };
             (hash, size, None)
         };
-        if !manifest.assets.contains(asset) && manifest.retained_assets.get(asset) == Some(&hash) {
+        if !manifest.assets.contains(&asset) && manifest.retained_assets.get(&asset) == Some(&hash)
+        {
             continue;
         }
         total += size;
         if total > TOTAL_LIMIT {
             return Err(Error::domain(
                 "INVALID_REQUEST",
-                "Project exceeds 256 MiB input limit",
+                "Project exceeds 1 GiB input limit",
             ));
         }
         if let Some(bytes) = bytes {
             blobs.insert(hash.clone(), bytes);
         }
-        inputs.assets.insert(asset.clone(), hash);
+        inputs.assets.insert(asset, hash);
     }
-    validate_inputs(&inputs)?;
+    if metadata != root {
+        adopt_original_model_files(&root, &mut inputs, &mut blobs, &mut total, retain_blobs)?;
+    }
+    // A file deleted in Finder is an external change. A symlink standing in for
+    // the entry is still rejected so its target is never read.
+    let require_entry = entry_must_be_present(&root, &inputs.entry_point)?;
+    validate_project_inputs(&inputs, require_entry)?;
     Ok(Loaded {
         fingerprint: fingerprint(&inputs)?,
         inputs,
@@ -829,14 +1028,30 @@ fn read_generated_entries(metadata: &Path) -> Result<BTreeMap<String, String>> {
     if !directory.is_dir() {
         return Ok(entries);
     }
-    for entry in fs::read_dir(&directory)? {
-        let entry = entry?;
+    let listed = match fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if file_gone(&error) => return Ok(entries),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in listed {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if file_gone(&error) => continue,
+            Err(error) => return Err(error.into()),
+        };
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !entry.file_type()?.is_file() || !name.ends_with(".py") || name.starts_with('.') {
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(error) if file_gone(&error) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if !kind.is_file() || !name.ends_with(".py") || name.starts_with('.') {
             continue;
         }
         validate_path(&name)?;
-        let bytes = read_bounded(&checked_path(&directory, &name)?, SOURCE_LIMIT)?;
+        let Some(bytes) = read_if_present(&checked_path(&directory, &name)?, SOURCE_LIMIT)? else {
+            continue;
+        };
         let source = String::from_utf8(bytes)
             .map_err(|_| Error::domain("INVALID_REQUEST", "Python source must be UTF-8"))?;
         // Anything else in this directory was not written by Cadpad.
@@ -882,10 +1097,18 @@ fn write_generated_entries(root: &Path, metadata: &Path, inputs: &Inputs) -> Res
 }
 
 pub fn validate_inputs(inputs: &Inputs) -> Result<()> {
+    validate_project_inputs(inputs, true)
+}
+
+/// `require_entry` is false when the entry file was removed on disk. Builds
+/// still require it; observing the folder reports the deletion instead.
+fn validate_project_inputs(inputs: &Inputs, require_entry: bool) -> Result<()> {
     crate::annotations::decode(&inputs.annotations)?;
     crate::kinematics::decode(&inputs.mechanism)?;
     validate_path(&inputs.entry_point)?;
-    if !inputs.files.contains_key(&inputs.entry_point) || inputs.files.len() > SOURCE_FILE_LIMIT {
+    if inputs.files.len() > SOURCE_FILE_LIMIT
+        || (require_entry && !inputs.files.contains_key(&inputs.entry_point))
+    {
         return Err(Error::domain(
             "INVALID_REQUEST",
             "Project needs a present entry point and at most 4096 source files",
@@ -953,6 +1176,25 @@ pub fn validate_inputs(inputs: &Inputs) -> Result<()> {
     }
     Ok(())
 }
+
+/// True when the entry file is a regular file that a load must include.
+/// Absence is a deletion. A symlink is rejected so its target is never read.
+fn entry_must_be_present(root: &Path, entry: &str) -> Result<bool> {
+    let path = checked_path(root, entry)?;
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(Error::domain(
+            "INVALID_REQUEST",
+            "Project symlinks are not followed",
+        )),
+        Ok(metadata) if metadata.is_file() => Ok(true),
+        Ok(_) => Err(Error::domain(
+            "INVALID_REQUEST",
+            "Expected a regular project file",
+        )),
+        Err(error) if file_gone(&error) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
 pub(crate) fn atomic_write(root: &Path, path: &str, bytes: &[u8]) -> Result<()> {
     atomic_write_inner(root, path, bytes, true)
 }
@@ -1018,15 +1260,16 @@ fn write_inputs(
         let mut existing = Vec::new();
         scan_files(&assets_root, &assets_root, &mut existing, false, None)?;
         for path in existing {
-            if !inputs.assets.contains_key(&path) {
-                retained_assets.insert(
-                    path.clone(),
-                    bytes_hash(&read_bounded(
-                        &checked_path(&assets_root, &path)?,
-                        ASSET_LIMIT,
-                    )?),
-                );
+            if is_generated_project_import(&path) || inputs.assets.contains_key(&path) {
+                continue;
             }
+            retained_assets.insert(
+                path.clone(),
+                bytes_hash(&read_bounded(
+                    &checked_path(&assets_root, &path)?,
+                    ASSET_LIMIT,
+                )?),
+            );
         }
     }
     let metadata = if folder {
@@ -1052,7 +1295,24 @@ fn write_inputs(
                 "Managed asset digest mismatch",
             ));
         }
-        atomic_write(root, &format!("assets/{name}"), &bytes)?;
+        // The project file is the source. Writing the hash copy would put a
+        // second STL next to it. An orphan copy, whose original is gone, is
+        // still stored so the mesh can be reopened.
+        if folder
+            && is_generated_project_import(name)
+            && original_import_is_present(root, inputs, name)
+        {
+            continue;
+        }
+        let disk = if folder && is_generated_project_import(name) {
+            format!(".cadpad/{name}")
+        } else {
+            format!("assets/{name}")
+        };
+        atomic_write(root, &disk, &bytes)?;
+    }
+    if folder {
+        remove_replaced_import_copies(root, inputs)?;
     }
     for (name, value) in [
         ("parameters.json", &inputs.parameters),
@@ -1090,6 +1350,109 @@ fn write_inputs(
         "project.json",
         &serde_json::to_vec_pretty(&manifest)?,
     )?;
+    Ok(())
+}
+
+/// Project-relative path of a managed asset file that is actually stored.
+/// Generated import copies are not written while the original model exists;
+/// callers should read that model via `original_model_for_import` first.
+pub(crate) fn stored_asset_relative(directory: &Path, name: &str) -> Result<String> {
+    let root = directory.canonicalize()?;
+    if metadata_directory(&root)? != root && is_generated_project_import(name) {
+        let relocated = format!(".cadpad/{name}");
+        if checked_path(&root, &relocated)?.is_file() {
+            return Ok(relocated);
+        }
+    }
+    Ok(format!("assets/{name}"))
+}
+
+fn adopt_original_model_files(
+    root: &Path,
+    inputs: &mut Inputs,
+    blobs: &mut BTreeMap<String, Vec<u8>>,
+    total: &mut usize,
+    retain_blobs: bool,
+) -> Result<()> {
+    let entries: Vec<String> = inputs
+        .files
+        .values()
+        .filter_map(|source| imported_project_model(source))
+        .collect();
+    for entry in entries {
+        let Some(asset) = project_import_key(&entry) else {
+            continue;
+        };
+        if inputs.assets.contains_key(&asset) {
+            continue;
+        }
+        let path = checked_path(root, &entry)?;
+        if !path.is_file() {
+            continue;
+        }
+        let (hash, size, bytes) = if retain_blobs {
+            let Some(bytes) = read_if_present(&path, ASSET_LIMIT)? else {
+                continue;
+            };
+            (bytes_hash(&bytes), bytes.len(), Some(bytes))
+        } else {
+            let Some((hash, size)) = hash_if_present(&path, ASSET_LIMIT)? else {
+                continue;
+            };
+            (hash, size, None)
+        };
+        *total += size;
+        if *total > TOTAL_LIMIT {
+            return Err(Error::domain(
+                "INVALID_REQUEST",
+                "Project exceeds 1 GiB input limit",
+            ));
+        }
+        if let Some(bytes) = bytes {
+            blobs.insert(hash.clone(), bytes);
+        }
+        inputs.assets.insert(asset, hash);
+    }
+    Ok(())
+}
+
+/// Deletes hash copies whose original project file is still present.
+fn remove_replaced_import_copies(root: &Path, inputs: &Inputs) -> Result<()> {
+    for relative_dir in ["assets/imports/project", ".cadpad/imports/project"] {
+        let directory = checked_path(root, relative_dir)?;
+        if !directory.is_dir() {
+            continue;
+        }
+        let listed = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if file_gone(&error) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        for entry in listed {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if file_gone(&error) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(error) if file_gone(&error) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if !kind.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let key = format!("imports/project/{}", name.to_string_lossy());
+            if original_import_is_present(root, inputs, &key) {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        let _ = fs::remove_dir(&directory);
+        if let Some(imports) = directory.parent() {
+            let _ = fs::remove_dir(imports);
+        }
+    }
     Ok(())
 }
 /// Saves only into a new directory or a previously bound directory whose inputs
@@ -1403,23 +1766,44 @@ pub(crate) fn read_python_project_excluding(
     entry: &Path,
     excluded: Option<&Path>,
 ) -> Result<(Inputs, BTreeMap<String, Vec<u8>>)> {
-    let entry = entry.canonicalize()?;
-    let root = entry.parent().unwrap();
-    let name = entry
-        .file_name()
-        .unwrap()
-        .to_str()
-        .ok_or_else(|| Error::domain("INVALID_REQUEST", "Entry name must be UTF-8"))?;
-    validate_path(name)?;
+    let (root, name) = match entry.canonicalize() {
+        Ok(path) => {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| Error::domain("INVALID_REQUEST", "Entry name must be UTF-8"))?
+                .to_string();
+            (path.parent().unwrap().to_path_buf(), name)
+        }
+        // Deleted in Finder: keep reading the folder so the missing file is a change.
+        Err(error) if file_gone(&error) => {
+            let root = entry
+                .parent()
+                .ok_or_else(|| {
+                    Error::domain("INVALID_REQUEST", "Python origin has no parent directory")
+                })?
+                .canonicalize()?;
+            let name = entry
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| Error::domain("INVALID_REQUEST", "Entry name must be UTF-8"))?
+                .to_string();
+            (root, name)
+        }
+        Err(error) => return Err(error.into()),
+    };
+    validate_path(&name)?;
     let mut inputs = Inputs {
-        entry_point: name.into(),
+        entry_point: name,
         ..Inputs::default()
     };
     inputs.files.clear();
     let mut paths = Vec::new();
-    scan_files(root, root, &mut paths, true, excluded)?;
+    scan_files(&root, &root, &mut paths, true, excluded)?;
     for path in paths {
-        let bytes = read_bounded(&checked_path(root, &path)?, SOURCE_LIMIT)?;
+        let Some(bytes) = read_if_present(&checked_path(&root, &path)?, SOURCE_LIMIT)? else {
+            continue;
+        };
         inputs.files.insert(
             path,
             String::from_utf8(bytes)
@@ -1431,34 +1815,42 @@ pub(crate) fn read_python_project_excluding(
         ("annotations.json", &mut inputs.annotations),
         ("mechanism.json", &mut inputs.mechanism),
     ] {
-        if checked_path(root, name)?.exists() {
-            *target = json_file(root, name)?;
+        let path = checked_path(&root, name)?;
+        if !path.exists() {
+            continue;
         }
+        let Some(bytes) = read_if_present(&path, SOURCE_LIMIT)? else {
+            continue;
+        };
+        *target = serde_json::from_slice(&bytes)?;
     }
     let mut blobs = BTreeMap::new();
-    let assets = checked_path(root, "assets")?;
+    let assets = checked_path(&root, "assets")?;
     if assets.exists() {
         let mut paths = Vec::new();
         scan_files(&assets, &assets, &mut paths, false, excluded)?;
         let mut total = 0;
         for path in paths {
-            let bytes = read_bounded(&checked_path(&assets, &path)?, ASSET_LIMIT)?;
+            let Some(bytes) = read_if_present(&checked_path(&assets, &path)?, ASSET_LIMIT)? else {
+                continue;
+            };
             total += bytes.len();
             if total > TOTAL_LIMIT {
-                return Err(Error::domain("INVALID_REQUEST", "Assets exceed 256 MiB"));
+                return Err(Error::domain("INVALID_REQUEST", "Assets exceed 1 GiB"));
             }
             let digest = bytes_hash(&bytes);
             inputs.assets.insert(path, digest.clone());
             blobs.insert(digest, bytes);
         }
     }
-    validate_inputs(&inputs)?;
+    let require_entry = entry_must_be_present(&root, &inputs.entry_point)?;
+    validate_project_inputs(&inputs, require_entry)?;
     Ok((inputs, blobs))
 }
 
 #[cfg(test)]
 mod mesh_tests {
-    use super::{list_mesh_files, mesh_path, summarize_stl};
+    use super::{list_mesh_files, list_project_model_tree, mesh_path, summarize_stl};
     use std::fs;
     use std::io::Write;
 
@@ -1535,18 +1927,156 @@ mod mesh_tests {
             vec!["assets/mesh.stl".to_string(), "refs/part.stl".to_string()]
         );
     }
+
+    #[test]
+    fn project_model_tree_hides_generated_import_copies() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("assets/imports/project")).unwrap();
+        fs::create_dir_all(root.path().join("parts")).unwrap();
+        fs::write(
+            root.path().join("assets/imports/project").join("abc.stl"),
+            b"solid\n",
+        )
+        .unwrap();
+        fs::write(root.path().join("assets/named.stl"), b"solid\n").unwrap();
+        fs::write(root.path().join("parts/bracket.stl"), b"solid\n").unwrap();
+
+        let (files, directories) = list_project_model_tree(root.path()).unwrap();
+        assert_eq!(
+            files,
+            vec![
+                "assets/named.stl".to_string(),
+                "parts/bracket.stl".to_string()
+            ]
+        );
+        assert!(directories.iter().any(|path| path == "assets"));
+        assert!(directories.iter().any(|path| path == "parts"));
+        assert!(
+            directories
+                .iter()
+                .all(|path| !path.starts_with("assets/imports"))
+        );
+    }
+
+    #[test]
+    fn project_model_tree_omits_assets_that_only_hold_generated_imports() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("assets/imports/project")).unwrap();
+        fs::create_dir_all(root.path().join("parts")).unwrap();
+        fs::write(
+            root.path().join("assets/imports/project").join("abc.stl"),
+            b"solid\n",
+        )
+        .unwrap();
+        fs::write(root.path().join("parts/bracket.stl"), b"solid\n").unwrap();
+
+        let (files, directories) = list_project_model_tree(root.path()).unwrap();
+        assert_eq!(files, vec!["parts/bracket.stl".to_string()]);
+        assert!(
+            directories
+                .iter()
+                .all(|path| path != "assets" && !path.starts_with("assets/"))
+        );
+    }
+
+    #[test]
+    fn folder_projects_do_not_store_generated_import_copies() {
+        let root = tempfile::tempdir().unwrap();
+        let blobs = tempfile::tempdir().unwrap();
+        let bytes = b"solid mesh\n";
+        let hash = super::bytes_hash(bytes);
+        std::fs::write(blobs.path().join(&hash), bytes).unwrap();
+        let entry = "parts/bracket.stl";
+        let copy = super::project_import_key(entry).unwrap();
+        std::fs::create_dir_all(root.path().join("parts")).unwrap();
+        std::fs::write(root.path().join(entry), bytes).unwrap();
+        std::fs::create_dir_all(root.path().join("assets/imports/project")).unwrap();
+        std::fs::write(
+            root.path()
+                .join("assets/imports/project")
+                .join(format!("{}.stl", crate::hash(entry))),
+            b"stale copy\n",
+        )
+        .unwrap();
+
+        let mut inputs = crate::Inputs::default();
+        inputs.files.insert(
+            "cadpad_view_0.py".into(),
+            "# Generated Cadpad entry point.\n# Project model file: \"parts/bracket.stl\"\nshow(import_stl(\"imports/project/ignored.stl\"), name=\"model\", kind=\"surface\")\n".into(),
+        );
+        inputs.entry_point = "cadpad_view_0.py".into();
+        inputs.assets.insert(copy.clone(), hash.clone());
+        inputs.assets.insert("named.stl".into(), hash.clone());
+        super::write_inputs(root.path(), &inputs, "rev", blobs.path(), None, None, true).unwrap();
+
+        assert!(root.path().join("assets/named.stl").is_file());
+        assert!(!root.path().join("assets/imports").exists());
+        assert!(!root.path().join(".cadpad/imports").exists());
+        assert!(root.path().join(entry).is_file());
+
+        let loaded = super::read_project(root.path()).unwrap();
+        assert_eq!(loaded.inputs.assets.get(&copy), Some(&hash));
+        assert_eq!(loaded.inputs.assets.get("named.stl"), Some(&hash));
+        assert_eq!(
+            loaded.blobs.get(&hash).map(Vec::as_slice),
+            Some(bytes.as_slice())
+        );
+
+        std::fs::create_dir_all(root.path().join(".cadpad/imports/project")).unwrap();
+        let stale = root
+            .path()
+            .join(".cadpad/imports/project")
+            .join(format!("{}.stl", crate::hash(entry)));
+        std::fs::write(&stale, b"stale copy\n").unwrap();
+        let reread = super::read_project(root.path()).unwrap();
+        assert_eq!(reread.inputs.assets.get(&copy), Some(&hash));
+        super::write_inputs(
+            root.path(),
+            &reread.inputs,
+            "rev",
+            blobs.path(),
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(!root.path().join(".cadpad/imports").exists());
+
+        std::fs::write(root.path().join(entry), b"solid edited\n").unwrap();
+        let edited = super::bytes_hash(b"solid edited\n");
+        let changed = super::read_project(root.path()).unwrap();
+        assert_eq!(changed.inputs.assets.get(&copy), Some(&edited));
+    }
 }
 
 #[cfg(test)]
 mod hash_tests {
-    use super::{ASSET_LIMIT, bytes_hash, file_hash};
+    use super::{ASSET_LIMIT, file_hash};
 
     #[test]
     fn streamed_file_hash_matches_bytes_hash_past_the_asset_limit() {
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("big.step");
-        let bytes: Vec<u8> = (0..ASSET_LIMIT + 4096).map(|i| (i % 251) as u8).collect();
-        std::fs::write(&path, &bytes).unwrap();
-        assert_eq!(file_hash(&path).unwrap(), bytes_hash(&bytes));
+        let mut file = std::fs::File::create(&path).unwrap();
+        let mut hasher = Sha256::new();
+        let mut chunk = vec![0u8; 1024 * 1024];
+        let total = ASSET_LIMIT + 4096;
+        let mut offset = 0usize;
+        while offset < total {
+            let count = (total - offset).min(chunk.len());
+            for (index, byte) in chunk[..count].iter_mut().enumerate() {
+                *byte = ((offset + index) % 251) as u8;
+            }
+            file.write_all(&chunk[..count]).unwrap();
+            hasher.update(&chunk[..count]);
+            offset += count;
+        }
+        drop(file);
+        assert_eq!(
+            file_hash(&path).unwrap(),
+            format!("{:x}", hasher.finalize())
+        );
     }
 }

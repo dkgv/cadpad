@@ -296,7 +296,10 @@ async fn failed_reload_and_restart_retain_the_last_good_model_and_unreviewed_ori
         "EXTERNAL_CHANGES"
     );
     std::fs::remove_file(&entry).unwrap();
-    assert!(core.scan_external_changes(&ws).await.is_err());
+    let removed = core.scan_external_changes(&ws).await.unwrap();
+    assert_eq!(removed["changed"], true);
+    assert_eq!(removed["changes"]["main.py"], "deleted");
+    assert!(!entry.exists());
     let destination = temp.path().join("save");
     assert_eq!(
         core.save_project(&ws, &rev, Some(destination.clone()))

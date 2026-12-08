@@ -911,7 +911,41 @@ async fn disk_catalog_tracks_structure_without_rewriting_revisions_or_drafts() {
     assert_eq!(unchanged["unchanged"], true);
     assert!(unchanged.get("files").is_none());
 
-    std::fs::create_dir_all(directory.join("components")).unwrap();
+    std::fs::create_dir_all(directory.join("components/empty")).unwrap();
+    std::fs::create_dir(directory.join(".hidden")).unwrap();
+    std::fs::create_dir(directory.join("node_modules")).unwrap();
+    let index = core
+        .project_source_catalog(ws, revision, Some(fingerprint))
+        .await
+        .unwrap();
+    assert_eq!(
+        index["directories"],
+        json!(["components", "components/empty", "parts"])
+    );
+    assert_ne!(index["fingerprint"], fingerprint);
+
+    std::fs::rename(
+        directory.join("components/empty"),
+        directory.join("components/notes"),
+    )
+    .unwrap();
+    std::fs::write(directory.join("components/notes/README.md"), "# Notes").unwrap();
+    let index = core
+        .project_source_catalog(ws, revision, index["fingerprint"].as_str())
+        .await
+        .unwrap();
+    assert_eq!(
+        index["directories"],
+        json!(["components", "components/notes", "parts"])
+    );
+
+    std::fs::remove_dir_all(directory.join("components/notes")).unwrap();
+    let index = core
+        .project_source_catalog(ws, revision, index["fingerprint"].as_str())
+        .await
+        .unwrap();
+    assert_eq!(index["directories"], json!(["components", "parts"]));
+
     std::fs::rename(
         directory.join("parts/bracket.py"),
         directory.join("components/bracket.py"),
@@ -921,7 +955,7 @@ async fn disk_catalog_tracks_structure_without_rewriting_revisions_or_drafts() {
     std::fs::write(directory.join("components/bracket.py"), "VALUE = 2\n").unwrap();
     std::fs::write(directory.join("new.py"), "# new\n").unwrap();
     let index = core
-        .project_source_catalog(ws, revision, Some(fingerprint))
+        .project_source_catalog(ws, revision, index["fingerprint"].as_str())
         .await
         .unwrap();
     let paths: Vec<_> = index["files"]
@@ -981,12 +1015,17 @@ async fn reading_a_project_never_recreates_a_deleted_entry_file() {
     let core = Core::open(temp.path().join("app"), config()).await.unwrap();
     let opened = core.open_project(directory.clone(), "user").await.unwrap();
     std::fs::remove_file(directory.join("main.py")).unwrap();
-    assert!(portable::read_project(&directory).is_err());
+    let loaded = portable::read_project(&directory).unwrap();
     assert!(
-        core.scan_external_changes(&opened.workspace_id)
-            .await
-            .is_err()
+        !loaded.inputs.files.contains_key("main.py"),
+        "a deleted entry is absent from the read"
     );
+    let scan = core
+        .scan_external_changes(&opened.workspace_id)
+        .await
+        .unwrap();
+    assert_eq!(scan["changed"], true);
+    assert_eq!(scan["changes"]["main.py"], "deleted");
     let catalog = core
         .project_source_catalog(&opened.workspace_id, &opened.base_revision, None)
         .await

@@ -88,15 +88,40 @@ pub(crate) fn stl_model_asset(inputs: &crate::Inputs) -> Option<(String, String)
 pub(crate) async fn read_project_model_file(directory: PathBuf, entry: &str) -> Result<Vec<u8>> {
     let relative = entry.to_owned();
     tokio::task::spawn_blocking(move || {
-        let root = directory.canonicalize()?;
-        let path = portable::checked_path(&root, &relative)?.canonicalize()?;
+        let root = match directory.canonicalize() {
+            Ok(root) => root,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::domain(
+                    "NOT_FOUND",
+                    "This file is no longer in the project",
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let path = portable::checked_path(&root, &relative)?;
+        let path = match path.canonicalize() {
+            Ok(path) => path,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::domain(
+                    "NOT_FOUND",
+                    "This file is no longer in the project",
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        };
         if !path.starts_with(&root) {
             return Err(Error::domain(
                 "INVALID_REQUEST",
                 "Choose a file inside this project",
             ));
         }
-        portable::read_bounded(&path, portable::ASSET_LIMIT)
+        match portable::read_bounded(&path, portable::ASSET_LIMIT) {
+            Err(error) if portable::is_missing(&error) => Err(Error::domain(
+                "NOT_FOUND",
+                "This file is no longer in the project",
+            )),
+            other => other,
+        }
     })
     .await
     .map_err(|_| Error::domain("IO_ERROR", "Could not read project model"))?
@@ -308,16 +333,40 @@ impl Core {
         let relative = path.to_owned();
         let action = action.to_owned();
         tokio::task::spawn_blocking(move || -> Result<_> {
-            let root = directory.canonicalize()?;
+            let root = match directory.canonicalize() {
+                Ok(root) => root,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(Error::domain(
+                        "NOT_FOUND",
+                        "This file is no longer in the project",
+                    ));
+                }
+                Err(error) => return Err(error.into()),
+            };
             let file = portable::checked_path(&root, &relative)?;
-            let canonical = file.canonicalize()?;
+            let canonical = match file.canonicalize() {
+                Ok(path) => path,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(Error::domain(
+                        "NOT_FOUND",
+                        "This file is no longer in the project",
+                    ));
+                }
+                Err(error) => return Err(error.into()),
+            };
             if !canonical.starts_with(&root) {
                 return Err(Error::domain(
                     "INVALID_REQUEST",
                     "Choose an STL file inside this project",
                 ));
             }
-            portable::read_bounded(&canonical, portable::ASSET_LIMIT)
+            match portable::read_bounded(&canonical, portable::ASSET_LIMIT) {
+                Err(error) if portable::is_missing(&error) => Err(Error::domain(
+                    "NOT_FOUND",
+                    "This file is no longer in the project",
+                )),
+                other => other,
+            }
         })
         .await
         .map_err(move |_| Error::domain("IO_ERROR", format!("Could not {action} the STL file")))?
@@ -636,8 +685,13 @@ impl Core {
         };
         for (name, digest) in &inputs.assets {
             if !self.root.join("blobs").join(digest).is_file() {
-                let bytes =
-                    read_project_model_file(directory.clone(), &format!("assets/{name}")).await?;
+                let path =
+                    if let Some(entry) = portable::original_model_for_import(&inputs.files, name) {
+                        entry
+                    } else {
+                        portable::stored_asset_relative(&directory, name)?
+                    };
+                let bytes = read_project_model_file(directory.clone(), &path).await?;
                 if portable::bytes_hash(&bytes) != *digest {
                     return Err(Error::domain("REVISION_CONFLICT", "Preview asset changed"));
                 }
@@ -1489,14 +1543,16 @@ impl Core {
             }
         };
         if let Some(directory) = directory {
-            let (mut sources, models) =
+            let (mut sources, (models, directories)) =
                 tokio::try_join!(Self::catalog_sources(directory.clone()), async move {
-                    tokio::task::spawn_blocking(move || portable::list_model_files(&directory))
-                        .await
-                        .map_err(|_| Error::domain("IO_ERROR", "Could not list project models"))?
+                    tokio::task::spawn_blocking(move || {
+                        portable::list_project_model_tree(&directory)
+                    })
+                    .await
+                    .map_err(|_| Error::domain("IO_ERROR", "Could not list project models"))?
                 })?;
             sources.extend(overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
-            let observed = crate::hash(&serde_json::to_string(&(&sources, &models))?);
+            let observed = crate::hash(&serde_json::to_string(&(&sources, &models, &directories))?);
             if fingerprint == Some(observed.as_str()) {
                 return Ok(json!({"unchanged":true,"fingerprint":observed}));
             }
@@ -1521,6 +1577,7 @@ impl Core {
                     })
                 }));
             }
+            index["directories"] = json!(directories);
             index["fingerprint"] = json!(observed);
             return Ok(index);
         }
@@ -1555,10 +1612,13 @@ impl Core {
             let mut sources = std::collections::BTreeMap::new();
             let mut total = 0;
             for path in portable::python_entry_points(&root)? {
-                let bytes = portable::read_bounded(
+                let Some(bytes) = portable::read_if_present(
                     &portable::checked_path(&root, &path)?,
                     portable::SOURCE_LIMIT,
-                )?;
+                )?
+                else {
+                    continue;
+                };
                 total += bytes.len();
                 if total > 8 * portable::SOURCE_LIMIT {
                     return Err(Error::domain(

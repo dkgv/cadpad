@@ -217,6 +217,8 @@ mod tests {
         let mut changes = root.changes.clone();
         settle(&mut changes).await;
         std::fs::create_dir(directory.join("nested")).unwrap();
+        changed(&mut changes).await;
+        settle(&mut changes).await;
         std::fs::write(directory.join("nested/model.py"), "# new").unwrap();
         changed(&mut changes).await;
         settle(&mut changes).await;

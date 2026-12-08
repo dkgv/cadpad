@@ -61,15 +61,23 @@ impl Origin {
         let parent = self.entry.parent().ok_or_else(|| {
             Error::domain("INVALID_REQUEST", "Python origin has no parent directory")
         })?;
-        if parent.canonicalize()? != parent
-            || std::fs::symlink_metadata(&self.entry)?
-                .file_type()
-                .is_symlink()
-        {
+        if parent.canonicalize()? != parent {
             return Err(Error::domain(
                 "INVALID_REQUEST",
                 "Python origin moved or became a symlink; reopen its intended location",
             ));
+        }
+        match std::fs::symlink_metadata(&self.entry) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(Error::domain(
+                    "INVALID_REQUEST",
+                    "Python origin moved or became a symlink; reopen its intended location",
+                ));
+            }
+            // Removed outside Cadpad. The read reports that file as deleted.
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
         if parent.join("project.json").exists() {
             return Err(Error::domain(

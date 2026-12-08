@@ -125,8 +125,15 @@ pub fn current_files(directory: &Path) -> Result<CurrentFiles> {
     for path in portable::list_model_files(directory)? {
         let file = portable::checked_path(directory, &path)?;
         // Streamed: one oversized model (a full-machine STEP) must not
-        // fail every placement and face lookup in the project.
-        files.insert(path, portable::file_hash_cached(&file)?);
+        // fail every placement and face lookup in the project. A file removed
+        // in Finder between the listing and the hash is simply gone.
+        match portable::file_hash_cached(&file) {
+            Ok(hash) => {
+                files.insert(path, hash);
+            }
+            Err(error) if portable::is_missing(&error) => {}
+            Err(error) => return Err(error),
+        }
     }
     Ok(files)
 }

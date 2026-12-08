@@ -614,7 +614,7 @@ impl Core {
         let _publication = self.blob_publication.read().await;
         portable::relative(name)?;
         if bytes.len() > portable::ASSET_LIMIT {
-            return Err(Error::domain("INVALID_REQUEST", "Asset exceeds 64 MiB"));
+            return Err(Error::domain("INVALID_REQUEST", "Asset exceeds 256 MiB"));
         }
         let digest = self.store_asset_blob(bytes).await?;
         let mut workspaces = self.workspace(workspace_id).await?;
@@ -922,14 +922,14 @@ impl Core {
             if !metadata.is_file() || metadata.len() > portable::ASSET_LIMIT as u64 {
                 return Err(Error::domain(
                     "INVALID_REQUEST",
-                    "Managed asset exceeds 64 MiB or is not a regular file",
+                    "Managed asset exceeds 256 MiB or is not a regular file",
                 ));
             }
             total += metadata.len();
-            if total > 256 * 1024 * 1024 {
+            if total > portable::TOTAL_LIMIT as u64 {
                 return Err(Error::domain(
                     "INVALID_REQUEST",
-                    "Project exceeds 256 MiB input limit",
+                    "Project exceeds 1 GiB input limit",
                 ));
             }
         }
