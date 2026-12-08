@@ -4,20 +4,32 @@ import * as THREE from 'three';
 export function stlPreviewViewport(container:HTMLElement,onFrame:()=>void){
   const scene=new THREE.Scene();
   const camera=new THREE.OrthographicCamera();
+  const rest=new THREE.Color(0xb7c8d2);
+  const dim=new THREE.Color(0x9aafc0);
   const material=new THREE.MeshStandardMaterial({color:0xb7c8d2,roughness:0.65,flatShading:true,side:THREE.DoubleSide});
   const light=new THREE.DirectionalLight(0xffffff,2.5);
+  const fill=new THREE.AmbientLight(0xffffff,1.4);
   light.position.set(1,-2,3);
-  scene.add(light,new THREE.AmbientLight(0xffffff,1.4));
+  scene.add(light,fill);
   const bounds=new THREE.Box3();
+  const sphere=new THREE.Sphere();
   const meshes:THREE.Mesh[]=[];
+  const reduced=typeof matchMedia==='function'&&matchMedia('(prefers-reduced-motion: reduce)').matches;
   let renderer:THREE.WebGLRenderer|undefined;
   let frame:number|undefined,paint:number|undefined;
   let unavailable=false,shown=false;
-  function draw(){
+  function tint(now:number){
+    const wave=reduced?0.7:0.5-0.5*Math.cos(now*0.0042);
+    material.color.copy(rest).lerp(dim,(1-wave)*0.6);
+    light.intensity=1.9+0.6*wave;
+    fill.intensity=1.05+0.35*wave;
+  }
+  function draw(now:number){
     frame=undefined;
     const width=container.clientWidth,height=container.clientHeight;
     if(!renderer||width<1||height<1||bounds.isEmpty())return;
-    const sphere=bounds.getBoundingSphere(new THREE.Sphere());
+    tint(now);
+    bounds.getBoundingSphere(sphere);
     const radius=Math.max(sphere.radius,0.001);
     const aspect=width/height;
     const halfHeight=1.08*radius/Math.min(1,aspect);
@@ -37,9 +49,12 @@ export function stlPreviewViewport(container:HTMLElement,onFrame:()=>void){
       container.style.visibility='visible';
       paint=requestAnimationFrame(()=>{if(!document.hidden)onFrame();});
     }
+    if(!reduced&&!document.hidden)schedule();
   }
   const direction=new THREE.Vector3(1,-1,1).normalize();
   const schedule=()=>{if(frame===undefined)frame=requestAnimationFrame(draw);};
+  const resume=()=>{if(!document.hidden)schedule();};
+  document.addEventListener('visibilitychange',resume);
   const resize=typeof ResizeObserver==='undefined'?undefined:new ResizeObserver(schedule);
   resize?.observe(container);
   function add(chunk:ArrayBuffer){
@@ -60,6 +75,7 @@ export function stlPreviewViewport(container:HTMLElement,onFrame:()=>void){
     schedule();
   }
   function dispose(){
+    document.removeEventListener('visibilitychange',resume);
     resize?.disconnect();
     if(frame!==undefined)cancelAnimationFrame(frame);
     if(paint!==undefined)cancelAnimationFrame(paint);
