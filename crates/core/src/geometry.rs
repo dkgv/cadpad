@@ -192,6 +192,31 @@ pub enum GeometryCircle {
         measure: annotations::CircleMeasure,
     },
 }
+/// A cylinder fitted to the triangles next to a flat mesh face.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct FittedRound {
+    pub axis_point: [f64; 3],
+    pub axis_direction: [f64; 3],
+    pub radius_mm: f64,
+    pub fit_error_mm: f64,
+    pub axial_min_mm: f64,
+    pub axial_max_mm: f64,
+}
+/// A planar mesh patch that cuts a round section, measured in millimetres.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct MeshSection {
+    pub axis: [f64; 3],
+    pub axis_point: [f64; 3],
+    pub normal: [f64; 3],
+    pub axial_min_mm: f64,
+    pub axial_max_mm: f64,
+    /// Furthest vertex of the section along `normal`, measured from `axis_point`.
+    pub extent_mm: f64,
+    pub plane_offset_mm: f64,
+    pub crest_radius_mm: f64,
+    /// The patch runs the whole round section, rather than a short flat on a longer one.
+    pub spans_section: bool,
+}
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct FaceProperties {
     pub surface_type: String,
