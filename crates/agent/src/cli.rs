@@ -278,6 +278,10 @@ pub struct LaunchRequest<'a> {
     pub client_name: &'a str,
     /// Empty means the CLI's own default. A saved backend label is treated the same way.
     pub model: &'a str,
+    /// Provider conversation to continue. Absent starts a new one.
+    pub session: Option<&'a str>,
+    /// Durable directory for this chat. Absent uses a temporary directory removed after the turn.
+    pub work_dir: Option<&'a Path>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -648,6 +652,17 @@ pub async fn list_models(backend: Backend) -> Vec<ModelChoice> {
 pub struct Launch {
     pub child: Child,
     pub work_dir: PathBuf,
+    /// Remove `work_dir` when the process ends. Durable chat directories stay.
+    pub cleanup: bool,
+}
+
+/// Ids are passed as one CLI argument. Flags, whitespace and odd punctuation are rejected.
+pub fn valid_session_id(id: &str) -> bool {
+    (8..=200).contains(&id.len())
+        && !id.starts_with('-')
+        && id
+            .chars()
+            .all(|char| char.is_ascii_alphanumeric() || matches!(char, '-' | '_'))
 }
 
 /// Codex config values are TOML basic strings; JSON string escaping is compatible.
@@ -670,7 +685,15 @@ pub async fn spawn(request: LaunchRequest<'_>) -> Result<Launch> {
             "Cadpad MCP bridge is missing; restart through the desktop launcher",
         ));
     }
-    let work_dir = std::env::temp_dir().join(format!("cadpad-cli-{}", uuid::Uuid::new_v4()));
+    let session = request.session.filter(|id| valid_session_id(id));
+    let (work_dir, cleanup) = if let Some(dir) = request.work_dir {
+        (dir.to_path_buf(), false)
+    } else {
+        (
+            std::env::temp_dir().join(format!("cadpad-cli-{}", uuid::Uuid::new_v4())),
+            true,
+        )
+    };
     tokio::fs::create_dir_all(&work_dir).await?;
     let mcp = json!({
         "mcpServers": {
@@ -700,7 +723,7 @@ pub async fn spawn(request: LaunchRequest<'_>) -> Result<Launch> {
          Available Cadpad MCP commands (discover the input schemas you need through the connected server in one lookup when possible; reuse discovered schemas for the rest of the turn, and do not rediscover before each call):
 {catalog}
 
-         Modeling workflow: get_project first. Use search_source across the project, optionally narrowing by path. Pass publication-hit entities directly to inspect and use their instance_id to correlate capture metadata. Read surrounding lines with read_source. Use read_source when you need the full file. Use trace_cad_edge for native edge adjacency and observed operation sites. For an STL edge use trace_mesh_edges, and use match_mesh_edge if the user identifies a corresponding CAD tab. Read-only lookup and edge tracing in that explicitly identified tab within this project are allowed. Use trace_part_source for a component publication site or linked asset path. Use update_source to stage changes, build the returned draft,          and poll get_job until terminal. A failed build leaves the previous model displayed; repair the draft rather than claiming success.          After success, get_project again and use inspect for geometry properties (mesh accuracy for STL) and capture_views with single=true to check the visible result. For multiple angles omit single; for before/after comparisons capture_views before editing, retain capture_id, then compare_views after building with current revision and pose_version.          If the project folder changed outside Cadpad, call redraw_canvas to re-present the viewport and re-check the disk, then poll get_project before capturing. Only claim a change is reflected in the canvas after verifying the committed revision. Use managed asset tools for imports;          an STL reference mesh is not an editable parametric solid. For rigid tweaks on STL assets use transform_mesh; use check_printability for slicer triage (watertightness, build volume, feature size, overhangs) and re-run it after edits. Keep all other project calls scoped to this workspace.          Use the connected cadpad MCP commands directly rather than asking the user to run them.",
+         Modeling workflow: get_project first. Use search_source across the project, optionally narrowing by path. Pass publication-hit entities directly to inspect and use their instance_id to correlate capture metadata. Read surrounding lines with read_source. Use read_source when you need the full file. Use trace_cad_edge for native edge adjacency and observed operation sites. For an STL edge use trace_mesh_edges, and use match_mesh_edge if the user identifies a corresponding CAD tab. Read-only lookup and edge tracing in that explicitly identified tab within this project are allowed. Use trace_part_source for a component publication site or linked asset path. Use update_source to stage changes, build the returned draft,          and poll get_job until terminal. A failed build leaves the previous model displayed; repair the draft rather than claiming success.          After success, get_project again and use inspect for geometry properties (mesh accuracy for STL) and capture_views with single=true to check the visible result. For multiple angles omit single; for before/after comparisons capture_views before editing, retain capture_id, then compare_views after building with current revision and pose_version.          If the project folder changed outside Cadpad, call redraw_canvas to re-present the viewport and re-check the disk, then poll get_project before capturing. redraw_canvas refreshes the file already on screen and does not open a different file. When you create a new model file, or rename the open file and write a replacement, call open_model on the project-relative path the user should see before you finish. A path written in the reply does not switch the canvas. Only claim a change is reflected in the canvas after verifying the committed revision. Use managed asset tools for imports;          an STL reference mesh is not an editable parametric solid. For rigid tweaks on STL assets use transform_mesh. For a standalone STL, call inspect with local_context=true before any mesh edit. When the user picked faces, pass the picks straight to the selection tools and let Cadpad choose the edit: a face to round, or to follow a neighboring round, goes to round_mesh_corner (omit radius_mm unless the user gave one; Cadpad measures it from the neighboring round); a step, pad or slanted face whose end must be flush or level with another face or edge goes to make_mesh_flush with the out-of-level pick as face and the other as reference (or reference_edge for an edge): it raises (adds material) or lowers (removes material) the face's end onto the reference plane, or onto the level of the reference's extreme end when the reference is a wall, and change.reading states which and by how much. Height, top and bottom mean the model's +Z and -Z unless the user says otherwise; read a face's extent along Z from its reading (it reads Spans Z lo-hi mm, n mm tall), not from its width. A refusal that lists faces next to the reference is retryable: pick one of those and call again; an edge the user wants moved, dragged, snapped or lined up with another edge, a face or a point goes to move_mesh_edge with the edge pick as edge and exactly one of to_edge, to_face, to_point or offset_mm; a small face where two surfaces fail to line up (a step, sliver or seam) goes to remove_mesh_step with that face as face (add keep, a face or edge on the side that stays, when it asks which); a face to carry out to an edge or face, replacing any round, chamfer or ledge in between with a sharp corner (optionally at another face's height) goes to extend_mesh_face with that face as face, the stop pick as to_face or to_edge, and the height pick as level_with. Take a face's shape from its reading's surface type (a Plane is flat); do not infer slant from neighbouring faces. Use stage_mesh_edit only for edits those five do not cover; continue_plane only when the reading gives a cut plane and a boundary that contains the removed material. Build the returned draft so the edit becomes one revision of the open STL. Every staged edit returns change: read change.max_deviation_mm and change.reading, then after the build capture_views with single=true and frame_bounds set to the change bounds (instance_id model) to check the result, and tell the user how far the surface moved. Never call an edit done from the build status alone. UNSUPPORTED_EDIT and MESH_EDIT_FAILED are terminal for that edit: tell the user what failed and stop; do not try other operations to work around it. inspect reports folded_triangles when a mesh face has triangles folded over themselves (coplanar, opposite-facing and overlapping); repair_mesh_folds removes them. Do not parse the STL, write a mesh script, use a shell, or stage a Python builder for an open STL. A mesh selection's reading is the face; produced_by from trace_part_source is the only builder link, so do not infer one from the file name. replace_model points this workspace at that builder or another project STL or STEP and builds it. Use check_printability for slicer triage (watertightness, build volume, feature size, overhangs) and re-run it after edits. Keep all other project calls scoped to this workspace.          Use the connected cadpad MCP commands directly rather than asking the user to run them.",
         request.workspace_id
     );
     let system = format!(
@@ -720,7 +743,8 @@ pub async fn spawn(request: LaunchRequest<'_>) -> Result<Launch> {
         Backend::ClaudeCli => {
             let mcp_path = work_dir.join("mcp.json");
             tokio::fs::write(&mcp_path, serde_json::to_vec_pretty(&mcp)?).await?;
-            Command::new(&binary)
+            let mut command = Command::new(&binary);
+            command
                 .current_dir(&work_dir)
                 .env_remove("ANTHROPIC_API_KEY")
                 .env_remove("ANTHROPIC_AUTH_TOKEN")
@@ -742,7 +766,11 @@ pub async fn spawn(request: LaunchRequest<'_>) -> Result<Launch> {
                     "--append-system-prompt",
                     &system,
                 ])
-                .args(model_args)
+                .args(model_args);
+            if let Some(id) = session {
+                command.args(["--resume", id]);
+            }
+            command
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -764,29 +792,37 @@ pub async fn spawn(request: LaunchRequest<'_>) -> Result<Launch> {
                 toml_string(request.client_name)
             );
             tokio::fs::write(work_dir.join("AGENTS.md"), system.as_bytes()).await?;
-            Command::new(&binary)
+            let mut command = Command::new(&binary);
+            command
                 .current_dir(&work_dir)
                 .env_remove("OPENAI_API_KEY")
-                .env_remove("CODEX_API_KEY")
-                .args([
-                    "exec",
-                    "--json",
-                    "--sandbox",
-                    "workspace-write",
-                    "--skip-git-repo-check",
-                    "-c",
-                    "approval_policy=\"never\"",
-                    // approval_policy=never suppresses the prompt, so every MCP
-                    // tool call fails with "requires approval" unless the
-                    // Cadpad server is set to auto-approve its tools.
-                    "-c",
-                    "mcp_servers.cadpad.default_tools_approval_mode=\"approve\"",
-                    "-c",
-                    &command_config,
-                    "-c",
-                    &args_config,
-                    request.prompt,
-                ])
+                .env_remove("CODEX_API_KEY");
+            // `exec resume` has no --sandbox flag; the same policy is a config override.
+            if session.is_some() {
+                command.args(["exec", "resume"]);
+            } else {
+                command.args(["exec", "--sandbox", "workspace-write"]);
+            }
+            command.args([
+                "--json",
+                "--skip-git-repo-check",
+                "-c",
+                "approval_policy=\"never\"",
+                // approval_policy=never suppresses the prompt, so every MCP
+                // tool call fails with "requires approval" unless the
+                // Cadpad server is set to auto-approve its tools.
+                "-c",
+                "mcp_servers.cadpad.default_tools_approval_mode=\"approve\"",
+            ]);
+            if session.is_some() {
+                command.args(["-c", "sandbox_mode=\"workspace-write\""]);
+            }
+            command.args(["-c", &command_config, "-c", &args_config]);
+            if let Some(id) = session {
+                command.arg(id);
+            }
+            command
+                .arg(request.prompt)
                 .args(model_args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -803,7 +839,8 @@ pub async fn spawn(request: LaunchRequest<'_>) -> Result<Launch> {
             )
             .await?;
             tokio::fs::write(work_dir.join("AGENTS.md"), system.as_bytes()).await?;
-            Command::new(&binary)
+            let mut command = Command::new(&binary);
+            command
                 .current_dir(&work_dir)
                 .env_remove("CURSOR_API_KEY")
                 .args([
@@ -817,8 +854,12 @@ pub async fn spawn(request: LaunchRequest<'_>) -> Result<Launch> {
                     "--sandbox",
                     "enabled",
                     "--trust",
-                    "--workspace",
-                ])
+                ]);
+            if let Some(id) = session {
+                command.args(["--resume", id]);
+            }
+            command
+                .arg("--workspace")
                 .arg(&work_dir)
                 .args(model_args)
                 .stdin(Stdio::null())
@@ -829,7 +870,8 @@ pub async fn spawn(request: LaunchRequest<'_>) -> Result<Launch> {
         }
         Backend::OpenCodeCli => {
             let config = opencode_config(request.bridge, request.client_name, &system);
-            Command::new(&binary)
+            let mut command = Command::new(&binary);
+            command
                 .current_dir(&work_dir)
                 .env("PWD", &work_dir)
                 .env("OPENCODE_CONFIG_CONTENT", serde_json::to_string(&config)?)
@@ -842,7 +884,11 @@ pub async fn spawn(request: LaunchRequest<'_>) -> Result<Launch> {
                     "--agent",
                     "cadpad",
                 ])
-                .args(model_args)
+                .args(model_args);
+            if let Some(id) = session {
+                command.args(["--session", id]);
+            }
+            command
                 .arg("--")
                 .arg(request.prompt)
                 .stdin(Stdio::null())
@@ -861,7 +907,8 @@ pub async fn spawn(request: LaunchRequest<'_>) -> Result<Launch> {
             .await?;
             tokio::fs::write(work_dir.join("AGENTS.md"), system.as_bytes()).await?;
             let settings = json!({"trustedWorkspaces": [&work_dir]});
-            Command::new(&binary)
+            let mut command = Command::new(&binary);
+            command
                 .current_dir(&work_dir)
                 .args([
                     "-p",
@@ -872,7 +919,11 @@ pub async fn spawn(request: LaunchRequest<'_>) -> Result<Launch> {
                     "--settings",
                 ])
                 .arg(serde_json::to_string(&settings)?)
-                .args(model_args)
+                .args(model_args);
+            if let Some(id) = session {
+                command.args(["--conversation", id]);
+            }
+            command
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -892,7 +943,11 @@ pub async fn spawn(request: LaunchRequest<'_>) -> Result<Launch> {
             format!("Could not start {}", request.backend.label()),
         )
     })?;
-    Ok(Launch { child, work_dir })
+    Ok(Launch {
+        child,
+        work_dir,
+        cleanup,
+    })
 }
 
 /// OpenCode v2 configuration is scoped to this process. The dedicated agent
@@ -937,6 +992,8 @@ pub enum StreamEvent {
         id: Option<String>,
         name: String,
         error: bool,
+        /// Short failure reason when `error` is true.
+        message: Option<String>,
     },
     Usage(crate::provider::TokenUsage),
     /// One model request's prompt size and/or the model's context window.
@@ -944,7 +1001,29 @@ pub enum StreamEvent {
         tokens: Option<u64>,
         window: Option<u64>,
     },
+    /// Provider conversation id, so the next turn can resume instead of replaying history.
+    Session(String),
     Done,
+}
+
+/// Conversation id from a CLI event, when that event carries one.
+fn conversation_id(value: &Value) -> Option<String> {
+    for key in ["session_id", "sessionID", "thread_id", "conversation_id"] {
+        if let Some(id) = session_text(value.get(key)) {
+            return Some(id);
+        }
+    }
+    for key in ["result", "init", "step_update"] {
+        if let Some(id) = value.get(key).and_then(conversation_id) {
+            return Some(id);
+        }
+    }
+    session_text(value.get("thread").and_then(|thread| thread.get("id")))
+}
+
+fn session_text(value: Option<&Value>) -> Option<String> {
+    let id = value?.as_str()?.trim();
+    valid_session_id(id).then(|| id.to_string())
 }
 
 fn usage_then_done(value: &Value) -> Vec<StreamEvent> {
@@ -1029,6 +1108,8 @@ pub struct StreamParser {
     antigravity_started: std::collections::HashSet<u64>,
     /// Antigravity agent_response steps that streamed visible text.
     antigravity_text: std::collections::HashSet<u64>,
+    /// Conversation id already emitted for this run.
+    session: Option<String>,
 }
 
 impl StreamParser {
@@ -1047,14 +1128,21 @@ impl StreamParser {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             return vec![];
         };
-        match self.backend {
+        let mut events = match self.backend {
             Some(Backend::ClaudeCli) => self.claude(&value),
             Some(Backend::CursorCli) => self.cursor(&value),
             Some(Backend::CodexCli) => codex(&value),
             Some(Backend::OpenCodeCli) => opencode(&value),
             Some(Backend::AntigravityCli) => self.antigravity(&value),
             _ => vec![],
+        };
+        if let Some(id) = conversation_id(&value)
+            && self.session.as_deref() != Some(&id)
+        {
+            self.session = Some(id.clone());
+            events.insert(0, StreamEvent::Session(id));
         }
+        events
     }
 
     fn claude(&mut self, value: &Value) -> Vec<StreamEvent> {
@@ -1150,10 +1238,16 @@ impl StreamParser {
                         .as_ref()
                         .and_then(|id| self.claude_tools.get(id).cloned())
                         .unwrap_or_else(|| "tool".into());
+                    let error = block["is_error"].as_bool().unwrap_or(false);
                     StreamEvent::ToolFinished {
                         id,
                         name,
-                        error: block["is_error"].as_bool().unwrap_or(false),
+                        error,
+                        message: if error {
+                            crate::activity::tool_error_message(block)
+                        } else {
+                            None
+                        },
                     }
                 })
                 .collect(),
@@ -1177,7 +1271,16 @@ fn extract_cursor_name(call: &Value, args: &Value) -> Option<String> {
         .map(tool_name)
 }
 
-fn cursor_tool(value: &Value) -> (Option<String>, String, Option<String>, Option<String>, bool) {
+fn cursor_tool(
+    value: &Value,
+) -> (
+    Option<String>,
+    String,
+    Option<String>,
+    Option<String>,
+    bool,
+    Option<String>,
+) {
     let id = value["call_id"]
         .as_str()
         .or_else(|| value["tool_call"]["toolCallId"].as_str())
@@ -1191,7 +1294,7 @@ fn cursor_tool(value: &Value) -> (Option<String>, String, Option<String>, Option
         let fallback = extract_cursor_name(&value["tool_call"], value)
             .or_else(|| extract_cursor_name(value, &Value::Null))
             .unwrap_or_else(|| "tool".into());
-        return (id, fallback, None, None, false);
+        return (id, fallback, None, None, false, None);
     };
     let parsed_args;
     let args = match call.get("args").or_else(|| call.get("arguments")) {
@@ -1217,12 +1320,21 @@ fn cursor_tool(value: &Value) -> (Option<String>, String, Option<String>, Option
     let error = result.get("error").is_some()
         || result.get("failure").is_some()
         || result["success"]["isError"].as_bool().unwrap_or(false);
+    let message = if error {
+        crate::activity::tool_error_message(result)
+            .or_else(|| crate::activity::tool_error_message(&result["error"]))
+            .or_else(|| crate::activity::tool_error_message(&result["failure"]))
+            .or_else(|| crate::activity::tool_error_message(&result["success"]))
+    } else {
+        None
+    };
     (
         id,
         name,
         detail.or(described.detail),
         described.label,
         error,
+        message,
     )
 }
 
@@ -1272,7 +1384,7 @@ fn cursor(value: &Value) -> Vec<StreamEvent> {
             .unwrap_or_default(),
         ("thinking", "completed") => vec![StreamEvent::ThinkingDone],
         ("tool_call", "started") => {
-            let (id, name, detail, label, _) = cursor_tool(value);
+            let (id, name, detail, label, _, _) = cursor_tool(value);
             vec![StreamEvent::ToolStarted {
                 id,
                 name,
@@ -1281,8 +1393,13 @@ fn cursor(value: &Value) -> Vec<StreamEvent> {
             }]
         }
         ("tool_call", "completed") => {
-            let (id, name, _, _, error) = cursor_tool(value);
-            vec![StreamEvent::ToolFinished { id, name, error }]
+            let (id, name, _, _, error, message) = cursor_tool(value);
+            vec![StreamEvent::ToolFinished {
+                id,
+                name,
+                error,
+                message,
+            }]
         }
         ("result", _) => usage_then_done(value),
         _ => vec![],
@@ -1323,11 +1440,17 @@ fn codex(value: &Value) -> Vec<StreamEvent> {
             ("mcp_tool_call", "completed") => {
                 let raw_name = tool_name(item["tool"].as_str().unwrap_or("tool"));
                 let (name, _) = unwrap_meta_tool(raw_name, item.get("arguments"));
+                let error = item["status"] == "failed"
+                    || item.get("error").is_some_and(|e| !e.is_null());
                 vec![StreamEvent::ToolFinished {
                     id,
                     name,
-                    error: item["status"] == "failed"
-                        || item.get("error").is_some_and(|e| !e.is_null()),
+                    error,
+                    message: if error {
+                        crate::activity::tool_error_message(item)
+                    } else {
+                        None
+                    },
                 }]
             }
             ("command_execution", "started") => vec![StreamEvent::ToolStarted {
@@ -1336,11 +1459,19 @@ fn codex(value: &Value) -> Vec<StreamEvent> {
                 label: None,
                 detail: item["command"].as_str().map(str::to_string),
             }],
-            ("command_execution", "completed") => vec![StreamEvent::ToolFinished {
-                id,
-                name: "cli:command".into(),
-                error: item["status"] == "failed",
-            }],
+            ("command_execution", "completed") => {
+                let error = item["status"] == "failed";
+                vec![StreamEvent::ToolFinished {
+                    id,
+                    name: "cli:command".into(),
+                    error,
+                    message: if error {
+                        crate::activity::tool_error_message(item)
+                    } else {
+                        None
+                    },
+                }]
+            }
             _ => vec![],
         };
     }
@@ -1369,11 +1500,19 @@ fn codex(value: &Value) -> Vec<StreamEvent> {
                 detail: described.detail,
             }]
         }
-        "tool_result" | "function_call_output" => vec![StreamEvent::ToolFinished {
-            id: value["call_id"].as_str().map(str::to_string),
-            name: tool_name(value["name"].as_str().unwrap_or("tool")),
-            error: value["is_error"].as_bool().unwrap_or(false),
-        }],
+        "tool_result" | "function_call_output" => {
+            let error = value["is_error"].as_bool().unwrap_or(false);
+            vec![StreamEvent::ToolFinished {
+                id: value["call_id"].as_str().map(str::to_string),
+                name: tool_name(value["name"].as_str().unwrap_or("tool")),
+                error,
+                message: if error {
+                    crate::activity::tool_error_message(value)
+                } else {
+                    None
+                },
+            }]
+        }
         "turn.completed" | "result" => usage_then_done(value),
         _ => vec![],
     }
@@ -1412,6 +1551,7 @@ fn opencode(value: &Value) -> Vec<StreamEvent> {
             // OpenCode reports tools only after completion. Emit the pair so
             // the chat still records the call and its outcome.
             let described = crate::activity::describe(&name, input.as_ref());
+            let error = status == "error";
             vec![
                 StreamEvent::ToolStarted {
                     id: id.clone(),
@@ -1422,7 +1562,13 @@ fn opencode(value: &Value) -> Vec<StreamEvent> {
                 StreamEvent::ToolFinished {
                     id,
                     name,
-                    error: status == "error",
+                    error,
+                    message: if error {
+                        crate::activity::tool_error_message(&part["state"])
+                            .or_else(|| crate::activity::tool_error_message(part))
+                    } else {
+                        None
+                    },
                 },
             ]
         }
@@ -1514,6 +1660,12 @@ impl StreamParser {
                             id: id.clone(),
                             name: name.clone(),
                             error,
+                            message: if error {
+                                crate::activity::tool_error_message(info)
+                                    .or_else(|| crate::activity::tool_error_message(step))
+                            } else {
+                                None
+                            },
                         };
                         if started {
                             vec![finished]
@@ -1704,7 +1856,9 @@ pub async fn drive(
             let _ = task.await;
         }
     }
-    let _ = tokio::fs::remove_dir_all(&launch.work_dir).await;
+    if launch.cleanup {
+        let _ = tokio::fs::remove_dir_all(&launch.work_dir).await;
+    }
     match result {
         Err(Error::Domain {
             code,

@@ -1771,13 +1771,48 @@ test('agent replies stream thinking, tool hints and markdown, then collapse into
   assert.match(panel().querySelector('.agent-status').textContent,/^Thinking…/,'Between steps the bottom line only says Thinking');
   // Finished: the reply text leads, and the work collapses into a summary.
   messages=[{role:'user',text:'Remove the floating cube'},{role:'assistant',text:"I'll open `model.py`.\n\nRemoved the **stop** cube.",
-    steps:[{kind:'thinking',text:'Looking for the stop cube',done:true},{kind:'tool',name:'read_source',label:'Reading the source',state:'done',started_at:100,finished_at:121},{kind:'tool',name:'build',label:'Building geometry',state:'failed',started_at:200,finished_at:233}]}];
+    steps:[{kind:'thinking',text:'Looking for the stop cube',done:true},{kind:'tool',name:'read_source',label:'Reading the source',state:'done',started_at:100,finished_at:121},{kind:'tool',name:'build',label:'Building geometry',state:'failed',error:'REVISION_CONFLICT: get_project before continuing',started_at:200,finished_at:233}]}];
   await send('turn_finished',{...turn,state:'succeeded',activity:'Finished'});await flush();
   const reply=[...panel().querySelectorAll('.chat-message.assistant')].pop();
-  assert.equal(reply.querySelector('details.step-summary summary').textContent,'2 steps · 1 needed another try');
+  assert.equal(reply.querySelector('details.step-summary .step-summary-label').textContent,'2 steps · 1 needed another try');
+  assert.equal(reply.querySelector('details.step-summary .step-toggle-nested').textContent,'Expand all');
   assert.equal(reply.querySelector('details.step-tool-group summary').textContent,'2 tool calls54ms · 1 needed another try');
+  assert.match(reply.querySelector('.step-tool.is-failed .step-detail.is-error').textContent,/REVISION_CONFLICT: get_project before continuing/);
   assert.equal(reply.querySelector('.markdown > p:last-child strong').textContent,'stop');
   assert.equal(panel().querySelector('.agent-status'),null,'No live status after the turn ends');
+});
+
+test('finished reply can expand and collapse every nested steps disclosure',async()=>{
+  let messages=[];
+  const panel=()=>document.getElementById('panel-assistant');
+  const invoke=harness.invoke.bind(harness);
+  harness.invoke=async(command,args)=>command==='agent_conversation'?{messages,turn:null}:invoke(command,args);
+  messages=[
+    {role:'user',text:'Trim the pad'},
+    {role:'assistant',text:'Done.',steps:[
+      {kind:'thinking',text:'Inspect the pad face first.',done:true},
+      {kind:'tool',name:'inspect',label:'Reading your selection',state:'done',started_at:100,finished_at:200},
+      {kind:'tool',name:'stage_mesh_edit',label:'Staging the mesh edit',state:'done',started_at:200,finished_at:280},
+      {kind:'thinking',text:'Verify the cut against C.',done:true},
+    ]},
+  ];
+  await act(async()=>{harness.agent.onmessage({kind:'turn_finished',workspace_id:'workspace-1',turn_id:'nested-steps'});await flush();});
+  const reply=[...panel().querySelectorAll('.chat-message.assistant')].pop();
+  const summary=reply.querySelector('details.step-summary');
+  const toggle=summary.querySelector('.step-toggle-nested');
+  assert.equal(summary.querySelector('.step-summary-label').textContent,'2 steps');
+  assert.equal(toggle.textContent,'Expand all');
+  summary.open=true;
+  const nested=()=>[...summary.querySelectorAll('.agent-steps details')];
+  assert.equal(nested().length,3);
+  assert.ok(nested().every(item=>!item.open));
+  await click(toggle);await flush();
+  assert.ok(nested().every(item=>item.open),'Expand all opens Thought and tool-group details');
+  assert.equal(toggle.textContent,'Collapse all');
+  assert.equal(summary.open,true,'Expand all must not toggle the outer steps bundle');
+  await click(toggle);await flush();
+  assert.ok(nested().every(item=>!item.open),'Collapse all closes nested disclosures again');
+  assert.equal(toggle.textContent,'Expand all');
 });
 
 test('assistant replies render markdown tables instead of raw pipes',async()=>{

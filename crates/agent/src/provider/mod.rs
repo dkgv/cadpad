@@ -7,10 +7,54 @@ use cadpad_core::{Error, Result, tools::ToolSpec};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
-use tokio::sync::watch;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::sync::{Notify, watch};
 
 pub type EmitText = Arc<dyn Fn(String) + Send + Sync>;
+
+/// Last moment the model produced text, thinking, or streamed tool input.
+///
+/// A turn's time limit is measured from this instant, so output keeps the turn alive.
+#[derive(Clone)]
+pub struct OutputClock {
+    last: Arc<Mutex<Instant>>,
+    wake: Arc<Notify>,
+}
+impl OutputClock {
+    pub fn new() -> Self {
+        Self {
+            last: Arc::new(Mutex::new(Instant::now())),
+            wake: Arc::new(Notify::new()),
+        }
+    }
+
+    pub fn touch(&self) {
+        *self.last.lock().unwrap() = Instant::now();
+        self.wake.notify_waiters();
+    }
+
+    /// Resolves after `limit` with no [`touch`](Self::touch).
+    pub async fn idle(&self, limit: Duration) {
+        loop {
+            let remaining = limit.saturating_sub(self.last.lock().unwrap().elapsed());
+            if remaining.is_zero() {
+                return;
+            }
+            tokio::select! {
+                _ = self.wake.notified() => {}
+                _ = tokio::time::sleep(remaining) => {
+                    if self.last.lock().unwrap().elapsed() >= limit {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
@@ -178,6 +222,7 @@ pub trait Provider: Send + Sync {
         request: ProviderRequest,
         cancel: watch::Receiver<bool>,
         emit: EmitText,
+        activity: OutputClock,
     ) -> Result<ProviderReply>;
 }
 
@@ -214,7 +259,6 @@ impl Anthropic {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(120))
             .build()
             .map_err(|_| {
                 Error::domain(
@@ -275,6 +319,7 @@ impl Provider for Anthropic {
         request: ProviderRequest,
         mut cancel: watch::Receiver<bool>,
         emit: EmitText,
+        activity: OutputClock,
     ) -> Result<ProviderReply> {
         if *cancel.borrow() {
             return Err(Error::domain("CANCELLED", "Agent stopped"));
@@ -335,7 +380,7 @@ impl Provider for Anthropic {
                 ));
             }
             for event in decoder.push(&chunk)? {
-                message.event(event, &emit)?;
+                message.event(event, &emit, &activity)?;
             }
             if message.stopped {
                 return message.finish();
@@ -421,7 +466,7 @@ struct MessageAccumulator {
     usage: TokenUsage,
 }
 impl MessageAccumulator {
-    fn event(&mut self, event: Value, emit: &EmitText) -> Result<()> {
+    fn event(&mut self, event: Value, emit: &EmitText, activity: &OutputClock) -> Result<()> {
         if self.stopped {
             return Err(protocol());
         }
@@ -471,6 +516,7 @@ impl MessageAccumulator {
                 if let Block::Text { text } = &content
                     && !text.is_empty()
                 {
+                    activity.touch();
                     emit(text.clone());
                 }
                 self.blocks.insert(index, (content, String::new(), false));
@@ -491,14 +537,19 @@ impl MessageAccumulator {
                             ));
                         }
                         text.push_str(delta);
+                        if !delta.is_empty() {
+                            activity.touch();
+                        }
                         emit(delta.into());
                     }
                     (Block::ToolUse { .. }, Some("input_json_delta")) => {
-                        json.push_str(
-                            event["delta"]["partial_json"]
-                                .as_str()
-                                .ok_or_else(protocol)?,
-                        );
+                        let partial = event["delta"]["partial_json"]
+                            .as_str()
+                            .ok_or_else(protocol)?;
+                        if !partial.is_empty() {
+                            activity.touch();
+                        }
+                        json.push_str(partial);
                         if json.len() > 1024 * 1024 {
                             return Err(Error::domain("AGENT_LIMIT", "Tool input exceeded 1 MiB"));
                         }
@@ -513,6 +564,9 @@ impl MessageAccumulator {
                             "signature"
                         };
                         let delta = event["delta"][field].as_str().ok_or_else(protocol)?;
+                        if kind == "thinking_delta" && !delta.is_empty() {
+                            activity.touch();
+                        }
                         let mut text = value[field].as_str().unwrap_or("").to_string();
                         if text.len() + delta.len() > 512 * 1024 {
                             return Err(Error::domain(

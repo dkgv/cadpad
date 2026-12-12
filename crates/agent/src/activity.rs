@@ -10,12 +10,42 @@ pub struct Described {
     pub detail: Option<String>,
 }
 
+const ERROR_MESSAGE_CHARS: usize = 200;
+
+/// One-line failure text for the chat step list. Prefer structured tool/domain
+/// messages; fall back to a few common CLI/MCP shapes.
+pub fn tool_error_message(value: &Value) -> Option<String> {
+    let raw = value["message"]
+        .as_str()
+        .or_else(|| value["error"]["message"].as_str())
+        .or_else(|| value["error"].as_str())
+        .or_else(|| value["failure"]["message"].as_str())
+        .or_else(|| value["failure"].as_str())
+        .or_else(|| value["observed_job"]["diagnostics"]["message"].as_str())
+        .or_else(|| value["diagnostics"]["message"].as_str())
+        .or_else(|| value["content"].as_str())
+        .filter(|text| !text.trim().is_empty())?;
+    Some(bound_error_message(raw))
+}
+
+fn bound_error_message(raw: &str) -> String {
+    let clean = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.chars().count() <= ERROR_MESSAGE_CHARS {
+        return clean;
+    }
+    format!(
+        "{}…",
+        clean.chars().take(ERROR_MESSAGE_CHARS).collect::<String>()
+    )
+}
+
 /// Describe one tool call. Unknown tools and inputs keep the default label.
 pub fn describe(tool: &str, input: Option<&Value>) -> Described {
     match tool {
         "list_requirements"
         | "get_requirement_library"
         | "get_requirement_schema"
+        | "draft_requirement"
         | "compile_requirement"
         | "save_requirement_draft"
         | "run_requirement"
@@ -23,6 +53,11 @@ pub fn describe(tool: &str, input: Option<&Value>) -> Described {
         | "cancel_requirement_run"
         | "list_placements"
         | "suggest_placements"
+        | "start_placement_search"
+        | "get_placement_search"
+        | "cancel_placement_search"
+        | "inspect_placement_selection"
+        | "inspect_assembly_pose"
         | "place_model"
         | "remove_placement"
         | "describe_model_faces"
@@ -40,11 +75,17 @@ fn requirement(tool: &str, input: Option<&Value>) -> Described {
         "list_requirements" => "Reading requirements",
         "get_requirement_library" => "Reading the requirement library",
         "get_requirement_schema" => "Reading the requirement schema",
+        "draft_requirement" => "Preparing a requirement draft",
         "compile_requirement" => "Compiling a requirement",
         "save_requirement_draft" => "Saving a requirement draft",
         "run_requirement" | "start_requirement_run" => "Running a requirement",
         "list_placements" => "Reading placements",
         "suggest_placements" => "Finding placements",
+        "start_placement_search" => "Starting placement search",
+        "get_placement_search" => "Checking placement search",
+        "cancel_placement_search" => "Cancelling placement search",
+        "inspect_placement_selection" => "Inspecting selected faces",
+        "inspect_assembly_pose" => "Checking the assembly pose",
         "place_model" => "Placing a model",
         "remove_placement" => "Removing a placement",
         "describe_model_faces" => "Reading a model's faces",
@@ -53,6 +94,7 @@ fn requirement(tool: &str, input: Option<&Value>) -> Described {
         _ => "Cancelling a requirement run",
     };
     let detail = match tool {
+        "draft_requirement" => input.and_then(|input| input.get("name")).and_then(Value::as_str).map(str::to_owned),
         "compile_requirement" | "save_requirement_draft" => input
             .and_then(|input| input.get("ir"))
             .and_then(requirement_summary),
@@ -191,6 +233,27 @@ mod tests {
             Some("Saving a requirement draft")
         );
         assert!(described.detail.is_none());
+    }
+
+    #[test]
+    fn tool_error_messages_prefer_domain_text_and_stay_one_line() {
+        assert_eq!(
+            tool_error_message(&json!({
+                "code": "UNSUPPORTED_EDIT",
+                "message": "Mesh edit 1: that surface cannot take this edit"
+            }))
+            .as_deref(),
+            Some("Mesh edit 1: that surface cannot take this edit")
+        );
+        assert_eq!(
+            tool_error_message(&json!({
+                "observed_job": {"diagnostics": {"message": "Syntax error in model.py"}}
+            }))
+            .as_deref(),
+            Some("Syntax error in model.py")
+        );
+        let long = "x".repeat(260);
+        assert_eq!(tool_error_message(&json!({"message": long})).unwrap().chars().count(), 201);
     }
 
     #[test]

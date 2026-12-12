@@ -82,6 +82,7 @@ impl Provider for Script {
         request: ProviderRequest,
         _: watch::Receiver<bool>,
         emit: EmitText,
+        _activity: OutputClock,
     ) -> Result<ProviderReply> {
         let mut state = self.state.lock().unwrap();
         let (step, ws, base, draft, revision) = &mut *state;
@@ -323,6 +324,7 @@ impl Provider for SlowNative {
         request: ProviderRequest,
         _: watch::Receiver<bool>,
         _: EmitText,
+        _activity: OutputClock,
     ) -> Result<ProviderReply> {
         let mut state = self.state.lock().unwrap();
         let (step, ws, base, draft) = &mut *state;
@@ -523,6 +525,7 @@ async fn policy_server(policy: Arc<dyn Provider>) -> (String, tokio::task::JoinH
                     },
                     cancel,
                     Arc::new(|_| {}),
+                    OutputClock::new(),
                 )
                 .await
                 .unwrap();
@@ -568,6 +571,7 @@ impl Provider for RepeatedFailure {
         request: ProviderRequest,
         _: watch::Receiver<bool>,
         _: EmitText,
+        _activity: OutputClock,
     ) -> Result<ProviderReply> {
         let mut step = self.step.lock().unwrap();
         let Block::Text { text } = &request.messages[0].content[0] else {
@@ -686,6 +690,7 @@ impl Provider for WrongWorkspace {
         request: ProviderRequest,
         _: watch::Receiver<bool>,
         emit: EmitText,
+        _activity: OutputClock,
     ) -> Result<ProviderReply> {
         let mut step = self.step.lock().unwrap();
         *step += 1;
@@ -775,6 +780,7 @@ impl Provider for CaptureWait {
         request: ProviderRequest,
         _: watch::Receiver<bool>,
         _: EmitText,
+        _activity: OutputClock,
     ) -> Result<ProviderReply> {
         let Block::Text { text } = &request.messages[0].content[0] else {
             panic!()
@@ -849,6 +855,92 @@ async fn turn_deadline_revokes_an_inflight_tool_instead_of_waiting_for_its_own_t
     );
 }
 
+struct SteadyOutput {
+    thinking: bool,
+}
+#[async_trait]
+impl Provider for SteadyOutput {
+    async fn respond(
+        &self,
+        _: ProviderRequest,
+        _: watch::Receiver<bool>,
+        emit: EmitText,
+        activity: OutputClock,
+    ) -> Result<ProviderReply> {
+        for _ in 0..8 {
+            if self.thinking {
+                activity.touch();
+            } else {
+                emit("still working ".into());
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        let text = if self.thinking {
+            "Finished after continuous thinking."
+        } else {
+            "Finished after continuous output."
+        };
+        emit(text.into());
+        Ok(ProviderReply {
+            content: vec![Block::Text { text: text.into() }],
+            stop: StopReason::EndTurn,
+            usage: None,
+        })
+    }
+}
+async fn run_steady(thinking: bool) -> Turn {
+    let temp = tempfile::tempdir().unwrap();
+    let core = Core::open(temp.path().join("core"), config())
+        .await
+        .unwrap();
+    let workspace = core.create_workspace("user").await.unwrap();
+    let limits = Limits {
+        turn_timeout: Duration::from_millis(250),
+        ..Limits::default()
+    };
+    let service = AgentService::open(
+        core,
+        temp.path().join("agent"),
+        Arc::new(MemoryCredentials::default()),
+        Arc::new(Factory(Arc::new(SteadyOutput { thinking }))),
+        limits,
+    )
+    .await
+    .unwrap();
+    service
+        .configure(
+            "anthropic_api".into(),
+            "test-model".into(),
+            Some("private-api-key".into()),
+        )
+        .await
+        .unwrap();
+    let turn = service.start(workspace, "Keep going".into()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), terminal(&service, &turn))
+        .await
+        .unwrap()
+}
+#[tokio::test]
+async fn text_output_resets_the_turn_limit() {
+    let started = std::time::Instant::now();
+    let finished = run_steady(false).await;
+    assert!(started.elapsed() > Duration::from_millis(250));
+    assert_eq!(finished.state, TurnState::Succeeded, "{:?}", finished.error);
+    assert!(finished.text.contains("Finished after continuous output."));
+}
+#[tokio::test]
+async fn thinking_resets_the_turn_limit() {
+    let started = std::time::Instant::now();
+    let finished = run_steady(true).await;
+    assert!(started.elapsed() > Duration::from_millis(250));
+    assert_eq!(finished.state, TurnState::Succeeded, "{:?}", finished.error);
+    assert!(
+        finished
+            .text
+            .contains("Finished after continuous thinking.")
+    );
+}
+
 #[tokio::test]
 async fn saved_turn_timeout_survives_model_changes_and_overrides_the_default() {
     let temp = tempfile::tempdir().unwrap();
@@ -918,6 +1010,7 @@ impl Provider for RecordPrompt {
         request: ProviderRequest,
         _: watch::Receiver<bool>,
         _: EmitText,
+        _activity: OutputClock,
     ) -> Result<ProviderReply> {
         *self.0.lock().unwrap() = request.messages.last().cloned();
         Ok(ProviderReply {
@@ -1016,6 +1109,7 @@ async fn viewport_references_reach_the_model_with_component_source_exact_propert
             folders: vec![],
             display: None,
             origin: Default::default(),
+            requirement_edit_id: None,
         };
     assert_eq!(
         service
@@ -1213,6 +1307,7 @@ impl Provider for ChatHistoryProvider {
         request: ProviderRequest,
         _: watch::Receiver<bool>,
         _: EmitText,
+        _activity: OutputClock,
     ) -> Result<ProviderReply> {
         let text = request
             .messages
@@ -1384,7 +1479,14 @@ async fn saved_chats_isolate_context_resume_and_survive_restart() {
         removed["messages"][0]["text"],
         "Second independent discussion"
     );
-    assert_eq!(removed["chats"].as_array().unwrap().len(), 1);
+    let removed_summaries = removed["chats"].as_array().unwrap();
+    assert_eq!(removed_summaries.len(), 2);
+    assert!(removed_summaries.iter().any(|chat| {
+        chat["id"] == first_id && chat["archived"].as_bool() == Some(true)
+    }));
+    assert!(removed_summaries.iter().any(|chat| {
+        chat["id"] == second_id && chat["archived"].as_bool().unwrap_or(false) == false
+    }));
     assert!(
         reopened
             .change_chat(&ws, "select", Some(&first_id))
@@ -1396,7 +1498,14 @@ async fn saved_chats_isolate_context_resume_and_survive_restart() {
         .await
         .unwrap();
     assert_eq!(removed_current["messages"], json!([]));
-    assert_eq!(removed_current["chats"], json!([]));
+    assert!(
+        removed_current["chats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|chat| chat["archived"].as_bool() == Some(true))
+    );
+    assert_eq!(removed_current["chats"].as_array().unwrap().len(), 2);
     let reloaded = AgentService::open(
         core.clone(),
         temp.path().join("agent"),
@@ -1406,15 +1515,25 @@ async fn saved_chats_isolate_context_resume_and_survive_restart() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        reloaded.conversation(&ws, None).unwrap()["chats"],
-        json!([])
+    let reloaded_chats = reloaded.conversation(&ws, None).unwrap()["chats"].clone();
+    assert_eq!(reloaded_chats.as_array().unwrap().len(), 2);
+    assert!(
+        reloaded_chats
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|chat| chat["archived"].as_bool() == Some(true))
     );
     let restored = reloaded
         .change_chat(&ws, "restore", Some(&first_id))
         .await
         .unwrap();
-    assert_eq!(restored["chats"].as_array().unwrap().len(), 1);
+    assert!(restored["chats"].as_array().unwrap().iter().any(|chat| {
+        chat["id"] == first_id && chat["archived"].as_bool().unwrap_or(false) == false
+    }));
+    assert!(restored["chats"].as_array().unwrap().iter().any(|chat| {
+        chat["id"] == second_id && chat["archived"].as_bool() == Some(true)
+    }));
     assert_eq!(
         reloaded
             .change_chat(&ws, "select", Some(&first_id))
@@ -1597,6 +1716,7 @@ impl Provider for PartialTextThenFail {
         _request: ProviderRequest,
         _cancelled: tokio::sync::watch::Receiver<bool>,
         stream: EmitText,
+        _activity: OutputClock,
     ) -> Result<ProviderReply> {
         let mut calls = self.calls.lock().unwrap();
         *calls += 1;

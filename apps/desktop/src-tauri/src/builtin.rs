@@ -61,6 +61,7 @@ pub async fn agent_start(
     model_workspace: Option<String>,
     display: Option<String>,
     origin: Option<cadpad_agent::service::ChatOrigin>,
+    requirement_edit_id: Option<String>,
 ) -> Result<Value, Value> {
     agent
         .start_in_chat_for_model(
@@ -73,6 +74,7 @@ pub async fn agent_start(
                 folders: folders.unwrap_or_default(),
                 display,
                 origin: origin.unwrap_or_default(),
+                requirement_edit_id,
             },
             chat_id,
             model_workspace,

@@ -1,6 +1,6 @@
 use super::{
-    Block, EmitText, EventDecoder, Message, Provider, ProviderReply, ProviderRequest, Role,
-    StopReason, TokenUsage,
+    Block, EmitText, EventDecoder, Message, OutputClock, Provider, ProviderReply, ProviderRequest,
+    Role, StopReason, TokenUsage,
 };
 use crate::credentials::Secret;
 use async_trait::async_trait;
@@ -65,7 +65,6 @@ impl OpenRouter {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(120))
             .build()
             .map_err(|_| {
                 Error::domain(
@@ -292,7 +291,7 @@ struct MessageAccumulator {
 }
 
 impl MessageAccumulator {
-    fn event(&mut self, event: Value, emit: &EmitText) -> Result<()> {
+    fn event(&mut self, event: Value, emit: &EmitText, activity: &OutputClock) -> Result<()> {
         if let Some(usage) = event.get("usage").and_then(TokenUsage::from_json) {
             if usage.input_tokens > 0 {
                 self.usage.input_tokens = usage.input_tokens;
@@ -345,6 +344,7 @@ impl MessageAccumulator {
                 ));
             }
             self.text.push_str(text);
+            activity.touch();
             emit(text.into());
         }
         if let Some(refusal) = delta["refusal"].as_str()
@@ -368,6 +368,7 @@ impl MessageAccumulator {
                 ));
             }
             self.reasoning_bytes += reasoning.len();
+            activity.touch();
         }
         if let Some(details) = delta["reasoning_details"].as_array() {
             for detail in details {
@@ -382,11 +383,15 @@ impl MessageAccumulator {
                 }
                 self.reasoning_bytes += size;
                 self.reasoning.push(detail.clone());
+                activity.touch();
             }
         }
         if let Some(calls) = delta["tool_calls"].as_array() {
             if calls.len() > MAX_TOOL_CALLS {
                 return Err(protocol());
+            }
+            if !calls.is_empty() {
+                activity.touch();
             }
             for call in calls {
                 let index = call["index"].as_u64().ok_or_else(protocol)?;
@@ -516,6 +521,7 @@ impl Provider for OpenRouter {
         request: ProviderRequest,
         mut cancel: watch::Receiver<bool>,
         emit: EmitText,
+        activity: OutputClock,
     ) -> Result<ProviderReply> {
         if *cancel.borrow() {
             return Err(Error::domain("CANCELLED", "Agent stopped"));
@@ -590,7 +596,7 @@ impl Provider for OpenRouter {
                 ));
             }
             for event in decoder.push(&chunk)? {
-                message.event(event, &emit)?;
+                message.event(event, &emit, &activity)?;
                 if message.finished {
                     return message.finish();
                 }

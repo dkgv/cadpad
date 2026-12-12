@@ -1,10 +1,10 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 
 /** Mirrors `runner::Step` in crates/agent. */
 export type AgentStep =
   | { kind: 'thinking'; text: string; done: boolean }
   | { kind: 'text'; text: string }
-  | { kind: 'tool'; id?: string; name: string; label: string; detail?: string; state: 'running' | 'done' | 'failed'; started_at?: number; finished_at?: number };
+  | { kind: 'tool'; id?: string; name: string; label: string; detail?: string; state: 'running' | 'done' | 'failed'; error?: string; started_at?: number; finished_at?: number };
 
 type ToolStep = Extract<AgentStep, { kind: 'tool' }>;
 
@@ -233,11 +233,12 @@ function ToolRow({ step, now }: { step: ToolStep; now: number }) {
   const started = step.started_at ?? 0;
   const finished = step.finished_at ?? (step.state === 'running' ? now : started);
   const took = started ? duration(finished - started) : '';
-  return <li className={`step-tool is-${step.state}`} title={step.name}>
+  const reason = step.state === 'failed' && step.error?.trim() ? step.error.trim() : step.detail;
+  return <li className={`step-tool is-${step.state}`} title={step.error?.trim() || step.name}>
     <span className="step-icon" aria-hidden="true">{step.state === 'done' ? '✓' : step.state === 'failed' ? '!' : ''}</span>
     <span className="step-label">{step.label}{step.state === 'running' ? '…' : ''}</span>
     {took && <span className="step-time">{took}</span>}
-    {step.detail && <span className="step-detail">{step.detail}</span>}
+    {reason && <span className={`step-detail${step.state === 'failed' && step.error?.trim() ? ' is-error' : ''}`}>{reason}</span>}
     <span className="visually-hidden">{step.state === 'running' ? ' (in progress)' : step.state === 'failed' ? ' (needs attention)' : ' (done)'}</span>
   </li>;
 }
@@ -280,6 +281,18 @@ export function StepList({ steps, live, resolveModel, onOpenModel }: { steps: Ag
   return <div className="agent-steps">{out}</div>;
 }
 
+/** Thought blocks and multi-call tool groups nest as details inside the steps bundle. */
+function hasNestedDisclosures(steps: AgentStep[]) {
+  let run = 0;
+  for (const step of steps) {
+    if (step.kind === 'thinking' && step.text.trim()) return true;
+    if (step.kind === 'tool') { run++; continue; }
+    if (run > 1) return true;
+    run = 0;
+  }
+  return run > 1;
+}
+
 /** A finished reply: the answer up front, with what the agent did tucked away. */
 export function FinishedReply({ text, steps, resolveModel, onOpenModel }: { text: string; steps?: AgentStep[] } & ModelLinkProps) {
   const all = steps ?? [];
@@ -292,9 +305,27 @@ export function FinishedReply({ text, steps, resolveModel, onOpenModel }: { text
   const answerStep = answerAt >= 0 ? all[answerAt] : undefined;
   const timeline = answerAt < 0 ? all.filter(step => step.kind !== 'text') : [...all.slice(0, answerAt), ...all.slice(answerAt + 1)];
   const answer = answerStep?.kind === 'text' ? answerStep.text : text;
+  const nested = hasNestedDisclosures(timeline);
+  const summaryRef = useRef<HTMLDetailsElement>(null);
+  const [allOpen, setAllOpen] = useState(false);
+  useEffect(() => { setAllOpen(false); }, [steps]);
+  function toggleNested(event: React.MouseEvent<HTMLButtonElement>) {
+    event.preventDefault();
+    event.stopPropagation();
+    const root = summaryRef.current;
+    if (!root) return;
+    const items = root.querySelectorAll<HTMLDetailsElement>('.agent-steps details');
+    if (!items.length) return;
+    const open = [...items].some(item => !item.open);
+    items.forEach(item => { item.open = open; });
+    setAllOpen(open);
+  }
   return <>
-    {!!timeline.length && <details className="step-summary">
-      <summary>{tools.length ? `${tools.length} ${tools.length === 1 ? 'step' : 'steps'}` : 'Thought process'}{failed ? ` · ${failed} needed another try` : ''}</summary>
+    {!!timeline.length && <details ref={summaryRef} className="step-summary">
+      <summary>
+        <span className="step-summary-label">{tools.length ? `${tools.length} ${tools.length === 1 ? 'step' : 'steps'}` : 'Thought process'}{failed ? ` · ${failed} needed another try` : ''}</span>
+        {nested && <button type="button" className="step-toggle-nested" onClick={toggleNested}>{allOpen ? 'Collapse all' : 'Expand all'}</button>}
+      </summary>
       <StepList steps={timeline} live={false} resolveModel={resolveModel} onOpenModel={onOpenModel} />
     </details>}
     <Markdown text={answer} resolveModel={resolveModel} onOpenModel={onOpenModel} />

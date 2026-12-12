@@ -223,12 +223,12 @@ export function SettingsDialog({
             </div>}
           </section>
           <form className="provider-settings settings-section" onSubmit={saveTurnTimeout}>
-            <label>Turn time limit (minutes)
+            <label>Stop after no output (minutes)
               <input type="number" min={1} max={65535} step={1} required aria-describedby={turnTimeoutHelpId}
                 value={turnTimeoutDraft??savedTurnTimeout??''} disabled={savedTurnTimeout===undefined||savingTurnTimeout}
                 onChange={event=>setTurnTimeoutDraft(event.target.value)}/>
             </label>
-            <p className="muted" id={turnTimeoutHelpId}>Maximum time for each new Assistant turn, including tool calls and builds.</p>
+            <p className="muted" id={turnTimeoutHelpId}>Stops a turn after this long with no new text or thinking. Writing or thinking resets the timer.</p>
             <div className="settings-inline-actions">
               <button type="submit" disabled={!canSaveTurnTimeout}>
                 {savingTurnTimeout?'Saving…':'Save time limit'}

@@ -1,8 +1,8 @@
 use cadpad_agent::{
     credentials::Secret,
     provider::{
-        Anthropic, Block, EventDecoder, Message, OpenRouter, Provider, ProviderRequest, Role,
-        StopReason,
+        Anthropic, Block, EventDecoder, Message, OpenRouter, OutputClock, Provider,
+        ProviderRequest, Role, StopReason,
     },
 };
 use serde_json::{Value, json};
@@ -145,6 +145,7 @@ async fn fragmented_streams_preserve_tools_images_native_signatures_and_visible_
             request(),
             cancel,
             Arc::new(move |delta| output.lock().unwrap().push_str(&delta)),
+            OutputClock::new(),
         )
         .await
         .unwrap();
@@ -215,7 +216,7 @@ async fn incomplete_tool_json_and_upstream_errors_never_return_executable_calls_
         .unwrap();
         let (_send, cancel) = tokio::sync::watch::channel(false);
         let error = provider
-            .respond(request(), cancel, Arc::new(|_| {}))
+            .respond(request(), cancel, Arc::new(|_| {}), OutputClock::new())
             .await
             .unwrap_err();
         assert_eq!(error.code(), code);
@@ -268,8 +269,11 @@ async fn cancellation_interrupts_a_live_http_stream_without_waiting_for_provider
     )
     .unwrap();
     let (cancel, signal) = tokio::sync::watch::channel(false);
-    let request =
-        tokio::spawn(async move { provider.respond(request(), signal, Arc::new(|_| {})).await });
+    let request = tokio::spawn(async move {
+        provider
+            .respond(request(), signal, Arc::new(|_| {}), OutputClock::new())
+            .await
+    });
     started.await.unwrap();
     cancel.send(true).unwrap();
     let error = tokio::time::timeout(std::time::Duration::from_secs(2), request)
@@ -394,6 +398,7 @@ async fn openrouter_fragmented_stream_keeps_reasoning_text_and_tool_calls() {
             request(),
             cancel,
             Arc::new(move |delta| output.lock().unwrap().push_str(&delta)),
+            OutputClock::new(),
         )
         .await
         .unwrap();
@@ -455,7 +460,7 @@ async fn openrouter_errors_and_incomplete_streams_never_return_executable_calls_
         .unwrap();
         let (_send, cancel) = tokio::sync::watch::channel(false);
         let error = provider
-            .respond(request(), cancel, Arc::new(|_| {}))
+            .respond(request(), cancel, Arc::new(|_| {}), OutputClock::new())
             .await
             .unwrap_err();
         assert_eq!(error.code(), code);

@@ -220,6 +220,7 @@
 .step-tool.is-running .step-label{color:#24476d;font-weight:550}
 .step-time{color:#8a94a3;font-size:10px;line-height:1.45;font-variant-numeric:tabular-nums;white-space:nowrap}
 .step-detail{flex-basis:100%;padding-left:21px;color:#717c8c;font-size:10.5px;line-height:1.45}
+.step-tool.is-failed .step-detail.is-error{color:#b06a33}
 @keyframes step-spin{to{transform:rotate(360deg)}}
 .step-thinking{font-size:11px;color:#6b7686}
 .step-thinking.is-active{padding:2px 0}
@@ -229,7 +230,9 @@
 details.step-thinking>summary,details.step-summary>summary{cursor:pointer;font-size:10.5px;color:#6b7686;list-style-position:inside}
 details.step-thinking>p{white-space:pre-wrap;font-size:10.5px;color:#7b8594;margin:4px 0 2px}details.step-tool-group>summary .step-time{margin-left:6px}details.step-tool-group>.step-tools{margin:4px 0 2px;padding-left:12px}
 details.step-summary{margin:4px 0 6px;padding:5px 8px;border:1px solid #e6e9ee;border-radius:7px;background:var(--surface-2)}
-details.step-summary[open]>.agent-steps{margin-top:6px}
+details.step-summary .step-toggle-nested{float:right;border:0;background:transparent;border-radius:0;min-height:0;padding:0;font-size:10.5px;color:inherit;cursor:pointer}
+details.step-summary .step-toggle-nested:hover{color:var(--text-strong);background:transparent}
+details.step-summary[open]>.agent-steps{margin-top:6px;clear:both}
 .agent-status{display:flex;align-items:center;gap:7px;margin:8px 0 0;font-size:10.5px;color:#5f6b7c;white-space:normal}
 .agent-status i{width:6px;height:6px;border-radius:50%;background:var(--blue);box-shadow:0 0 0 3px #087bf015;animation:pulse 1.4s ease-in-out infinite;flex:none}
 .agent-status span{margin-left:auto;color:#8a94a3;font-variant-numeric:tabular-nums}
@@ -681,6 +684,7 @@ pre,.markdown code{background:var(--soft);border-color:var(--line);color:var(--m
 .step-tool.is-done .step-icon{background:var(--ok-bg);color:var(--ok-text)}
 .step-tool.is-failed .step-label{color:var(--warn-text)}
 .step-tool.is-failed .step-icon{background:var(--warn-bg);color:var(--warn-text)}
+.step-tool.is-failed .step-detail.is-error{color:var(--warn-text)}
 .thinking-label{--thinking-tone:var(--muted);--thinking-accent:var(--selected-text)}
 details.step-summary{border-color:var(--line)}
 .activity-rail button{color:var(--muted)}.activity-rail button[aria-expanded=true]{color:var(--selected-text);background:var(--selected)}

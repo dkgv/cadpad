@@ -29,7 +29,9 @@ pub struct AttachedReference {
     pub workspace_id: Option<String>,
     #[serde(flatten)]
     pub entity: Entity,
-    /// Additional faces belonging to the same fill-to-edges selection, aggregated as one face.
+    /// Additional entities of the same kind as `entity` belonging to one fill selection: faces
+    /// grown to their bounding edges (aggregated as one face) or tangent-connected edges
+    /// (aggregated as one edge chain).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fill_entities: Vec<Entity>,
 }
@@ -64,6 +66,9 @@ pub struct Attachments {
     /// Where a new chat was started from; ignored once the chat has messages.
     #[serde(default)]
     pub origin: crate::service::ChatOrigin,
+    /// A requirement being edited from the Requirements composer.
+    #[serde(default)]
+    pub requirement_edit_id: Option<String>,
 }
 
 impl Attachments {
@@ -220,11 +225,28 @@ pub fn summarize_multi_from(
                 .iter()
                 .find(|part| part["instance_id"] == extra.instance_id)
                 .ok_or_else(|| Error::domain("STALE_ENTITY", "Referenced part no longer exists"))?;
-            let valid_extra = extra
-                .entity_id
-                .split_once(':')
-                .and_then(|(k, n)| (k == "face").then(|| n.parse::<u64>().ok()).flatten())
-                .is_some_and(|n| n < extra_part["face_count"].as_u64().unwrap_or(0));
+            let Some((extra_kind, extra_number)) = extra.entity_id.split_once(':') else {
+                return Err(Error::domain("STALE_ENTITY", "Invalid referenced entity"));
+            };
+            if !matches!(kind, "face" | "edge") || extra_kind != kind {
+                return Err(Error::domain(
+                    "INVALID_REQUEST",
+                    format!(
+                        "A fill selection must contain only {} entities like its primary reference; got {}",
+                        if kind == "edge" { "edge" } else { "face" },
+                        extra.entity_id
+                    ),
+                ));
+            }
+            let count_field = if kind == "edge" {
+                "edge_count"
+            } else {
+                "face_count"
+            };
+            let valid_extra = extra_number
+                .parse::<u64>()
+                .ok()
+                .is_some_and(|n| n < extra_part[count_field].as_u64().unwrap_or(0));
             if !valid_extra {
                 return Err(Error::domain(
                     "STALE_ENTITY",
@@ -497,7 +519,7 @@ pub async fn resolve(tools: &dyn ToolExecutor, request: Request<'_>) -> Result<R
             images,
         });
     }
-    // Expand fill groups so inspection measures all member faces before aggregating each group into one face.
+    // Expand fill groups so inspection measures all member faces/edges before aggregating each group into one entry.
     let mut inspect_entities: Vec<Entity> = Vec::with_capacity(entities.len());
     for (index, primary) in entities.iter().enumerate() {
         if !inspect_entities
@@ -555,7 +577,8 @@ pub async fn resolve(tools: &dyn ToolExecutor, request: Request<'_>) -> Result<R
     let references = chips
         .iter()
         .zip(&origins)
-        .map(|(chip, origin)| {
+        .enumerate()
+        .map(|(index, (chip, origin))| {
             let mut reference = json!({
                 "letter": chip.letter,
                 "part": chip.part,
@@ -566,6 +589,25 @@ pub async fn resolve(tools: &dyn ToolExecutor, request: Request<'_>) -> Result<R
             if let Some(ws) = &chip.workspace_id {
                 reference["workspace_id"] = json!(ws);
             }
+            if let Some(group) = fill_entities.get(index).filter(|group| !group.is_empty()) {
+                let mut ids = BTreeSet::new();
+                ids.insert((&chip.instance_id, &chip.entity_id));
+                for extra in group {
+                    ids.insert((&extra.instance_id, &extra.entity_id));
+                }
+                if chip.entity_id.starts_with("edge:") {
+                    reference["selection"] = json!(format!(
+                        "One edge chain made of {} tangent-connected segments; the measured properties (length, bounds) cover the whole chain.",
+                        ids.len()
+                    ));
+                    reference["segments"] = json!(ids.len());
+                } else {
+                    reference["selection"] = json!(format!(
+                        "One face region made of {} faces; the measured properties (area, bounds) cover the whole region.",
+                        ids.len()
+                    ));
+                }
+            }
             if let Some(origin) = origin {
                 reference["created_by"] = origin.clone();
             }
@@ -574,14 +616,19 @@ pub async fn resolve(tools: &dyn ToolExecutor, request: Request<'_>) -> Result<R
         .collect::<Vec<_>>();
     let mesh = properties["accuracy"] == "mesh";
     let traced = origins.iter().any(Option::is_some);
-    let mut text = String::from(
+    let mut text = if mesh {
+        mesh_lead(tools, workspace, revision, chips, &properties).await
+    } else {
+        String::new()
+    };
+    text.push_str(
         "The user selected this geometry in the viewport and attached it to the message below. \
 Letters match the badges in the user's viewport screenshot; with one reference the user may say \"this\". \
 Entity IDs are scoped to the stated revision and are already resolved: the properties below are exact, \
 so do not re-inspect them or ask the user which feature they meant. ",
     );
     text.push_str(if mesh {
-        "Properties are measured from the STL triangles. A selected surface may group adjacent coplanar triangles.\n"
+        "Properties are measured from the STL triangles. A reading above is that measurement. A selected surface may group adjacent coplanar triangles, and a selected edge may group the tangent segments of one curve.\n"
     } else if traced {
         "`created_by` is traced from the build: `calls[0]` is the CadQuery operation that created the face or edge, \
 followed by the caller chain (outermost last). Explain the feature from that code. `positional: true` means the name depends on call order, \
@@ -594,7 +641,7 @@ so match the exact properties (world_center, normal, size) to the code that prod
         text.push_str(&format!("History tracing was unavailable: {error}\n"));
     }
     text.push_str("<references>\n");
-    let mut context = json!({"revision": revision, "pose_version": pose_version, "units": "mm", "references": references});
+    let mut context = json!({"workspace_id": workspace, "revision": revision, "pose_version": pose_version, "units": "mm", "references": references});
     context[if mesh {
         "mesh_properties"
     } else {
@@ -703,7 +750,14 @@ fn union_bounds(members: &[&Value], field: &str) -> Option<Value> {
     Some(json!({"min": min, "max": max, "size": size}))
 }
 
-fn weighted_vec3(members: &[&Value], field: &str, total_area: f64) -> Option<[f64; 3]> {
+/// Weighted mean of a vector field; weights come from `weight_field` (area for faces,
+/// length for edge chains) and fall back to equal weights when the total is zero.
+fn weighted_vec3(
+    members: &[&Value],
+    field: &str,
+    weight_field: &str,
+    total_area: f64,
+) -> Option<[f64; 3]> {
     let mut sum = [0.0; 3];
     let mut count = 0usize;
     for member in members {
@@ -711,7 +765,7 @@ fn weighted_vec3(members: &[&Value], field: &str, total_area: f64) -> Option<[f6
             continue;
         };
         let weight = if total_area > 0.0 {
-            member["area"].as_f64().unwrap_or(0.0).max(0.0)
+            member[weight_field].as_f64().unwrap_or(0.0).max(0.0)
         } else {
             1.0
         };
@@ -731,8 +785,13 @@ fn weighted_vec3(members: &[&Value], field: &str, total_area: f64) -> Option<[f6
     Some([sum[0] / denom, sum[1] / denom, sum[2] / denom])
 }
 
-fn normalized_weighted_vec3(members: &[&Value], field: &str, total_area: f64) -> Option<[f64; 3]> {
-    let avg = weighted_vec3(members, field, total_area)?;
+fn normalized_weighted_vec3(
+    members: &[&Value],
+    field: &str,
+    weight_field: &str,
+    total_area: f64,
+) -> Option<[f64; 3]> {
+    let avg = weighted_vec3(members, field, weight_field, total_area)?;
     let len = (avg[0] * avg[0] + avg[1] * avg[1] + avg[2] * avg[2]).sqrt();
     if len > 1e-12 {
         Some([avg[0] / len, avg[1] / len, avg[2] / len])
@@ -741,7 +800,7 @@ fn normalized_weighted_vec3(members: &[&Value], field: &str, total_area: f64) ->
     }
 }
 
-/// Aggregates inspected face properties for each fill-to-edges group into one face entry.
+/// Aggregates inspected properties for each fill group into one entry.
 fn aggregate_fill_properties(
     properties: &mut Value,
     entities: &[Entity],
@@ -794,22 +853,38 @@ fn aggregate_fill_properties(
         if members.iter().any(|m| m["area"].is_f64()) {
             agg["area"] = json!(total_area);
         }
+        let total_length: f64 = members.iter().filter_map(|m| m["length"].as_f64()).sum();
+        if members.iter().any(|m| m["length"].is_f64()) {
+            agg["length"] = json!(total_length);
+        }
         if let Some(bounds) = union_bounds(&members, "bounds") {
             agg["bounds"] = bounds;
         }
         if let Some(world_bounds) = union_bounds(&members, "world_bounds") {
             agg["world_bounds"] = world_bounds;
         }
-        if let Some(center) = weighted_vec3(&members, "center", total_area) {
+        // Faces weight by area; edge chains have no area, so weight by length.
+        let (weight_field, total_weight) = if total_area > 0.0 {
+            ("area", total_area)
+        } else {
+            ("length", total_length)
+        };
+        if let Some(center) = weighted_vec3(&members, "center", weight_field, total_weight) {
             agg["center"] = json!(center);
         }
-        if let Some(world_center) = weighted_vec3(&members, "world_center", total_area) {
+        if let Some(world_center) =
+            weighted_vec3(&members, "world_center", weight_field, total_weight)
+        {
             agg["world_center"] = json!(world_center);
         }
-        if let Some(normal) = normalized_weighted_vec3(&members, "normal", total_area) {
+        if let Some(normal) =
+            normalized_weighted_vec3(&members, "normal", weight_field, total_weight)
+        {
             agg["normal"] = json!(normal);
         }
-        if let Some(world_normal) = normalized_weighted_vec3(&members, "world_normal", total_area) {
+        if let Some(world_normal) =
+            normalized_weighted_vec3(&members, "world_normal", weight_field, total_weight)
+        {
             agg["world_normal"] = json!(world_normal);
         }
         let mut labels = BTreeSet::new();
@@ -827,6 +902,56 @@ fn aggregate_fill_properties(
                 .all(|m| m["surface_type"].as_str() == Some(surface))
             {
                 agg["surface_type"] = json!("SURFACE");
+            }
+        }
+        if let Some(curve) = first["curve_type"].as_str() {
+            if !members
+                .iter()
+                .all(|m| m["curve_type"].as_str() == Some(curve))
+            {
+                agg["curve_type"] = json!("CURVE");
+            }
+        }
+        if first["kind"] == "edge" || primary.entity_id.starts_with("edge:") {
+            agg["segments"] = json!(members.len());
+            // A fitted radius only describes the chain when every segment agrees.
+            let radius = first["radius"].as_f64();
+            let agree = radius.is_some()
+                && members.iter().all(|m| {
+                    m["radius"]
+                        .as_f64()
+                        .zip(radius)
+                        .is_some_and(|(a, b)| (a - b).abs() <= 1e-6 * b.abs().max(1.0))
+                });
+            if !agree && let Some(object) = agg.as_object_mut() {
+                object.remove("radius");
+            }
+        }
+        // Members agree on what the selection is; the extent clause differs
+        // by member, so the group's own is measured from its united bounds.
+        let what = |reading: &str| reading.split(" Spans ").next().unwrap_or(reading).to_owned();
+        let united_extent = {
+            let point = |key: &str| -> Option<[f64; 3]> {
+                let items = agg["bounds"][key].as_array()?;
+                (items.len() == 3).then(|| std::array::from_fn(|axis| items[axis].as_f64().unwrap_or(0.0)))
+            };
+            point("min")
+                .zip(point("max"))
+                .map(|(min, max)| cadpad_core::geometry::axis_extent(min, max))
+        };
+        if let Some(object) = agg.as_object_mut() {
+            let reading = first["reading"].as_str().map(what);
+            let agree = reading.is_some()
+                && members
+                    .iter()
+                    .all(|member| member["reading"].as_str().map(what) == reading);
+            if !agree {
+                object.remove("reading");
+                object.remove("section");
+            } else if let (Some(reading), true) = (reading, first["reading"].as_str().is_some_and(|r| r.contains(" Spans "))) {
+                if let Some(extent) = united_extent {
+                    object.insert("reading".into(), json!(format!("{reading} {extent}")));
+                }
             }
         }
         aggregated.push(agg);
@@ -869,6 +994,82 @@ fn strip_history(properties: &mut Value) {
     if let Some(properties) = properties.as_object_mut() {
         properties.remove("history_names");
     }
+}
+
+fn selection_readings(properties: &Value, chips: &[ChatReference]) -> String {
+    let entities = properties["entities"].as_array();
+    let mut lines = Vec::new();
+    for chip in chips {
+        let Some(reading) = entities
+            .and_then(|entities| {
+                entities.iter().find(|item| {
+                    item["reference"]["instance_id"] == chip.instance_id.as_str()
+                        && item["reference"]["entity_id"] == chip.entity_id.as_str()
+                })
+            })
+            .and_then(|item| item["reading"].as_str())
+        else {
+            continue;
+        };
+        lines.push(format!("{}: {reading}", chip.letter));
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut text = String::from(
+        "Measured reading of the selection. This is the face; do not reclassify it from the screenshot.\n",
+    );
+    for line in lines {
+        text.push_str(&line);
+        text.push('\n');
+    }
+    text
+}
+
+async fn mesh_lead(
+    tools: &dyn ToolExecutor,
+    workspace: &str,
+    revision: &str,
+    chips: &[ChatReference],
+    properties: &Value,
+) -> String {
+    let mut text = selection_readings(properties, chips);
+    if let Some(line) = recorded_producer(tools, workspace, revision, chips).await {
+        text.push_str(&line);
+    }
+    text
+}
+
+async fn recorded_producer(
+    tools: &dyn ToolExecutor,
+    workspace: &str,
+    revision: &str,
+    chips: &[ChatReference],
+) -> Option<String> {
+    let chip = chips.first()?;
+    let workspace = chip.workspace_id.as_deref().unwrap_or(workspace);
+    let value = tools
+        .call(
+            "trace_part_source",
+            json!({
+                "workspace_id": workspace,
+                "revision": revision,
+                "instance_id": chip.instance_id,
+            }),
+        )
+        .await
+        .ok()?;
+    Some(match value.get("produced_by") {
+        Some(produced) => {
+            let file = produced["file"].as_str()?;
+            let line = produced["line"].as_u64()?;
+            let builder = produced["builder"].as_str()?;
+            format!("This mesh was written by {file}:{line}, part {builder}.\n")
+        }
+        None => {
+            "No builder was recorded for this mesh. Do not infer one from the file name.\n".into()
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1047,6 +1248,130 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mesh_selection_states_the_reading_and_whether_a_builder_was_recorded() {
+        struct MeshTools {
+            produced_by: Option<Value>,
+            calls: std::sync::Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl ToolExecutor for MeshTools {
+            async fn call(&self, name: &str, _args: Value) -> Result<Value> {
+                self.calls.lock().unwrap().push(name.into());
+                match name {
+                    "inspect" => Ok(json!({
+                        "accuracy": "mesh",
+                        "entities": [{
+                            "reference": {"instance_id": "plate", "entity_id": "face:5"},
+                            "kind": "face",
+                            "reading": "Planar cut along a round section, not a local flat on the crest.",
+                            "surface_type": "PLANE"
+                        }]
+                    })),
+                    "trace_part_source" => Ok(match &self.produced_by {
+                        Some(produced) => json!({"produced_by": produced}),
+                        None => json!({"asset_path": "knob_before_round.stl"}),
+                    }),
+                    "read_source" => Ok(json!({"source": "def knob(): ..."})),
+                    other => unreachable!("unexpected tool {other}"),
+                }
+            }
+        }
+        let entities = [entity("face:5")];
+        let chips = summarize(&project(), &entities).unwrap();
+        let open = || Request {
+            workspace: "ws",
+            revision: "r1",
+            pose_version: 0,
+            entities: &entities,
+            fill_entities: &[],
+            chips: &chips,
+            image: None,
+            image_supported: true,
+        };
+        let unrecorded = MeshTools {
+            produced_by: None,
+            calls: Default::default(),
+        };
+        let resolved = resolve(&unrecorded, open()).await.unwrap();
+        assert!(resolved.text.starts_with("Measured reading of the selection."));
+        assert!(resolved
+            .text
+            .contains("A: Planar cut along a round section, not a local flat on the crest."));
+        assert!(resolved
+            .text
+            .contains("No builder was recorded for this mesh. Do not infer one from the file name."));
+        assert!(resolved.text.contains("A reading above is that measurement."));
+        assert_eq!(
+            unrecorded
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|name| name.as_str() == "trace_part_source")
+                .count(),
+            1
+        );
+
+        let recorded = MeshTools {
+            produced_by: Some(json!({"file": "parts/knobs.py", "line": 40, "builder": "knob"})),
+            calls: Default::default(),
+        };
+        let resolved = resolve(&recorded, open()).await.unwrap();
+        assert!(resolved
+            .text
+            .contains("This mesh was written by parts/knobs.py:40, part knob."));
+    }
+
+    #[test]
+    fn disagreeing_mesh_readings_are_dropped() {
+        let mut properties = json!({"entities": [
+            {"reference": {"instance_id": "m", "entity_id": "face:1"}, "reading": "Plane", "section": {"spans_section": true}, "area": 1.0, "semantic_labels": []},
+            {"reference": {"instance_id": "m", "entity_id": "face:2"}, "reading": "Not one plane", "area": 1.0, "semantic_labels": []}
+        ]});
+        let primary = Entity {
+            revision: "r".into(),
+            instance_id: "m".into(),
+            entity_id: "face:1".into(),
+        };
+        let extra = Entity {
+            revision: "r".into(),
+            instance_id: "m".into(),
+            entity_id: "face:2".into(),
+        };
+        aggregate_fill_properties(&mut properties, &[primary], &[vec![extra]]);
+        assert!(properties["entities"][0].get("reading").is_none());
+        assert!(properties["entities"][0].get("section").is_none());
+    }
+
+    #[test]
+    fn agreeing_mesh_readings_get_the_extent_of_the_whole_group() {
+        let face = |id: &str, min: [f64; 3], max: [f64; 3]| {
+            json!({"reference": {"instance_id": "m", "entity_id": id},
+                "reading": format!("Plane with normal +X. {}", cadpad_core::geometry::axis_extent(min, max)),
+                "bounds": {"min": min, "max": max, "size": [0.0, 0.0, 0.0]},
+                "area": 1.0, "semantic_labels": []})
+        };
+        let mut properties = json!({"entities": [
+            face("face:1", [7.0, 5.0, 36.8], [7.0, 12.4, 42.0]),
+            face("face:2", [7.0, 5.0, 42.0], [7.0, 12.4, 48.5])
+        ]});
+        let entity = |id: &str| Entity {
+            revision: "r".into(),
+            instance_id: "m".into(),
+            entity_id: id.into(),
+        };
+        aggregate_fill_properties(
+            &mut properties,
+            &[entity("face:1")],
+            &[vec![entity("face:2")]],
+        );
+        assert_eq!(
+            properties["entities"][0]["reading"],
+            "Plane with normal +X. Spans Z 36.80–48.50 mm (11.70 mm tall), X 7.00, Y 5.00–12.40."
+        );
+    }
+
+    #[tokio::test]
     async fn image_only_attachments_keep_the_image() {
         struct NoTools;
         #[async_trait::async_trait]
@@ -1160,6 +1485,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn edge_fill_chains_are_accepted_and_aggregated_as_one_edge() {
+        let mut projects = BTreeMap::new();
+        projects.insert(String::new(), project());
+        let reference = |extras: Vec<Entity>| AttachedReference {
+            workspace_id: None,
+            entity: entity("edge:3"),
+            fill_entities: extras,
+        };
+        let refs = [reference(vec![
+            entity("edge:3"),
+            entity("edge:4"),
+            entity("edge:5"),
+        ])];
+        let chips = summarize_multi(&projects, "", &refs).unwrap();
+        assert_eq!(chips.len(), 1);
+        assert_eq!(chips[0].entity_id, "edge:3");
+        assert_eq!(chips[0].label, "Edge");
+
+        let mixed =
+            summarize_multi(&projects, "", &[reference(vec![entity("face:1")])]).unwrap_err();
+        assert!(
+            format!("{mixed:?}").contains("INVALID_REQUEST"),
+            "{mixed:?}"
+        );
+        let face_with_edge = AttachedReference {
+            workspace_id: None,
+            entity: entity("face:1"),
+            fill_entities: vec![entity("edge:1")],
+        };
+        let err = summarize_multi(&projects, "", &[face_with_edge]).unwrap_err();
+        assert!(format!("{err:?}").contains("INVALID_REQUEST"), "{err:?}");
+
+        let err =
+            summarize_multi(&projects, "", &[reference(vec![entity("edge:12")])]).unwrap_err();
+        assert!(format!("{err:?}").contains("STALE_ENTITY"), "{err:?}");
+
+        struct EdgeTools;
+        #[async_trait::async_trait]
+        impl ToolExecutor for EdgeTools {
+            async fn call(&self, name: &str, args: Value) -> Result<Value> {
+                let edge = |id: &str, len: f64, x: f64, radius: Option<f64>| {
+                    let mut e = json!({
+                        "reference": {"revision": "r1", "instance_id": "plate", "entity_id": id},
+                        "kind": "edge", "curve_type": "CIRCLE", "length": len,
+                        "center": [x, 0.0, 0.0], "world_center": [x, 0.0, 0.0],
+                        "bounds": {"min": [x - 1.0, 0.0, 0.0], "max": [x + 1.0, 1.0, 0.0], "size": [2.0, 1.0, 0.0]},
+                        "world_bounds": {"min": [x - 1.0, 0.0, 0.0], "max": [x + 1.0, 1.0, 0.0], "size": [2.0, 1.0, 0.0]},
+                        "semantic_labels": []
+                    });
+                    if let Some(r) = radius {
+                        e["radius"] = json!(r);
+                    }
+                    e
+                };
+                match name {
+                    "inspect" => Ok(json!({"accuracy": "exact", "entities": [
+                        edge("edge:3", 1.0, 0.0, Some(5.0)),
+                        edge("edge:4", 3.0, 4.0, Some(5.0)),
+                        edge("edge:5", 2.0, 8.0, Some(6.0)),
+                    ]})),
+                    "read_source" => Ok(json!({"source": "def plate(): ..."})),
+                    other => unreachable!("unexpected tool {other} ({args})"),
+                }
+            }
+        }
+        let resolved = resolve(
+            &EdgeTools,
+            Request {
+                workspace: "ws",
+                revision: "r1",
+                pose_version: 0,
+                entities: &[refs[0].entity.clone()],
+                fill_entities: &[refs[0].fill_entities.clone()],
+                chips: &chips,
+                image: None,
+                image_supported: true,
+            },
+        )
+        .await
+        .unwrap();
+        let start = resolved.text.find("<references>\n").unwrap() + "<references>\n".len();
+        let end = resolved.text.find("\n</references>").unwrap();
+        let parsed: Value = serde_json::from_str(&resolved.text[start..end]).unwrap();
+        assert_eq!(parsed["references"][0]["segments"], 3);
+        assert!(
+            parsed["references"][0]["selection"]
+                .as_str()
+                .unwrap()
+                .contains("edge chain")
+        );
+        let inspected = parsed["exact_properties"]["entities"].as_array().unwrap();
+        assert_eq!(inspected.len(), 1);
+        assert_eq!(inspected[0]["length"], 6.0);
+        assert_eq!(inspected[0]["segments"], 3);
+        assert_eq!(inspected[0]["world_bounds"]["min"], json!([-1.0, 0.0, 0.0]));
+        assert_eq!(inspected[0]["world_bounds"]["max"], json!([9.0, 1.0, 0.0]));
+        // Segment radii disagree, so no single radius is claimed for the chain.
+        assert!(inspected[0].get("radius").is_none());
+        // Length-weighted center: (0*1 + 4*3 + 8*2) / 6.
+        let cx = inspected[0]["world_center"][0].as_f64().unwrap();
+        assert!((cx - 28.0 / 6.0).abs() < 1e-9, "{cx}");
+    }
+
+    #[tokio::test]
     async fn fill_entities_are_aggregated_and_named_as_one_face() {
         let refs = [AttachedReference {
             workspace_id: None,
@@ -1192,6 +1621,8 @@ mod tests {
                                 "world_normal": [0.0, 0.0, 1.0],
                                 "bounds": {"min": [0.0, 0.0, 0.0], "max": [2.0, 5.0, 0.0], "size": [2.0, 5.0, 0.0]},
                                 "world_bounds": {"min": [0.0, 0.0, 0.0], "max": [2.0, 5.0, 0.0], "size": [2.0, 5.0, 0.0]},
+                                "length": 2.0,
+                                "curve_type": "LINE",
                                 "semantic_labels": []
                             },
                             {
@@ -1205,6 +1636,8 @@ mod tests {
                                 "world_normal": [0.0, 0.0, 1.0],
                                 "bounds": {"min": [2.0, 0.0, 0.0], "max": [6.0, 5.0, 0.0], "size": [4.0, 5.0, 0.0]},
                                 "world_bounds": {"min": [2.0, 0.0, 0.0], "max": [6.0, 5.0, 0.0], "size": [4.0, 5.0, 0.0]},
+                                "length": 4.0,
+                                "curve_type": "LINE",
                                 "semantic_labels": []
                             },
                             {
@@ -1218,6 +1651,8 @@ mod tests {
                                 "world_normal": [0.0, 0.0, 1.0],
                                 "bounds": {"min": [6.0, 0.0, 0.0], "max": [8.0, 5.0, 0.0], "size": [2.0, 5.0, 0.0]},
                                 "world_bounds": {"min": [6.0, 0.0, 0.0], "max": [8.0, 5.0, 0.0], "size": [2.0, 5.0, 0.0]},
+                                "length": 2.0,
+                                "curve_type": "BSPLINE",
                                 "semantic_labels": []
                             }
                         ]
@@ -1257,6 +1692,8 @@ mod tests {
         assert_eq!(inspected[0]["world_bounds"]["max"], json!([8.0, 5.0, 0.0]));
         assert_eq!(inspected[0]["world_bounds"]["size"], json!([8.0, 5.0, 0.0]));
         assert_eq!(inspected[0]["world_center"], json!([4.0, 0.0, 0.0]));
+        assert_eq!(inspected[0]["length"], 8.0);
+        assert_eq!(inspected[0]["curve_type"], "CURVE");
         assert!(!resolved.text.contains("face:2"));
         assert!(!resolved.text.contains("face:3"));
     }

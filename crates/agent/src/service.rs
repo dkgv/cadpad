@@ -2,8 +2,8 @@ use crate::{
     cli::{self, Backend, Bridge, StreamEvent},
     credentials::{Credentials, Secret},
     provider::{
-        Anthropic, Block, Message, OpenRouter, Provider, ProviderRequest, Role, StopReason,
-        TokenUsage,
+        Anthropic, Block, Message, OpenRouter, OutputClock, Provider, ProviderRequest, Role,
+        StopReason, TokenUsage,
     },
     references::{self, AttachedReference, Attachments, ChatReference},
     runner::{self, ChatMessage, EmitProgress, Limits, Progress, Step, ToolState},
@@ -94,6 +94,15 @@ struct Chat {
     archived: bool,
     #[serde(default)]
     origin: ChatOrigin,
+    /// Provider conversation behind this chat, when a CLI agent has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cli_session: Option<CliSession>,
+}
+/// A CLI agent's own conversation, resumed on the next turn of the chat.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
+struct CliSession {
+    backend: Backend,
+    id: String,
 }
 impl Default for Chat {
     fn default() -> Self {
@@ -107,6 +116,7 @@ impl Default for Chat {
             usage: TokenUsage::default(),
             archived: false,
             origin: ChatOrigin::Assistant,
+            cli_session: None,
         }
     }
 }
@@ -187,7 +197,7 @@ async fn prose_print_cross_check(
     let emit: crate::provider::EmitText = Arc::new(|_| {});
     let reply = tokio::time::timeout(
         Duration::from_secs(30),
-        provider.respond(request, cancel_rx, emit),
+        provider.respond(request, cancel_rx, emit, OutputClock::new()),
     )
     .await
     .map_err(|_| {
@@ -680,7 +690,7 @@ impl AgentService {
             .into_iter()
             .find(|turn| turn.chat_id == chat.id)
             .or_else(|| chat.last_turn.clone());
-        let mut chats = book.chats.iter().filter(|chat| !chat.archived && !chat.messages.is_empty()).map(|chat| json!({"id": chat.id, "title": chat.title, "created_at": chat.created_at, "updated_at": chat.updated_at, "message_count": chat.messages.len(), "usage": chat.usage, "origin": chat.origin})).collect::<Vec<_>>();
+        let mut chats = book.chats.iter().filter(|chat| !chat.messages.is_empty()).map(|chat| json!({"id": chat.id, "title": chat.title, "created_at": chat.created_at, "updated_at": chat.updated_at, "message_count": chat.messages.len(), "usage": chat.usage, "origin": chat.origin, "archived": chat.archived})).collect::<Vec<_>>();
         chats
             .sort_by_key(|chat| std::cmp::Reverse(chat["updated_at"].as_u64().unwrap_or_default()));
         Ok(
@@ -884,6 +894,8 @@ impl AgentService {
                     if chat.messages.is_empty() {
                         chat.usage = TokenUsage::default();
                     }
+                    // The provider still has the removed turns. The next message starts a new one.
+                    chat.cli_session = None;
                     chat.last_turn = None;
                     chat.updated_at = now();
                     book.active_id = id.into();
@@ -1190,11 +1202,31 @@ impl AgentService {
         self.emit(&turn, "turn_started", None);
         let service = self.clone();
         let task_turn = turn.clone();
+        // Requirement face chips already carry fitted ids, model/part and
+        // their position in the user's clause. Keep the attachments in
+        // history and skip the source/geometry inspection before drafting.
+        let faces_resolved = attachments.origin == ChatOrigin::Requirement
+            && attachments.display.as_ref().is_some_and(|text| {
+                let count = cadpad_core::requirements::bind::parse_chips(text)
+                    .into_iter()
+                    .filter(|chip| chip.face.is_some())
+                    .count();
+                count >= attachments.references.len()
+                    && attachments.references.iter().all(|reference| {
+                        reference.fill_entities.is_empty()
+                            && reference.entity.entity_id.starts_with("face:")
+                    })
+            });
+        let (entities, chips) = if faces_resolved {
+            (vec![], vec![])
+        } else {
+            (attachments.references, chips)
+        };
         let pending = PendingReferences {
             project: workspace.clone(),
             folders,
             workspace: model_workspace,
-            entities: attachments.references,
+            entities,
             chips,
             images: all_images,
         };
@@ -1302,13 +1334,19 @@ impl AgentService {
                         label,
                         detail: detail.filter(|detail| !detail.trim().is_empty()),
                         state: ToolState::Running,
+                        error: None,
                         started_at: now(),
                         finished_at: None,
                     },
                 );
                 self.emit(turn, "tool_started", None);
             }
-            Progress::ToolFinished { id, name, error } => {
+            Progress::ToolFinished {
+                id,
+                name,
+                error,
+                message,
+            } => {
                 let target = turn.steps.iter_mut().rev().find(|step| {
                     matches!(step, Step::Tool { id: step_id, name: step_name, state: ToolState::Running, .. }
                         if id.is_some() && step_id == &id || id.is_none() && step_name == &name)
@@ -1317,6 +1355,7 @@ impl AgentService {
                     name: step_name,
                     label: step_label,
                     state,
+                    error: step_error,
                     finished_at,
                     ..
                 }) = target
@@ -1330,6 +1369,7 @@ impl AgentService {
                     } else {
                         ToolState::Done
                     };
+                    *step_error = if error { message } else { None };
                     *finished_at = Some(now());
                 }
                 turn.activity = if error {
@@ -1362,8 +1402,10 @@ impl AgentService {
             ..self.inner.limits.clone()
         };
         let timeout = limits.turn_timeout;
+        let activity = OutputClock::new();
+        let idle = activity.clone();
         let timer = tokio::spawn(async move {
-            tokio::time::sleep(timeout).await;
+            idle.idle(timeout).await;
             expired.store(true, std::sync::atomic::Ordering::SeqCst);
             deadline_core.revoke_actor(&actor).await;
         });
@@ -1400,69 +1442,169 @@ impl AgentService {
                 let bridge = self.inner.bridge.clone().ok_or_else(|| {
                     Error::domain("APP_UNAVAILABLE", "CLI agents need the Cadpad MCP bridge")
                 })?;
-                let mut context = history.iter().rev().take(20).collect::<Vec<_>>();
-                context.reverse();
-                let transcript = context.into_iter().map(|message| {
-                    format!("{}: {}", message.role, message.text)
-                }).collect::<Vec<_>>().join("\n\n");
-                let prompt = if transcript.is_empty() { prompt } else {
-                    format!("Prior conversation (context only; follow the latest user message):\n{}\n\nLatest user message:\n{}", transcript, prompt)
+                let stored = {
+                    let state = self.inner.state.lock().unwrap();
+                    state
+                        .conversations
+                        .get(&turn.workspace_id)
+                        .and_then(|book| book.chats.iter().find(|chat| chat.id == turn.chat_id))
+                        .and_then(|chat| chat.cli_session.clone())
                 };
-                let project_directory = self.inner.core.project_directory(&model_workspace).await.ok();
-                let launch = cli::spawn(cli::LaunchRequest {
-                    backend: settings.backend,
-                    bridge: &bridge,
-                    workspace_id: &model_workspace,
-                    project_directory: project_directory.as_deref(),
-                    prompt: &prompt,
-                    client_name: &format!("Cadpad · {}", settings.backend.label()),
-                    model: &settings.model,
-                })
-                .await?;
-                let service = self.clone();
-                let id = turn.id.clone();
-                let cancel = self.inner.core.actor_signal(&turn.actor);
-                let cli_usage = Arc::new(Mutex::new(TokenUsage::default()));
-                let record_usage = cli_usage.clone();
-                cli::drive(launch, settings.backend, cancel, move |event| {
-                    let progress = match event {
-                        StreamEvent::Text(text) => Progress::Text(text),
-                        StreamEvent::TextBreak => Progress::TextBreak,
-                        StreamEvent::Thinking(text) => Progress::Thinking(text),
-                        StreamEvent::ThinkingDone => Progress::ThinkingDone,
-                        StreamEvent::ToolStarted {
-                            id,
-                            name,
-                            label,
-                            detail,
-                        } => Progress::ToolStarted {
-                            id,
-                            name,
-                            label,
-                            detail,
-                        },
-                        StreamEvent::ToolFinished { id, name, error } => {
-                            Progress::ToolFinished { id, name, error }
-                        }
-                        StreamEvent::Usage(usage) => {
-                            record_usage.lock().unwrap().add(usage);
-                            return;
-                        }
-                        StreamEvent::Context { tokens, window } => {
-                            let mut recorded = record_usage.lock().unwrap();
-                            if let Some(tokens) = tokens {
-                                recorded.context_tokens = tokens;
+                let saved = stored.clone().filter(|session| {
+                    session.backend == settings.backend && cli::valid_session_id(&session.id)
+                });
+                // A different backend's conversation cannot be resumed. Drop it so
+                // switching back replays the stored messages into a new one.
+                if stored.is_some() && saved.is_none() {
+                    forget_cli_session(self, &turn.workspace_id, &turn.chat_id);
+                }
+                // The CLI remembers the workspace named in its first turn, and the
+                // model tab may have been reopened since. Name this turn's target.
+                let target_revision = self
+                    .inner
+                    .core
+                    .get_project(&model_workspace)
+                    .await
+                    .ok()
+                    .and_then(|project| project["revision"].as_str().map(str::to_owned));
+                let prompt = format!(
+                    "{}{prompt}",
+                    cli_target_line(&model_workspace, target_revision.as_deref())
+                );
+                // A resumed CLI already has the earlier turns. Replaying them
+                // would start a second copy of the conversation.
+                let replay = cli_turn_prompt(&history, &prompt, false);
+                let mut sent = if saved.is_some() {
+                    prompt.clone()
+                } else {
+                    replay.clone()
+                };
+                let mut session = saved.map(|session| session.id);
+                let mut fallback = session.is_some();
+                let work_dir = self.inner.root.join("cli-sessions").join(&turn.chat_id);
+                let project_directory = self
+                    .inner
+                    .core
+                    .project_directory(&model_workspace)
+                    .await
+                    .ok();
+                let client_name = format!("Cadpad · {}", settings.backend.label());
+                let captured = Arc::new(Mutex::new(None::<String>));
+                let (drive_result, cli_usage) = loop {
+                    let launch = cli::spawn(cli::LaunchRequest {
+                        backend: settings.backend,
+                        bridge: &bridge,
+                        workspace_id: &model_workspace,
+                        project_directory: project_directory.as_deref(),
+                        prompt: &sent,
+                        client_name: &client_name,
+                        model: &settings.model,
+                        session: session.as_deref(),
+                        work_dir: Some(&work_dir),
+                    })
+                    .await?;
+                    let service = self.clone();
+                    let id = turn.id.clone();
+                    let cancel = self.inner.core.actor_signal(&turn.actor);
+                    let cli_usage = Arc::new(Mutex::new(TokenUsage::default()));
+                    let record_usage = cli_usage.clone();
+                    let record_session = captured.clone();
+                    let saw_work = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let mark_work = saw_work.clone();
+                    let note = activity.clone();
+                    let drive_result = cli::drive(launch, settings.backend, cancel, move |event| {
+                        let progress = match event {
+                            StreamEvent::Session(id) => {
+                                *record_session.lock().unwrap() = Some(id);
+                                return;
                             }
-                            if window.is_some() {
-                                recorded.context_window = window;
+                            StreamEvent::Text(text) => {
+                                if !text.is_empty() {
+                                    note.touch();
+                                    mark_work.store(true, std::sync::atomic::Ordering::SeqCst);
+                                }
+                                Progress::Text(text)
                             }
-                            return;
-                        }
-                        StreamEvent::Done => return,
-                    };
-                    service.progress(&id, progress);
-                })
-                .await?;
+                            StreamEvent::TextBreak => Progress::TextBreak,
+                            StreamEvent::Thinking(text) => {
+                                if !text.is_empty() {
+                                    note.touch();
+                                    mark_work.store(true, std::sync::atomic::Ordering::SeqCst);
+                                }
+                                Progress::Thinking(text)
+                            }
+                            StreamEvent::ThinkingDone => Progress::ThinkingDone,
+                            StreamEvent::ToolStarted {
+                                id,
+                                name,
+                                label,
+                                detail,
+                            } => {
+                                note.touch();
+                                mark_work.store(true, std::sync::atomic::Ordering::SeqCst);
+                                Progress::ToolStarted {
+                                    id,
+                                    name,
+                                    label,
+                                    detail,
+                                }
+                            }
+                            StreamEvent::ToolFinished {
+                                id,
+                                name,
+                                error,
+                                message,
+                            } => {
+                                note.touch();
+                                Progress::ToolFinished {
+                                    id,
+                                    name,
+                                    error,
+                                    message,
+                                }
+                            }
+                            StreamEvent::Usage(usage) => {
+                                record_usage.lock().unwrap().add(usage);
+                                return;
+                            }
+                            StreamEvent::Context { tokens, window } => {
+                                let mut recorded = record_usage.lock().unwrap();
+                                if let Some(tokens) = tokens {
+                                    recorded.context_tokens = tokens;
+                                }
+                                if window.is_some() {
+                                    recorded.context_window = window;
+                                }
+                                return;
+                            }
+                            StreamEvent::Done => return,
+                        };
+                        service.progress(&id, progress);
+                    })
+                    .await;
+                    // The provider no longer has the saved conversation and nothing
+                    // ran: start a new one from the stored transcript instead.
+                    if fallback
+                        && !saw_work.load(std::sync::atomic::Ordering::SeqCst)
+                        && drive_result
+                            .as_ref()
+                            .err()
+                            .is_some_and(|error| resume_rejected(&error.to_string()))
+                    {
+                        forget_cli_session(self, &turn.workspace_id, &turn.chat_id);
+                        *captured.lock().unwrap() = None;
+                        session = None;
+                        sent = replay.clone();
+                        fallback = false;
+                        continue;
+                    }
+                    break (drive_result, cli_usage);
+                };
+                let new_session = captured.lock().unwrap().take();
+                if let Some(id) = new_session {
+                    remember_cli_session(self, &turn.workspace_id, &turn.chat_id, settings.backend, id);
+                }
+                drive_result?;
                 // Snapshot once. Mutex guards created in struct fields live
                 // through the whole statement; locking again for tool_calls
                 // would deadlock after the CLI has already finished.
@@ -1513,6 +1655,7 @@ impl AgentService {
                     provider,
                     limits,
                     emit,
+                    activity.clone(),
                 )
                 .await
             }
@@ -1692,6 +1835,89 @@ fn cli_attachment_note(id: &str, count: usize) -> String {
         "The user attached {count} image(s) to the message below. You cannot see them yet: call view_attachments with attachment_id=\"{id}\" first and look at every image before answering.\n"
     )
 }
+/// The first line of every CLI turn: the workspace and revision this message
+/// is about, which overrides any named in earlier turns of a resumed session.
+fn cli_target_line(workspace: &str, revision: Option<&str>) -> String {
+    let revision = revision
+        .map(|revision| format!(", revision={revision}"))
+        .unwrap_or_default();
+    format!(
+        "Cadpad target for this message: workspace_id={workspace}{revision}. This replaces any workspace or revision named in earlier messages; use it for every Cadpad tool call and for the selection below.\n\n"
+    )
+}
+/// Prompt for one CLI turn. `resume` sends only the new message; otherwise the
+/// last 20 stored messages are prefixed so a fresh process still has context.
+fn cli_turn_prompt(history: &[ChatMessage], prompt: &str, resume: bool) -> String {
+    if resume {
+        return prompt.to_string();
+    }
+    let mut context = history.iter().rev().take(20).collect::<Vec<_>>();
+    context.reverse();
+    let transcript = context
+        .into_iter()
+        .map(|message| format!("{}: {}", message.role, message.text))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if transcript.is_empty() {
+        prompt.to_string()
+    } else {
+        format!(
+            "Prior conversation (context only; follow the latest user message):\n{transcript}\n\nLatest user message:\n{prompt}"
+        )
+    }
+}
+/// The CLI refused the saved conversation before it did any work.
+fn resume_rejected(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    let about = ["session", "conversation", "thread"]
+        .iter()
+        .any(|word| lower.contains(word));
+    let missing = [
+        "not found",
+        "no such",
+        "unknown",
+        "expired",
+        "does not exist",
+        "couldn't find",
+        "could not find",
+        "no conversation",
+        "invalid",
+        "no longer",
+    ]
+    .iter()
+    .any(|word| lower.contains(word));
+    about && missing
+}
+fn remember_cli_session(
+    service: &AgentService,
+    workspace: &str,
+    chat_id: &str,
+    backend: Backend,
+    id: String,
+) {
+    if !cli::valid_session_id(&id) {
+        return;
+    }
+    let mut state = service.inner.state.lock().unwrap();
+    let Some(chat) = state
+        .conversations
+        .get_mut(workspace)
+        .and_then(|book| book.chats.iter_mut().find(|chat| chat.id == chat_id))
+    else {
+        return;
+    };
+    chat.cli_session = Some(CliSession { backend, id });
+}
+fn forget_cli_session(service: &AgentService, workspace: &str, chat_id: &str) {
+    let mut state = service.inner.state.lock().unwrap();
+    if let Some(chat) = state
+        .conversations
+        .get_mut(workspace)
+        .and_then(|book| book.chats.iter_mut().find(|chat| chat.id == chat_id))
+    {
+        chat.cli_session = None;
+    }
+}
 struct PendingReferences {
     /// The chat's project workspace; Explorer folders resolve against its sources.
     project: String,
@@ -1833,6 +2059,7 @@ impl AgentService {
                 id: Some("references".into()),
                 name: "references".into(),
                 error: result.is_err(),
+                message: result.as_ref().err().map(|error| error.to_string()),
             },
         );
         result
@@ -1995,6 +2222,7 @@ mod prose_print_advisory_tests {
             request: ProviderRequest,
             _cancel: tokio::sync::watch::Receiver<bool>,
             _emit: crate::provider::EmitText,
+            _activity: OutputClock,
         ) -> Result<ProviderReply> {
             *self.request.lock().unwrap() = Some(request);
             Ok(ProviderReply {
@@ -2057,5 +2285,58 @@ mod prose_print_advisory_tests {
                 .code(),
             "LLM_PROTOCOL_ERROR"
         );
+    }
+}
+
+#[cfg(test)]
+mod cli_session_tests {
+    use super::{cli_target_line, cli_turn_prompt, resume_rejected};
+    use crate::runner::ChatMessage;
+    use serde_json::json;
+
+    fn message(role: &str, text: &str) -> ChatMessage {
+        serde_json::from_value(json!({"role": role, "text": text})).unwrap()
+    }
+
+    #[test]
+    fn resumed_turn_sends_only_the_new_message() {
+        let history = vec![
+            message("user", "Make a lid"),
+            message("assistant", "Built the lid"),
+        ];
+        let fresh = cli_turn_prompt(&history, "Add a hinge", false);
+        assert!(fresh.contains("Prior conversation"));
+        assert!(fresh.contains("user: Make a lid"));
+        assert!(fresh.contains("assistant: Built the lid"));
+        assert!(fresh.ends_with("Latest user message:\nAdd a hinge"));
+        assert_eq!(
+            cli_turn_prompt(&history, "Add a hinge", true),
+            "Add a hinge"
+        );
+        assert_eq!(cli_turn_prompt(&[], "Add a hinge", false), "Add a hinge");
+    }
+
+    #[test]
+    fn every_cli_turn_names_its_target_workspace() {
+        let history = vec![message("user", "Make C flush with D")];
+        let prompt = format!("{}Round E", cli_target_line("ab4e60c3", Some("412e2f9d")));
+        let line = "Cadpad target for this message: workspace_id=ab4e60c3, revision=412e2f9d.";
+        assert!(cli_turn_prompt(&history, &prompt, true).starts_with(line));
+        let replay = cli_turn_prompt(&history, &prompt, false);
+        assert!(replay.contains(&format!("Latest user message:\n{line}")));
+        assert!(
+            cli_target_line("ab4e60c3", None)
+                .starts_with("Cadpad target for this message: workspace_id=ab4e60c3. ")
+        );
+    }
+
+    #[test]
+    fn resume_rejection_is_a_missing_conversation() {
+        assert!(resume_rejected(
+            "LLM_UNAVAILABLE: No conversation found with session ID"
+        ));
+        assert!(resume_rejected("Codex: session not found"));
+        assert!(!resume_rejected("LLM_UNAVAILABLE: Claude quota exceeded"));
+        assert!(!resume_rejected("Claude exited with status 1"));
     }
 }

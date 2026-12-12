@@ -39,6 +39,72 @@ fn run(backend: Backend, lines: &[serde_json::Value]) -> Vec<StreamEvent> {
         .collect()
 }
 
+#[test]
+fn cli_streams_report_one_conversation_id() {
+    let cases = [
+        (
+            Backend::ClaudeCli,
+            json!({"type":"system","subtype":"init","session_id":"11111111-1111-4111-8111-111111111111"}),
+            "11111111-1111-4111-8111-111111111111",
+        ),
+        (
+            Backend::CodexCli,
+            json!({"type":"thread.started","thread_id":"22222222-2222-4222-8222-222222222222"}),
+            "22222222-2222-4222-8222-222222222222",
+        ),
+        (
+            Backend::CursorCli,
+            json!({"type":"result","subtype":"success","session_id":"33333333-3333-4333-8333-333333333333"}),
+            "33333333-3333-4333-8333-333333333333",
+        ),
+        (
+            Backend::OpenCodeCli,
+            json!({"type":"step_start","sessionID":"ses_cadpadtest","part":{"type":"step-start"}}),
+            "ses_cadpadtest",
+        ),
+        (
+            Backend::AntigravityCli,
+            json!({"event":"init","conversation_id":"44444444-4444-4444-8444-444444444444"}),
+            "44444444-4444-4444-8444-444444444444",
+        ),
+    ];
+    for (backend, line, id) in cases {
+        let mut parser = StreamParser::new(backend);
+        let first = parser.parse(&line.to_string());
+        assert_eq!(first.first(), Some(&StreamEvent::Session(id.into())));
+        let again = parser.parse(&line.to_string());
+        assert!(
+            !again
+                .iter()
+                .any(|event| matches!(event, StreamEvent::Session(_)))
+        );
+    }
+    let mut parser = StreamParser::new(Backend::ClaudeCli);
+    let ignored = parser.parse(r#"{"type":"system","session_id":"-rf"}"#);
+    assert!(
+        ignored
+            .iter()
+            .all(|event| !matches!(event, StreamEvent::Session(_)))
+    );
+    let nested = run(
+        Backend::AntigravityCli,
+        &[
+            json!({"event":"result","result":{"conversation_id":"44444444-4444-4444-8444-444444444444","status":"SUCCESS"}}),
+        ],
+    );
+    assert_eq!(
+        nested.first(),
+        Some(&StreamEvent::Session(
+            "44444444-4444-4444-8444-444444444444".into()
+        ))
+    );
+    assert_eq!(nested.last(), Some(&StreamEvent::Done));
+    assert!(!cadpad_agent::cli::valid_session_id("--resume"));
+    assert!(cadpad_agent::cli::valid_session_id(
+        "11111111-1111-4111-8111-111111111111"
+    ));
+}
+
 fn text(events: &[StreamEvent]) -> String {
     let mut out = String::new();
     for event in events {
@@ -94,6 +160,7 @@ fn cursor_keeps_partial_deltas_once_and_reports_thinking_and_mcp_tools() {
         id: Some("call-1".into()),
         name: "get_project".into(),
         error: false,
+        message: None,
     }));
     assert_eq!(events.last(), Some(&StreamEvent::Done));
 }
@@ -128,7 +195,8 @@ fn claude_partial_messages_are_not_repeated_and_tool_results_keep_names() {
     assert!(events.contains(&StreamEvent::ToolFinished {
         id: Some("tu_1".into()),
         name: "build".into(),
-        error: true
+        error: true,
+        message: None,
     }));
 }
 
@@ -191,6 +259,7 @@ fn antigravity_streams_text_and_resolves_generic_mcp_tool_calls() {
         id: Some("2".into()),
         name: "save_requirement_draft".into(),
         error: false,
+        message: None,
     }));
     assert_eq!(events.last(), Some(&StreamEvent::Done));
 }
@@ -229,7 +298,8 @@ fn codex_items_map_to_text_reasoning_and_tools() {
     assert!(events.contains(&StreamEvent::ToolFinished {
         id: Some("m".into()),
         name: "inspect".into(),
-        error: true
+        error: true,
+        message: None,
     }));
 }
 
@@ -317,7 +387,8 @@ fn opencode_steps_do_not_end_the_turn_and_completed_tools_are_recorded() {
     assert!(events.contains(&StreamEvent::ToolFinished {
         id: Some("call2".into()),
         name: "build".into(),
-        error: true
+        error: true,
+        message: None,
     }));
     assert!(!events.contains(&StreamEvent::Done));
 }
@@ -411,6 +482,8 @@ printf '%s\n' '{"type":"text","part":{"text":"Project checked."}}' '{"type":"ste
                 prompt: "--a prompt\nwith a newline",
                 client_name: "Cadpad test",
                 model,
+                session: (!model.is_empty()).then_some("ses_cadpadtest"),
+                work_dir: None,
             })
             .await
             .unwrap();
@@ -476,6 +549,12 @@ printf '%s\n' '{"type":"text","part":{"text":"Project checked."}}' '{"type":"ste
             assert_eq!(args.contains(&"--model"), !model.is_empty());
             if !model.is_empty() {
                 assert!(args.contains(&model));
+                assert!(
+                    args.windows(2)
+                        .any(|pair| pair == ["--session", "ses_cadpadtest"])
+                );
+            } else {
+                assert!(!args.contains(&"--session"));
             }
         }
     });
@@ -545,6 +624,8 @@ printf '%s\n' \
                 prompt: "--a prompt\nwith a newline",
                 client_name: "Cadpad test",
                 model,
+                session: (!model.is_empty()).then_some("44444444-4444-4444-8444-444444444444"),
+                work_dir: None,
             })
             .await
             .unwrap();
@@ -607,8 +688,120 @@ printf '%s\n' \
             );
             if model.is_empty() {
                 assert_eq!(args.len(), 7);
+                assert!(!args.contains(&"--conversation"));
             } else {
-                assert_eq!(&args[7..], ["--model", model]);
+                assert_eq!(&args[7..9], ["--model", model]);
+                assert_eq!(
+                    &args[9..],
+                    ["--conversation", "44444444-4444-4444-8444-444444444444"]
+                );
+            }
+        }
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn resume_launch_continues_the_saved_conversation() {
+    use std::os::unix::fs::PermissionsExt;
+    const FLAG: &str = "CADPAD_RESUME_LAUNCH_TEST";
+    if std::env::var_os(FLAG).is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/usr/bin/which", directory.path().join("which")).unwrap();
+        // PATH is only this directory, so the script cannot call basename or mkdir.
+        std::fs::create_dir(directory.path().join("logs")).unwrap();
+        let script = r#"#!/bin/sh
+name=${0##*/}
+case "$1" in
+  auth) printf '%s\n' '{"loggedIn":true}'; exit 0;;
+  login|status) printf '%s\n' 'Logged in'; exit 0;;
+esac
+printf '%s\000' "$@" > "$CADPAD_RESUME_LOG/$name"
+printf '%s\n' '{"type":"result","subtype":"success","session_id":"11111111-1111-4111-8111-111111111111"}'
+"#;
+        for name in ["claude", "codex", "agent"] {
+            let path = directory.path().join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli_backends::resume_launch_continues_the_saved_conversation",
+            ])
+            .env(FLAG, "1")
+            .env("PATH", directory.path())
+            .env("CADPAD_RESUME_LOG", directory.path().join("logs"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        use cadpad_agent::cli::{Backend, Bridge, LaunchRequest, drive, spawn};
+        let bridge = Bridge {
+            mcp_executable: "/usr/bin/true".into(),
+            connection_file: "/tmp/connection.json".into(),
+        };
+        let session = "11111111-1111-4111-8111-111111111111";
+        let root = tempfile::tempdir().unwrap();
+        for backend in [Backend::ClaudeCli, Backend::CodexCli, Backend::CursorCli] {
+            let work_dir = root.path().join(backend.as_str());
+            let launch = spawn(LaunchRequest {
+                backend,
+                bridge: &bridge,
+                workspace_id: "workspace-test",
+                project_directory: None,
+                prompt: "follow up",
+                client_name: "Cadpad test",
+                model: "",
+                session: Some(session),
+                work_dir: Some(&work_dir),
+            })
+            .await
+            .unwrap();
+            assert_eq!(launch.work_dir, work_dir);
+            assert!(!launch.cleanup);
+            let (_cancel, receiver) = tokio::sync::watch::channel(false);
+            drive(launch, backend, receiver, |_| {}).await.unwrap();
+            assert!(work_dir.is_dir());
+            let name = match backend {
+                Backend::CursorCli => "agent",
+                Backend::ClaudeCli => "claude",
+                Backend::CodexCli => "codex",
+                _ => unreachable!(),
+            };
+            let bytes = std::fs::read(
+                std::path::Path::new(&std::env::var("CADPAD_RESUME_LOG").unwrap()).join(name),
+            )
+            .unwrap();
+            let args: Vec<_> = bytes
+                .split(|byte| *byte == 0)
+                .filter(|arg| !arg.is_empty())
+                .map(|arg| std::str::from_utf8(arg).unwrap().to_string())
+                .collect();
+            assert!(args.iter().any(|arg| arg == "follow up"));
+            assert!(!args.iter().any(|arg| arg.contains("Prior conversation")));
+            match backend {
+                Backend::ClaudeCli | Backend::CursorCli => {
+                    assert!(
+                        args.windows(2)
+                            .any(|pair| pair[0] == "--resume" && pair[1] == session)
+                    );
+                }
+                Backend::CodexCli => {
+                    assert_eq!(&args[..2], ["exec", "resume"]);
+                    assert!(
+                        args.windows(2)
+                            .any(|pair| pair[0] == session && pair[1] == "follow up")
+                    );
+                    assert!(
+                        args.iter()
+                            .any(|arg| arg == "sandbox_mode=\"workspace-write\"")
+                    );
+                    assert!(!args.iter().any(|arg| arg == "--sandbox"));
+                }
+                _ => unreachable!(),
             }
         }
     });
@@ -639,7 +832,14 @@ async fn stalled_cli(script: &str) -> (tempfile::TempDir, cadpad_agent::cli::Lau
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    (directory, cadpad_agent::cli::Launch { child, work_dir })
+    (
+        directory,
+        cadpad_agent::cli::Launch {
+            child,
+            work_dir,
+            cleanup: true,
+        },
+    )
 }
 
 #[cfg(unix)]
@@ -950,6 +1150,7 @@ fn codex_use_tool_unwraps_inner_tool_name() {
                 id: Some("call-1".into()),
                 name: "read_source".into(),
                 error: false,
+                message: None,
             },
         ]
     );
