@@ -1,5 +1,5 @@
 import React,{useEffect,useRef} from 'react';
-import {cameraToCssMatrix} from './view-cube-math';
+import {axisAnchor,axisHead,axisLabelPoint,axisRayTransform,axisRunsBackAlongEdge,cameraToCssMatrix,cubeAxes} from './view-cube-math';
 
 export type ViewCubeDirection='iso'|'front'|'rear'|'top'|'bottom'|'left'|'right'|[number,number,number];
 export {cameraToCssMatrix} from './view-cube-math';
@@ -33,8 +33,18 @@ type Props={
   onView:(direction:ViewCubeDirection)=>void;
 };
 
+const axisNames=['x','y','z'] as const;
+function place(step:readonly number[],scale:string){
+  const term=(value:number)=>value?`calc(${scale} * ${value})`:'0px';
+  return `translate3d(${term(step[0])}, ${term(step[1])}, ${term(step[2])})`;
+}
+
 export function ViewCube({getQuaternion,onView}:Props){
   const orient=useRef<HTMLDivElement>(null);
+  const axes=useRef<HTMLDivElement>(null);
+  const rays=useRef<Record<(typeof axisNames)[number],HTMLElement|null>>({x:null,y:null,z:null});
+  const heads=useRef<Record<(typeof axisNames)[number],SVGPolygonElement|null>>({x:null,y:null,z:null});
+  const labelFaces=useRef<Record<(typeof axisNames)[number],HTMLSpanElement|null>>({x:null,y:null,z:null});
   const readQuaternion=useRef(getQuaternion);
   readQuaternion.current=getQuaternion;
 
@@ -42,7 +52,27 @@ export function ViewCube({getQuaternion,onView}:Props){
     let frame=0;
     const tick=()=>{
       const quaternion=readQuaternion.current();
-      if(quaternion&&orient.current)orient.current.style.transform=cameraToCssMatrix(...quaternion);
+      if(quaternion){
+        if(orient.current)orient.current.style.transform=cameraToCssMatrix(...quaternion);
+        const measured=orient.current&&typeof getComputedStyle==='function'?Number.parseFloat(getComputedStyle(orient.current).getPropertyValue('--cube')):48;
+        const cube=Number.isFinite(measured)?measured:48;
+        const anchor=axisAnchor(...quaternion,cube);
+        if(axes.current)axes.current.style.transform=place(anchor,'(var(--cube-half) + var(--axis-out))');
+        for(const name of axisNames){
+          const step=cubeAxes[name].step;
+          const ray=rays.current[name];
+          if(ray)ray.style.transform=axisRayTransform(cubeAxes[name].turn,axisRunsBackAlongEdge(anchor,step));
+          const head=heads.current[name];
+          if(head){
+            const pose=axisHead(...quaternion,step,cube,anchor);
+            head.setAttribute('points',pose.points);
+          }
+          const label=labelFaces.current[name];
+          if(!label)continue;
+          const [x,y]=axisLabelPoint(...quaternion,step,cube,anchor);
+          label.style.transform=`translate(calc(-50% + ${x}px), calc(-50% + ${y}px))`;
+        }
+      }
       frame=requestAnimationFrame(tick);
     };
     frame=requestAnimationFrame(tick);
@@ -62,8 +92,25 @@ export function ViewCube({getQuaternion,onView}:Props){
               }))}
             </div>
           ))}
+          <div className="view-cube-axes" aria-hidden="true" ref={axes} style={{transform:place(cubeAxes.corner,'(var(--cube-half) + var(--axis-out))')}}>
+            {axisNames.map(name=>{
+              const axis=cubeAxes[name];
+              const turn=axisRayTransform(axis.turn);
+              return <div key={name} className={`view-cube-axis view-cube-axis-${name}`}>
+                <span className="ray" ref={node=>{rays.current[name]=node;}} style={turn?{transform:turn}:undefined}>
+                  <span className="shaft"/><span className="shaft cross"/>
+                </span>
+              </div>;
+            })}
+          </div>
         </div>
       </div>
+    </div>
+    <div className="view-cube-axis-labels" aria-hidden="true">
+      <svg className="view-cube-axis-heads" width="100" height="100" viewBox="-50 -50 100 100" aria-hidden="true">
+        {axisNames.map(name=><polygon key={name} className={`view-cube-axis-head view-cube-axis-${name}`} ref={node=>{heads.current[name]=node;}}/>)}
+      </svg>
+      {axisNames.map(name=><span key={name} className={`view-cube-axis-label view-cube-axis-${name}`} ref={node=>{labelFaces.current[name]=node;}}>{name}</span>)}
     </div>
   </div>;
 }

@@ -181,6 +181,11 @@ test('view cube faces, edges and corners select all 26 camera directions',async(
   const cube=document.querySelector('.view-cube');
   const targets=[...cube.querySelectorAll('.view-cube-target')];
   assert.equal(targets.length,54,'Each face has a center, four edges and four corners');
+  const axes=cube.querySelector('.view-cube-axes');
+  assert.equal(axes.getAttribute('aria-hidden'),'true');
+  assert.deepEqual([...cube.querySelectorAll('.view-cube-axis-label')].map(label=>label.textContent),['x','y','z']);
+  assert.equal(axes.querySelector('button'),null);
+  assert.match(axes.style.transform,/cube-half/);
   const distinct=new Map(targets.map(target=>[target.getAttribute('aria-label'),target]));
   assert.equal(distinct.size,26);
   await click(distinct.get('Front view'));

@@ -396,8 +396,8 @@ details.step-summary[open]>.agent-steps{margin-top:6px}
 .camera-controls .view-cube-home span{display:block;width:6px;height:6px;border-radius:50%;background:#5b6573}
 .camera-controls .view-cube-home:hover{background:#edf3fb;border-color:#b7c9e0}
 .camera-controls .view-cube-home:hover span{background:#086ac9}
-.view-cube-stage{width:100%;height:100%;perspective:480px;display:grid;place-items:center;transform-style:preserve-3d}
-.view-cube-orient{--cube:48px;--cube-half:24px;width:var(--cube);height:var(--cube);transform-style:preserve-3d;transform:matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1)}
+.view-cube-stage{position:relative;z-index:0;isolation:isolate;width:100%;height:100%;perspective:480px;display:grid;place-items:center;transform-style:preserve-3d}
+.view-cube-orient{--cube:48px;--cube-half:24px;--axis-len:calc(var(--cube) * .81);--axis-head:calc(var(--cube) * .19);--axis-out:0px;width:var(--cube);height:var(--cube);transform-style:preserve-3d;transform:matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1)}
 .view-cube-geom{width:100%;height:100%;transform-style:preserve-3d;transform:rotateX(-90deg);position:relative}
 .camera-controls .view-cube-face{position:absolute;inset:0;display:grid;grid-template-columns:12px 1fr 12px;grid-template-rows:12px 1fr 12px;width:var(--cube);height:var(--cube);border:1px solid #9aa3b0;border-radius:3px;background:#f4f6f8;backface-visibility:hidden}
 .camera-controls .view-cube-target{display:flex;align-items:center;justify-content:center;min-width:0;min-height:0;padding:0;margin:0;border:0;border-radius:0;background:transparent;color:#3d4654;font-size:8px;font-weight:650;letter-spacing:.02em;line-height:1;text-transform:uppercase;box-shadow:none;backface-visibility:hidden}
@@ -411,6 +411,17 @@ details.step-summary[open]>.agent-steps{margin-top:6px}
 .camera-controls .view-cube-face-left{transform:rotateY(-90deg) translateZ(var(--cube-half))}
 .camera-controls .view-cube-face-top{transform:rotateX(90deg) translateZ(var(--cube-half))}
 .camera-controls .view-cube-face-bottom{transform:rotateX(-90deg) translateZ(var(--cube-half))}
+/* X/Y/Z rays lie on the edges of the screen-lowest corner. Authored along geom +X; a positive axis that would leave the cube is shifted back along its edge. */
+.view-cube-axes{position:absolute;left:50%;top:50%;width:0;height:0;transform-style:preserve-3d;pointer-events:none}
+.view-cube-axis{position:absolute;left:0;top:0;width:0;height:0;transform-style:preserve-3d;color:var(--axis)}
+.view-cube-axis-x{--axis:#d26565}.view-cube-axis-y{--axis:#3f9d55}.view-cube-axis-z{--axis:#4f73d4}
+.view-cube-axis .ray{position:absolute;left:0;top:0;width:0;height:0;transform-style:preserve-3d;transform-origin:0 0}
+.view-cube-axis .shaft{position:absolute;left:0;top:0;width:var(--axis-len);height:1.6px;background:currentColor;transform-origin:0 0;transform:translate3d(0,-.8px,0)}
+.view-cube-axis .shaft.cross{transform:translate3d(0,0,-.8px) rotateX(90deg)}
+.view-cube-axis-labels{position:absolute;inset:0;z-index:1;pointer-events:none}
+.view-cube-axis-heads{position:absolute;left:50%;top:50%;width:100px;height:100px;transform:translate(-50%,-50%);overflow:visible;pointer-events:none}
+.view-cube-axis-head{fill:var(--axis)}
+.view-cube-axis-label{position:absolute;left:50%;top:50%;font-size:11px;font-weight:650;line-height:1;letter-spacing:0;text-transform:none;color:var(--axis);transform:translate(-50%,-50%)}
 @media(max-width:930px){
   .camera-controls{right:10px;bottom:10px;padding:6px}
   .camera-controls .view-cube{width:68px;height:68px}
@@ -640,6 +651,7 @@ pre,.markdown code{background:var(--soft);border-color:var(--line);color:var(--m
 .camera-controls .view-cube-face{background:var(--chrome-2);border-color:var(--border);color:var(--text)}
 .camera-controls .view-cube-home{background:var(--surface);border-color:var(--border)}
 .camera-controls .view-cube-target{color:var(--text)}
+.view-cube-axis-x{--axis:#e08a8a}.view-cube-axis-y{--axis:#7dcc8e}.view-cube-axis-z{--axis:#8eabf0}
 .camera-controls .camera-fit{color:var(--muted)}
 .brand-mark,.document-title .document-name,.dock-welcome-card>h1,.empty h1,.assistant-welcome h3{color:var(--text-strong)}
 .dock-welcome{background:linear-gradient(var(--bg),var(--chrome))}

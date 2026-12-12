@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {dirname,join} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
+import {readFileSync} from 'node:fs';
 import {spawnSync} from 'node:child_process';
 
 function matrices(){
@@ -53,4 +54,130 @@ test('each named camera direction makes its cube face point toward the screen',(
   `],{encoding:'utf8'});
   assert.equal(result.status,0,result.stderr);
   for(const depth of JSON.parse(result.stdout))assert.ok(depth>0.999,`face depth ${depth}`);
+});
+
+test('axis arrow size in CSS matches the letter placement',()=>{
+  const css=readFileSync(join(dirname(fileURLToPath(import.meta.url)),'../src/style.css'),'utf8');
+  const metrics=spawnSync(process.execPath,['--experimental-strip-types','--input-type=module','-e',`
+    import {cubeAxisMetrics} from ${JSON.stringify(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)),'../src/view-cube-math.ts')).href)};
+    console.log(JSON.stringify(cubeAxisMetrics));
+  `],{encoding:'utf8'});
+  assert.equal(metrics.status,0,metrics.stderr);
+  const {length,head,out}=JSON.parse(metrics.stdout);
+  assert.ok(Math.abs(length+head-1)<1e-9,'an axis arrow is one cube edge long');
+  assert.match(css,new RegExp(`--axis-len:calc\\(var\\(--cube\\) \\* ${String(length).slice(1)}\\)`));
+  assert.match(css,new RegExp(`--axis-head:calc\\(var\\(--cube\\) \\* ${String(head).slice(1)}\\)`));
+  assert.match(css,new RegExp(`--axis-out:${out}px`));
+  assert.match(css,/\.view-cube-axis-head\{/);
+  assert.doesNotMatch(css,/\.view-cube-axis \.head\{/);
+});
+
+test('axis letters stay upright and point along Z-up X, Y and Z',()=>{
+  const file=join(dirname(fileURLToPath(import.meta.url)),'../src/view-cube-math.ts');
+  const result=spawnSync(process.execPath,['--experimental-strip-types','--input-type=module','-e',`
+    import {axisAnchor,axisHead,axisLabelPoint,axisRayTransform,axisRunsBackAlongEdge,cameraToCssMatrix,cubeAxes,cubeAxisMetrics,geomToWorld} from ${JSON.stringify(pathToFileURL(file).href)};
+    import {Matrix4,Quaternion,Vector3} from 'three';
+    const parse=value=>value.slice('matrix3d('.length,-1).split(',').map(Number);
+    const turn=(step,ray)=>{
+      if(!ray)return step;
+      const [x,y,z]=step;
+      if(ray==='rotateY(90deg)')return [z,y,-x];
+      if(ray==='rotateZ(-90deg)')return [y,-x,z];
+      throw new Error(ray);
+    };
+    const world={x:[1,0,0],y:[0,1,0],z:[0,0,1]};
+    for(const name of ['x','y','z']){
+      const axis=cubeAxes[name];
+      const aimed=turn([1,0,0],axisRayTransform(axis.turn));
+      if(aimed.some((value,index)=>value!==axis.step[index]))throw new Error(name+' ray misses its geom step');
+      const mapped=geomToWorld(...axis.step);
+      if(mapped.some((value,index)=>value!==world[name][index]))throw new Error(name+' is not world +'+name.toUpperCase());
+    }
+    if(geomToWorld(...cubeAxes.corner).some(value=>value>=0))throw new Error('corner is not front-left-bottom');
+    const directions={screenshot:[-1,-1,1],front:[0,-1,0],iso:[1,-1,1]};
+    const checks=[];
+    for(const [view,direction] of Object.entries(directions)){
+      const q=new Quaternion().setFromRotationMatrix(new Matrix4().lookAt(new Vector3(...direction),new Vector3(),new Vector3(0,0,1)));
+      const camera=parse(cameraToCssMatrix(q.x,q.y,q.z,q.w));
+      const project=point=>{
+        const oriented=[point[0],point[2],-point[1]];
+        const x=camera[0]*oriented[0]+camera[4]*oriented[1]+camera[8]*oriented[2];
+        const y=camera[1]*oriented[0]+camera[5]*oriented[1]+camera[9]*oriented[2];
+        const z=camera[2]*oriented[0]+camera[6]*oriented[1]+camera[10]*oriented[2];
+        const scale=480/(480-z);
+        return [x*scale,y*scale];
+      };
+      const anchor=axisAnchor(q.x,q.y,q.z,q.w,48);
+      const corner=anchor.map(value=>value*(24+cubeAxisMetrics.out));
+      const origin=project(corner);
+      const delta={},point={},back={},head={},pose={};
+      const span=48*(cubeAxisMetrics.length+cubeAxisMetrics.head);
+      for(const name of ['x','y','z']){
+        const step=cubeAxes[name].step;
+        const runsBack=axisRunsBackAlongEdge(anchor,step);
+        const tip=corner.map((value,index)=>value+step[index]*28);
+        const screen=project(tip);
+        delta[name]=[screen[0]-origin[0],screen[1]-origin[1]];
+        back[name]=runsBack;
+        head[name]=project(corner.map((value,index)=>value+step[index]*(runsBack?0:span)));
+        point[name]=axisLabelPoint(q.x,q.y,q.z,q.w,step,48,anchor);
+        pose[name]=axisHead(q.x,q.y,q.z,q.w,step,48,anchor);
+      }
+      checks.push({view,anchor,delta,point,origin,back,head,pose});
+    }
+    console.log(JSON.stringify(checks));
+  `],{encoding:'utf8'});
+  assert.equal(result.status,0,result.stderr||result.stdout);
+  const checks=JSON.parse(result.stdout);
+  const anchorOf=view=>checks.find(check=>check.view===view).anchor;
+  assert.deepEqual(anchorOf('screenshot'),[-1,1,1],'reference view keeps the front-left-bottom corner');
+  assert.deepEqual(anchorOf('iso'),[1,1,1],'home iso uses the front-right-bottom corner');
+  assert.deepEqual(anchorOf('front'),[-1,1,1],'front view keeps the left bottom corner');
+  const byView=Object.fromEntries(checks.map(check=>[check.view,check.delta]));
+  // CSS Y grows downward. The reference view shows X to the right, Y to the left, Z upward.
+  assert.ok(byView.screenshot.x[0]>8,`screenshot X should point right ${JSON.stringify(byView.screenshot)}`);
+  assert.ok(byView.screenshot.y[0]<-8,`screenshot Y should point left ${JSON.stringify(byView.screenshot)}`);
+  assert.ok(byView.screenshot.z[1]<-8,`screenshot Z should point up ${JSON.stringify(byView.screenshot)}`);
+  assert.ok(byView.front.x[0]>12,`front X should point right ${JSON.stringify(byView.front)}`);
+  assert.ok(byView.front.z[1]<-12,`front Z should point up ${JSON.stringify(byView.front)}`);
+  assert.ok(Math.hypot(...byView.front.y)<6,`front Y should recede ${JSON.stringify(byView.front)}`);
+  assert.ok(byView.iso.x[0]>4&&byView.iso.z[1]<0,`iso axes stay readable ${JSON.stringify(byView.iso)}`);
+  const iso=checks.find(check=>check.view==='iso');
+  assert.equal(iso.back.x,true,'home iso X runs back along the front edge');
+  assert.equal(iso.back.y,false);
+  assert.equal(iso.back.z,false);
+  assert.deepEqual(checks.find(check=>check.view==='screenshot').back,{x:false,y:false,z:false});
+  for(const name of ['x','y','z']){
+    const place=iso.point[name];
+    const fromTip=Math.hypot(place[0]-iso.head[name][0],place[1]-iso.head[name][1]);
+    assert.ok(fromTip<22,`iso ${name} label leaves its arrow (${fromTip.toFixed(1)}px from the head)`);
+  }
+  for(const view of ['screenshot','front','iso']){
+    for(const name of ['x','y','z']){
+      const check=checks.find(item=>item.view===view);
+      const along=byView[view][name];
+      const place=check.point[name];
+      const rel=[place[0]-check.origin[0],place[1]-check.origin[1]];
+      const span=Math.hypot(...along);
+      const aside=span<2?Math.hypot(...rel):Math.abs(along[0]*rel[1]-along[1]*rel[0])/span;
+      assert.ok(aside>4,`${view} ${name} label sits on its shaft (${aside.toFixed(1)}px)`);
+      const pose=check.pose[name];
+      const tip=check.head[name];
+      assert.ok(Math.hypot(pose.x-tip[0],pose.y-tip[1])<0.05,`${view} ${name} head misses the tip`);
+      if(pose.length<=1.5){
+        assert.equal(pose.points,'',`${view} ${name} edge-on head should be hidden`);
+        continue;
+      }
+      const verts=pose.points.split(' ').map(pair=>pair.split(',').map(Number));
+      assert.equal(verts.length,3,`${view} ${name} head should be a triangle`);
+      const [apex,b1,b2]=verts;
+      assert.ok(Math.hypot(apex[0]-tip[0],apex[1]-tip[1])<0.05,`${view} ${name} polygon apex misses the tip`);
+      const mid=[(b1[0]+b2[0])/2,(b1[1]+b2[1])/2];
+      const polyAngle=Math.atan2(apex[1]-mid[1],apex[0]-mid[0])*180/Math.PI;
+      const expected=Math.atan2(along[1],along[0])*180/Math.PI;
+      let diff=Math.abs(polyAngle-expected)%360;
+      if(diff>180)diff=360-diff;
+      assert.ok(diff<1,`${view} ${name} head points ${polyAngle.toFixed(1)}°, line points ${expected.toFixed(1)}°`);
+    }
+  }
 });
