@@ -23,7 +23,6 @@ import {mentionedModels,parseTokens} from './requirement-tokens';
 import {PanelResizeHandle,usePanelSizes} from './panel-resize';
 import {AssistantChatDock,chatTabIds,type ChatOrigin,type ChatSummary} from './assistant-chats';
 import {BuildDiagnostics} from './build-diagnostics';
-import {ProjectEntry,type EntrySelection} from './project-entry';
 import {ModelHistory} from './model-history';
 import {captureSurfaces,rememberSnapshot,reviewSnapshot,volumeChange} from './model-review';
 import {ExternalChangesPanel} from './external-changes';
@@ -35,8 +34,9 @@ import {Toast} from './toast';
 import {ConfirmDialog} from './confirm-dialog';
 import {ProjectExplorer} from './explorer';
 import {ParameterControl} from './parameter-control';
-import {FOLDER_DRAG_TYPE} from './source-catalog';
-import {MentionTextarea,projectFileMentions,projectFiles,projectFolders,type MentionItem} from './mention-textarea';
+import {FOLDER_DRAG_TYPE,loadSourceIndex,refreshSourceIndex} from './source-catalog';
+import {modelFileKey,modelFileKeys,replacementModel,splitModelKey} from './replacement-model';
+import {MentionTextarea,projectFileMentions,projectFiles,projectFolders,projectModelMentions,type MentionItem} from './mention-textarea';
 import type {SlashCommand} from './slash-commands';
 import {resetSourceCatalogCache} from './source-catalog';
 import {QuickModelSelector} from './quick-model';
@@ -152,6 +152,9 @@ const motionTools=[
 type MotionTask=typeof motionTools[number]['id'];
 export function App({host}:{host?:SessionHost}={}) {
   const hostRef=useRef(host);hostRef.current=host;
+  const openModelRef=useRef<(entry:string,builder:string)=>Promise<void>>(async()=>{});
+  const focusRevision=useRef('');
+  const meshWatch=useRef<{id:string;before:Promise<{ok:boolean;keys:Set<string>}>;opened:Set<string>;startedKey:string;startedRevision:string}|null>(null);
   const dockDrag=useDockDrag();
   const railEvents=(tool:ToolTab,label:string)=>({
     onPointerDown:(event:React.PointerEvent<HTMLButtonElement>)=>{
@@ -976,15 +979,37 @@ export function App({host}:{host?:SessionHost}={}) {
     return connectNativeStream('connect_activity',channel,e=>setError(message(e)));
   },[]);
   useEffect(()=>{
-    const channel=messageChannel<{id:string;workspace_id:string;revision:string;command:string;arguments:Parameters<CadViewport['capture']>[0]&{visible:boolean;scope:Scope;motion?:MotionSnapshot}}>(!!hostRef.current);
+    const channel=messageChannel<{id:string;workspace_id:string;revision:string;command:string;arguments:Parameters<CadViewport['capture']>[0]&{visible:boolean;scope:Scope;motion?:MotionSnapshot;entry?:string;builder?:string}}>(!!hostRef.current);
     const token=hostRef.current?hostRef.current.connectView(channel):invoke<string>('connect_view',{channel});
     channel.onmessage=async request=>{
       let reply: {data?:unknown;error?:{code:string;message:string}};
       const current=currentProject.current;
       try{
-        if(!current || activeWorkspace.current!==request.workspace_id || current.workspace_id!==request.workspace_id)throw {code:'APP_UNAVAILABLE',message:'Open the requested workspace in Cadpad to capture or change its viewport'};
-        if(current.revision!==request.revision)throw {code:'STALE_ENTITY',message:'The requested revision is not displayed'};
-        if(request.command==='capture'){if(!viewer.current?.hasScene(request.workspace_id,request.revision))throw {code:'VIEW_NOT_READY',message:'The requested scene has no displayed geometry yet. Build or restore its display, then retry.'};if(request.arguments?.motion)receiveMotion(request.arguments.motion);reply={data:viewer.current.capture(request.arguments)};}
+        if(request.command==='open_model'){
+          const entry=request.arguments?.entry??'';
+          const builder=request.arguments?.builder??'';
+          if(!entry||!builder)throw {code:'INVALID_REQUEST',message:'A model path and builder are required'};
+          const projectId=hostRef.current?.projectWorkspace||current?.workspace_id;
+          if(!current||request.workspace_id!==current.workspace_id&&request.workspace_id!==projectId)throw {code:'APP_UNAVAILABLE',message:'Open the project in Cadpad to show that model'};
+          await openModelRef.current(entry,builder);
+          reply={data:{workspace_id:request.workspace_id,entry,builder}};
+        }else if(!current || activeWorkspace.current!==request.workspace_id || current.workspace_id!==request.workspace_id)throw {code:'APP_UNAVAILABLE',message:'Open the requested workspace in Cadpad to capture or change its viewport'};
+        else if(current.revision!==request.revision)throw {code:'STALE_ENTITY',message:'The requested revision is not displayed'};
+        else if(request.command==='capture'){
+          // A background tab may have dropped its mesh under the resident budget.
+          if(viewer.current&&!viewer.current.hasScene(request.workspace_id,request.revision)){
+            const browseGenerated=!hostRef.current?.modelEntry&&!!current.model_entry;
+            const model=current.display_error||browseGenerated?{parts:[]}:current.model;
+            const incoming=meshBytes(model);
+            await viewer.current.load(model,current.revision,handle=>invoke<ArrayBuffer>('artifact',{
+              workspace:current.workspace_id,revision:current.revision,handle,
+            }),current.workspace_id);
+            noteMeshBytes(viewer.current,viewer.current.hasScene(current.workspace_id,current.revision)?incoming:0);
+          }
+          if(!viewer.current?.hasScene(request.workspace_id,request.revision))throw {code:'VIEW_NOT_READY',message:'The requested scene has no displayed geometry yet. Build or restore its display, then retry.'};
+          if(request.arguments?.motion)receiveMotion(request.arguments.motion);
+          reply={data:viewer.current.capture(request.arguments)};
+        }
         else if(request.command==='dimensions'){
           viewer.current?.setDimensions(request.arguments!.visible,request.arguments!.scope);setDimensions(request.arguments!.visible);setScope(request.arguments!.scope);
           reply={data:{visible:request.arguments!.visible,scope:request.arguments!.scope,revision:current.revision,workspace_id:current.workspace_id}};
@@ -1176,6 +1201,48 @@ export function App({host}:{host?:SessionHost}={}) {
     const timer=setInterval(()=>void check(),2000);
     return()=>{active=false;clearInterval(timer);};
   },[project?.workspace_id,agentTurn?.id,agentTurn?.state]);
+  // A new mesh written during the turn is the file the canvas should show.
+  // The open tab follows a rename, so that snapshot is not the replacement.
+  useEffect(()=>{
+    if(!host?.chrome)return;
+    const workspace=host.projectWorkspace||project?.workspace_id;
+    const turn=agentTurn;
+    if(!workspace||!turn||turn.workspace_id!==workspace||!['running','cancelling'].includes(turn.state))return;
+    const focus=host.focusModelEntry;
+    const focusKey=focus?modelFileKey(focus.entry,focus.builder):'';
+    const created=meshWatch.current?.id!==turn.id;
+    if(created||!meshWatch.current){
+      meshWatch.current={
+        id:turn.id,
+        before:loadSourceIndex(undefined,workspace,currentProject.current?.revision).then(index=>({ok:true,keys:modelFileKeys(index.files)})).catch(()=>({ok:false,keys:new Set<string>()})),
+        opened:new Set(),
+        startedKey:focusKey,
+        startedRevision:focusRevision.current,
+      };
+    }
+    const snap=meshWatch.current;
+    let active=true;
+    const consider=async()=>{
+      const before=await snap.before;
+      if(!active||!before.ok)return;
+      let index;
+      try{index=await refreshSourceIndex(undefined,workspace,currentProject.current?.revision);}
+      catch{return;}
+      if(!active)return;
+      const currentFocus=hostRef.current?.focusModelEntry;
+      const currentKey=currentFocus?modelFileKey(currentFocus.entry,currentFocus.builder):'';
+      const edited=!!snap.startedKey&&currentKey===snap.startedKey&&!!snap.startedRevision&&focusRevision.current!==snap.startedRevision;
+      const key=replacementModel(before.keys,modelFileKeys(index.files),currentKey,snap.startedKey,edited);
+      if(!key||snap.opened.has(key))return;
+      snap.opened.add(key);
+      const target=splitModelKey(key);
+      try{await openModelRef.current(target.entry,target.builder);}
+      catch{snap.opened.delete(key);}
+    };
+    if(!created)void consider();
+    const close=watchProjectFiles(workspace,()=>{void consider();});
+    return()=>{active=false;close();};
+  },[host?.chrome,host?.projectWorkspace,project?.workspace_id,agentTurn?.id,agentTurn?.state,agentTurn?.workspace_id,host?.focusModelEntry?.entry,host?.focusModelEntry?.builder]);
   useEffect(() => {
     const session=hostRef.current;
     if(session?.initialProject){adopt(session.initialProject);return;}
@@ -1524,6 +1591,8 @@ export function App({host}:{host?:SessionHost}={}) {
     if(!hostRef.current?.onOpenModel){await run('work_on_project_builder',{entry,builder});return;}
     await hostRef.current.onOpenModel(entry,builder,externalReloadTask.current);
   }
+  openModelRef.current=openModelEntry;
+  focusRevision.current=host?.focusWorkspace&&focusProject?.workspace_id===host.focusWorkspace?focusProject.revision:project?.revision||'';
   async function saveExport(args:{workspace:string;revision:string;format:string;handle?:string;poseVersion?:number}){
     if(exporting.current)return;
     exporting.current=true;
@@ -1649,41 +1718,21 @@ export function App({host}:{host?:SessionHost}={}) {
     };
     window.addEventListener('keydown',openQuickModel);return()=>window.removeEventListener('keydown',openQuickModel);
   },[host?.active]);
-  const [entrySelection,setEntrySelection]=useState<EntrySelection|null>(null);
-  const [entryError,setEntryError]=useState('');
-  async function openSelectedEntry(entry?:string,adapter?:string){
-    if(!entrySelection)return;
-    const selection=entrySelection;setBusy(true);setEntryError('');
-    try{
-      const result=await invoke<{cancelled?:boolean;project:Project;job:Job}>('open_project_entry',{requestId:selection.request_id,entry:entry??null,...(adapter?{adapter}:{})});
-      setEntrySelection(null);
-      if(result.cancelled)return;
-      if(hostRef.current){hostRef.current.onOpen(result.project,{replace:true});return;}
-      adopt(result.project);setJob(result.job);setSelection(null);setExternal(null);setNotice('');
-    }catch(error){if(entry===undefined)setEntrySelection(null);else setEntryError(message(error));}finally{setBusy(false);}
-  }
-  async function setupProjectEntry(){
-    if(!project)return;setBusy(true);setError('');
-    try{const result=await invoke<{choose_entry:EntrySelection}>('configure_project_entry',{workspace:project.workspace_id});setEntryError('');setEntrySelection(result.choose_entry);}
-    catch(error){setError(message(error));}finally{setBusy(false);}
-  }
   async function open(command:'open_project'|'new_scratchpad',options?:{replace?:boolean}) {
-    if(entrySelection)return;
     setBusy(true);setError('');
     try {
       if(command==='new_scratchpad') {const next=await invoke<Project>(command);if(hostRef.current){hostRef.current.onOpen(next,options);return;}adopt(next);setJob(null);}
       else {
-        const result=await invoke<{cancelled?:boolean;choose_entry?:EntrySelection;project:Project;job:Job}>(command);
+        const result=await invoke<{cancelled?:boolean;project:Project;job:Job}>(command);
         if(result.cancelled)return;
-        if(result.choose_entry){setEntryError('');setEntrySelection(result.choose_entry);return;}
-        if(hostRef.current){hostRef.current.onOpen(result.project,{replace:true});setEntrySelection(null);return;}
+        if(hostRef.current){hostRef.current.onOpen(result.project,{replace:true});return;}
         adopt(result.project);setJob(result.job);
       }
       setSelection(null);setExternal(null);setNotice('');
     }catch(e){setError(message(e));}finally{setBusy(false);}
   }
   async function newProject(){
-    if(busy||entrySelection)return;
+    if(busy)return;
     setBusy(true);setError('');
     try{
       const draft=await invoke<Project>('new_scratchpad');
@@ -1752,7 +1801,7 @@ export function App({host}:{host?:SessionHost}={}) {
       do{
         again=false;
         try {
-          const next=await invoke<{revision?:string;changed:boolean;fingerprint:string;changes:Record<string,string>;conflicts?:string[];source_kind?:string;placements?:PlacementsScan}>('check_external',{workspace});
+          const next=await invoke<{revision?:string;changed:boolean;fingerprint:string;changes:Record<string,string>;conflicts?:string[];source_kind?:string;placements?:PlacementsScan;model_entry?:{entry:string;builder:string}|null}>('check_external',{workspace});
           const current=currentProject.current;
           if(active&&activeWorkspace.current===workspace&&current?.workspace_id===workspace&&current.revision===revision&&current.saved_revision===savedRevision&&(!next.revision||next.revision===revision)){
             if(reviewFingerprint.current!==next.fingerprint){reviewFingerprint.current=next.fingerprint;setExternalResolutions({});setExternalReloadFailed(false);}
@@ -1761,6 +1810,12 @@ export function App({host}:{host?:SessionHost}={}) {
             // Placements carried over (or not) by the change: refresh the requirements that depend on them, and say which need a look.
             if(placementAffected(next.placements).length)requirementCatalog.refresh();
             const placementText=placementNotice(next.placements);if(placementText)setNotice(placementText);
+            // A renamed model file stays on this tab. The revision is unchanged, so adopt the new path without rebuilding.
+            const hostEntry=hostRef.current?.modelEntry;
+            if(hostEntry&&next.model_entry&&hostEntry.builder===next.model_entry.builder&&hostEntry.entry!==next.model_entry.entry){
+              const refreshed=await invoke<Project>('project',{workspace});
+              if(active&&activeWorkspace.current===workspace&&currentProject.current?.workspace_id===workspace)adopt(refreshed);
+            }
           }
         }catch(e){if(active&&!fileRemoved(e))setError(message(e));}
       }while(active&&again);
@@ -2033,6 +2088,11 @@ export function App({host}:{host?:SessionHost}={}) {
   const requirementModels=useProjectModels(host?.chrome||!host?project?.workspace_id:undefined,host?.chrome||!host?project?.revision:undefined);
   function resolveModelForFile(path:string){
     const normalized=path.replaceAll('\\','/').replace(/^\.\//,'').replace(/\/+$/,'');
+    const hash=normalized.indexOf('#');
+    if(hash>0){
+      const entry=normalized.slice(0,hash),builder=normalized.slice(hash+1);
+      return requirementModels.find(item=>item.model.entry===entry&&item.model.builder===builder)?.model;
+    }
     return requirementModels.find(item=>item.model.entry===normalized)?.model;
   }
   function textMentionsFolder(text:string,folder:string){
@@ -2041,7 +2101,7 @@ export function App({host}:{host?:SessionHost}={}) {
     const pattern=/(^|[\s\n])@([^\s@]+)/g;
     let match:RegExpExecArray|null;
     while((match=pattern.exec(text))){
-      const clean=match[2].replace(/[.,:;)?!]+$/,'').replaceAll('\\','/').replace(/^\.\//,'').replace(/\/+$/,'');
+      const clean=match[2].replace(/[.,:;)?!]+$/,'').replaceAll('\\','/').replace(/^\.\//,'').replace(/\/+$/,'').split('#')[0];
       if(clean===normalized||clean.startsWith(`${normalized}/`))return true;
     }
     return false;
@@ -2051,7 +2111,7 @@ export function App({host}:{host?:SessionHost}={}) {
     const pattern=/(^|[\s\n])@([^\s@]+)/g;
     let match:RegExpExecArray|null;
     while((match=pattern.exec(text))){
-      const clean=match[2].replace(/[.,:;)?!]+$/,'').replaceAll('\\','/').replace(/^\.\//,'').replace(/\/+$/,'');
+      const clean=match[2].replace(/[.,:;)?!]+$/,'').replaceAll('\\','/').replace(/^\.\//,'').replace(/\/+$/,'').split('#')[0];
       if(!clean)continue;
       const folder=folderOptions.includes(clean)?clean:clean.split('/').slice(0,-1).join('/');
       if(folder&&folderOptions.includes(folder)&&!folders.includes(folder))folders.push(folder);
@@ -2096,17 +2156,19 @@ export function App({host}:{host?:SessionHost}={}) {
   };
   const mentionItems:MentionItem[]=[
     ...folderOptions.map(path=>({kind:'folder' as const,path})),
+    ...projectModelMentions(requirementModels.map(item=>({entry:item.model.entry,builder:item.model.builder,label:item.label}))),
     ...projectFileMentions(projectPaths).map(item=>{
       const thumbnail=modelThumbnail(item.paths??[item.path]);
       return thumbnail?{...item,thumbnail}:item;
     }),
   ];
+  const openMentionModels=(host?.modelViews?.()??[]).flatMap(view=>view.builder&&view.builder!=='$file'?[`${view.entry}#${view.builder}`,view.entry]:[view.entry]);
   const selectedMesh=explorer?.model.parts.some(part=>part.instance_id===explorerSelection?.instance_id&&part.accuracy==='mesh');
   const modelPanel=(          <aside className="model-browser explorer-panel inspector-page" id="panel-model" aria-label="Explorer" hidden={!host&&!modelOpen}>
             {!host&&<PanelResizeHandle panel="model" value={panelSizes.model} onChange={value=>resizePanel('model',value)}/>}
             {!host&&<header className="dock-heading"><strong>Explorer</strong><button className="icon-button" aria-label="Close Explorer" onClick={()=>{setModelOpen(false);requestAnimationFrame(()=>document.getElementById('tab-model')?.focus());}}><Icon name="close" size={16}/></button></header>}
             <div className="model-browser-content">
-          {explorer?<ProjectExplorer catalogWorkspace={host?.chrome?project?.workspace_id:undefined} catalogRevision={host?.chrome?project?.revision:undefined} activeModel={host?.chrome?host.focusModelEntry:host?.modelEntry} openingModel={host?.openingModel} selectionPanel={explorerSelection?<div><p className="selection-name">{explorer.model.parts.find(part=>part.instance_id===explorerSelection.instance_id)?.name||explorerSelection.instance_id}<span>{explorerSelection.entity_id.startsWith('part:')?'Object':selectedMesh&&explorerSelection.entity_id.startsWith('face:')?'Surface':humanLabel(explorerSelection.entity_id.split(':')[0])}</span></p><button onClick={isolatePart}>Isolate object</button><p className="muted">{selectedMesh?'Measured from STL triangles.':'Measured on the current model.'}</p>{inspectStatus?<><p className="muted">{inspectStatus}</p><button disabled={working} onClick={()=>run('rebuild')}>Rebuild as new revision</button></>:<> <PropertySummary inspection={properties}/> {!selectedMesh&&['face','edge'].some(kind=>explorerSelection.entity_id.startsWith(`${kind}:`))&&<button disabled={historyTraceBusy||working} onClick={()=>void traceSelectedHistory()}>{historyTraceBusy?'Tracing CAD history…':'Trace CAD history'}</button>}{properties?.entities?.[0]?.history_references?.length?<ul className="history-reference-list">{properties.entities[0].history_references.map(reference=><li key={reference.name}><code>{reference.name}</code><small>{reference.positional?'Positional name · exact hash required':reference.basis.replaceAll('_',' ')}</small></li>)}</ul>:properties?.entities?.[0]?.history_references_status==='unavailable'&&<p className="muted">{properties.entities[0].history_references_reason||'No reliable history name is available.'}</p>}</>}</div>:undefined} workspace={explorer.workspace_id} revision={explorer.revision} builderDisabled={modelPickerBusy} onChooseBuilder={(entry,builder)=>void openModelEntry(entry,builder)} onReferenceFolder={referenceFolder} parts={generatedProjectView&&explorer.workspace_id===project?.workspace_id&&!host?.focusModelEntry?[]:explorer.model.parts} parameters={Object.entries(explorer.parameters).map(([name,p])=><ParameterControl key={`${explorer.revision}:${name}`} name={name} label={humanLabel(name)} value={p.value} unit={p.unit} minimum={p.minimum} maximum={p.maximum} description={p.description} disabled={working} onCommit={value=>run('parameter',{parameter:name,value,unit:p.unit})}/>)} selected={explorerSelection?.instance_id} hidden={hidden} onShowAll={showAllParts} onSelect={id=>{const entity={revision:explorer.revision,instance_id:id,entity_id:'part:0'};if(viewer.current?.hasScene(explorer.workspace_id,explorer.revision))viewer.current.select(id);else window.dispatchEvent(new CustomEvent('cadpad-canvas-select',{detail:{workspace:explorer.workspace_id,revision:explorer.revision,instanceId:id}}));setSelection(entity);}} onToggleVisibility={id=>{const next=new Set(hiddenIntent.current);if(next.has(id))next.delete(id);else next.add(id);applyVisibility(next);window.dispatchEvent(new CustomEvent('cadpad-canvas-visibility',{detail:{workspace:explorer.workspace_id,hidden:[...next]}}));}}/>:<div className="panel-empty"><h3>No project open</h3><p>Open a project to browse its models and parts.</p><button disabled={working} onClick={()=>open('open_project')}>Open a project</button></div>}
+          {explorer?<ProjectExplorer catalogWorkspace={host?.chrome?project?.workspace_id:undefined} catalogRevision={host?.chrome?project?.revision:undefined} activeModel={host?.chrome?host.focusModelEntry:host?.modelEntry} openingModel={host?.openingModel} selectionPanel={explorerSelection?<div><p className="selection-name">{explorer.model.parts.find(part=>part.instance_id===explorerSelection.instance_id)?.name||explorerSelection.instance_id}<span>{explorerSelection.entity_id.startsWith('part:')?'Object':selectedMesh&&explorerSelection.entity_id.startsWith('face:')?'Surface':humanLabel(explorerSelection.entity_id.split(':')[0])}</span></p><button onClick={isolatePart}>Isolate object</button><p className="muted">{selectedMesh?'Measured from STL triangles.':'Measured on the current model.'}</p>{inspectStatus?<><p className="muted">{inspectStatus}</p><button disabled={working} onClick={()=>run('rebuild')}>Rebuild as new revision</button></>:<> <PropertySummary inspection={properties}/> {!selectedMesh&&['face','edge'].some(kind=>explorerSelection.entity_id.startsWith(`${kind}:`))&&<button disabled={historyTraceBusy||working} onClick={()=>void traceSelectedHistory()}>{historyTraceBusy?'Tracing CAD history…':'Trace CAD history'}</button>}{properties?.entities?.[0]?.history_references?.length?<ul className="history-reference-list">{properties.entities[0].history_references.map(reference=><li key={reference.name}><code>{reference.name}</code><small>{reference.positional?'Positional name · exact hash required':reference.basis.replaceAll('_',' ')}</small></li>)}</ul>:properties?.entities?.[0]?.history_references_status==='unavailable'&&<p className="muted">{properties.entities[0].history_references_reason||'No reliable history name is available.'}</p>}</>}</div>:undefined} workspace={explorer.workspace_id} revision={explorer.revision} builderDisabled={modelPickerBusy} onChooseBuilder={(entry,builder)=>void openModelEntry(entry,builder)} onReferenceFolder={referenceFolder} onNewModel={path=>void openModelEntry(path,'model')} parts={generatedProjectView&&explorer.workspace_id===project?.workspace_id&&!host?.focusModelEntry?[]:explorer.model.parts} parameters={Object.entries(explorer.parameters).map(([name,p])=><ParameterControl key={`${explorer.revision}:${name}`} name={name} label={humanLabel(name)} value={p.value} unit={p.unit} minimum={p.minimum} maximum={p.maximum} description={p.description} disabled={working} onCommit={value=>run('parameter',{parameter:name,value,unit:p.unit})}/>)} selected={explorerSelection?.instance_id} hidden={hidden} onShowAll={showAllParts} onSelect={id=>{const entity={revision:explorer.revision,instance_id:id,entity_id:'part:0'};if(viewer.current?.hasScene(explorer.workspace_id,explorer.revision))viewer.current.select(id);else window.dispatchEvent(new CustomEvent('cadpad-canvas-select',{detail:{workspace:explorer.workspace_id,revision:explorer.revision,instanceId:id}}));setSelection(entity);}} onToggleVisibility={id=>{const next=new Set(hiddenIntent.current);if(next.has(id))next.delete(id);else next.add(id);applyVisibility(next);window.dispatchEvent(new CustomEvent('cadpad-canvas-visibility',{detail:{workspace:explorer.workspace_id,hidden:[...next]}}));}}/>:<div className="panel-empty"><h3>No project open</h3><p>Open a project to browse its models and parts.</p><button disabled={working} onClick={()=>open('open_project')}>Open a project</button></div>}
 
         </div>
           </aside>);
@@ -2160,7 +2222,7 @@ export function App({host}:{host?:SessionHost}={}) {
       </nav>}
       {!project?.model.parts.length&&job?.state==='failed'&&<div className="build-empty"><strong>Model could not build</strong><p>Review the error below to continue.</p></div>}
       </div>
-      {job?.state==='failed'&&!agentWorking&&!agentSending&&<BuildDiagnostics key={job.id} diagnostics={job.diagnostics} onRetry={()=>void run('rebuild')} onSetup={project?.external_tracking?()=>void setupProjectEntry():undefined}/>}
+      {job?.state==='failed'&&!agentWorking&&!agentSending&&<BuildDiagnostics key={job.id} diagnostics={job.diagnostics} onRetry={()=>void run('rebuild')}/>}
     </section>);
   const partCount=generatedProjectView?0:project?.model.parts.length??0;
   const modelStatus=<>
@@ -2241,10 +2303,10 @@ export function App({host}:{host?:SessionHost}={}) {
                   {!live&&agentTurn&&(agentTurn.chat_id?agentTurn.chat_id===chatId:chatId===(activeChatId||'new'))&&agentTurn.state==='cancelled'&&messages[messages.length-1]?.state!=='cancelled'&&<p className="muted">Stopped. The last committed model is still available.</p>}
                   {live&&!!agentTurn?.artifacts.length&&<section className="agent-artifacts">{agentTurn.artifacts.map(artifact=><button key={artifact.handle} onClick={()=>saveAgentArtifact(artifact)}>Save {artifact.format} export</button>)}</section>}
                   {queued.map(item=><div key={`queued:${item.id}`} className="chat-message user queued" aria-label="Queued message"><strong>You</strong>{editingQueued?.id===item.id?<div className="message-edit"><textarea aria-label="Edit queued message" value={editingQueued.text} onChange={event=>setEditingQueued({id:item.id,text:event.target.value})} onKeyDown={event=>{if(event.key==='Escape'){event.preventDefault();setEditingQueued(null);}else if(event.key==='Enter'&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();saveQueuedEdit(item);}}}/><p>This message stays queued. Send it now or let it go out when the assistant finishes.</p><button type="button" onClick={()=>setEditingQueued(null)}>Cancel</button><button type="button" className="primary-button" disabled={!editingQueued.text.trim()} onClick={()=>saveQueuedEdit(item)}>Save</button></div>:<><p><ChipText raw={item.message.display??item.message.text} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel} knownFiles={projectPaths} knownFolders={item.message.folders?.length?[...new Set([...folderOptions,...item.message.folders])]:folderOptions}/></p>{(()=>{const imgs=item.message.images?.length?item.message.images:item.message.image?[item.message.image]:[];return imgs.length>1?<div className="message-images">{imgs.map((img,i)=><ChatImage key={i} image={img}/>)}</div>:imgs.length===1?<ChatImage image={imgs[0]}/>:null;})()}<div className="queued-footer"><span className="queued-label">Queued</span><div className="message-actions" role="group" aria-label="Queued message actions"><button type="button" className="message-action" title="Send now" aria-label="Send now" onClick={()=>void sendQueuedNow(item)}><Icon name="arrowUp" size={13}/></button><button type="button" className="message-action" title="Delete message" aria-label="Delete message" onClick={()=>removeQueued(item)}><Icon name="trash" size={13}/></button><button type="button" className="message-action" title="Edit message" aria-label="Edit message" onClick={()=>setEditingQueued({id:item.id,text:item.message.display??item.message.text})}><Icon name="edit" size={13}/></button></div></div></>}</div>)}
-                  {showQuestion&&askingRequirement&&<QuestionFlow info={askingRequirement} questions={questionsOf(askingRequirement)} agentBusy={agentWorking||agentSending} mentionItems={mentionItems} mentionWorkspace={mentionWorkspace} openModels={(host?.modelViews?.()??[]).map(view=>view.entry)} onSend={(prompt,display)=>{if(questionClosed&&chatId!=='new')setQuestionChatId(chatId);return askAboutRequirement(prompt,mentionedModels(askingRequirement.text),display);}}/>}
+                  {showQuestion&&askingRequirement&&<QuestionFlow info={askingRequirement} questions={questionsOf(askingRequirement)} agentBusy={agentWorking||agentSending} mentionItems={mentionItems} mentionWorkspace={mentionWorkspace} openModels={openMentionModels} onSend={(prompt,display)=>{if(questionClosed&&chatId!=='new')setQuestionChatId(chatId);return askAboutRequirement(prompt,mentionedModels(askingRequirement.text),display);}}/>}
                 </div>
               </ConversationScroll></ChatLinks.Provider>
-              <form className="prompt-form" onSubmit={event=>{event.preventDefault();setPanel('assistant');void sendPrompt(undefined,chatId==='new'?undefined:chatId);}}><div className="composer">{activePane&&selectionNotice&&<div className="composer-notice" role="status">{selectionNotice}<button type="button" className="icon-button" aria-label="Dismiss selection notice" onClick={()=>setSelectionNotice('')}><Icon name="close" size={12}/></button></div>}{activePane&&!!composerReferences.length&&<ul className="composer-references" aria-label="Selected geometry sent with your message">{referenceChips().map(chip=><li key={`${chip.workspace}:${entityKey(chip.entity)}`} className={`reference-chip${chip.omitted?' is-omitted':''}`} title={`${chip.part} · ${chip.entity_id}${chip.file?` · ${chip.file}:${chip.line}`:chip.modelLabel?` · ${chip.modelLabel}`:''}${chip.omitted?' — left out of the next message':''}`}>{chip.letter&&<b className="reference-letter">{chip.letter}</b>}<span className="reference-part">{chip.part}</span><span className="reference-detail">{chip.label}{chip.file?<> · <code>{chip.file}</code></>:chip.modelLabel&&<> · <code>{chip.modelLabel}</code></>}</span><button type="button" className="reference-remove" aria-label={chip.omitted?`Include ${chip.part} ${chip.label}`:`Leave ${chip.part} ${chip.label} out of the message`} onClick={chip.toggleOmitted}>{chip.omitted?'↺':<Icon name="close" size={11}/>}</button></li>)}</ul>}{activePane&&!!visibleFolders.length&&<ul className="composer-references composer-folder-references" aria-label="Folders sent with your message">{visibleFolders.map(path=><li key={path} className="reference-chip folder-chip" title={path}><Icon name="folder" size={12}/><span className="reference-part">{path}</span><button type="button" className="reference-remove" aria-label={`Remove folder ${path}`} onClick={()=>removeFolderReference(path)}><Icon name="close" size={11}/></button></li>)}</ul>}{activePane&&attachedImage&&<div className="composer-image" aria-label="Attached reference image"><img src={attachedImage.preview} alt=""/><span title={attachedImage.name}>{attachedImage.name}</span><button type="button" className="composer-image-action" title="Generate an editable model from this image with Cadpad Cloud. Your message is sent as guidance." disabled={!project||working} onClick={()=>void attachedImageToCad(chatId)}><Icon name="sparkles" size={12}/>{cloudGenerating?'Generating…':'Turn into model'}</button><button type="button" className="reference-remove" aria-label="Remove attached image" onClick={()=>setAttachedImage(null)}><Icon name="close" size={11}/></button></div>}<MentionTextarea id={activePane?'model-prompt':undefined} aria-label="Describe your model" placeholder={activePane&&composerReferences.length?(composerReferences.length>1?'Ask about A, B…  Type @ to add files or folders':'Ask about this selection…  Type @ to add files or folders'):activePane&&attachedImage?'Ask about this image…  Type @ to add files or folders':activePane&&visibleFolders.length?(visibleFolders.length>1?'Ask about these folders…  Type @ to add more':'Ask about this folder…  Type @ to add more'):'Ask for a part or a change…  Type @ to add files or folders'} value={draft} items={mentionItems} commands={chatCommands} workspace={mentionWorkspace} openModels={(host?.modelViews?.()??[]).map(view=>view.entry)} onValueChange={value=>setDraft(chatId,value)} onPaste={event=>{
+              <form className="prompt-form" onSubmit={event=>{event.preventDefault();setPanel('assistant');void sendPrompt(undefined,chatId==='new'?undefined:chatId);}}><div className="composer">{activePane&&selectionNotice&&<div className="composer-notice" role="status">{selectionNotice}<button type="button" className="icon-button" aria-label="Dismiss selection notice" onClick={()=>setSelectionNotice('')}><Icon name="close" size={12}/></button></div>}{activePane&&!!composerReferences.length&&<ul className="composer-references" aria-label="Selected geometry sent with your message">{referenceChips().map(chip=><li key={`${chip.workspace}:${entityKey(chip.entity)}`} className={`reference-chip${chip.omitted?' is-omitted':''}`} title={`${chip.part} · ${chip.entity_id}${chip.file?` · ${chip.file}:${chip.line}`:chip.modelLabel?` · ${chip.modelLabel}`:''}${chip.omitted?' — left out of the next message':''}`}>{chip.letter&&<b className="reference-letter">{chip.letter}</b>}<span className="reference-part">{chip.part}</span><span className="reference-detail">{chip.label}{chip.file?<> · <code>{chip.file}</code></>:chip.modelLabel&&<> · <code>{chip.modelLabel}</code></>}</span><button type="button" className="reference-remove" aria-label={chip.omitted?`Include ${chip.part} ${chip.label}`:`Leave ${chip.part} ${chip.label} out of the message`} onClick={chip.toggleOmitted}>{chip.omitted?'↺':<Icon name="close" size={11}/>}</button></li>)}</ul>}{activePane&&!!visibleFolders.length&&<ul className="composer-references composer-folder-references" aria-label="Folders sent with your message">{visibleFolders.map(path=><li key={path} className="reference-chip folder-chip" title={path}><Icon name="folder" size={12}/><span className="reference-part">{path}</span><button type="button" className="reference-remove" aria-label={`Remove folder ${path}`} onClick={()=>removeFolderReference(path)}><Icon name="close" size={11}/></button></li>)}</ul>}{activePane&&attachedImage&&<div className="composer-image" aria-label="Attached reference image"><img src={attachedImage.preview} alt=""/><span title={attachedImage.name}>{attachedImage.name}</span><button type="button" className="composer-image-action" title="Generate an editable model from this image with Cadpad Cloud. Your message is sent as guidance." disabled={!project||working} onClick={()=>void attachedImageToCad(chatId)}><Icon name="sparkles" size={12}/>{cloudGenerating?'Generating…':'Turn into model'}</button><button type="button" className="reference-remove" aria-label="Remove attached image" onClick={()=>setAttachedImage(null)}><Icon name="close" size={11}/></button></div>}<MentionTextarea id={activePane?'model-prompt':undefined} aria-label="Describe your model" placeholder={activePane&&composerReferences.length?(composerReferences.length>1?'Ask about A, B…  Type @ to add files or folders':'Ask about this selection…  Type @ to add files or folders'):activePane&&attachedImage?'Ask about this image…  Type @ to add files or folders':activePane&&visibleFolders.length?(visibleFolders.length>1?'Ask about these folders…  Type @ to add more':'Ask about this folder…  Type @ to add more'):'Ask for a part or a change…  Type @ to add files or folders'} value={draft} items={mentionItems} commands={chatCommands} workspace={mentionWorkspace} openModels={openMentionModels} onValueChange={value=>setDraft(chatId,value)} onPaste={event=>{
                 const text=event.clipboardData.getData('text/plain');
                 const pasted=[...event.clipboardData.files].find(item=>item.type.startsWith('image/'));
                 if(!text&&pasted){event.preventDefault();void encodeReferenceImage(pasted).then(image=>{setAttachedImage(image);setError('');}).catch(error=>setError(message(error)));}
@@ -2264,7 +2326,7 @@ export function App({host}:{host?:SessionHost}={}) {
     ||(revertConflict&&<ConfirmDialog title="Changes overlap" message={`${revertConflict.text} Restore the whole model to its state before this message instead? That also removes the later changes.`} confirmLabel={resolvingConflict?'Restoring…':'Restore everything'} busy={resolvingConflict} onConfirm={()=>void confirmRevertConflict()} onCancel={()=>{if(!resolvingConflict)setRevertConflict(null);}}/>);
   const exportCurrent=host?.focusModelEntry??host?.modelEntry??project?.model_entry??undefined;
   const exportDialog=project?<ExportDialog open={exportOpen} workspace={project.workspace_id} revision={project.revision} currentEntry={exportCurrent?.entry} currentBuilder={exportCurrent?.builder} initialFormat={exportPreset} busy={exportBusy} cancelling={exportCancelling} status={exportStatusText} progress={exportProgress} failure={exportFailure} loadParts={loadExportParts} onClose={()=>{if(!exportBusy){setExportFailure('');setExportOpen(false);}}} onCancelExport={requestExportCancel} onExport={(models,format,plates)=>{void exportSelection(models,format,plates);}}/>:null;
-  const dialogs=(<>{error&&<AppAlert message={error} active={!host||host.active} onDismiss={()=>setError('')}/>}{(!host||host.active)&&(exportMessage?<Toast message={exportMessage}/>:notice&&<Toast message={notice} onDismiss={()=>setNotice('')}/>)}{project&&<QuickModelSelector open={quickModelOpen} workspace={project.workspace_id} revision={project.revision} historyWorkspace={host?.projectWorkspace} activeEntry={host?.modelEntry?.entry} activeBuilder={host?.modelEntry?.builder} busy={modelPickerBusy} onClose={()=>setQuickModelOpen(false)} onChoose={(entry,builder)=>void openModelEntry(entry,builder)}/>}    {entrySelection&&<ProjectEntry key={entrySelection.request_id} selection={entrySelection} busy={busy} error={entryError} onOpen={(entry,adapter)=>void openSelectedEntry(entry,adapter)} onCancel={()=>void openSelectedEntry()}/>}</>);
+  const dialogs=(<>{error&&<AppAlert message={error} active={!host||host.active||host.chrome} onDismiss={()=>setError('')}/>}{(!host||host.active)&&(exportMessage?<Toast message={exportMessage}/>:notice&&<Toast message={notice} onDismiss={()=>setNotice('')}/>)}{project&&<QuickModelSelector open={quickModelOpen} workspace={project.workspace_id} revision={project.revision} historyWorkspace={host?.projectWorkspace} activeEntry={host?.modelEntry?.entry} activeBuilder={host?.modelEntry?.builder} busy={modelPickerBusy} onClose={()=>setQuickModelOpen(false)} onChoose={(entry,builder)=>void openModelEntry(entry,builder)}/>}</>);
   const providerDialog=(<SettingsDialog
       open={providerOpen}
       dialogRef={settingsDialog}

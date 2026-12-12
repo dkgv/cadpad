@@ -38,8 +38,6 @@ pub fn cancel_export(cancel: State<'_, ActiveExportCancel>) {
 struct PendingEntry {
     id: String,
     directory: PathBuf,
-    manifest_hash: Option<String>,
-    plans: BTreeMap<String, Value>,
 }
 
 fn dialog_error(message: impl ToString) -> Value {
@@ -177,7 +175,7 @@ pub async fn open_project(
                 .create_new(true)
                 .open(directory.join("model.py"))
                 .map_err(dialog_error)?;
-            file.write_all(b"# Describe a part to get started.\n")
+            file.write_all(portable::STARTER_SOURCE.as_bytes())
                 .map_err(dialog_error)?;
             portable::initialize_folder(&directory, "model.py").map_err(error_value_owned)?;
         } else {
@@ -192,122 +190,6 @@ pub async fn open_project(
         }
     }
     open_directory(&core, directory).await
-}
-#[tauri::command]
-pub async fn open_project_entry(
-    core: State<'_, Core>,
-    pending: State<'_, PendingProjectFolder>,
-    request_id: String,
-    entry: Option<String>,
-    adapter: Option<String>,
-) -> Result<Value, Value> {
-    let (directory, expected_manifest, plan) = {
-        let selection = pending.0.lock().unwrap();
-        let selection = selection.as_ref().filter(|selection| selection.id == request_id)
-            .ok_or_else(||json!({"code":"INVALID_REQUEST","message":"This folder selection has expired. Open the folder again."}))?;
-        (
-            selection.directory.clone(),
-            selection.manifest_hash.clone(),
-            entry
-                .as_ref()
-                .and_then(|name| selection.plans.get(name))
-                .cloned(),
-        )
-    };
-    let Some(entry) = entry else {
-        *pending.0.lock().unwrap() = None;
-        return Ok(json!({"cancelled":true}));
-    };
-    let generated = if let Some(builder) = adapter {
-        let plan =
-            plan.ok_or_else(|| dialog_error("Wait for the entry preview before creating it"))?;
-        let source = plan["options"]
-            .as_array()
-            .and_then(|options| {
-                options
-                    .iter()
-                    .find(|option| option["id"] == builder && option["available"] == true)
-            })
-            .and_then(|option| option["source"].as_str())
-            .ok_or_else(|| dialog_error("Choose an available geometry builder"))?
-            .to_string();
-        Some((
-            plan["source_hash"]
-                .as_str()
-                .ok_or_else(|| dialog_error("Entry preview is missing its source hash"))?
-                .to_string(),
-            source,
-        ))
-    } else {
-        None
-    };
-    let root = directory.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        cadpad_core::project_entry::configure_entry(
-            &root,
-            &entry,
-            expected_manifest.as_deref(),
-            generated
-                .as_ref()
-                .map(|(hash, code)| (hash.as_str(), code.as_str())),
-        )
-    })
-    .await
-    .map_err(dialog_error)?
-    .map_err(error_value_owned)?;
-    *pending.0.lock().unwrap() = None;
-    open_directory(&core, directory).await
-}
-async fn prepare_entry_selection(
-    pending: &PendingProjectFolder,
-    directory: PathBuf,
-) -> Result<Value, Value> {
-    let root = directory.clone();
-    let (entries, manifest_hash, current_entry) =
-        tauri::async_runtime::spawn_blocking(move || -> cadpad_core::Result<_> {
-            Ok((
-                portable::python_entry_points(&root)?,
-                cadpad_core::project_entry::manifest_hash(&root)?,
-                portable::read_manifest(&root)
-                    .ok()
-                    .map(|manifest| manifest.entry_point),
-            ))
-        })
-        .await
-        .map_err(dialog_error)?
-        .map_err(error_value_owned)?;
-    if entries.is_empty() {
-        return Err(
-            json!({"code":"INVALID_REQUEST","message":"This folder contains no Python models. Use Import model for STEP/STL."}),
-        );
-    }
-    let id = uuid::Uuid::new_v4().to_string();
-    let folder = directory
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string();
-    *pending.0.lock().unwrap() = Some(PendingEntry {
-        id: id.clone(),
-        directory,
-        manifest_hash,
-        plans: BTreeMap::new(),
-    });
-    Ok(
-        json!({"choose_entry":{"request_id":id,"folder":folder,"entries":entries,"current_entry":current_entry}}),
-    )
-}
-#[tauri::command]
-pub async fn configure_project_entry(
-    core: State<'_, Core>,
-    pending: State<'_, PendingProjectFolder>,
-    workspace: String,
-) -> Result<Value, Value> {
-    let directory = core
-        .project_directory(&workspace)
-        .await
-        .map_err(error_value_owned)?;
-    prepare_entry_selection(&pending, directory).await
 }
 #[tauri::command]
 pub async fn open_project_model(
@@ -462,37 +344,6 @@ pub async fn project_mesh_thumbnail(
     core.project_mesh_thumbnail(&workspace, &path, size)
         .await
         .map_err(error_value_owned)
-}
-#[tauri::command]
-pub async fn project_entry_plan(
-    core: State<'_, Core>,
-    pending: State<'_, PendingProjectFolder>,
-    request_id: String,
-    entry: String,
-    builder: Option<String>,
-) -> Result<Value, Value> {
-    let directory = {
-        let selection = pending.0.lock().unwrap();
-        selection
-            .as_ref()
-            .filter(|selection| selection.id == request_id)
-            .map(|selection| selection.directory.clone())
-            .ok_or_else(|| dialog_error("Entry setup has closed. Open it again."))?
-    };
-    let plan = core
-        .analyze_project_entry_builder(directory, entry.clone(), builder)
-        .await
-        .map_err(error_value_owned)?;
-    let mut selection = pending.0.lock().unwrap();
-    let selection = selection
-        .as_mut()
-        .filter(|selection| selection.id == request_id)
-        .ok_or_else(|| dialog_error("Entry setup has closed. Open it again."))?;
-    if selection.plans.len() >= 16 {
-        selection.plans.pop_first();
-    }
-    selection.plans.insert(entry, plan.clone());
-    Ok(plan)
 }
 async fn open_directory(core: &Core, directory: PathBuf) -> Result<Value, Value> {
     open_directory_mode(core, directory, true).await
@@ -1325,6 +1176,30 @@ fn reveal_target(root: &Path, relative: &str) -> Result<PathBuf, &'static str> {
         }
     }
     Ok(path)
+}
+
+#[tauri::command]
+pub async fn create_project_directory(
+    core: State<'_, Core>,
+    workspace: String,
+    path: String,
+) -> Result<Value, Value> {
+    core.create_directory(workspace, path)
+        .await
+        .map(|path| json!({ "path": path }))
+        .map_err(error_value_owned)
+}
+
+#[tauri::command]
+pub async fn create_project_model(
+    core: State<'_, Core>,
+    workspace: String,
+    path: String,
+) -> Result<Value, Value> {
+    core.create_model(workspace, path)
+        .await
+        .map(|path| json!({ "path": path }))
+        .map_err(error_value_owned)
 }
 
 #[tauri::command]

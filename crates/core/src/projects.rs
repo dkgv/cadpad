@@ -451,8 +451,10 @@ impl Core {
                 .await
                 .unwrap_or_else(|e| json!({"error": e.to_string()}))
         };
+        let model_entry = crate::project_entry::inputs_model_entry(&inputs)
+            .map(|(entry, builder)| json!({"entry": entry, "builder": builder}));
         Ok(
-            json!({"workspace_id":workspace_id,"revision":revision,"changed":changed,"fingerprint":fingerprint,"changes":changes,"placements":placements}),
+            json!({"workspace_id":workspace_id,"revision":revision,"changed":changed,"fingerprint":fingerprint,"changes":changes,"placements":placements,"model_entry":model_entry}),
         )
     }
     pub async fn stage_external_changes(

@@ -21,6 +21,7 @@ export type {Inspection} from './references';
 import {framedZoom,projectedHalfExtent} from './fit-zoom';
 import {mountOverlay,seatMatrix,type MountSeat} from './mount-overlay';
 import {GroundGrid} from './ground-grid';
+import {meshOriginOffset,placeAtOrigin} from './mesh-origin';
 export type {MountSeat} from './mount-overlay';
 export {MOUNT_COLORS} from './mount-overlay';
 import type {ReviewDiff} from './review-diff';
@@ -125,6 +126,8 @@ export class CadViewport {
   private motionStatusElement:HTMLElement|null=null;
   private annotationGroup = new THREE.Group();
   private groundGrid: GroundGrid;
+  /** View shift for an opened mesh, so file coordinates land on the origin. */
+  private meshOrigin: Vec3 = [0, 0, 0];
   private gridTarget = new THREE.Vector3();
   /** Review overlay: added surfaces in green, removed surfaces as a red ghost. */
   private reviewGroup = new THREE.Group();
@@ -383,6 +386,7 @@ export class CadViewport {
     const paths = new Map<string, Part>();
     const bufferPlan=this.revisionBytes.begin(workspace,artifact);
     const releasePlan=()=>bufferPlan.discard();this.cancelBufferPlan=releasePlan;
+    const origin=meshOriginOffset(model.parts);
     const shapes = await Promise.all(model.parts.map(async (part, index): Promise<Shapes> => {
       const buffers = Object.fromEntries(await Promise.all(Object.entries(part.mesh.buffers).map(async ([key, info]) => {
         const data = await bufferPlan.load(info);
@@ -400,7 +404,7 @@ export class CadViewport {
       return { version: 3, id: path, name: part.name, type: 'shapes', subtype: 'solid',
         shape: { ...buffers, edge_types: Array.from(buffers.edge_types || []) } as Shape,
         state: [1, 1], color: ['#b7c8d2', '#e5ae69', '#94baa6'][index % 3], alpha: 1, width: 0.9,
-        loc: [part.position, [0, 0, 0, 1]] };
+        loc: [placeAtOrigin(part.position, origin), [0, 0, 0, 1]] };
     })).catch(error=>{bufferPlan.discard();throw error;});
     if (sequence !== this.loadSequence || this.disposed){bufferPlan.discard();return;}
     if(shapes.length)onStage?.('buffers');
@@ -429,6 +433,7 @@ export class CadViewport {
     try{if (this.parts.length) this.viewer.clear();}
     catch(error){for(const item of picking.values())item.dispose();this.renderStorage?.finishSwap();bufferPlan.discard();throw error;}
     this.parts = model.parts;
+    this.meshOrigin = origin;
     this.model = model;
     this.paths = paths;
     this.instancePaths = new Map([...paths].map(([path,part])=>[part.instance_id,path]));
@@ -964,7 +969,7 @@ export class CadViewport {
   private applyPoses(poses:MotionSnapshot['poses']){
     if(!this.presented)return;
     this.cancelHover();this.setHover(null);
-    for(const [path,part] of this.paths){const pose=poses[part.instance_id],group=this.viewer.nestedGroup.groups[path];if(!pose||!group)continue;group.position.fromArray(pose.position);group.quaternion.fromArray(pose.quaternion);group.updateMatrixWorld(true);}
+    for(const [path,part] of this.paths){const pose=poses[part.instance_id],group=this.viewer.nestedGroup.groups[path];if(!pose||!group)continue;group.position.fromArray(placeAtOrigin(pose.position,this.meshOrigin));group.quaternion.fromArray(pose.quaternion);group.updateMatrixWorld(true);}
     // Annotation projection is deferred while dragging so joint motion stays on the pointer.
     if(!this.drag)this.updateAnnotationPoses();
     if(this.parts.length)this.viewer.update(true);
@@ -1124,26 +1129,61 @@ export class CadViewport {
   setPose(instance: string, position: Vec3, quaternion: [number, number, number, number]) {
     for (const [path, part] of this.paths) if (part.instance_id === instance) {
       const group = this.viewer.nestedGroup.groups[path];
-      group.position.fromArray(position); group.quaternion.fromArray(quaternion); group.updateMatrixWorld(true);
+      group.position.fromArray(placeAtOrigin(position,this.meshOrigin)); group.quaternion.fromArray(quaternion); group.updateMatrixWorld(true);
     }
     this.updateAnnotationPoses(); this.viewer.update(true);
   }
-  capture(options: {entities?:Entity[];width?:number;height?:number;dimensions?:boolean;trimTransparentMargins?:boolean;camera_preset?:'iso'|'front'|'rear'|'top'|'bottom'|'left'|'right';camera?:{position:Vec3;quaternion:[number,number,number,number];target:Vec3;zoom:number;orthographic:boolean}} = {}) {
+  /** Center the current camera on a world box and zoom to fit it. */
+  private frameBox(box:THREE.Box3){
+    const center=box.getCenter(new THREE.Vector3()),location=this.viewer.getCameraLocationSettings();
+    const position=new THREE.Vector3(...location.position).add(center).sub(new THREE.Vector3(...location.target));
+    const camera=this.viewer.camera.getCamera();camera.position.copy(position);camera.lookAt(center);
+    this.viewer.setCameraLocationSettings(position.toArray(),null,center.toArray(),framedZoom(location.zoom,projectedHalfExtent(camera,box)));
+  }
+  capture(options: {entities?:Entity[];frame_entities?:boolean;frame_bounds?:{instance_id:string;min:Vec3;max:Vec3};width?:number;height?:number;dimensions?:boolean;trimTransparentMargins?:boolean;camera_preset?:'iso'|'front'|'rear'|'top'|'bottom'|'left'|'right';camera?:{position:Vec3;quaternion:[number,number,number,number];target:Vec3;zoom:number;orthographic:boolean}} = {}) {
     if (!this.presented) throw Object.assign(new Error('No committed geometry is displayed'),{code:'VIEW_NOT_READY'});
     const savedCamera=this.viewer.getCameraLocationSettings(), savedOrtho=this.viewer.ortho;
     const savedDimensions=this.dimensions, savedScope=this.scope, savedGrid=this.groundGrid.visible, savedRuler=this.rulerGroup.visible;
     const targets=options.entities??[];
     const hidden:THREE.Object3D[]=[];
     const hiddenMeasure:THREE.Object3D[]=[];
+    // Hidden canvas mounts are display:none and shrink to 1×1; size the WebGL
+    // buffer to the requested shot so capture still works off the front tab.
+    const captureWidth=Math.max(1,options.width??1024),captureHeight=Math.max(1,options.height??768);
     try {
+      if(this.viewer.ready)this.viewer.resizeCadView(captureWidth,250,captureHeight,true);
       this.groundGrid.visible=false;
       this.rulerGroup.visible=false;
-      for(const item of this.highlights)if(item.kind==='measure'&&item.object.visible){hiddenMeasure.push(item.object);item.object.visible=false;}
+      for(const item of this.highlights)if((item.kind==='measure'||item.kind==='suggest')&&item.object.visible){hiddenMeasure.push(item.object);item.object.visible=false;}
       // Captures are tagged with the canonical pose version, never an
       // intermediate display interpolation or an unvalidated drag preview.
       this.cancelSimulationFrame();if(this.motion)this.applyPoses(this.motion.poses);
       if(options.camera){const camera=options.camera;this.viewer.switchCamera(camera.orthographic);this.viewer.setCameraLocationSettings(camera.position,camera.quaternion,camera.target,camera.zoom);}
       else if(options.camera_preset)this.viewer.presetCamera(options.camera_preset);
+      if(options.frame_entities){
+        if(!targets.length)throw Object.assign(new Error('Select one or more entities to frame'),{code:'INVALID_PARAMETER'});
+        const box=new THREE.Box3();this.viewer.nestedGroup.rootGroup?.updateMatrixWorld(true);
+        for(const entity of targets){
+          const target=this.highlightTarget(entity);if(!target)throw Object.assign(new Error('Requested geometry is unavailable to frame'),{code:'VIEW_NOT_READY'});
+          const [kind,indexText]=entity.entity_id.split(':');const geometry=target.geometry.overlay(kind as SelectionMode,Number(indexText));
+          if(!geometry)throw Object.assign(new Error('Requested geometry is unavailable to frame'),{code:'VIEW_NOT_READY'});
+          const mesh=new THREE.Mesh(geometry);mesh.applyMatrix4(target.parent.matrixWorld);box.expandByObject(mesh);
+        }
+        if(!box.isEmpty())this.frameBox(box);
+      }
+      if(options.frame_bounds){
+        // A part-local box, such as the region a mesh edit changed. Face ids
+        // change with the edit, so the box is how a capture finds it again.
+        const {instance_id,min,max}=options.frame_bounds;
+        const path=this.instancePaths.get(instance_id),parent=path?this.viewer.nestedGroup.groups[path]:undefined;
+        if(!parent||!this.visible.has(instance_id))throw Object.assign(new Error('Requested part is unavailable to frame'),{code:'VIEW_NOT_READY'});
+        this.viewer.nestedGroup.rootGroup?.updateMatrixWorld(true);
+        const box=new THREE.Box3(new THREE.Vector3(...min),new THREE.Vector3(...max));
+        // Keep some surrounding geometry in shot so the change reads in context.
+        box.expandByScalar(Math.max(1,box.getSize(new THREE.Vector3()).length()*0.5));
+        box.applyMatrix4(parent.matrixWorld);
+        this.frameBox(box);
+      }
       if(targets.length){
         const overlays=this.highlights.map(item=>item.object);
         if(this.hoverMesh)overlays.push(this.hoverMesh);
@@ -1157,25 +1197,26 @@ export class CadViewport {
       this.setDimensions(options.dimensions??false,'all');this.viewer.update(true);
       if(this.contextLost)throw Object.assign(new Error('The graphics connection was interrupted during capture. Retry when the view returns.'),{code:'VIEW_NOT_READY'});
       const source=this.viewer.renderer.domElement;
-      const scale=Math.min((options.width??1024)/source.width,(options.height??768)/source.height,1);
-      const output=document.createElement('canvas');output.width=Math.max(1,Math.floor(source.width*scale));output.height=Math.max(1,Math.floor(source.height*scale));
+      const output=document.createElement('canvas');output.width=captureWidth;output.height=captureHeight;
       const context=output.getContext('2d');if(!context)throw new Error('PNG capture is unavailable');
       context.drawImage(source,0,0,output.width,output.height);
       // HTML labels are projected in CSS pixels. Composite them explicitly so
       // dimension screenshots include the same labels as the live viewport.
+      // A hidden mount reports a zero client box; fall back to the capture size.
       const rect=source.getBoundingClientRect();
+      const layoutWidth=Math.max(1,rect.width||output.width),layoutHeight=Math.max(1,rect.height||output.height);
       for(const {element} of this.labels){
         if(element.style.visibility==='hidden'||element.style.display==='none')continue;
         const label=element.getBoundingClientRect();
-        const x=(label.left-rect.left)*output.width/rect.width, y=(label.top-rect.top)*output.height/rect.height;
-        const w=label.width*output.width/rect.width,h=label.height*output.height/rect.height;
-        const style=getComputedStyle(element),pixelScale=output.width/rect.width;
+        const x=(label.left-rect.left)*output.width/layoutWidth, y=(label.top-rect.top)*output.height/layoutHeight;
+        const w=label.width*output.width/layoutWidth,h=label.height*output.height/layoutHeight;
+        const style=getComputedStyle(element),pixelScale=output.width/layoutWidth;
         context.fillStyle=style.backgroundColor;context.strokeStyle=style.borderColor;context.lineWidth=Math.max(.5,parseFloat(style.borderWidth)*pixelScale);
         context.beginPath();context.roundRect(x,y,w,h,parseFloat(style.borderRadius)*pixelScale);context.fill();context.stroke();
         context.font=`${style.fontWeight} ${parseFloat(style.fontSize)*pixelScale}px ${style.fontFamily}`;context.fillStyle=style.color;context.textBaseline='middle';context.fillText(element.textContent||'',x+(parseFloat(style.paddingLeft)+1)*pixelScale,y+h/2);
       }
       // Reference badges use the capture camera, not the live DOM positions.
-      const pixelScale=output.width/Math.max(1,rect.width);
+      const pixelScale=output.width/layoutWidth;
       for(const badge of targets.length?[]:this.badges){
         const point=this.badgePoint(badge.anchor,badge.parent,output.width,output.height);if(!point)continue;
         context.font=`700 ${12*pixelScale}px -apple-system,BlinkMacSystemFont,sans-serif`;
@@ -1230,6 +1271,7 @@ export class CadViewport {
         this.viewer.switchCamera(savedOrtho);this.viewer.setCameraLocationSettings(savedCamera.position as Vec3,savedCamera.quaternion as [number,number,number,number],savedCamera.target as Vec3,savedCamera.zoom);
         this.setDimensions(savedDimensions,savedScope);this.viewer.update(true);
       }
+      this.resizeViewport();
     }
   }
 

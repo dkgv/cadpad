@@ -236,10 +236,11 @@ test('hovering embedded model shorthand chips opens and dismisses the thumbnail 
  const root=createRoot(document.getElementById('root'));
  const items=[
   {kind:'file',path:'parts/base/frame.stl'},
-  {kind:'file',path:'parts/rail.py',thumbnail:'parts/rail.py#build'},
+  {kind:'model',path:'parts/rail.py#build',label:'Rail',thumbnail:'parts/rail.py#build'},
+  {kind:'file',path:'notes/readme.md'},
  ];
  function Harness(){
-  const [value,setValue]=React.useState('Inspect @parts/base/frame.stl and @parts/rail.py');
+  const [value,setValue]=React.useState('Inspect @parts/base/frame.stl and @parts/rail.py#build and @notes/readme.md');
   return React.createElement(MentionTextarea,{value,onValueChange:setValue,items,workspace:'ws-1','aria-label':'Describe your model'});
  }
  const editor=()=>document.querySelector('[role=textbox]');
@@ -247,19 +248,29 @@ test('hovering embedded model shorthand chips opens and dismisses the thumbnail 
  try{
   await act(async()=>{root.render(React.createElement(Harness));});
   const chips=[...editor().querySelectorAll('.req-chip')];
-  assert.deepEqual(chips.map(chip=>chip.textContent),['frame.stl','rail.py']);
+  assert.deepEqual(chips.map(chip=>chip.textContent),['frame.stl','Rail','readme.md']);
   assert.equal(chips[0].dataset.thumbnail,'parts/base/frame.stl');
   assert.equal(chips[1].dataset.thumbnail,'parts/rail.py#build');
 
   // Hovering an STL chip opens the floating thumbnail preview portal and requests its thumbnail.
   await act(async()=>{chips[0].dispatchEvent(new dom.window.MouseEvent('mouseover',{bubbles:true}));});
   assert.ok(document.querySelector('.req-chip-preview'),'Hovering an embedded STL chip opens .req-chip-preview');
+  assert.equal(document.querySelector('.req-chip-preview-path')?.textContent,'parts/base/frame.stl');
+  assert.equal(document.querySelector('.req-chip-preview-shot')?.nextElementSibling,document.querySelector('.req-chip-preview-path'),'the file path sits under the thumbnail');
   assert.ok(calls.some(call=>call.command==='connect_mesh_thumbnail'&&call.args.workspace==='ws-1'&&call.args.path==='parts/base/frame.stl'));
 
-  // Hovering a Python model chip requests its entry#builder thumbnail.
+  // Hovering a Python model chip requests its entry#builder thumbnail and shows the file path.
   await act(async()=>{chips[1].dispatchEvent(new dom.window.MouseEvent('mouseover',{bubbles:true}));});
   assert.ok(document.querySelector('.req-chip-preview'),'Hovering an embedded Python model chip opens .req-chip-preview');
+  assert.equal(document.querySelector('.req-chip-preview-path')?.textContent,'parts/rail.py');
   assert.ok(calls.some(call=>call.command==='connect_mesh_thumbnail'&&call.args.workspace==='ws-1'&&call.args.path==='parts/rail.py#build'));
+
+  // A file with no mesh still shows its path, without asking for a thumbnail.
+  const before=calls.length;
+  await act(async()=>{chips[2].dispatchEvent(new dom.window.MouseEvent('mouseover',{bubbles:true}));});
+  assert.equal(document.querySelector('.req-chip-preview-path')?.textContent,'notes/readme.md');
+  assert.equal(document.querySelector('.req-chip-preview-shot'),null);
+  assert.equal(calls.length,before);
   await act(async()=>new Promise(resolve=>setTimeout(resolve,20)));
  }finally{
   console.error=error;
@@ -391,11 +402,179 @@ test('Shift+Enter adds one visible line on the first press',async()=>{
   assert.equal(editor().querySelectorAll('br:not([data-pad])').length,1);
   assert.ok(editor().querySelector('br[data-pad]'),'a spare break keeps the new line visible');
   assert.equal(editor().lastChild?.nodeName,'BR');
+  // Caret must sit on the new line (before the spare pad), not stay after "hello".
+  const afterFirst=dom.window.getSelection();
+  const pad=editor().querySelector('br[data-pad]');
+  const contentBr=editor().querySelector('br:not([data-pad])');
+  assert.ok(afterFirst.rangeCount,'selection remains after Shift+Enter');
+  assert.equal(afterFirst.anchorNode,editor());
+  assert.equal(afterFirst.anchorOffset,[...editor().childNodes].indexOf(pad));
+  assert.ok(contentBr.nextSibling===pad,'pad follows the content break');
   await key('Enter',{shiftKey:true});
   assert.equal(latest,'hello\n\n');
   assert.ok(editor().querySelector('br[data-pad]'));
+  const afterSecond=dom.window.getSelection();
+  const pad2=editor().querySelector('br[data-pad]');
+  assert.equal(afterSecond.anchorNode,editor());
+  assert.equal(afterSecond.anchorOffset,[...editor().childNodes].indexOf(pad2));
  }finally{
   dom.window.Range.prototype.insertNode=original;
+  console.error=error;
+  await act(async()=>root.unmount());dom.window.close();await cleanup();
+ }
+});
+
+test('dropping an explorer file or model inserts an @ mention at the caret',async()=>{
+ const {module:{MentionTextarea,projectFileMentions},cleanup}=await load('../src/mention-textarea.tsx');
+ const dom=setupDom();
+ const {createRoot}=await import('react-dom/client');
+ const root=createRoot(document.getElementById('root'));
+ const items=[
+  ...projectFileMentions([
+   'parts/rail.stl',
+   'parts/rail.step',
+   'cad/brake.py',
+  ]),
+ ];
+ let latest='';
+ function Harness(){
+  const [value,setValue]=React.useState('hello world');
+  latest=value;
+  return React.createElement('div',{className:'assistant-chat-pane'},
+    React.createElement('div',{className:'conversation'},'Earlier messages'),
+    React.createElement('form',{className:'prompt-form'},
+      React.createElement(MentionTextarea,{value,onValueChange:setValue,items,'aria-label':'Describe your model'})));
+ }
+ const editor=()=>document.querySelector('[role=textbox]');
+ let usePoint=true;
+ document.caretRangeFromPoint=()=>{
+  if(!usePoint)return null;
+  const text=[...editor().childNodes].find(node=>node.nodeType===Node.TEXT_NODE&&node.textContent?.startsWith('hello'));
+  const range=document.createRange();
+  range.setStart(text,6);range.collapse(true);
+  return range;
+ };
+ const transferFor=(paths)=>({
+  types:['application/x-cadpad-mention','text/plain'],
+  getData:type=>type==='application/x-cadpad-mention'?JSON.stringify({paths}):paths.map(path=>`@${path}`).join(' '),
+  dropEffect:'none',
+ });
+ const fire=async(type,target,paths)=>{
+  await act(async()=>{
+   const event=new dom.window.Event(type,{bubbles:true,cancelable:true});
+   Object.defineProperty(event,'dataTransfer',{value:transferFor(paths)});
+   Object.defineProperty(event,'clientX',{value:12});
+   Object.defineProperty(event,'clientY',{value:8});
+   target.dispatchEvent(event);
+  });
+ };
+ const error=console.error;console.error=()=>{};
+ try{
+  await act(async()=>{root.render(React.createElement(Harness));});
+  await fire('dragover',editor(),['parts/rail.stl']);
+  assert.ok(editor().classList.contains('is-mention-drop'));
+  await fire('drop',editor(),['parts/rail.stl']);
+  assert.equal(editor().classList.contains('is-mention-drop'),false);
+  assert.equal(latest,'hello @parts/rail.stl world');
+  const chip=editor().querySelector('.req-chip');
+  assert.equal(chip.textContent,'rail.stl');
+  assert.equal(chip.dataset.raw,'@parts/rail.stl');
+  assert.equal(chip.dataset.kind,'file');
+
+  usePoint=false;
+  await act(async()=>{
+   const range=document.createRange();
+   range.selectNodeContents(editor());range.collapse(false);
+   const selection=document.getSelection();
+   selection.removeAllRanges();selection.addRange(range);
+  });
+  await fire('drop',document.querySelector('.conversation'),['cad/brake.py']);
+  assert.equal(latest,'hello @parts/rail.stl world @cad/brake.py ');
+  assert.deepEqual([...editor().querySelectorAll('.req-chip')].map(node=>node.textContent),['rail.stl','brake.py']);
+
+  await fire('drop',editor(),['parts/rail.stl','parts/rail.step']);
+  const grouped=[...editor().querySelectorAll('.req-chip')].at(-1);
+  assert.equal(grouped.textContent,'rail');
+  assert.equal(grouped.dataset.raw,'@parts/rail.stl @parts/rail.step');
+  assert.match(latest,/@parts\/rail\.stl @parts\/rail\.step $/);
+
+  const before=latest;
+  await fire('drop',editor(),[]);
+  const plain=new dom.window.Event('drop',{bubbles:true,cancelable:true});
+  Object.defineProperty(plain,'dataTransfer',{value:{types:['Files'],getData:()=>'',dropEffect:'none'}});
+  await act(async()=>{editor().dispatchEvent(plain);});
+  assert.equal(latest,before);
+ }finally{
+  console.error=error;
+  await act(async()=>root.unmount());dom.window.close();await cleanup();
+ }
+});
+
+test('Python model mentions can be filtered by model name and dropped as entry#builder chips',async()=>{
+ const {module:{MentionTextarea,projectFileMentions,projectModelMentions},cleanup}=await load('../src/mention-textarea.tsx');
+ const calls=[];
+ const dom=setupDom(calls);
+ const {createRoot}=await import('react-dom/client');
+ const root=createRoot(document.getElementById('root'));
+ const items=[
+  ...projectModelMentions([
+   {entry:'towers/v3/modular_tower.py',builder:'build_parts',label:'Build parts'},
+   {entry:'towers/v3/modular_tower.py',builder:'cam_shoe',label:'Cam shoe'},
+   {entry:'towers/v3/modular_tower.py',builder:'cartridge_body',label:'Cartridge body'},
+   {entry:'towers/v3/modular_tower.py',builder:'chassis',label:'Chassis'},
+   {entry:'towers/v3/tower_cartridge.stl',builder:'$file',label:'tower_cartridge.stl'},
+  ]),
+  ...projectFileMentions(['towers/v3/modular_tower.py','towers/v3/tower_cartridge.stl']),
+ ];
+ assert.equal(items.filter(item=>item.kind==='model').length,4,'$file entries are left to projectFileMentions');
+ let latest='';
+ function Harness(){
+  const [value,setValue]=React.useState('');
+  latest=value;
+  return React.createElement(MentionTextarea,{value,onValueChange:setValue,items,workspace:'ws','aria-label':'Describe your model'});
+ }
+ const editor=()=>document.querySelector('[role=textbox]');
+ const type=async text=>act(async()=>{
+  const el=editor();
+  const node=el.lastChild&&el.lastChild.nodeType===dom.window.Node.TEXT_NODE?el.lastChild:el.appendChild(dom.window.document.createTextNode(''));
+  node.textContent+=text;
+  const range=dom.window.document.createRange();
+  range.setStart(node,node.textContent.length);range.collapse(true);
+  dom.window.getSelection().removeAllRanges();dom.window.getSelection().addRange(range);
+  el.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+ });
+ const key=async name=>act(async()=>{
+  editor().dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:name,bubbles:true,cancelable:true}));
+ });
+ const error=console.error;console.error=()=>{};
+ try{
+  await act(async()=>{root.render(React.createElement(Harness));});
+  await type('fit into @cartridge body');
+  const rows=[...document.querySelectorAll('.mention-option')];
+  assert.equal(rows.length,1,'Multi-word model name query stays open and narrows to Cartridge body');
+  assert.equal(rows[0].querySelector('.mention-option-name').textContent,'Cartridge body');
+  assert.equal(rows[0].querySelector('.mention-option-path').textContent,'towers/v3/modular_tower.py');
+  assert.equal(rows[0].getAttribute('title'),'towers/v3/modular_tower.py#cartridge_body');
+  await key('Enter');
+  assert.equal(latest,'fit into @towers/v3/modular_tower.py#cartridge_body ');
+  const chip=editor().querySelector('.req-chip');
+  assert.equal(chip.textContent,'Cartridge body');
+  assert.equal(chip.dataset.kind,'model');
+  assert.equal(chip.dataset.raw,'@towers/v3/modular_tower.py#cartridge_body');
+  assert.equal(chip.dataset.thumbnail,'towers/v3/modular_tower.py#cartridge_body');
+  assert.equal(chip.querySelector('.req-chip-type').dataset.icon,'cube');
+
+  // Dropping a specific Python model from Explorer inserts that builder's chip, not the whole file.
+  const drop=new dom.window.Event('drop',{bubbles:true,cancelable:true});
+  Object.defineProperty(drop,'dataTransfer',{value:{
+   types:['application/x-cadpad-mention','text/plain'],
+   getData:t=>t==='application/x-cadpad-mention'?JSON.stringify({paths:['towers/v3/modular_tower.py#cam_shoe']}):'@towers/v3/modular_tower.py#cam_shoe',
+   dropEffect:'none',
+  }});
+  await act(async()=>{editor().dispatchEvent(drop);});
+  assert.equal(latest,'fit into @towers/v3/modular_tower.py#cartridge_body @towers/v3/modular_tower.py#cam_shoe ');
+  assert.deepEqual([...editor().querySelectorAll('.req-chip')].map(node=>node.textContent),['Cartridge body','Cam shoe']);
+ }finally{
   console.error=error;
   await act(async()=>root.unmount());dom.window.close();await cleanup();
  }

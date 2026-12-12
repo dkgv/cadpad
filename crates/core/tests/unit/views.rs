@@ -179,6 +179,68 @@ async fn selection_capture_and_dimension_requests_keep_explicit_revision_scope()
         .unwrap()
         .is_valid(&redrawn)
     );
+    let actor = ToolContext {
+        actor: "agent".into(),
+    };
+    assert_eq!(
+        core.dispatch(
+            &actor,
+            "open_model",
+            json!({"workspace_id":ws,"entry":"parts/knob.py"})
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        "INVALID_REQUEST"
+    );
+    assert_eq!(
+        core.dispatch(
+            &actor,
+            "open_model",
+            json!({"workspace_id":ws,"entry":"parts/knob.py","builder":"$file"})
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        "INVALID_REQUEST"
+    );
+    let task_core = core.clone();
+    let ws_copy = ws.clone();
+    let task = tokio::spawn(async move {
+        task_core
+            .dispatch(
+                &actor,
+                "open_model",
+                json!({"workspace_id":ws_copy,"entry":"parts/knob.stl"}),
+            )
+            .await
+    });
+    let request = requests.recv().await.unwrap();
+    assert_eq!(request.command, "open_model");
+    assert_eq!(request.arguments["entry"], "parts/knob.stl");
+    assert_eq!(request.arguments["builder"], "$file");
+    core.complete_view(
+        &token,
+        &request.id,
+        ViewReply {
+            data: Some(json!({"workspace_id":request.workspace_id,"entry":"parts/knob.stl","builder":"$file"})),
+            error: None,
+        },
+    )
+    .unwrap();
+    let opened = task.await.unwrap().unwrap();
+    assert_eq!(opened["entry"], "parts/knob.stl");
+    assert!(
+        jsonschema::validator_for(
+            crate::tools::definition("open_model")
+                .unwrap()
+                .output_schema
+                .as_ref()
+                .unwrap()
+        )
+        .unwrap()
+        .is_valid(&opened)
+    );
     let mut oversized = capture(&ws, &revision);
     oversized.width = Some(10000);
     assert_eq!(

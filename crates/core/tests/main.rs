@@ -73,6 +73,7 @@ mod requirements_provenance_approval;
 mod requirements_runs;
 mod requirements_tool;
 mod runtime;
+mod source_builder;
 mod stack_reference;
 mod stl_quality;
 mod tools;

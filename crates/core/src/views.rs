@@ -32,6 +32,14 @@ pub enum Preset {
     Left,
     Right,
 }
+/// A part-local box to frame, such as the `change` bounds a mesh edit returns.
+#[derive(Clone, Serialize, Deserialize, JsonSchema, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct FrameBounds {
+    pub instance_id: String,
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+}
 #[derive(Clone, Serialize, Deserialize, JsonSchema, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Capture {
@@ -41,6 +49,12 @@ pub struct Capture {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = 64))]
     pub entities: Vec<Entity>,
+    /// Frame the capture around the selected entities instead of the whole model.
+    #[serde(default)]
+    pub frame_entities: bool,
+    /// Frame the capture around a part-local box instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_bounds: Option<FrameBounds>,
     pub pose_version: Option<u64>,
     pub camera_preset: Option<Preset>,
     pub camera: Option<Camera>,
@@ -100,6 +114,13 @@ pub struct CaptureViews {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = 64))]
     pub entities: Vec<Entity>,
+    /// Frame all baseline views around the selected entities. compare_views reuses these cameras.
+    #[serde(default)]
+    pub frame_entities: bool,
+    /// Frame the views around a part-local box, such as a mesh edit's change
+    /// bounds. compare_views reuses these cameras.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_bounds: Option<FrameBounds>,
     pub pose_version: Option<u64>,
     /// Standalone single capture without saving a baseline.
     pub single: Option<bool>,
@@ -205,6 +226,23 @@ pub struct RedrawCanvas {
 pub struct RedrawReply {
     pub workspace_id: String,
     pub revision: String,
+}
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OpenModel {
+    pub workspace_id: String,
+    /// Project-relative path, such as `parts/knob.stl` or `parts/knob.py`.
+    pub entry: String,
+    /// Builder id. Omit for an STL or STEP file (`$file`). Python models need the catalog id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builder: Option<String>,
+}
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OpenModelReply {
+    pub workspace_id: String,
+    pub entry: String,
+    pub builder: String,
 }
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct ViewRequest {
@@ -338,6 +376,27 @@ impl ViewService {
             .ok_or_else(|| Error::domain("APP_UNAVAILABLE", "Empty viewport response"))
     }
 }
+fn validate_frame_bounds(frame_entities: bool, bounds: Option<&FrameBounds>) -> Result<()> {
+    let Some(bounds) = bounds else {
+        return Ok(());
+    };
+    if frame_entities {
+        return Err(Error::domain(
+            "INVALID_PARAMETER",
+            "Frame either the entities or the bounds",
+        ));
+    }
+    if bounds.min.iter().chain(&bounds.max).any(|v| !v.is_finite())
+        || (0..3).any(|axis| bounds.min[axis] > bounds.max[axis])
+    {
+        return Err(Error::domain(
+            "INVALID_PARAMETER",
+            "frame_bounds needs finite min ≤ max on every axis",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_camera(camera: &Camera) -> Result<()> {
     let finite = camera
         .position
@@ -356,6 +415,29 @@ fn validate_camera(camera: &Camera) -> Result<()> {
         ));
     }
     Ok(())
+}
+fn committed_capture_bounds(project: &Value) -> Value {
+    let parts = project["model"]["parts"]
+        .as_array()
+        .map(|parts| {
+            parts
+                .iter()
+                .take(128)
+                .map(|part| {
+                    json!({
+                        "instance_id": part["instance_id"],
+                        "bounds": part["bounds"],
+                        "volume": part["volume"],
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    json!({
+        "committed_revision": project["revision"],
+        "parts": parts,
+        "note": "The viewport did not draw this revision. These bounds are the committed model, not a screenshot.",
+    })
 }
 fn validate_view_entities(project: &Value, revision: &str, entities: &[Entity]) -> Result<()> {
     if entities.len() > 64 {
@@ -484,6 +566,13 @@ impl Core {
         if let Some(camera) = &args.camera {
             validate_camera(camera)?;
         }
+        if args.frame_entities && args.entities.is_empty() {
+            return Err(Error::domain(
+                "INVALID_PARAMETER",
+                "Select one or more entities to frame",
+            ));
+        }
+        validate_frame_bounds(args.frame_entities, args.frame_bounds.as_ref())?;
         let project = self.get_project(&args.workspace_id).await?;
         if project["revision"] != args.revision {
             return Err(Error::domain(
@@ -504,7 +593,7 @@ impl Core {
         args.height = Some(height);
         let mut arguments = serde_json::to_value(&args)?;
         arguments["motion"] = json!(motion);
-        let data = self
+        let data = match self
             .views
             .request(
                 &args.workspace_id,
@@ -513,7 +602,14 @@ impl Core {
                 arguments,
                 self.actor_signal(actor),
             )
-            .await?;
+            .await
+        {
+            Ok(data) => data,
+            Err(error) if error.code() == "APP_UNAVAILABLE" => {
+                return Err(error.with_details(committed_capture_bounds(&project)));
+            }
+            Err(error) => return Err(error),
+        };
         if !args.entities.is_empty() && data["highlighted_entities"] != json!(args.entities) {
             return Err(Error::domain(
                 "VIEW_NOT_READY",
@@ -631,6 +727,8 @@ impl Core {
                         revision: args.revision,
                         pose_version: args.pose_version,
                         entities: args.entities,
+                        frame_entities: args.frame_entities,
+                        frame_bounds: args.frame_bounds,
                         camera_preset: args.camera_preset,
                         camera: args.camera,
                         dimensions: args.dimensions,
@@ -646,6 +744,13 @@ impl Core {
                 "Set single=true to supply a standalone camera",
             ));
         }
+        if args.frame_entities && args.entities.is_empty() {
+            return Err(Error::domain(
+                "INVALID_PARAMETER",
+                "Select one or more entities to frame",
+            ));
+        }
+        validate_frame_bounds(args.frame_entities, args.frame_bounds.as_ref())?;
         let views = args
             .views
             .unwrap_or_else(|| vec![Preset::Iso, Preset::Front, Preset::Right, Preset::Top]);
@@ -673,6 +778,8 @@ impl Core {
                         revision: args.revision.clone(),
                         pose_version: args.pose_version,
                         entities: args.entities.clone(),
+                        frame_entities: args.frame_entities,
+                        frame_bounds: args.frame_bounds.clone(),
                         camera_preset: Some(view.clone()),
                         camera: None,
                         dimensions: Some(dimensions),
@@ -723,6 +830,8 @@ impl Core {
                         } else {
                             Vec::new()
                         },
+                        frame_entities: false,
+                        frame_bounds: None,
                         camera: Some(before.metadata.camera.clone()),
                         dimensions: Some(baseline.dimensions),
                         width: Some(before.metadata.width),
@@ -887,6 +996,75 @@ impl Core {
             return Err(Error::domain(
                 "STALE_ENTITY",
                 "Redraw acknowledgment belongs to an obsolete revision",
+            ));
+        }
+        Ok(json!(reply))
+    }
+    /// Switch the canvas to a project model. The file already on screen stays
+    /// there until this runs; redraw_canvas does not open a different file.
+    pub async fn open_model(&self, actor: &str, args: OpenModel) -> Result<Value> {
+        let _memory = self.pin_workspace(&args.workspace_id).await?;
+        self.ensure_actor_active(actor)?;
+        crate::portable::relative(&args.entry)?;
+        let builder = match args
+            .builder
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(builder) => builder.to_string(),
+            None if crate::portable::model_file_format(&args.entry).is_some() => "$file".into(),
+            None => {
+                return Err(Error::domain(
+                    "INVALID_REQUEST",
+                    "Python models need a builder id",
+                ));
+            }
+        };
+        if builder.is_empty()
+            || builder.len() > 128
+            || builder.contains(['/', '\\'])
+            || builder.chars().any(char::is_control)
+        {
+            return Err(Error::domain("INVALID_REQUEST", "Invalid builder id"));
+        }
+        if builder == "$file" && crate::portable::model_file_format(&args.entry).is_none() {
+            return Err(Error::domain(
+                "INVALID_REQUEST",
+                "Only STL and STEP files open with builder $file",
+            ));
+        }
+        if builder != "$file" && !args.entry.to_ascii_lowercase().ends_with(".py") {
+            return Err(Error::domain(
+                "INVALID_REQUEST",
+                "A Python model path has to end in .py",
+            ));
+        }
+        let project = self.get_project(&args.workspace_id).await?;
+        let revision = project["revision"].as_str().unwrap_or("").to_string();
+        let data = self
+            .views
+            .request(
+                &args.workspace_id,
+                &revision,
+                "open_model",
+                json!({"entry": args.entry, "builder": builder}),
+                self.actor_signal(actor),
+            )
+            .await?;
+        let reply: OpenModelReply = serde_json::from_value(data).map_err(|_| {
+            Error::domain(
+                "INVALID_REQUEST",
+                "Viewport returned an invalid open acknowledgment",
+            )
+        })?;
+        if reply.workspace_id != args.workspace_id
+            || reply.entry != args.entry
+            || reply.builder != builder
+        {
+            return Err(Error::domain(
+                "STALE_ENTITY",
+                "Open acknowledgment belongs to another model",
             ));
         }
         Ok(json!(reply))

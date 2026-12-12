@@ -61,7 +61,7 @@ async function setValue(element,value,event='input'){
 
 before(async()=>{
   await mkdir(path.join(repo,'target'),{recursive:true});directory=await mkdtemp(path.join(repo,'target/ui-tests-'));
-  const result=await build({stdin:{contents:`export {App} from './app';export {Workbench} from './workbench';export * from './dock-layout';export {buildErrorInfo} from './build-diagnostics';export {dockEdgeAt} from './dock-drag';export {resetSourceCatalogCache} from './source-catalog';export {meshBytes,trackMesh,noteMeshBytes,reclaimHiddenMeshes,resetMeshResidency,MESH_RESIDENT_BUDGET} from './mesh-residency';`,resolveDir:path.join(repo,'apps/desktop/src'),loader:'tsx'},bundle:true,platform:'node',format:'esm',jsx:'automatic',write:false,loader:{'.css':'empty'},external:['react','react/jsx-runtime','react-dom'],plugins:[{
+  const result=await build({stdin:{contents:`export {App} from './app';export {Workbench} from './workbench';export * from './dock-layout';export {buildErrorInfo} from './build-diagnostics';export {dockEdgeAt} from './dock-drag';export {resetSourceCatalogCache} from './source-catalog';export {replacementModel,modelFileKey} from './replacement-model';export {meshBytes,trackMesh,noteMeshBytes,reclaimHiddenMeshes,resetMeshResidency,MESH_RESIDENT_BUDGET} from './mesh-residency';`,resolveDir:path.join(repo,'apps/desktop/src'),loader:'tsx'},bundle:true,platform:'node',format:'esm',jsx:'automatic',write:false,loader:{'.css':'empty'},external:['react','react/jsx-runtime','react-dom'],plugins:[{
     name:'isolated-native-and-webgl',setup(builder){
       builder.onResolve({filter:/^(@cadpad\/viewer(?:\/stl-preview)?|@tauri-apps\/api\/core)$/},args=>({path:args.path,namespace:'harness'}));
       builder.onLoad({filter:/.*/,namespace:'harness'},args=>({loader:'js',resolveDir:repo,contents:args.path.startsWith('@tauri')?
@@ -1571,6 +1571,47 @@ test('Assistant @ mentions include STL and STEP model files from the source inde
   const options=[...picker.querySelectorAll('.mention-option')].map(option=>option.textContent);
   assert.ok(options.some(option=>option.includes('beam_near')&&option.includes('STL + STEP')),'Indexed STL/STEP models appear in @ mentions');
 });
+test('Assistant @ mentions include individual Python models from multi-model files',async()=>{
+  const original=harness.invoke.bind(harness);
+  const files=[
+    {
+      path:'towers/v3/modular_tower.py',
+      description:'Modular tower parts',
+      builders:[
+        {id:'build_parts',label:'build_parts',available:true,reason:'',line:10,kind:'part'},
+        {id:'cam_shoe',label:'cam_shoe',available:true,reason:'',line:30,kind:'part'},
+        {id:'cartridge_body',label:'cartridge_body',available:true,reason:'',line:60,kind:'part'},
+        {id:'chassis',label:'chassis',available:true,reason:'',line:90,kind:'part'},
+      ],
+      diagnostic:null,
+    },
+  ];
+  harness.invoke=async(command,args)=>{
+    if(command==='project_source_index')return {files};
+    return original(command,args);
+  };
+  await act(async()=>root.unmount());
+  root=createRoot(document.getElementById('root'));
+  await act(async()=>{root.render(React.createElement(App));});await flush(30);
+  const prompt=document.getElementById('model-prompt');
+  await act(async()=>{prompt.focus();});
+  await setValue(prompt,'fit into @cartridge body');
+  const picker=document.querySelector('.mention-picker');
+  assert.ok(picker,'Typing @cartridge body opens the mention picker');
+  const row=picker.querySelector('.mention-option');
+  assert.equal(row?.querySelector('.mention-option-name')?.textContent,'Cartridge body');
+  assert.equal(row?.querySelector('.mention-option-path')?.textContent,'towers/v3/modular_tower.py');
+  await click(row);
+  assert.equal(document.querySelector('.mention-picker'),null,'Picking the Python model closes the picker');
+  const chip=prompt.querySelector('.req-chip');
+  assert.equal(chip?.textContent,'Cartridge body');
+  assert.equal(chip?.dataset.raw,'@towers/v3/modular_tower.py#cartridge_body');
+  harness.calls.length=0;
+  await act(async()=>{document.querySelector('.prompt-form').dispatchEvent(new dom.window.Event('submit',{bubbles:true,cancelable:true}));});await flush();
+  const start=harness.calls.find(([name])=>name==='agent_start')?.[1];
+  assert.equal(start?.prompt,'fit into @towers/v3/modular_tower.py#cartridge_body ');
+  assert.deepEqual(start?.folders,['towers/v3']);
+});
 test('resending an edited chat message keeps its image and geometry references',async()=>{
   const image='iVBORw0KGgo=';
   const references=[{letter:'',instance_id:'rail',entity_id:'face:2',part:'rail',label:'Top'}];
@@ -2008,57 +2049,6 @@ test('sidebar defaults match and legacy default widths migrate without changing 
   assert.deepEqual(JSON.parse(localStorage.getItem('cadpad.panel-sizes.v2')),{model:320,assistant:320,motion:420});
 });
 
-
-test('entry chooser lists relative Python paths, filters and opens the selected file',async()=>{
-  const original=harness.invoke.bind(harness);
-  harness.invoke=async(command,args)=>{
-    if(command==='open_project')return {choose_entry:{request_id:'folder-request',folder:'My design',entries:['main.py','parts/frame.py','parts/lever.py','helpers.py','models/rail.py','models/jaw.py','assembly.py']}};
-    if(command==='open_project_entry'){harness.calls.push([command,args]);return {project:harness.project,job:{id:'opened',state:'succeeded'}};}
-    return original(command,args);
-  };
-  await act(async()=>harness.menu.onmessage('open'));await flush();
-  const dialog=document.querySelector('.project-entry-dialog');
-  assert.equal(dialog.open,true);
-  assert.match(dialog.textContent,/My design/);
-  assert.equal(dialog.querySelector('input[value="main.py"]').checked,true);
-  assert.equal(harness.calls.some(([name])=>name==='open_project_entry'),false);
-  await setValue(dialog.querySelector('[aria-label="Find Python file"]'),'lever');
-  assert.equal(dialog.querySelectorAll('input[type="radio"]').length,1);
-  await click(dialog.querySelector('input[value="parts/lever.py"]'));
-  await click(button('Open project'));
-  assert.deepEqual(harness.calls.findLast(([name])=>name==='open_project_entry')[1],{requestId:'folder-request',entry:'parts/lever.py'});
-  assert.equal(document.querySelector('.project-entry-dialog'),null);
-});
-
-test('cancelling entry selection preserves the current project and discards the pending folder',async()=>{
-  const original=harness.invoke.bind(harness);
-  harness.invoke=async(command,args)=>{
-    if(command==='open_project')return {choose_entry:{request_id:'cancel-request',folder:'Other folder',entries:['one.py','two.py']}};
-    if(command==='open_project_entry'){harness.calls.push([command,args]);return {cancelled:true};}
-    return original(command,args);
-  };
-  await act(async()=>harness.menu.onmessage('open'));await flush();
-  await click(button('Cancel'));
-  assert.deepEqual(harness.calls.findLast(([name])=>name==='open_project_entry')[1],{requestId:'cancel-request',entry:null});
-  assert.equal(document.querySelector('.project-entry-dialog'),null);
-  assert.ok(document.body.textContent.includes('Rail assembly'));
-});
-
-test('configured projects open directly and entry failures stay visible in the chooser',async()=>{
-  const original=harness.invoke.bind(harness);
-  harness.invoke=async(command,args)=>command==='open_project'?{project:harness.project,job:{id:'opened',state:'succeeded'}}:original(command,args);
-  await act(async()=>harness.menu.onmessage('open'));await flush();
-  assert.equal(document.querySelector('.project-entry-dialog'),null);
-  harness.invoke=async(command,args)=>{
-    if(command==='open_project')return {choose_entry:{request_id:'retry-request',folder:'Design',entries:['main.py','other.py']}};
-    if(command==='open_project_entry')throw {message:'The entry file changed. Open the folder again.'};
-    return original(command,args);
-  };
-  await act(async()=>harness.menu.onmessage('open'));await flush();
-  await click(button('Open project'));
-  assert.equal(document.querySelector('.project-entry-dialog').open,true);
-  assert.match([...document.querySelectorAll('.project-entry-dialog [role="alert"]')].map(node=>node.textContent).join(' '),/entry file changed/);
-});
 
 async function mountWorkbench(){
   await act(async()=>root.unmount());
@@ -2569,6 +2559,27 @@ test('clicking inside an inactive portaled canvas focuses its pane and viewport 
   assert.match(document.querySelector('.workbench-header-slot').textContent,/Rail assembly/);
 });
 
+test('viewport capture routes to a model tab that is open but not frontmost',async()=>{
+  const original=harness.invoke.bind(harness),second=fixture();second.workspace_id='workspace-2';second.name='Clamp';second.revision='r2';second.motion={...second.motion,workspace_id:'workspace-2',revision:'r2'};
+  harness.invoke=async(command,args)=>{
+    if(command==='new_scratchpad')return second;
+    if(command==='project'&&args?.workspace==='workspace-2')return structuredClone(second);
+    return original(command,args);
+  };
+  await mountWorkbench();
+  await act(async()=>harness.menu.onmessage('new-model'));await flush(30);
+  assert.equal(canvasTabs().length,2);
+  assert.equal(canvasTabs().find(tab=>tab.getAttribute('aria-selected')==='true').textContent,'Clamp');
+  await click(canvasTabs().find(tab=>tab.textContent==='Rail assembly'));await flush(20);
+  assert.equal(canvasTabs().find(tab=>tab.getAttribute('aria-selected')==='true').textContent,'Rail assembly');
+  await act(async()=>harness.view.onmessage({id:'hidden-tab-view',workspace_id:'workspace-2',revision:'r2',command:'dimensions',arguments:{visible:true,scope:'all'}}));await flush();
+  const reply=harness.calls.findLast(([name,args])=>name==='complete_view'&&args.requestId==='hidden-tab-view')[1].reply;
+  assert.equal(reply.error,undefined,reply.error?.message||'hidden tab should still accept viewport requests');
+  assert.equal(reply.data.workspace_id,'workspace-2');
+  assert.equal(reply.data.revision,'r2');
+  assert.equal(canvasTabs().find(tab=>tab.getAttribute('aria-selected')==='true').textContent,'Rail assembly','routing must not steal the frontmost tab');
+});
+
 test('pane headers omit add and split controls while native canvas splitting stays available',async()=>{
   await mountWorkbench();
   assert.equal(document.querySelector('.dock-open-menu'),null);
@@ -2596,30 +2607,8 @@ test('moving a model tab collapses its old group and retains the actual canvas i
   assert.equal(canvasTabs().length,1);
 });
 
-test('entry setup creates an adapter for an export script without altering the selected source',async()=>{
-  const original=harness.invoke.bind(harness);
-  harness.invoke=async(command,args)=>{
-    if(command==='open_project')return {choose_entry:{request_id:'adapter-request',folder:'Fender',entries:['front_fender.py']}};
-    if(command==='project_entry_plan')return {direct:false,has_main:true,recommended:'build',source_hash:'a'.repeat(64),options:[{id:'build',label:'build()',available:true,source:'# Generated adapter\ndef build(context): pass\n'},{id:'needs_size',label:'needs_size(size)',available:false,reason:'Requires arguments: size',source:null}]};
-    if(command==='open_project_entry'){harness.calls.push([command,args]);return {project:harness.project,job:{id:'adapter-build',state:'succeeded'}};}
-    return original(command,args);
-  };
-  await act(async()=>harness.menu.onmessage('open'));await flush();
-  assert.ok(button('Create entry point'));
-  assert.equal(document.querySelector('[aria-label="Geometry builder"]').value,'build');
-  assert.match(document.querySelector('.entry-adapter').textContent,/existing source files stay unchanged/);
-  assert.ok(!document.querySelector('.entry-adapter pre'),'Generated Python is not displayed');
-  assert.equal(harness.calls.some(([name])=>name==='open_project_entry'),false);
-  await click(button('Create entry point'));
-  assert.deepEqual(harness.calls.findLast(([name])=>name==='open_project_entry')[1],{requestId:'adapter-request',entry:'front_fender.py',adapter:'build'});
-});
-
-test('build failures are attached to the affected canvas with concise diagnostics and entry setup',async()=>{
-  const original=harness.invoke.bind(harness);harness.project.external_tracking=true;
-  harness.invoke=async(command,args)=>{
-    if(command==='configure_project_entry'){harness.calls.push([command,args]);return {choose_entry:{request_id:'repair-entry',folder:'Fender',entries:['front_fender.py'],current_entry:'front_fender.py'}};}
-    return original(command,args);
-  };
+test('build failures are attached to the affected canvas with concise diagnostics',async()=>{
+  harness.project.external_tracking=true;
   await mountWorkbench();
   const diagnostics={code:'BUILD_FAILED',message:"Operation not permitted: '/app/runs/source/out'",details:{traceback:'Traceback:\n  File "/app/runs/source/front_fender.py", line 343, in <module>\n    main()\n  File "/app/runs/source/front_fender.py", line 307, in main\n    OUT.mkdir()\nPermissionError: Operation not permitted',logs:''}};
   await act(async()=>harness.activity.onmessage({workspace_id:'workspace-1',kind:'job_failed',job:{id:'failed-export',state:'failed',actor:'local-user',diagnostics}}));await flush();
@@ -2627,12 +2616,8 @@ test('build failures are attached to the affected canvas with concise diagnostic
   assert.ok(drawer);assert.equal(drawer.open,true);
   assert.match(drawer.querySelector('summary').textContent,/front_fender.py:307/);
   assert.match(drawer.querySelector('[role="alert"]').textContent,/tried to write files/);
-  assert.equal(document.querySelector('.workspace-notices .build-diagnostics'),null);
-  assert.equal(document.querySelector('.error-banner'),null);
   assert.equal(drawer.querySelector('.build-error-technical').open,false);
-  await click(button('Set up entry point…'));await flush();
-  assert.equal(harness.calls.findLast(([name])=>name==='configure_project_entry')[1].workspace,'workspace-1');
-  assert.equal(document.querySelector('input[name="entry-point"]').value,'front_fender.py');
+  assert.equal(button('Set up entry point…'),undefined);
 });
 
 test('restoring a model with a failed latest build retains its model-scoped diagnostics',async()=>{
@@ -3722,6 +3707,149 @@ test('Explorer accepts a model click during a disk reload and opens against the 
   await act(async()=>finishReload());await flush(30);
   assert.equal(openArgs.revision,'r2');
   assert.equal(canvasTabs().find(tab=>tab.getAttribute('aria-selected')==='true')?.textContent,'bracket.stl');
+});
+
+test('replacementModel opens one new mesh and the file beside a rename',()=>{
+  const {replacementModel,modelFileKey}=docking;
+  const file=(path)=>modelFileKey(path,'$file');
+  const before=new Set([file('knob_before_round.stl')]);
+  const rounded=file('knob.stl');
+  assert.equal(replacementModel(before,new Set([...before,rounded]),file('knob_before_round.stl'),file('knob_before_round.stl'),false),rounded);
+  assert.equal(replacementModel(before,new Set([...before,rounded]),file('knob_before_round.stl'),file('knob_before_round.stl'),true),null,'an edited open file stays on screen');
+  const flat=file('knob_flat.stl');
+  const round=file('knob_round.stl');
+  assert.equal(replacementModel(new Set([file('knob.stl')]),new Set([flat,round]),flat,file('knob.stl'),false),round,'a followed rename yields the other new file');
+  assert.equal(replacementModel(new Set([file('knob.stl')]),new Set([flat]),flat,file('knob.stl'),false),null,'a rename alone stays on the followed tab');
+  assert.equal(replacementModel(before,new Set([...before,rounded,file('other.stl')]),file('knob_before_round.stl'),file('knob_before_round.stl'),false),null);
+});
+
+test('an open model tab follows a moved file without reopening it',async()=>{
+  const original=harness.invoke.bind(harness);
+  const watches=[];
+  let moved=false,opened=0;
+  const view=()=>{
+    const project=fixture();
+    project.workspace_id='view-bracket';
+    project.model_parent='workspace-1';
+    project.model_source_dirty=false;
+    project.external_tracking=true;
+    project.saved_revision=project.revision;
+    project.model_entry={entry:moved?'parts/renamed.stl':'bracket.stl',builder:'$file'};
+    return project;
+  };
+  harness.invoke=async(command,args)=>{
+    if(command==='connect_project_files'){watches.push({workspace:args.workspace,channel:args.channel});return;}
+    if(command==='project_source_index')return {files:[{path:'bracket.stl',builders:[{id:'$file',label:'bracket.stl',kind:'model_file',available:true,line:1}]}]};
+    if(command==='open_project_model'){
+      opened++;
+      const project=view();
+      return {project:structuredClone(project),job:{id:'build-stl',state:'succeeded',diagnostics:{}}};
+    }
+    if(command==='project'&&args.workspace==='view-bracket')return structuredClone(view());
+    if(command==='check_external'&&args.workspace==='view-bracket'){
+      const project=view();
+      return {revision:project.revision,changed:false,fingerprint:'same',changes:{},model_entry:project.model_entry};
+    }
+    return original(command,args);
+  };
+  await mountWorkbench();await flush(20);
+  await click(document.querySelector('#panel-model .library-part-link'));
+  await flush(40);
+  assert.equal(canvasTabs().find(tab=>tab.getAttribute('aria-selected')==='true')?.textContent,'bracket.stl');
+  assert.equal(opened,1);
+  const viewWatch=watches.find(watch=>watch.workspace==='view-bracket');
+  assert.ok(viewWatch,'the open model watches its own folder');
+  moved=true;
+  await act(async()=>viewWatch.channel.onmessage({kind:'changed'}));
+  await flush(40);
+  assert.equal(canvasTabs().find(tab=>tab.getAttribute('aria-selected')==='true')?.textContent,'renamed.stl');
+  assert.equal(opened,1,'the moved file stays on the same tab');
+  assert.equal(document.querySelector('.app-alert'),null);
+  harness.invoke=original;
+});
+
+test('a mesh created while the assistant is working opens on the canvas',async()=>{
+  const original=harness.invoke.bind(harness);
+  const watches=[];
+  const mesh=(path)=>({path,builders:[{id:'$file',label:path.split('/').pop(),kind:'model_file',available:true,line:1}]});
+  let files=[mesh('knob_before_round.stl')];
+  // A chat refresh during turn_started must keep the running turn. A null turn
+  // clears the assistant and drops the folder watch before the new file appears.
+  let live=null;
+  const views=new Map();
+  const opened=[];
+  harness.invoke=async(command,args)=>{
+    if(command==='connect_project_files'){watches.push({workspace:args.workspace,channel:args.channel});return;}
+    if(command==='agent_conversation')return {messages:[],turn:live};
+    if(command==='project_source_index')return {files:files.map(file=>({...file,builders:file.builders.map(builder=>({...builder}))})),fingerprint:files.map(file=>file.path).join()};
+    if(command==='open_project_model'){
+      opened.push(args.entry);
+      const project=fixture();
+      project.workspace_id=`view-${args.entry.replace(/[^\w]+/g,'-')}`;
+      project.model_parent='workspace-1';
+      project.external_tracking=true;
+      project.saved_revision=project.revision;
+      project.model_entry={entry:args.entry,builder:args.builder};
+      project.model.parts=[];
+      views.set(project.workspace_id,structuredClone(project));
+      return {project:structuredClone(project),job:{id:'open-mesh',state:'succeeded',diagnostics:{}}};
+    }
+    if(command==='project'&&views.has(args.workspace))return structuredClone(views.get(args.workspace));
+    if(command==='check_external'){
+      const project=views.get(args.workspace);
+      return {revision:project?.revision??'r1',changed:false,fingerprint:'same',changes:{},model_entry:project?.model_entry??null};
+    }
+    return original(command,args);
+  };
+  await mountWorkbench();await flush(20);
+  const agent=harness.agent;
+  await click(document.querySelector('#panel-model .library-part-link'));
+  await flush(40);
+  assert.equal(canvasTabs().find(tab=>tab.getAttribute('aria-selected')==='true')?.textContent,'knob_before_round.stl');
+  const turn=agentTurn('round-thread','workspace-1');
+  live=turn;
+  await act(async()=>agent.onmessage({kind:'turn_started',workspace_id:'workspace-1',turn_id:turn.id,turn}));
+  await flush(30);
+  files=[...files,mesh('knob.stl')];
+  const watch=watches.find(item=>item.workspace==='workspace-1');
+  assert.ok(watch,'the project folder is watched during the turn');
+  await act(async()=>watch.channel.onmessage({kind:'changed'}));
+  await flush(40);
+  assert.deepEqual(opened,['knob_before_round.stl','knob.stl']);
+  assert.equal(canvasTabs().find(tab=>tab.getAttribute('aria-selected')==='true')?.textContent,'knob.stl');
+  harness.invoke=original;
+});
+
+test('open_model switches the canvas to the file the assistant names',async()=>{
+  const original=harness.invoke.bind(harness);
+  const views=new Map();
+  const files=[{path:'knob_before_round.stl',builders:[{id:'$file',label:'knob_before_round.stl',kind:'model_file',available:true,line:1}]}];
+  harness.invoke=async(command,args)=>{
+    if(command==='project_source_index')return {files};
+    if(command==='open_project_model'){
+      const project=fixture();
+      project.workspace_id=`view-${args.entry.replace(/[^\w]+/g,'-')}`;
+      project.model_parent='workspace-1';
+      project.saved_revision=project.revision;
+      project.model_entry={entry:args.entry,builder:args.builder};
+      project.model.parts=[];
+      views.set(project.workspace_id,structuredClone(project));
+      return {project:structuredClone(project),job:{id:'open-mesh',state:'succeeded',diagnostics:{}}};
+    }
+    if(command==='project'&&views.has(args.workspace))return structuredClone(views.get(args.workspace));
+    if(command==='check_external')return {revision:'r1',changed:false,fingerprint:'same',changes:{},model_entry:views.get(args.workspace)?.model_entry??null};
+    return original(command,args);
+  };
+  await mountWorkbench();await flush(20);
+  await click(document.querySelector('#panel-model .library-part-link'));
+  await flush(40);
+  assert.equal(canvasTabs().find(tab=>tab.getAttribute('aria-selected')==='true')?.textContent,'knob_before_round.stl');
+  await act(async()=>harness.view.onmessage({id:'open-knob',workspace_id:'workspace-1',revision:'r1',command:'open_model',arguments:{entry:'knob.stl',builder:'$file'}}));
+  await flush(40);
+  assert.equal(canvasTabs().find(tab=>tab.getAttribute('aria-selected')==='true')?.textContent,'knob.stl');
+  const reply=harness.calls.find(([name,sent])=>name==='complete_view'&&sent.requestId==='open-knob')[1].reply;
+  assert.deepEqual(reply.data,{workspace_id:'workspace-1',entry:'knob.stl',builder:'$file'});
+  harness.invoke=original;
 });
 
 test('a running assistant leaves Explorer selection and the rest of the shell usable',async()=>{

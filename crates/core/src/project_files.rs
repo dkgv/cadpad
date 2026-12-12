@@ -30,6 +30,14 @@ pub(crate) struct CreateDirectory {
     path: String,
 }
 
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CreateModel {
+    workspace_id: String,
+    /// Path of the new Python model, relative to the project folder.
+    path: String,
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExportStl {
@@ -148,8 +156,31 @@ impl Core {
             .await?
             .unwrap();
         // Generate and retain every artifact before publishing any file.
+        // Only the revision that is current can be the one the user built.
+        // A producer is a project Python show(), never a generated STL view.
+        let producers = {
+            let workspaces = self.workspace(&workspace_id).await?;
+            let stored = &workspaces[&workspace_id].stored;
+            if stored.current == revision {
+                let parts = stored.current_revision().model["parts"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                outputs
+                    .iter()
+                    .map(|output| {
+                        crate::mesh_source::producer_for_export(
+                            &parts,
+                            output.instance_id.as_deref(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                vec![None; outputs.len()]
+            }
+        };
         let mut exports = Vec::with_capacity(outputs.len());
-        for output in outputs {
+        for (output, producer) in outputs.into_iter().zip(producers) {
             let reply: ExportReply = serde_json::from_value(self.query_as_actor(
                 actor,
                 &workspace_id,
@@ -160,7 +191,7 @@ impl Core {
             let frozen = self
                 .freeze_export(&workspace_id, &revision, &reply.handle)
                 .await?;
-            exports.push((output, frozen, reply.sha256));
+            exports.push((output, frozen, reply.sha256, producer));
         }
         self.edit_project_folder(&workspace_id, actor, move |root| {
             if root != directory {
@@ -171,12 +202,17 @@ impl Core {
             }
             let files = exports
                 .into_iter()
-                .map(|(output, mut frozen, sha256)| {
+                .map(|(output, mut frozen, sha256, producer)| {
                     let result = match native::save_stl(root, &output.path, &mut frozen) {
-                        Ok(()) => StlFileResult::Saved {
-                            bytes: frozen.bytes(),
-                            sha256,
-                        },
+                        Ok(()) => {
+                            if let Some(producer) = &producer {
+                                let _ = crate::mesh_source::record(root, &output.path, producer);
+                            }
+                            StlFileResult::Saved {
+                                bytes: frozen.bytes(),
+                                sha256,
+                            }
+                        }
                         Err(error) => StlFileResult::Failed {
                             code: error.code().to_owned(),
                             message: error.to_string(),
@@ -205,11 +241,144 @@ impl Core {
         }
 
         let workspace = args.workspace_id.clone();
-        self.edit_project_folder(&workspace, actor, move |root| {
-            native::move_file(root, &args.source, &args.destination)?;
-            Ok(args)
-        })
-        .await
+        let moved = self
+            .edit_project_folder(&workspace, actor, move |root| {
+                native::move_file(root, &args.source, &args.destination)?;
+                Ok(args)
+            })
+            .await?;
+        // The file is already at its new path. A model tab that has it open
+        // follows that path in memory so the next disk scan is not a deletion.
+        let directory = self.saved_project_directory(&moved.workspace_id).await?;
+        self.follow_moved_file(&directory, &moved.source, &moved.destination)
+            .await?;
+        Ok(moved)
+    }
+
+    /// Retarget open model views of this folder. The parent project's committed
+    /// revision and on-disk project metadata stay as they were.
+    async fn follow_moved_file(
+        &self,
+        directory: &Path,
+        source: &str,
+        destination: &str,
+    ) -> Result<()> {
+        let disk = {
+            let directory = directory.to_path_buf();
+            tokio::task::spawn_blocking(move || portable::read_project_metadata(&directory))
+                .await
+                .ok()
+                .and_then(Result::ok)
+        };
+        for id in self.list_workspaces().await {
+            let _pin = match self.pin_workspace(&id).await {
+                Ok(pin) => pin,
+                Err(_) => continue,
+            };
+            let selected = {
+                let all = match self.workspace_metadata(&id).await {
+                    Ok(all) => all,
+                    Err(_) => continue,
+                };
+                let stored = &all[&id].stored;
+                stored.model_parent.is_some()
+                    && stored
+                        .project
+                        .as_ref()
+                        .is_some_and(|binding| binding.directory == directory)
+            };
+            if !selected {
+                continue;
+            }
+            let mut all = self.workspace(&id).await?;
+            let mut next = all
+                .get(&id)
+                .ok_or_else(|| Error::domain("APP_UNAVAILABLE", "Unknown workspace"))?
+                .stored
+                .clone();
+            let mut retargeted = false;
+            let mut revisions = Vec::new();
+            for rev_id in next.revisions.keys().cloned().collect::<Vec<_>>() {
+                let Ok(loaded) = next.revisions.load(&rev_id).await else {
+                    continue;
+                };
+                let mut revision = (*loaded).clone();
+                let did = crate::project_entry::retarget_moved_entry(
+                    &mut revision.inputs,
+                    source,
+                    destination,
+                )?;
+                retargeted |= did;
+                revisions.push((rev_id, revision, did));
+            }
+            let mut drafts = Vec::new();
+            for draft_id in next.drafts.keys().cloned().collect::<Vec<_>>() {
+                let Ok(loaded) = next.drafts.load(&draft_id).await else {
+                    continue;
+                };
+                let mut draft = (*loaded).clone();
+                let did = crate::project_entry::retarget_moved_entry(
+                    &mut draft.inputs,
+                    source,
+                    destination,
+                )?;
+                retargeted |= did;
+                drafts.push((draft_id, draft, did));
+            }
+            if !retargeted {
+                continue;
+            }
+            for (rev_id, mut revision, did) in revisions {
+                if !did
+                    && !crate::project_entry::relocate_moved_path(
+                        &mut revision.inputs,
+                        source,
+                        destination,
+                    )
+                {
+                    continue;
+                }
+                next.revisions.insert(rev_id, revision);
+            }
+            for (draft_id, mut draft, did) in drafts {
+                if !did
+                    && !crate::project_entry::relocate_moved_path(
+                        &mut draft.inputs,
+                        source,
+                        destination,
+                    )
+                {
+                    continue;
+                }
+                // The adapter text changed with the path. Leave its recorded
+                // hash stale so a later build treats that generated file as edited.
+                if let Some(hash) = draft.source_hashes.remove(source) {
+                    draft
+                        .source_hashes
+                        .entry(destination.to_owned())
+                        .or_insert(hash);
+                }
+                next.drafts.insert(draft_id, draft);
+            }
+            let matches_disk = disk.as_ref().is_some_and(|loaded| {
+                next.revisions
+                    .resident(&next.current)
+                    .is_some_and(|current| {
+                        crate::project_entry::sources_match_disk(&current.inputs, &loaded.inputs)
+                    })
+            });
+            if matches_disk {
+                let fingerprint = disk.as_ref().unwrap().fingerprint.clone();
+                if let Some(binding) = next.project.as_mut() {
+                    binding.fingerprint = fingerprint;
+                }
+            }
+            self.persist(&next).await?;
+            all.get_mut(&id)
+                .ok_or_else(|| Error::domain("APP_UNAVAILABLE", "Unknown workspace"))?
+                .stored = next;
+        }
+        Ok(())
     }
 
     pub(crate) async fn create_project_directory(
@@ -224,6 +393,43 @@ impl Core {
         let workspace = args.workspace_id.clone();
         self.edit_project_folder(&workspace, actor, move |root| {
             native::create_directory(root, &args.path)?;
+            Ok(args)
+        })
+        .await
+    }
+
+    /// User-facing create from the Explorer. Uses the same scoped mkdir as the
+    /// agent `create_directory` tool.
+    pub async fn create_directory(&self, workspace_id: String, path: String) -> Result<String> {
+        let created = self
+            .create_project_directory(CreateDirectory { workspace_id, path }, "local-user")
+            .await?;
+        Ok(created.path)
+    }
+
+    /// Create an empty starter model file in a saved project for Explorer → New Model.
+    pub async fn create_model(&self, workspace_id: String, path: String) -> Result<String> {
+        let created = self
+            .create_project_model(CreateModel { workspace_id, path }, "local-user")
+            .await?;
+        Ok(created.path)
+    }
+
+    pub(crate) async fn create_project_model(
+        &self,
+        args: CreateModel,
+        actor: &str,
+    ) -> Result<CreateModel> {
+        validate_project_path(&args.path)?;
+        if !args.path.ends_with(".py") {
+            return Err(Error::domain(
+                "INVALID_REQUEST",
+                "New models must be Python files ending in .py",
+            ));
+        }
+        let workspace = args.workspace_id.clone();
+        self.edit_project_folder(&workspace, actor, move |root| {
+            native::create_file(root, &args.path, portable::STARTER_SOURCE.as_bytes())?;
             Ok(args)
         })
         .await
@@ -288,7 +494,7 @@ mod native {
     use std::{
         ffi::{CStr, CString},
         fs::{File, OpenOptions},
-        io,
+        io::{self, Write},
         mem::MaybeUninit,
         os::{
             fd::{AsRawFd, FromRawFd},
@@ -405,6 +611,36 @@ mod native {
         Ok(())
     }
 
+    pub(super) fn create_file(root: &Path, path: &str, bytes: &[u8]) -> Result<()> {
+        let root = open_root(root)?;
+        let destination = path_string(path)?;
+        let temporary = path_string(&format!(".cadpad-new-{}", crate::id()))?;
+        // SAFETY: the root descriptor and C string stay live during openat.
+        let fd = unsafe {
+            libc::openat(
+                root.as_raw_fd(),
+                temporary.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+                0o666 as libc::c_int,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        // SAFETY: openat returned a new descriptor owned by this file.
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        let result = (|| -> Result<()> {
+            file.write_all(bytes)?;
+            rename_exclusive(&root, &temporary, &destination)
+                .map_err(|error| path_error(error, "Parent directory must already exist"))
+        })();
+        if result.is_err() {
+            // SAFETY: the descriptor and C string stay live during unlinkat.
+            unsafe { libc::unlinkat(root.as_raw_fd(), temporary.as_ptr(), 0) };
+        }
+        result
+    }
+
     fn rename_exclusive(root: &File, source: &CStr, destination: &CStr) -> io::Result<()> {
         // Both complete paths are resolved from the root during the operation.
         let fd = root.as_raw_fd();
@@ -446,6 +682,10 @@ mod native {
     }
 
     pub(super) fn create_directory(_root: &Path, _path: &str) -> Result<()> {
+        Err(unsupported())
+    }
+
+    pub(super) fn create_file(_root: &Path, _path: &str, _bytes: &[u8]) -> Result<()> {
         Err(unsupported())
     }
 

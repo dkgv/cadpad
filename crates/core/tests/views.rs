@@ -126,6 +126,35 @@ async fn multi_view_baselines_reuse_cameras_and_enforce_scope_and_retention() {
             "INVALID_PARAMETER"
         );
     }
+    assert_eq!(
+        core.dispatch(
+            &actor,
+            "capture_views",
+            json!({"workspace_id":ws,"revision":rev,"frame_entities":true})
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        "INVALID_PARAMETER"
+    );
+    for frame in [
+        json!({"frame_bounds":{"instance_id":"model","min":[1,0,0],"max":[0,1,1]}}),
+        json!({"frame_bounds":{"instance_id":"model","min":[0,0,0],"max":[1,1,1]},
+               "frame_entities":true,
+               "entities":[{"revision":rev,"instance_id":"model","entity_id":"part:0"}]}),
+    ] {
+        let mut args = json!({"workspace_id":ws,"revision":rev});
+        for (key, value) in frame.as_object().unwrap() {
+            args[key] = value.clone();
+        }
+        assert_eq!(
+            core.dispatch(&actor, "capture_views", args)
+                .await
+                .unwrap_err()
+                .code(),
+            "INVALID_PARAMETER"
+        );
+    }
     for (field, value, code) in [
         ("revision", json!("old"), "STALE_ENTITY"),
         ("pose_version", json!(1), "POSE_CONFLICT"),

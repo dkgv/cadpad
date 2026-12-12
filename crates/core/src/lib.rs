@@ -132,7 +132,7 @@ impl Default for Inputs {
         Self {
             files: BTreeMap::from([(
                 "model.py".into(),
-                "# Describe a part to get started.\n".into(),
+                portable::STARTER_SOURCE.into(),
             )])
             .into(),
             parameters: json!({}),
@@ -1115,7 +1115,7 @@ impl Core {
                     workspace_id,
                     &draft.base_revision,
                     &revision_id,
-                    json!({"source_root":source_root,"entry_point":draft.inputs.entry_point,"parameters":draft.inputs.parameters,"annotations":draft.inputs.annotations,"collision":draft.inputs.mechanism.get("collision"),"expected_dependencies":draft.inputs.dependencies,"allow_empty":draft.inputs.files.get(&draft.inputs.entry_point).is_some_and(|source| source.trim()=="# Describe a part to get started.") && draft.inputs.parameters==json!({}),"input_digest":portable::fingerprint(&draft.inputs)?}),
+                    json!({"source_root":source_root,"entry_point":draft.inputs.entry_point,"parameters":draft.inputs.parameters,"annotations":draft.inputs.annotations,"collision":draft.inputs.mechanism.get("collision"),"expected_dependencies":draft.inputs.dependencies,"allow_empty":draft.inputs.files.get(&draft.inputs.entry_point).is_some_and(|source| portable::is_starter_source(source)) && draft.inputs.parameters==json!({}),"input_digest":portable::fingerprint(&draft.inputs)?}),
                     cancel.clone(),
                 )
                 .await;

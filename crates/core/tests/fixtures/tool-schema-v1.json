@@ -3419,7 +3419,7 @@
       }
     },
     {
-      "description": "Capture PNGs from the connected viewport at the explicit workspace, revision and pose. By default capture one to four preset views (default iso/front/right/top, 640×480) and save a temporary baseline. Returns labeled images, camera/pose context and capture_id for compare_views; only the last eight sets are retained across the app. Set single=true for a standalone PNG with numeric context and no baseline. In single mode omit views, optionally pass camera or camera_preset, or use the current camera; default size is 1024×768. Both modes accept width, height, dimension visibility and optional entities from search_source or get_selection to highlight in the PNG. Highlights are revision-scoped; comparisons across revisions retain them only in the baseline image. Images are not authoritative measurements.",
+      "description": "Capture PNGs from the connected viewport at the explicit workspace, revision and pose. By default capture one to four preset views (default iso/front/right/top, 640×480) and save a temporary baseline. Returns labeled images, camera/pose context and capture_id for compare_views; only the last eight sets are retained across the app. Set single=true for a standalone PNG with numeric context and no baseline. In single mode omit views, optionally pass camera or camera_preset, or use the current camera; default size is 1024×768. Both modes accept width, height, dimension visibility and optional entities from search_source or get_selection to highlight in the PNG. Set frame_entities=true with entities to frame the selected geometry, or pass frame_bounds (instance_id plus part-local min/max, such as a mesh edit's change bounds) to frame a region whose face ids changed; compare_views reuses those baseline cameras. Highlights are revision-scoped; comparisons across revisions retain them only in the baseline image. Images are not authoritative measurements. If the viewport cannot draw the revision, the error includes the committed part bounds; a selected mesh face is measured by replace_model's section_check.",
       "input_schema": {
         "$defs": {
           "Camera": {
@@ -3489,6 +3489,39 @@
             ],
             "type": "object"
           },
+          "FrameBounds": {
+            "additionalProperties": false,
+            "description": "A part-local box to frame, such as the `change` bounds a mesh edit returns.",
+            "properties": {
+              "instance_id": {
+                "type": "string"
+              },
+              "max": {
+                "items": {
+                  "format": "double",
+                  "type": "number"
+                },
+                "maxItems": 3,
+                "minItems": 3,
+                "type": "array"
+              },
+              "min": {
+                "items": {
+                  "format": "double",
+                  "type": "number"
+                },
+                "maxItems": 3,
+                "minItems": 3,
+                "type": "array"
+              }
+            },
+            "required": [
+              "instance_id",
+              "min",
+              "max"
+            ],
+            "type": "object"
+          },
           "Preset": {
             "enum": [
               "iso",
@@ -3541,6 +3574,22 @@
             },
             "maxItems": 64,
             "type": "array"
+          },
+          "frame_bounds": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/FrameBounds"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Frame the views around a part-local box, such as a mesh edit's change\nbounds. compare_views reuses these cameras."
+          },
+          "frame_entities": {
+            "default": false,
+            "description": "Frame all baseline views around the selected entities. compare_views reuses these cameras.",
+            "type": "boolean"
           },
           "height": {
             "format": "uint32",
@@ -6030,7 +6079,7 @@
       }
     },
     {
-      "description": "Re-present the connected viewport for the current workspace revision and ask the app to re-check the saved project folder for externally edited files. Edits to project Python sources or managed STL assets are detected and reloaded through the normal external-change path, so the canvas updates once the resulting build commits; conflicting files are reported for review rather than overwritten. The acknowledgement only confirms the scene was re-presented, not that a reload finished: poll get_project for a new revision and use capture_views to verify the visible result. Use update_source and build for model edits made through Cadpad tools; this tool never changes the design revision itself.",
+      "description": "Re-present the connected viewport for the current workspace revision and ask the app to re-check the saved project folder for externally edited files. Edits to project Python sources or managed STL assets are detected and reloaded through the normal external-change path, so the canvas updates once the resulting build commits; conflicting files are reported for review rather than overwritten. The acknowledgement only confirms the scene was re-presented, not that a reload finished: poll get_project for a new revision and use capture_views to verify the visible result. Use update_source and build for model edits made through Cadpad tools; this tool never changes the design revision itself. It refreshes the file already on screen and does not open a different file.",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -6086,6 +6135,89 @@
         "anyOf": [
           {
             "$ref": "#/$defs/RedrawReply"
+          },
+          {
+            "$ref": "#/$defs/ToolFailure"
+          }
+        ],
+        "description": "MCP keeps isError outside structuredContent; both structured variants must\nsatisfy outputSchema. Native dispatch still returns Result, without wrapping.",
+        "title": "StructuredResult",
+        "type": "object"
+      }
+    },
+    {
+      "description": "Open a project model in the canvas. Pass the project-relative entry path. STL and STEP files default to builder $file. Python models need the builder id from the source catalog. Call this when the file the user should see is not the one already on screen: you created a new model file, or you renamed the open file and wrote a replacement. The canvas otherwise stays on the previous file. A chat link or a path in backticks does not switch the canvas.",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "builder": {
+            "description": "Builder id. Omit for an STL or STEP file (`$file`). Python models need the catalog id.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "entry": {
+            "description": "Project-relative path, such as `parts/knob.stl` or `parts/knob.py`.",
+            "type": "string"
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "entry"
+        ],
+        "title": "OpenModel",
+        "type": "object"
+      },
+      "name": "open_model",
+      "output_schema": {
+        "$defs": {
+          "OpenModelReply": {
+            "additionalProperties": false,
+            "properties": {
+              "builder": {
+                "type": "string"
+              },
+              "entry": {
+                "type": "string"
+              },
+              "workspace_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "workspace_id",
+              "entry",
+              "builder"
+            ],
+            "type": "object"
+          },
+          "ToolFailure": {
+            "description": "Machine-readable execution failure. Non-domain errors omit details.",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "details": true,
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/OpenModelReply"
           },
           {
             "$ref": "#/$defs/ToolFailure"
@@ -7338,11 +7470,25 @@
       }
     },
     {
-      "description": "Stage full file replacements in a candidate draft. Does not execute or alter the committed scene. Relative Python paths only; no implicit deletion.",
+      "description": "Stage full file replacements in a candidate draft. Does not execute or alter the committed scene. Relative Python paths only; no implicit deletion. For Python models, optionally pass builder_entry and an available builder id to select the target builder on this draft before calling build; source edits and builder selection remain scoped to the same base revision.",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
+          "builder": {
+            "description": "Available builder id from the project source catalog (or `$group`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "builder_entry": {
+            "description": "Select the Python entry file whose builder should be used by the next build.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "changes": {
             "additionalProperties": {
               "type": "string"
@@ -7463,7 +7609,7 @@
       }
     },
     {
-      "description": "Move or rename one regular file on disk within an explicit saved project (macOS). Use project-relative source and destination paths. The destination directory must exist. Absolute paths, traversal, links, Cadpad metadata and overwrites are refused. The move takes effect immediately on disk; imports, file references and the committed revision are unchanged.",
+      "description": "Move or rename one regular file on disk within an explicit saved project (macOS). Use project-relative source and destination paths. The destination directory must exist. Absolute paths, traversal, links, Cadpad metadata and overwrites are refused. The move takes effect immediately on disk. An open model tab follows the file to its new path, so the canvas keeps showing that file. Call open_model on a replacement you create afterwards. Imports, other file references, and the committed project revision stay unchanged.",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,

@@ -278,7 +278,7 @@ impl Core {
                 return Err(error);
             }
         };
-        let built=worker.request(revision,"build",json!({"source_root":source,"entry_point":inputs.entry_point,"parameters":inputs.parameters,"annotations":inputs.annotations,"collision":inputs.mechanism.get("collision"),"expected_dependencies":inputs.dependencies,"allow_empty":inputs.files.get(&inputs.entry_point).is_some_and(|source| source.trim()=="# Describe a part to get started.")&&inputs.parameters==json!({}),"generate_mesh":false,"input_digest":input_digest,"geometry_cache":offered}),cancel).await;
+        let built=worker.request(revision,"build",json!({"source_root":source,"entry_point":inputs.entry_point,"parameters":inputs.parameters,"annotations":inputs.annotations,"collision":inputs.mechanism.get("collision"),"expected_dependencies":inputs.dependencies,"allow_empty":inputs.files.get(&inputs.entry_point).is_some_and(|source| crate::portable::is_starter_source(source))&&inputs.parameters==json!({}),"generate_mesh":false,"input_digest":input_digest,"geometry_cache":offered}),cancel).await;
         let share_worker = match built.and_then(|result| {
             let model = &result["data"];
             if is_mesh {

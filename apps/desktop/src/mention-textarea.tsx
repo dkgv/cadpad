@@ -6,8 +6,9 @@ import {Icon} from './ui';
 import {MentionList,clampIndex,filterMentions,matchesMention,mentionPopupPosition,orderMentions,useMentionSelection,type MentionChoice} from './mention-list';
 import {PART_FORMAT_ORDER,parsePartFile,partFileKey,partFileRank} from './part-files';
 import {StlThumbnail} from './stl-thumbnail';
-import {useChipPreview} from './chip-preview';
+import {chipFilePath,useChipPreview} from './chip-preview';
 import {matchSlashCommands,slashQuery,type SlashCommand} from './slash-commands';
+import {MENTION_DRAG_TYPE,readMentionDrag} from './mention-drag';
 
 const byName=new Intl.Collator(undefined,{sensitivity:'base'}).compare;
 
@@ -37,7 +38,8 @@ export function projectFolders(files:string[]=[]):string[]{
   return [...folders].sort(byName);
 }
 
-export type MentionItem={kind:'folder'|'file';path:string;label?:string;detail?:string;paths?:string[];thumbnail?:string};
+export type MentionItem={kind:'folder'|'file'|'model';path:string;label?:string;note?:string;detail?:string;paths?:string[];thumbnail?:string};
+export type ProjectModelEntry={entry:string;builder:string;label:string};
 
 function chipThumbnail(item:MentionItem):string|undefined{
   if(item.thumbnail)return item.thumbnail;
@@ -45,18 +47,36 @@ function chipThumbnail(item:MentionItem):string|undefined{
   return (item.paths??[item.path]).find(path=>parsePartFile(path)?.extension==='stl');
 }
 
-/** Shorthand chip label for an embedded file or folder (basename, with full path in tooltip). */
+/** Shorthand chip label for an embedded file, model, or folder (basename, with full path in tooltip). */
 export function mentionShortLabel(item:MentionItem):string{
+  if(item.kind==='model'&&item.label)return item.label;
   const source=item.label??item.path;
   return source.split('/').at(-1)||source;
 }
 
-/** Picker row: the file or folder name, with its directory on the line below. */
+/** Picker row: the model, file, or folder name, with its source file or directory on the line below. */
 function mentionLines(item:MentionItem){
+  if(item.note!==undefined)return {label:item.label??item.path,note:item.note||undefined};
   const full=item.label??item.path;
   const slash=full.lastIndexOf('/');
   if(slash<0)return {label:full};
   return {label:full.slice(slash+1),note:full.slice(0,slash)};
+}
+
+/** Python-based model entries (`entry#builder`) for the mention list. Standalone model files stay in `projectFileMentions`. */
+export function projectModelMentions(models:ProjectModelEntry[]=[]):MentionItem[]{
+  const seen=new Set<string>();
+  const items:MentionItem[]=[];
+  for(const model of models){
+    const entry=normalize(model.entry);
+    const builder=model.builder.trim();
+    if(!entry||!builder||builder==='$file')continue;
+    const path=`${entry}#${builder}`;
+    if(seen.has(path))continue;
+    seen.add(path);
+    items.push({kind:'model',path,label:model.label||builder,note:entry,detail:'model',thumbnail:path});
+  }
+  return items.sort((a,b)=>byName(a.label??a.path,b.label??b.path)||byName(a.path,b.path));
 }
 
 /**
@@ -105,9 +125,10 @@ function fileExtension(path:string){
   return dot>0?name.slice(dot+1).toLowerCase():'';
 }
 
-/** Folder, mesh, image, or plain file — the mark shown beside an embedded chip. */
+/** Folder, model/mesh, image, or plain file — the mark shown beside an embedded chip. */
 function chipIconName(item:MentionItem){
   if(item.kind==='folder')return 'folder';
+  if(item.kind==='model')return 'cube';
   const extensions=(item.paths??[item.path]).map(fileExtension);
   if(extensions.some(extension=>MESH_EXT.has(extension)))return 'cube';
   if(extensions.some(extension=>IMAGE_EXT.has(extension)))return 'image';
@@ -140,7 +161,7 @@ function makeChip(item:MentionItem){
   const thumbnail=chipThumbnail(item);
   if(thumbnail)chip.dataset.thumbnail=thumbnail;
   chip.title=paths.join(' · ');
-  chip.setAttribute('aria-label',item.kind==='folder'?`Folder ${item.path}`:`File ${paths.join(', ')}`);
+  chip.setAttribute('aria-label',item.kind==='folder'?`Folder ${item.path}`:item.kind==='model'?`Model ${shown} (${item.path})`:`File ${paths.join(', ')}`);
   const mark=document.createElement('span');
   mark.className='req-chip-mark';
   const type=document.createElement('span');
@@ -239,6 +260,118 @@ function serialize(root:Node):string{
   return out;
 }
 
+function dragTypes(transfer:DataTransfer|null){
+  return transfer?[...transfer.types]:[];
+}
+
+function elementOf(target:Node|null){
+  if(!target)return null;
+  return target.nodeType===Node.ELEMENT_NODE?target as Element:target.parentElement;
+}
+
+/** A drop on the editor itself, or anywhere else in the chat pane for the composer. */
+function mentionTargetAccepted(node:HTMLElement,target:Node|null){
+  if(!target)return false;
+  if(node.contains(target))return true;
+  if(!node.closest('.prompt-form'))return false;
+  const pane=node.closest('.assistant-chat-pane');
+  if(!pane?.contains(target))return false;
+  const other=elementOf(target)?.closest('.mention-editor');
+  return !other||other===node;
+}
+
+function samePathSet(left:string[],right:string[]){
+  if(left.length!==right.length)return false;
+  const a=left.map(normalize).sort(),b=right.map(normalize).sort();
+  return a.every((path,index)=>path===b[index]);
+}
+
+/** One grouped chip when the drag is a whole STL+STEP part; otherwise one chip per file. */
+function chipsForPaths(paths:string[],items:MentionItem[]):MentionItem[]{
+  const cleaned=paths.map(normalize).filter(path=>path&&path!=='.'&&path!=='..');
+  if(!cleaned.length)return [];
+  if(cleaned.length>1){
+    const group=items.find(item=>!!item.paths&&item.paths.length>1&&samePathSet(item.paths,cleaned));
+    if(group)return [group];
+  }
+  return cleaned.map(path=>{
+    const single=items.find(item=>normalize(item.path)===path&&!(item.paths&&item.paths.length>1));
+    if(single)return single;
+    const group=items.find(item=>item.paths?.some(itemPath=>normalize(itemPath)===path));
+    const exact=group?.paths?.find(itemPath=>normalize(itemPath)===path)??path;
+    return exact.includes('#')?{kind:'model' as const,path:exact,thumbnail:exact}:{kind:'file' as const,path:exact};
+  });
+}
+
+type PointDocument=Document&{
+  caretRangeFromPoint?:(x:number,y:number)=>Range|null;
+  caretPositionFromPoint?:(x:number,y:number)=>{offsetNode:Node;offset:number}|null;
+};
+
+function chipHost(node:Node|null){
+  return elementOf(node)?.closest('.req-chip')??null;
+}
+
+function rangeAfterChip(chip:Element){
+  const range=chip.ownerDocument.createRange();
+  const next=chip.nextSibling;
+  if(next?.nodeType===Node.TEXT_NODE&&/^[\s\u00a0]/.test(next.textContent??''))range.setStart(next,1);
+  else range.setStartAfter(chip);
+  range.collapse(true);
+  return range;
+}
+
+function rangeFromPoint(root:HTMLElement,x:number,y:number){
+  const doc=root.ownerDocument as PointDocument;
+  const hit=doc.caretRangeFromPoint?.(x,y);
+  if(hit&&root.contains(hit.startContainer)){
+    const chip=chipHost(hit.startContainer);
+    if(chip&&root.contains(chip))return rangeAfterChip(chip);
+    const range=hit.cloneRange();
+    range.collapse(true);
+    return range;
+  }
+  const pos=doc.caretPositionFromPoint?.(x,y);
+  if(pos&&root.contains(pos.offsetNode)){
+    const chip=chipHost(pos.offsetNode);
+    if(chip&&root.contains(chip))return rangeAfterChip(chip);
+    const range=doc.createRange();
+    range.setStart(pos.offsetNode,pos.offset);
+    range.collapse(true);
+    return range;
+  }
+  return null;
+}
+
+function rangeAtEnd(root:HTMLElement){
+  const range=root.ownerDocument.createRange();
+  const last=root.lastChild;
+  if(last&&isPad(last)){range.setStartBefore(last);range.collapse(true);return range;}
+  range.selectNodeContents(root);
+  range.collapse(false);
+  return range;
+}
+
+/** The character immediately before `range`, or a non-space sentinel when that is a chip. */
+function charBefore(range:Range){
+  const container=range.startContainer,offset=range.startOffset;
+  if(container.nodeType===Node.TEXT_NODE&&offset>0)return (container.textContent??'').charAt(offset-1);
+  const parent=container.nodeType===Node.TEXT_NODE?container.parentNode:container;
+  if(!parent)return '';
+  const index=container.nodeType===Node.TEXT_NODE?[...parent.childNodes].indexOf(container as ChildNode):offset;
+  let node:Node|null=parent.childNodes[index-1]??null;
+  while(node){
+    if(node.nodeType===Node.TEXT_NODE){
+      const text=node.textContent??'';
+      if(text)return text.charAt(text.length-1);
+    }else if(isChip(node))return '\u0000';
+    else if(node.nodeName==='BR')return '\n';
+    else if(node.nodeType===Node.ELEMENT_NODE&&node.lastChild){node=node.lastChild;continue;}
+    node=node.previousSibling;
+  }
+  return '';
+}
+
 type Props=Omit<React.HTMLAttributes<HTMLDivElement>,'children'|'onChange'> & {
   value:string;
   onValueChange:(value:string)=>void;
@@ -265,6 +398,7 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
   const [focused,setFocused]=useState(false);
   const [slashDismissed,setSlashDismissed]=useState<string|null>(null);
   const editor=useRef<HTMLDivElement>(null),popup=useRef<HTMLDivElement>(null);
+  const insertDroppedRef=useRef<(paths:string[],point:{x:number;y:number}|null)=>void>(()=>{});
   // Leave part names as typed. Spellcheck and writing suggestions rewrite them.
   useLayoutEffect(()=>{
     const node=editor.current;
@@ -307,8 +441,10 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
     const target=event.target as HTMLElement|null;
     if(target?.closest?.('.req-chip-remove')){preview.hide();return;}
     const chip=target?.closest?.('.req-chip');
-    if(!isChip(chip)||!chip.dataset.thumbnail){preview.hide();return;}
-    preview.show(chip,chip.dataset.thumbnail);
+    if(!isChip(chip)||chip.dataset.kind==='folder'){preview.hide();return;}
+    const caption=chipFilePath(chip);
+    if(!chip.dataset.thumbnail&&!caption){preview.hide();return;}
+    preview.show(chip,chip.dataset.thumbnail,caption);
   }
   /** Drop an embedded chip and the space the picker left after it. */
   function removeEmbedded(chip:HTMLElement){
@@ -339,15 +475,26 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
     for(const path of item.paths??[item.path])openModels.forEach((entry,index)=>{if(entry===path||entry.startsWith(`${path}/`))best=Math.min(best,index);});
     return best;
   };
-  const baseChoice=(item:MentionItem):MentionChoice=>({key:`${item.kind}:${item.path}`,...mentionLines(item),detail:item.detail??item.kind,title:(item.paths??[item.path]).join(' · '),search:[...new Set([item.path,...(item.paths??[])])].join(' ')});
+  const baseChoice=(item:MentionItem):MentionChoice=>{
+    const lines=mentionLines(item);
+    return {
+      key:`${item.kind}:${item.path}`,
+      ...lines,
+      detail:item.detail??item.kind,
+      title:(item.paths??[item.path]).join(' · '),
+      search:[...new Set([lines.label,lines.note,item.path.replaceAll('#',' '),item.path,...(item.paths??[])].filter((value):value is string=>!!value))].join(' '),
+    };
+  };
   // Only build rows while the picker is open; a large project index stays untouched otherwise.
   const icon=(item:MentionItem)=>{
     const stl=item.kind==='file'&&workspace?(item.paths??[item.path]).find(path=>parsePartFile(path)?.extension==='stl'):undefined;
+    const modelThumb=item.kind==='model'&&workspace?item.thumbnail:undefined;
     const step=!stl&&item.kind==='file'&&parsePartFile(item.path)?.format==='STEP';
-    const tile=item.kind==='folder'||step;
-    const glyph=<Icon name={item.kind==='folder'?'folder':step?'cube':'file'} size={tile?22:14}/>;
+    const tile=item.kind==='folder'||item.kind==='model'||step;
+    const glyph=<Icon name={item.kind==='folder'?'folder':item.kind==='model'||step?'cube':'file'} size={tile?22:14}/>;
+    const thumb=stl??modelThumb;
     // 40 CSS px on a 2x display is 80 device px; 128 keeps a little extra detail when the browser scales it down.
-    if(stl)return <span className="mention-thumb"><StlThumbnail workspace={workspace!} path={stl} pixels={128} fallback={glyph}/></span>;
+    if(thumb)return <span className="mention-thumb"><StlThumbnail workspace={workspace!} path={thumb} pixels={128} fallback={glyph}/></span>;
     return tile?<span className="mention-thumb">{glyph}</span>:glyph;
   };
   const sources=open?items.map(item=>({choice:{...baseChoice(item),rank:openRank(item),icon:icon(item)},item})):[];
@@ -388,14 +535,20 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
     // break. That node is lastChild, so the spare <br> was never added and the first
     // Shift+Enter drew no new line.
     const selection=window.getSelection();
-    let caretInRemoved=false;
+    let caretOnTrailingBreak=false;
     while(root.lastChild?.nodeType===Node.TEXT_NODE&&!(root.lastChild.textContent??'')){
-      if(selection?.anchorNode===root.lastChild)caretInRemoved=true;
+      if(selection?.anchorNode===root.lastChild)caretOnTrailingBreak=true;
       root.lastChild.remove();
+    }
+    // insertAt places the caret with setStartAfter(br), so anchorNode is the parent at
+    // offset past the break — not the empty text node. Detect that too; WebKit keeps the
+    // caret painted on the previous line until selection is re-applied before the pad.
+    if(!caretOnTrailingBreak&&selection?.isCollapsed&&root.lastChild?.nodeName==='BR'&&selection.anchorNode===root&&selection.anchorOffset>=root.childNodes.length){
+      caretOnTrailingBreak=true;
     }
     if(root.lastChild?.nodeName==='BR'){
       const pad=document.createElement('br');pad.dataset.pad='1';root.append(pad);
-      if(caretInRemoved&&selection){
+      if(caretOnTrailingBreak&&selection){
         const range=document.createRange();range.setStartBefore(pad);range.collapse(true);
         selection.removeAllRanges();selection.addRange(range);
       }
@@ -410,6 +563,9 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
     const root=editor.current;if(!root||value===lastValue.current)return;
     preview.hide();fill(root,value);lastValue.current=value;setEmpty(!value);
   },[value]);
+  // The caller can recreate the catalog when geometry changes. Rebuild only
+  // when its contents change so a viewport click leaves the editor's range intact.
+  const itemCatalog=JSON.stringify(items);
   useEffect(()=>{
     const root=editor.current;
     if(!root||!value)return;
@@ -421,7 +577,7 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
       const thumb=item?chipThumbnail(item):undefined;
       if(thumb)chip.dataset.thumbnail=thumb;else delete chip.dataset.thumbnail;
     });
-  },[items]);
+  },[itemCatalog]);
   useEffect(()=>{if(autoFocus)editor.current?.focus();},[]);
 
   function emit(){
@@ -551,8 +707,20 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
     if(event.key==='Enter'&&!event.defaultPrevented){
       event.preventDefault();
       const selection=window.getSelection();
-      if(selection?.rangeCount)insertAt(selection.getRangeAt(0),[document.createElement('br')]);
-      emit();
+      if(selection?.rangeCount){
+        const br=document.createElement('br');
+        insertAt(selection.getRangeAt(0),[br]);
+        emit();
+        // Re-apply after padTrailing: WebKit can leave the caret on the previous line even
+        // when the DOM selection already sits after the break / before the spare pad.
+        if(br.isConnected){
+          const after=document.createRange();
+          if(br.nextSibling&&isPad(br.nextSibling))after.setStartBefore(br.nextSibling);
+          else after.setStartAfter(br);
+          after.collapse(true);
+          selection.removeAllRanges();selection.addRange(after);
+        }
+      }else emit();
     }
   }
 
@@ -581,6 +749,71 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
     if(selection?.rangeCount&&!selection.isCollapsed){selection.getRangeAt(0).deleteContents();emit();}
   }
 
+  // Explorer drops insert the same chip typing `@path` would, at the caret under the pointer.
+  insertDroppedRef.current=(paths,point)=>{
+    const root=editor.current;if(!root)return;
+    const picks=chipsForPaths(paths,items);
+    if(!picks.length)return;
+    let range=point?rangeFromPoint(root,point.x,point.y):null;
+    if(!range){
+      const selection=root.ownerDocument.getSelection();
+      if(selection?.rangeCount){
+        const current=selection.getRangeAt(0);
+        if(root.contains(current.startContainer)&&(current.collapsed||root.contains(current.endContainer))){
+          range=current.cloneRange();
+          if(!range.collapsed)range.collapse(false);
+          const chip=chipHost(range.startContainer);
+          if(chip&&root.contains(chip))range=rangeAfterChip(chip);
+        }
+      }
+    }
+    if(!range)range=rangeAtEnd(root);
+    const before=charBefore(range);
+    const lead=before!==''&&!/[\s\u00a0]/.test(before)?[document.createTextNode(' ')]:[];
+    const nodes=picks.flatMap(item=>[makeChip(item),document.createTextNode(' ')]);
+    root.focus({preventScroll:true});
+    insertAt(range,[...lead,...nodes]);
+    close();dismissed.current=null;preview.hide();emit();
+    picks.forEach(item=>onMention?.(item));
+  };
+  useEffect(()=>{
+    const node=editor.current;if(!node)return;
+    const host=(node.closest('.assistant-chat-pane') as HTMLElement|null)??node;
+    const onDragOver=(event:DragEvent)=>{
+      if(!dragTypes(event.dataTransfer).includes(MENTION_DRAG_TYPE))return;
+      if(!mentionTargetAccepted(node,event.target as Node)){node.classList.remove('is-mention-drop');return;}
+      event.preventDefault();
+      if(event.dataTransfer)event.dataTransfer.dropEffect='copy';
+      node.classList.add('is-mention-drop');
+    };
+    const onDragLeave=(event:DragEvent)=>{
+      if(mentionTargetAccepted(node,event.relatedTarget as Node|null))return;
+      node.classList.remove('is-mention-drop');
+    };
+    const onDrop=(event:DragEvent)=>{
+      if(!dragTypes(event.dataTransfer).includes(MENTION_DRAG_TYPE))return;
+      if(!mentionTargetAccepted(node,event.target as Node))return;
+      const paths=event.dataTransfer?readMentionDrag(event.dataTransfer):null;
+      if(!paths)return;
+      event.preventDefault();
+      event.stopPropagation();
+      node.classList.remove('is-mention-drop');
+      insertDroppedRef.current(paths,node.contains(event.target as Node)?{x:event.clientX,y:event.clientY}:null);
+    };
+    const clear=()=>node.classList.remove('is-mention-drop');
+    host.addEventListener('dragover',onDragOver);
+    host.addEventListener('dragleave',onDragLeave);
+    host.addEventListener('drop',onDrop);
+    document.addEventListener('dragend',clear);
+    return()=>{
+      host.removeEventListener('dragover',onDragOver);
+      host.removeEventListener('dragleave',onDragLeave);
+      host.removeEventListener('drop',onDrop);
+      document.removeEventListener('dragend',clear);
+      node.classList.remove('is-mention-drop');
+    };
+  },[]);
+
   return <>
     <div {...props} ref={editor} className={className?`mention-editor ${className}`:'mention-editor'} role="textbox" aria-multiline="true"
       aria-haspopup="listbox" aria-expanded={popupOpen} aria-controls={popupOpen?`${id}-results`:undefined}
@@ -608,12 +841,12 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
       onFocus={event=>{setFocused(true);onFocus?.(event);}}
       onBlur={event=>{close();dismissed.current=null;setFocused(false);onBlur?.(event);}}/>
     {!open&&preview.node}
-    {open&&createPortal(<div ref={popup} id={id} className="mention-picker" role="dialog" aria-label="Project files and folders" style={position} onMouseDown={event=>event.preventDefault()}>
-      <div className="mention-picker-heading"><Icon name="search" size={14}/><span>Files and folders</span><small>Type to filter</small></div>
-      <MentionList id={`${id}-results`} label="Project files and folders" choices={choices} activeIndex={activeIndex} optionId={index=>`${id}-option-${index}`}
+    {open&&createPortal(<div ref={popup} id={id} className="mention-picker" role="dialog" aria-label="Project models, files and folders" style={position} onMouseDown={event=>event.preventDefault()}>
+      <div className="mention-picker-heading"><Icon name="search" size={14}/><span>Models, files and folders</span><small>Type to filter</small></div>
+      <MentionList id={`${id}-results`} label="Project models, files and folders" choices={choices} activeIndex={activeIndex} optionId={index=>`${id}-option-${index}`}
         className="mention-picker-results" optionClass="mention-option" activeClass="highlighted" optionAs="button"
         selected={selected} onHover={hover} onChoose={chooseChoice}
-        empty={<p className="mention-picker-empty" role="status">{items.length?'No matching files or folders':'No project files yet'}</p>}/>
+        empty={<p className="mention-picker-empty" role="status">{items.length?'No matching models, files or folders':'No project files yet'}</p>}/>
       <p className="mention-picker-hint">Enter or Tab adds the path. Esc closes.</p>
     </div>,document.body)}
     {slashOpen&&createPortal(<div ref={popup} id={id} className="mention-picker slash-picker" role="dialog" aria-label="Commands" style={position} onMouseDown={event=>event.preventDefault()}>

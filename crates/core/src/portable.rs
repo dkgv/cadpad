@@ -802,10 +802,13 @@ fn summarize_ascii_stl(
     }
     Ok(stl_summary("ascii", vertices / 3, min, max))
 }
-/// Configuration lives beside source, without imposing a project directory suffix.
+/// Manifest directory. Folder projects keep it in `.cadpad` once `project.json`
+/// is there. A `.cadpad` that only holds requirements, placements, or mesh
+/// notes is not the manifest: those files must not hide a `project.json` that
+/// still sits beside the source.
 pub fn metadata_directory(directory: &Path) -> Result<PathBuf> {
     let config = checked_path(directory, ".cadpad")?;
-    if config.exists() {
+    if config.join("project.json").is_file() {
         Ok(config)
     } else {
         Ok(directory.to_path_buf())

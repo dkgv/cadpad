@@ -156,9 +156,10 @@ pub fn generated_model_entry(source: &str) -> Option<(String, String)> {
         return Some((entry, MODEL_FILE_BUILDER.into()));
     }
     let entry = source.lines().find_map(|line| {
-        let line = line.trim();
-        let rest = line.strip_prefix("path = Path(__file__).parent / \"")?;
-        rest.strip_suffix('"').map(str::to_string)
+        let literal = line
+            .trim()
+            .strip_prefix("path = Path(__file__).parent / ")?;
+        serde_json::from_str::<String>(literal).ok()
     })?;
     // Prefer the primary builder call; group adapters synthesize a dict and stay anonymous.
     let builder = source.lines().find_map(|line| {
@@ -215,6 +216,153 @@ pub(crate) fn keep_model_view_entry(current: &crate::Inputs, loaded: &mut crate:
             loaded.assets.insert(asset, digest.clone());
         }
     }
+}
+
+/// Point a model view's adapter at `destination` when it currently displays `source`.
+/// STL and STEP views also move the managed asset key, keeping the stored digest.
+/// Returns false when this snapshot is not that model, or the destination cannot
+/// keep the same adapter.
+pub(crate) fn retarget_moved_entry(
+    inputs: &mut crate::Inputs,
+    source: &str,
+    destination: &str,
+) -> Result<bool> {
+    let Some((entry, builder)) = inputs_model_entry(inputs) else {
+        return Ok(false);
+    };
+    if entry != source {
+        return Ok(false);
+    }
+    if builder == MODEL_FILE_BUILDER {
+        let Some(format) = portable::model_file_format(&entry) else {
+            return Ok(false);
+        };
+        if portable::model_file_format(destination) != Some(format) {
+            return Ok(false);
+        }
+        let old_asset = model_file_asset(&entry);
+        let new_asset = model_file_asset(destination);
+        if old_asset != new_asset {
+            if let Some(digest) = inputs.assets.get(&old_asset).cloned() {
+                inputs.assets.entry(new_asset.clone()).or_insert(digest);
+                inputs.assets.remove(&old_asset);
+            }
+            if let Some(record) = inputs.mesh_edits.remove(&old_asset) {
+                inputs.mesh_edits.insert(new_asset.clone(), record);
+            }
+        }
+        let adapter = model_file_adapter(destination, &new_asset, format)?;
+        let entry_point = inputs.entry_point.clone();
+        inputs.files.insert(entry_point, adapter);
+        return Ok(true);
+    }
+    let entry_point = inputs.entry_point.clone();
+    let Some(current) = inputs.files.get(&entry_point).cloned() else {
+        return Ok(false);
+    };
+    let Some(rewritten) = rewrite_adapter_path(&current, source, destination) else {
+        return Ok(false);
+    };
+    inputs.files.insert(entry_point, rewritten);
+    if let Some(body) = inputs.files.remove(source) {
+        inputs.files.insert(destination.to_owned(), body);
+    }
+    Ok(true)
+}
+
+/// Move a copied project file or mesh digest inside a snapshot that does not
+/// itself display `source`, so a model view's older revisions stay aligned.
+pub(crate) fn relocate_moved_path(
+    inputs: &mut crate::Inputs,
+    source: &str,
+    destination: &str,
+) -> bool {
+    let mut changed = false;
+    if let Some(body) = inputs.files.remove(source) {
+        inputs.files.insert(destination.to_owned(), body);
+        changed = true;
+    }
+    if portable::model_file_format(source).is_some()
+        && portable::model_file_format(destination) == portable::model_file_format(source)
+    {
+        let from = model_file_asset(source);
+        let to = model_file_asset(destination);
+        if from != to
+            && let Some(digest) = inputs.assets.remove(&from)
+        {
+            inputs.assets.entry(to.clone()).or_insert(digest);
+            if let Some(record) = inputs.mesh_edits.remove(&from) {
+                inputs.mesh_edits.insert(to, record);
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// A model view matches the project folder when user files agree and every
+/// on-disk asset digest is already in the view. Generated adapters and extra
+/// imported mesh keys belong only to the view.
+pub(crate) fn sources_match_disk(view: &crate::Inputs, disk: &crate::Inputs) -> bool {
+    fn user_files(inputs: &crate::Inputs) -> std::collections::BTreeMap<&str, &str> {
+        inputs
+            .files
+            .iter()
+            .filter(|(_, source)| !portable::is_generated_entry(source))
+            .map(|(path, source)| (path.as_str(), source.as_str()))
+            .collect()
+    }
+    user_files(view) == user_files(disk)
+        && view.parameters == disk.parameters
+        && view.annotations == disk.annotations
+        && view.mechanism == disk.mechanism
+        && view.dependencies == disk.dependencies
+        && disk
+            .assets
+            .iter()
+            .all(|(key, digest)| view.assets.get(key) == Some(digest))
+}
+
+fn rewrite_adapter_path(source: &str, from: &str, to: &str) -> Option<String> {
+    let encoded = serde_json::to_string(to).ok()?;
+    let mut changed = false;
+    let mut rewritten = String::with_capacity(source.len() + encoded.len());
+    for line in source.split_inclusive('\n') {
+        let (body, newline) = line
+            .strip_suffix('\n')
+            .map(|body| (body, "\n"))
+            .unwrap_or((line, ""));
+        let trimmed = body.trim_start();
+        let indent = &body[..body.len() - trimmed.len()];
+        if let Some(literal) = trimmed.strip_prefix("path = Path(__file__).parent / ")
+            && serde_json::from_str::<String>(literal.trim_end())
+                .ok()
+                .as_deref()
+                == Some(from)
+        {
+            rewritten.push_str(indent);
+            rewritten.push_str("path = Path(__file__).parent / ");
+            rewritten.push_str(&encoded);
+            rewritten.push_str(newline);
+            changed = true;
+            continue;
+        }
+        if let Some(literal) = trimmed.strip_prefix(MODEL_FILE_COMMENT)
+            && serde_json::from_str::<String>(literal.trim())
+                .ok()
+                .as_deref()
+                == Some(from)
+        {
+            rewritten.push_str(indent);
+            rewritten.push_str(MODEL_FILE_COMMENT);
+            rewritten.push_str(&encoded);
+            rewritten.push_str(newline);
+            changed = true;
+            continue;
+        }
+        rewritten.push_str(line);
+    }
+    changed.then_some(rewritten)
 }
 
 /// A generated entry can outlive its source after a project is reorganized on disk.
@@ -1536,6 +1684,139 @@ impl Core {
             .to_string();
         Ok(adapter)
     }
+    /// Change the target Python builder inside an already staged source draft.
+    /// The analyzer sees the draft's edited files, and the same base/owner checks
+    /// used by source updates prevent applying a builder to a moved revision.
+    pub(crate) async fn select_draft_builder(
+        &self,
+        workspace: &str,
+        base: &str,
+        draft_id: &str,
+        entry: &str,
+        builder: &str,
+        actor: &str,
+    ) -> Result<crate::Draft> {
+        let _memory = self.pin_workspace(workspace).await?;
+        portable::relative(entry)?;
+        if !entry.to_ascii_lowercase().ends_with(".py") {
+            return Err(Error::domain(
+                "INVALID_REQUEST",
+                "Builder selection requires a Python entry file",
+            ));
+        }
+        let snapshot = {
+            let all = self.workspace(workspace).await?;
+            let ws = all
+                .get(workspace)
+                .ok_or_else(|| Error::domain("APP_UNAVAILABLE", "Unknown workspace"))?;
+            if ws.stored.current != base {
+                return Err(Error::domain(
+                    "REVISION_CONFLICT",
+                    "Expected base is no longer current",
+                ));
+            }
+            let draft = ws.stored.drafts.load(draft_id).await?;
+            if draft.actor != actor || draft.base_revision != base {
+                return Err(Error::domain(
+                    "REVISION_CONFLICT",
+                    "Draft ownership or base mismatch",
+                ));
+            }
+            draft.as_ref().clone()
+        };
+        let adapter = self
+            .project_builder_adapter(workspace, draft_id, entry, builder)
+            .await?;
+        let mut all = self.workspace(workspace).await?;
+        self.ensure_actor_active(actor)?;
+        let ws = all
+            .get_mut(workspace)
+            .ok_or_else(|| Error::domain("APP_UNAVAILABLE", "Unknown workspace"))?;
+        if ws.stored.current != base {
+            return Err(Error::domain(
+                "REVISION_CONFLICT",
+                "Expected base is no longer current",
+            ));
+        }
+        let mut draft = ws.stored.drafts.load(draft_id).await?.as_ref().clone();
+        if draft.actor != actor
+            || draft.base_revision != base
+            || draft.inputs.files != snapshot.inputs.files
+        {
+            return Err(Error::domain(
+                "REVISION_CONFLICT",
+                "Draft changed while selecting a builder",
+            ));
+        }
+        set_builder_entry(&mut draft.inputs, adapter);
+        portable::validate_inputs(&draft.inputs)?;
+        let mut next = ws.stored.clone();
+        next.drafts.insert(draft.id.clone(), draft.clone());
+        self.persist(&next).await?;
+        ws.stored = next;
+        Ok(draft)
+    }
+    pub(crate) async fn source_draft_snapshot(
+        &self,
+        workspace: &str,
+        base: &str,
+        draft_id: &str,
+        actor: &str,
+    ) -> Result<crate::Draft> {
+        let all = self.workspace(workspace).await?;
+        let ws = all
+            .get(workspace)
+            .ok_or_else(|| Error::domain("APP_UNAVAILABLE", "Unknown workspace"))?;
+        if ws.stored.current != base {
+            return Err(Error::domain(
+                "REVISION_CONFLICT",
+                "Expected base is no longer current",
+            ));
+        }
+        let draft = ws.stored.drafts.load(draft_id).await?;
+        if draft.actor != actor || draft.base_revision != base {
+            return Err(Error::domain(
+                "REVISION_CONFLICT",
+                "Draft ownership or base mismatch",
+            ));
+        }
+        Ok(draft.as_ref().clone())
+    }
+    pub(crate) async fn rollback_source_draft(
+        &self,
+        workspace: &str,
+        base: &str,
+        draft_id: &str,
+        actor: &str,
+        previous: Option<crate::Draft>,
+    ) -> Result<()> {
+        let mut all = self.workspace(workspace).await?;
+        let ws = all
+            .get_mut(workspace)
+            .ok_or_else(|| Error::domain("APP_UNAVAILABLE", "Unknown workspace"))?;
+        if ws.stored.current != base {
+            return Err(Error::domain(
+                "REVISION_CONFLICT",
+                "Project changed while reverting an invalid builder selection",
+            ));
+        }
+        let current = ws.stored.drafts.load(draft_id).await?;
+        if current.actor != actor || current.base_revision != base {
+            return Err(Error::domain(
+                "REVISION_CONFLICT",
+                "Draft ownership or base mismatch",
+            ));
+        }
+        let mut next = ws.stored.clone();
+        if let Some(previous) = previous {
+            next.drafts.insert(draft_id.to_owned(), previous);
+        } else {
+            next.drafts.remove(draft_id);
+        }
+        self.persist(&next).await?;
+        ws.stored = next;
+        Ok(())
+    }
     /// The Explorer catalog describes disk, never the saved revision's layout.
     /// Fingerprints only avoid repeating Python analysis; every call reads disk.
     pub async fn project_source_catalog(
@@ -1858,6 +2139,131 @@ mod missing_entry_tests {
             .insert(inputs.entry_point.clone(), "# user code".into());
         reset_missing_model_entry(&mut inputs);
         assert_eq!(inputs.files[&inputs.entry_point], "# user code");
+    }
+
+    #[test]
+    fn moved_python_adapter_follows_the_new_path_and_keeps_the_source() {
+        let mut inputs = crate::Inputs::default();
+        inputs.entry_point = "cadpad_view_0.py".into();
+        let adapter = "# Generated Cadpad entry point.\ndef build(context):\n    path = Path(__file__).parent / \"old/model.py\"\n    result = getattr(module, \"chassis\")()\n";
+        inputs
+            .files
+            .insert(inputs.entry_point.clone(), adapter.into());
+        inputs.files.insert(
+            "old/model.py".into(),
+            "def chassis():\n    return 1\n".into(),
+        );
+        assert!(retarget_moved_entry(&mut inputs, "old/model.py", "parts/chassis.py").unwrap());
+        let updated = &inputs.files[&inputs.entry_point];
+        assert!(updated.contains("path = Path(__file__).parent / \"parts/chassis.py\""));
+        assert!(!updated.contains("old/model.py"));
+        assert_eq!(
+            inputs.files["parts/chassis.py"],
+            "def chassis():\n    return 1\n"
+        );
+        assert!(!inputs.files.contains_key("old/model.py"));
+        assert_eq!(inputs_model_entry(&inputs).unwrap().0, "parts/chassis.py");
+    }
+
+    #[test]
+    fn moved_python_adapter_accepts_an_escaped_json_path() {
+        let mut inputs = crate::Inputs::default();
+        inputs.entry_point = "cadpad_view_0.py".into();
+        let adapter = "# Generated Cadpad entry point.\ndef build(context):\n    path = Path(__file__).parent / \"caf\\u00e9.py\"\n    result = getattr(module, \"chassis\")()\n";
+        inputs
+            .files
+            .insert(inputs.entry_point.clone(), adapter.into());
+        inputs.files.insert("café.py".into(), "# source".into());
+        assert!(retarget_moved_entry(&mut inputs, "café.py", "parts/cafe.py").unwrap());
+        assert!(inputs.files[&inputs.entry_point].contains("\"parts/cafe.py\""));
+        assert_eq!(inputs.files["parts/cafe.py"], "# source");
+        assert!(!inputs.files.contains_key("café.py"));
+    }
+
+    #[test]
+    fn moved_stl_adapter_follows_asset_keys_inside_and_outside_assets() {
+        let mut inputs = crate::Inputs::default();
+        inputs.entry_point = "cadpad_view_0.py".into();
+        inputs.files.insert(
+            inputs.entry_point.clone(),
+            model_file_adapter("assets/a.stl", "a.stl", "stl").unwrap(),
+        );
+        inputs.assets.insert("a.stl".into(), "digest".into());
+        assert!(retarget_moved_entry(&mut inputs, "assets/a.stl", "assets/b.stl").unwrap());
+        assert_eq!(
+            inputs.assets.get("b.stl").map(String::as_str),
+            Some("digest")
+        );
+        assert!(!inputs.assets.contains_key("a.stl"));
+        assert!(inputs.files[&inputs.entry_point].contains("\"assets/b.stl\""));
+        assert!(inputs.files[&inputs.entry_point].contains("import_stl(\"b.stl\")"));
+
+        let mut outside = crate::Inputs::default();
+        outside.entry_point = "cadpad_view_0.py".into();
+        let old_asset = model_file_asset("parts/a.stl");
+        outside.files.insert(
+            outside.entry_point.clone(),
+            model_file_adapter("parts/a.stl", &old_asset, "stl").unwrap(),
+        );
+        outside.assets.insert(old_asset.clone(), "digest".into());
+        assert!(retarget_moved_entry(&mut outside, "parts/a.stl", "parts/b.stl").unwrap());
+        let new_asset = model_file_asset("parts/b.stl");
+        assert_ne!(old_asset, new_asset);
+        assert_eq!(
+            outside.assets.get(&new_asset).map(String::as_str),
+            Some("digest")
+        );
+        assert!(!outside.assets.contains_key(&old_asset));
+        assert!(outside.files[&outside.entry_point].contains("\"parts/b.stl\""));
+        assert!(outside.files[&outside.entry_point].contains(&new_asset));
+    }
+
+    #[test]
+    fn moved_entry_ignores_a_different_model_and_a_format_change() {
+        let mut inputs = crate::Inputs::default();
+        inputs.entry_point = "cadpad_view_0.py".into();
+        let adapter = "# Generated Cadpad entry point.\ndef build(context):\n    path = Path(__file__).parent / \"old/model.py\"\n    result = getattr(module, \"chassis\")()\n";
+        inputs
+            .files
+            .insert(inputs.entry_point.clone(), adapter.into());
+        inputs
+            .files
+            .insert("old/model.py".into(), "# source".into());
+        assert!(!retarget_moved_entry(&mut inputs, "other.py", "new.py").unwrap());
+        assert!(inputs.files.contains_key("old/model.py"));
+
+        let mut stl = crate::Inputs::default();
+        stl.entry_point = "cadpad_view_0.py".into();
+        stl.files.insert(
+            stl.entry_point.clone(),
+            model_file_adapter("assets/a.stl", "a.stl", "stl").unwrap(),
+        );
+        stl.assets.insert("a.stl".into(), "digest".into());
+        assert!(!retarget_moved_entry(&mut stl, "assets/a.stl", "assets/a.step").unwrap());
+        assert!(stl.assets.contains_key("a.stl"));
+    }
+
+    #[test]
+    fn disk_match_ignores_generated_entries_and_extra_view_assets() {
+        let mut view = crate::Inputs::default();
+        view.files.insert("model.py".into(), "print(1)\n".into());
+        view.files.insert(
+            "cadpad_view_0.py".into(),
+            "# Generated Cadpad entry point.\n".into(),
+        );
+        view.assets.insert("a.stl".into(), "h".into());
+        view.assets
+            .insert("imports/project/extra.stl".into(), "e".into());
+        let mut disk = crate::Inputs::default();
+        disk.files.insert("model.py".into(), "print(1)\n".into());
+        disk.files.insert(
+            "cadpad_view_0.py".into(),
+            portable::PROJECT_BROWSER_SOURCE.into(),
+        );
+        disk.assets.insert("a.stl".into(), "h".into());
+        assert!(sources_match_disk(&view, &disk));
+        disk.assets.insert("b.stl".into(), "h".into());
+        assert!(!sources_match_disk(&view, &disk));
     }
 }
 

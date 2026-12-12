@@ -7,7 +7,6 @@ import type {SessionHost,ToolTab,MessageSink,SelectionContext,FacePickCanvas} fr
 import {Icon,ModelOpening} from './ui';
 import {measureModelOpen} from './model-open-timing';
 import {StlPreview,StlPreviewStream} from './stl-preview';
-import {ProjectEntry,type EntrySelection} from './project-entry';
 import {rememberRecentModel} from './quick-model';
 import {SidebarSections} from './sidebar-sections';
 import {AppAlert} from './app-alert';
@@ -120,17 +119,7 @@ function WidthDivider({side,value,onChange}:{side:'left'|'right';value:number;on
   return <div className="workbench-width-divider" role="separator" tabIndex={0} aria-label={`Resize ${side} sidebar`} aria-orientation="vertical" aria-valuemin={220} aria-valuemax={640} aria-valuenow={Math.round(value)} onDoubleClick={()=>onChange(320)} onPointerDown={event=>{if(event.button!==0)return;event.preventDefault();start.current={x:event.clientX,width:value};event.currentTarget.setPointerCapture(event.pointerId);}} onPointerMove={event=>{if(start.current)resize(start.current.width+(event.clientX-start.current.x)*(side==='left'?1:-1));}} onPointerUp={()=>{start.current=null;}} onPointerCancel={()=>{start.current=null;}} onLostPointerCapture={()=>{start.current=null;}} onKeyDown={event=>{const delta=event.key==='ArrowRight'?10:event.key==='ArrowLeft'?-10:0;if(delta){event.preventDefault();resize(value+delta*(side==='left'?1:-1));}if(event.key==='Enter')onChange(320);}}/>;
 }
 export function Workbench(){
-  const [entrySelection,setEntrySelection]=useState<EntrySelection|null>(null);
   const [opening,setOpening]=useState(false);
-  async function finishEntry(entry?:string,adapter?:string){
-    if(!entrySelection)return;
-    setOpening(true);
-    try{
-      const result=await invoke<{cancelled?:boolean;project:Project}>('open_project_entry',{requestId:entrySelection.request_id,entry:entry??null,...(adapter?{adapter}:{})});
-      setEntrySelection(null);
-      if(!result.cancelled)openProject(result.project,{replace:true});
-    }catch(error){setFailure(describeError(error));}finally{setOpening(false);}
-  }
   const [layout,setLayout]=useState<Layout|null>(null),[failure,setFailure]=useState('');
   const [status,setStatus]=useState<HTMLElement|null>(null);
   const [selections,setSelections]=useState<Record<string,SelectionContext>>({});
@@ -653,9 +642,8 @@ export function Workbench(){
       if(opening)return;
       setOpening(true);
       try{
-        const result=await invoke<{cancelled?:boolean;choose_entry?:EntrySelection;project:Project}>('open_project');
-        if(result.choose_entry)setEntrySelection(result.choose_entry);
-        else if(!result.cancelled)openProject(result.project,{replace:true});
+        const result=await invoke<{cancelled?:boolean;project:Project}>('open_project');
+        if(!result.cancelled)openProject(result.project,{replace:true});
       }catch(error){setFailure(describeError(error));}finally{setOpening(false);}
       return;
     }
@@ -693,11 +681,21 @@ export function Workbench(){
     if(!viewConnected.current){const bridge=viewBridge.current=new Channel<any>();bridge.onmessage=request=>{
       const current=state.current;
       const visible=new Set(current?groups(current.canvas).map(g=>g.active):[]);
-      const candidates=current?.documents.filter(doc=>doc.workspace===request.workspace_id&&visible.has(doc.id))||[];
-      const doc=candidates.find(doc=>doc.id===current?.focus)||candidates[0];
+      const inProject=(doc:DocumentTab)=>doc.workspace===request.workspace_id||doc.modelEntry?.project===request.workspace_id;
+      // open_model needs an on-screen pane (or the sticky chrome session) so the
+      // switch is visible. Capture/redraw/dimensions can use any mounted tab for
+      // that workspace, including one hidden behind another canvas tab.
+      const matching=(request.command==='open_model'
+        ?current?.documents.filter(inProject)
+        :current?.documents.filter(doc=>doc.workspace===request.workspace_id))||[];
+      const connected=matching.filter(doc=>views.current.has(doc.id));
+      const onScreen=connected.filter(doc=>visible.has(doc.id));
+      const candidates=request.command==='open_model'?onScreen:(onScreen.length?onScreen:connected);
+      const doc=candidates.find(doc=>doc.id===current?.focus)||candidates[0]
+        ||(request.command==='open_model'?current?.documents.find(doc=>doc.id===chromeId.current&&inProject(doc)):undefined);
       const target=doc?views.current.get(doc.id):null;
       if(target)target.onmessage(request);
-      else void viewConnected.current?.then(token=>invoke('complete_view',{token,requestId:request.id,reply:{error:{code:'APP_UNAVAILABLE',message:'Show the requested model in a canvas pane first'}}}));
+      else void viewConnected.current?.then(token=>invoke('complete_view',{token,requestId:request.id,reply:{error:{code:'APP_UNAVAILABLE',message:request.command==='open_model'?'Open the project in Cadpad to show that model':'Show the requested model in a canvas pane first'}}}));
     };viewConnected.current=invoke<string>('connect_view',{channel:bridge});}
     return viewConnected.current;
   }
@@ -798,7 +796,6 @@ export function Workbench(){
   }
 
   return <DockDragProvider onDrop={(payload,target)=>{if(['canvas','left','right'].includes(target.area))drop(target.area as Area,payload.active,payload.area,target.group,target.edge,target.before,payload);}}><div className={`docked-workbench ${/Mac/.test(navigator.platform)?'macos':''}`}>
-    {entrySelection&&<ProjectEntry selection={entrySelection} busy={opening} error={failure} onOpen={(entry,adapter)=>void finishEntry(entry,adapter)} onCancel={()=>void finishEntry()}/> }
     <Slot host={header} className="workbench-header-slot"/>
     {!layout.documents.length&&<header className="app-header workbench-empty-header" data-tauri-drag-region/>}
     <div className="docked-main">{!groups(layout.left).some(g=>g.tabs.length)&&<DockOuterTarget area="left" group={groups(layout.left)[0].id}/>} {!groups(layout.right).some(g=>g.tabs.length)&&<DockOuterTarget area="right" group={groups(layout.right)[0].id}/>}<Slot host={rail} className="workbench-rail-slot"/>
@@ -839,15 +836,30 @@ export function Workbench(){
         onProject:project=>{
           projects.current.set(project.workspace_id,project);
           if(project.project_directory&&!doc.modelEntry)rememberProject(project);
-          repairModelView(doc.id,project);
+          const priorDoc=state.current?.documents.find(item=>item.id===doc.id);
+          const followed=!!(priorDoc?.modelEntry&&project.model_parent&&priorDoc.workspace===project.workspace_id&&!priorDoc.pending&&!priorDoc.opening&&!priorDoc.checkingSource&&priorDoc.modelEntry.builder!=='$group'&&project.model_entry&&project.model_entry.builder===priorDoc.modelEntry.builder&&project.model_entry.entry!==priorDoc.modelEntry.entry);
+          if(followed&&priorDoc?.modelEntry&&project.model_entry){
+            const from=JSON.stringify([priorDoc.modelEntry.project,priorDoc.modelEntry.entry,priorDoc.modelEntry.builder]);
+            const cached=modelViews.current.get(from);
+            if(cached){
+              modelViews.current.delete(from);
+              modelViews.current.set(JSON.stringify([priorDoc.modelEntry.project,project.model_entry.entry,priorDoc.modelEntry.builder]),cached);
+            }
+          }else repairModelView(doc.id,project);
           update(current=>{
             const prior=current.documents.find(item=>item.id===doc.id);
             if(!prior)return current;
+            const modelEntry=followed&&prior.modelEntry&&project.model_entry?{...prior.modelEntry,entry:project.model_entry.entry}:prior.modelEntry;
             const dirty=hasUnsavedChanges(project);
-            const name=modelTabTitle(project,prior.modelEntry?prior.name:project.name||'Untitled',prior.modelEntry);
+            const name=modelTabTitle(project,modelEntry?prior.name:project.name||'Untitled',modelEntry);
             const showModel=prior.projectHome&&!isProjectHome(project);
-            if(!showModel&&prior.name===name&&prior.dirty===dirty)return current;
-            const documents=current.documents.map(item=>item.workspace===project.workspace_id&&item.kind!=='changes'?{...item,name,dirty,projectHome:showModel?false:item.projectHome}:item);
+            const entryChanged=!!(followed&&prior.modelEntry&&modelEntry&&prior.modelEntry.entry!==modelEntry.entry);
+            if(!showModel&&prior.name===name&&prior.dirty===dirty&&!entryChanged)return current;
+            const documents=current.documents.map(item=>{
+              if(item.workspace!==project.workspace_id||item.kind==='changes')return item;
+              const next={...item,name,dirty,projectHome:showModel?false:item.projectHome};
+              return item.id===doc.id&&modelEntry?{...next,modelEntry}:next;
+            });
             if(!showModel)return {...current,documents};
             const target=groups(current.canvas).find(pane=>pane.tabs.includes(current.focus))??groups(current.canvas)[0];
             const canvas=placeTabs(current.canvas,[prior.id],target.id,'center',undefined,target.active||prior.id);

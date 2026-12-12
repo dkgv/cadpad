@@ -157,6 +157,10 @@ pub struct UpdateSource {
     pub expected_base_revision: String,
     pub draft_id: Option<String>,
     pub changes: BTreeMap<String, String>,
+    /// Select the Python entry file whose builder should be used by the next build.
+    pub builder_entry: Option<String>,
+    /// Available builder id from the project source catalog (or `$group`).
+    pub builder: Option<String>,
 }
 #[derive(Deserialize, Serialize, JsonSchema)]
 pub struct SourceContent {
@@ -517,7 +521,7 @@ fn build_definitions() -> Vec<ToolSpec> {
         ),
         spec::<crate::views::CaptureViews>(
             "capture_views",
-            "Capture PNGs from the connected viewport at the explicit workspace, revision and pose. By default capture one to four preset views (default iso/front/right/top, 640×480) and save a temporary baseline. Returns labeled images, camera/pose context and capture_id for compare_views; only the last eight sets are retained across the app. Set single=true for a standalone PNG with numeric context and no baseline. In single mode omit views, optionally pass camera or camera_preset, or use the current camera; default size is 1024×768. Both modes accept width, height, dimension visibility and optional entities from search_source or get_selection to highlight in the PNG. Highlights are revision-scoped; comparisons across revisions retain them only in the baseline image. Images are not authoritative measurements.",
+            "Capture PNGs from the connected viewport at the explicit workspace, revision and pose. By default capture one to four preset views (default iso/front/right/top, 640×480) and save a temporary baseline. Returns labeled images, camera/pose context and capture_id for compare_views; only the last eight sets are retained across the app. Set single=true for a standalone PNG with numeric context and no baseline. In single mode omit views, optionally pass camera or camera_preset, or use the current camera; default size is 1024×768. Both modes accept width, height, dimension visibility and optional entities from search_source or get_selection to highlight in the PNG. Set frame_entities=true with entities to frame the selected geometry, or pass frame_bounds (instance_id plus part-local min/max, such as a mesh edit's change bounds) to frame a region whose face ids changed; compare_views reuses those baseline cameras. Highlights are revision-scoped; comparisons across revisions retain them only in the baseline image. Images are not authoritative measurements. If the viewport cannot draw the revision, the error includes the committed part bounds; a selected mesh face is measured by replace_model's section_check.",
         ),
         spec::<crate::views::CompareViews>(
             "compare_views",
@@ -533,7 +537,11 @@ fn build_definitions() -> Vec<ToolSpec> {
         ),
         spec::<crate::views::RedrawCanvas>(
             "redraw_canvas",
-            "Re-present the connected viewport for the current workspace revision and ask the app to re-check the saved project folder for externally edited files. Edits to project Python sources or managed STL assets are detected and reloaded through the normal external-change path, so the canvas updates once the resulting build commits; conflicting files are reported for review rather than overwritten. The acknowledgement only confirms the scene was re-presented, not that a reload finished: poll get_project for a new revision and use capture_views to verify the visible result. Use update_source and build for model edits made through Cadpad tools; this tool never changes the design revision itself.",
+            "Re-present the connected viewport for the current workspace revision and ask the app to re-check the saved project folder for externally edited files. Edits to project Python sources or managed STL assets are detected and reloaded through the normal external-change path, so the canvas updates once the resulting build commits; conflicting files are reported for review rather than overwritten. The acknowledgement only confirms the scene was re-presented, not that a reload finished: poll get_project for a new revision and use capture_views to verify the visible result. Use update_source and build for model edits made through Cadpad tools; this tool never changes the design revision itself. It refreshes the file already on screen and does not open a different file.",
+        ),
+        spec::<crate::views::OpenModel>(
+            "open_model",
+            "Open a project model in the canvas. Pass the project-relative entry path. STL and STEP files default to builder $file. Python models need the builder id from the source catalog. Call this when the file the user should see is not the one already on screen: you created a new model file, or you renamed the open file and wrote a replacement. The canvas otherwise stays on the previous file. A chat link or a path in backticks does not switch the canvas.",
         ),
         spec::<ReadSource>(
             "read_source",
@@ -557,11 +565,11 @@ fn build_definitions() -> Vec<ToolSpec> {
         ),
         spec::<UpdateSource>(
             "update_source",
-            "Stage full file replacements in a candidate draft. Does not execute or alter the committed scene. Relative Python paths only; no implicit deletion.",
+            "Stage full file replacements in a candidate draft. Does not execute or alter the committed scene. Relative Python paths only; no implicit deletion. For Python models, optionally pass builder_entry and an available builder id to select the target builder on this draft before calling build; source edits and builder selection remain scoped to the same base revision.",
         ),
         spec::<crate::project_files::MoveFile>(
             "move_file",
-            "Move or rename one regular file on disk within an explicit saved project (macOS). Use project-relative source and destination paths. The destination directory must exist. Absolute paths, traversal, links, Cadpad metadata and overwrites are refused. The move takes effect immediately on disk; imports, file references and the committed revision are unchanged.",
+            "Move or rename one regular file on disk within an explicit saved project (macOS). Use project-relative source and destination paths. The destination directory must exist. Absolute paths, traversal, links, Cadpad metadata and overwrites are refused. The move takes effect immediately on disk. An open model tab follows the file to its new path, so the canvas keeps showing that file. Call open_model on a replacement you create afterwards. Imports, other file references, and the committed project revision stay unchanged.",
         ),
         spec::<crate::project_files::CreateDirectory>(
             "create_directory",
@@ -820,6 +828,7 @@ fn build_definitions() -> Vec<ToolSpec> {
             "create_directory" => Some(result_schema::<crate::project_files::CreateDirectory>()),
             "set_dimensions" => Some(result_schema::<crate::views::DimensionsReply>()),
             "redraw_canvas" => Some(result_schema::<crate::views::RedrawReply>()),
+            "open_model" => Some(result_schema::<crate::views::OpenModelReply>()),
             "view_attachments" => Some(result_schema::<crate::attachments::AttachmentsReply>()),
             "get_selection" => Some(result_schema::<crate::geometry::SelectionReply>()),
             "trace_mesh_edges" => Some(result_schema::<crate::stl_model::EdgeTraceReply>()),
@@ -1126,6 +1135,10 @@ impl Core {
                 let args: crate::views::RedrawCanvas = parse(arguments)?;
                 self.redraw_canvas(&context.actor, args).await
             }
+            "open_model" => {
+                let args: crate::views::OpenModel = parse(arguments)?;
+                self.open_model(&context.actor, args).await
+            }
             "find_symbol" => {
                 let args: FindSymbol = parse(arguments)?;
                 let limit = source_limit(args.max_matches, 20, 50, "max_matches")?;
@@ -1350,7 +1363,29 @@ impl Core {
             }
             "update_source" => {
                 let args: UpdateSource = parse(arguments)?;
-                let draft = self
+                if args.builder_entry.is_some() != args.builder.is_some() {
+                    return Err(Error::domain(
+                        "INVALID_PARAMETER",
+                        "builder_entry and builder must be provided together",
+                    ));
+                }
+                let previous_draft = if args.builder_entry.is_some() {
+                    match args.draft_id.as_deref() {
+                        Some(id) => Some(
+                            self.source_draft_snapshot(
+                                &args.workspace_id,
+                                &args.expected_base_revision,
+                                id,
+                                &context.actor,
+                            )
+                            .await?,
+                        ),
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                let mut draft = self
                     .update_source(
                         &args.workspace_id,
                         &args.expected_base_revision,
@@ -1359,6 +1394,34 @@ impl Core {
                         &context.actor,
                     )
                     .await?;
+                if let (Some(entry), Some(builder)) =
+                    (args.builder_entry.as_deref(), args.builder.as_deref())
+                {
+                    let selected = self
+                        .select_draft_builder(
+                            &args.workspace_id,
+                            &args.expected_base_revision,
+                            &draft.id,
+                            entry,
+                            builder,
+                            &context.actor,
+                        )
+                        .await;
+                    match selected {
+                        Ok(selected) => draft = selected,
+                        Err(error) => {
+                            self.rollback_source_draft(
+                                &args.workspace_id,
+                                &args.expected_base_revision,
+                                &draft.id,
+                                &context.actor,
+                                previous_draft,
+                            )
+                            .await?;
+                            return Err(error);
+                        }
+                    }
+                }
                 let changed_files = draft
                     .inputs
                     .files
