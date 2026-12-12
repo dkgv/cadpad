@@ -509,8 +509,12 @@ fn because(req: &Requirement, span: Option<[usize; 2]>, note: &Option<String>) -
 
 fn claim_sentence(cx: &Ctx, claim: &Claim) -> String {
     let lib = library();
+    let placed = super::placed::is_placed_claim(claim);
     let val = |name: &str| -> Option<String> {
         let arg = claim.args.get(name);
+        if placed && matches!(name, "at" | "over") {
+            return Some("over any free motion in the placement".into());
+        }
         match arg {
             Some(Arg::States(_)) | Some(Arg::List(_)) if matches!(name, "at" | "over") => {
                 Some(cx.states_arg(arg.expect("present")))

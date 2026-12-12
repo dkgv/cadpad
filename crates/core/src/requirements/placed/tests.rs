@@ -208,8 +208,14 @@ fn nut_vs_screw(rule: &str, extra: Value) -> Requirement {
 }
 
 #[test]
-fn unplaced_models_need_placement_with_helix_candidate_and_collapsed_twins() {
+fn unplaced_models_defer_search_and_explicit_search_finds_the_helix() {
     let dir = screw_and_nut();
+    // The global search cache is content-addressed. Vary the STL header
+    // so another screw-and-nut test cannot finish this request first.
+    let screw = dir.path().join("screw.stl");
+    let mut bytes = std::fs::read(&screw).unwrap();
+    bytes[..16].copy_from_slice(b"cold-search-test");
+    std::fs::write(&screw, bytes).unwrap();
     let snap = snapshot(dir.path(), &["screw.stl", "nut.stl"]);
     let c = compiled(&nut_vs_screw("no_overlap", json!({})), &snap);
     assert_eq!(
@@ -219,14 +225,40 @@ fn unplaced_models_need_placement_with_helix_candidate_and_collapsed_twins() {
         c.diagnostics
     );
     let Some(Fix::ChoosePlacement {
+        moving,
+        fixed,
+        intent,
+        faces,
         candidates,
-        equivalents_collapsed,
         auto_place,
+        search_pending,
         ..
     }) = &c.diagnostics[0].fix
     else {
         panic!("a placement choice: {:?}", c.diagnostics[0]);
     };
+    assert!(candidates.is_empty() && auto_place.is_none());
+    assert_eq!(*search_pending, Some(true));
+    let ask = PlacementAsk {
+        intent: *intent,
+        faces: faces.clone(),
+    };
+    let world = snap.placements.as_deref().unwrap();
+    let stopped = std::sync::atomic::AtomicBool::new(false);
+    let cancelled = super::candidates::search(
+        world,
+        moving,
+        fixed,
+        &ask,
+        None,
+        super::candidates::SearchControl {
+            cancelled: &|| stopped.load(std::sync::atomic::Ordering::Relaxed),
+            progress: &|_| stopped.store(true, std::sync::atomic::Ordering::Relaxed),
+        },
+    );
+    assert!(matches!(cancelled, Err(why) if why == super::candidates::SEARCH_CANCELLED));
+    let outcome = suggest_placements(world, moving, fixed, &ask).unwrap();
+    let candidates = &outcome.candidates;
     assert!(
         candidates.iter().any(|c| c.valid
             && c.free.iter().any(|f| matches!(
@@ -235,7 +267,6 @@ fn unplaced_models_need_placement_with_helix_candidate_and_collapsed_twins() {
             ))),
         "{candidates:#?}"
     );
-    let _ = equivalents_collapsed;
     let ids: std::collections::BTreeSet<_> = candidates.iter().map(|c| &c.candidate_id).collect();
     assert_eq!(ids.len(), candidates.len(), "stable, unique candidate ids");
     assert!(
@@ -243,8 +274,11 @@ fn unplaced_models_need_placement_with_helix_candidate_and_collapsed_twins() {
             .iter()
             .all(|c| !c.distinguishing.is_empty() && !c.evidence.is_empty())
     );
-    assert!(auto_place.is_none(), "several are valid: the user chooses");
-    // The same call again gives the same ids.
+    assert!(
+        outcome.auto_place.is_none(),
+        "several are valid: the user chooses"
+    );
+    // A cached search still leaves compilation independent of candidates.
     let again = compiled(&nut_vs_screw("no_overlap", json!({})), &snap);
     assert_eq!(c.diagnostics, again.diagnostics);
 }
@@ -1383,6 +1417,129 @@ fn several_fixed_faces_ask_for_the_cavity_they_bound() {
 }
 
 #[test]
+fn placement_selection_resolves_both_inward_walls_in_order() {
+    use super::faces::{FaceProbe, PlaneFacing, model_faces, resolve_selection};
+    use glam::DVec3;
+
+    let dir = project(&[("block.stl", pocket_block())]);
+    let world = PlacementWorld::load(dir.path()).unwrap();
+    let block = model("block.stl");
+    let faces = model_faces(&world, &block).unwrap();
+    let mut walls = faces
+        .faces
+        .iter()
+        .filter(|face| {
+            face.normal.is_some_and(|normal| normal[0].abs() > 0.99)
+                && face.center[0].abs() < 7.0
+                && face.center[2] > 0.0
+        })
+        .collect::<Vec<_>>();
+    walls.sort_by(|a, b| a.center[0].total_cmp(&b.center[0]));
+    assert_eq!(walls.len(), 2);
+    let probes = walls
+        .iter()
+        .enumerate()
+        .map(|(index, face)| {
+            (
+                crate::tools::Entity {
+                    revision: "r1".into(),
+                    instance_id: "model/item_1".into(),
+                    entity_id: format!("face:{index}"),
+                },
+                Ok(FaceProbe {
+                    point: DVec3::from_array(face.center),
+                    normal: face.normal.map(DVec3::from_array),
+                    radius: None,
+                    planar: true,
+                }),
+            )
+        })
+        .collect();
+    let selected = resolve_selection(&world, block, probes).unwrap();
+    assert_eq!(
+        selected.faces[0].placement_face.as_ref().unwrap().face,
+        walls[0].face
+    );
+    assert_eq!(
+        selected.faces[1].placement_face.as_ref().unwrap().face,
+        walls[1].face
+    );
+    let pair = &selected.parallel_planes[0];
+    assert_eq!(pair.indices, [0, 1]);
+    assert_eq!(pair.facing, PlaneFacing::Inward);
+    assert!((pair.separation_mm - 12.0).abs() < 1e-4);
+}
+
+#[test]
+fn assembly_pose_uses_one_connected_pose_and_keeps_thread_evidence_inconclusive() {
+    use super::assembly_pose::{PoseCheck, PoseMeasurement, Verdict, evaluate};
+
+    let (dir, screw, nut) = placed_nut();
+    let washer = choose(
+        dir.path(),
+        "washer.stl",
+        FixedRef::Instance {
+            instance: screw.clone(),
+        },
+    )
+    .instance;
+    let world = PlacementWorld::load(dir.path()).unwrap();
+    let reply = evaluate(
+        &world,
+        vec![
+            PoseCheck::NoOverlap {
+                instances: [screw.clone(), washer.clone()],
+                max_depth_mm: None,
+            },
+            PoseCheck::NoOverlap {
+                instances: [screw.clone(), nut.clone()],
+                max_depth_mm: None,
+            },
+            PoseCheck::ThreadEvidence {
+                instances: [screw.clone(), nut.clone()],
+            },
+        ],
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(reply.verdict, Verdict::Inconclusive);
+    assert_eq!(reply.instances.len(), 3);
+    for id in [&screw, &nut, &washer] {
+        assert_eq!(reply.instances[id].pose, world.pose(id).unwrap());
+    }
+    assert!(
+        reply.checks[..2]
+            .iter()
+            .all(|check| check.verdict == Verdict::Pass)
+    );
+    assert!(
+        matches!(&reply.checks[2].measurement, Some(PoseMeasurement::ThreadEvidence { mates }) if !mates.is_empty())
+    );
+
+    let disconnected = crate::placements::Placement::ground(
+        world.find(&washer).unwrap().part.clone(),
+        ChosenBy::User,
+    );
+    let id = disconnected.instance.clone();
+    crate::placements::save(dir.path(), &disconnected).unwrap();
+    let separated = PlacementWorld::load(dir.path()).unwrap();
+    let result = evaluate(
+        &separated,
+        vec![PoseCheck::NoOverlap {
+            instances: [screw, id],
+            max_depth_mm: None,
+        }],
+        &|| false,
+    );
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("different placement assembly")
+    );
+}
+
+#[test]
 fn an_existing_placement_away_from_the_picked_face_is_not_used_in_its_place() {
     use crate::requirements::ir::FaceRef;
 
@@ -1518,6 +1675,59 @@ fn compiling_captures_the_identity_of_a_kept_face_and_saves_it() {
         stored(&c).claims[0].placement_faces[0].identity,
         kept.identity
     );
+}
+
+#[test]
+fn exact_slot_picks_keep_their_ids_and_legacy_walls_keep_their_set() {
+    use crate::requirements::ir::FaceRef;
+    let mut slot = pocket_block();
+    // Two long opposing walls have the same size, and the short ends are
+    // distinguishable. A square pocket can have *two* plausible wall pairs.
+    for vertex in &mut slot.vertices {
+        vertex.y *= 4.0;
+    }
+    let dir = project(&[
+        ("block.stl", slot),
+        ("nut.stl", crate::mates::test_meshes::cuboid(10.0, 10.0, 6.0)),
+    ]);
+    let snap = snapshot(dir.path(), &["block.stl", "nut.stl"]);
+    let world = snap.placements.as_deref().unwrap();
+    let block = model("block.stl");
+    let mut picks: Vec<_> = super::faces::model_faces(world, &block).unwrap().faces.into_iter()
+        .filter(|f| f.normal.is_some_and(|n| n[0].abs() > 0.99)
+            && f.center[0].abs() < 7.0 && f.center[2] > 0.0)
+        .map(|f| FaceRef::new(block.clone(), f.face))
+        .collect();
+    assert_eq!(picks.len(), 2);
+    picks.reverse();
+    let mut req = requirement("no_overlap", part("nut.stl", None), part("block.stl", None), json!({}));
+    req.claims[0].placement_faces = picks.clone();
+    let first = compiled(&req, &snap);
+    assert!(face_errors(&first).is_empty());
+    let saved = stored(&first);
+    let next = compiled(&saved, &snap);
+    assert!(face_errors(&next).is_empty());
+    for (resolved, pick) in next.requirement.claims[0].placement_faces.iter().zip(&picks) {
+        assert_eq!(resolved.resolved.as_deref(), Some(pick.face.as_str()));
+        assert!(resolved.picked_fingerprint.is_some());
+    }
+
+    let mut legacy = saved;
+    for face in &mut legacy.claims[0].placement_faces {
+        face.picked_fingerprint = None;
+    }
+    let next = compiled(&legacy, &snap);
+    assert!(face_errors(&next).is_empty(), "{:?}", next.diagnostics);
+    let mut actual: Vec<_> = next.requirement.claims[0].placement_faces.iter()
+        .map(|f| f.resolved.as_deref().unwrap()).collect();
+    let mut expected: Vec<_> = picks.iter().map(|f| f.face.as_str()).collect();
+    actual.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
+
+    req.claims[0].placement_faces[0].picked_fingerprint = Some("0".repeat(64));
+    let stale = compiled(&req, &snap);
+    assert!(face_errors(&stale).iter().any(|e| e.message.contains("earlier geometry")));
 }
 
 #[test]

@@ -25,7 +25,7 @@ use super::world::PlacementWorld;
 use crate::placements::PartGeometry;
 use crate::placements::identity::{
     EntityIdentity, Reidentified, ReidentifiedAxis, ReidentifiedEdge, capture, reidentify,
-    reidentify_axis, reidentify_edge,
+    reidentify_axis, reidentify_edge, reidentify_with_pins,
 };
 use crate::requirements::bind::parse_chips;
 use crate::requirements::diagnostics::{Diagnostic, DiagnosticCode};
@@ -51,12 +51,15 @@ fn geometry_of(world: &PlacementWorld, model: &ModelRef) -> Result<Arc<PartGeome
         .ok_or_else(|| format!("the geometry of {} could not be read", model.entry))
 }
 
-/// How the user knows the face: its chip letter when the text has one.
-fn label(req: &Requirement, face: &FaceRef) -> String {
-    let letter = parse_chips(&req.text)
+fn face_chip(req: &Requirement, face: &FaceRef) -> Option<crate::requirements::bind::Chip> {
+    parse_chips(&req.text)
         .into_iter()
         .find(|c| c.model == face.model && c.face.as_deref() == Some(face.face.as_str()))
-        .and_then(|c| c.face_letter);
+}
+
+/// How the user knows the face: its chip letter when the text has one.
+fn label(req: &Requirement, face: &FaceRef) -> String {
+    let letter = face_chip(req, face).and_then(|c| c.face_letter);
     let name = super::display_name(&super::placement_key(&face.model));
     match letter {
         Some(l) => format!("face {l} ({}) on {name}", face.face),
@@ -88,6 +91,10 @@ pub fn identify_faces(req: &mut Requirement, snap: &WorkspaceSnapshot) -> Vec<Di
         }
         for model in models {
             let at = |i: usize| format!("claims[{ci}].placement_faces[{i}]");
+            let issue = |i, face: &FaceRef, message| {
+                unidentified(at(i), message)
+                    .with_span(face_chip(&snapshot, face).map(|chip| chip.span))
+            };
             let mine: Vec<usize> = (0..claim.placement_faces.len())
                 .filter(|&i| claim.placement_faces[i].model == model)
                 .collect();
@@ -96,8 +103,9 @@ pub fn identify_faces(req: &mut Requirement, snap: &WorkspaceSnapshot) -> Vec<Di
                 Err(why) => {
                     for &i in &mine {
                         let f = &claim.placement_faces[i];
-                        out.push(unidentified(
-                            at(i),
+                        out.push(issue(
+                            i,
+                            f,
                             format!(
                                 "{} cannot be found again: {why}. Pick the face again once the model is available",
                                 label(&snapshot, f)
@@ -107,6 +115,19 @@ pub fn identify_faces(req: &mut Requirement, snap: &WorkspaceSnapshot) -> Vec<Di
                     continue;
                 }
             };
+            let fingerprint = &world.files[&super::placement_key(&model)];
+            // File content pins its fitted IDs. Geometry matching is needed
+            // only when the file changed or the reference predates this pin.
+            for &i in &mine {
+                let f = &mut claim.placement_faces[i];
+                f.resolved = None;
+                if f.identity.is_some()
+                    && f.picked_fingerprint.as_ref() == Some(fingerprint)
+                    && geometry.index_of(&f.face).is_some()
+                {
+                    f.resolved = Some(f.face.clone());
+                }
+            }
             // Faces without an identity: capture, jointly.
             let fresh: Vec<usize> = mine
                 .iter()
@@ -117,13 +138,24 @@ pub fn identify_faces(req: &mut Requirement, snap: &WorkspaceSnapshot) -> Vec<Di
             let mut capturable = Vec::new();
             for &i in &fresh {
                 let f = &claim.placement_faces[i];
+                if f.picked_fingerprint
+                    .as_ref()
+                    .is_some_and(|picked| picked != fingerprint)
+                {
+                    out.push(issue(i, f, format!(
+                        "{} was picked on an earlier geometry of {}. Pick it again on the current model",
+                        label(&snapshot, f), model.entry,
+                    )));
+                    continue;
+                }
                 match geometry.index_of(&f.face) {
                     Some(k) => {
                         indices.push(k);
                         capturable.push(i);
                     }
-                    None => out.push(unidentified(
-                        at(i),
+                    None => out.push(issue(
+                        i,
+                        f,
                         format!(
                             "{} has no such face in {} (describe_model_faces lists its faces). Pick the face again",
                             label(&snapshot, f),
@@ -135,6 +167,7 @@ pub fn identify_faces(req: &mut Requirement, snap: &WorkspaceSnapshot) -> Vec<Di
             for (i, identity) in capturable.into_iter().zip(capture(&geometry, &indices)) {
                 let f = &mut claim.placement_faces[i];
                 f.identity = Some(identity);
+                f.picked_fingerprint = Some(fingerprint.clone());
                 // Captured from the current geometry: the id is current.
                 f.resolved = Some(f.face.clone());
             }
@@ -142,7 +175,7 @@ pub fn identify_faces(req: &mut Requirement, snap: &WorkspaceSnapshot) -> Vec<Di
             let stored: Vec<usize> = mine
                 .iter()
                 .copied()
-                .filter(|i| !fresh.contains(i))
+                .filter(|&i| claim.placement_faces[i].identity.is_some())
                 .collect();
             if stored.is_empty() {
                 continue;
@@ -151,7 +184,21 @@ pub fn identify_faces(req: &mut Requirement, snap: &WorkspaceSnapshot) -> Vec<Di
                 .iter()
                 .filter_map(|&i| claim.placement_faces[i].identity.clone())
                 .collect();
-            for (&i, found) in stored.iter().zip(reidentify(&identities, &geometry)) {
+            let pins: Vec<_> = stored
+                .iter()
+                .map(|&i| {
+                    claim.placement_faces[i]
+                        .resolved
+                        .as_deref()
+                        .and_then(|id| geometry.index_of(id))
+                })
+                .collect();
+            if pins.iter().all(Option::is_some) {
+                continue;
+            }
+            let found =
+                reidentify_with_pins(&identities, &geometry, &pins, claim.placement.is_any());
+            for (&i, found) in stored.iter().zip(found) {
                 let f = &mut claim.placement_faces[i];
                 match found {
                     Reidentified::Unique { index } => {
@@ -159,8 +206,9 @@ pub fn identify_faces(req: &mut Requirement, snap: &WorkspaceSnapshot) -> Vec<Di
                     }
                     Reidentified::Missing { reason } => {
                         f.resolved = None;
-                        out.push(unidentified(
-                            at(i),
+                        out.push(issue(
+                            i,
+                            f,
                             format!(
                                 "{} cannot be found in {} as it is now: {reason}. The claim is not checked without it; pick the face again",
                                 label(&snapshot, f),
@@ -175,8 +223,9 @@ pub fn identify_faces(req: &mut Requirement, snap: &WorkspaceSnapshot) -> Vec<Di
                             .filter_map(|&k| geometry.features.get(k))
                             .map(|x| x.id.as_str())
                             .collect();
-                        out.push(unidentified(
-                            at(i),
+                        out.push(issue(
+                            i,
+                            f,
                             format!(
                                 "{} fits several faces of {} equally well ({}): {reason}. The claim is not checked until the face is picked again",
                                 label(&snapshot, f),

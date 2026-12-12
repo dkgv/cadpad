@@ -15,6 +15,7 @@ pub mod compile;
 pub mod coverage;
 pub mod diagnostics;
 pub mod dispatch;
+pub mod draft;
 pub mod evaluate;
 pub mod expand;
 pub mod fasteners;

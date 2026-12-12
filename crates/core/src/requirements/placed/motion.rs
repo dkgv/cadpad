@@ -34,7 +34,9 @@
 //! a pin) rather than judged on a coarser grid. A spin is dropped only when
 //! the part is provably symmetric about its axis (its surface posed at two
 //! odd angles coincides with itself), and the description says so.
-use crate::mates::measure::{OverlapTracker, PreparedMesh, surface_deviation_capped};
+use crate::mates::measure::{
+    HEAVY_MESH_TRIANGLES, OverlapTracker, PreparedMesh, surface_deviation_capped,
+};
 use crate::mates::types::{Candidate, Feature, Freedom, Mesh, Pose};
 use crate::placements::assembly::{Fixed, PlacedPartner, solutions};
 use crate::placements::hint::{HintFrame, nearest_to_hint};
@@ -168,7 +170,12 @@ pub fn motion_of(world: &PlacementWorld, placement: &Placement) -> Result<Option
         play: Vec::new(),
     };
     // A part held by its partners has play, as when it was placed.
-    if !motion.freedoms.is_empty()
+    // Skipped on a heavy assembly: the exact 0.1 mm walk builds an overlap
+    // tracker over every triangle, which is what closed the app. Without
+    // it the part is simply judged along its whole free motion.
+    let heavy = moving.mesh.triangles.len() + fixed.mesh.triangles.len() >= HEAVY_MESH_TRIANGLES;
+    if !heavy
+        && !motion.freedoms.is_empty()
         && let (Ok(m), Ok(f)) = (
             PreparedMesh::new(&moving.mesh),
             PreparedMesh::new(&fixed.mesh),
@@ -206,6 +213,27 @@ pub fn hold_play(
     fixed: &PreparedMesh,
     max_overlap: f64,
 ) {
+    hold_play_until(motion, moving_mesh, moving, fixed, max_overlap, &|| false);
+}
+
+pub(crate) fn hold_play_until(
+    motion: &mut Motion,
+    moving_mesh: &Mesh,
+    moving: &PreparedMesh,
+    fixed: &PreparedMesh,
+    max_overlap: f64,
+    cancelled: &dyn Fn() -> bool,
+) {
+    if cancelled()
+        || !motion.freedoms.iter().any(|free| {
+            matches!(
+                free,
+                Freedom::Slide { range: Some(_), .. } | Freedom::Spin { range: None, .. }
+            )
+        })
+    {
+        return;
+    }
     use crate::mates::measure::overlap_depth;
     let depth = |pose: &Pose| overlap_depth(moving, pose, fixed, &Pose::IDENTITY).ok();
     if depth(&motion.reference).is_none_or(|d| d > max_overlap) {
@@ -215,7 +243,13 @@ pub fn hold_play(
     // How far `at` can go each way before overlapping, if it is stopped
     // within `limit` (+ one step) both ways. Each way is one walk, measured
     // with a tracker: probes along it reuse what earlier ones proved.
-    let stopped = |at: &dyn Fn(f64) -> Pose, step: f64, limit: [f64; 2]| -> Option<[f64; 2]> {
+    // `mm_per_param` turns the tracker's point-motion budget into this
+    // freedom's parameter (1 for a slide in mm, the part's radius for a spin).
+    let stopped = |at: &dyn Fn(f64) -> Pose,
+                   step: f64,
+                   limit: [f64; 2],
+                   mm_per_param: f64|
+     -> Option<[f64; 2]> {
         let reach = |sign: f64, limit: f64| -> Option<f64> {
             // Open meshes cannot be judged: stopped at once, as when
             // `overlap_depth` errs.
@@ -226,14 +260,34 @@ pub fn hold_play(
             loop {
                 let next = t + step;
                 // A little past the end, so a wall right at it still counts.
-                if next > limit + step * 1.5 {
+                if cancelled() || next > limit + step * 1.5 {
                     return None;
                 }
                 let pose = at(sign * next);
-                if tracker.depth(&pose, &Pose::IDENTITY) > max_overlap {
+                let depth = tracker.depth_up_to(&pose, &Pose::IDENTITY, max_overlap, cancelled);
+                if depth > max_overlap {
                     return Some(t);
                 }
                 t = next;
+                // Clear, and the samples cannot meet for `room` more. The
+                // poses in between are clear too, so the grid point where
+                // the wall starts is unchanged. In contact, room is 0 and
+                // the walk stays on the 0.1 mm step.
+                if depth == 0.0 {
+                    let room = tracker.slide_room() / mm_per_param.max(1e-9);
+                    // One step of margin: the tracker's bound is strict, and
+                    // the next probe has to land inside what was proved.
+                    let usable = room - step;
+                    if t + usable >= limit + step * 1.5 {
+                        return None;
+                    }
+                    let steps = ((usable - step) / step).floor().max(0.0);
+                    let max_steps = ((limit + step * 1.5 - (t + step)) / step).floor().max(0.0);
+                    let steps = steps.min(max_steps);
+                    if steps >= 1.0 {
+                        t += step * steps;
+                    }
+                }
             }
         };
         Some([-reach(-1.0, limit[0])?, reach(1.0, limit[1])?])
@@ -247,7 +301,7 @@ pub fn hold_play(
             } => {
                 let w = DVec3::from_array(*direction).normalize();
                 let at = |t: f64| Pose::new(DQuat::IDENTITY, w * t).then_after(&reference);
-                stopped(&at, ARC_STEP_MM, [(-lo).max(0.0), hi.max(0.0)]).map(|range| {
+                stopped(&at, ARC_STEP_MM, [(-lo).max(0.0), hi.max(0.0)], 1.0).map(|range| {
                     Freedom::Slide {
                         direction: *direction,
                         range: Some(range),
@@ -263,10 +317,11 @@ pub fn hold_play(
                     DVec3::from_array(*axis_point),
                     DVec3::from_array(*axis).normalize(),
                 );
-                let step = ARC_STEP_MM / max_radius(moving_mesh, &reference, c, u).max(1e-3);
+                let radius = max_radius(moving_mesh, &reference, c, u).max(1e-3);
+                let step = ARC_STEP_MM / radius;
                 let half = std::f64::consts::PI - step;
                 let at = |a: f64| spin(c, u, a).then_after(&reference);
-                stopped(&at, step, [half, half]).map(|range| Freedom::Spin {
+                stopped(&at, step, [half, half], radius).map(|range| Freedom::Spin {
                     axis_point: *axis_point,
                     axis: *axis,
                     range: Some(range),

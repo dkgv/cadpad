@@ -380,6 +380,7 @@ fn main() {
             close_requirement_replay,
             agents::place_model,
             agents::suggest_placements,
+            agents::search_placements,
             agents::find_model_face,
             agents::list_placements,
             agents::remove_placement,

@@ -71,6 +71,8 @@ pub struct ModelFacesReply {
 pub struct FoundFace {
     pub model: ModelRef,
     pub face: FaceInfo,
+    /// Content fingerprint of the fitted geometry this ID refers to.
+    pub picked_fingerprint: String,
     /// `exact`: the selection lies on this face; `nearest`: no face fits the
     /// selection's measurements, this one is closest (say so to the user).
     pub fit: String,
@@ -102,6 +104,70 @@ pub struct FindModelFaceArgs {
     /// workspace shows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelRef>,
+}
+
+/// Resolve several picks from one model tab in a single call.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InspectPlacementSelectionArgs {
+    pub workspace_id: String,
+    /// Faces from get_selection, in selection order, from one revision of this tab.
+    pub entities: Vec<crate::tools::Entity>,
+    /// Defaults to the model opened in the tab.
+    pub model: Option<ModelRef>,
+}
+
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct PlacementSelection {
+    pub model: ModelRef,
+    pub faces: Vec<SelectedPlacementFace>,
+    pub parallel_planes: Vec<SelectedPlanePair>,
+}
+
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct SelectedPlacementFace {
+    pub entity: crate::tools::Entity,
+    pub found: Option<FoundFace>,
+    /// Ready to copy into placement_faces, only when the match is unambiguous and exact.
+    pub placement_face: Option<super::super::ir::FaceRef>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct SelectedPlanePair {
+    /// Indices into faces, in selection order.
+    pub indices: [usize; 2],
+    pub separation_mm: f64,
+    pub facing: PlaneFacing,
+}
+
+#[derive(Clone, Debug, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaneFacing {
+    Inward,
+    Outward,
+    SameDirection,
+    Coincident,
+}
+
+fn plane_pair(a: &FaceInfo, b: &FaceInfo) -> Option<(f64, PlaneFacing)> {
+    let a_normal = DVec3::from_array(a.normal?).try_normalize()?;
+    let b_normal = DVec3::from_array(b.normal?).try_normalize()?;
+    let dot = a_normal.dot(b_normal);
+    if dot.abs() < 0.99999 || a.face == b.face {
+        return None;
+    }
+    let distance = (DVec3::from_array(b.center) - DVec3::from_array(a.center)).dot(a_normal);
+    let facing = if distance.abs() < 1e-6 {
+        PlaneFacing::Coincident
+    } else if dot > 0.0 {
+        PlaneFacing::SameDirection
+    } else if distance > 0.0 {
+        PlaneFacing::Inward
+    } else {
+        PlaneFacing::Outward
+    };
+    Some((distance.abs(), facing))
 }
 
 /// What a selection measured: a point on (or, for a curved face, the
@@ -371,10 +437,18 @@ pub fn faces_at(g: &PartGeometry, probe: &FaceProbe) -> (Vec<usize>, bool) {
     (nearest.into_iter().collect(), false)
 }
 
+pub(super) fn feature_center(geometry: &PartGeometry, index: usize) -> DVec3 {
+    crate::placements::signature::centroid_of(
+        &geometry.mesh,
+        geometry.features[index].triangles.iter().map(|&triangle| triangle as usize),
+    )
+}
+
 /// Why two placed instances are not together the way the picked faces say,
 /// or `None` when they are. The faces of one side say where the other side
 /// sits: with two or more, its posed centre lies in the box of those faces
-/// (plus [`super::candidates::REGION_TOLERANCE_MM`]), as for a candidate;
+/// (plus [`super::candidates::REGION_TOLERANCE_MM`]), using the selected
+/// moving feature's centre when given, as for a candidate;
 /// with one, the other part touches that face. A placement made before the
 /// faces were picked (or from other faces) is therefore never used silently
 /// in their place.
@@ -423,8 +497,14 @@ pub fn placement_misses_faces(
                 hi = hi.max(*c);
             }
             let pad = DVec3::splat(super::candidates::REGION_TOLERANCE_MM);
-            let centre = other_pose
-                .apply(crate::placements::signature::PartFrame::of(&other_geometry.mesh).centroid);
+            let moving_feature = faces.iter()
+                .find(|f| super::placement_key(&f.model) == other.part.last_path)
+                .and_then(|f| other_geometry.index_of(&f.face));
+            let anchor = moving_feature.map_or_else(
+                || crate::placements::signature::PartFrame::of(&other_geometry.mesh).centroid,
+                |index| feature_center(other_geometry, index),
+            );
+            let centre = other_pose.apply(anchor);
             !(centre.cmpge(lo - pad).all() && centre.cmple(hi + pad).all())
         } else {
             let tol = 0.05_f64.max(
@@ -465,6 +545,71 @@ pub fn placement_misses_faces(
     None
 }
 
+pub(super) fn resolve_selection(
+    world: &PlacementWorld,
+    model: ModelRef,
+    probes: Vec<(crate::tools::Entity, std::result::Result<FaceProbe, String>)>,
+) -> std::result::Result<PlacementSelection, String> {
+    let geometry = geometry_of(world, &model)?;
+    let roles = ends_of(&geometry.mesh, &geometry.features);
+    let mut faces = Vec::with_capacity(probes.len());
+    for (entity, probe) in probes {
+        let resolved = probe.and_then(|probe| {
+            let (hits, exact) = faces_at(&geometry, &probe);
+            let mut infos = hits
+                .into_iter()
+                .map(|i| face_info(&geometry, i, &roles.ends, &roles.outer));
+            let face = infos
+                .next()
+                .ok_or_else(|| format!("{} has no faces the engine can place by", model.entry))?;
+            Ok(FoundFace {
+                model: model.clone(),
+                face,
+                picked_fingerprint: world.files[&super::placement_key(&model)].clone(),
+                fit: if exact { "exact" } else { "nearest" }.into(),
+                alternatives: infos.collect(),
+            })
+        });
+        let (found, error) = match resolved {
+            Ok(found) => (Some(found), None),
+            Err(error) => (None, Some(error)),
+        };
+        let placement_face = found
+            .as_ref()
+            .filter(|f| f.fit == "exact" && f.alternatives.is_empty())
+            .map(|found| super::super::ir::FaceRef::new(model.clone(), found.face.face.clone()));
+        faces.push(SelectedPlacementFace {
+            entity,
+            found,
+            placement_face,
+            error,
+        });
+    }
+    let mut parallel_planes = Vec::new();
+    for (i, a) in faces.iter().enumerate() {
+        let Some(a) = a.found.as_ref().filter(|_| a.placement_face.is_some()) else {
+            continue;
+        };
+        for (j, b) in faces.iter().enumerate().skip(i + 1) {
+            let Some(b) = b.found.as_ref().filter(|_| b.placement_face.is_some()) else {
+                continue;
+            };
+            if let Some((separation_mm, facing)) = plane_pair(&a.face, &b.face) {
+                parallel_planes.push(SelectedPlanePair {
+                    indices: [i, j],
+                    separation_mm,
+                    facing,
+                });
+            }
+        }
+    }
+    Ok(PlacementSelection {
+        model,
+        faces,
+        parallel_planes,
+    })
+}
+
 impl Core {
     /// `describe_model_faces`.
     pub async fn describe_model_faces(
@@ -484,57 +629,115 @@ impl Core {
 
     /// `find_model_face`.
     pub async fn find_model_face(&self, actor: &str, args: FindModelFaceArgs) -> Result<FoundFace> {
+        self.ensure_actor_active(actor)?;
+        let model = self
+            .placement_selection_model(&args.workspace_id, args.model)
+            .await?;
+        let probe = self
+            .selected_face_probe(actor, &args.workspace_id, &args.entity)
+            .await?;
+        let reply = self
+            .resolve_placement_probes(
+                actor,
+                &args.workspace_id,
+                model,
+                vec![(args.entity, Ok(probe))],
+            )
+            .await?;
+        let selected = reply
+            .faces
+            .into_iter()
+            .next()
+            .expect("one face was requested");
+        selected.found.ok_or_else(|| {
+            Error::domain(
+                "INVALID_PLACEMENT",
+                selected
+                    .error
+                    .unwrap_or_else(|| "Face could not be resolved".into()),
+            )
+        })
+    }
+
+    pub async fn inspect_placement_selection(
+        &self,
+        actor: &str,
+        args: InspectPlacementSelectionArgs,
+    ) -> Result<PlacementSelection> {
+        self.ensure_actor_active(actor)?;
         let invalid = |m: String| Error::domain("INVALID_PLACEMENT", m);
-        let model = match args.model {
+        let Some(first) = args.entities.first() else {
+            return Err(invalid("Select between one and sixteen faces".into()));
+        };
+        if args.entities.len() > 16 || args.entities.iter().any(|e| e.revision != first.revision) {
+            return Err(invalid(
+                "Select at most sixteen faces in one revision of this model tab".into(),
+            ));
+        }
+        let model = self
+            .placement_selection_model(&args.workspace_id, args.model)
+            .await?;
+        let mut probes = Vec::with_capacity(args.entities.len());
+        for entity in args.entities {
+            let probe = self
+                .selected_face_probe(actor, &args.workspace_id, &entity)
+                .await;
+            probes.push((entity, probe.map_err(|e| e.to_string())));
+        }
+        self.resolve_placement_probes(actor, &args.workspace_id, model, probes)
+            .await
+    }
+
+    async fn placement_selection_model(
+        &self,
+        workspace_id: &str,
+        model: Option<ModelRef>,
+    ) -> Result<ModelRef> {
+        let invalid = |m: String| Error::domain("INVALID_PLACEMENT", m);
+        let model = match model {
             Some(m) => m,
             None => self
-                .requirement_view_model(&args.workspace_id)
+                .requirement_view_model(workspace_id)
                 .await?
                 .ok_or_else(|| {
-                    invalid(
-                        "the selection is not in a model file's tab; pass the model file".into(),
-                    )
+                    invalid("the selection is not in a model tab; pass the model explicitly".into())
                 })?,
         };
         if !super::is_placeable_model(&model) {
             return Err(invalid(format!(
-                "{} is not a model the engine can place (an STL or STEP file, or a code model)",
+                "{} is not a model the engine can place",
                 model.entry
             )));
         }
-        let entity = &args.entity;
-        // Picking is version-agnostic: measure the face from the stored
-        // display mesh of the selection's revision (no worker, no rebuild).
-        let probe = match self.display_face_probe(&args.workspace_id, entity).await {
-            Some(probe) => probe,
-            None => {
-                self.inspect_face_probe(actor, &args.workspace_id, entity)
-                    .await?
-            }
-        };
-        self.ensure_tessellations(&args.workspace_id, actor, &[super::placement_key(&model)])
+        Ok(model)
+    }
+
+    async fn selected_face_probe(
+        &self,
+        actor: &str,
+        workspace_id: &str,
+        entity: &crate::tools::Entity,
+    ) -> Result<FaceProbe> {
+        match self.display_face_probe(workspace_id, entity).await {
+            Some(probe) => Ok(probe),
+            None => self.inspect_face_probe(actor, workspace_id, entity).await,
+        }
+    }
+
+    async fn resolve_placement_probes(
+        &self,
+        actor: &str,
+        workspace_id: &str,
+        model: ModelRef,
+        probes: Vec<(crate::tools::Entity, std::result::Result<FaceProbe, String>)>,
+    ) -> Result<PlacementSelection> {
+        self.ensure_tessellations(workspace_id, actor, &[super::placement_key(&model)])
             .await?;
-        let world = self.placement_world_of(&args.workspace_id).await?;
-        tokio::task::spawn_blocking(move || {
-            let g = geometry_of(&world, &model)?;
-            let found = ends_of(&g.mesh, &g.features);
-            let (hits, exact) = faces_at(&g, &probe);
-            let mut infos = hits
-                .into_iter()
-                .map(|i| face_info(&g, i, &found.ends, &found.outer));
-            let face = infos
-                .next()
-                .ok_or_else(|| format!("{} has no faces the engine can place by", model.entry))?;
-            Ok(FoundFace {
-                model,
-                face,
-                fit: if exact { "exact" } else { "nearest" }.to_string(),
-                alternatives: infos.collect(),
-            })
-        })
-        .await
-        .map_err(|e| Error::domain("RUN_INTERRUPTED", e.to_string()))?
-        .map_err(invalid)
+        let world = self.placement_world_of(workspace_id).await?;
+        tokio::task::spawn_blocking(move || resolve_selection(&world, model, probes))
+            .await
+            .map_err(|e| Error::domain("RUN_INTERRUPTED", e.to_string()))?
+            .map_err(|e| Error::domain("INVALID_PLACEMENT", e))
     }
 
     /// The probe of a picked face from the worker's `inspect`, for when the
@@ -605,7 +808,7 @@ impl Core {
         })
     }
 
-    async fn placement_world_of(&self, workspace_id: &str) -> Result<PlacementWorld> {
+    pub(crate) async fn placement_world_of(&self, workspace_id: &str) -> Result<PlacementWorld> {
         let owner = self.requirement_owner(workspace_id).await?;
         let directory = self.project_directory(&owner).await?;
         let source = self.placement_source(&directory);

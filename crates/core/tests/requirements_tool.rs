@@ -287,6 +287,64 @@ async fn project_settings_survive_folder_save_and_reopen() {
     core.save_project_folder(&ws, &revision, Some(directory.clone()))
         .await
         .unwrap();
+    assert!(directory.join(".cadpad/requirements.json").is_file());
+    assert!(!directory.join("requirements.json").exists());
+
+    let reopened = Core::open(
+        temp.path().join("app-after-open"),
+        WorkerConfig::bundled("unused".into()),
+    )
+    .await
+    .unwrap();
+    let opened = reopened
+        .open_project(directory, "local-user")
+        .await
+        .unwrap();
+    let restored = call(
+        &reopened,
+        &opened.workspace_id,
+        None,
+        json!({"action":"list"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored["settings"]["max_states"], 96);
+}
+
+#[tokio::test]
+async fn legacy_save_keeps_requirements_inside_cadpad() {
+    let temp = tempfile::tempdir().unwrap();
+    let core = Core::open(
+        temp.path().join("app-before-save"),
+        WorkerConfig::bundled("unused".into()),
+    )
+    .await
+    .unwrap();
+    let ws = core.create_workspace("empty project").await.unwrap();
+    let listed = call(&core, &ws, None, json!({"action":"list"}))
+        .await
+        .unwrap();
+    core.set_requirement_settings(SettingsRequest {
+        workspace_id: ws.clone(),
+        expected_catalog: Some(listed["catalog"].as_str().unwrap().into()),
+        settings: ProjectSettings {
+            max_states: 96,
+            ..ProjectSettings::default()
+        },
+    })
+    .await
+    .unwrap();
+    let revision = core.get_project(&ws).await.unwrap()["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let directory = temp.path().join("saved-legacy-project");
+    core.save_project(&ws, &revision, Some(directory.clone()))
+        .await
+        .unwrap();
+    assert!(directory.join("project.json").is_file());
+    assert!(directory.join(".cadpad/requirements.json").is_file());
+    assert!(!directory.join("requirements.json").exists());
 
     let reopened = Core::open(
         temp.path().join("app-after-open"),
@@ -357,4 +415,74 @@ async fn agents_cannot_run_drafts_and_approval_refuses_errors() {
         .unwrap();
     assert_eq!(after["catalog"], json!(catalog));
     assert_eq!(after["requirements"][0]["approval"], "draft");
+}
+
+#[tokio::test]
+async fn drafting_preserves_exact_unverified_intent_and_edits_by_id() {
+    let (_temp, core, ws) = open().await;
+    let first = "At the shared pose, the screw must thread into the crown.";
+    let context_id = core.stash_requirement_context(&ws, first.into(), None);
+    let create = core
+        .dispatch(
+            &context(),
+            "draft_requirement",
+            json!({
+                "workspace_id": ws,
+                "name": "Screw engagement",
+                "context_id": context_id,
+                "id": "an-edit-the-user-did-not-submit",
+                "text": "A paraphrase from the agent.",
+                "relationships": [{
+                    "id": "thread",
+                    "quote": first,
+                    "check": {
+                        "kind": "thread_engagement",
+                        "screw": {"model": {"entry": "screw.stl", "builder": "$file"}, "part": {"name": "screw"}},
+                        "threaded_part": {"model": {"entry": "crown.stl", "builder": "$file"}, "part": {"name": "crown"}}
+                    }
+                }]
+            }),
+        )
+        .await
+        .unwrap();
+    let id = create["id"].as_str().unwrap();
+    assert!(create["diagnostics"].as_array().unwrap().iter().any(|d| {
+        d["code"] == "W_REQUIREMENT_UNVERIFIED"
+            && d["message"].as_str().unwrap().contains("shared pose")
+    }));
+    let list = call(&core, &ws, None, json!({"action": "list"}))
+        .await
+        .unwrap();
+    let saved = &list["requirements"][0];
+    assert_eq!(saved["text"], first);
+    assert_eq!(saved["approval"], "draft");
+
+    let edited = "The crown must slide 10 mm toward −X.";
+    let args = json!({
+        "workspace_id": ws,
+        "id": id,
+        "expected_catalog": list["catalog"],
+        "name": "Crown slide",
+        "text": edited,
+        "relationships": [{
+            "id": "direction",
+            "quote": edited,
+            "check": {"kind": "unverified", "reason": "The requested slide direction and distance are unverified."}
+        }]
+    });
+    let updated = core
+        .dispatch(&context(), "draft_requirement", args.clone())
+        .await
+        .unwrap();
+    assert_eq!(updated["id"], id);
+    let list = call(&core, &ws, None, json!({"action": "list"}))
+        .await
+        .unwrap();
+    assert_eq!(list["requirements"].as_array().unwrap().len(), 1);
+    assert_eq!(list["requirements"][0]["text"], edited);
+    let error = core
+        .dispatch(&context(), "draft_requirement", args)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("catalog changed"));
 }

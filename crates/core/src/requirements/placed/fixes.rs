@@ -151,10 +151,20 @@ fn placement_fixes(diagnostics: &[Diagnostic]) -> Vec<Fix> {
     let mut seen: Vec<String> = Vec::new();
     let mut out = Vec::new();
     for diagnostic in diagnostics {
-        let Some(fix @ Fix::ChoosePlacement { moving, fixed, .. }) = &diagnostic.fix else {
+        let Some(
+            fix @ Fix::ChoosePlacement {
+                moving,
+                fixed,
+                intent,
+                faces,
+                replace,
+                ..
+            },
+        ) = &diagnostic.fix
+        else {
             continue;
         };
-        let key = serde_json::json!([moving, fixed]).to_string();
+        let key = serde_json::json!([moving, fixed, intent, faces, replace]).to_string();
         if !seen.contains(&key) {
             seen.push(key);
             out.push(fix.clone());
@@ -223,7 +233,7 @@ impl Core {
     /// The `choose_placement` fixes compile produces for the claims of
     /// `requirement_id` across separate models that are not placed together
     /// (empty when there are none). Same payload as in the diagnostics: the
-    /// moving and fixed refs and the engine's candidates. Saves nothing.
+    /// moving and fixed refs, the placement intent and the selected faces. Saves nothing.
     pub async fn placement_choices_for_requirement(
         &self,
         actor: &str,

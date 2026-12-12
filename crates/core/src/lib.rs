@@ -94,6 +94,16 @@ impl Error {
             details: Value::Null,
         }
     }
+    pub fn with_details(self, details: Value) -> Self {
+        match self {
+            Self::Domain { code, message, .. } => Self::Domain {
+                code,
+                message,
+                details,
+            },
+            other => other,
+        }
+    }
     pub fn code(&self) -> &str {
         match self {
             Self::Domain { code, .. } => code,
@@ -300,6 +310,7 @@ pub struct Core {
     worker_cache: Arc<worker_cache::WorkerCache>,
     native_admission_gate: Arc<Mutex<()>>,
     requirement_runs: Arc<run_queue::Runs>,
+    placement_searches: Arc<run_queue::Runs>,
     requirement_status_refreshes: Arc<requirements::run::StatusRefreshQueue>,
     /// Background re-compiles of saved drafts, per project, so a requirement
     /// list never waits for model builds.
@@ -312,6 +323,7 @@ pub struct Core {
     source_indexes: Arc<project_entry::SourceIndexCache>,
     /// Images attached to chat messages, for CLI agents (`view_attachments`).
     attachments: Arc<attachments::AttachmentStore>,
+    requirement_contexts: Arc<requirements::draft::DraftContexts>,
 }
 fn id() -> String {
     Uuid::new_v4().to_string()
@@ -445,9 +457,11 @@ impl Core {
             requirement_views: Arc::default(),
             source_indexes: Arc::default(),
             attachments: Arc::default(),
+            requirement_contexts: Arc::default(),
             requirement_status_refreshes: Arc::default(),
             requirement_draft_refreshes: Arc::default(),
             requirement_runs: Arc::new(run_queue::Runs::new(run_queue::Kind::REQUIREMENT)),
+            placement_searches: Arc::new(run_queue::Runs::new(run_queue::Kind::PLACEMENT_SEARCH)),
             actor_tokens: Arc::new(std::sync::Mutex::new(HashMap::new())),
             _process_lock: process_lock,
             views: views::ViewService::default(),

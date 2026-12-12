@@ -1606,16 +1606,41 @@ async fn an_stl_nut_is_placed_in_the_pocket_of_a_code_model() {
         .unwrap_or_else(|| panic!("a pocket floor: {faces}"))["face"]
         .clone();
     let ask = json!([{"model": frame, "face": floor}]);
-    let outcome = p
+    let search = p
         .core
         .dispatch(
             &agent(),
-            "suggest_placements",
+            "start_placement_search",
             json!({"workspace_id": p.workspace, "moving_model": nut,
                    "fixed": {"kind": "model", "model": frame}, "faces": ask}),
         )
         .await
         .unwrap();
+    assert_eq!(search["state"], "queued");
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let status = p
+                .core
+                .dispatch(
+                    &agent(),
+                    "get_placement_search",
+                    json!({
+                        "workspace_id": p.workspace, "search_id": search["search_id"],
+                    }),
+                )
+                .await
+                .unwrap();
+            match status["state"].as_str().unwrap() {
+                "queued" | "running" => {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await
+                }
+                "completed" => break status["outcome"].clone(),
+                _ => panic!("search did not complete: {status}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
     // A valid candidate puts the nut down in the pocket.
     let pick = outcome["candidates"]
         .as_array()
@@ -1626,7 +1651,8 @@ async fn an_stl_nut_is_placed_in_the_pocket_of_a_code_model() {
         .as_str()
         .unwrap()
         .to_string();
-    p.core
+    let placed = p
+        .core
         .place_model(
             "user",
             &p.workspace,
@@ -1638,6 +1664,41 @@ async fn an_stl_nut_is_placed_in_the_pocket_of_a_code_model() {
         )
         .await
         .unwrap();
+
+    let fixed = &placed.saved[0];
+    let walls = faces["faces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| {
+            let normal = f["normal"].as_array()?;
+            let center = f["center"].as_array()?;
+            let normal: Vec<_> = normal.iter().map(|n| n.as_f64().unwrap()).collect();
+            let center: Vec<_> = center.iter().map(|n| n.as_f64().unwrap()).collect();
+            (normal[2].abs() < 0.01 && center[0].hypot(center[1]) < 8.0)
+                .then(|| (f["face"].clone(), normal))
+        })
+        .collect::<Vec<_>>();
+    let (a, b) = walls
+        .iter()
+        .enumerate()
+        .find_map(|(i, a)| {
+            walls[i + 1..]
+                .iter()
+                .find(|b| a.1.iter().zip(&b.1).map(|(x, y)| x * y).sum::<f64>() < -0.999)
+                .map(|b| (&a.0, &b.0))
+        })
+        .expect("opposite pocket walls");
+    let shared = p.core.dispatch(&agent(), "inspect_assembly_pose", json!({
+        "workspace_id": p.workspace,
+        "checks": [
+            {"kind": "no_overlap", "instances": [placed.instance, fixed]},
+            {"kind": "between_planes", "moving_instance": placed.instance, "fixed_instance": fixed,
+             "fixed_faces": [a, b]}
+        ]
+    })).await.unwrap();
+    assert_eq!(shared["pose_scope"], "stored_reference_pose");
+    assert_eq!(shared["verdict"], "pass", "{shared}");
 
     let text = "@[nut.stl](nut.stl#$file) does not overlap @[frame](frame.py#slab)";
     let ir = json!({

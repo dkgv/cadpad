@@ -27,6 +27,15 @@ pub struct Kind {
     pub subject: &'static str,
 }
 impl Kind {
+    pub const PLACEMENT_SEARCH: Kind = Kind {
+        resource: "placement_searches",
+        busy: "A placement search is already active for this project or search capacity is full",
+        stale: "This placement search is no longer current",
+        cancelled: "Placement search cancelled",
+        deadline_s: REQUIREMENT_DEADLINE_S,
+        deadline_hint: "narrow the search with selected faces or try a simpler mesh",
+        subject: "Placement search",
+    };
     pub const REQUIREMENT: Kind = Kind {
         resource: "requirement_runs",
         busy: "A requirement run is already active for this project or run capacity is full; stop it or wait for completion",
@@ -71,6 +80,8 @@ struct Entry {
     status: Status,
     cancel: watch::Sender<bool>,
     timed_out: bool,
+    phase: Option<String>,
+    output: Option<serde_json::Value>,
 }
 pub(crate) struct Runs(Mutex<BTreeMap<String, Entry>>, Kind);
 impl Default for Runs {
@@ -115,6 +126,29 @@ impl Runs {
             .unwrap()
             .get(workspace)
             .map(|entry| entry.status.clone())
+    }
+    pub(crate) fn read_output(
+        &self,
+        workspace: &str,
+        id: &str,
+        actor: &str,
+    ) -> Result<(Status, Option<String>, Option<serde_json::Value>)> {
+        let entries = self.0.lock().unwrap();
+        let entry = entries
+            .get(workspace)
+            .filter(|entry| entry.status.id == id)
+            .ok_or_else(|| Error::domain("STALE_ENTITY", self.1.stale))?;
+        if entry.status.actor != actor && actor != "local-user" {
+            return Err(Error::domain(
+                "UNSUPPORTED_OPERATION",
+                "Only the run's actor or the local user can read it",
+            ));
+        }
+        Ok((
+            entry.status.clone(),
+            entry.phase.clone(),
+            entry.output.clone(),
+        ))
     }
     pub(crate) fn start(
         self: &Arc<Self>,
@@ -172,6 +206,8 @@ impl Runs {
                 },
                 cancel: cancel.clone(),
                 timed_out: false,
+                phase: None,
+                output: None,
             },
         );
         Ok(Lease(Arc::new(Inner {
@@ -209,6 +245,9 @@ impl Runs {
     }
 }
 impl Lease {
+    pub(crate) fn id(&self) -> &str {
+        &self.0.id
+    }
     pub(crate) fn signal(&self) -> watch::Receiver<bool> {
         self.0.cancel.subscribe()
     }
@@ -248,9 +287,34 @@ impl Lease {
             }
         });
     }
+    pub(crate) fn phase(&self, phase: &str) {
+        self.update(|entry| {
+            if entry.status.state == State::Running {
+                entry.phase = Some(phase.into());
+            }
+        });
+    }
+
+    pub(crate) fn finish_output(&self, mut result: Result<serde_json::Value>) {
+        self.finish_inner(&mut result, |entry, result| {
+            if *entry.cancel.borrow() {
+                *result = Err(Error::domain("CANCELLED", self.0.runs.1.cancelled));
+            }
+            entry.output = result.as_ref().ok().cloned();
+        });
+    }
     pub(crate) fn finish<T>(&self, result: &mut Result<T>) -> Option<Status> {
+        self.finish_inner(result, |_, _| {})
+    }
+
+    fn finish_inner<T>(
+        &self,
+        result: &mut Result<T>,
+        publish: impl FnOnce(&mut Entry, &mut Result<T>),
+    ) -> Option<Status> {
         let mut status = None;
         self.update(|entry| {
+            publish(entry, result);
             if entry.timed_out
                 && result
                     .as_ref()
@@ -392,6 +456,32 @@ mod tests {
             .unwrap();
         assert_eq!(replacement.status().state, State::Cancelling);
     }
+    #[test]
+    fn search_results_are_published_with_status_and_cancel_wins_before_publication() {
+        let runs = Arc::new(Runs::new(Kind::PLACEMENT_SEARCH));
+        let lease = runs.start("project", "", "", "agent").unwrap();
+        let id = lease.status().id;
+        lease.running();
+        lease.phase("Scoring candidates");
+        assert!(runs.read_output("project", &id, "other").is_err());
+        let (status, phase, output) = runs.read_output("project", &id, "agent").unwrap();
+        assert_eq!(status.state, State::Running);
+        assert_eq!(phase.as_deref(), Some("Scoring candidates"));
+        assert!(output.is_none());
+        lease.finish_output(Ok(serde_json::json!({"candidates": []})));
+        let (status, _, output) = runs.read_output("project", &id, "agent").unwrap();
+        assert_eq!(status.state, State::Completed);
+        assert_eq!(output, Some(serde_json::json!({"candidates": []})));
+        let next = runs.start("project", "", "", "agent").unwrap();
+        let next_id = next.status().id;
+        assert!(runs.read_output("project", &id, "agent").is_err());
+        runs.stop("project", &next_id, "agent").unwrap();
+        next.finish_output(Ok(serde_json::json!({"candidates": []})));
+        let (status, _, output) = runs.read_output("project", &next_id, "agent").unwrap();
+        assert_eq!(status.state, State::Cancelled);
+        assert!(output.is_none());
+    }
+
     #[tokio::test]
     async fn dropped_request_keeps_capacity_and_cancelling_state_until_entered_cpu_work_exits() {
         let runs = Arc::new(Runs::default());

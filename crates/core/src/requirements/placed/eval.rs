@@ -12,10 +12,14 @@
 //! on volume. Open meshes cannot be judged (an open mesh has no inside, so
 //! "no overlap" could be false): the job reports `cannot_verify`, never a
 //! pass. So does a motion too large to check densely (the claim then asks
-//! for a pin).
+//! for a pin). For dense meshes a bounded sweep can confirm a failure by
+//! finding an overlap above tolerance. Verifying one pinned pose is exact.
 use super::motion::{MoverInput, Sample, Sweep, grid, motion_of, span_of};
 use super::world::PlacementWorld;
-use crate::mates::measure::{OverlapTracker, PreparedMesh, min_clearance, overlap_depth};
+use crate::mates::measure::{
+    HEAVY_MESH_TRIANGLES, OverlapTracker, PreparedMesh, budgeted_overlap_depth, min_clearance,
+    overlap_depth,
+};
 use crate::mates::types::Pose;
 use crate::placements::Placement;
 use crate::requirements::ir::{Arg, PartRef, Pin};
@@ -278,6 +282,29 @@ pub struct Measured {
     pub description: String,
 }
 
+const HEAVY_SWEEP_SAMPLE_BUDGET: usize = 32;
+
+fn bounded_sweep_indices(sweep: &Sweep) -> Vec<usize> {
+    let total = sweep.samples.len();
+    if total <= HEAVY_SWEEP_SAMPLE_BUDGET {
+        return (0..total).collect();
+    }
+    let mut indices: Vec<_> = (0..HEAVY_SWEEP_SAMPLE_BUDGET)
+        .map(|i| i * (total - 1) / (HEAVY_SWEEP_SAMPLE_BUDGET - 1))
+        .collect();
+    // Keep both endpoints and include the reference when the grid has one.
+    if let Some(reference) = sweep
+        .samples
+        .iter()
+        .position(|s| s.coordinates.iter().all(|c| c.value.abs() <= 1e-12))
+        && let Err(insert) = indices.binary_search(&reference)
+    {
+        let last = indices.len() - 1;
+        indices[insert.min(last - 1)] = reference;
+    }
+    indices
+}
+
 /// Measure the two meshes at every sample of `sweep`.
 pub fn measure(
     moving: &PreparedMesh,
@@ -297,20 +324,88 @@ pub fn measure_until(
     check: Check,
     stop_above: Option<f64>,
 ) -> Result<Measured, String> {
+    measure_interruptible(moving, fixed, sweep, check, stop_above, &|| false)
+}
+
+pub(crate) fn measure_interruptible(
+    moving: &PreparedMesh,
+    fixed: &PreparedMesh,
+    sweep: &Sweep,
+    check: Check,
+    stop_above: Option<f64>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Measured, String> {
+    measure_impl(
+        moving, fixed, sweep, check, stop_above, stop_above, cancelled,
+    )
+}
+
+fn measure_impl(
+    moving: &PreparedMesh,
+    fixed: &PreparedMesh,
+    sweep: &Sweep,
+    check: Check,
+    stop_above: Option<f64>,
+    bounded_limit: Option<f64>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Measured, String> {
     let mut worst: Option<(f64, &Sample)> = None;
+    let heavy = check == Check::Overlap
+        && moving
+            .triangle_count()
+            .saturating_add(fixed.triangle_count())
+            >= HEAVY_MESH_TRIANGLES;
+    // At one pose we can afford the exact non-caching probe. A motion sweep
+    // over heavy meshes uses the bounded sampler; below tolerance its result
+    // is inconclusive, never a pass.
+    let bounded = if heavy && sweep.samples.len() > 1 {
+        if !moving.is_closed() || !fixed.is_closed() {
+            return Err(format!(
+                "{CANNOT_VERIFY}: overlap requires two closed meshes"
+            ));
+        }
+        Some(bounded_limit.ok_or_else(|| {
+            format!("{CANNOT_VERIFY}: an exact overlap sweep on meshes this large requires a pinned pose")
+        })?)
+    } else {
+        None
+    };
+    let sample_indices = if bounded.is_some() {
+        bounded_sweep_indices(sweep)
+    } else {
+        (0..sweep.samples.len()).collect()
+    };
     // Consecutive samples are close: the tracker reuses what earlier ones
     // proved and gives `overlap_depth` exactly. Open meshes have none and
     // get `overlap_depth`'s error.
     let mut tracker = match check {
-        Check::Overlap => OverlapTracker::new(moving, fixed),
+        Check::Overlap if !heavy => OverlapTracker::new(moving, fixed),
         Check::Clearance => None,
+        Check::Overlap => None,
     };
-    for s in &sweep.samples {
+    let mut positions = 0;
+    for index in &sample_indices {
+        let s = &sweep.samples[*index];
+        if cancelled() {
+            return Err(super::candidates::SEARCH_CANCELLED.into());
+        }
+        positions += 1;
         let v = match check {
             Check::Overlap => match &mut tracker {
-                Some(tracker) => tracker.depth(&s.pose, &s.other),
-                None => overlap_depth(moving, &s.pose, fixed, &s.other)
-                    .map_err(|e| format!("{CANNOT_VERIFY}: {e}"))?,
+                Some(tracker) => match stop_above {
+                    // Exact while the depth stays under the limit. The first
+                    // pose past it stops without measuring how deep it is;
+                    // that pose is already enough to reject the candidate.
+                    Some(limit) => tracker.depth_up_to(&s.pose, &s.other, limit, cancelled),
+                    None => tracker.depth(&s.pose, &s.other),
+                },
+                None => match bounded {
+                    Some(limit) => {
+                        budgeted_overlap_depth(moving, &s.pose, fixed, &s.other, limit, cancelled)
+                    }
+                    None => overlap_depth(moving, &s.pose, fixed, &s.other)
+                        .map_err(|e| format!("{CANNOT_VERIFY}: {e}"))?,
+                },
             },
             Check::Clearance => {
                 min_clearance(moving, &s.pose, fixed, &s.other)
@@ -326,16 +421,38 @@ pub fn measure_until(
         if better {
             worst = Some((v, s));
         }
+        if cancelled() {
+            return Err(super::candidates::SEARCH_CANCELLED.into());
+        }
+        if bounded.is_some_and(|limit| v > limit) {
+            // One sampled depth above the comparator tolerance proves the
+            // claim fails; do not spend the remaining sweep budget.
+            break;
+        }
         if check == Check::Overlap && stop_above.is_some_and(|limit| v > limit) {
             break;
         }
     }
     let (value, at) = worst.ok_or_else(|| "no position to evaluate".to_string())?;
+    if bounded.is_some_and(|limit| value <= limit) {
+        return Err(format!(
+            "{CANNOT_VERIFY}: bounded overlap sampling checked {positions} of {} positions and found no depth above the tolerance; a deeper overlap may have been missed",
+            sweep.samples.len()
+        ));
+    }
     Ok(Measured {
         value,
         at: at.clone(),
-        positions: sweep.samples.len(),
-        description: sweep.description.clone(),
+        positions,
+        description: if bounded.is_some() {
+            format!(
+                "{}; bounded sampling checked {positions} of {} positions (reported depth is a measured lower bound)",
+                sweep.description,
+                sweep.samples.len()
+            )
+        } else {
+            sweep.description.clone()
+        },
     })
 }
 
@@ -377,7 +494,19 @@ pub fn worst_of(world: &PlacementWorld, claim: &ClaimPlan) -> Result<Worst, Stri
         ));
     }
     let swept = relative_sweep(world, [&sides[0], &sides[1]], &claim.pins)?;
-    let measured = measure(&sides[0].prepared, &sides[1].prepared, &swept, check)?;
+    let measured = if check == Check::Overlap {
+        measure_impl(
+            &sides[0].prepared,
+            &sides[1].prepared,
+            &swept,
+            check,
+            None,
+            Some(tolerance_mm(claim)),
+            &|| false,
+        )?
+    } else {
+        measure(&sides[0].prepared, &sides[1].prepared, &swept, check)?
+    };
     Ok(Worst {
         check,
         sides,
@@ -451,5 +580,65 @@ pub fn fill_placed_results(plan: &Plan, world: Option<&PlacementWorld>, raw: &mu
             };
             raw.jobs.insert((ci, ji), outcome);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mates::test_meshes::cuboid;
+    use crate::mates::types::Mesh;
+    use glam::{DQuat, DVec3};
+
+    #[test]
+    fn heavy_overlap_sweep_requires_a_witness_and_single_pose_stays_exact() {
+        let cube = cuboid(2.0, 2.0, 2.0);
+        let moving = PreparedMesh::new(&cube).unwrap();
+        let mut heavy = Mesh::default();
+        for i in 0..HEAVY_MESH_TRIANGLES.div_ceil(cube.triangles.len()) {
+            let base = heavy.vertices.len() as u32;
+            let offset = DVec3::new(4.0 * i as f64, 0.0, 0.0);
+            heavy
+                .vertices
+                .extend(cube.vertices.iter().map(|v| *v + offset));
+            heavy
+                .triangles
+                .extend(cube.triangles.iter().map(|t| t.map(|v| v + base)));
+        }
+        let fixed = PreparedMesh::new(&heavy).unwrap();
+        let at = |x| Sample {
+            pose: Pose::new(DQuat::IDENTITY, DVec3::new(x, 0.0, 0.0)),
+            other: Pose::IDENTITY,
+            coordinates: Vec::new(),
+        };
+        let mut sweep = Sweep {
+            samples: (0..64).map(|i| at(-100.0 - i as f64)).collect(),
+            description: String::new(),
+        };
+        let run = |sweep: &Sweep| {
+            measure_impl(
+                &moving,
+                &fixed,
+                sweep,
+                Check::Overlap,
+                None,
+                Some(0.01),
+                &|| false,
+            )
+        };
+        let reason = run(&sweep).unwrap_err();
+        assert!(
+            reason.starts_with(CANNOT_VERIFY) && reason.contains("32 of 64"),
+            "{reason}"
+        );
+
+        *sweep.samples.last_mut().unwrap() = at(0.5);
+        let witness = run(&sweep).unwrap();
+        assert_eq!(witness.positions, 32);
+        assert!(witness.value > 0.01);
+        assert_eq!(witness.at.pose.translation[0], 0.5);
+
+        sweep.samples = vec![at(-100.0)];
+        assert_eq!(run(&sweep).unwrap().value, 0.0);
     }
 }

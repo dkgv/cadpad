@@ -120,6 +120,19 @@ pub struct Model<'a> {
     pub features: &'a [Feature],
 }
 
+/// Solve mate constraints without querying either mesh.
+pub(crate) struct Unscored<'a>(pub &'a (dyn Fn() -> bool + Sync));
+
+impl PoseScorer for Unscored<'_> {
+    fn cancelled(&self) -> bool {
+        (self.0)()
+    }
+
+    fn score(&self, _moving: &Mesh, _pose: &Pose, _fixed: &Mesh) -> (f64, f64) {
+        (0.0, 0.0)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SuggestOptions {
     /// Candidates returned at most.
@@ -1844,6 +1857,45 @@ fn settle_axis(c: &Candidate) -> Option<(DVec3, DVec3)> {
     spins.next().is_none().then_some(first)
 }
 
+/// `f(0..n)` collected in index order, run on a bounded set of scoped
+/// threads that pull indices from a shared counter: each candidate's
+/// work is independent, and the order of results never depends on timing.
+pub(crate) fn par_map<T: Send>(
+    n: usize,
+    max_workers: usize,
+    f: impl Fn(usize) -> T + Sync,
+) -> Vec<T> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |w| w.get())
+        .min(max_workers)
+        .min(n)
+        .max(1);
+    if workers == 1 {
+        return (0..n).map(f).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<T>>> =
+        (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    let out = f(i);
+                    *slots[i].lock().unwrap() = Some(out);
+                }
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .map(|m| m.into_inner().unwrap().expect("every index is filled"))
+        .collect()
+}
+
 /// Least-penetrating pose over turns about the spin axis `(c, u)`:
 /// `SETTLE_SAMPLES` evenly spaced angles, then ternary refinement around the
 /// best. Returns the pose, its penetration and contact, and the angle turned,
@@ -1856,40 +1908,102 @@ fn settle(
     (c, u): (DVec3, DVec3),
     max_penetration: f64,
 ) -> Option<(Pose, f64, f64, f64)> {
-    let at = |angle: f64| {
+    // A large mesh buried more than this will not become a seat inside one
+    // sample step. The query stops at the cap instead of measuring the
+    // whole depth of a screw driven through a solid.
+    let heavy = moving.triangles.len() + fixed.triangles.len() >= 25_000;
+    let bury = if heavy {
+        max_penetration.max(5.0)
+    } else {
+        f64::INFINITY
+    };
+    let at = |angle: f64, limit: f64| {
         let q = DQuat::from_axis_angle(u, angle);
         let p = Pose::new(q, c - q * c).then_after(pose);
-        let (pen, contact) = scorer.score(moving, &p, fixed);
-        (p, pen, contact, angle)
-    };
-    let better = |a: &(Pose, f64, f64, f64), b: &(Pose, f64, f64, f64)| {
-        a.1 < b.1 || (a.1 == b.1 && a.2 > b.2)
+        let penetration = if heavy {
+            scorer.penetration_up_to(moving, &p, fixed, limit)
+        } else {
+            scorer.penetration(moving, &p, fixed)
+        };
+        (p, penetration, angle)
     };
     let step = std::f64::consts::TAU / SETTLE_SAMPLES as f64;
-    let mut best = at(0.0);
-    for i in 1..SETTLE_SAMPLES {
-        let t = at(step * i as f64);
-        if better(&t, &best) {
-            best = t;
-        }
-    }
-    let (mut lo, mut hi) = (best.3 - step, best.3 + step);
-    for _ in 0..SETTLE_REFINE {
-        let (a, b) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
-        let (ta, tb) = (at(a), at(b));
-        let a_wins = ta.1 < tb.1;
-        for t in [ta, tb] {
-            if better(&t, &best) {
-                best = t;
+    // Large meshes are the ones that make a search monopolise the machine.
+    // Two workers still overlap the samples; the rest of the process,
+    // including the window, keeps a core.
+    let workers = if heavy { 2 } else { 1 };
+    let mut samples = par_map(SETTLE_SAMPLES, workers, |i| {
+        (!scorer.cancelled()).then(|| at(step * i as f64, bury))
+    })
+    .into_iter()
+    .flatten();
+    let mut best = samples.next()?;
+    let mut best_contact = None;
+    // Copied out so the refine loop can read it while `consider` still
+    // holds `best`.
+    let best_pen = std::cell::Cell::new(best.1);
+    let mut consider = |candidate: (Pose, f64, f64)| {
+        if candidate.1 < best.1 {
+            best_pen.set(candidate.1);
+            best = candidate;
+            best_contact = None;
+        } else if candidate.1 == best.1 {
+            let contact = scorer.contact(moving, &candidate.0, fixed);
+            let current =
+                *best_contact.get_or_insert_with(|| scorer.contact(moving, &best.0, fixed));
+            if contact > current {
+                best_pen.set(candidate.1);
+                best = candidate;
+                best_contact = Some(contact);
             }
         }
+        best.2
+    };
+    let mut angle = 0.0;
+    for sample in samples {
+        angle = consider(sample);
+    }
+    let (mut lo, mut hi) = (angle - step, angle + step);
+    for _ in 0..SETTLE_REFINE {
+        if scorer.cancelled() {
+            return None;
+        }
+        // Every coarse sample is deeper than `bury`: this turn is not a seat.
+        let pen = best_pen.get();
+        if pen > bury {
+            return None;
+        }
+        // Under the acceptance limit the exact depth is only needed when it
+        // beats the best so far. Above it, the full depth is the gradient
+        // that walks out of a few millimetres of interference.
+        let limit = if pen <= max_penetration {
+            pen
+        } else {
+            f64::INFINITY
+        };
+        let (a, b) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+        let (ta, tb) = if workers > 1 {
+            std::thread::scope(|scope| {
+                let left = scope.spawn(|| at(a, limit));
+                let right = at(b, limit);
+                (left.join().unwrap(), right)
+            })
+        } else {
+            (at(a, limit), at(b, limit))
+        };
+        let a_wins = ta.1 < tb.1;
+        consider(ta);
+        consider(tb);
         if a_wins {
             hi = b;
         } else {
             lo = a;
         }
     }
-    (best.1 <= max_penetration).then_some(best)
+    (best.1 <= max_penetration && !scorer.cancelled()).then(|| {
+        let contact = best_contact.unwrap_or_else(|| scorer.contact(moving, &best.0, fixed));
+        (best.0, best.1, contact, best.2)
+    })
 }
 
 /// Propose placements of `moving` on `fixed`, best first.
@@ -1939,7 +2053,16 @@ pub fn suggest(
     let mut scored: Vec<Cand> = Vec::new();
     let mut settle_budget = options.settle_candidates;
     for mut c in kept {
-        let (mut pen, mut contact) = scorer.score(moving.mesh, &c.candidate.pose, fixed.mesh);
+        if scorer.cancelled() {
+            return Vec::new();
+        }
+        let mut pen = scorer.penetration_up_to(
+            moving.mesh,
+            &c.candidate.pose,
+            fixed.mesh,
+            options.max_penetration,
+        );
+        let mut contact = None;
         if pen > options.max_penetration
             && settle_budget > 0
             && let Some(spin) = settle_axis(&c.candidate)
@@ -1955,7 +2078,7 @@ pub fn suggest(
             ) {
                 c.candidate.pose = pose;
                 pen = p;
-                contact = k;
+                contact = Some(k);
                 c.candidate.evidence.push(format!(
                     "turned {:.0}° about the free axis to clear the penetration",
                     turned.to_degrees().rem_euclid(360.0)
@@ -1965,6 +2088,8 @@ pub fn suggest(
         if pen > options.max_penetration {
             continue;
         }
+        let contact =
+            contact.unwrap_or_else(|| scorer.contact(moving.mesh, &c.candidate.pose, fixed.mesh));
         let contact_term = (contact / total_area.max(1e-9)).clamp(0.0, 1.0);
         c.candidate.penetration = pen.max(0.0);
         c.candidate.contact_area = contact.max(0.0);
@@ -2189,53 +2314,82 @@ pub fn solve_mates_all(
     options: &SuggestOptions,
     limit: usize,
 ) -> Result<Vec<Candidate>, MateMiss> {
-    let ms = side(moving, usize::MAX);
-    let fs = side(fixed, usize::MAX);
-    let tol = Tol::of(options);
-    let links = links_of(&ms, &fs, mates, options)?;
-    if links.is_empty() {
-        return Err(MateMiss::Unsatisfied {
-            residuals: Vec::new(),
-        });
+    MateSolver::new(moving, fixed).solve_all(mates, scorer, options, limit)
+}
+
+/// Reuse the same sorted features across a series of prescribed mate solves.
+pub(crate) struct MateSolver<'a> {
+    moving: Part<'a>,
+    fixed: Part<'a>,
+    total_area: f64,
+}
+
+impl<'a> MateSolver<'a> {
+    pub(crate) fn new(moving: &Model<'a>, fixed: &Model<'a>) -> Self {
+        let moving = side(moving, usize::MAX);
+        let fixed = side(fixed, usize::MAX);
+        let total_area = moving.feats.iter().map(|f| f.area).sum();
+        Self {
+            moving,
+            fixed,
+            total_area,
+        }
     }
-    let (order, ordered) = solving_order(&links);
-    let mut found: Vec<State> = Vec::new();
-    let mut deepest: Option<Pose> = None;
-    let mut budget = ENUMERATION_BUDGET;
-    grow_all(
-        &ordered,
-        0,
-        None,
-        &ms,
-        &fs,
-        options,
-        tol,
-        &mut deepest,
-        &mut found,
-        limit.max(1),
-        &mut budget,
-    );
-    if found.is_empty() {
-        let centre = centre_of(&ordered, &fs);
-        let start = deepest.unwrap_or(Pose::IDENTITY);
-        let pose = least_squares(&ordered, &ms, &fs, start, centre).map_or(start, |r| r.0);
-        return Err(MateMiss::Unsatisfied {
-            residuals: residuals_at(&ordered, &order, &ms, &fs, &pose),
-        });
+
+    pub(crate) fn solve_all(
+        &self,
+        mates: &[Mate],
+        scorer: &dyn PoseScorer,
+        options: &SuggestOptions,
+        limit: usize,
+    ) -> Result<Vec<Candidate>, MateMiss> {
+        let ms = &self.moving;
+        let fs = &self.fixed;
+        let tol = Tol::of(options);
+        let links = links_of(ms, fs, mates, options)?;
+        if links.is_empty() {
+            return Err(MateMiss::Unsatisfied {
+                residuals: Vec::new(),
+            });
+        }
+        let (order, ordered) = solving_order(&links);
+        let mut found: Vec<State> = Vec::new();
+        let mut deepest: Option<Pose> = None;
+        let mut budget = ENUMERATION_BUDGET;
+        grow_all(
+            &ordered,
+            0,
+            None,
+            ms,
+            fs,
+            options,
+            tol,
+            &mut deepest,
+            &mut found,
+            limit.max(1),
+            &mut budget,
+        );
+        if found.is_empty() {
+            let centre = centre_of(&ordered, fs);
+            let start = deepest.unwrap_or(Pose::IDENTITY);
+            let pose = least_squares(&ordered, ms, fs, start, centre).map_or(start, |r| r.0);
+            return Err(MateMiss::Unsatisfied {
+                residuals: residuals_at(&ordered, &order, ms, fs, &pose),
+            });
+        }
+        Ok(found
+            .iter()
+            .map(|state| {
+                let mut cand = build(state, ms, fs);
+                cand.candidate.mates = mates.to_vec();
+                cand.candidate.score = static_score(&cand, threads_of(state), self.total_area, tol);
+                let (pen, contact) = scorer.score(ms.mesh, &cand.candidate.pose, fs.mesh);
+                cand.candidate.penetration = pen.max(0.0);
+                cand.candidate.contact_area = contact.max(0.0);
+                cand.candidate
+            })
+            .collect())
     }
-    let total_area: f64 = ms.feats.iter().map(|f| f.area).sum();
-    Ok(found
-        .iter()
-        .map(|state| {
-            let mut cand = build(state, &ms, &fs);
-            cand.candidate.mates = mates.to_vec();
-            cand.candidate.score = static_score(&cand, threads_of(state), total_area, tol);
-            let (pen, contact) = scorer.score(moving.mesh, &cand.candidate.pose, fixed.mesh);
-            cand.candidate.penetration = pen.max(0.0);
-            cand.candidate.contact_area = contact.max(0.0);
-            cand.candidate
-        })
-        .collect())
 }
 
 /// Most `solve_pose` calls one enumeration may make.
@@ -2361,7 +2515,7 @@ mod tests {
     }
 
     struct By<F: Fn(&Pose) -> (f64, f64)>(F);
-    impl<F: Fn(&Pose) -> (f64, f64)> PoseScorer for By<F> {
+    impl<F: Fn(&Pose) -> (f64, f64) + Sync> PoseScorer for By<F> {
         fn score(&self, _: &Mesh, pose: &Pose, _: &Mesh) -> (f64, f64) {
             (self.0)(pose)
         }

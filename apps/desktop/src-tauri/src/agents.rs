@@ -407,6 +407,40 @@ pub async fn suggest_placements(
 }
 
 #[tauri::command]
+pub fn search_placements(
+    core: State<'_, Core>,
+    subscriptions: State<'_, crate::subscriptions::Subscriptions>,
+    workspace: String,
+    moving: cadpad_core::requirements::ir::ModelRef,
+    fixed: cadpad_core::requirements::placed::candidates::FixedRef,
+    ask: cadpad_core::requirements::placed::candidates::PlacementAsk,
+    replace: Option<String>,
+    channel: Channel<Value>,
+) {
+    let core = core.inner().clone();
+    subscriptions.spawn(channel.id(), async move {
+        let progress_channel = channel.clone();
+        let reply = core
+            .search_placements(
+                "local-user",
+                &workspace,
+                moving,
+                fixed,
+                ask,
+                replace,
+                move |message| {
+                    let _ = progress_channel.send(json!({ "progress": message }));
+                },
+            )
+            .await;
+        let _ = channel.send(match reply {
+            Ok(outcome) => json!({ "outcome": outcome }),
+            Err(why) => json!({ "error": error(why) }),
+        });
+    });
+}
+
+#[tauri::command]
 pub async fn list_placements(core: State<'_, Core>, workspace: String) -> Result<Value, Value> {
     core.list_placements(&workspace)
         .await

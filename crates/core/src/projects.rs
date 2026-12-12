@@ -862,6 +862,7 @@ impl Core {
     /// Bound project folders on disk are left untouched.
     pub async fn forget_workspace(&self, workspace: &str) -> Result<()> {
         self.requirement_runs.forget(workspace);
+        self.placement_searches.forget(workspace);
         self.forget_requirement_views(workspace).await;
         let ui_points_here = tokio::fs::read(self.root.join("ui.json"))
             .await

@@ -140,7 +140,7 @@ fn q(x: f64) -> f64 {
     (x * 1e6).round() / 1e6
 }
 
-fn centroid_of(mesh: &Mesh, triangles: impl Iterator<Item = usize>) -> DVec3 {
+pub(crate) fn centroid_of(mesh: &Mesh, triangles: impl Iterator<Item = usize>) -> DVec3 {
     let (mut sum, mut weight) = (DVec3::ZERO, 0.0);
     for t in triangles {
         let [a, b, c] = mesh.corners(t);

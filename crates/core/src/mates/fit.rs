@@ -1488,6 +1488,11 @@ impl<'a> Ctx<'a> {
                 failures += 1;
                 continue;
             }
+            // Sorted once per round. Cloning and sorting inside the seed
+            // loop redoes the same work hundreds of times on a threaded
+            // STL (one seed per few dozen triangles, up to 256 seeds).
+            let mut sorted_revolve = revolve.clone();
+            sorted_revolve.sort_unstable();
             for k in 0..seeds {
                 let seed = if hint.is_some() {
                     pool[(k * pool.len() / seeds).min(pool.len() - 1)]
@@ -1495,10 +1500,8 @@ impl<'a> Ctx<'a> {
                     pool[(rng.next() % pool.len() as u64) as usize]
                 };
                 let nb = if hint.is_some() {
-                    let mut sorted = revolve.clone();
-                    sorted.sort_unstable();
                     self.collect(s, seed, NEIGHBOURHOOD, &|u| {
-                        sorted.binary_search(&u).is_ok()
+                        sorted_revolve.binary_search(&u).is_ok()
                     })
                 } else {
                     self.collect(s, seed, NEIGHBOURHOOD, &|_| true)

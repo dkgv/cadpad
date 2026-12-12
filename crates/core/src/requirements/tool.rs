@@ -3,7 +3,8 @@
 //! `get_requirement_schema`, `compile_requirement`, `save_requirement_draft`,
 //! `run_requirement`, `start_requirement_run`, `cancel_requirement_run`. Each
 //! maps onto one [`Command`] of [`Core::control_requirements`], which the
-//! desktop app also calls directly. There is deliberately no approve tool:
+//! desktop app also calls directly. `draft_requirement` handles authoring and
+//! saving a draft as one operation. There is deliberately no approve tool:
 //! approval is a user action ([`Core::approve_requirement`]), which
 //! `tools::dispatch` cannot reach.
 use super::compile::{Compiled, compile};
@@ -120,12 +121,13 @@ pub struct Reply {
 }
 
 /// The explicitly named requirement tools, in catalog order.
-pub const TOOL_NAMES: [&str; 8] = [
+pub const TOOL_NAMES: [&str; 9] = [
     "list_requirements",
     "get_requirement_library",
     "get_requirement_schema",
     "compile_requirement",
     "save_requirement_draft",
+    "draft_requirement",
     "run_requirement",
     "start_requirement_run",
     "cancel_requirement_run",
@@ -781,6 +783,49 @@ impl Core {
             self.draft_refresh_key(workspace_id, &owner, &latest)
                 .await?,
         ))
+    }
+
+    pub async fn draft_requirement(
+        &self,
+        actor: &str,
+        mut draft: super::draft::DraftArgs,
+    ) -> Result<super::draft::DraftReport> {
+        self.ensure_actor_active(actor)?;
+        let workspace_id = draft.workspace_id.clone();
+        let _memory = self.pin_workspace(&workspace_id).await?;
+        let (_, catalog) = self.requirement_catalog(actor, &workspace_id).await?;
+        let expected = super::catalog::fingerprint(&catalog)?;
+        if draft.expected_catalog.as_ref().is_some_and(|hash| hash != &expected) {
+            return Err(Error::domain("REVISION_CONFLICT", "The requirement catalog changed"));
+        }
+        let context = draft.context_id.as_deref()
+            .map(|id| self.requirement_context(&workspace_id, id))
+            .transpose()?;
+        let new_id = if let Some(context) = context {
+            draft.text = Some(context.text);
+            draft.id = context.edit_id;
+            context.new_id
+        } else {
+            format!("req_{}", uuid::Uuid::new_v4().simple())
+        };
+        let id = draft.id.clone().unwrap_or(new_id);
+        let previous = catalog.get(&id).and_then(Saved::requirement);
+        if draft.id.is_some() && previous.is_none() {
+            return Err(invalid("Unknown requirement"));
+        }
+        let ir = draft.into_ir(id.clone(), previous.map(|entry| &entry.draft))?;
+        let ir = super::storage::carry_face_identities(&ir, &catalog);
+        let snapshot = snapshot_for(self, &workspace_id, actor, &ir).await?;
+        let settings = super::storage::settings_in(&catalog);
+        let compiled = super::draft::compile_draft(&ir, &snapshot, &settings);
+        let stored = self.store_requirement_draft(actor, &workspace_id, Some(&expected), &compiled).await?;
+        Ok(super::draft::DraftReport {
+            id,
+            catalog: stored.catalog,
+            ok: !compiled.has_errors(),
+            rendered: compiled.print.as_ref().map(Print::render),
+            diagnostics: compiled.diagnostics,
+        })
     }
 
     pub async fn control_requirements(&self, actor: &str, args: Control) -> Result<Reply> {

@@ -90,27 +90,40 @@ pub fn check_coverage(req: &Requirement, b: &Bindings) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     for chip in &b.chips {
         if !chip_used(req, chip) {
-            out.push(
-                Diagnostic::new(
-                    DiagnosticCode::ECoverMention,
-                    "text",
-                    match (&chip.face_letter, &chip.face) {
-                        (Some(letter), None) => format!(
-                            "face {letter} picked on {} was not identified by the engine, so no claim can use it; pick the face again",
-                            chip.model.entry
-                        ),
-                        (Some(letter), Some(id)) => format!(
-                            "face {letter} ({id}) picked on {} is not in any claim's placement_faces, so it does not decide where the parts go",
-                            chip.model.entry
-                        ),
-                        _ => format!(
-                            "@{} is mentioned, but no claim checks it and it isn't marked unsupported",
-                            chip.label
-                        ),
-                    },
-                )
-                .with_span(Some(chip.span)),
-            );
+            let mut diagnostic = Diagnostic::new(
+                DiagnosticCode::ECoverMention,
+                "text",
+                match (&chip.face_letter, &chip.face) {
+                    (Some(letter), None) => format!(
+                        "face {letter} picked on {} was not identified by the engine, so no claim can use it; pick the face again",
+                        chip.model.entry
+                    ),
+                    (Some(letter), Some(id)) => format!(
+                        "face {letter} ({id}) picked on {} is not in any claim's placement_faces, so it does not decide where the parts go",
+                        chip.model.entry
+                    ),
+                    _ => format!(
+                        "@{} is mentioned, but no claim checks it and it isn't marked unsupported",
+                        chip.label
+                    ),
+                },
+            )
+            .with_span(Some(chip.span));
+            if let (Some(letter), Some(_)) = (&chip.face_letter, &chip.face) {
+                let owners = super::placed::chip_face_claims(req, chip);
+                if owners.len() > 1 {
+                    diagnostic = diagnostic.with_fix(Fix::AskUser {
+                        question: Some(format!("Which relationship uses face {letter} on {}?", chip.model.entry)),
+                        options: owners.into_iter().map(|index| {
+                            let claim = &req.claims[index];
+                            claim.span
+                                .map(|[start, end]| req.text.chars().skip(start).take(end.saturating_sub(start)).collect())
+                                .unwrap_or_else(|| claim.id.clone())
+                        }).collect(),
+                    });
+                }
+            }
+            out.push(diagnostic);
         }
     }
     let chars: Vec<char> = req.text.chars().collect();

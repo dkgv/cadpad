@@ -493,7 +493,7 @@
           "description": "For a claim between two separate model files: how the user said they\ngo together (`end_to_end` for \"their ends together, in a line\").\nNarrows the placements offered when they are not placed yet."
         },
         "placement_faces": {
-          "description": "For a claim between two separate model files: faces the placement\nmust use, at most one per file (the user's \"this face\", \"the face I\nselected\"). The engine mates them and still finds the rest.",
+          "description": "For a claim between two separate model files: faces the placement\nmust use. At most one face belongs to the moving part; several fixed\nfaces can bound the region the moving part sits in.",
           "items": {
             "$ref": "#/$defs/FaceRef"
           },
@@ -927,6 +927,13 @@
         },
         "model": {
           "$ref": "#/$defs/ModelRef"
+        },
+        "picked_fingerprint": {
+          "description": "Content fingerprint of the geometry in which `face` was exact.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -2095,6 +2102,16 @@
         "reason": {
           "type": "string"
         },
+        "relationship": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UnverifiedRelationship"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "span": {
           "items": {
             "format": "uint",
@@ -2111,6 +2128,39 @@
         "reason"
       ],
       "type": "object"
+    },
+    "UnverifiedRelationship": {
+      "description": "The assembly relationship behind a clause that has no executable check.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "thread_engagement",
+              "type": "string"
+            },
+            "screw": {
+              "$ref": "#/$defs/PartRef"
+            },
+            "shared_pose_with": {
+              "description": "Claims that must hold at the same pose as this engagement.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "threaded_part": {
+              "$ref": "#/$defs/PartRef"
+            }
+          },
+          "required": [
+            "kind",
+            "screw",
+            "threaded_part"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "When": {
       "description": "Which proxy sample(s) of a simulation trace a primitive checks.",

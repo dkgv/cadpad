@@ -2,14 +2,15 @@
 //! settings record, stored once per project on the workspace model views
 //! branch from (standalone workspaces store their own). One compare-and-swap
 //! fingerprint covers the whole catalog, and Save/Open write it as a single
-//! `requirements.json` beside `project.json`.
+//! `.cadpad/requirements.json`.
 use crate::{Core, Error, Result, portable};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const MAX_BYTES: usize = 8 * 1024 * 1024;
-/// File name of the catalog in a project's metadata directory.
+/// File name of the catalog. Saves write it under `.cadpad`, next to the
+/// other Cadpad files, not beside the user's models.
 pub const FILE: &str = "requirements.json";
 pub(crate) type Catalog = BTreeMap<String, Saved>;
 
@@ -111,7 +112,8 @@ pub(crate) fn encode(catalog: &Catalog) -> Result<Vec<u8>> {
 /// Where a project manifest says its catalog is.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Stored<'a> {
-    /// `requirements.json`, with this digest.
+    /// `.cadpad/requirements.json`, with this digest. Older saves left the
+    /// same file beside `project.json`; that copy is still read.
     Current(&'a str),
     /// Projects saved before the catalog moved: `motion-tests/{digest}.json`.
     Legacy(&'a str),
@@ -125,6 +127,17 @@ impl<'a> Stored<'a> {
             .or(manifest.legacy_motion_tests.as_deref().map(Stored::Legacy))
     }
 }
+/// `.cadpad/<relative>` when a save has already moved the catalog there,
+/// otherwise the copy beside the manifest.
+fn catalog_file(metadata: &Path, relative: &str) -> Result<PathBuf> {
+    let hidden = portable::checked_path(metadata, &format!(".cadpad/{relative}"))?;
+    if hidden.is_file() {
+        Ok(hidden)
+    } else {
+        portable::checked_path(metadata, relative)
+    }
+}
+
 /// Reads the catalog a manifest points to and checks its digest.
 pub(crate) fn load(metadata: &Path, stored: Option<Stored<'_>>) -> Result<Catalog> {
     let Some(stored) = stored else {
@@ -137,7 +150,7 @@ pub(crate) fn load(metadata: &Path, stored: Option<Stored<'_>>) -> Result<Catalo
     if !portable::valid_hash(digest) {
         return Err(invalid("Invalid requirements digest"));
     }
-    let bytes = portable::read_bounded(&portable::checked_path(metadata, &path)?, MAX_BYTES)?;
+    let bytes = portable::read_bounded(&catalog_file(metadata, &path)?, MAX_BYTES)?;
     if portable::bytes_hash(&bytes) != digest {
         return Err(invalid(
             "Requirements file does not match its recorded digest",

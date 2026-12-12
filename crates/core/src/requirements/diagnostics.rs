@@ -74,6 +74,9 @@ pub enum DiagnosticCode {
     /// Text outside every span and `unsupported` entry.
     #[serde(rename = "W_COVER_TEXT")]
     WCoverText,
+    /// A clause was retained but has no executable check.
+    #[serde(rename = "W_REQUIREMENT_UNVERIFIED")]
+    WRequirementUnverified,
     /// Parts placed by raw transforms with no seated/contact claim.
     #[serde(rename = "W_PLACEMENT_UNVERIFIED")]
     WPlacementUnverified,
@@ -110,7 +113,7 @@ pub enum DiagnosticCode {
 }
 
 impl DiagnosticCode {
-    pub const ALL: [DiagnosticCode; 26] = [
+    pub const ALL: [DiagnosticCode; 27] = [
         DiagnosticCode::ESchema,
         DiagnosticCode::EBindModelMissing,
         DiagnosticCode::EBindPartMissing,
@@ -129,6 +132,7 @@ impl DiagnosticCode {
         DiagnosticCode::EVague,
         DiagnosticCode::ECoverMention,
         DiagnosticCode::WCoverText,
+        DiagnosticCode::WRequirementUnverified,
         DiagnosticCode::WPlacementUnverified,
         DiagnosticCode::WSlow,
         DiagnosticCode::WAllowUnused,
@@ -159,6 +163,7 @@ impl DiagnosticCode {
             DiagnosticCode::EVague => "E_VAGUE",
             DiagnosticCode::ECoverMention => "E_COVER_MENTION",
             DiagnosticCode::WCoverText => "W_COVER_TEXT",
+            DiagnosticCode::WRequirementUnverified => "W_REQUIREMENT_UNVERIFIED",
             DiagnosticCode::WPlacementUnverified => "W_PLACEMENT_UNVERIFIED",
             DiagnosticCode::WSlow => "W_SLOW",
             DiagnosticCode::WAllowUnused => "W_ALLOW_UNUSED",
@@ -228,9 +233,7 @@ pub enum Fix {
         question: String,
         options: Vec<InstanceChoice>,
     },
-    /// The models are not placed together. The engine's candidates are
-    /// attached; only the user picks one (in the app), except that the engine
-    /// may place the single valid candidate itself (`auto_place`).
+    /// The models need a placement. Search separately using these inputs.
     ChoosePlacement {
         question: String,
         /// The model to be placed, as the placement tools take it.
@@ -238,6 +241,9 @@ pub enum Fix {
         /// What it is placed on: a model file or an instance id.
         fixed: super::placed::candidates::FixedRef,
         candidates: Vec<super::placed::candidates::CandidateInfo>,
+        /// Candidate search is a separate action. An empty array before it runs is pending.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        search_pending: Option<bool>,
         /// The intent the candidates were found for (the claim's
         /// `placement`); placing one passes it back.
         #[serde(default, skip_serializing_if = "super::ir::PlacementIntent::is_any")]

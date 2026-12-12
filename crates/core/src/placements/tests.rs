@@ -1078,6 +1078,17 @@ fn files_round_trip_keep_their_names_and_survive_a_rename_on_disk() {
             .iter()
             .all(|n| n.starts_with("pl_") && n.ends_with(".json"))
     );
+    // A record left in the project folder is taken back into .cadpad.
+    let stranded = root.join("placements");
+    std::fs::create_dir_all(&stranded).unwrap();
+    std::fs::rename(
+        folder.join(&names_before[0]),
+        stranded.join(&names_before[0]),
+    )
+    .unwrap();
+    assert_eq!(load_all(root).unwrap().len(), 2);
+    assert!(folder.join(&names_before[0]).is_file());
+    assert!(!stranded.exists());
 
     // Nothing changed on disk: nothing rewritten.
     let out = reconcile_project(root, &source).unwrap();

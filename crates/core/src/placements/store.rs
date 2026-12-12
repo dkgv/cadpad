@@ -5,7 +5,7 @@ use super::reconcile::{CurrentFiles, Reconciled, reconcile};
 use super::types::{Placement, valid_instance_id, valid_placement_id, validate};
 use crate::{Error, Result, portable};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const DIRECTORY: &str = "placements";
 /// A placement record is small; anything larger is not one.
@@ -26,11 +26,42 @@ fn encode(placement: &Placement) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// `.cadpad`, creating nothing. Placement records live here even when the
+/// manifest is still beside the source. A `placements/` folder left in the
+/// project itself is moved in so it drops out of the file tree.
+fn config_directory(directory: &Path) -> Result<PathBuf> {
+    let root = directory.canonicalize()?;
+    let config = portable::checked_path(&root, ".cadpad")?;
+    let legacy = root.join(DIRECTORY);
+    let hidden = config.join(DIRECTORY);
+    let legacy_meta = fs::symlink_metadata(&legacy);
+    if let Ok(meta) = legacy_meta
+        && meta.is_dir()
+        && !meta.file_type().is_symlink()
+        && legacy != hidden
+    {
+        fs::create_dir_all(&config)?;
+        if !hidden.exists() {
+            fs::rename(&legacy, &hidden)?;
+        } else {
+            for entry in fs::read_dir(&legacy)? {
+                let entry = entry?;
+                let dest = hidden.join(entry.file_name());
+                if !dest.exists() {
+                    fs::rename(entry.path(), dest)?;
+                }
+            }
+            let _ = fs::remove_dir(&legacy);
+        }
+    }
+    Ok(config)
+}
+
 /// Every placement of the project in `directory`, sorted by id. Files that
 /// are not `pl_<12 hex>.json` are ignored; a record whose id differs from
 /// its file name is an error.
 pub fn load_all(directory: &Path) -> Result<Vec<Placement>> {
-    let root = portable::metadata_directory(directory)?;
+    let root = config_directory(directory)?;
     let folder = portable::checked_path(&root, DIRECTORY)?;
     let entries = match fs::read_dir(&folder) {
         Ok(entries) => entries,
@@ -83,7 +114,8 @@ fn write_record(root: &Path, placement: &Placement) -> Result<bool> {
 /// exists and the partner references form a forest (no cycles), else an
 /// error and nothing is written. Returns whether the file changed.
 pub fn save(directory: &Path, placement: &Placement) -> Result<bool> {
-    let root = portable::metadata_directory(directory)?;
+    let root = config_directory(directory)?;
+    fs::create_dir_all(&root)?;
     let mut all = load_all(directory)?;
     match all.iter_mut().find(|p| p.id == placement.id) {
         Some(slot) => *slot = placement.clone(),
@@ -99,7 +131,7 @@ pub fn remove(directory: &Path, id: &str) -> Result<()> {
     if !valid_placement_id(id) {
         return Err(invalid("Invalid placement id"));
     }
-    let root = portable::metadata_directory(directory)?;
+    let root = config_directory(directory)?;
     let all = load_all(directory)?;
     let Some(target) = all.iter().find(|p| p.id == id) else {
         return Err(invalid(format!("Unknown placement {id}")));
@@ -142,7 +174,7 @@ pub fn current_files(directory: &Path) -> Result<CurrentFiles> {
 /// records whose content changed (and only those). Returns the result,
 /// including the changes for the UI and logs.
 pub fn reconcile_project(directory: &Path, source: &dyn FeatureSource) -> Result<Reconciled> {
-    let root = portable::metadata_directory(directory)?;
+    let root = config_directory(directory)?;
     let before = load_all(directory)?;
     if before.is_empty() {
         return Ok(Reconciled {

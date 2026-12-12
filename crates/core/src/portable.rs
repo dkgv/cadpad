@@ -1597,10 +1597,14 @@ pub(crate) fn save_project(
         &stored.revisions,
     )?;
     let requirements = crate::requirements::catalog::catalog_fingerprint(&stored.requirements)?;
-    let requirements_file = checked_path(&metadata, crate::requirements::catalog::FILE)?;
+    // The catalog is Cadpad state. Keep it in `.cadpad` even for projects whose
+    // manifest still sits beside the source, so it does not show up as a user file.
+    let requirements_home = checked_path(&root, ".cadpad")?;
+    let requirements_file = checked_path(&requirements_home, crate::requirements::catalog::FILE)?;
     if requirements.is_some() {
+        fs::create_dir_all(&requirements_home)?;
         atomic_write(
-            &metadata,
+            &requirements_home,
             crate::requirements::catalog::FILE,
             &crate::requirements::catalog::encode(&stored.requirements)?,
         )?;
@@ -1618,6 +1622,10 @@ pub(crate) fn save_project(
     // the one-snapshot-per-change folder older versions kept the catalog in.
     if requirements.is_none() && requirements_file.exists() {
         fs::remove_file(&requirements_file)?;
+    }
+    let stranded = checked_path(&root, crate::requirements::catalog::FILE)?;
+    if stranded != requirements_file && stranded.is_file() {
+        fs::remove_file(&stranded)?;
     }
     let legacy = checked_path(&metadata, "motion-tests")?;
     if legacy.is_dir() {

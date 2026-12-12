@@ -107,7 +107,7 @@ pub struct ListPlacementsArgs {
 pub struct SuggestPlacementsArgs {
     /// Any workspace of the project.
     pub workspace_id: String,
-    /// The STL model to place (`entry` is its project path, builder `$file`).
+    /// Model to place. Use builder `$file` for STL or STEP, or a code model builder.
     pub moving_model: ModelRef,
     /// What it goes on: `{"kind":"model","model":{...}}` or
     /// `{"kind":"instance","instance":"inst_..."}`.
@@ -117,11 +117,14 @@ pub struct SuggestPlacementsArgs {
     /// against the other, sides flush). Default `any`: every placement.
     #[serde(default)]
     pub intent: PlacementIntent,
-    /// Faces the placement must use, at most one per file: the user's
-    /// "this face", or the face they selected (see find_model_face). Face
-    /// ids come from describe_model_faces or find_model_face.
+    /// Faces the placement must use. At most one moving face; several fixed
+    /// faces can bound a slot. Reuse resolved face ids from chips,
+    /// inspect_placement_selection, describe_model_faces or find_model_face.
     #[serde(default)]
     pub faces: Vec<FaceRef>,
+    /// An existing moving instance to replace, if the placement diagnostic gives one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace: Option<String>,
 }
 
 impl SuggestPlacementsArgs {
@@ -133,20 +136,37 @@ impl SuggestPlacementsArgs {
     }
 }
 
+/// Arguments of get_placement_search and cancel_placement_search.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlacementSearchArgs {
+    pub workspace_id: String,
+    pub search_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct PlacementSearchStatus {
+    pub search_id: String,
+    pub state: crate::run_queue::State,
+    pub phase: Option<String>,
+    pub error: Option<crate::run_queue::Failure>,
+    pub outcome: Option<SuggestOutcome>,
+}
+
 /// Arguments of `place_model`.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlaceModelArgs {
     /// Any workspace of the project.
     pub workspace_id: String,
-    /// `candidate_id` from suggest_placements or from the diagnostic.
+    /// `candidate_id` from a completed placement search.
     pub candidate_id: String,
     pub moving_model: ModelRef,
     pub fixed: FixedRef,
-    /// The `intent` suggest_placements was called with.
+    /// The same intent used for the search.
     #[serde(default)]
     pub intent: PlacementIntent,
-    /// The `faces` suggest_placements was called with.
+    /// The same faces used for the search.
     #[serde(default)]
     pub faces: Vec<FaceRef>,
     /// Optional existing instance id to replace in one atomic step.
@@ -174,9 +194,14 @@ pub struct RemovePlacementArgs {
 }
 
 /// The explicitly named placement tools.
-pub const TOOL_NAMES: [&str; 6] = [
+pub const TOOL_NAMES: [&str; 11] = [
     "list_placements",
     "suggest_placements",
+    "start_placement_search",
+    "get_placement_search",
+    "cancel_placement_search",
+    "inspect_assembly_pose",
+    "inspect_placement_selection",
     "place_model",
     "remove_placement",
     "describe_model_faces",
@@ -678,12 +703,172 @@ impl Core {
         fixed: FixedRef,
         ask: PlacementAsk,
     ) -> Result<SuggestOutcome> {
-        self.prepare_step_files(actor, workspace_id, &moving, &fixed)
-            .await?;
-        let (_, world) = self.placement_context(workspace_id).await?;
-        tokio::task::spawn_blocking(move || suggest_placements(&world, &moving, &fixed, &ask))
+        self.search_placements(actor, workspace_id, moving, fixed, ask, None, |_| {})
             .await
-            .map_err(|e| Error::domain("RUN_INTERRUPTED", e.to_string()))?
+    }
+
+    /// Search outside compilation. Dropping the request or disconnecting the
+    /// actor signals the worker to stop at its next cancellation check.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_placements(
+        &self,
+        actor: &str,
+        workspace_id: &str,
+        moving: ModelRef,
+        fixed: FixedRef,
+        ask: PlacementAsk,
+        replace: Option<String>,
+        progress: impl Fn(&'static str) + Send + 'static,
+    ) -> Result<SuggestOutcome> {
+        self.search_placements_controlled(
+            actor,
+            workspace_id,
+            moving,
+            fixed,
+            ask,
+            replace,
+            progress,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn search_placements_controlled(
+        &self,
+        actor: &str,
+        workspace_id: &str,
+        moving: ModelRef,
+        fixed: FixedRef,
+        ask: PlacementAsk,
+        replace: Option<String>,
+        progress: impl Fn(&'static str) + Send + 'static,
+        cancellation: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<SuggestOutcome> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        struct CancelOnDrop(Arc<AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        self.ensure_actor_active(actor)?;
+        progress("Preparing models…");
+        let prepare = async {
+            self.prepare_step_files(actor, workspace_id, &moving, &fixed)
+                .await?;
+            self.placement_context(workspace_id).await
+        };
+        let (_, world) = if let Some(mut signal) = cancellation.clone() {
+            tokio::select! {
+                biased;
+                _ = signal.wait_for(|cancelled| *cancelled) => {
+                    return Err(Error::domain("CANCELLED", super::candidates::SEARCH_CANCELLED));
+                }
+                ready = prepare => ready?,
+            }
+        } else {
+            prepare.await?
+        };
+        let stopped = Arc::new(AtomicBool::new(false));
+        let _cancel_on_drop = CancelOnDrop(stopped.clone());
+        let actor_cancel = self.actor_signal(actor);
+        tokio::task::spawn_blocking(move || {
+            let cancelled = || {
+                stopped.load(Ordering::Relaxed)
+                    || *actor_cancel.borrow()
+                    || cancellation.as_ref().is_some_and(|signal| *signal.borrow())
+            };
+            super::candidates::search(
+                &world,
+                &moving,
+                &fixed,
+                &ask,
+                replace.as_deref(),
+                super::candidates::SearchControl {
+                    cancelled: &cancelled,
+                    progress: &progress,
+                },
+            )
+            .map(|s| s.outcome.clone())
+            .map_err(|why| {
+                if why == super::candidates::SEARCH_CANCELLED {
+                    Error::domain("CANCELLED", why)
+                } else {
+                    invalid(why)
+                }
+            })
+        })
+        .await
+        .map_err(|e| Error::domain("RUN_INTERRUPTED", e.to_string()))?
+    }
+
+    pub async fn start_placement_search(
+        &self,
+        actor: &str,
+        args: SuggestPlacementsArgs,
+    ) -> Result<PlacementSearchStatus> {
+        self.ensure_actor_active(actor)?;
+        let owner = self.requirement_owner(&args.workspace_id).await?;
+        let lease = self.placement_searches.start(&owner, "", "", actor)?;
+        let search_id = lease.id().to_owned();
+        let core = self.clone();
+        let actor = actor.to_owned();
+        let actor_signal = self.actor_signal(&actor);
+        tokio::spawn(async move {
+            let _watchers = lease.watch(actor_signal);
+            lease.running();
+            let progress = lease.clone();
+            let ask = args.ask();
+            let result = core
+                .search_placements_controlled(
+                    &actor,
+                    &args.workspace_id,
+                    args.moving_model,
+                    args.fixed,
+                    ask,
+                    args.replace,
+                    move |phase| progress.phase(phase),
+                    Some(lease.signal()),
+                )
+                .await;
+            lease.finish_output(result.and_then(|outcome| Ok(serde_json::to_value(outcome)?)));
+        });
+        Ok(PlacementSearchStatus {
+            search_id,
+            state: crate::run_queue::State::Queued,
+            phase: None,
+            error: None,
+            outcome: None,
+        })
+    }
+
+    pub async fn placement_search_status(
+        &self,
+        actor: &str,
+        args: PlacementSearchArgs,
+        cancel: bool,
+    ) -> Result<PlacementSearchStatus> {
+        self.ensure_actor_active(actor)?;
+        let owner = self.requirement_owner(&args.workspace_id).await?;
+        if cancel {
+            self.placement_searches
+                .stop(&owner, &args.search_id, actor)?;
+        }
+        let (status, phase, output) =
+            self.placement_searches
+                .read_output(&owner, &args.search_id, actor)?;
+        Ok(PlacementSearchStatus {
+            search_id: status.id,
+            state: status.state,
+            phase,
+            error: status.error,
+            outcome: output.map(serde_json::from_value).transpose()?,
+        })
     }
 
     /// `place_model`. The user's UI passes `ChosenBy::User`; the agent tool
@@ -790,16 +975,20 @@ impl Core {
     }
 
     /// Compile again every requirement whose placed claims mention one of
-    /// `models`, against the project as it is now.
+    /// `models`, against the project as it is now, and persist the updated
+    /// draft diagnostics, print, and hashes back to the catalog (leaving any
+    /// approved version untouched).
     pub(crate) async fn recompile_for_models(
         &self,
         actor: &str,
         workspace_id: &str,
         models: &BTreeSet<String>,
     ) -> Result<Vec<RecompiledRequirement>> {
-        let (_, catalog) = self.requirement_catalog(actor, workspace_id).await?;
+        let (owner, mut catalog) = self.requirement_catalog(actor, workspace_id).await?;
+        let current = crate::requirements::catalog::fingerprint(&catalog)?;
         let settings = settings_in(&catalog);
         let mut out = Vec::new();
+        let mut compiled_entries = Vec::new();
         for (id, saved) in catalog.iter() {
             let Some(entry) = crate::requirements::catalog::Saved::requirement(saved) else {
                 continue;
@@ -813,8 +1002,21 @@ impl Core {
                 id: id.clone(),
                 ok: !compiled.has_errors(),
                 print: compiled.print.as_ref().map(|p| p.render()),
-                diagnostics: compiled.diagnostics,
+                diagnostics: compiled.diagnostics.clone(),
             });
+            compiled_entries.push((id.clone(), compiled));
+        }
+        if !compiled_entries.is_empty() {
+            for (id, compiled) in &compiled_entries {
+                if let Some(crate::requirements::catalog::Saved::Requirement(entry)) =
+                    catalog.get_mut(id)
+                {
+                    entry.set_draft(compiled);
+                }
+            }
+            let _ = self
+                .commit_requirement_catalog(actor, &owner, workspace_id, &current, &catalog, None)
+                .await;
         }
         Ok(out)
     }
@@ -940,26 +1142,30 @@ impl Core {
             let b64 = base64::engine::general_purpose::STANDARD;
             let mut out = Vec::new();
             for (part, bytes) in parts.iter().zip(&files) {
-                let mut positions = Vec::new();
-                let mut count = 0u32;
+                let capacity = if bytes.len() >= 84 {
+                    let count = u32::from_le_bytes(bytes[80..84].try_into().unwrap()) as usize;
+                    if count > 0 && 84 + count.saturating_mul(50) == bytes.len() {
+                        count.saturating_mul(36)
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                let mut positions = Vec::with_capacity(capacity);
                 crate::portable::visit_stl(bytes, |p| {
                     for c in p {
                         positions.extend_from_slice(&(c as f32).to_le_bytes());
                     }
-                    count += 1;
                     Ok(())
                 })?;
-                let mut indices = Vec::with_capacity(count as usize * 4);
-                for i in 0..count {
-                    indices.extend_from_slice(&i.to_le_bytes());
-                }
                 out.push(serde_json::json!({
                     "path": part.path,
                     "name": super::display_name(&part.path),
                     "moving": part.moving,
                     "pose": part.pose,
                     "positions": b64.encode(positions),
-                    "indices": b64.encode(indices),
+                    "indices": "",
                 }));
             }
             Ok(serde_json::json!({ "parts": out }))

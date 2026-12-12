@@ -24,6 +24,7 @@
 //! * [`fixes`]: applying the user's choice of a placed copy to the saved
 //!   draft, and the placement choices of a requirement without a stored fix.
 //! * [`sync`]: bookkeeping after files change (`placements_changed`).
+pub mod assembly_pose;
 pub mod candidates;
 pub mod commands;
 pub mod eval;
@@ -144,39 +145,72 @@ pub fn is_placed_claim(claim: &Claim) -> bool {
     a.model != b.model || matches!((&a.instance, &b.instance), (Some(x), Some(y)) if x != y)
 }
 
-/// Fill `placement_faces` (and the span) of placed claims from the face chips
-/// of the text; see [`normalize_fits`].
-fn take_chip_faces(req: &mut Requirement) {
-    let chips: Vec<_> = super::bind::parse_chips(&req.text)
-        .into_iter()
-        .filter(|chip| chip.face.is_some())
-        .collect();
-    if chips.is_empty() {
-        return;
+pub(super) fn side_owns_chip(side: &PartRef, chip: &super::bind::Chip) -> bool {
+    side.model == chip.model
+        && chip.part.as_ref().is_none_or(|part| {
+            matches!(&side.part, super::ir::PartName::Name(name) if name == part)
+        })
+}
+
+fn span_contains_pick(span: Option<super::ir::Span>, chip: &super::bind::Chip) -> bool {
+    span.is_some_and(|[start, end]| start <= chip.span[0] && chip.span[1] <= end)
+}
+
+/// Claims eligible to own a picked face. Prefer a unique claim whose prose
+/// contains the chip. Model membership alone is safe only with one candidate.
+pub(super) fn chip_face_claims(req: &Requirement, chip: &super::bind::Chip) -> Vec<usize> {
+    let mut matching = Vec::new();
+    let mut scoped = Vec::new();
+    for (index, claim) in req.claims.iter().enumerate() {
+        if !is_placed_claim(claim)
+            || !sides_of(claim).is_some_and(|sides| {
+                sides.iter().any(|side| side_owns_chip(side, chip))
+            })
+        {
+            continue;
+        }
+        matching.push(index);
+        if span_contains_pick(claim.span, chip) {
+            scoped.push(index);
+        }
     }
-    for claim in &mut req.claims {
-        if !claim.placement_faces.is_empty() || !is_placed_claim(claim) {
+    if scoped.is_empty() { matching } else { scoped }
+}
+
+fn take_chip_faces(req: &mut Requirement) {
+    // Resolve ownership against the submitted spans before extending any of
+    // them. Faces already assigned by the author belong to those claims.
+    let single_claim = req.claims.len() == 1 && req.unsupported.is_empty();
+    let mut assignments = Vec::new();
+    for chip in super::bind::parse_chips(&req.text) {
+        let Some(id) = &chip.face else { continue };
+        if req.unsupported.iter().any(|u| {
+            u.span[0] <= chip.span[0] && chip.span[1] <= u.span[1]
+        }) || req.claims.iter().any(|claim| {
+            claim.placement_faces.iter().any(|face| face.model == chip.model && face.face == *id)
+        }) {
             continue;
         }
-        let Some([a, b]) = sides_of(claim) else {
-            continue;
-        };
-        let (a, b) = (a.model.clone(), b.model.clone());
-        let mut faces: Vec<FaceRef> = Vec::new();
-        let mut span: Option<[usize; 2]> = claim.span;
-        for chip in chips.iter().filter(|c| c.model == a || c.model == b) {
-            let face = FaceRef::new(chip.model.clone(), chip.face.clone().unwrap_or_default());
-            if !faces.contains(&face) {
-                faces.push(face);
-            }
-            span = Some(match span {
-                Some([s, e]) => [s.min(chip.span[0]), e.max(chip.span[1])],
-                None => chip.span,
+        if let [index] = chip_face_claims(req, &chip).as_slice()
+            && req.claims[*index].placement_faces.is_empty()
+            && (single_claim || span_contains_pick(req.claims[*index].span, &chip))
+        {
+            let mut face = FaceRef::new(chip.model, id.clone());
+            face.picked_fingerprint = chip.picked_fingerprint;
+            assignments.push((*index, face, chip.span));
+        }
+    }
+
+    for (index, face, [start, end]) in assignments {
+        let claim = &mut req.claims[index];
+        if !claim.placement_faces.contains(&face) {
+            claim.placement_faces.push(face);
+        }
+        if single_claim {
+            claim.span = Some(match claim.span {
+                Some([s, e]) => [s.min(start), e.max(end)],
+                None => [start, end],
             });
-        }
-        if !faces.is_empty() {
-            claim.placement_faces = faces;
-            claim.span = span;
         }
     }
 }
@@ -197,17 +231,9 @@ pub fn all_mesh(models: &std::collections::BTreeSet<ModelRef>) -> bool {
 /// asking: the returned requirement is what is bound, checked, printed and
 /// hashed, so the user approves exactly what is judged.
 ///
-/// Faces the user picked on the canvas are chips that carry the engine's face
-/// id (`face:A=plane_3@entry#builder/part`, resolved by the app when the
-/// request is sent). A placed claim with no `placement_faces` takes the faces
-/// of the chips on its two models, in text order, without duplicates, so the
-/// picked faces decide the placement instead of depending on the drafting
-/// assistant to copy them over. The claim's span grows to cover those chips,
-/// so they count as understood. Chips without an id are left alone: a face is
-/// never invented, and a claim that already names its faces keeps them.
+/// Resolved canvas faces are attached only where their ownership is clear.
 pub fn normalize_fits(req: &Requirement) -> Requirement {
     let mut out = req.clone();
-    take_chip_faces(&mut out);
     for claim in &mut out.claims {
         if claim.rule != "inside" {
             continue;
@@ -222,6 +248,7 @@ pub fn normalize_fits(req: &Requirement) -> Requirement {
             *claim = rewritten;
         }
     }
+    take_chip_faces(&mut out);
     out
 }
 
@@ -231,7 +258,7 @@ mod chip_face_tests {
     use serde_json::json;
 
     fn requirement(text: &str, faces: serde_json::Value, b_builder: &str) -> Requirement {
-        let part = |entry: &str, builder: &str| json!({"part": {"model": {"entry": entry, "builder": builder}, "part": {"name": "p"}}});
+        let part = |entry: &str, builder: &str| json!({"part": {"model": {"entry": entry, "builder": builder}, "part": {"name": "model"}}});
         let mut claim = json!({"id": "c1", "rule": "no_overlap", "span": [0, 6],
             "args": {"a": part("nut.stl", "$file"), "b": part("frame.py", b_builder)}});
         if !faces.is_null() {
@@ -265,6 +292,45 @@ mod chip_face_tests {
         let end = TEXT.find(" @[x]").unwrap();
         let end = TEXT[..end].chars().count();
         assert_eq!(claim.span, Some([0, end]));
+    }
+
+    #[test]
+    fn slot_picks_belong_to_the_screw_even_when_the_crown_shares_the_body() {
+        let slide = "Crown slides into the body";
+        let seat = "@[screw.stl](screw.stl#$file) sits between @[A](face:A=plane_18@frame.py#slab/model) and @[B](face:B=plane_17@frame.py#slab/model)";
+        let text = format!("{slide} and {seat}");
+        let mut req = requirement(&text, serde_json::Value::Null, "slab");
+        req.claims[0].span = Some([0, slide.len()]);
+        let mut screw = req.claims[0].clone();
+        screw.id = "screw_seat".into();
+        let Arg::Part(moving) = screw.args.get_mut("a").unwrap() else { panic!("part") };
+        moving.model.entry = "screw.stl".into();
+        screw.span = Some([slide.len() + 5, text.len()]);
+        req.claims.push(screw);
+
+        let out = normalize_fits(&req);
+        assert_eq!(out.claims[0], req.claims[0]);
+        assert_eq!(
+            out.claims[1].placement_faces.iter().map(|face| face.face.as_str()).collect::<Vec<_>>(),
+            ["plane_18", "plane_17"],
+        );
+        assert_eq!(normalize_fits(&out), out);
+
+        // A caller can explicitly assign the pair regardless of overlapping spans.
+        req.claims[0].span = Some([0, text.len()]);
+        req.claims[1].placement_faces = out.claims[1].placement_faces.clone();
+        assert_eq!(normalize_fits(&req), req);
+        // Without ownership, a shared model does not authorize either binding.
+        req.claims[1].placement_faces.clear();
+        assert_eq!(normalize_fits(&req), req);
+        let bindings = super::super::bind::Bindings {
+            chips: super::super::bind::parse_chips(&req.text),
+            ..Default::default()
+        };
+        let diagnostics = super::super::coverage::check_coverage(&req, &bindings);
+        assert_eq!(diagnostics.iter().filter(|item| matches!(
+            &item.fix, Some(super::super::Fix::AskUser { options, .. }) if options.len() == 2
+        )).count(), 2);
     }
 
     #[test]

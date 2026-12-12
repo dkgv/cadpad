@@ -345,7 +345,24 @@ impl Overlap {
 
 /// Scores a pose of the moving mesh against the fixed mesh. The solver
 /// depends on this trait so it can be tested without `measure`.
-pub trait PoseScorer {
+pub trait PoseScorer: Sync {
+    fn cancelled(&self) -> bool {
+        false
+    }
+
+    fn penetration(&self, moving: &Mesh, pose: &Pose, fixed: &Mesh) -> f64 {
+        self.score(moving, pose, fixed).0
+    }
+
+    /// Exact at or below `limit`. Any witness above it is sufficient.
+    fn penetration_up_to(&self, moving: &Mesh, pose: &Pose, fixed: &Mesh, _limit: f64) -> f64 {
+        self.penetration(moving, pose, fixed)
+    }
+
+    fn contact(&self, moving: &Mesh, pose: &Pose, fixed: &Mesh) -> f64 {
+        self.score(moving, pose, fixed).1
+    }
+
     /// `(penetration depth mm, contact area mm²)` with `moving` at `pose`.
     fn score(&self, moving: &Mesh, pose: &Pose, fixed: &Mesh) -> (f64, f64);
 }

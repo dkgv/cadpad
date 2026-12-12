@@ -813,6 +813,9 @@ pub struct FaceRef {
     /// first draft.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<crate::placements::identity::FaceIdentity>,
+    /// Content fingerprint of the geometry in which `face` was exact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picked_fingerprint: Option<String>,
     /// The face id in the file's current geometry, set by the compiler after
     /// re-identifying `identity`. Never stored, never hashed.
     #[serde(skip)]
@@ -826,6 +829,7 @@ impl FaceRef {
             model,
             face: face.into(),
             identity: None,
+            picked_fingerprint: None,
             resolved: None,
         }
     }
@@ -928,8 +932,8 @@ pub struct Claim {
     #[serde(default, skip_serializing_if = "PlacementIntent::is_any")]
     pub placement: PlacementIntent,
     /// For a claim between two separate model files: faces the placement
-    /// must use, at most one per file (the user's "this face", "the face I
-    /// selected"). The engine mates them and still finds the rest.
+    /// must use. At most one face belongs to the moving part; several fixed
+    /// faces can bound the region the moving part sits in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub placement_faces: Vec<FaceRef>,
 }
@@ -963,6 +967,19 @@ pub struct Allowance {
     pub span: Option<Span>,
 }
 
+/// The assembly relationship behind a clause that has no executable check.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum UnverifiedRelationship {
+    ThreadEngagement {
+        screw: PartRef,
+        threaded_part: PartRef,
+        /// Claims that must hold at the same pose as this engagement.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        shared_pose_with: Vec<String>,
+    },
+}
+
 /// Prose the IR can't express. The requirement can then be at most
 /// `met_partial`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -970,6 +987,8 @@ pub struct Allowance {
 pub struct Unsupported {
     pub span: Span,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relationship: Option<UnverifiedRelationship>,
 }
 
 /// `let name = set(...)`.

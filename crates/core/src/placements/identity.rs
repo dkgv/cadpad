@@ -1753,6 +1753,17 @@ fn names(part: &PartGeometry, indices: &[usize]) -> String {
 /// per stored identity, in order. Two stored identities never resolve to the
 /// same current face.
 pub fn reidentify(stored: &[FaceIdentity], current: &PartGeometry) -> Vec<Reidentified> {
+    reidentify_with_pins(stored, current, &[], false)
+}
+
+/// Known indices come from unchanged source geometry. For an unordered
+/// set, permutations are immaterial when all complete solutions use the same faces.
+pub(crate) fn reidentify_with_pins(
+    stored: &[FaceIdentity],
+    current: &PartGeometry,
+    pins: &[Option<usize>],
+    unordered: bool,
+) -> Vec<Reidentified> {
     let part = Part::new(current);
     let mut neighbours: Vec<Vec<Neighbour>> = Vec::with_capacity(part.fe.len());
     let mut chiralities: Vec<Vec<(u16, u16, i8)>> = Vec::with_capacity(part.fe.len());
@@ -1772,7 +1783,10 @@ pub fn reidentify(stored: &[FaceIdentity], current: &PartGeometry) -> Vec<Reiden
             });
             continue;
         }
-        cands[a] = candidates(s, &part, &neighbours, &chiralities);
+        cands[a] = match pins.get(a).copied().flatten() {
+            Some(index) => vec![(index, 1.0)],
+            None => candidates(s, &part, &neighbours, &chiralities),
+        };
         if cands[a].is_empty() {
             out[a] = Some(Reidentified::Missing {
                 reason: format!("no {} is left", describe(s)),
@@ -1845,6 +1859,16 @@ pub fn reidentify(stored: &[FaceIdentity], current: &PartGeometry) -> Vec<Reiden
         .filter(|s| s.0 == search.best_count && s.1 >= search.best_score - MARGIN)
         .map(|s| &s.2)
         .collect();
+    if unordered && !search.overflow && search.best_count == n && near_best.len() > 1 {
+        let first = near_best[0];
+        let members: BTreeSet<_> = first.iter().flatten().copied().collect();
+        if members.len() == n && near_best.iter().all(|solution| {
+            solution.iter().flatten().all(|face| members.contains(face))
+        }) && near_best.iter().any(|solution| *solution != first) {
+            return first.iter().flatten().map(|&index| Reidentified::Unique { index }).collect();
+        }
+    }
+
     let by_position = |s: &FaceIdentity, list: &mut Vec<usize>| {
         let distance = |i: usize| -> i64 {
             let p = part.position(i);
@@ -2585,6 +2609,10 @@ mod tests {
                 .all(|r| matches!(r, Reidentified::Ambiguous { .. })),
             "{both:#?}"
         );
+
+        let set = reidentify_with_pins(&capture(&g, &b), &g, &[], true);
+        assert_eq!(unique(&set).into_iter().collect::<BTreeSet<_>>(), b.iter().copied().collect());
+        assert!(matches!(reidentify_with_pins(&capture(&g, &b[..1]), &g, &[], true)[0], Reidentified::Ambiguous { .. }));
 
         // With a ball off to one side, the pair of faces has a handedness.
         let mut mesh = two_bores(15.0, 3.0);

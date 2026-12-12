@@ -36,7 +36,7 @@ use parry3d_f64::{
     shape::{TriMesh, TriMeshFlags, Triangle},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
@@ -285,6 +285,18 @@ fn moved_box(a: &PreparedMesh, rel: &Pose) -> Aabb {
     a.aabb.transform_by(&parry_pose(rel))
 }
 
+/// Portion of A's posed bounds that lies within B's bounds, expressed in
+/// A-local space for querying A's BVH.
+fn local_overlap_box(a: &PreparedMesh, b: &PreparedMesh, rel: &Pose, margin: f64) -> Aabb {
+    let a_in_b = moved_box(a, rel);
+    let pad = DVec3::splat(margin);
+    let overlap_b = Aabb::new(
+        a_in_b.mins.max(b.aabb.mins) - pad,
+        a_in_b.maxs.min(b.aabb.maxs) + pad,
+    );
+    overlap_b.transform_by(&parry_pose(&rel.inverse()))
+}
+
 /// Signed distances of `t`'s corners to the plane of `u`, and `u`'s unit
 /// normal; `None` if `u` is degenerate.
 fn plane_distances(t: &[DVec3; 3], u: &[DVec3; 3]) -> Option<([f64; 3], DVec3)> {
@@ -373,12 +385,16 @@ fn each_crossing(
     rel: &Pose,
     eps: f64,
     mut visit: impl FnMut(Crossing) -> bool,
+    cancelled: &dyn Fn() -> bool,
 ) {
     if !boxes_meet(&moved_box(a, rel), &b.aabb, eps) {
         return;
     }
     let pad = DVec3::splat(eps);
     for ia in 0..a.tri.num_triangles() {
+        if ia % 256 == 0 && cancelled() {
+            return;
+        }
         let corners = a.corners_in(ia, rel);
         let bounds = Aabb::new(
             corners[0].min(corners[1]).min(corners[2]) - pad,
@@ -423,25 +439,45 @@ fn probe(b: &PreparedMesh, p: DVec3, eps: f64) -> (f64, bool) {
 /// open `b` the sign comes from the nearest surface normal, which is right
 /// away from the holes). For coincident surfaces the depth is only a lower
 /// bound.
-fn deepest_inside(a: &PreparedMesh, b: &PreparedMesh, rel: &Pose, eps: f64) -> f64 {
+fn deepest_inside(
+    a: &PreparedMesh,
+    b: &PreparedMesh,
+    rel: &Pose,
+    eps: f64,
+    cancelled: &dyn Fn() -> bool,
+    stop_above: f64,
+) -> f64 {
     let mut deepest = 0.0f64;
-    for v in a.tri.vertices() {
+    for (i, v) in a.tri.vertices().iter().enumerate() {
+        if i % 256 == 0 && cancelled() {
+            return deepest;
+        }
         deepest = deepest.max(probe(b, rel.apply(*v), eps).0);
-    }
-    for ia in 0..a.tri.num_triangles() {
-        let c = a.corners_in(ia, rel);
-        let centroid = (c[0] + c[1] + c[2]) / 3.0;
-        let (depth, on_surface) = probe(b, centroid, eps);
-        deepest = deepest.max(depth);
-        if on_surface {
-            // Oriented outward, so the inward normal is minus the cross product.
-            let normal = (c[1] - c[0]).cross(c[2] - c[0]);
-            if let Some(unit) = normal.try_normalize() {
-                deepest = deepest.max(probe(b, centroid - unit * (10.0 * eps), eps).0);
-            }
+        if deepest > stop_above {
+            return deepest;
         }
     }
+    for ia in 0..a.tri.num_triangles() {
+        if ia % 256 == 0 && cancelled() {
+            return deepest;
+        }
+        let c = a.corners_in(ia, rel);
+        deepest = deepest.max(centroid_inside(b, &c, eps));
+    }
     deepest
+}
+
+fn centroid_inside(b: &PreparedMesh, c: &[DVec3; 3], eps: f64) -> f64 {
+    let centroid = (c[0] + c[1] + c[2]) / 3.0;
+    let (depth, on_surface) = probe(b, centroid, eps);
+    if on_surface {
+        // Oriented outward, so the inward normal is minus the cross product.
+        let normal = (c[1] - c[0]).cross(c[2] - c[0]);
+        if let Some(unit) = normal.try_normalize() {
+            return depth.max(probe(b, centroid - unit * (10.0 * eps), eps).0);
+        }
+    }
+    depth
 }
 
 fn any_vertex_inside(a: &PreparedMesh, b: &PreparedMesh, rel: &Pose, eps: f64) -> Option<DVec3> {
@@ -513,10 +549,17 @@ pub fn min_clearance(
         }
         ClosestPoints::Intersecting => {
             let mut point = None;
-            each_crossing(a, b, &rel_ab, eps, |found| {
-                point = Some(found.point);
-                false
-            });
+            each_crossing(
+                a,
+                b,
+                &rel_ab,
+                eps,
+                |found| {
+                    point = Some(found.point);
+                    false
+                },
+                &|| false,
+            );
             let point = point
                 .or_else(|| nearest_vertex(a, b, &rel_ab).map(|(p, q)| (p + q) / 2.0))
                 .unwrap_or_else(|| b.aabb.center());
@@ -653,18 +696,219 @@ pub fn overlap_depth(
     Ok(if o.overlaps() { o.depth } else { 0.0 })
 }
 
-fn overlap_unchecked(a: &PreparedMesh, pose_a: &Pose, b: &PreparedMesh, pose_b: &Pose) -> Overlap {
+/// Local faces and component seeds inspected per mesh when a full overlap
+/// probe would walk millions of triangles.
+const OVERLAP_SAMPLE_BUDGET: usize = 4_096;
+
+/// Combined face count above which placement overlap checks use bounded
+/// spatial sampling instead of allocating and walking an exact tracker.
+pub(crate) const HEAVY_MESH_TRIANGLES: usize = 80_000;
+
+/// A lower bound on [`overlap_depth`] from a bounded set of faces local to
+/// the posed intersection region. A result above `limit` was actually
+/// measured. At or below `limit`, an unvisited face can be deeper.
+/// `INFINITY` means `cancelled` fired; the caller drops it.
+///
+/// Placement search and dense overlap sweeps use this to avoid allocating
+/// an [`OverlapTracker`] over large meshes.
+pub(crate) fn budgeted_overlap_depth(
+    a: &PreparedMesh,
+    pose_a: &Pose,
+    b: &PreparedMesh,
+    pose_b: &Pose,
+    limit: f64,
+    cancelled: &dyn Fn() -> bool,
+) -> f64 {
+    if !a.closed || !b.closed {
+        return f64::INFINITY;
+    }
+    if cancelled() {
+        return f64::INFINITY;
+    }
     let eps = tolerance(a, b);
     let rel_ab = relative(pose_a, pose_b);
+    if !boxes_meet(&moved_box(a, &rel_ab), &b.aabb, eps) {
+        return 0.0;
+    }
+    let faces_a = local_sample_faces(a, b, &rel_ab, eps);
+    let mut depth = sampled_inside(a, b, &rel_ab, eps, limit, cancelled, &faces_a, true);
+    if depth > limit {
+        return depth;
+    }
     let rel_ba = relative(pose_b, pose_a);
+    let faces_b = local_sample_faces(b, a, &rel_ba, eps);
+    depth = depth.max(sampled_inside(
+        b, a, &rel_ba, eps, limit, cancelled, &faces_b, true,
+    ));
+
+    // A crossing can identify relevant faces beyond the sampling cap. Use
+    // those faces for extra inside probes, rather than treating the crossing
+    // planes' depth estimate as a lower bound.
+    for (from, into, rel, inverse, source, target) in [
+        (a, b, &rel_ab, &rel_ba, &faces_a, &faces_b),
+        (b, a, &rel_ba, &rel_ab, &faces_b, &faces_a),
+    ] {
+        if depth > limit {
+            break;
+        }
+        if target.len() < OVERLAP_SAMPLE_BUDGET {
+            continue;
+        }
+        let Some(extra) = sampled_crossing_faces(from, into, rel, eps, source, target, cancelled)
+        else {
+            return f64::INFINITY;
+        };
+        depth = depth.max(sampled_inside(
+            into, from, inverse, eps, limit, cancelled, &extra, false,
+        ));
+    }
+    depth
+}
+
+fn local_sample_faces(a: &PreparedMesh, b: &PreparedMesh, rel: &Pose, eps: f64) -> Vec<u32> {
+    let local_box = local_overlap_box(a, b, rel, eps);
+    a.tri
+        .bvh()
+        .intersect_aabb(&local_box)
+        .take(OVERLAP_SAMPLE_BUDGET)
+        .collect()
+}
+
+/// Unvisited target faces selected by a bounded local triangle crossing check.
+fn sampled_crossing_faces(
+    a: &PreparedMesh,
+    b: &PreparedMesh,
+    rel: &Pose,
+    eps: f64,
+    source: &[u32],
+    target: &[u32],
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Vec<u32>> {
+    let pad = DVec3::splat(eps);
+    let mut seen: HashSet<u32> = target.iter().copied().collect();
+    let mut faces = Vec::new();
+    for (sample, &ia) in source.iter().enumerate() {
+        if sample % 64 == 0 && cancelled() {
+            return None;
+        }
+        let t = a.corners_in(ia as usize, rel);
+        let bounds = Aabb::new(
+            t[0].min(t[1]).min(t[2]) - pad,
+            t[0].max(t[1]).max(t[2]) + pad,
+        );
+        // Bound pair checks even if many triangles share a bounding box.
+        for ib in b.tri.bvh().intersect_aabb(&bounds).take(64) {
+            if seen.contains(&ib) {
+                continue;
+            }
+            let u = b.tri.triangle(ib);
+            if crossing(&t, &[u.a, u.b, u.c], eps).is_some() {
+                seen.insert(ib);
+                faces.push(ib);
+                if faces.len() == OVERLAP_SAMPLE_BUDGET {
+                    return Some(faces);
+                }
+            }
+        }
+    }
+    Some(faces)
+}
+
+/// Deepest of the selected vertices, centroids and optional component seeds.
+#[allow(clippy::too_many_arguments)]
+fn sampled_inside(
+    a: &PreparedMesh,
+    b: &PreparedMesh,
+    rel: &Pose,
+    eps: f64,
+    stop_above: f64,
+    cancelled: &dyn Fn() -> bool,
+    faces: &[u32],
+    include_seeds: bool,
+) -> f64 {
+    let mut deepest = 0.0f64;
+    if include_seeds {
+        for (i, &v) in a.seeds.iter().take(OVERLAP_SAMPLE_BUDGET).enumerate() {
+            if i % 64 == 0 && cancelled() {
+                return f64::INFINITY;
+            }
+            deepest = deepest.max(probe(b, rel.apply(a.tri.vertices()[v as usize]), eps).0);
+            if deepest > stop_above {
+                return deepest;
+            }
+        }
+    }
+    for (i, &ia) in faces.iter().enumerate() {
+        if i % 64 == 0 && cancelled() {
+            return f64::INFINITY;
+        }
+        let c = a.corners_in(ia as usize, rel);
+        for &v in &c {
+            deepest = deepest.max(probe(b, v, eps).0);
+            if deepest > stop_above {
+                return deepest;
+            }
+        }
+        deepest = deepest.max(centroid_inside(b, &c, eps));
+        if deepest > stop_above {
+            return deepest;
+        }
+    }
+    deepest
+}
+
+fn overlap_unchecked(a: &PreparedMesh, pose_a: &Pose, b: &PreparedMesh, pose_b: &Pose) -> Overlap {
+    overlap_interruptible(a, pose_a, b, pose_b, &|| false, f64::INFINITY)
+}
+
+fn overlap_interruptible(
+    a: &PreparedMesh,
+    pose_a: &Pose,
+    b: &PreparedMesh,
+    pose_b: &Pose,
+    cancelled: &dyn Fn() -> bool,
+    stop_above: f64,
+) -> Overlap {
+    let eps = tolerance(a, b);
+    let rel_ab = relative(pose_a, pose_b);
+    if !boxes_meet(&moved_box(a, &rel_ab), &b.aabb, eps) {
+        return Overlap {
+            surfaces_cross: false,
+            contained: false,
+            depth: 0.0,
+            volume: None,
+        };
+    }
+    let rel_ba = relative(pose_b, pose_a);
+    // When the caller only needs to reject poses above a limit, one deep
+    // sample suffices. Inspect crossings only if the sampled depth cannot
+    // reject the pose. Crossings can supply a fallback depth at zero.
+    let mut sample_depth = deepest_inside(a, b, &rel_ab, eps, cancelled, stop_above);
+    if sample_depth <= stop_above {
+        sample_depth = sample_depth.max(deepest_inside(b, a, &rel_ba, eps, cancelled, stop_above));
+    }
+    if sample_depth > stop_above || cancelled() {
+        return Overlap {
+            surfaces_cross: false,
+            contained: false,
+            depth: sample_depth,
+            volume: None,
+        };
+    }
     let mut surfaces_cross = false;
     let mut local_depth = 0.0f64;
-    each_crossing(a, b, &rel_ab, eps, |found| {
-        surfaces_cross = true;
-        local_depth = local_depth.max(found.depth);
-        true
-    });
-    let sample_depth = deepest_inside(a, b, &rel_ab, eps).max(deepest_inside(b, a, &rel_ba, eps));
+    each_crossing(
+        a,
+        b,
+        &rel_ab,
+        eps,
+        |found| {
+            surfaces_cross = true;
+            local_depth = local_depth.max(found.depth);
+            true
+        },
+        cancelled,
+    );
     let contained = !surfaces_cross && sample_depth > 0.0;
     let depth = if sample_depth > 0.0 {
         sample_depth
@@ -821,6 +1065,18 @@ impl<'m> OverlapTracker<'m> {
 
     /// Exactly `overlap_depth(a, pose_a, b, pose_b)`.
     pub fn depth(&mut self, pose_a: &Pose, pose_b: &Pose) -> f64 {
+        self.depth_up_to(pose_a, pose_b, f64::INFINITY, &|| false)
+    }
+
+    /// Exact at or below `limit`, with early rejection above it.
+    /// `cancelled` aborts with `INFINITY`; the caller discards that answer.
+    pub(crate) fn depth_up_to(
+        &mut self,
+        pose_a: &Pose,
+        pose_b: &Pose,
+        limit: f64,
+        cancelled: &dyn Fn() -> bool,
+    ) -> f64 {
         let rel_ab = relative(pose_a, pose_b);
         let rel_ba = relative(pose_b, pose_a);
         if let Some(last) = self.last {
@@ -853,14 +1109,23 @@ impl<'m> OverlapTracker<'m> {
         };
         let mut sample_depth = 0.0f64;
         for (i, v) in a.tri.vertices().iter().enumerate() {
+            if i % 256 == 0 && cancelled() {
+                return f64::INFINITY;
+            }
             if self.a_vertices[i].holds(moved_b, turned) {
                 continue;
             }
             let p = rel_ab.apply(*v);
             sample_depth =
                 sample_depth.max(check(b, p, origin_b, moved_b, &mut self.a_vertices[i]).0);
+            if sample_depth > limit {
+                return sample_depth;
+            }
         }
         for ia in 0..a.tri.num_triangles() {
+            if ia % 256 == 0 && cancelled() {
+                return f64::INFINITY;
+            }
             if self.a_centroids[ia].holds(moved_b, turned) {
                 continue;
             }
@@ -890,6 +1155,9 @@ impl<'m> OverlapTracker<'m> {
                         sample_depth.max(probe(b, centroid - unit * (10.0 * eps), eps).0);
                 }
             }
+            if sample_depth > limit {
+                return sample_depth;
+            }
         }
         // `b`'s samples only matter inside `a`'s box: a point outside it
         // probes 0 (see `probe`). So visit only `b`'s triangles that meet
@@ -903,7 +1171,10 @@ impl<'m> OverlapTracker<'m> {
             self.stamp += 1;
             let stamp = self.stamp;
             let indices = b.tri.indices();
-            for ib in b.tri.bvh().intersect_aabb(&region) {
+            for (n, ib) in b.tri.bvh().intersect_aabb(&region).enumerate() {
+                if n % 256 == 0 && cancelled() {
+                    return f64::INFINITY;
+                }
                 let ib = ib as usize;
                 for &vi in &indices[ib] {
                     let vi = vi as usize;
@@ -918,6 +1189,9 @@ impl<'m> OverlapTracker<'m> {
                     let p = rel_ba.apply(v);
                     sample_depth = sample_depth
                         .max(check(a, p, origin_a, moved_a, &mut self.b_vertices[vi]).0);
+                    if sample_depth > limit {
+                        return sample_depth;
+                    }
                 }
                 if self.b_centroids[ib].holds(moved_a, turned) {
                     continue;
@@ -934,11 +1208,15 @@ impl<'m> OverlapTracker<'m> {
                             sample_depth.max(probe(a, centroid - unit * (10.0 * eps), eps).0);
                     }
                 }
+                if sample_depth > limit {
+                    return sample_depth;
+                }
             }
         }
-        // As `overlap_unchecked`: the samples' depth if any sample is
-        // inside, else that of crossing surfaces, if any.
-        let mut surfaces_cross = false;
+        // Crossing depths only contribute when there is no interior sample.
+        if sample_depth > 0.0 {
+            return sample_depth;
+        }
         let mut local_depth = 0.0f64;
         if boxes_meet(&moved_box(a, &rel_ab), &b.aabb, eps) {
             let pad = DVec3::splat(eps);
@@ -957,25 +1235,40 @@ impl<'m> OverlapTracker<'m> {
                 for ib in b.tri.bvh().intersect_aabb(&bounds) {
                     let u = b.tri.triangle(ib);
                     if let Some(found) = crossing(&corners, &[u.a, u.b, u.c], eps) {
-                        surfaces_cross = true;
                         local_depth = local_depth.max(found.depth);
                     }
                 }
             }
         }
-        let contained = !surfaces_cross && sample_depth > 0.0;
-        let depth = if sample_depth > 0.0 {
-            sample_depth
-        } else if surfaces_cross {
-            local_depth
-        } else {
-            0.0
+        local_depth
+    }
+
+    /// How far (mm of point motion) the samples of the last completed probe
+    /// can still travel without meeting the other mesh. `0` when any moving
+    /// sample is already in contact or inside, or before the first probe.
+    /// A caller that steps by less than this gets the same overlap depths as
+    /// probing every step: the skipped poses are still clear.
+    pub(crate) fn slide_room(&self) -> f64 {
+        let room = |moved: f64, turned: f64, skip: &Skip| -> Option<f64> {
+            if skip.safe <= 0.0 {
+                return None;
+            }
+            let used = (moved - skip.moved) + (turned - skip.turned) * skip.radius;
+            Some((skip.safe - used).max(0.0))
         };
-        if surfaces_cross || contained {
-            depth
-        } else {
-            0.0
+        let mut best = f64::INFINITY;
+        for skip in self
+            .a_vertices
+            .iter()
+            .chain(&self.a_centroids)
+            .chain(&self.a_crossings)
+        {
+            match room(self.moved_b, self.turned, skip) {
+                Some(left) => best = best.min(left),
+                None => return 0.0,
+            }
         }
+        if best.is_finite() { best } else { 0.0 }
     }
 }
 
@@ -1008,11 +1301,31 @@ pub fn surface_deviation_capped(
     pose_b: &Pose,
     cap: f64,
 ) -> f64 {
+    surface_deviation_interruptible(a, pose_a, b, pose_b, cap, &|| false)
+}
+
+pub(crate) fn surface_deviation_interruptible(
+    a: &PreparedMesh,
+    pose_a: &Pose,
+    b: &PreparedMesh,
+    pose_b: &Pose,
+    cap: f64,
+    cancelled: &dyn Fn() -> bool,
+) -> f64 {
     let one_way = |a: &PreparedMesh, b: &PreparedMesh, rel: &Pose| {
         let mut worst = 0.0_f64;
-        for v in a.tri.vertices() {
-            let p = rel.apply(*v);
-            worst = worst.max((p - b.tri.project_local_point(p, false).point).length());
+        let rotation = rel.quat();
+        let offset = rel.offset();
+        let radius = cap.next_up();
+        for (i, v) in a.tri.vertices().iter().enumerate() {
+            if i % 256 == 0 && cancelled() {
+                return f64::INFINITY;
+            }
+            let p = rotation * *v + offset;
+            let Some(projection) = b.tri.project_local_point_with_max_dist(p, false, radius) else {
+                return f64::INFINITY;
+            };
+            worst = worst.max((p - projection.point).length());
             if worst > cap {
                 break;
             }
@@ -1054,8 +1367,19 @@ pub fn contact_area(
     pose_b: &Pose,
     tolerance: f64,
 ) -> f64 {
-    let (ab, res_ab) = one_sided_contact(a, b, &relative(pose_a, pose_b), tolerance);
-    let (ba, res_ba) = one_sided_contact(b, a, &relative(pose_b, pose_a), tolerance);
+    contact_interruptible(a, pose_a, b, pose_b, tolerance, &|| false)
+}
+
+fn contact_interruptible(
+    a: &PreparedMesh,
+    pose_a: &Pose,
+    b: &PreparedMesh,
+    pose_b: &Pose,
+    tolerance: f64,
+    cancelled: &dyn Fn() -> bool,
+) -> f64 {
+    let (ab, res_ab) = one_sided_contact(a, b, &relative(pose_a, pose_b), tolerance, cancelled);
+    let (ba, res_ba) = one_sided_contact(b, a, &relative(pose_b, pose_a), tolerance, cancelled);
     match res_ab.total_cmp(&res_ba) {
         std::cmp::Ordering::Less => ab,
         std::cmp::Ordering::Greater => ba,
@@ -1066,7 +1390,13 @@ pub fn contact_area(
 /// `(area, resolution)`: the contact area of `a`'s triangles against `b`, and
 /// the longest edge of a sampled piece that was counted (0 when every counted
 /// triangle touched in full, so the area is exact up to `tolerance`).
-fn one_sided_contact(a: &PreparedMesh, b: &PreparedMesh, rel: &Pose, tolerance: f64) -> (f64, f64) {
+fn one_sided_contact(
+    a: &PreparedMesh,
+    b: &PreparedMesh,
+    rel: &Pose,
+    tolerance: f64,
+    cancelled: &dyn Fn() -> bool,
+) -> (f64, f64) {
     if !boxes_meet(&moved_box(a, rel), &b.aabb, tolerance) {
         return (0.0, 0.0);
     }
@@ -1083,6 +1413,9 @@ fn one_sided_contact(a: &PreparedMesh, b: &PreparedMesh, rel: &Pose, tolerance: 
     let mut area = 0.0;
     let mut resolution = 0.0f64;
     for ia in 0..a.tri.num_triangles() {
+        if ia % 256 == 0 && cancelled() {
+            break;
+        }
         let c = a.corners_in(ia, rel);
         let total = (c[1] - c[0]).cross(c[2] - c[0]).length() / 2.0;
         let centroid = (c[0] + c[1] + c[2]) / 3.0;
@@ -1147,20 +1480,29 @@ const MAX_CONTACT_SPLIT: usize = 8;
 /// you may get a stale entry. Create a new scorer per solve.
 type CacheKey = (usize, usize, usize, u64);
 
-pub struct MeshScorer {
+pub struct MeshScorer<'a> {
+    cancelled: &'a (dyn Fn() -> bool + Sync),
     pub contact_tolerance: f64,
     cache: Mutex<HashMap<CacheKey, Option<Arc<PreparedMesh>>>>,
 }
 
-impl MeshScorer {
+impl<'a> MeshScorer<'a> {
     pub fn new(contact_tolerance: f64) -> Self {
         Self {
             contact_tolerance,
+            cancelled: &|| false,
             cache: Mutex::new(HashMap::new()),
         }
     }
 
-    fn prepared(&self, mesh: &Mesh) -> Option<Arc<PreparedMesh>> {
+    pub(crate) fn cancellable(cancelled: &'a (dyn Fn() -> bool + Sync)) -> Self {
+        Self {
+            cancelled,
+            ..Self::new(0.05)
+        }
+    }
+
+    pub(crate) fn prepared(&self, mesh: &Mesh) -> Option<Arc<PreparedMesh>> {
         let key = (
             mesh.vertices.as_ptr() as usize,
             mesh.vertices.len(),
@@ -1178,7 +1520,7 @@ impl MeshScorer {
     }
 }
 
-impl Default for MeshScorer {
+impl Default for MeshScorer<'_> {
     fn default() -> Self {
         Self::new(0.05)
     }
@@ -1201,14 +1543,47 @@ fn sample_hash(mesh: &Mesh) -> u64 {
     h
 }
 
-impl PoseScorer for MeshScorer {
+impl PoseScorer for MeshScorer<'_> {
+    fn cancelled(&self) -> bool {
+        (self.cancelled)()
+    }
+
     fn score(&self, moving: &Mesh, pose: &Pose, fixed: &Mesh) -> (f64, f64) {
+        (
+            self.penetration(moving, pose, fixed),
+            self.contact(moving, pose, fixed),
+        )
+    }
+
+    fn penetration(&self, moving: &Mesh, pose: &Pose, fixed: &Mesh) -> f64 {
+        self.penetration_up_to(moving, pose, fixed, f64::INFINITY)
+    }
+
+    fn penetration_up_to(&self, moving: &Mesh, pose: &Pose, fixed: &Mesh, limit: f64) -> f64 {
+        if self.cancelled() {
+            return f64::INFINITY;
+        }
         let (Some(a), Some(b)) = (self.prepared(moving), self.prepared(fixed)) else {
-            return (0.0, 0.0);
+            return 0.0;
         };
-        let overlap = overlap_unchecked(&a, pose, &b, &Pose::IDENTITY);
-        let area = contact_area(&a, pose, &b, &Pose::IDENTITY, self.contact_tolerance);
-        (overlap.depth, area)
+        overlap_interruptible(&a, pose, &b, &Pose::IDENTITY, self.cancelled, limit).depth
+    }
+
+    fn contact(&self, moving: &Mesh, pose: &Pose, fixed: &Mesh) -> f64 {
+        if self.cancelled() {
+            return 0.0;
+        }
+        let (Some(a), Some(b)) = (self.prepared(moving), self.prepared(fixed)) else {
+            return 0.0;
+        };
+        contact_interruptible(
+            &a,
+            pose,
+            &b,
+            &Pose::IDENTITY,
+            self.contact_tolerance,
+            self.cancelled,
+        )
     }
 }
 
@@ -1635,6 +2010,71 @@ mod tests {
     }
 
     #[test]
+    fn budgeted_depth_matches_full_depth_on_a_small_mesh() {
+        let a = prepared(&cuboid(DVec3::ZERO, DVec3::splat(10.0)));
+        let overlapping = prepared(&cuboid(
+            DVec3::new(8.0, 0.0, 0.0),
+            DVec3::new(18.0, 10.0, 10.0),
+        ));
+        let full = overlap_depth(&a, &Pose::IDENTITY, &overlapping, &Pose::IDENTITY).unwrap();
+        let sampled = budgeted_overlap_depth(
+            &a,
+            &Pose::IDENTITY,
+            &overlapping,
+            &Pose::IDENTITY,
+            f64::INFINITY,
+            &|| false,
+        );
+        assert!(
+            (full - sampled).abs() < 1e-6,
+            "full {full} sampled {sampled}"
+        );
+        assert!(sampled > 1.0);
+        let apart = prepared(&cuboid(
+            DVec3::new(30.0, 0.0, 0.0),
+            DVec3::new(40.0, 10.0, 10.0),
+        ));
+        assert_eq!(
+            budgeted_overlap_depth(&a, &Pose::IDENTITY, &apart, &Pose::IDENTITY, 0.01, &|| {
+                false
+            },),
+            0.0
+        );
+    }
+
+    #[test]
+    fn crossing_estimate_is_not_used_as_a_depth_lower_bound() {
+        // Every vertex and face centroid of either narrow slab is outside
+        // the other; the overlap exists only along locally crossing walls.
+        let x_slab = prepared(&cuboid(
+            DVec3::new(-0.05, -5.0, -5.0),
+            DVec3::new(0.05, 5.0, 5.0),
+        ));
+        let y_slab = prepared(&cuboid(
+            DVec3::new(-5.0, -0.05, -5.0),
+            DVec3::new(5.0, 0.05, 5.0),
+        ));
+        let exact = overlap_depth(&x_slab, &Pose::IDENTITY, &y_slab, &Pose::IDENTITY).unwrap();
+        let rel = relative(&Pose::IDENTITY, &Pose::IDENTITY);
+        let eps = tolerance(&x_slab, &y_slab);
+        let x_faces = local_sample_faces(&x_slab, &y_slab, &rel, eps);
+        let y_faces =
+            sampled_crossing_faces(&x_slab, &y_slab, &rel, eps, &x_faces, &[], &|| false).unwrap();
+        assert!(!y_faces.is_empty());
+        let sampled = budgeted_overlap_depth(
+            &x_slab,
+            &Pose::IDENTITY,
+            &y_slab,
+            &Pose::IDENTITY,
+            0.01,
+            &|| false,
+        );
+        assert!(exact > 0.01, "exact depth {exact}");
+        assert_eq!(sampled, 0.0);
+        assert!(sampled <= exact, "{sampled} vs {exact}");
+    }
+
+    #[test]
     fn scorer_touching_boxes() {
         let scorer = MeshScorer::new(0.01);
         let a = unit_box(0.0, 0.0, 0.0, 10.0);
@@ -1652,6 +2092,27 @@ mod tests {
         let (pen, _) = scorer.score(&a, &pose([9.0, 0.0, 0.0]), &open);
         assert!(pen > 0.0);
         assert_eq!(scorer.cache.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn bounded_penetration_preserves_threshold_decisions() {
+        let scorer = MeshScorer::default();
+        let a = unit_box(0.0, 0.0, 0.0, 10.0);
+        let b = unit_box(0.0, 0.0, 0.0, 10.0);
+        let limit = 0.01;
+        for x in [30.0, 10.0, 9.995, 9.5, 0.0] {
+            let at = pose([x, 0.0, 0.0]);
+            let exact = scorer.penetration(&a, &at, &b);
+            let bounded = scorer.penetration_up_to(&a, &at, &b, limit);
+            if exact > limit {
+                assert!(
+                    bounded > limit && bounded <= exact,
+                    "{x}: {bounded} vs {exact}"
+                );
+            } else {
+                assert_eq!(bounded, exact);
+            }
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Which placed instance a reference means, and what the compiler says when
 //! it cannot be decided: ambiguity (one fix per instance id, each with what
 //! tells it apart geometrically), an unknown instance, or models that are
-//! not placed together (with the engine's candidates attached).
+//! not placed together (with the inputs for a placement search).
 //!
 //! References are ids. A reference to a model file that has exactly one
 //! placed instance means that instance, with no further concept shown; one
@@ -159,7 +159,11 @@ pub fn check_claim(req: &Requirement, claim: usize, snap: &WorkspaceSnapshot) ->
     if c.placement_faces.is_empty() {
         let unresolved: Vec<String> = crate::requirements::bind::parse_chips(&req.text)
             .into_iter()
-            .filter(|chip| chip.face.is_none() && (chip.model == a.model || chip.model == b.model))
+            .filter(|chip| {
+                chip.face.is_none()
+                    && chip.face_letter.is_some()
+                    && super::chip_face_claims(req, chip).as_slice() == [claim]
+            })
             .filter_map(|chip| chip.face_letter.map(|l| (l, chip.model)))
             .map(|(letter, model)| {
                 format!(
@@ -357,71 +361,34 @@ fn candidates_diag_replacing(
             |p| super::display_name(&p.part.last_path),
         ),
     };
-    match super::candidates::suggest_between_replacing(
-        world,
-        moving,
-        &fixed,
-        ask,
-        replace.as_deref(),
-    ) {
-        Err(e) => Diagnostic::new(
-            DiagnosticCode::ENeedsPlacement,
-            at,
-            match reason_prefix {
-                Some(why) => format!("{why} (and no replacement placement could be computed: {e})"),
-                None => format!(
-                    "{} and {fixed_text} are not placed together, and no placement could be computed: {e}",
-                    moving.entry
-                ),
-            },
-        ),
-        Ok(s) => {
-            let o = &s.outcome;
-            let message = match reason_prefix {
-                Some(why) => format!(
-                    "{why} The engine found {} replacement candidate(s), {} valid{}.",
-                    o.candidates.len(),
-                    o.valid,
-                    if o.equivalents_collapsed > 0 {
-                        format!(" ({} equivalent ones collapsed)", o.equivalents_collapsed)
-                    } else {
-                        String::new()
-                    },
-                ),
-                None => format!(
-                    "{} and {fixed_text} are not placed together. The engine found {} candidate placement(s), {} valid{}. Placement is the user's decision: only a single valid candidate may be placed without asking.",
-                    moving.entry,
-                    o.candidates.len(),
-                    o.valid,
-                    if o.equivalents_collapsed > 0 {
-                        format!(" ({} equivalent ones collapsed)", o.equivalents_collapsed)
-                    } else {
-                        String::new()
-                    },
-                ),
-            };
-            let question = if replace.is_some() {
-                format!("Replace placement of {} on {fixed_text}?", moving.entry)
-            } else {
-                format!("How does {} sit on {fixed_text}?", moving.entry)
-            };
-            Diagnostic::new(DiagnosticCode::ENeedsPlacement, at, message).with_fix(
-                Fix::ChoosePlacement {
-                    question,
-                    moving: moving.clone(),
-                    fixed: o.fixed.clone(),
-                    candidates: o.candidates.clone(),
-                    intent: o.intent,
-                    faces: o.faces.clone(),
-                    equivalents_collapsed: o.equivalents_collapsed,
-                    auto_place: o.auto_place.clone(),
-                    moving_name: super::display_name(&super::placement_key(moving)),
-                    fixed_name,
-                    replace,
-                },
-            )
-        }
-    }
+    let (message, question) = if let Some(why) = reason_prefix {
+        (
+            why,
+            format!("Replace placement of {} on {fixed_text}?", moving.entry),
+        )
+    } else {
+        (
+            format!(
+                "{} and {fixed_text} need to be placed together.",
+                moving.entry
+            ),
+            format!("How does {} sit on {fixed_text}?", moving.entry),
+        )
+    };
+    Diagnostic::new(DiagnosticCode::ENeedsPlacement, at, message).with_fix(Fix::ChoosePlacement {
+        question,
+        moving: moving.clone(),
+        fixed,
+        candidates: Vec::new(),
+        search_pending: Some(true),
+        intent: ask.intent,
+        faces: ask.faces.clone(),
+        equivalents_collapsed: 0,
+        auto_place: None,
+        moving_name: super::display_name(&super::placement_key(moving)),
+        fixed_name,
+        replace,
+    })
 }
 
 /// The placed claims of a requirement with the instance each side means

@@ -66,6 +66,12 @@ impl PartGeometry {
 pub trait FeatureSource {
     fn geometry(&self, path: &str, fingerprint: &str) -> Option<Arc<PartGeometry>>;
 
+    /// Mesh size for deciding which part stays fixed, without fitting faces.
+    fn diagonal_mm(&self, path: &str, fingerprint: &str) -> Option<f64> {
+        self.geometry(path, fingerprint)
+            .map(|geometry| PartFrame::of(&geometry.mesh).diagonal)
+    }
+
     /// Placeable models that are not files: code models (see [`code_key`])
     /// with the fingerprint of their latest tessellation. Merged into the
     /// project's files wherever placements are reconciled.
@@ -320,6 +326,15 @@ impl FeatureSource for FileFeatureSource {
                 .map(|(key, model)| (key.clone(), model.fingerprint.clone()))
                 .collect()
         })
+    }
+
+    fn diagonal_mm(&self, path: &str, fingerprint: &str) -> Option<f64> {
+        let bytes = self.mesh_bytes(path, fingerprint).ok()??;
+        let bounds = portable::summarize_stl(&bytes).ok()?;
+        // The fitted mesh uses f32 STL coordinates even for ASCII files.
+        let min = glam::DVec3::from_array(bounds.min.map(|n| f64::from(n as f32)));
+        let max = glam::DVec3::from_array(bounds.max.map(|n| f64::from(n as f32)));
+        Some((max - min).length())
     }
 
     fn geometry(&self, path: &str, fingerprint: &str) -> Option<Arc<PartGeometry>> {

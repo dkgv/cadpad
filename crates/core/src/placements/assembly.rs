@@ -7,12 +7,13 @@ use super::geometry::PartGeometry;
 use super::types::MateKind;
 use crate::mates::compose::{Posed, merge};
 use crate::mates::measure::{
-    MeshScorer, PreparedMesh, max_distance_to_surface, overlap, surface_deviation,
+    HEAVY_MESH_TRIANGLES, MeshScorer, PreparedMesh, max_distance_to_surface, overlap,
+    surface_deviation,
 };
 use crate::mates::solve::{
-    ANGLE_TOLERANCE, MateMiss, Model, SuggestOptions, mates_hold_at, solve_mates_all,
+    ANGLE_TOLERANCE, MateMiss, Model, SuggestOptions, Unscored, mates_hold_at, solve_mates_all,
 };
-use crate::mates::types::{Candidate, Feature, Mate, Mesh, Pose};
+use crate::mates::types::{Candidate, Feature, Mate, Mesh, Pose, PoseScorer};
 
 /// A placed partner and the mates to it, as indices into the geometries.
 pub struct PlacedPartner<'a> {
@@ -107,11 +108,22 @@ pub fn solutions(
     partners: &[PlacedPartner],
 ) -> Result<Vec<Candidate>, String> {
     let options = SuggestOptions::default();
+    // Both pose recovery and motion reconstruction use the mate families,
+    // which do not depend on penetration or contact at their midpoints.
+    // Reconciliation checks the selected pose separately.
+    let exact = MeshScorer::default();
+    let unscored = Unscored(&|| false);
+    let scorer: &dyn PoseScorer =
+        if moving.mesh.triangles.len() + fixed.mesh.triangles.len() >= HEAVY_MESH_TRIANGLES {
+            &unscored
+        } else {
+            &exact
+        };
     solve_mates_all(
         &part_model(moving),
         &fixed.model(),
         &fixed.mates,
-        &MeshScorer::default(),
+        scorer,
         &options,
         MAX_SOLUTIONS,
     )

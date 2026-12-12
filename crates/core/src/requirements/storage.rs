@@ -73,12 +73,18 @@ pub(crate) fn carry_face_identities(ir: &Requirement, catalog: &Catalog) -> Requ
             .iter_mut()
             .filter(|f| f.identity.is_none())
         {
-            face.identity = stored
+            if let Some(previous) = stored
                 .iter()
                 .flat_map(|r| r.claims.iter().filter(|c| c.id == claim.id))
                 .flat_map(|c| c.placement_faces.iter())
-                .find(|f| f.model == face.model && f.face == face.face && f.identity.is_some())
-                .and_then(|f| f.identity.clone());
+                .find(|f| {
+                    f.model == face.model && f.face == face.face && f.identity.is_some()
+                        && face.picked_fingerprint.as_ref().is_none_or(|fingerprint| f.picked_fingerprint.as_ref() == Some(fingerprint))
+                })
+            {
+                face.identity = previous.identity.clone();
+                face.picked_fingerprint = previous.picked_fingerprint.clone();
+            }
         }
         // Carry single-model FeatureRef identities (faces, edges, axes) too.
         for (arg_name, arg) in &mut claim.args {
@@ -333,6 +339,14 @@ pub struct ApprovedInfo {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DraftClaimInfo {
+    pub id: String,
+    pub span: super::ir::Span,
+    /// This claim has an error of its own, even if other claims can be planned.
+    pub blocked: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct RequirementInfo {
     pub id: String,
     pub name: String,
@@ -353,6 +367,9 @@ pub struct RequirementInfo {
     pub rendered: Option<String>,
     /// Diagnostics of the draft's last compile (errors block approval).
     pub diagnostics: Vec<Diagnostic>,
+    /// The clauses that have a check, available while the complete print is blocked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub draft_claims: Vec<DraftClaimInfo>,
     /// Some check of the draft can be shown in the viewer before it runs.
     /// False when every check relates parts each read in its own model (a
     /// bolted fit): where they meet is only worked out by the run.
@@ -402,6 +419,18 @@ impl RequirementInfo {
             print: entry.draft_print.clone(),
             rendered: entry.draft_print.as_ref().map(Print::render),
             diagnostics: entry.draft_diagnostics.clone(),
+            draft_claims: if entry.draft_print.is_none() {
+                entry.draft.claims.iter().enumerate().filter_map(|(index, claim)| {
+                    let path = format!("claims[{index}]");
+                    Some(DraftClaimInfo {
+                        id: claim.id.clone(),
+                        span: claim.span?,
+                        blocked: entry.draft_diagnostics.iter().any(|d| d.is_error() && d.at.starts_with(&path)),
+                    })
+                }).collect()
+            } else {
+                Vec::new()
+            },
             previewable: entry
                 .draft
                 .claims
@@ -800,6 +829,25 @@ mod tests {
                 .code(),
             "INVALID_REQUIREMENT"
         );
+    }
+
+    #[test]
+    fn catalog_in_cadpad_is_read_ahead_of_a_copy_beside_the_project() {
+        let c = compiled();
+        let id = c.requirement.id.clone();
+        let mut catalog = BTreeMap::new();
+        catalog.insert(
+            id.clone(),
+            Saved::Requirement(Box::new(RequirementEntry::new_draft(&c))),
+        );
+        let bytes = encode(&catalog).unwrap();
+        let digest = crate::portable::bytes_hash(&bytes);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".cadpad")).unwrap();
+        std::fs::write(dir.path().join(".cadpad").join(FILE), &bytes).unwrap();
+        std::fs::write(dir.path().join(FILE), b"{}").unwrap();
+        let loaded = load(dir.path(), Some(Stored::Current(&digest))).unwrap();
+        assert!(loaded.contains_key(&id));
     }
 
     #[test]
