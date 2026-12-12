@@ -998,6 +998,10 @@ impl Core {
                 "Redraw acknowledgment belongs to an obsolete revision",
             ));
         }
+        drop(workspaces);
+        // The redraw re-checks the project folder; merge any builder change it
+        // surfaced, after the redraw so the merge cannot invalidate it.
+        self.schedule_project_reconcile(&args.workspace_id);
         Ok(json!(reply))
     }
     /// Switch the canvas to a project model. The file already on screen stays

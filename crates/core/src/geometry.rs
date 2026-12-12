@@ -322,6 +322,9 @@ pub struct InspectionReply {
     pub history_names: Option<HistoryTraceStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_context: Option<LocalGeometryContext>,
+    /// How the open standalone STL stands with the builder it was exported from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builder_status: Option<crate::mesh_reconcile::BuilderStatus>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]

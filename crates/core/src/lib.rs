@@ -17,7 +17,11 @@ pub mod geometry;
 mod geometry_cache;
 pub mod kinematics;
 pub mod mates;
+pub mod mesh_canonical;
+pub mod mesh_delta;
+mod mesh_edit_store;
 pub mod mesh_ops;
+pub mod mesh_reconcile;
 mod mesh_reading;
 mod mesh_edit;
 mod mesh_extend;
@@ -328,6 +332,8 @@ pub struct Core {
     /// Images attached to chat messages, for CLI agents (`view_attachments`).
     attachments: Arc<attachments::AttachmentStore>,
     requirement_contexts: Arc<requirements::draft::DraftContexts>,
+    /// Background merges of builder changes into edited STLs.
+    builder_reconcile: Arc<mesh_reconcile::Book>,
 }
 fn id() -> String {
     Uuid::new_v4().to_string()
@@ -462,6 +468,7 @@ impl Core {
             source_indexes: Arc::default(),
             attachments: Arc::default(),
             requirement_contexts: Arc::default(),
+            builder_reconcile: Arc::default(),
             requirement_status_refreshes: Arc::default(),
             requirement_draft_refreshes: Arc::default(),
             requirement_runs: Arc::new(run_queue::Runs::new(run_queue::Kind::REQUIREMENT)),
@@ -646,6 +653,13 @@ impl Core {
             "unsaved_changes":unsaved_changes,
             "dirty":ws.stored.project.as_ref().is_none_or(|binding|binding.saved_revision!=revision.id||binding.recording_fingerprint!=recording_fingerprint||saved_tests(binding)!=tests_fingerprint)});
             project["model"] = revision.model.clone();
+            if let Some(status) = self.builder_status_of(
+                workspace_id,
+                &revision.inputs,
+                ws.stored.project_directory(),
+            ) {
+                project["builder_status"] = json!(status);
+            }
             return Ok(project);
         }
         Err(Error::domain(
@@ -1391,7 +1405,12 @@ impl Core {
             None
         };
         let owner = ws.stored.model_parent.clone();
+        let committed = job.state == JobState::Succeeded;
         drop(workspaces);
+        if committed {
+            // A merge of a builder change never delays or fails this build.
+            self.schedule_project_reconcile(workspace_id);
+        }
         // Publication and terminal job persistence finish before the next
         // queued constructor can inspect the newly committed base revision.
         drop(slot);

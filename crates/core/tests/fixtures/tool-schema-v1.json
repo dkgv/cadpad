@@ -94,6 +94,81 @@
             ],
             "type": "object"
           },
+          "BuilderState": {
+            "oneOf": [
+              {
+                "enum": [
+                  "in_sync",
+                  "merged",
+                  "absorbed",
+                  "pending_conflict",
+                  "failed",
+                  "base_unknown"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "none",
+                "description": "No Cadpad-exported builder is linked to this STL.",
+                "type": "string"
+              }
+            ]
+          },
+          "BuilderStatus": {
+            "description": "How the open STL stands with the builder it was exported from.",
+            "properties": {
+              "builder": {
+                "description": "Builder part that produced the STL: `file:line name`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "choices": {
+                "description": "Choices for `resolve_builder_change`, present for `pending_conflict`.",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "clusters": {
+                "description": "Regions of the builder change that could not be merged, with the edit\nsteps that act there. Present for `pending_conflict`.",
+                "items": true,
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "reason": {
+                "description": "Why the status is `failed` or `base_unknown`, or what a conflict is about.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reconciling": {
+                "description": "A reconciliation is waiting to run or running.",
+                "type": "boolean"
+              },
+              "status": {
+                "$ref": "#/$defs/BuilderState"
+              },
+              "steps": {
+                "items": true,
+                "type": [
+                  "array",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          },
           "CadUnits": {
             "enum": [
               "mm"
@@ -2113,6 +2188,17 @@
                   "object",
                   "null"
                 ]
+              },
+              "builder_status": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/BuilderStatus"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "How the open STL stands with the builder it was exported from. Present\nonly while a standalone STL is open."
               },
               "dependencies": {
                 "additionalProperties": {
@@ -8411,6 +8497,81 @@
             ],
             "type": "object"
           },
+          "BuilderState": {
+            "oneOf": [
+              {
+                "enum": [
+                  "in_sync",
+                  "merged",
+                  "absorbed",
+                  "pending_conflict",
+                  "failed",
+                  "base_unknown"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "none",
+                "description": "No Cadpad-exported builder is linked to this STL.",
+                "type": "string"
+              }
+            ]
+          },
+          "BuilderStatus": {
+            "description": "How the open STL stands with the builder it was exported from.",
+            "properties": {
+              "builder": {
+                "description": "Builder part that produced the STL: `file:line name`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "choices": {
+                "description": "Choices for `resolve_builder_change`, present for `pending_conflict`.",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "clusters": {
+                "description": "Regions of the builder change that could not be merged, with the edit\nsteps that act there. Present for `pending_conflict`.",
+                "items": true,
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "reason": {
+                "description": "Why the status is `failed` or `base_unknown`, or what a conflict is about.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reconciling": {
+                "description": "A reconciliation is waiting to run or running.",
+                "type": "boolean"
+              },
+              "status": {
+                "$ref": "#/$defs/BuilderState"
+              },
+              "steps": {
+                "items": true,
+                "type": [
+                  "array",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          },
           "CircleMeasure": {
             "enum": [
               "radius",
@@ -9111,6 +9272,17 @@
             "properties": {
               "accuracy": {
                 "$ref": "#/$defs/Accuracy"
+              },
+              "builder_status": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/BuilderStatus"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "How the open standalone STL stands with the builder it was exported from."
               },
               "history_names": {
                 "anyOf": [
@@ -10365,6 +10537,22 @@
                 "description": "Published part name. This is not derived from the STL file name.",
                 "type": "string"
               },
+              "entry_point": {
+                "description": "Entry point of the build that exported the part. It is a generated\nadapter when the part came from a builder picked in the project browser;\nthe adapter's text is among `sources`. Reconciliation rebuilds with it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "exported_at_ms": {
+                "description": "Export time in Unix milliseconds.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "file": {
                 "description": "Project Python file that published the part.",
                 "type": "string"
@@ -10374,6 +10562,20 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "sources": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "Project path to content hash of each Python file the builder used at export.",
+                "type": "object"
+              },
+              "stl_digest": {
+                "description": "Content hash of the exact STL bytes Cadpad saved.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [
@@ -67652,6 +67854,206 @@
       }
     },
     {
+      "description": "Add a feature to, or cut one from, the current standalone project STL that has no builder, with a short CadQuery script, as one logged mesh edit step. Use it only for a feature the other mesh tools do not cover, after inspect has given positions and sizes. The script builds ONLY the feature as a closed solid in the STL's own coordinates (mm) and assigns it to result (a cq.Workplane or cq.Shape); cq, math and mesh_bounds (((minx, miny, minz), (maxx, maxy, maxz)) of the current mesh) are predefined, and nothing needs importing. It runs in a sandboxed worker like a builder script, from an empty scratch directory. Never rebuild the whole part. mode add unions the feature into the mesh, cut subtracts it; pass a short description of the feature for the model history. Refused with UNSUPPORTED_EDIT when the feature does not touch the mesh, changes nothing, or would leave more than one piece; with INVALID_REQUEST when result is missing or not a valid solid; with BUILD_FAILED when the script raises. Returns draft_id, the facet counts, bounds and change (max_deviation_mm, reading with the volume change). Build the draft to apply it, then check it with capture_views framed on the change bounds.",
+      "input_schema": {
+        "$defs": {
+          "PythonStepMode": {
+            "oneOf": [
+              {
+                "const": "add",
+                "description": "Union the feature into the mesh.",
+                "type": "string"
+              },
+              {
+                "const": "cut",
+                "description": "Subtract the feature from the mesh.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "description": "What the feature is, for the model history: \"M8 thread, 12 mm\".",
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "expected_base_revision": {
+            "description": "Current committed revision the draft is based on.",
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/$defs/PythonStepMode",
+            "description": "`add` unions the feature into the open STL, `cut` subtracts it."
+          },
+          "script": {
+            "description": "A short CadQuery script that builds only the feature, as one closed\nsolid in the STL's own coordinates (mm), and assigns it to `result` (a\ncq.Workplane or cq.Shape). `cq`, `math` and `mesh_bounds` (the mesh's\n((minx, miny, minz), (maxx, maxy, maxz))) are predefined; there is no\nneed to import anything. Never rebuild the whole part.",
+            "maxLength": 65536,
+            "minLength": 1,
+            "type": "string"
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "expected_base_revision",
+          "mode",
+          "script",
+          "description"
+        ],
+        "title": "ApplyPythonMeshStep",
+        "type": "object"
+      },
+      "name": "apply_python_mesh_step",
+      "output_schema": {
+        "$defs": {
+          "MeshChange": {
+            "description": "The measured difference between the mesh before and after an edit.",
+            "properties": {
+              "changed_area_mm2": {
+                "description": "Area of those facets.",
+                "format": "double",
+                "type": "number"
+              },
+              "changed_bounds_max_mm": {
+                "items": {
+                  "format": "double",
+                  "type": "number"
+                },
+                "maxItems": 3,
+                "minItems": 3,
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "changed_bounds_min_mm": {
+                "description": "Box around every changed vert, for framing capture_views on the edit.",
+                "items": {
+                  "format": "double",
+                  "type": "number"
+                },
+                "maxItems": 3,
+                "minItems": 3,
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "changed_facets": {
+                "description": "Facets in the result that were not in the input.",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "max_deviation_mm": {
+                "description": "Largest distance from a changed vert to the other surface, both ways:\nhow far the visible surface moved.",
+                "format": "double",
+                "type": "number"
+              },
+              "reading": {
+                "description": "Plain reading of the change for the reply to the user.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "changed_facets",
+              "changed_area_mm2",
+              "max_deviation_mm",
+              "reading"
+            ],
+            "type": "object"
+          },
+          "StagedMeshEdit": {
+            "properties": {
+              "after_facets": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "base_revision": {
+                "type": "string"
+              },
+              "before_facets": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "bounds_max_mm": {
+                "items": {
+                  "format": "double",
+                  "type": "number"
+                },
+                "maxItems": 3,
+                "minItems": 3,
+                "type": "array"
+              },
+              "bounds_min_mm": {
+                "items": {
+                  "format": "double",
+                  "type": "number"
+                },
+                "maxItems": 3,
+                "minItems": 3,
+                "type": "array"
+              },
+              "change": {
+                "$ref": "#/$defs/MeshChange",
+                "description": "What the edit actually changed, measured on the encoded STL."
+              },
+              "draft_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "draft_id",
+              "base_revision",
+              "before_facets",
+              "after_facets",
+              "bounds_min_mm",
+              "bounds_max_mm",
+              "change"
+            ],
+            "type": "object"
+          },
+          "ToolFailure": {
+            "description": "Machine-readable execution failure. Non-domain errors omit details.",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "details": true,
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/StagedMeshEdit"
+          },
+          {
+            "$ref": "#/$defs/ToolFailure"
+          }
+        ],
+        "description": "MCP keeps isError outside structuredContent; both structured variants must\nsatisfy outputSchema. Native dispatch still returns Result, without wrapping.",
+        "title": "StructuredResult",
+        "type": "object"
+      }
+    },
+    {
       "description": "Write the active edited standalone STL over its Explorer source file. Verifies the on-disk source still matches the edit's source digest, retains the prior bytes under .cadpad/mesh-edits for undo, validates the replacement, then rebuilds so the file watcher accepts the new source. Returns a build job_id; poll get_job. Use export_stl to Save As a copy without replacing the original.",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -67720,6 +68122,190 @@
         "anyOf": [
           {
             "$ref": "#/$defs/ReplacedMeshOriginal"
+          },
+          {
+            "$ref": "#/$defs/ToolFailure"
+          }
+        ],
+        "description": "MCP keeps isError outside structuredContent; both structured variants must\nsatisfy outputSchema. Native dispatch still returns Result, without wrapping.",
+        "title": "StructuredResult",
+        "type": "object"
+      }
+    },
+    {
+      "description": "Decide a builder change that Cadpad could not merge into the open edited STL by itself. When an STL that Cadpad exported from a Python builder has been mesh-edited and the builder later changes, Cadpad merges the change in the background; get_project and inspect report that as builder_status. builder_status.status is pending_conflict when some regions of the builder's change overlap the user's edits: it lists the clusters (bounding boxes, whether Cadpad already applied them, and the edit steps that act there) and the choices. Ask the user which to keep. use_builder replaces the edited mesh with the builder's new export, dropping the mesh edits where they conflict, as a builder_merge step. keep_edits keeps the edited mesh exactly as it is and records the new builder export as handled, so the same change is not asked about again. Both clear the pending change and commit a revision of the open STL. Fails with INVALID_REQUEST when nothing is waiting for a choice.",
+      "input_schema": {
+        "$defs": {
+          "BuilderChoice": {
+            "oneOf": [
+              {
+                "const": "use_builder",
+                "description": "Replace the edited mesh with the builder's new export.",
+                "type": "string"
+              },
+              {
+                "const": "keep_edits",
+                "description": "Keep the edited mesh as it is and stop asking about this builder change.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "choice": {
+            "$ref": "#/$defs/BuilderChoice"
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "choice"
+        ],
+        "title": "ResolveBuilderChange",
+        "type": "object"
+      },
+      "name": "resolve_builder_change",
+      "output_schema": {
+        "$defs": {
+          "BuilderChoice": {
+            "oneOf": [
+              {
+                "const": "use_builder",
+                "description": "Replace the edited mesh with the builder's new export.",
+                "type": "string"
+              },
+              {
+                "const": "keep_edits",
+                "description": "Keep the edited mesh as it is and stop asking about this builder change.",
+                "type": "string"
+              }
+            ]
+          },
+          "BuilderState": {
+            "oneOf": [
+              {
+                "enum": [
+                  "in_sync",
+                  "merged",
+                  "absorbed",
+                  "pending_conflict",
+                  "failed",
+                  "base_unknown"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "none",
+                "description": "No Cadpad-exported builder is linked to this STL.",
+                "type": "string"
+              }
+            ]
+          },
+          "BuilderStatus": {
+            "description": "How the open STL stands with the builder it was exported from.",
+            "properties": {
+              "builder": {
+                "description": "Builder part that produced the STL: `file:line name`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "choices": {
+                "description": "Choices for `resolve_builder_change`, present for `pending_conflict`.",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "clusters": {
+                "description": "Regions of the builder change that could not be merged, with the edit\nsteps that act there. Present for `pending_conflict`.",
+                "items": true,
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "reason": {
+                "description": "Why the status is `failed` or `base_unknown`, or what a conflict is about.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reconciling": {
+                "description": "A reconciliation is waiting to run or running.",
+                "type": "boolean"
+              },
+              "status": {
+                "$ref": "#/$defs/BuilderState"
+              },
+              "steps": {
+                "items": true,
+                "type": [
+                  "array",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          },
+          "ResolvedBuilderChange": {
+            "properties": {
+              "builder_status": {
+                "$ref": "#/$defs/BuilderStatus"
+              },
+              "choice": {
+                "$ref": "#/$defs/BuilderChoice"
+              },
+              "revision": {
+                "description": "The revision that holds the resolution.",
+                "type": "string"
+              },
+              "workspace_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "workspace_id",
+              "choice",
+              "revision",
+              "builder_status"
+            ],
+            "type": "object"
+          },
+          "ToolFailure": {
+            "description": "Machine-readable execution failure. Non-domain errors omit details.",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "details": true,
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ResolvedBuilderChange"
           },
           {
             "$ref": "#/$defs/ToolFailure"

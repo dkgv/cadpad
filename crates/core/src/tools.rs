@@ -764,9 +764,17 @@ fn build_definitions() -> Vec<ToolSpec> {
             "stage_mesh_edit",
             "Validate and stage a batch of bounded edits on the current standalone project STL. Prefer round_mesh_corner and make_mesh_flush when the user picked the faces. continue_plane removes material on the positive side of a plane whose boundary contains every removed vertex. continue_cylinder replaces one flat patch with the neighboring round from fitted_round, rounding the corner with that radius when the round would stop short of the next face. round_corner replaces an edge strip with a round of radius_mm tangent to the faces on either side. drop_to_plane projects the connected step that holds region_point (its pad top and the risers that reach the plane) onto a reference plane, by any distance when the result stays valid and otherwise refused with the measured reason; the normal points toward the step. level_end moves the far end of the face through face_point and face_normal (its boundary toward the level, the smooth faces that continue it and a small flat ledge at its height) up or down onto a reference face or edge, adding or removing material. Returns draft_id, a geometric summary, and change: max_deviation_mm and changed bounds say how much the surface actually moved. Pass the draft to build to apply the edit as one revision of the open STL. UNSUPPORTED_EDIT means this mesh cannot take that edit. MESH_EDIT_FAILED is a defect in the edit: report it and do not work around it with other operations.",
         ),
+        spec::<crate::mesh_ops::ApplyPythonMeshStep>(
+            "apply_python_mesh_step",
+            "Add a feature to, or cut one from, the current standalone project STL that has no builder, with a short CadQuery script, as one logged mesh edit step. Use it only for a feature the other mesh tools do not cover, after inspect has given positions and sizes. The script builds ONLY the feature as a closed solid in the STL's own coordinates (mm) and assigns it to result (a cq.Workplane or cq.Shape); cq, math and mesh_bounds (((minx, miny, minz), (maxx, maxy, maxz)) of the current mesh) are predefined, and nothing needs importing. It runs in a sandboxed worker like a builder script, from an empty scratch directory. Never rebuild the whole part. mode add unions the feature into the mesh, cut subtracts it; pass a short description of the feature for the model history. Refused with UNSUPPORTED_EDIT when the feature does not touch the mesh, changes nothing, or would leave more than one piece; with INVALID_REQUEST when result is missing or not a valid solid; with BUILD_FAILED when the script raises. Returns draft_id, the facet counts, bounds and change (max_deviation_mm, reading with the volume change). Build the draft to apply it, then check it with capture_views framed on the change bounds.",
+        ),
         spec::<crate::mesh_ops::ReplaceMeshOriginal>(
             "replace_mesh_original",
             "Write the active edited standalone STL over its Explorer source file. Verifies the on-disk source still matches the edit's source digest, retains the prior bytes under .cadpad/mesh-edits for undo, validates the replacement, then rebuilds so the file watcher accepts the new source. Returns a build job_id; poll get_job. Use export_stl to Save As a copy without replacing the original.",
+        ),
+        spec::<crate::mesh_reconcile::ResolveBuilderChange>(
+            "resolve_builder_change",
+            "Decide a builder change that Cadpad could not merge into the open edited STL by itself. When an STL that Cadpad exported from a Python builder has been mesh-edited and the builder later changes, Cadpad merges the change in the background; get_project and inspect report that as builder_status. builder_status.status is pending_conflict when some regions of the builder's change overlap the user's edits: it lists the clusters (bounding boxes, whether Cadpad already applied them, and the edit steps that act there) and the choices. Ask the user which to keep. use_builder replaces the edited mesh with the builder's new export, dropping the mesh edits where they conflict, as a builder_merge step. keep_edits keeps the edited mesh exactly as it is and records the new builder export as handled, so the same change is not asked about again. Both clear the pending change and commit a revision of the open STL. Fails with INVALID_REQUEST when nothing is waiting for a choice.",
         ),
         spec::<ReplaceModel>(
             "replace_model",
@@ -836,7 +844,9 @@ fn build_definitions() -> Vec<ToolSpec> {
             "match_mesh_edge" => Some(result_schema::<MeshEdgeMatchResult>()),
             "trace_part_source" => Some(result_schema::<PartSourceTrace>()),
             "replace_model" => Some(result_schema::<ReplaceModelReply>()),
-            "stage_mesh_edit" => Some(result_schema::<crate::mesh_ops::StagedMeshEdit>()),
+            "stage_mesh_edit" | "apply_python_mesh_step" => {
+                Some(result_schema::<crate::mesh_ops::StagedMeshEdit>())
+            }
             "round_mesh_corner"
             | "make_mesh_flush"
             | "move_mesh_edge"
@@ -848,6 +858,9 @@ fn build_definitions() -> Vec<ToolSpec> {
             "replace_mesh_original" => {
                 Some(result_schema::<crate::mesh_ops::ReplacedMeshOriginal>())
             }
+            "resolve_builder_change" => Some(result_schema::<
+                crate::mesh_reconcile::ResolvedBuilderChange,
+            >()),
             "inspect" => Some(result_schema::<crate::geometry::InspectionReply>()),
             "check_printability" => {
                 Some(result_schema::<crate::printability::PrintabilityReport>())
@@ -1479,6 +1492,21 @@ impl Core {
                         .await?;
                 }
                 project_job_diagnostics(&mut job, args.include_logs);
+                if job.state == crate::JobState::Succeeded
+                    && let Some(extra) = self
+                        .reconcile_reply(&args.workspace_id, job.created_at)
+                        .await
+                {
+                    // Merges of builder changes into edited STLs this build
+                    // caused: known now, or still running (get_project shows
+                    // them as builder_status when they finish).
+                    if !job.diagnostics.is_object() {
+                        job.diagnostics = json!({});
+                    }
+                    for (key, value) in extra.as_object().into_iter().flatten() {
+                        job.diagnostics[key] = value.clone();
+                    }
+                }
                 Ok(json!(job))
             }
             "transform_mesh" => {
@@ -1488,6 +1516,12 @@ impl Core {
             "stage_mesh_edit" => {
                 let args: crate::mesh_ops::StageMeshEdit = parse(arguments)?;
                 Ok(json!(self.stage_mesh_edit(&context.actor, args).await?))
+            }
+            "apply_python_mesh_step" => {
+                let args: crate::mesh_ops::ApplyPythonMeshStep = parse(arguments)?;
+                Ok(json!(
+                    self.apply_python_mesh_step(&context.actor, args).await?
+                ))
             }
             "round_mesh_corner" => {
                 let args: crate::mesh_ops::RoundMeshCorner = parse(arguments)?;
@@ -1637,7 +1671,23 @@ impl Core {
                     }
                     reply.local_context = Some(local);
                 }
+                reply.builder_status = {
+                    let workspaces = self.workspace(&args.workspace_id).await?;
+                    let stored = &workspaces[&args.workspace_id].stored;
+                    self.builder_status_of(
+                        &args.workspace_id,
+                        &stored.current_revision().inputs,
+                        stored.project_directory(),
+                    )
+                    .filter(|_| stored.current == args.revision)
+                };
                 Ok(json!(reply))
+            }
+            "resolve_builder_change" => {
+                let args: crate::mesh_reconcile::ResolveBuilderChange = parse(arguments)?;
+                Ok(json!(
+                    self.resolve_builder_change(&context.actor, args).await?
+                ))
             }
             "trace_mesh_edges" => {
                 let args: TraceMeshEdges = parse(arguments)?;

@@ -62,12 +62,18 @@ def main():
             revision = request["revision"]
             method = request["method"]
             args = request.get("params", {})
-            if method not in ("build", "thumbnail", "analyze_entry", "index_sources", "find_symbol") and (model is None or revision != model.revision):
+            if method not in ("build", "thumbnail", "analyze_entry", "index_sources", "find_symbol", "reconcile_mesh", "python_mesh_step") and (model is None or revision != model.revision):
                 raise DomainError("STALE_ENTITY", "Worker retains a different revision")
             with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
                 if method == "index_sources":
                     from .entrypoint import index_sources
                     result = index_sources(args)
+                elif method == "reconcile_mesh":
+                    from .mesh_merge import reconcile
+                    result = reconcile(args)
+                elif method == "python_mesh_step":
+                    from .mesh_feature import python_mesh_step
+                    result = python_mesh_step(args)
                 elif method == "find_symbol":
                     from .entrypoint import find_symbol
                     result = find_symbol(args)

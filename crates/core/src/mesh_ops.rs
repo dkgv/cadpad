@@ -383,7 +383,30 @@ fn finite3(value: [f64; 3], label: &str) -> Result<[f64; 3]> {
 
 /// Compose the requested ops into one matrix plus a winding-flip flag.
 /// Order: scale (with mirror folded in) → rotate → translate.
-fn compose(args: &TransformMesh) -> Result<(DMat4, bool)> {
+/// The parameters of a transform as one mesh edit operation record.
+fn transform_operations(args: &TransformMesh) -> serde_json::Value {
+    let mut operation = serde_json::json!({"kind": "transform_mesh"});
+    if let Some(translate) = args.translate {
+        operation["translate"] = serde_json::json!(translate);
+    }
+    if let Some(rotate) = args.rotate {
+        operation["rotate"] =
+            serde_json::json!({"axis": rotate.axis, "angle_deg": rotate.angle_deg});
+    }
+    if let Some(scale) = args.scale {
+        operation["scale"] = serde_json::json!(scale);
+    }
+    if let Some(axis) = args.mirror_axis {
+        operation["mirror_axis"] = serde_json::json!(match axis {
+            MirrorAxis::X => "x",
+            MirrorAxis::Y => "y",
+            MirrorAxis::Z => "z",
+        });
+    }
+    serde_json::json!([operation])
+}
+
+pub(crate) fn compose(args: &TransformMesh) -> Result<(DMat4, bool)> {
     let mut scale = args.scale.unwrap_or([1.0, 1.0, 1.0]);
     finite3(scale, "scale")?;
     if scale.iter().any(|v| *v == 0.0) {
@@ -455,7 +478,8 @@ pub(crate) fn read_triangles(bytes: &[u8]) -> Result<Vec<[[f64; 3]; 3]>> {
     Ok(triangles)
 }
 
-/// Binary STL writer: 80-byte header, u32 count, 50-byte facets.
+/// Binary STL writer: 80-byte header, u32 count, 50-byte facets, in canonical
+/// triangle order (see `mesh_canonical`).
 pub(crate) fn write_stl_binary(triangles: &[[[f64; 3]; 3]]) -> Result<Vec<u8>> {
     let count = u32::try_from(triangles.len())
         .map_err(|_| Error::domain("RESOURCE_LIMIT", "Mesh exceeds STL facet count limit"))?;
@@ -496,7 +520,9 @@ pub(crate) fn write_stl_binary(triangles: &[[[f64; 3]; 3]]) -> Result<Vec<u8>> {
         }
         out.extend_from_slice(&0u16.to_le_bytes());
     }
-    Ok(out)
+    // Every mesh edit output is stored in canonical triangle order, so two edits
+    // of the same geometry hash alike and consecutive edits diff small.
+    crate::mesh_canonical::canonicalize(&out)
 }
 
 /// Resolve a caller-supplied asset reference to a managed `inputs.assets` key.
@@ -608,6 +634,7 @@ impl Core {
             (asset, digest, source_digest)
         };
         let blobs = self.root.join("blobs");
+        let input_digest = digest.clone();
         let (bytes, before_facets, after_facets, min, max, change, operations) = blocking(move || {
             if !portable::valid_hash(&digest) {
                 return Err(Error::domain(
@@ -736,15 +763,14 @@ impl Core {
             &stored.current,
             actor,
         );
-        draft.inputs.assets.insert(asset.clone(), digest.clone());
-        draft.inputs.mesh_edits.insert(
-            asset,
-            portable::MeshEditRecord {
-                source_digest,
-                mesh_digest: digest,
-                operations,
-            },
-        );
+        let mut record = draft
+            .inputs
+            .mesh_edits
+            .remove(&asset)
+            .unwrap_or_else(|| portable::MeshEditRecord::untouched(&source_digest));
+        record.push_step("mesh_edit", operations, &input_digest, &digest);
+        draft.inputs.assets.insert(asset.clone(), digest);
+        draft.inputs.mesh_edits.insert(asset, record);
         self.validate_asset_budget(&draft.inputs).await?;
         portable::validate_inputs(&draft.inputs)?;
         let mut next = stored.clone();
@@ -1729,14 +1755,13 @@ impl Core {
                     "previous_source_digest": source_digest,
                 }]);
             }
-            draft.inputs.mesh_edits.insert(
-                asset,
-                portable::MeshEditRecord {
-                    source_digest: mesh_digest.clone(),
-                    mesh_digest: mesh_digest.clone(),
-                    operations: next_operations,
-                },
-            );
+            let mut record = draft
+                .inputs
+                .mesh_edits
+                .remove(&asset)
+                .unwrap_or_else(|| portable::MeshEditRecord::untouched(&mesh_digest));
+            record.push_replace_original(next_operations);
+            draft.inputs.mesh_edits.insert(asset, record);
             self.validate_asset_budget(&draft.inputs).await?;
             portable::validate_inputs(&draft.inputs)?;
             let mut next = stored.clone();
@@ -1849,8 +1874,13 @@ impl Core {
             };
             draft.restore_revision = None;
             if let Some(record) = draft.inputs.mesh_edits.get_mut(&key) {
-                record.mesh_digest = digest.clone();
-                record.operations = serde_json::json!([{"kind":"transform_mesh"}]);
+                let input_digest = record.mesh_digest.clone();
+                record.push_step(
+                    "transform_mesh",
+                    transform_operations(&args),
+                    &input_digest,
+                    &digest,
+                );
             }
             draft.inputs.assets.insert(key, digest);
             self.validate_asset_budget(&draft.inputs).await?;
@@ -1868,6 +1898,257 @@ impl Core {
             actor,
         )
         .await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Python mesh step
+
+pub(crate) const PYTHON_STEP: &str = "python_step";
+const PYTHON_SCRIPT_LIMIT: usize = 64 * 1024;
+const PYTHON_DESCRIPTION_LIMIT: usize = 200;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PythonStepMode {
+    /// Union the feature into the mesh.
+    Add,
+    /// Subtract the feature from the mesh.
+    Cut,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ApplyPythonMeshStep {
+    pub workspace_id: String,
+    /// Current committed revision the draft is based on.
+    pub expected_base_revision: String,
+    /// `add` unions the feature into the open STL, `cut` subtracts it.
+    pub mode: PythonStepMode,
+    /// A short CadQuery script that builds only the feature, as one closed
+    /// solid in the STL's own coordinates (mm), and assigns it to `result` (a
+    /// cq.Workplane or cq.Shape). `cq`, `math` and `mesh_bounds` (the mesh's
+    /// ((minx, miny, minz), (maxx, maxy, maxz))) are predefined; there is no
+    /// need to import anything. Never rebuild the whole part.
+    #[schemars(length(min = 1, max = 65536))]
+    pub script: String,
+    /// What the feature is, for the model history: "M8 thread, 12 mm".
+    #[schemars(length(min = 1, max = 200))]
+    pub description: String,
+}
+
+/// The one-line history reading of a python step, with its volume effect.
+fn python_step_reading(mode: PythonStepMode, description: &str, volume_change_mm3: f64) -> String {
+    let verb = match mode {
+        PythonStepMode::Add => "Added",
+        PythonStepMode::Cut => "Cut",
+    };
+    let volume = if volume_change_mm3.abs() >= 100.0 {
+        format!("{:+.2} cm³", volume_change_mm3 / 1000.0)
+    } else {
+        format!("{volume_change_mm3:+.2} mm³")
+    };
+    format!("{verb} '{description}' ({volume}).")
+}
+
+impl Core {
+    /// Add a CadQuery feature solid to the open standalone STL, or cut it from
+    /// it, as one logged mesh edit step. The script runs in a scratch worker.
+    pub(crate) async fn apply_python_mesh_step(
+        &self,
+        actor: &str,
+        args: ApplyPythonMeshStep,
+    ) -> Result<StagedMeshEdit> {
+        use crate::mates::types::Mesh;
+
+        if args.script.trim().is_empty() || args.script.len() > PYTHON_SCRIPT_LIMIT {
+            return Err(Error::domain(
+                "INVALID_REQUEST",
+                "script must be 1 byte to 64 KiB",
+            ));
+        }
+        let description: String = args
+            .description
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if description.is_empty() || description.chars().count() > PYTHON_DESCRIPTION_LIMIT {
+            return Err(Error::domain(
+                "INVALID_REQUEST",
+                "description must be 1 to 200 characters",
+            ));
+        }
+        let _memory = self.pin_workspace(&args.workspace_id).await?;
+        let (asset, digest, source_digest, bytes) = {
+            let _publication = self.blob_publication.read().await;
+            let (asset, digest, source_digest) = {
+                let workspaces = self.workspace(&args.workspace_id).await?;
+                self.ensure_actor_active(actor)?;
+                let current = workspaces[&args.workspace_id].stored.current_revision();
+                if current.id != args.expected_base_revision {
+                    return Err(Error::domain(
+                        "REVISION_CONFLICT",
+                        "Expected base is no longer current",
+                    ));
+                }
+                let (entry, digest) = crate::project_entry::stl_model_asset(&current.inputs)
+                    .filter(|_| crate::stl_model::is_mesh(&current.model))
+                    .ok_or_else(|| {
+                        Error::domain(
+                            "UNSUPPORTED_OPERATION",
+                            "Open a standalone STL to edit its mesh",
+                        )
+                    })?;
+                let asset = portable::mesh_edit_key(&entry).ok_or_else(|| {
+                    Error::domain(
+                        "UNSUPPORTED_OPERATION",
+                        "This edit requires a managed project STL",
+                    )
+                })?;
+                let source_digest = current
+                    .inputs
+                    .mesh_edits
+                    .get(&asset)
+                    .map_or_else(|| digest.clone(), |edit| edit.source_digest.clone());
+                (asset, digest, source_digest)
+            };
+            let blobs = self.root.join("blobs");
+            let read_digest = digest.clone();
+            let bytes = blocking(move || {
+                if !portable::valid_hash(&read_digest) {
+                    return Err(Error::domain(
+                        "INVALID_GEOMETRY",
+                        "Invalid STL asset digest",
+                    ));
+                }
+                const MAX_EDIT_INPUT_BYTES: usize = 32 * 1024 * 1024;
+                let bytes =
+                    portable::read_bounded(&blobs.join(&read_digest), MAX_EDIT_INPUT_BYTES)?;
+                if portable::bytes_hash(&bytes) != read_digest {
+                    return Err(Error::domain(
+                        "INVALID_GEOMETRY",
+                        "Managed STL asset digest mismatch",
+                    ));
+                }
+                Ok(bytes)
+            })
+            .await?;
+            (asset, digest, source_digest, bytes)
+        };
+        let input_digest = digest;
+        // The worker reads binary STL only; an untouched original may be ASCII.
+        let bytes = blocking(move || write_stl_binary(&read_triangles(&bytes)?)).await?;
+
+        // The worker runs without the publication lock: a build must not wait
+        // behind a script.
+        let mode = match args.mode {
+            PythonStepMode::Add => "add",
+            PythonStepMode::Cut => "cut",
+        };
+        let (mut report, mut outputs) = self
+            .scratch_call(
+                actor,
+                &args.workspace_id,
+                "python_mesh_step",
+                &[("in.stl", &bytes)],
+                |folder| {
+                    serde_json::json!({
+                        "mesh_path": folder.join("in.stl"), "out_path": folder.join("out.stl"),
+                        "script": args.script, "mode": mode,
+                    })
+                },
+                &["out.stl"],
+            )
+            .await?;
+        let output = outputs.pop().unwrap_or_default();
+        let volume_change = report["volume_change"].as_f64().unwrap_or(0.0);
+        let reading = python_step_reading(args.mode, &description, volume_change);
+        let script = args.script;
+        let (bytes, before_facets, after_facets, min, max, change) = blocking(move || {
+            let input = Mesh::from_binary_stl(&bytes).ok_or_else(|| {
+                Error::domain("INVALID_GEOMETRY", "Could not read the input STL")
+            })?;
+            let before_facets = input.triangles.len();
+            let collapsed_before = f32_collapsed(&input);
+            let triangles = read_triangles(&output)?;
+            let bytes = write_stl_binary(&triangles)?;
+            let encoded = Mesh::from_binary_stl(&bytes).ok_or_else(|| {
+                Error::domain("INVALID_GEOMETRY", "Could not read the edited STL")
+            })?;
+            if encoded.triangles.len() != triangles.len()
+                || f32_collapsed(&encoded) > collapsed_before
+            {
+                return Err(Error::domain(
+                    "MESH_EDIT_FAILED",
+                    "The edited mesh merges verts or facets once written as STL. This is a defect in the edit, not a precision limit of the model: tell the user the edit failed and do not try other operations to work around it.",
+                ));
+            }
+            let mut change = mesh_change(&input, &encoded);
+            change.reading = format!("{reading} {}", change.reading);
+            let (min, max) = encoded.vertices.iter().copied().fold(
+                (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
+                |(min, max), vertex| (min.min(vertex), max.max(vertex)),
+            );
+            Ok((
+                bytes,
+                before_facets,
+                triangles.len(),
+                min.to_array(),
+                max.to_array(),
+                change,
+            ))
+        })
+        .await?;
+        let script_hash = portable::bytes_hash(script.as_bytes());
+        if let Some(object) = report.as_object_mut() {
+            object.remove("mode");
+        }
+        // The script text stays in the step: a project that was never saved has
+        // no `.cadpad/sources` yet, and saving retains it there by its hash.
+        let operations = serde_json::json!([{
+            "kind": PYTHON_STEP, "mode": args.mode, "script_hash": script_hash,
+            "description": description, "script": script, "report": report,
+        }]);
+
+        let _publication = self.blob_publication.read().await;
+        let digest = self.store_asset_blob(bytes).await?;
+        let mut workspaces = self.workspace(&args.workspace_id).await?;
+        self.ensure_actor_active(actor)?;
+        let stored = &mut workspaces.get_mut(&args.workspace_id).unwrap().stored;
+        if stored.current != args.expected_base_revision {
+            return Err(Error::domain(
+                "REVISION_CONFLICT",
+                "Expected base is no longer current",
+            ));
+        }
+        let mut draft = Self::input_draft(
+            stored.current_revision().inputs.clone(),
+            &stored.current,
+            actor,
+        );
+        let mut record = draft
+            .inputs
+            .mesh_edits
+            .remove(&asset)
+            .unwrap_or_else(|| portable::MeshEditRecord::untouched(&source_digest));
+        record.push_step(PYTHON_STEP, operations, &input_digest, &digest);
+        draft.inputs.assets.insert(asset.clone(), digest);
+        draft.inputs.mesh_edits.insert(asset, record);
+        self.validate_asset_budget(&draft.inputs).await?;
+        portable::validate_inputs(&draft.inputs)?;
+        let mut next = stored.clone();
+        next.drafts.insert(draft.id.clone(), draft.clone());
+        self.persist(&next).await?;
+        *stored = next;
+        Ok(StagedMeshEdit {
+            draft_id: draft.id,
+            base_revision: draft.base_revision,
+            before_facets,
+            after_facets,
+            bounds_min_mm: min,
+            bounds_max_mm: max,
+            change,
+        })
     }
 }
 

@@ -304,6 +304,10 @@ pub struct Project {
     pub saved_revision: Option<String>,
     pub unsaved_changes: bool,
     pub dirty: bool,
+    /// How the open STL stands with the builder it was exported from. Present
+    /// only while a standalone STL is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builder_status: Option<crate::mesh_reconcile::BuilderStatus>,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]

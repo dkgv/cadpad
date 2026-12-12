@@ -129,6 +129,27 @@ MAX_CONSTANTS = 256
 MAX_CONSTANT_VALUES = 16
 
 
+def source_dependencies(source_root, entry_path):
+    """Project-relative POSIX paths of the Python files this build ran: the entry
+    point plus every loaded module whose file lies under this build's source root.
+    Modules from site-packages or the worker are outside the root and never listed."""
+    found = set()
+    for module in list(sys.modules.values()):
+        file = getattr(module, "__file__", None)
+        if not isinstance(file, str) or not file.endswith(".py"):
+            continue
+        try:
+            path = Path(file).resolve()
+            if path.is_relative_to(source_root) and path.is_file():
+                relative = path.relative_to(source_root)
+                if not {"site-packages", "dist-packages"} & set(relative.parts):
+                    found.add(relative.as_posix())
+        except (OSError, ValueError):
+            continue
+    found.add(Path(entry_path).relative_to(source_root).as_posix())
+    return sorted(found)
+
+
 def module_constants(namespace, adapted=None):
     """Numeric module-level constants of the entry file, for `model` provenance.
 
@@ -735,7 +756,8 @@ class Model:
         result = dict(collision_validation=collision_validation, constants=module_constants(namespace, getattr(sys.modules.get('cadpad_source'), '__dict__', None)), parts=[self.describe(part, mesh=generate_mesh) for part in self.parts.values()],
                       parameters=self.parameters, annotations=self.annotations,
                       units="mm", revision=revision,
-                      dependencies=dependencies)
+                      dependencies=dependencies,
+                      source_dependencies=source_dependencies(source_root, entry_path))
         # Omit when unused so recovery contracts stay identical for ordinary projects.
         if fit_results:
             result["fit_results"] = fit_results

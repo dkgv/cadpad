@@ -107,3 +107,19 @@ def test_traced_faces_report_the_operation_that_created_them(tmp_path):
     assert [dict(file='model.py', line=4, function='tab'), dict(file='model.py', line=8, function='frame')] in \
         [call[:2] for call in calls]
     assert any(call[0] == dict(file='model.py', line=7, function='frame') for call in calls)
+
+
+def test_source_dependencies_list_project_files_the_build_imported(tmp_path):
+    result = build(tmp_path, {
+        # A package name no other test imports: builds in this process share sys.modules.
+        'model.py': 'import cadquery as cq\nimport json\nfrom dependency_probe import plate\n\n'
+                    'show(plate.make(), name="plate")\n',
+        'dependency_probe/__init__.py': '',
+        'dependency_probe/plate.py': 'import cadquery as cq\n\ndef make():\n    return cq.Workplane().box(20, 10, 2)\n',
+        'unused.py': 'VALUE = 1\n',
+    })
+    dependencies = result['source_dependencies']
+    assert dependencies == sorted(dependencies)
+    assert {'model.py', 'dependency_probe/plate.py'} <= set(dependencies)
+    assert 'unused.py' not in dependencies
+    assert not any('site-packages' in path or path.startswith('/') for path in dependencies)

@@ -540,7 +540,8 @@ impl Core {
         } else {
             None
         };
-        let loaded = self.load_portable(directory).await?;
+        let loaded = self.load_portable(directory.clone()).await?;
+        let mut reconcile_disk_change = false;
         let effective_fingerprint = if model_file.is_some() {
             format!(
                 "{}:{}",
@@ -584,9 +585,32 @@ impl Core {
             if let Some((_, asset)) = &model_file {
                 if let Some(record) = current.mesh_edits.get(asset) {
                     if model_file_blob.as_ref().map(|(digest, _)| digest) != Some(&record.source_digest) {
-                        return Err(Error::domain("REVISION_CONFLICT", "The source STL changed on disk. Save the edited mesh separately before adopting a new source."));
+                        // Cadpad exporting the part again over the file is not a
+                        // conflict: the change is merged in the background. Any
+                        // other change to the file stays one.
+                        let reexport = crate::mesh_reconcile::accepts_disk_change(
+                            &directory,
+                            &model_file.as_ref().unwrap().0,
+                            record,
+                            model_file_blob.as_ref().map(|(digest, _)| digest.as_str()),
+                        );
+                        if !reexport {
+                            return Err(Error::domain("REVISION_CONFLICT", "The source STL changed on disk. Save the edited mesh separately before adopting a new source."));
+                        }
+                        reconcile_disk_change = true;
                     }
-                    if !inputs.mesh_edits.contains_key(asset) {
+                    // The open record wins when the disk has none, or when it
+                    // continues the one on disk (later edits or a background
+                    // builder merge made since the last save). Reloading the
+                    // older saved record would undo that work.
+                    let continues_disk = inputs.mesh_edits.get(asset).is_none_or(|saved| {
+                        saved.mesh_digest == record.mesh_digest
+                            || record.steps.iter().any(|step| {
+                                step.input_digest == saved.mesh_digest
+                                    || step.output_digest == saved.mesh_digest
+                            })
+                    });
+                    if continues_disk {
                         inputs.assets.insert(asset.clone(), record.mesh_digest.clone());
                         inputs.mesh_edits.insert(asset.clone(), record.clone());
                     }
@@ -615,6 +639,10 @@ impl Core {
         // Remember the disk observation only when the draft successfully commits.
         self.persist(&next).await?;
         ws.stored = next;
+        // A re-export of the builder's part is merged after the reload builds,
+        // so the merge never takes the revision the reload is based on. That
+        // build commit schedules it (see run_build).
+        let _ = reconcile_disk_change;
         Ok(draft)
     }
     pub async fn stage_asset(
@@ -777,7 +805,13 @@ impl Core {
                     .filter(|name| !revision.part_names.contains(name))
                     .cloned()
                     .collect::<Vec<_>>();
-                if !added_assets.is_empty() {
+                if let Some((label, _)) = revision
+                    .mesh_step
+                    .as_ref()
+                    .filter(|step| parent.mesh_step.as_ref() != Some(*step))
+                {
+                    label.clone()
+                } else if !added_assets.is_empty() {
                     format!(
                         "Imported {}",
                         added_assets

@@ -37,6 +37,67 @@ pub(crate) struct Summary {
     pub has_content: bool,
     pub mesh_handles: HashSet<String>,
     pub protected: bool,
+    /// History label of the latest step of an edited STL's log, with a key that
+    /// changes whenever a step is appended. Absent without an edited STL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_step: Option<(String, String)>,
+}
+
+/// Plain-language label of a mesh edit step for the model history.
+fn mesh_step_label(step: &portable::MeshEditStep) -> Option<String> {
+    let operation = match &step.operations {
+        Value::Array(items) => items.first().cloned().unwrap_or(Value::Null),
+        other => other.clone(),
+    };
+    if step.kind == "python_step" {
+        let verb = if operation["mode"].as_str() == Some("cut") {
+            "Cut feature"
+        } else {
+            "Added feature"
+        };
+        let description: String = operation["description"]
+            .as_str()
+            .unwrap_or_default()
+            .chars()
+            .take(60)
+            .collect();
+        return Some(if description.trim().is_empty() {
+            verb.to_owned()
+        } else {
+            format!("{verb}: {}", description.trim())
+        });
+    }
+    let label: &'static str = match step.kind.as_str() {
+        "mesh_edit" => "Edited mesh",
+        "transform_mesh" => "Moved mesh",
+        "replace_original" => "Saved edited mesh over the original",
+        "builder_merge" => match (
+            operation["resolution"].as_str(),
+            operation["status"].as_str(),
+        ) {
+            (Some("use_builder"), _) => "Used builder design",
+            (Some("keep_edits"), _) => "Kept your edits",
+            (_, Some("absorbed")) => "Builder now makes your edits",
+            (_, Some("conflict")) => "Merged builder change (some held back)",
+            _ => "Merged builder change",
+        },
+        _ => return None,
+    };
+    Some(label.to_owned())
+}
+
+fn latest_mesh_step(inputs: &Inputs) -> Option<(String, String)> {
+    inputs
+        .mesh_edits
+        .values()
+        .filter_map(|record| {
+            let step = record.steps.last()?;
+            let label = mesh_step_label(step)?;
+            let key = format!("{}:{}:{}", record.steps.len(), step.at_ms, step.output_digest);
+            Some((step.at_ms, label, key))
+        })
+        .max_by_key(|(at, _, _)| *at)
+        .map(|(_, label, key)| (label, key))
 }
 fn content_fingerprint(inputs: &Inputs) -> String {
     let mut inputs = inputs.clone();
@@ -86,6 +147,7 @@ fn input_summary(inputs: &Inputs, input_fingerprint: String) -> Summary {
         assets: inputs.assets.clone(),
         parameters: inputs.parameters.clone(),
         has_content: *inputs != Inputs::default(),
+        mesh_step: latest_mesh_step(inputs),
         ..Summary::default()
     }
 }

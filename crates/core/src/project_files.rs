@@ -158,25 +158,32 @@ impl Core {
         // Generate and retain every artifact before publishing any file.
         // Only the revision that is current can be the one the user built.
         // A producer is a project Python show(), never a generated STL view.
-        let producers = {
+        let (producers, source_texts) = {
             let workspaces = self.workspace(&workspace_id).await?;
             let stored = &workspaces[&workspace_id].stored;
             if stored.current == revision {
-                let parts = stored.current_revision().model["parts"]
+                let current = stored.current_revision();
+                let parts = current.model["parts"]
                     .as_array()
                     .cloned()
                     .unwrap_or_default();
-                outputs
+                let producers = outputs
                     .iter()
                     .map(|output| {
                         crate::mesh_source::producer_for_export(
                             &parts,
                             output.instance_id.as_deref(),
                         )
+                        .map(|mut producer| {
+                            producer.entry_point = Some(current.inputs.entry_point.clone());
+                            producer
+                        })
                     })
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                let texts = crate::mesh_source::dependency_texts(&current.inputs.files, &current.model);
+                (producers, texts)
             } else {
-                vec![None; outputs.len()]
+                (vec![None; outputs.len()], Default::default())
             }
         };
         let mut exports = Vec::with_capacity(outputs.len());
@@ -206,7 +213,13 @@ impl Core {
                     let result = match native::save_stl(root, &output.path, &mut frozen) {
                         Ok(()) => {
                             if let Some(producer) = &producer {
-                                let _ = crate::mesh_source::record(root, &output.path, producer);
+                                // Best effort: a failed record never fails the export.
+                                let _ = crate::mesh_source::record_export(
+                                    root,
+                                    &output.path,
+                                    producer,
+                                    &source_texts,
+                                );
                             }
                             StlFileResult::Saved {
                                 bytes: frozen.bytes(),
