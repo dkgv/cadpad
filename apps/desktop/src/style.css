@@ -526,8 +526,11 @@ details.step-summary[open]>.agent-steps{margin-top:6px}
 .export-tree{list-style:none;margin:0;padding:0}
 .export-tree ul{list-style:none;margin:0;padding:0 0 0 16px}
 .export-tree details{margin:2px 0}
-.export-tree summary{display:flex;align-items:center;gap:6px;min-height:28px;padding:2px 6px;cursor:pointer;font-size:12px;color:var(--text)}
+.export-tree summary{display:flex;align-items:center;gap:6px;min-height:44px;padding:0 6px;cursor:pointer;font-size:13px;font-weight:560;color:var(--text);border-radius:8px;list-style:none}
 .export-tree summary::-webkit-details-marker{display:none}
+.export-tree summary:hover{background:var(--hover)}
+.export-tree summary>svg:first-child{flex:none;color:var(--muted);transition:transform .12s ease}
+.export-tree details[open]>summary>svg:first-child{transform:rotate(90deg)}
 .export-row{display:flex;align-items:center;gap:4px;min-height:44px;border-radius:8px;padding:0 4px 0 6px}
 .export-row.is-focused{background:var(--hover)}
 .export-row input{flex:none;margin:0}
@@ -535,7 +538,7 @@ details.step-summary[open]>.agent-steps{margin-top:6px}
 .export-row-main:hover:not(:disabled){background:transparent}
 .export-row-main .mention-thumb{background:var(--surface)}
 .export-empty{margin:0;padding:16px 8px;color:var(--muted);font-size:12px}
-.export-preview{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;min-width:0;padding:18px 16px;text-align:center}
+.export-preview{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;min-width:0;padding:18px 16px;text-align:center}.export-preview.has-plate{justify-content:flex-start;overflow:auto}.export-plate{width:100%;display:flex;flex-direction:column;gap:6px;margin-top:4px;text-align:left}.export-plate-tools{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;color:var(--muted)}.export-plate-tools button{border:0;background:transparent;color:var(--selected-text);font-size:11px;padding:0;min-height:0}.export-plate ul{list-style:none;margin:0;padding:0}.export-plate li{display:flex;align-items:center;gap:8px;min-height:28px;font-size:12px}.export-plate li span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.export-plate p{margin:0;font-size:11px;line-height:1.45;color:var(--muted)}
 .export-preview>strong{font-size:13px;font-weight:600;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .export-preview>small{font-size:11px;color:var(--muted);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .export-preview>p{margin:0;font-size:11px;line-height:1.45;color:var(--muted);max-width:240px}
@@ -548,6 +551,12 @@ details.step-summary[open]>.agent-steps{margin-top:6px}
 .export-formats>span{font-size:11px;color:var(--muted);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .export-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex:none}
 .export-actions button{min-height:28px;padding:4px 10px;font-size:12px}
+.export-progress{display:flex;flex-direction:column;align-items:flex-end;gap:4px;min-width:0;max-width:240px}
+.export-progress-track{width:160px;max-width:100%;height:4px;border-radius:999px;background:var(--line);overflow:hidden}
+.export-progress-track>span{display:block;height:100%;border-radius:inherit;background:var(--blue);transition:width .18s ease}
+.export-progress-track>span.is-indeterminate{width:35%;animation:export-progress-slide 1.4s ease-in-out infinite}
+@keyframes export-progress-slide{0%{transform:translateX(-100%)}100%{transform:translateX(290%)}}
+@media(prefers-reduced-motion:reduce){.export-progress-track>span{transition:none}.export-progress-track>span.is-indeterminate{animation:none;width:100%;opacity:.4}}
 .export-status{font-size:11px;color:var(--muted);max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.export-failure{color:#a23e36}
 @media(max-width:760px){.export-dialog-body{grid-template-columns:1fr}.export-browser{border-right:0;border-bottom:1px solid var(--line)}.export-preview{min-height:220px}.export-formats>span{display:none}}
 

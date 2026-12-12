@@ -40,7 +40,7 @@ import {MentionTextarea,projectFileMentions,projectFiles,projectFolders,type Men
 import type {SlashCommand} from './slash-commands';
 import {resetSourceCatalogCache} from './source-catalog';
 import {QuickModelSelector} from './quick-model';
-import {ExportDialog,type ExportChoice,type ExportFormat} from './export-dialog';
+import {ExportDialog,type ExportChoice,type ExportFormat,type PlatePart} from './export-dialog';
 import {LiveReply,FinishedReply,Markdown,ChatLinks,type AgentStep} from './agent-steps';
 import {useDockDrag} from './dock-drag';
 import {ViewCube,type ViewCubeDirection} from './view-cube';
@@ -1558,53 +1558,86 @@ export function App({host}:{host?:SessionHost}={}) {
     await saveExport({workspace:current.workspace_id,revision:current.revision,format,poseVersion:currentMotion.current?.pose_version});
   }
   const [exportOpen,setExportOpen]=useState(false);
+  const [exportPreset,setExportPreset]=useState<ExportFormat|undefined>();
   const [exportBusy,setExportBusy]=useState(false);
+  const [exportCancelling,setExportCancelling]=useState(false);
   const [exportStatusText,setExportStatusText]=useState('');
+  const [exportProgress,setExportProgress]=useState<{done:number;total:number}|null>(null);
   const [exportFailure,setExportFailure]=useState('');
   const [exportNote,setExportNote]=useState('');
-  async function exportSelection(models:ExportChoice[],format:ExportFormat){
+  const exportCancelRequested=useRef(false);
+  function plateParts(project:Project,name:string,ids?:string[]){
+    const parts=project.model.parts.filter(part=>!ids||ids.includes(part.instance_id)).map(part=>({instance_id:part.instance_id,name:part.name}));
+    if(!parts.length)throw new Error(`${name} has no parts selected for the plate.`);
+    return parts;
+  }
+  async function exportProject(model:ExportChoice){
+    const catalog=currentProject.current;
+    if(!catalog)throw new Error('No project is open');
+    const focused=hostRef.current?.focusModelEntry??hostRef.current?.modelEntry??displayProject?.model_entry;
+    const built=displayProject?.model.parts.length&&displayProject.workspace_id===hostRef.current?.focusWorkspace
+      &&focused?.entry===model.entry&&focused.builder===model.builder?displayProject:null;
+    if(built)return {project:built,poseVersion:built.workspace_id===catalog.workspace_id?currentMotion.current?.pose_version:undefined};
+    if(hostRef.current?.ensureModelView){
+      const ready=await hostRef.current.ensureModelView(model.entry,model.builder);
+      const loaded=await invoke<Project>('project',{workspace:ready.workspace});
+      if(!loaded.model.parts.length)throw new Error(`${model.name} has no geometry to export.`);
+      return {project:loaded,poseVersion:undefined};
+    }
+    const own=currentProject.current;
+    if(own?.model.parts.length&&own.model_entry?.entry===model.entry&&own.model_entry.builder===model.builder)return {project:own,poseVersion:currentMotion.current?.pose_version};
+    throw new Error(`Open ${model.name} before exporting it.`);
+  }
+  async function loadExportParts(model:ExportChoice):Promise<PlatePart[]>{
+    const {project:resolved}=await exportProject(model);
+    return resolved.model.parts.map(part=>({instanceId:part.instance_id,name:part.name}));
+  }
+  function requestExportCancel(){
+    if(!exporting.current||exportCancelRequested.current)return;
+    exportCancelRequested.current=true;
+    setExportCancelling(true);
+    setExportStatusText('Cancelling…');
+    void invoke('cancel_export').catch(()=>{});
+  }
+  async function exportSelection(models:ExportChoice[],format:ExportFormat,plates?:Record<string,string[]>){
     const catalog=currentProject.current;
     if(!catalog||exporting.current)return;
     exporting.current=true;
-    setExportBusy(true);setExportFailure('');setExportNote('');
+    exportCancelRequested.current=false;
+    setExportBusy(true);setExportCancelling(false);setExportFailure('');setExportNote('');setExportProgress(null);
     const statusWorkspace=hostRef.current?.focusWorkspace||catalog.workspace_id;
-    const report=(text:string)=>{setExportStatusText(text);publishExportStatus({workspace:statusWorkspace,message:text});};
+    const report=(text:string,done?:number,total?:number)=>{
+      setExportStatusText(text);
+      if(total&&total>0)setExportProgress({done:done??0,total});
+      publishExportStatus({workspace:statusWorkspace,message:text});
+    };
     try{
       const targets=[];
-      for(const model of models){
-        report(`Preparing ${model.name}…`);
-        const focused=hostRef.current?.focusModelEntry??hostRef.current?.modelEntry??displayProject?.model_entry;
-        const built=displayProject?.model.parts.length&&displayProject.workspace_id===hostRef.current?.focusWorkspace
-          &&focused?.entry===model.entry&&focused.builder===model.builder?displayProject:null;
-        if(built){
-          targets.push({workspace:built.workspace_id,revision:built.revision,name:model.name,poseVersion:built.workspace_id===catalog.workspace_id?currentMotion.current?.pose_version:undefined});
-          continue;
-        }
-        if(hostRef.current?.ensureModelView){
-          const ready=await hostRef.current.ensureModelView(model.entry,model.builder);
-          const loaded=await invoke<Project>('project',{workspace:ready.workspace});
-          if(!loaded.model.parts.length)throw new Error(`${model.name} has no geometry to export.`);
-          targets.push({workspace:ready.workspace,revision:loaded.revision,name:model.name});
-          continue;
-        }
-        const own=currentProject.current;
-        if(own?.model.parts.length&&own.model_entry?.entry===model.entry&&own.model_entry.builder===model.builder){
-          targets.push({workspace:own.workspace_id,revision:own.revision,name:model.name,poseVersion:currentMotion.current?.pose_version});
-          continue;
-        }
-        throw new Error(`Open ${model.name} before exporting it.`);
+      const resolveTotal=models.length+1;
+      for(const [index,model] of models.entries()){
+        if(exportCancelRequested.current){setExportNote(`${format} export canceled.`);return;}
+        report(`Preparing ${model.name}…`,index,resolveTotal);
+        const resolved=await exportProject(model);
+        const ids=plates?.[`${model.entry}\n${model.builder}`];
+        targets.push({workspace:resolved.project.workspace_id,revision:resolved.project.revision,name:model.name,...(resolved.poseVersion===undefined?{}:{poseVersion:resolved.poseVersion}),...(format==='3MF'?{parts:plateParts(resolved.project,model.name,ids)}:{})});
       }
-      const channel=new Channel<string>();
-      channel.onmessage=text=>report(text);
+      if(exportCancelRequested.current){setExportNote(`${format} export canceled.`);return;}
+      report(`Exporting ${format}…`,models.length,resolveTotal);
+      const channel=new Channel<{message:string;done:number;total:number}>();
+      channel.onmessage=update=>report(update.message,update.done,update.total);
       const result=await invoke<{cancelled?:boolean;names?:string[]}>('export_files',{format,targets,channel});
-      if(result.cancelled)setExportNote(`${format} export canceled.`);
+      if(result.cancelled||exportCancelRequested.current)setExportNote(`${format} export canceled.`);
       else{
         const names=result.names??[];
         setExportNote(names.length===1?`Exported ${names[0]}.`:`Exported ${names.length} files.`);
         setExportOpen(false);
       }
     }catch(error){setExportFailure(errorSummary(message(error)));}
-    finally{exporting.current=false;setExportBusy(false);setExportStatusText('');publishExportStatus(null);}
+    finally{
+      exporting.current=false;
+      exportCancelRequested.current=false;
+      setExportBusy(false);setExportCancelling(false);setExportStatusText('');setExportProgress(null);publishExportStatus(null);
+    }
   }
   const [quickModelOpen,setQuickModelOpen]=useState(false);
   useEffect(()=>{if(!project)setQuickModelOpen(false);},[project?.workspace_id]);
@@ -1848,7 +1881,7 @@ export function App({host}:{host?:SessionHost}={}) {
       case 'rebuild':if(!working)void run('rebuild');break;
       case 'export-step':void download('STEP');break;
       case 'export-stl':void download('STL');break;
-      case 'export-3mf':void download('3MF');break;
+      case 'export-3mf':setExportPreset('3MF');setExportFailure('');setExportOpen(true);break;
       case 'undo':if(document.activeElement?.matches('input:not([type=range]):not([type=checkbox]),textarea,[contenteditable=true]')){document.execCommand?.('undo');}else if(!working&&project?.activity.some(job=>job.state==='succeeded'))void run('undo');break;
       case 'select-face':setSelectionMode('face');break;case 'select-edge':setSelectionMode('edge');break;case 'select-part':setSelectionMode('part');break;
       case 'select-fill':setFillSelection(value=>!value);break;
@@ -1969,7 +2002,7 @@ export function App({host}:{host?:SessionHost}={}) {
       <div className="titlebar-tools">
         <ModelHistory entries={modelHistory} disabled={working} onUndo={()=>void run('undo')} onRestore={target=>void run('restore_checkpoint',{target})}/>
         {external?.changed&&<button type="button" className="external-changes-trigger" aria-label="Review files changed outside Cadpad" onClick={()=>{if(host)host.openChanges();else setExternalReviewOpen(true);}}><Icon name="file" size={14}/>Files changed <span>{Object.keys(external.changes).length}</span></button>}
-        <button type="button" className="titlebar-assistant" aria-label="Export models" title="Export" aria-expanded={exportOpen} disabled={!project} onClick={()=>setExportOpen(true)}><Icon name="export" size={16}/><span>Export</span></button>
+        <button type="button" className="titlebar-assistant" aria-label="Export models" title="Export" aria-expanded={exportOpen} disabled={!project} onClick={()=>{setExportPreset(undefined);setExportOpen(true);}}><Icon name="export" size={16}/><span>Export</span></button>
         <button id="tab-assistant" className="titlebar-assistant" aria-label="Toggle Assistant panel" title="Toggle Assistant" aria-controls="panel-assistant-dock" aria-expanded={host?host.visibleTools.includes('assistant'):assistantOpen} onClick={()=>{if(host)host.showTool('assistant',true);else setAssistantOpen(!assistantOpen);setFocusedTool('assistant');}}><Icon name="chat" size={16}/><span>Assistant</span></button>
       </div>
     </header>);
@@ -2230,7 +2263,7 @@ export function App({host}:{host?:SessionHost}={}) {
   const restoreDialog=(pendingRestore&&<ConfirmDialog title="Restore model?" message="Undo the model changes this chat made from this message on? Changes from other chats and your own edits are kept. This message and all later replies will be removed." confirmLabel={restoringMessage?'Restoring…':'Restore'} busy={restoringMessage} onConfirm={()=>void confirmMessageRestore()} onCancel={()=>{if(!restoringMessage)setPendingRestore(null);}}/>)
     ||(revertConflict&&<ConfirmDialog title="Changes overlap" message={`${revertConflict.text} Restore the whole model to its state before this message instead? That also removes the later changes.`} confirmLabel={resolvingConflict?'Restoring…':'Restore everything'} busy={resolvingConflict} onConfirm={()=>void confirmRevertConflict()} onCancel={()=>{if(!resolvingConflict)setRevertConflict(null);}}/>);
   const exportCurrent=host?.focusModelEntry??host?.modelEntry??project?.model_entry??undefined;
-  const exportDialog=project?<ExportDialog open={exportOpen} workspace={project.workspace_id} revision={project.revision} currentEntry={exportCurrent?.entry} currentBuilder={exportCurrent?.builder} busy={exportBusy} status={exportStatusText} failure={exportFailure} onClose={()=>{if(!exportBusy){setExportFailure('');setExportOpen(false);}}} onExport={(models,format)=>{void exportSelection(models,format);}}/>:null;
+  const exportDialog=project?<ExportDialog open={exportOpen} workspace={project.workspace_id} revision={project.revision} currentEntry={exportCurrent?.entry} currentBuilder={exportCurrent?.builder} initialFormat={exportPreset} busy={exportBusy} cancelling={exportCancelling} status={exportStatusText} progress={exportProgress} failure={exportFailure} loadParts={loadExportParts} onClose={()=>{if(!exportBusy){setExportFailure('');setExportOpen(false);}}} onCancelExport={requestExportCancel} onExport={(models,format,plates)=>{void exportSelection(models,format,plates);}}/>:null;
   const dialogs=(<>{error&&<AppAlert message={error} active={!host||host.active} onDismiss={()=>setError('')}/>}{(!host||host.active)&&(exportMessage?<Toast message={exportMessage}/>:notice&&<Toast message={notice} onDismiss={()=>setNotice('')}/>)}{project&&<QuickModelSelector open={quickModelOpen} workspace={project.workspace_id} revision={project.revision} historyWorkspace={host?.projectWorkspace} activeEntry={host?.modelEntry?.entry} activeBuilder={host?.modelEntry?.builder} busy={modelPickerBusy} onClose={()=>setQuickModelOpen(false)} onChoose={(entry,builder)=>void openModelEntry(entry,builder)}/>}    {entrySelection&&<ProjectEntry key={entrySelection.request_id} selection={entrySelection} busy={busy} error={entryError} onOpen={(entry,adapter)=>void openSelectedEntry(entry,adapter)} onCancel={()=>void openSelectedEntry()}/>}</>);
   const providerDialog=(<SettingsDialog
       open={providerOpen}

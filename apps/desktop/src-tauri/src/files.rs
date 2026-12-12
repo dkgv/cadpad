@@ -4,11 +4,37 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::{collections::BTreeMap, path::PathBuf};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, State, ipc::Channel};
 use tauri_plugin_dialog::DialogExt;
+use tokio::sync::watch;
 
 #[derive(Default)]
 pub struct PendingProjectFolder(std::sync::Mutex<Option<PendingEntry>>);
+/// Lets the Export dialog stop a running `export_files` between prepare/save steps.
+#[derive(Default)]
+pub struct ActiveExportCancel(std::sync::Mutex<Option<watch::Sender<bool>>>);
+struct ExportCancelGuard<'a>(&'a ActiveExportCancel);
+impl Drop for ExportCancelGuard<'_> {
+    fn drop(&mut self) {
+        *self.0 .0.lock().unwrap() = None;
+    }
+}
+fn export_progress(channel: &Channel<Value>, message: impl Into<String>, done: usize, total: usize) {
+    let _ = channel.send(json!({
+        "message": message.into(),
+        "done": done,
+        "total": total,
+    }));
+}
+fn export_was_cancelled(cancel: &watch::Receiver<bool>) -> bool {
+    *cancel.borrow()
+}
+#[tauri::command]
+pub fn cancel_export(cancel: State<'_, ActiveExportCancel>) {
+    if let Some(sender) = cancel.0.lock().unwrap().as_ref() {
+        let _ = sender.send(true);
+    }
+}
 struct PendingEntry {
     id: String,
     directory: PathBuf,
@@ -760,7 +786,7 @@ fn export_format(format: &str) -> Result<&str, Value> {
         _ => Err(dialog_error("Choose STEP, STL, or 3MF")),
     }
 }
-/// 3MF is the STL mesh in a slicer package. Geometry is still produced as STL.
+/// 3MF geometry is still produced as STL. A part list is packaged as one plate.
 fn geometry_format(format: &str) -> &str {
     if format == "3MF" { "STL" } else { format }
 }
@@ -772,6 +798,16 @@ fn write_frozen(mut frozen: FrozenExport, format: &str, path: PathBuf) -> cadpad
         frozen.save_bytes(&path, &package)
     } else {
         frozen.save_to(&path)
+    }
+}
+fn write_prepared(
+    prepared: PreparedExport,
+    format: &str,
+    path: PathBuf,
+) -> cadpad_core::Result<()> {
+    match prepared {
+        PreparedExport::Mesh(frozen) => write_frozen(frozen, format, path),
+        PreparedExport::Plate { lease, bytes } => lease.save_bytes(&path, &bytes),
     }
 }
 /// File name stem safe to join onto a user-chosen directory.
@@ -866,46 +902,232 @@ async fn prepare_export(
         .await
         .map_err(error_value_owned)
 }
+/// Suggested file stem for one combined plate. One model keeps its name; several
+/// join the first two stems so the save dialog still reads as those parts.
+fn plate_stem(targets: &[ExportTarget]) -> String {
+    let first = export_stem(&targets[0].name);
+    if targets.len() == 1 {
+        return first;
+    }
+    let second = export_stem(&targets[1].name);
+    let combined = format!("{first}-{second}");
+    if combined.len() <= 80 {
+        combined
+    } else {
+        first
+    }
+}
+
+fn unique_plate_name(preferred: &str, model: &str, used: &mut std::collections::BTreeSet<String>) -> String {
+    let base = {
+        let trimmed = preferred.trim();
+        if trimmed.is_empty() {
+            export_stem(model)
+        } else {
+            trimmed.to_string()
+        }
+    };
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let prefixed = format!("{}-{}", export_stem(model), base);
+    if used.insert(prefixed.clone()) {
+        return prefixed;
+    }
+    for index in 2..1000 {
+        let candidate = format!("{prefixed}-{index}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    format!("{prefixed}-export")
+}
+
+/// All selected models share one plate. Meshes stay in each model's frame; the
+/// build-item transform is that model's published pose.
+/// Returns `Ok(None)` when the dialog asked to cancel between parts.
+async fn prepare_plate(
+    core: &Core,
+    targets: &[ExportTarget],
+    channel: &Channel<Value>,
+    cancel: &watch::Receiver<bool>,
+) -> Result<Option<PreparedExport>, Value> {
+    let total: usize = targets.iter().map(|target| target.parts.len()).sum();
+    if total == 0 || total > 64 {
+        return Err(dialog_error("Choose 1 to 64 parts for the plate"));
+    }
+    let mut meshes = Vec::with_capacity(total);
+    let mut lease = None;
+    let mut used_names = std::collections::BTreeSet::new();
+    let mut done = 0usize;
+    // +1 reserves the final step for packaging/saving so the bar does not sit at 100% while writing.
+    let steps = total + 1;
+    for target in targets.iter().filter(|target| !target.parts.is_empty()) {
+        let mut seen = std::collections::BTreeSet::new();
+        for part in &target.parts {
+            if part.instance_id.is_empty() || !seen.insert(part.instance_id.as_str()) {
+                return Err(dialog_error("Choose each part once"));
+            }
+        }
+        let motion = core
+            .get_motion(&target.workspace, &target.revision)
+            .await
+            .map_err(error_value_owned)?;
+        let pose_version = target.pose_version.unwrap_or(motion.pose_version);
+        if pose_version != motion.pose_version {
+            return Err(dialog_error("Pose changed; export the plate again"));
+        }
+        for part in &target.parts {
+            if export_was_cancelled(cancel) {
+                return Ok(None);
+            }
+            let label = if part.name.is_empty() {
+                part.instance_id.as_str()
+            } else {
+                part.name.as_str()
+            };
+            export_progress(channel, format!("Preparing {label}…"), done, steps);
+            let pose = motion.evaluation.poses.get(&part.instance_id).ok_or_else(|| {
+                dialog_error(format!("\"{label}\" has no pose to place on the plate"))
+            })?;
+            let transform = threemf::pose_transform(pose.position, pose.quaternion)
+                .map_err(|message| dialog_error(message))?;
+            let exported = core
+                .query(
+                    &target.workspace,
+                    &target.revision,
+                    "export",
+                    json!({"format": "STL", "pose_version": pose_version, "instance_id": part.instance_id}),
+                )
+                .await
+                .map_err(error_value_owned)?;
+            let handle = exported["handle"]
+                .as_str()
+                .ok_or_else(|| dialog_error("The geometry worker did not return an export file"))?;
+            let mut frozen = core
+                .freeze_export(&target.workspace, &target.revision, handle)
+                .await
+                .map_err(error_value_owned)?;
+            let mesh = frozen.read_bytes().map_err(error_value_owned)?;
+            let name = unique_plate_name(&part.name, &target.name, &mut used_names);
+            meshes.push((name, mesh, transform));
+            lease = Some(frozen);
+            done += 1;
+        }
+    }
+    if export_was_cancelled(cancel) {
+        return Ok(None);
+    }
+    export_progress(channel, "Packaging 3MF…", done, steps);
+    let plate_parts: Vec<threemf::PlatePart<'_>> = meshes
+        .iter()
+        .map(|(name, mesh, transform)| threemf::PlatePart {
+            name,
+            stl: mesh,
+            transform: *transform,
+        })
+        .collect();
+    let bytes = threemf::package_plate(&plate_parts)
+        .map_err(|message| cadpad_core::Error::domain("INVALID_GEOMETRY", message))
+        .map_err(error_value_owned)?;
+    Ok(Some(PreparedExport::Plate {
+        lease: lease.expect("a plate part holds its export"),
+        bytes,
+    }))
+}
+#[derive(Deserialize)]
+struct PlatePartSpec {
+    instance_id: String,
+    name: String,
+}
 #[derive(Deserialize)]
 pub struct ExportTarget {
     workspace: String,
     revision: String,
     name: String,
     pose_version: Option<u64>,
+    #[serde(default)]
+    parts: Vec<PlatePartSpec>,
+}
+enum PreparedExport {
+    Mesh(FrozenExport),
+    Plate { lease: FrozenExport, bytes: Vec<u8> },
 }
 #[tauri::command]
 pub async fn export_files(
     app: AppHandle,
     core: State<'_, Core>,
+    cancel: State<'_, ActiveExportCancel>,
     format: String,
     targets: Vec<ExportTarget>,
-    channel: tauri::ipc::Channel<String>,
+    channel: Channel<Value>,
 ) -> Result<Value, Value> {
     let format = export_format(&format)?.to_string();
     if targets.is_empty() || targets.len() > 32 {
         return Err(dialog_error("Choose 1 to 32 models to export"));
     }
+    let (sender, receive) = watch::channel(false);
+    *cancel.0.lock().unwrap() = Some(sender);
+    let _guard = ExportCancelGuard(&*cancel);
     let mut prepared = Vec::with_capacity(targets.len());
-    for target in &targets {
-        let _ = channel.send(format!("Preparing {}…", export_stem(&target.name)));
-        let frozen = prepare_export(
-            &core,
-            &target.workspace,
-            &target.revision,
-            &format,
-            target.pose_version,
-        )
-        .await?;
-        prepared.push((export_stem(&target.name), frozen));
+    if format == "3MF" {
+        // Every selected model contributes parts to one plate file.
+        if targets.iter().all(|target| target.parts.is_empty()) {
+            return Err(dialog_error("Choose parts for the plate"));
+        }
+        let Some(prepared_file) = prepare_plate(&core, &targets, &channel, &receive).await? else {
+            return Ok(json!({"cancelled": true}));
+        };
+        prepared.push((plate_stem(&targets), prepared_file));
+    } else {
+        let steps = targets.len() + 1;
+        for (index, target) in targets.iter().enumerate() {
+            if export_was_cancelled(&receive) {
+                return Ok(json!({"cancelled": true}));
+            }
+            export_progress(
+                &channel,
+                format!("Preparing {}…", export_stem(&target.name)),
+                index,
+                steps,
+            );
+            prepared.push((
+                export_stem(&target.name),
+                PreparedExport::Mesh(
+                    prepare_export(
+                        &core,
+                        &target.workspace,
+                        &target.revision,
+                        &format,
+                        target.pose_version,
+                    )
+                    .await?,
+                ),
+            ));
+        }
+    }
+    if export_was_cancelled(&receive) {
+        return Ok(json!({"cancelled": true}));
     }
     let extension = format.to_lowercase();
-    let _ = channel.send(if prepared.len() == 1 {
-        format!("Choose where to save the {format} file.")
+    let choose_done = if format == "3MF" {
+        targets.iter().map(|target| target.parts.len()).sum::<usize>()
     } else {
-        format!("Choose a folder for {} {format} files.", prepared.len())
-    });
+        targets.len()
+    };
+    let choose_total = choose_done + 1;
+    export_progress(
+        &channel,
+        if prepared.len() == 1 {
+            format!("Choose where to save the {format} file.")
+        } else {
+            format!("Choose a folder for {} {format} files.", prepared.len())
+        },
+        choose_done,
+        choose_total,
+    );
     if prepared.len() == 1 {
-        let (stem, frozen) = prepared.pop().expect("one prepared export");
+        let (stem, prepared_file) = prepared.pop().expect("one prepared export");
         let Some(path) = file_path(
             &app,
             &format!("Export {format}"),
@@ -917,14 +1139,17 @@ pub async fn export_files(
         else {
             return Ok(json!({"cancelled": true}));
         };
+        if export_was_cancelled(&receive) {
+            return Ok(json!({"cancelled": true}));
+        }
         let name = path
             .file_name()
             .ok_or_else(|| dialog_error("Choose a file name for the export"))?
             .to_string_lossy()
             .into_owned();
-        let _ = channel.send(format!("Saving {name}…"));
+        export_progress(&channel, format!("Saving {name}…"), choose_total, choose_total);
         let saved_format = format.clone();
-        tauri::async_runtime::spawn_blocking(move || write_frozen(frozen, &saved_format, path))
+        tauri::async_runtime::spawn_blocking(move || write_prepared(prepared_file, &saved_format, path))
             .await
             .map_err(dialog_error)?
             .map_err(error_value_owned)?;
@@ -933,12 +1158,24 @@ pub async fn export_files(
     let Some(directory) = folder_path(&app, &format!("Export {format} files")).await? else {
         return Ok(json!({"cancelled": true}));
     };
-    let _ = channel.send(format!("Saving {} files…", prepared.len()));
+    if export_was_cancelled(&receive) {
+        return Ok(json!({"cancelled": true}));
+    }
+    let file_total = prepared.len();
+    export_progress(
+        &channel,
+        format!("Saving {file_total} files…"),
+        0,
+        file_total,
+    );
     let saved_format = format.clone();
-    let names =
-        tauri::async_runtime::spawn_blocking(move || -> cadpad_core::Result<Vec<String>> {
+    let names = tauri::async_runtime::spawn_blocking(
+        move || -> cadpad_core::Result<Option<Vec<String>>> {
             let mut names = Vec::with_capacity(prepared.len());
-            for (stem, frozen) in prepared {
+            for (stem, prepared_file) in prepared {
+                if export_was_cancelled(&receive) {
+                    return Ok(None);
+                }
                 let path = unique_export_path(&directory, &stem, &extension);
                 let name = path
                     .file_name()
@@ -947,15 +1184,19 @@ pub async fn export_files(
                     })?
                     .to_string_lossy()
                     .into_owned();
-                write_frozen(frozen, &saved_format, path)?;
+                write_prepared(prepared_file, &saved_format, path)?;
                 names.push(name);
             }
-            Ok(names)
-        })
-        .await
-        .map_err(dialog_error)?
-        .map_err(error_value_owned)?;
-    Ok(json!({"names": names, "format": format, "units": "mm"}))
+            Ok(Some(names))
+        },
+    )
+    .await
+    .map_err(dialog_error)?
+    .map_err(error_value_owned)?;
+    match names {
+        Some(names) => Ok(json!({"names": names, "format": format, "units": "mm"})),
+        None => Ok(json!({"cancelled": true})),
+    }
 }
 #[tauri::command]
 pub async fn export(

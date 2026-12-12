@@ -4,8 +4,91 @@ use std::collections::HashMap;
 
 const MAX_TRIANGLES: usize = 5_000_000;
 
+/// One part on a slicer plate. The mesh is part-local; `transform` is the
+/// published pose in the 3MF column order (rotation, then translation in mm).
+pub struct PlatePart<'a> {
+    pub name: &'a str,
+    pub stl: &'a [u8],
+    pub transform: [f64; 12],
+}
+
 /// Build a stored (uncompressed) 3MF package from a binary STL.
 pub fn package_stl(stl: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let (points, indices) = mesh_from_stl(stl)?;
+    let model = model_xml(&points, &indices);
+    let files = [
+        ("[Content_Types].xml", CONTENT_TYPES.as_bytes()),
+        ("_rels/.rels", RELATIONSHIPS.as_bytes()),
+        ("3D/3dmodel.model", model.as_bytes()),
+    ];
+    Ok(store_zip(&files))
+}
+
+/// One 3MF whose build items are the selected parts, assigned to plate 1.
+///
+/// The mesh stays part-local. The build-item transform is the published pose,
+/// so a slicer opens each part where the model placed it. `model_settings.config`
+/// is the plate membership Bambu Studio and OrcaSlicer read; the file stays a
+/// core 3MF, so other slicers use the build items.
+pub fn package_plate(parts: &[PlatePart<'_>]) -> Result<Vec<u8>, &'static str> {
+    if parts.is_empty() || parts.len() > 64 {
+        return Err("Choose 1 to 64 parts for the plate");
+    }
+    let mut objects = Vec::with_capacity(parts.len());
+    for part in parts {
+        if !part.transform.iter().all(|value| value.is_finite()) {
+            return Err("3MF pose is not finite");
+        }
+        let (points, indices) = mesh_from_stl(part.stl)?;
+        objects.push((xml_text(part.name), points, indices, part.transform));
+    }
+    let model = plate_model_xml(&objects);
+    let settings = plate_settings_xml(&objects);
+    let files = [
+        ("[Content_Types].xml", PLATE_CONTENT_TYPES.as_bytes()),
+        ("_rels/.rels", RELATIONSHIPS.as_bytes()),
+        ("3D/3dmodel.model", model.as_bytes()),
+        ("Metadata/model_settings.config", settings.as_bytes()),
+    ];
+    Ok(store_zip(&files))
+}
+
+/// 3MF transform for a pose. Quaternion is xyzw, matching the motion snapshot.
+pub fn pose_transform(position: [f64; 3], quaternion: [f64; 4]) -> Result<[f64; 12], &'static str> {
+    if !position
+        .iter()
+        .chain(quaternion.iter())
+        .all(|value| value.is_finite())
+    {
+        return Err("3MF pose is not finite");
+    }
+    let [x, y, z, w] = quaternion;
+    let norm = x * x + y * y + z * z + w * w;
+    if !(norm - 1.0).abs().is_finite() || (norm - 1.0).abs() > 1e-3 {
+        return Err("3MF pose rotation is not normalized");
+    }
+    let scale = norm.sqrt();
+    let (x, y, z, w) = (x / scale, y / scale, z / scale, w / scale);
+    let (xx, yy, zz) = (x * x, y * y, z * z);
+    let (xy, xz, yz) = (x * y, x * z, y * z);
+    let (wx, wy, wz) = (w * x, w * y, w * z);
+    Ok([
+        1.0 - 2.0 * (yy + zz),
+        2.0 * (xy + wz),
+        2.0 * (xz - wy),
+        2.0 * (xy - wz),
+        1.0 - 2.0 * (xx + zz),
+        2.0 * (yz + wx),
+        2.0 * (xz + wy),
+        2.0 * (yz - wx),
+        1.0 - 2.0 * (xx + yy),
+        position[0],
+        position[1],
+        position[2],
+    ])
+}
+
+fn mesh_from_stl(stl: &[u8]) -> Result<(Vec<[f32; 3]>, Vec<[u32; 3]>), &'static str> {
     let triangles = triangles(stl)?;
     let mut vertices: HashMap<[u8; 12], u32> = HashMap::new();
     let mut points: Vec<[f32; 3]> = Vec::new();
@@ -34,13 +117,7 @@ pub fn package_stl(stl: &[u8]) -> Result<Vec<u8>, &'static str> {
     if indices.is_empty() {
         return Err("3MF mesh has no triangles");
     }
-    let model = model_xml(&points, &indices);
-    let files = [
-        ("[Content_Types].xml", CONTENT_TYPES.as_bytes()),
-        ("_rels/.rels", RELATIONSHIPS.as_bytes()),
-        ("3D/3dmodel.model", model.as_bytes()),
-    ];
-    Ok(store_zip(&files))
+    Ok((points, indices))
 }
 
 trait ConcatBytes {
@@ -134,7 +211,121 @@ fn model_xml(points: &[[f32; 3]], triangles: &[[u32; 3]]) -> String {
     xml
 }
 
+fn plate_model_xml(objects: &[(String, Vec<[f32; 3]>, Vec<[u32; 3]>, [f64; 12])]) -> String {
+    let mut xml = String::new();
+    xml.push_str(r#"<?xml version="1.0" encoding="UTF-8"?>"#);
+    xml.push_str(
+        r#"<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">"#,
+    );
+    xml.push_str(r#"<metadata name="Application">Cadpad</metadata><resources>"#);
+    for (index, (name, points, triangles, _)) in objects.iter().enumerate() {
+        let id = index + 1;
+        xml.push_str(&format!(
+            r#"<object id="{id}" type="model" name="{name}"><mesh><vertices>"#
+        ));
+        for point in points {
+            xml.push_str(&format!(
+                r#"<vertex x="{}" y="{}" z="{}"/>"#,
+                coord(point[0]),
+                coord(point[1]),
+                coord(point[2])
+            ));
+        }
+        xml.push_str("</vertices><triangles>");
+        for triangle in triangles {
+            xml.push_str(&format!(
+                r#"<triangle v1="{}" v2="{}" v3="{}"/>"#,
+                triangle[0], triangle[1], triangle[2]
+            ));
+        }
+        xml.push_str("</triangles></mesh></object>");
+    }
+    xml.push_str("</resources><build>");
+    for (index, (_, _, _, transform)) in objects.iter().enumerate() {
+        xml.push_str(&format!(
+            r#"<item objectid="{}" transform="{}" printable="1"/>"#,
+            index + 1,
+            transform_text(transform)
+        ));
+    }
+    xml.push_str("</build></model>");
+    xml
+}
+
+fn plate_settings_xml(objects: &[(String, Vec<[f32; 3]>, Vec<[u32; 3]>, [f64; 12])]) -> String {
+    let mut xml = String::from(r#"<?xml version="1.0" encoding="UTF-8"?><config>"#);
+    for (index, (name, _, _, _)) in objects.iter().enumerate() {
+        let id = index + 1;
+        xml.push_str(&format!(
+            r#"<object id="{id}"><metadata key="name" value="{name}"/><metadata key="extruder" value="1"/><part id="{id}" subtype="normal_part"><metadata key="name" value="{name}"/><metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/></part></object>"#
+        ));
+    }
+    xml.push_str(r#"<plate><metadata key="plater_id" value="1"/><metadata key="plater_name" value=""/><metadata key="locked" value="false"/>"#);
+    for (index, _) in objects.iter().enumerate() {
+        let id = index + 1;
+        xml.push_str(&format!(
+            r#"<model_instance><metadata key="object_id" value="{id}"/><metadata key="instance_id" value="0"/><metadata key="identify_id" value="{id}"/></model_instance>"#
+        ));
+    }
+    xml.push_str("</plate><assemble>");
+    for (index, (_, _, _, transform)) in objects.iter().enumerate() {
+        xml.push_str(&format!(
+            r#"<assemble_item object_id="{}" instance_id="0" transform="{}" offset="0 0 0"/>"#,
+            index + 1,
+            transform_text(transform)
+        ));
+    }
+    xml.push_str("</assemble></config>");
+    xml
+}
+
+fn transform_text(transform: &[f64; 12]) -> String {
+    transform.map(coord64).join(" ")
+}
+
+fn coord64(value: f64) -> String {
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    trim_number(format!("{value:.6}"))
+}
+
+fn trim_number(mut text: String) -> String {
+    if text.contains('.') {
+        while text.ends_with('0') {
+            text.pop();
+        }
+        if text.ends_with('.') {
+            text.pop();
+        }
+    }
+    if text == "-0" { "0".to_string() } else { text }
+}
+
+fn xml_text(value: &str) -> String {
+    let mut text = String::new();
+    for character in value.chars().filter(|character| !character.is_control()) {
+        match character {
+            '&' => text.push_str("&amp;"),
+            '<' => text.push_str("&lt;"),
+            '>' => text.push_str("&gt;"),
+            '"' => text.push_str("&quot;"),
+            _ => text.push(character),
+        }
+        if text.chars().count() >= 80 {
+            break;
+        }
+    }
+    if text.is_empty() {
+        "Part".to_string()
+    } else {
+        text
+    }
+}
+
 const CONTENT_TYPES: &str = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>"#;
+
+const PLATE_CONTENT_TYPES: &str = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/><Default Extension="config" ContentType="text/xml"/></Types>"#;
 
 const RELATIONSHIPS: &str = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>"#;
 
@@ -288,6 +479,74 @@ mod tests {
     fn incomplete_stl_is_rejected() {
         assert!(package_stl(&[0u8; 10]).is_err());
         assert!(package_stl(&vec![0u8; 84]).is_err());
+    }
+
+    #[test]
+    fn selected_parts_keep_their_pose_on_plate_one() {
+        let mut shift = [0.0; 12];
+        shift[0] = 1.0;
+        shift[4] = 1.0;
+        shift[8] = 1.0;
+        shift[9] = 30.0;
+        let package = package_plate(&[
+            PlatePart {
+                name: r#"base & "left""#,
+                stl: &triangle_stl(),
+                transform: pose_transform([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]).unwrap(),
+            },
+            PlatePart {
+                name: "lid",
+                stl: &triangle_stl(),
+                transform: shift,
+            },
+        ])
+        .unwrap();
+        let xml = String::from_utf8(entry(&package, "3D/3dmodel.model")).unwrap();
+        assert_eq!(xml.matches("<object ").count(), 2);
+        assert!(
+            xml.contains("</mesh></object></resources><build>"),
+            "resources must close before build so Bambu/Expat can parse the model"
+        );
+        assert!(xml.contains(r#"name="base &amp; &quot;left&quot;""#));
+        assert!(
+            xml.contains(
+                r#"<item objectid="1" transform="1 0 0 0 1 0 0 0 1 0 0 0" printable="1"/>"#
+            )
+        );
+        assert!(xml.contains(
+            r#"<item objectid="2" transform="1 0 0 0 1 0 0 0 1 30 0 0" printable="1"/>"#
+        ));
+        let settings =
+            String::from_utf8(entry(&package, "Metadata/model_settings.config")).unwrap();
+        assert!(settings.contains(r#"<metadata key="plater_id" value="1"/>"#));
+        assert!(settings.contains(r#"<metadata key="object_id" value="1"/>"#));
+        assert!(settings.contains(r#"<metadata key="object_id" value="2"/>"#));
+        assert!(settings.contains(
+            r#"<assemble_item object_id="2" instance_id="0" transform="1 0 0 0 1 0 0 0 1 30 0 0" offset="0 0 0"/>"#
+        ));
+        assert!(package_plate(&[]).is_err());
+    }
+
+    #[test]
+    fn pose_transform_is_the_3mf_column_order() {
+        let quarter = 0.5f64.sqrt();
+        let transform = pose_transform([4.0, 5.0, 6.0], [0.0, 0.0, quarter, quarter]).unwrap();
+        let text = transform.map(|value| {
+            if value.abs() < 1e-6 {
+                0.0
+            } else {
+                (value * 1e6).round() / 1e6
+            }
+        });
+        assert_eq!(text[0], 0.0);
+        assert_eq!(text[1], 1.0);
+        assert_eq!(text[2], 0.0);
+        assert_eq!(text[3], -1.0);
+        assert_eq!(text[4], 0.0);
+        assert_eq!(text[9], 4.0);
+        assert_eq!(text[10], 5.0);
+        assert_eq!(text[11], 6.0);
+        assert!(pose_transform([0.0, 0.0, 0.0], [2.0, 0.0, 0.0, 0.0]).is_err());
     }
 
     fn entry(package: &[u8], name: &str) -> Vec<u8> {

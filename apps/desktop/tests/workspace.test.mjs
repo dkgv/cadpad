@@ -4113,8 +4113,9 @@ test('export dialog starts from the open model and can add another as 3MF',async
       {path:'parts/rail.py',description:'',diagnostic:null,builders:[{id:'rail',label:'rail',available:true,reason:'',line:1,kind:'part'}]},
       {path:'parts/carriage.py',description:'',diagnostic:null,builders:[{id:'carriage',label:'carriage',available:true,reason:'',line:4,kind:'part'}]},
     ]};
-    if(command==='export_files'){harness.calls.push([command,args]);return {names:['Rail.3mf','Carriage.3mf']};}
-    if(command==='open_project_model')return {project:{workspace_id:'view-carriage',revision:'r-carriage',model:{parts:[{id:'carriage'}]},activity:[]},job:{id:'job-carriage',state:'succeeded'}};
+    if(command==='export_files'){harness.calls.push([command,args]);return {names:['Rail-Carriage.3mf']};}
+    if(command==='open_project_model')return {project:{workspace_id:'view-carriage',revision:'r-carriage',model:{parts:[{id:'carriage',instance_id:'carriage',name:'carriage'}]},activity:[]},job:{id:'job-carriage',state:'succeeded'}};
+    if(command==='project'&&args?.workspace==='view-carriage')return {workspace_id:'view-carriage',revision:'r-carriage',model:{parts:[{id:'carriage',instance_id:'carriage',name:'carriage'}]},activity:[]};
     return original(command,args);
   };
   await mountWorkbench();
@@ -4132,12 +4133,21 @@ test('export dialog starts from the open model and can add another as 3MF',async
   assert.equal(dialog.querySelector('[role="radio"][aria-checked="true"]').textContent,'STEP');
   await click(carriage);
   await click([...dialog.querySelectorAll('[role="radio"]')].find(item=>item.textContent==='3MF'));
-  await click(button('Export 2'));
-  await flush();
+  for(let attempt=0;attempt<30;attempt++){
+    await flush();
+    if(dialog.querySelector('.export-plate-tools span')?.textContent?.includes('on the plate')&&!dialog.querySelector('.primary-button')?.disabled)break;
+  }
+  assert.match(dialog.querySelector('.export-plate-tools span').textContent,/on the plate/);
+  const exportButton=dialog.querySelector('.primary-button');
+  assert.equal(exportButton.disabled,false);
+  assert.match(exportButton.textContent,/Export/);
+  await click(exportButton);
+  await flush(40);
   const call=harness.calls.find(([name])=>name==='export_files');
+  assert.ok(call,`export_files was not invoked; failure=${dialog.querySelector('.export-failure')?.textContent||document.querySelector('.export-failure')?.textContent||'none'} toast=${document.querySelector('.app-toast')?.textContent||'none'}`);
   assert.equal(call[1].format,'3MF');
   assert.deepEqual(call[1].targets.map(target=>target.name),['Rail','Carriage']);
-  assert.equal(document.querySelector('.app-toast')?.textContent,'Exported 2 files.');
+  assert.equal(document.querySelector('.app-toast')?.textContent,'Exported Rail-Carriage.3mf.');
   assert.equal(document.querySelector('.export-dialog'),null);
 });
 

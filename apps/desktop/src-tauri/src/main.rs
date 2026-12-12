@@ -22,9 +22,9 @@ use agents::{
 };
 use cadpad_core::{Core, error_value, worker::WorkerConfig};
 use files::{
-    check_external, export, export_files, forget_workspace, forget_workspaces, import_model, import_step,
-    import_stl, new_scratchpad, open_project, reload_project, save_project, switch_project,
-    workspaces,
+    cancel_export, check_external, export, export_files, forget_workspace, forget_workspaces,
+    import_model, import_step, import_stl, new_scratchpad, open_project, reload_project, save_project,
+    switch_project, workspaces,
 };
 use serde_json::{Value, json};
 use tauri::{AppHandle, Manager, State};
@@ -296,6 +296,7 @@ fn main() {
         .setup(|app| {
             menus::install(app)?;
             app.manage(files::PendingProjectFolder::default());
+            app.manage(files::ActiveExportCancel::default());
             app.manage(subscriptions::Subscriptions::default());
             app.manage(project_watch::ProjectWatchers::default());
             let (finished, status) = watch::channel(None);
@@ -332,6 +333,7 @@ fn main() {
             inspect,
             export,
             export_files,
+            cancel_export,
             artifact,
             new_scratchpad,
             open_project,
