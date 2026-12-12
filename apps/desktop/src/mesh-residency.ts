@@ -16,9 +16,10 @@ export function meshBytes(model: MeshModel) {
   let total = 0;
   for (const part of model.parts ?? []) {
     for (const info of Object.values(part.mesh?.buffers ?? {})) {
-      if (!info?.handle || seen.has(info.handle) || !Number.isSafeInteger(info.bytes) || info.bytes <= 0) continue;
+      const bytes = info?.bytes;
+      if (!info?.handle || seen.has(info.handle) || typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes <= 0) continue;
       seen.add(info.handle);
-      total += info.bytes;
+      total += bytes;
     }
   }
   return total;
