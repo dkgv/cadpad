@@ -119,7 +119,7 @@ function unlistedReferences(message:ChatMessage):ChatReference[]{
   const inline=new Set(parseTokens(message.display??message.text).flatMap(segment=>segment.kind==='face'?[segment.letter]:[]));
   return inline.size?message.references.filter(reference=>!inline.has(reference.letter)):message.references;
 }
-type QueuedPrompt={id:number;workspace:string;chatId?:string;submission:string;display?:string;origin?:ChatOrigin;modelWorkspace?:string;message:ChatMessage;references:AttachedEntity[];image:string|null;images:string[];imageIsReference:boolean;folders:string[];revision:string};
+type QueuedPrompt={id:number;workspace:string;chatId?:string;submission:string;display?:string;origin?:ChatOrigin;requirementEditId?:string;modelWorkspace?:string;message:ChatMessage;references:AttachedEntity[];image:string|null;images:string[];imageIsReference:boolean;folders:string[];revision:string};
 type MessageEdit=Pick<ChatMessage,'image'|'images'|'references'|'folders'|'text'|'checkpoint_revision'|'display'>&{chatId:string;index:number;/** The sent prompt when only `display` was shown for editing. */wrapped?:string};
 /** Replace the shown words inside an app-wrapped prompt, keeping its instructions. */
 function rewrap(wrapped:string|undefined,display:string|undefined,next:string):{text:string;display?:string}{
@@ -729,8 +729,8 @@ export function App({host}:{host?:SessionHost}={}) {
       window.dispatchEvent(new CustomEvent('cadpad-canvas-review',{detail:{target,open}}));
     }
   }
-  async function sendPrompt(submission?:string,chatId?:string,edit?:MessageEdit,modelWorkspace?:string,queued?:QueuedPrompt,options:{display?:string;image?:string;references?:AttachedEntity[];origin?:ChatOrigin;onTurn?:(turn:AgentTurn)=>void}={}):Promise<boolean>{
-    const {display,origin}=queued??options;
+  async function sendPrompt(submission?:string,chatId?:string,edit?:MessageEdit,modelWorkspace?:string,queued?:QueuedPrompt,options:{display?:string;image?:string;references?:AttachedEntity[];origin?:ChatOrigin;requirementEditId?:string;onTurn?:(turn:AgentTurn)=>void}={}):Promise<boolean>{
+    const {display,origin,requirementEditId}=queued??options;
     const latest=currentProject.current;
     const current=edit&&latest?.workspace_id===displayProject?.workspace_id?latest:displayProject||latest;
     // Chrome keeps one project chat book mounted across model canvases.
@@ -774,7 +774,7 @@ export function App({host}:{host?:SessionHost}={}) {
       const image=images[0]??null;
       const folders=submission===undefined?[...new Set([...folderReferences,...mentionedFolders(submitted)])].slice(0,MAX_FOLDERS):[];
       const optimistic:ChatMessage={role:'user',text:submitted,display,image:images[0],...(images.length>1?{images}:{}),folders};
-      updateQueued(list=>[...list,{id:++queuedPromptSeq.current,workspace,chatId:targetChat,submission:submitted,display,origin,modelWorkspace,message:optimistic,references:attached,image,images,imageIsReference:!!referenceImage,folders,revision:current.revision}]);
+      updateQueued(list=>[...list,{id:++queuedPromptSeq.current,workspace,chatId:targetChat,submission:submitted,display,origin,requirementEditId,modelWorkspace,message:optimistic,references:attached,image,images,imageIsReference:!!referenceImage,folders,revision:current.revision}]);
       clearDraft(targetChat,submitted);
       if(chatScope()===workspace){if(!options.references)clearComposerAttachments(folders,foreign);setScrollTrigger(n=>n+1);}
       return true;
@@ -808,10 +808,10 @@ export function App({host}:{host?:SessionHost}={}) {
     }
     if(!edit&&!queued)clearDraft(targetChat,submitted);
     const targetWorkspace=modelWorkspace??current.workspace_id;
-    if(targetWorkspace===current.workspace_id)await rememberBeforeTurn(current);
-    else await invoke<Project>('project',{workspace:targetWorkspace}).then(rememberBeforeTurn).catch(()=>{});
     try{
-      const turn=await invoke<AgentTurn>('agent_start',{workspace,...((modelWorkspace??current.workspace_id)!==workspace?{modelWorkspace:modelWorkspace??current.workspace_id}:{}),prompt:submitted,references:attached,image,...(images.length>1?{images}:{}),folders,...(display?{display}:{}),...(origin?{origin}:{}),...(targetChat&&targetChat!=='new'?{chatId:targetChat}:{})});
+      if(targetWorkspace===current.workspace_id)await rememberBeforeTurn(current);
+      else await invoke<Project>('project',{workspace:targetWorkspace}).then(rememberBeforeTurn).catch(()=>{});
+      const turn=await invoke<AgentTurn>('agent_start',{workspace,...((modelWorkspace??current.workspace_id)!==workspace?{modelWorkspace:modelWorkspace??current.workspace_id}:{}),prompt:submitted,references:attached,image,...(images.length>1?{images}:{}),folders,...(display?{display}:{}),...(origin?{origin}:{}),...(requirementEditId?{requirementEditId}:{}),...(targetChat&&targetChat!=='new'?{chatId:targetChat}:{})});
       if(turn.workspace_id!==workspace)throw new Error('Agent reply belongs to another workspace');
       if(!queued&&turn.chat_id)updateQueued(list=>list.map(item=>item.workspace===workspace&&!item.chatId?{...item,chatId:turn.chat_id}:item));
       pending.turn=turn;options.onTurn?.(turn);
@@ -1285,12 +1285,33 @@ export function App({host}:{host?:SessionHost}={}) {
   useEffect(()=>()=>{
     if(makeoverTimer.current!==null)window.clearTimeout(makeoverTimer.current);
   },[]);
+  const promptBeforePick=useRef<{editor:HTMLElement;range:Range|null}|null>(null);
+  function rememberPromptBeforePick(event:React.PointerEvent<HTMLDivElement>){
+    const editor=document.activeElement;
+    const selection=window.getSelection();
+    promptBeforePick.current=event.button===0&&editor instanceof HTMLElement&&editor.id==='model-prompt'
+      ?{editor,range:selection?.rangeCount&&editor.contains(selection.getRangeAt(0).commonAncestorContainer)?selection.getRangeAt(0).cloneRange():null}
+      :null;
+  }
   useEffect(() => {
     if (!container.current) return;
     let active=true;
     setStartupError('');
     try{
       const viewport = new CadViewport(container.current,(entity,origin,batch)=>{if(!active)return;const current=currentProject.current;if(entity&&(!current||entity.revision!==current.revision||!viewport.hasScene(current.workspace_id,current.revision)))return;
+        const draft=promptBeforePick.current;
+        promptBeforePick.current=null;
+        if(draft&&origin!=='replacement'&&entity?.entity_id.startsWith('face:')){
+          queueMicrotask(()=>{
+            const {editor,range}=draft;
+            if(document.getElementById('model-prompt')!==editor)return;
+            editor.focus({preventScroll:true});
+            if(range&&editor.contains(range.commonAncestorContainer)){
+              const selection=window.getSelection();
+              selection?.removeAllRanges();selection?.addRange(range);
+            }
+          });
+        }
         if(origin==='additive'){if(entity)toggleReference(entity);return;}
         if(origin==='fill'||origin==='fill-add'){
           const region=(batch??[]).filter(item=>current&&item.revision===current.revision);
@@ -1909,15 +1930,17 @@ export function App({host}:{host?:SessionHost}={}) {
     const others=mentioned.filter(item=>!model||item.entry!==model.entry||item.builder!==model.builder);
     const mentions=mentioned.length>1||others.length?`\nThe requirement mentions these project models (as @[Label](entry#builder) tokens): ${mentioned.map(describeModel).join('; ')}. Consider every one of them when inspecting and writing checks.`:'';
     const references=faces.map(({revision,instance_id,entity_id,workspace_id})=>({revision,instance_id,entity_id,workspace_id}));
-    const faceContext=faces.length?`\nGeometry the user picked on the canvas appears in the text as @[File / Part](face:A), @[File / Part](edge:A), or @[File / Part](object:A) tokens, matching a face, an edge, or a whole object (the part may follow, as face:A@file#builder/part; keep the prefix and tokens exactly as written). The entity_id says what was picked: face: a face, edge: an edge, part: a whole object. Call find_model_face only for a face. A token with =id, as face:A=plane_3@file#builder/part, is already resolved: that id is the engine's face id, so use it as written in placement_faces and do not look it up again, lettered like the attached geometry references. Each line below names the model it was picked on. For a face on a model file (STL or STEP), or on a code model in a claim with a model file, call find_model_face with that model and the face's workspace_id to get its face id; faces that show where one model sits in the other (a slot, pocket or seat) go in the claim's placement_faces (the face the part rests on). A face lies only on the model it was picked on: if that model is not one the requirement is about, do not bind the face to another model or guess a substitute; tell me which model it is on and ask me to pick it again on the model I mean. Use the resolved geometry to bind what was picked:\n${faces.map((face,index)=>`${face.letter} (on ${face.model?describeModel(face.model):'the model shown in the canvas'}) = ${JSON.stringify(references[index])}`).join('\n')}`:'';
-    const request=(id?`Edit the requirement with ID ${id} for ${target}. Call list_requirements first and read its print, then compile_requirement with the changed IR.\n`:`Create a requirement for ${target} from this free-text requirement:\n`)+intent+mentions+faceContext+'\nUse compile_requirement on the IR (keep @[Label](entry#builder) chips as written and give every number a source), apply edit_ir fixes and propose edit_source changes (for a claim across models, first call list_checks_between_models with them and pick the rule whose summary matches what I meant; a claim it reports as placed_together is checked by placing the models together: keep it between the two parts, write "fits in a slot, pocket or hole" as no_overlap (not inside) and put the face the part rests on in placement_faces; any other claim that names parts of several code models needs an assembly: follow its skeleton, publishing each part with origin="entry.py#builder" and placing it with place(), then retarget the claim). If ask_user or E_VAGUE remains, save_requirement_draft with its diagnostics so I can answer in Requirements. When compilation succeeds, save_requirement_draft for review. Never invent numbers: take them from my text, the model or the library, or propose them marked inferred. Do not run it and do not approve it: I review the print and approve it myself. Explain the requirement only from its print. Geometry only.';
+    const faceContext=faces.length?`\nCanvas references are lettered in the text at the user's chosen location. A face chip with =id is already resolved. Assign its letter only to the relationship that uses it. Keep the model and part of every pick.\n${faces.map((face,index)=>`${face.letter} (on ${face.model?describeModel(face.model):'the model shown in the canvas'}) = ${JSON.stringify(references[index])}`).join('\n')}`:'';
+    const request=(id?`Edit requirement ${id} for ${target}. Use draft_requirement with the submission context.\n`:`Create a requirement for ${target} with draft_requirement.\n`)+
+      `Pass this exact user text as text, including the chips:\n${intent}`+mentions+faceContext+
+      '\nQuote each relationship from the exact text. Keep the direction, range, picked faces and any relationships that must hold at the same pose. For a placed mesh use slide_clearance, seat or thread_engagement as appropriate. Link a thread and seat that must hold together with shared_pose_with. Mark any requested evidence outside the checks as unverified. Never invent numbers. The draft tool compiles and saves for review. Report a placement search as pending until it has run. Do not run it and do not approve it.';
     // A new requirement opens its own chat so it is not mixed with an open conversation.
     // Several can be drafted at once, each in its own chat.
     if(!id&&selectedChat.current?.id&&!await changeChat('new'))throw new Error('Couldn’t open a new chat for this requirement. Try again.');
     // The chat shows only the user's words; the instructions still reach the assistant.
     let chatId:string|undefined;
     setPanel('assistant');setPrompt(request);
-    const sent=await sendPrompt(request,undefined,undefined,view?.workspace,undefined,{display:intent.trim()||undefined,origin:'requirement',image,references,onTurn:turn=>{chatId=turn.chat_id||undefined;}});
+    const sent=await sendPrompt(request,undefined,undefined,view?.workspace,undefined,{display:intent.trim()||undefined,origin:'requirement',requirementEditId:id,image,references,onTurn:turn=>{chatId=turn.chat_id||undefined;}});
     if(!sent)throw new Error('The assistant didn’t accept the requirement. Try again.');
     return chatId;
   }
@@ -2039,13 +2062,15 @@ export function App({host}:{host?:SessionHost}={}) {
       },mode);
     },
   }:undefined;
+  // A visible model that is still building or loading its scene cannot be picked yet. Hidden tabs stay out of this: only the canvas on screen blocks the button.
+  const canvasLoading=(!host||host.visible)&&!faceCanvas&&!viewProblem&&!generatedProjectView&&(scenePhase==='loading'||modelBuildPending||localModelOpening||managedOpening);
   useEffect(()=>{
     if(!project||!hostRef.current?.onSelection)return;
     const modelLabel=hostRef.current.modelEntry?.entry.split('/').at(-1)||project.name||undefined;
     hostRef.current.onSelection({workspace:project.workspace_id,revision:project.revision,entities:references,omitted,
-      parts:project.model.parts,modelLabel,faceCanvas,
+      parts:project.model.parts,modelLabel,faceCanvas,canvasLoading,
       capture:referenceView,toggleOmitted,clear:()=>{setSelection(null);viewer.current?.selectEntity(null);setOmitted(new Set());}});
-  },[references,omitted,project?.workspace_id,project?.revision,project?.model.parts,project?.name,!!faceCanvas]);
+  },[references,omitted,project?.workspace_id,project?.revision,project?.model.parts,project?.name,!!faceCanvas,canvasLoading]);
   const [modelHistory,setModelHistory]=useState<{label?:string;revision:string;restored:boolean;initial:boolean;actor:string;parts:number;created_at?:number}[]>([]);
   useEffect(()=>{
     if(!project)return;
@@ -2165,9 +2190,10 @@ export function App({host}:{host?:SessionHost}={}) {
     models={requirementModels} focusedModel={host?host.focusModelEntry??null:null}
     faceCanvas={remoteSelection?host?.focusSelection?.faceCanvas:faceCanvas}
     faceCanvases={host?.faceCanvases??(faceCanvas?[faceCanvas]:[])}
+    facePickWaiting={host?!!host.facePickWaiting:canvasLoading}
     modelViews={()=>host?.modelViews?.()??[]}
     onChanged={()=>{const workspace=project.workspace_id;void invoke<Project>('project',{workspace}).then(next=>{if(activeWorkspace.current===workspace&&currentProject.current?.revision===next.revision){currentProject.current=next;setProject(next);}}).catch(e=>setError(message(e)));}}
-    agentBusy={agentWorking||agentSending} busyChats={pendingChatIds} catalog={requirementCatalog} onOpenAssistant={chatId=>{setQuestionDismissedInNew(false);setPanel('assistant');const own=chatId||questionChatId,open=(id:string|null|undefined)=>!!id&&chatList.some(c=>c.id===id);
+    agentBusy={agentWorking||agentSending} busyChats={pendingChatIds} catalog={requirementCatalog} onOpenAssistant={chatId=>{setQuestionDismissedInNew(false);setPanel('assistant');const own=chatId||questionChatId,open=(id:string|null|undefined)=>!!id&&chatList.some(c=>c.id===id&&!c.archived);
       // The requirement's chat was closed: continue in a fresh chat, not whichever older chat is active now.
       if(own&&!open(own)&&own!==activeChatId){if(open(activeChatId))void changeChat('new');}
       else{const targetChat=open(chatId)?chatId:open(questionChatId)?questionChatId:activeChatId;if(targetChat&&targetChat!=='new'&&targetChat!==activeChatId)void changeChat('select',targetChat);}requestAnimationFrame(()=>document.querySelector('#panel-assistant .rq-question')?.scrollIntoView({behavior:'smooth',block:'nearest'}));}} onCreate={(intent,model,mentioned,image,faces)=>prepareRequirement(intent,model,undefined,mentioned,image,faces)} onEdit={(id,intent,model,mentioned,faces)=>prepareRequirement(intent,model,id,mentioned,undefined,faces)} onAsk={askAboutRequirement}/>;
@@ -2220,7 +2246,7 @@ export function App({host}:{host?:SessionHost}={}) {
         <button className={seeThrough?'active':''} aria-pressed={seeThrough} title="Xray: make components translucent so you can look inside" onClick={()=>setSeeThrough(!seeThrough)}><Icon name="seeThrough" size={16}/>Xray</button>
 
       </nav>}
-      <div className="viewport" ref={container} aria-busy={managedOpening||localModelOpening||scenePhase==='loading'||scenePhase==='lost'}/>
+      <div className="viewport" ref={container} onPointerDownCapture={rememberPromptBeforePick} onPointerCancelCapture={()=>{promptBeforePick.current=null;}} aria-busy={managedOpening||localModelOpening||scenePhase==='loading'||scenePhase==='lost'}/>
       {review&&review.workspace===project?.workspace_id&&<div className="review-banner" role="status" aria-label="Change review">
         <strong>Reviewing changes</strong>
         {review.error?<span className="review-error">{review.error}</span>

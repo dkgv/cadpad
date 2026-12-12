@@ -196,7 +196,7 @@ export function RequirementReplayPanel({replay,onClose}:{replay:RequirementRepla
             {placed&&<button type="button" onClick={()=>controls.current?.focus?.()}><Icon name="scope" size={15}/>{placedIntersection?'Contact':'Closest points'}</button>}
             <button type="button" aria-pressed={xray} onClick={()=>setXray(on=>!on)}><Icon name="eye" size={15}/>X-ray</button>
           </div>}
-          {loading&&!error&&<p className="rq-replay-status" role="status">{preview?'Preparing preview…':'Preparing replay…'}</p>}
+          {loading&&!error&&<div className="rq-replay-loading" role="status"><span className="model-opening-spinner" aria-hidden="true"/><span>{preview?'Preparing preview…':'Preparing replay…'}</span></div>}
           {error&&<p className="rq-replay-error" role="alert">{error}</p>}
         </div>
         <aside className="rq-replay-side" aria-label={preview?'Draft preview':'Check result'}>

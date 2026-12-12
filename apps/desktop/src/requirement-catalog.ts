@@ -50,16 +50,16 @@ export function useRequirementCatalog(project?:string){
     const token=++epoch.current;
     setReply(null);setError('');setBusy(null);current.current=null;running.current=false;lastRead.current=0;pending.current=false;
     if(!project)return()=>{epoch.current++;};
-    let active=true,reading=false;
+    let active=true,reading=false,queuedRefresh=false;
     const refresh=()=>{
       if(reading||pending.current||(!running.current&&lastRead.current&&performance.now()-lastRead.current<2000))return;
       reading=true;lastRead.current=performance.now();const mine=++order.current;
       invoke<RequirementsReply>('requirements',{request:{workspace_id:project,expected_catalog:null,command:{action:'list'}}})
         .then(result=>{if(active&&mine===order.current&&!pending.current)adopt(result,token);})
         .catch(value=>{if(active&&token===epoch.current)setError(errorText(value));})
-        .finally(()=>{reading=false;});
+        .finally(()=>{reading=false;if(queuedRefresh&&active){queuedRefresh=false;lastRead.current=0;refresh();}});
     };
-    refreshNow.current=()=>{lastRead.current=0;refresh();};
+    refreshNow.current=()=>{if(reading){queuedRefresh=true;return;}lastRead.current=0;refresh();};
     refresh();const timer=setInterval(refresh,250);
     return()=>{active=false;clearInterval(timer);epoch.current++;};
   },[project]);

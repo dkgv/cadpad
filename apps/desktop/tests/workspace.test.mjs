@@ -125,7 +125,7 @@ beforeEach(async()=>{
     if(command==='connect_view'){this.view=args.channel;return 'view-token';}
     // The backend's ModelRef denies unknown fields: only entry and builder may be sent.
     if(command==='find_model_face'&&args.model&&Object.keys(args.model).some(key=>key!=='entry'&&key!=='builder'))throw `invalid args \`model\` for command \`find_model_face\`: unknown field`;
-    if(command==='find_model_face')return {face:{face:`${args.entity.instance_id}.${args.entity.entity_id.replace(':','_')}`}};
+    if(command==='find_model_face')return {fit:'exact',face:{face:`${args.entity.instance_id}.${args.entity.entity_id.replace(':','_')}`}};
     if(command==='model_history')return [];
     return {id:'job-1',state:'succeeded',diagnostics:{}};
   }};globalThis.__cadpadUiHarness=harness;
@@ -323,14 +323,14 @@ test('new requirement accepts free text and sends the user requirement to the ag
   const prompt=harness.calls.findLast(([name])=>name==='agent_start')[1].prompt;
   assert.match(prompt,/Create a requirement/);
   assert.match(prompt,/The cam must lift the follower at least 8 mm without losing contact\./);
-  assert.match(prompt,/compile_requirement/);
+  assert.match(prompt,/draft_requirement/);
   assert.match(prompt,/Never invent numbers/);
   assert.match(prompt,/Do not run it and do not approve it/);
   // The chat shows only what the user wrote; the instructions stay out of view.
   assert.equal(harness.calls.findLast(([name])=>name==='agent_start')[1].display,'The cam must lift the follower at least 8 mm without losing contact.');
   assert.equal(harness.calls.findLast(([name])=>name==='agent_start')[1].origin,'requirement');
   const shown=[...document.querySelectorAll('.chat-message.user p')].map(node=>node.textContent).join('\n');
-  assert.doesNotMatch(shown,/compile_requirement/);
+  assert.doesNotMatch(shown,/draft_requirement/);
   assert.equal(harness.calls.some(([name,args])=>name==='requirements'&&args.request?.command?.action==='start_run'),false);
 });
 test('free-text requirements put lettered canvas faces in the text and preserve the Assistant selection',async()=>{
@@ -378,6 +378,17 @@ test('free-text requirements put lettered canvas faces in the text and preserve 
   assert.deepEqual(harness.viewport.selection,unrelated);
   assert.equal(harness.viewport.facePickMode,'face');
 });
+test('requirement picking appends after the sentence when the editor has no caret',async()=>{
+  await openMotion();await chooseMotionTask('Requirements');
+  await click(document.querySelector('button[aria-label="New requirement"]'));
+  const editor=document.getElementById('test-intent');
+  await setValue(editor,'The screw sits between');
+  document.querySelector('.rq-pick-faces').focus();
+  window.getSelection().removeAllRanges();
+  await click(document.querySelector('.rq-pick-faces'));
+  await act(async()=>harness.viewport.pickFace({revision:'r1',instance_id:'rail',entity_id:'face:0'}));
+  assert.match(editor.textContent,/^The screw sits between AFace on rail/);
+});
 test('requirement picking uses the kind chosen beside the pick button',async()=>{
   await openMotion();await chooseMotionTask('Requirements');
   await click(document.querySelector('button[aria-label="New requirement"]'));
@@ -396,7 +407,7 @@ test('requirement picking uses the kind chosen beside the pick button',async()=>
   const request=harness.calls.findLast(([name])=>name==='agent_start')[1];
   assert.deepEqual(request.references,[{...edge,workspace_id:'workspace-1'}]);
   assert.equal(harness.calls.some(([name])=>name==='find_model_face'),false);
-  assert.match(request.prompt,/entity_id says what was picked/);
+  assert.match(request.prompt,/Assign its letter only to the relationship that uses it/);
   assert.match(request.prompt,/"entity_id":"edge:1"/);
 });
 test('new requirement for a standalone file model omits $file from target and mentions',async()=>{
@@ -416,7 +427,7 @@ test('new requirement for a standalone file model omits $file from target and me
   await setValue(document.getElementById('test-intent'),'@[carriage.stl](cad/carriage.stl#$file) must attach to @[frame](mount.py#frame)');
   await click(button('Prepare requirement'));
   const prompt=harness.calls.findLast(([name])=>name==='agent_start')[1].prompt;
-  assert.match(prompt,/Create a requirement for the project model cad\/carriage\.stl from this free-text requirement:/);
+  assert.match(prompt,/Create a requirement for the project model cad\/carriage\.stl with draft_requirement/);
   assert.match(prompt,/cad\/carriage\.stl; frame in mount\.py\./);
   assert.doesNotMatch(prompt,/\$file in /);
 });
@@ -453,6 +464,7 @@ test('pending requirement shows its description with chips and live status inste
   // Chips in a requirement's text preview their model on hover, as in the composer.
   await act(async()=>card.querySelector('.req-chip').dispatchEvent(new dom.window.MouseEvent('mouseover',{bubbles:true})));
   assert.ok(document.querySelector('.req-chip-preview'),'hovering a draft chip opens the thumbnail preview');
+  assert.equal(document.querySelector('.req-chip-preview-path')?.textContent,'cad/carriage.stl');
   await act(async()=>card.querySelector('.req-chip').dispatchEvent(new dom.window.MouseEvent('mouseout',{bubbles:true})));
   assert.equal(document.querySelector('.req-chip-preview'),null);
   assert.match(card.textContent,/Preparing checks…|Waiting for your reply/);
@@ -544,6 +556,90 @@ test('editing a failed requirement shows it as a pending draft until the assista
   assert.equal(drafts().querySelector('.rq-pending'),null);
   assert.ok(drafts().querySelector('[aria-label="Requirement Beam attaches"]'));
   assert.doesNotMatch(existing().textContent,/Beam attaches/);
+});
+test('updating checks keeps the editor open and shows the update is in progress',async()=>{
+  const name='Beam attaches';
+  const approved={
+    id:'beam',name,status:'not_met',approval:'approved',text:'The beam attaches to the slab.',
+    draft_hash:'v1',draft_hashes:{requirement:'v1',manifest:'m',plan:'p'},diagnostics:[],
+    print:{title:name,sets:[],lines:[{text:'Beam bolts to slab.',claim:'c',inferred:false}],details:[]},
+    approved:{hashes:{requirement:'v1',manifest:'m',plan:'p'},rendered:'x'},
+    last_result:{ran:true,status:'not_met',body:{status:'not_met',primitives:[],claims:[],findings:[]}},
+  };
+  let releaseFace,releaseAgent;
+  const faceGate=new Promise(resolve=>{releaseFace=resolve;});
+  const agentGate=new Promise(resolve=>{releaseAgent=resolve;});
+  const original=harness.invoke.bind(harness);
+  harness.invoke=async(command,args)=>{
+    if(command==='requirements')return {catalog:'fixture-catalog',requirements:[approved],run:null};
+    if(command==='find_model_face'){harness.calls.push([command,args]);await faceGate;return {fit:'exact',face:{face:'rail.face_0'}};}
+    if(command==='agent_start'){
+      harness.calls.push([command,args]);
+      await agentGate;
+      return {id:'turn-1',workspace_id:'workspace-1',state:'running',text:'',activity:'Starting',artifacts:[],chat_id:'chat-9'};
+    }
+    return original(command,args);
+  };
+  await act(async()=>root.unmount());
+  root=createRoot(document.getElementById('root'));
+  await act(async()=>{root.render(React.createElement(App));});await flush(30);
+  await openMotion();await chooseMotionTask('Requirements');
+  await click(document.querySelector('button[aria-label="Edit requirement Beam attaches"]'));
+  await setValue(document.getElementById('test-intent'),'The beam attaches to the slab with M6 bolts.');
+  await click(document.querySelector('.rq-pick-faces'));
+  await act(async()=>harness.viewport.pickFace({revision:'r1',instance_id:'rail',entity_id:'face:0'}));
+  await click(button('Update checks'));
+  const dialog=()=>document.querySelector('.rq-setup');
+  const update=()=>dialog()?.querySelector('.test-composer-actions .primary-button');
+  assert.ok(dialog(),'the editor stays open while the picked face is identified');
+  assert.equal(update().getAttribute('aria-busy'),'true');
+  assert.equal(update().disabled,true);
+  assert.match(update().textContent,/Updating checks/);
+  assert.ok(update().querySelector('.cloud-spinner'));
+  assert.equal(dialog().querySelector('[aria-label="Close requirement setup"]').disabled,true);
+  assert.equal([...dialog().querySelectorAll('button')].find(item=>item.textContent==='Cancel').disabled,true);
+  assert.equal(harness.calls.some(([name])=>name==='agent_start'),false);
+  await act(async()=>{releaseFace();});
+  await flush(30);
+  assert.equal(update()?.getAttribute('aria-busy'),'true','the button stays busy until the assistant accepts the update');
+  assert.ok(harness.calls.some(([name])=>name==='agent_start'));
+  await act(async()=>{releaseAgent();});
+  await flush();
+  assert.equal(dialog(),null);
+  assert.match(document.querySelector('.rq-pending')?.textContent??'',/M6 bolts/);
+});
+test('a failed check update stays in the editor and says why',async()=>{
+  const name='Beam attaches';
+  const approved={
+    id:'beam',name,status:'not_met',approval:'approved',text:'The beam attaches to the slab.',
+    draft_hash:'v1',draft_hashes:{requirement:'v1',manifest:'m',plan:'p'},diagnostics:[],
+    print:{title:name,sets:[],lines:[{text:'Beam bolts to slab.',claim:'c',inferred:false}],details:[]},
+    approved:{hashes:{requirement:'v1',manifest:'m',plan:'p'},rendered:'x'},
+    last_result:{ran:true,status:'not_met',body:{status:'not_met',primitives:[],claims:[],findings:[]}},
+  };
+  const original=harness.invoke.bind(harness);
+  harness.invoke=async(command,args)=>{
+    if(command==='requirements')return {catalog:'fixture-catalog',requirements:[approved],run:null};
+    if(command==='find_model_face')throw new Error('mesh unavailable');
+    return original(command,args);
+  };
+  await act(async()=>root.unmount());
+  root=createRoot(document.getElementById('root'));
+  await act(async()=>{root.render(React.createElement(App));});await flush(30);
+  await openMotion();await chooseMotionTask('Requirements');
+  await click(document.querySelector('button[aria-label="Edit requirement Beam attaches"]'));
+  await setValue(document.getElementById('test-intent'),'The beam attaches to the slab with M6 bolts.');
+  await click(document.querySelector('.rq-pick-faces'));
+  await act(async()=>harness.viewport.pickFace({revision:'r1',instance_id:'rail',entity_id:'face:0'}));
+  await click(button('Update checks'));await flush();
+  const dialog=document.querySelector('.rq-setup');
+  assert.ok(dialog);
+  const update=dialog.querySelector('.test-composer-actions .primary-button');
+  assert.equal(update.getAttribute('aria-busy'),null);
+  assert.equal(update.textContent.trim(),'Update checks');
+  assert.match(dialog.querySelector('[role="alert"]').textContent,/couldn’t identify the picked face/);
+  assert.match(dialog.querySelector('[role="alert"]').textContent,/mesh unavailable/);
+  assert.equal(harness.calls.some(([name])=>name==='agent_start'),false);
 });
 test('creating a requirement opens a new conversation instead of reusing the open chat',async()=>{
   let activeId='chat-1';
@@ -1251,18 +1347,33 @@ test('viewport selection becomes lettered reference chips sent with the prompt',
   const rail={revision:'r1',instance_id:'rail',entity_id:'face:2'},carriage={revision:'r1',instance_id:'carriage',entity_id:'part:0'};
   await act(async()=>{harness.select(rail);});
   assert.deepEqual(chips(),['Arailtop · parts/rail.py'],'A single selection is lettered A');
-  await act(async()=>{harness.viewport.onSelect(carriage,'additive');});
-  assert.deepEqual(chips(),['Arailtop · parts/rail.py','BcarriageObject']);
-  assert.deepEqual(harness.viewport.selection,carriage,'The latest additive pick becomes the inspected selection');
+  const prompt=document.getElementById('model-prompt');
+  await act(async()=>prompt.focus());
+  await setValue(prompt,'Make A flush with B');
+  const draftNode=prompt.firstChild,caret=window.getSelection();
+  caret.collapse(draftNode,6);
+  const viewport=document.querySelector('.viewport');
+  const secondFace={...carriage,entity_id:'face:1'};
+  await act(async()=>{
+    viewport.dispatchEvent(new dom.window.MouseEvent('pointerdown',{bubbles:true,button:0}));
+    viewport.tabIndex=-1;
+    viewport.focus();
+    harness.viewport.onSelect(secondFace,'additive');
+  });
+  assert.equal(document.activeElement,prompt,'Typing after a face pick still goes to the draft');
+  assert.equal(caret.anchorNode,draftNode,'Adding a reference keeps the draft text node');
+  assert.equal(caret.anchorOffset,6,'Adding a reference keeps the insertion point');
+  assert.deepEqual(chips(),['Arailtop · parts/rail.py','BcarriageFace']);
+  assert.deepEqual(harness.viewport.selection,secondFace,'The latest additive pick becomes the inspected selection');
   assert.ok(harness.calls.some(([name,args])=>name==='set_selection'&&args.entities.length===2),'External agents see both references');
   // Leaving one out keeps it selected but sends, and letters, only the rest.
   await click(document.querySelector('[aria-label="Leave rail top out of the message"]'));
-  assert.deepEqual(chips(),['railtop · parts/rail.py↺','AcarriageObject']);
+  assert.deepEqual(chips(),['railtop · parts/rail.py↺','AcarriageFace']);
   await click(document.querySelector('[aria-label="Include rail top"]'));
   harness.viewport.capture=options=>{harness.viewportCapture=options;return {image:'iVBORw0KGgo='};};
   await submitPrompt('Make A flush with B');await flush();
   const start=harness.calls.find(([name])=>name==='agent_start')?.[1];
-  assert.deepEqual(start.references,[rail,carriage]);
+  assert.deepEqual(start.references,[rail,secondFace]);
   assert.equal(start.image,'iVBORw0KGgo=');
   assert.equal(harness.viewportCapture.dimensions,false,'The reference screenshot stays uncluttered');
   // Sending clears the composer selection; rebuild it, then shift-click removes one pick.
@@ -3243,6 +3354,7 @@ test('the project requirement editor picks from the focused model tab',async()=>
   assert.equal(chip.dataset.entry,'cad/axle.py');
   await act(async()=>chip.firstChild.dispatchEvent(new dom.window.MouseEvent('mouseover',{bubbles:true})));
   assert.ok(document.querySelector('.req-chip-preview'),'hovering a face chip opens the thumbnail preview');
+  assert.equal(document.querySelector('.req-chip-preview-path')?.textContent,'cad/axle.py');
   await act(async()=>document.getElementById('test-intent').dispatchEvent(new dom.window.MouseEvent('mouseout',{bubbles:true})));
   await click(button('Prepare requirement'));
   const request=harness.calls.findLast(([name])=>name==='agent_start')[1];
@@ -3548,6 +3660,44 @@ test('Cmd+Shift+O opens a quick model selector from the current project',async()
   await click(document.querySelector('[aria-label="Close Pin tab"]'));await flush();
   await act(async()=>window.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'O',code:'KeyO',metaKey:true,shiftKey:true,bubbles:true})));await flush();
   assert.deepEqual([...document.querySelectorAll('.quick-model-row strong')].map(node=>node.textContent),['Pin','Wheel','Axle']);
+});
+
+test('requirement picking explains that the canvas model is still loading',async()=>{
+  const original=harness.invoke.bind(harness);
+  let accept;
+  const project=fixture();
+  project.workspace_id='view-stringer';project.model_parent='workspace-1';
+  project.model_entry={entry:'cad/models.py',builder:'stringer'};project.model.parts=[];
+  project.activity=[{id:'build-stringer',state:'queued',diagnostics:{}}];
+  harness.invoke=async(command,args)=>{
+    if(command==='project_source_index')return {files:[{path:'cad/models.py',description:'Models',diagnostic:null,builders:[{id:'stringer',label:'stringer()',kind:'geometry_candidate',available:true,reason:'',line:1}]}]};
+    if(command==='open_project_model')return new Promise(resolve=>{accept=resolve;});
+    if(command==='project'&&args.workspace===project.workspace_id)return structuredClone(project);
+    return original(command,args);
+  };
+  await mountWorkbench();await flush(20);
+  await expandModelFolders('cad');
+  await click([...document.querySelectorAll('#panel-model .library-part-link')].find(button=>button.querySelector('.library-model-name')?.textContent==='Stringer'));
+  await flush(20);
+  await chooseMotionTask('Requirements');
+  await click(document.querySelector('button[aria-label="New requirement"]'));
+  const pick=document.querySelector('.rq-pick-faces');
+  const hint=document.getElementById('rq-pick-blocked');
+  assert.equal(pick.disabled,true);
+  assert.match(hint?.textContent??'',/still loading/);
+  assert.match(pick.getAttribute('title')??'',/still loading/);
+  assert.equal(hint?.getAttribute('role'),'status');
+  let finishDisplay;
+  harness.load=(model,revision,artifact,workspace)=>workspace===project.workspace_id&&model.parts.length?new Promise(resolve=>{finishDisplay=resolve;}):undefined;
+  project.model.parts=[{...fixture().model.parts[0],name:'model'}];project.activity[0].state='succeeded';
+  project.display_generation='built-stringer';
+  await act(async()=>accept({project:structuredClone(project),job:project.activity[0]}));await flush(20);
+  await act(async()=>harness.activity.onmessage({workspace_id:project.workspace_id,kind:'job_finished',job:project.activity[0]}));await flush(25);
+  assert.equal(typeof finishDisplay,'function');
+  await act(async()=>finishDisplay());await flush(20);
+  harness.load=undefined;
+  assert.equal(document.querySelector('.rq-pick-faces').disabled,false,'picking returns once the model is visible');
+  assert.equal(document.getElementById('rq-pick-blocked'),null);
 });
 
 test('opening an Explorer model shows progress until its geometry finishes building',async()=>{

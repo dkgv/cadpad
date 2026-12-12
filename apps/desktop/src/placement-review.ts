@@ -21,7 +21,7 @@ export type ModelRefWire={entry:string;builder:string};
 export type FixedRefWire={kind:'model';model:ModelRefWire}|{kind:'instance';instance:string};
 export type ChoosePlacementFix={
   kind:'choose_placement';question:string;moving:ModelRefWire;fixed:FixedRefWire;
-  candidates:PlacementCandidate[];equivalents_collapsed?:number;auto_place?:string|null;
+  candidates:PlacementCandidate[];search_pending?:boolean;no_placement_reason?:string;equivalents_collapsed?:number;auto_place?:string|null;
   /** What the claim asked of the placement; placing passes it back so the engine finds the same candidates. */
   intent?:'any'|'end_to_end';faces?:{model:ModelRefWire;face:string}[];
   /** How the app names the two models (never an instance id). */
@@ -31,6 +31,7 @@ export type ChoosePlacementFix={
 };
 /** The `ask` the place_model command needs for a fix's candidates. */
 export const placementAskOf=(fix:ChoosePlacementFix)=>({intent:fix.intent??'any',faces:fix.faces??[]});
+export const placementSearchKey=(fix:ChoosePlacementFix)=>JSON.stringify([fix.moving,fix.fixed,fix.replace,placementAskOf(fix)]);
 export type InstanceOption={instance:string;distinguishing:string[];edit:{at:string;value?:unknown}};
 export type ChooseInstanceFix={kind:'choose_instance';question:string;options:InstanceOption[]};
 export type RecompiledRequirement={id:string;ok:boolean;diagnostics:{severity:string;message:string}[];print?:unknown};

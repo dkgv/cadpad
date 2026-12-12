@@ -2,10 +2,14 @@ import * as THREE from 'three';
 import {OrbitControls} from 'three/examples/jsm/controls/OrbitControls.js';
 
 type Vec3=[number,number,number];
+export type PlacedPose={rotation:[number,number,number,number];translation:Vec3};
 /** `focus`: the part Focus zooms to when there is no contact marker. */
-export type PlacedReplaySide={positions:Float32Array;indices:Uint32Array;pose:{rotation:[number,number,number,number];translation:Vec3};color:string;focus?:boolean};
+export type PlacedReplaySide={positions:Float32Array;indices?:Uint32Array;pose:PlacedPose;color:string;focus?:boolean};
 /** Without `pointA` there is no contact marker (a placement option, not a measured result). */
 export type PlacedReplayScene={sides:PlacedReplaySide[];pointA?:Vec3;pointB?:Vec3;kind?:'overlap'|'clearance'};
+
+/** Skip expensive JS edge extraction on very dense STL meshes; flat normals keep them crisp. */
+const MAX_EDGE_TRIANGLES=25_000;
 
 /**
  * Two placed meshes at a requirement's worst position, with where they meet
@@ -23,32 +27,56 @@ export function placedReplayViewport(container:HTMLElement,scene:PlacedReplaySce
   const light=new THREE.DirectionalLight(0xffffff,2.2);light.position.set(1,-2,3);camera.add(light);
   world.add(camera,new THREE.HemisphereLight(0xffffff,0x8a94a6,1.5));
 
-  const bounds=new THREE.Box3(),focusBounds=new THREE.Box3();
   const disposables:{dispose():void}[]=[];
   const surfaces:THREE.MeshStandardMaterial[]=[];
+  const groups:{group:THREE.Group;focus:boolean}[]=[];
   for(const side of scene.sides){
-    const indexed=new THREE.BufferGeometry();
-    indexed.setAttribute('position',new THREE.BufferAttribute(side.positions,3));
-    indexed.setIndex(new THREE.BufferAttribute(side.indices,1));
-    // Flat shading keeps hard CAD edges crisp; the welded mesh would smooth them.
-    const geometry=indexed.toNonIndexed();geometry.computeVertexNormals();indexed.dispose();
+    let geometry:THREE.BufferGeometry;
+    if(side.indices&&side.indices.length>0){
+      const indexed=new THREE.BufferGeometry();
+      indexed.setAttribute('position',new THREE.BufferAttribute(side.positions,3));
+      indexed.setIndex(new THREE.BufferAttribute(side.indices,1));
+      // Flat shading keeps hard CAD edges crisp; the welded mesh would smooth them.
+      geometry=indexed.toNonIndexed();indexed.dispose();
+    }else{
+      geometry=new THREE.BufferGeometry();
+      geometry.setAttribute('position',new THREE.BufferAttribute(side.positions,3));
+    }
+    geometry.computeVertexNormals();
     const material=new THREE.MeshStandardMaterial({color:side.color,roughness:.62,metalness:.04,side:THREE.DoubleSide,polygonOffset:true,polygonOffsetFactor:1,polygonOffsetUnits:1});
-    const edges=new THREE.EdgesGeometry(geometry,28);
-    const lines=new THREE.LineBasicMaterial({color:new THREE.Color(side.color).multiplyScalar(.45),transparent:true,opacity:.7});
     const group=new THREE.Group();
-    group.add(new THREE.Mesh(geometry,material),new THREE.LineSegments(edges,lines));
+    group.add(new THREE.Mesh(geometry,material));
+    const triangles=geometry.attributes.position.count/3;
+    if(triangles<=MAX_EDGE_TRIANGLES){
+      const edges=new THREE.EdgesGeometry(geometry,28);
+      const lines=new THREE.LineBasicMaterial({color:new THREE.Color(side.color).multiplyScalar(.45),transparent:true,opacity:.7});
+      group.add(new THREE.LineSegments(edges,lines));
+      disposables.push(edges,lines);
+    }
     group.quaternion.set(...side.pose.rotation);
     group.position.set(...side.pose.translation);
     world.add(group);group.updateMatrixWorld(true);
-    bounds.expandByObject(group);
-    if(side.focus)focusBounds.expandByObject(group);
-    surfaces.push(material);disposables.push(geometry,material,edges,lines);
+    groups.push({group,focus:!!side.focus});
+    surfaces.push(material);disposables.push(geometry,material);
   }
-  const sphere=bounds.isEmpty()?new THREE.Sphere(new THREE.Vector3(),1):bounds.getBoundingSphere(new THREE.Sphere());
-  const radius=Math.max(sphere.radius,0.001);
-  const focusSphere=focusBounds.isEmpty()?null:focusBounds.getBoundingSphere(new THREE.Sphere());
-  const focusTarget=focusSphere?.center;
-  const focusZoom=focusSphere?Math.min(20,Math.max(1,radius/(focusSphere.radius*2.2||radius))):1;
+  let sphere=new THREE.Sphere(new THREE.Vector3(),1);
+  let radius=1;
+  let focusTarget:THREE.Vector3|undefined;
+  let focusZoom=1;
+  function recomputeBounds(){
+    const bounds=new THREE.Box3(),focusBounds=new THREE.Box3();
+    for(const item of groups){
+      item.group.updateMatrixWorld(true);
+      bounds.expandByObject(item.group);
+      if(item.focus)focusBounds.expandByObject(item.group);
+    }
+    sphere=bounds.isEmpty()?new THREE.Sphere(new THREE.Vector3(),1):bounds.getBoundingSphere(new THREE.Sphere());
+    radius=Math.max(sphere.radius,0.001);
+    const focusSphere=focusBounds.isEmpty()?null:focusBounds.getBoundingSphere(new THREE.Sphere());
+    focusTarget=focusSphere?.center;
+    focusZoom=focusSphere?Math.min(20,Math.max(1,radius/(focusSphere.radius*2.2||radius))):1;
+  }
+  recomputeBounds();
 
   // The contact marker draws over the parts so it stays visible inside an overlap.
   const marked=!!scene.pointA;
@@ -108,6 +136,14 @@ export function placedReplayViewport(container:HTMLElement,scene:PlacedReplaySce
   const fit=()=>aim(sphere.center,1);
   /** Close on the contact, with enough around it to see both parts. */
   const focus=()=>!marked?aim(focusTarget??sphere.center,focusZoom):aim(contact,Math.min(5,Math.max(1.5,radius/Math.max(a.distanceTo(b)*3,radius*.12))));
+  function setPoses(poses:PlacedPose[]){
+    for(let i=0;i<groups.length&&i<poses.length;i++){
+      groups[i].group.quaternion.set(...poses[i].rotation);
+      groups[i].group.position.set(...poses[i].translation);
+    }
+    recomputeBounds();
+    schedule();
+  }
   function setXray(on:boolean){
     for(const material of surfaces){material.transparent=on;material.opacity=on?.32:1;material.depthWrite=!on;material.needsUpdate=true;}
     schedule();
@@ -120,7 +156,7 @@ export function placedReplayViewport(container:HTMLElement,scene:PlacedReplaySce
     for(const item of disposables)item.dispose();
     renderer.dispose();renderer.forceContextLoss();renderer.domElement.remove();
   }
-  return {fit,focus,setXray,dispose};
+  return {fit,focus,setPoses,setXray,dispose};
 }
 
 /** Decode a base64 little-endian buffer from the replay reply. */

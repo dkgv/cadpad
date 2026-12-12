@@ -20,6 +20,7 @@ export type RequirementInfo={
   id:string;name:string;status?:RequirementStatus|null;approval:Approval;text:string;draft_hash:string;
   /** The hashes of the compiled draft used for approval. */
   draft_hashes?:Hashes|null;
+  draft_claims?:{id:string;span:Span;blocked:boolean}[];
   /** Some check of the draft can be shown in the viewer before it runs (false for bolted fits). */
   previewable?:boolean;
   print?:Print|null;rendered?:string|null;diagnostics:Diagnostic[];

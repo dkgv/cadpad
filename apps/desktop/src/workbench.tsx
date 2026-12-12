@@ -788,12 +788,17 @@ export function Workbench(){
     allSelections.push(ctx);
   }
   const faceCanvases:FacePickCanvas[]=[];
+  let facePickWaiting=false;
   for(const item of layout.documents){
-    if(item.pending||item.kind==='changes')continue;
+    if(item.kind==='changes')continue;
     if(item.workspace!==projectWorkspace&&item.modelEntry?.project!==projectWorkspace)continue;
+    // A tab that is still opening, or a visible canvas whose scene is not ready, cannot take a pick.
+    if(item.pending||item.opening||item.checkingSource||selections[item.workspace]?.canvasLoading)facePickWaiting=true;
+    if(item.pending)continue;
     const canvas=selections[item.workspace]?.faceCanvas;
     if(canvas&&!faceCanvases.some(other=>other.workspace===canvas.workspace))faceCanvases.push(canvas);
   }
+  if(faceCanvases.length)facePickWaiting=false;
 
   return <DockDragProvider onDrop={(payload,target)=>{if(['canvas','left','right'].includes(target.area))drop(target.area as Area,payload.active,payload.area,target.group,target.edge,target.before,payload);}}><div className={`docked-workbench ${/Mac/.test(navigator.platform)?'macos':''}`}>
     <Slot host={header} className="workbench-header-slot"/>
@@ -826,7 +831,7 @@ export function Workbench(){
         modelViews:knownModelViews,ensureModelView,
         openTiming:openTimings.current.get(doc.id),
         active:doc.id===layout.focus,chrome:doc.id===chromeId.current,visible:visible.has(doc.id),
-        projectWorkspace,focusWorkspace,focusModelEntry:focusDoc?.modelEntry,openingModel:focusDoc?.opening||focusDoc?.checkingSource?focusDoc.modelEntry:undefined,focusSelection:selections[focusWorkspace],allSelections,faceCanvases,referenceOffset,onReferenceOffset:setReferenceOffset,
+        projectWorkspace,focusWorkspace,focusModelEntry:focusDoc?.modelEntry,openingModel:focusDoc?.opening||focusDoc?.checkingSource?focusDoc.modelEntry:undefined,focusSelection:selections[focusWorkspace],allSelections,faceCanvases,facePickWaiting,referenceOffset,onReferenceOffset:setReferenceOffset,
         onSelection:context=>setSelections(current=>({...current,[context.workspace]:context})),initialProject:projects.current.get(doc.workspace),
         changes:host('$changes'),openChanges,closeChanges,
         header,rail,notices,status,tools:toolHosts,visibleTools,showTool,onOpen:openProject,onOpenWorkspace:workspace=>void openWorkspace(workspace),

@@ -8,7 +8,7 @@ import {MentionList,clampIndex,filterMentions,matchesMention,mentionPopupPositio
 import {PART_FORMAT_ORDER,parsePartFile,partFileKey} from './part-files';
 
 import {modelThumbnail} from './model-thumbnail';
-import {chipThumbnailPath,useChipPreview} from './chip-preview';
+import {chipFilePath,chipThumbnailPath,useChipPreview} from './chip-preview';
 
 type Props={
   workspace?:string;
@@ -32,7 +32,7 @@ type Props={
   pickedFaces?:Record<string,{part:string;model?:RequirementModel['model']}>;
 };
 /** A face picked on the canvas: `letter` as in the Assistant's references, `part` the part it lies on. */
-export type FaceChipTarget={letter:string;part:string;geometry?:PickGeometry;faceId?:string;model?:RequirementModel['model'];
+export type FaceChipTarget={letter:string;part:string;geometry?:PickGeometry;faceId?:string;pickedFingerprint?:string;model?:RequirementModel['model'];
   /** Chip text, kept in the token; the part when absent. */
   label?:string};
 export type ComposerHandle={
@@ -43,7 +43,7 @@ export type ComposerHandle={
 };
 type Mention={node:Text;start:number;end:number;query:string};
 export type RequirementPart={model:RequirementModel['model'];modelLabel:string;name:string;detail?:string};
-export type PickItem={kind:'model';item:RequirementModel}|{kind:'part';item:RequirementPart};
+export type PickItem={kind:'model';item:RequirementModel;thumbnail?:RequirementModel['model']}|{kind:'part';item:RequirementPart};
 type ModelRow={model:RequirementModel;label?:string;detail?:string;members?:RequirementModel['model'][]};
 const exactRank=(path:string)=>{const parsed=parsePartFile(path);return parsed?.extension==='stl'?1:0;};
 
@@ -101,10 +101,11 @@ export function requirementChoices(models:RequirementModel[],parts:RequirementPa
     ...groupModelRows(models).map(row=>{
       const label=row.label??row.model.label,detail=row.detail??row.model.detail;
       const members=row.members??[row.model.model];
+      const thumbnail=members.find(member=>parsePartFile(member.entry)?.extension==='stl');
       const search=[label,detail,...members.map(member=>member.entry)].join(' ');
       return {
         choice:{key:`${keyOf(row.model.model.entry,row.model.model.builder)}:model`,label,detail,search,rank:Math.min(...members.map(openRank))},
-        item:{kind:'model' as const,item:row.model},
+        item:{kind:'model' as const,item:row.model,...(thumbnail?{thumbnail}:{})},
       };
     }),
     ...parts.map(item=>({
@@ -123,6 +124,7 @@ function makeFaceChip(face:FaceChipTarget){
   const label=face.label??face.part;
   chip.dataset.face=face.letter;chip.dataset.label=label;
   if(face.faceId)chip.dataset.faceId=face.faceId;
+  if(face.pickedFingerprint)chip.dataset.pickedFingerprint=face.pickedFingerprint;
   if(face.geometry&&face.geometry!=='face')chip.dataset.geometry=face.geometry;
   if(face.model){
     chip.dataset.entry=face.model.entry;chip.dataset.builder=face.model.builder;chip.dataset.part=face.part;chip.dataset.state='ok';
@@ -173,13 +175,13 @@ function textNodes(text:string):Node[]{
   return nodes;
 }
 /** A face picked this session uses its pick; saved text carries its part in the token, or (older text) only its label. */
-function faceChipFor(seg:{letter:string;label:string;geometry?:PickGeometry;faceId?:string;target?:{entry:string;builder:string;part?:string}},models:RequirementModel[],pickedFaces:NonNullable<Props['pickedFaces']>):FaceChipTarget{
+function faceChipFor(seg:{letter:string;label:string;geometry?:PickGeometry;faceId?:string;pickedFingerprint?:string;target?:{entry:string;builder:string;part?:string}},models:RequirementModel[],pickedFaces:NonNullable<Props['pickedFaces']>):FaceChipTarget{
   const geometry=seg.geometry??'face';
   const picked=pickedFaces[seg.letter];
-  if(picked)return {letter:seg.letter,label:seg.label,geometry,part:picked.part,model:picked.model,...(seg.faceId?{faceId:seg.faceId}:{})};
-  if(seg.target)return {letter:seg.letter,label:seg.label,geometry,part:seg.target.part??seg.label,model:{entry:seg.target.entry,builder:seg.target.builder},...(seg.faceId?{faceId:seg.faceId}:{})};
+  if(picked)return {letter:seg.letter,label:seg.label,geometry,part:picked.part,model:picked.model,...(seg.faceId?{faceId:seg.faceId,pickedFingerprint:seg.pickedFingerprint}:{})};
+  if(seg.target)return {letter:seg.letter,label:seg.label,geometry,part:seg.target.part??seg.label,model:{entry:seg.target.entry,builder:seg.target.builder},...(seg.faceId?{faceId:seg.faceId,pickedFingerprint:seg.pickedFingerprint}:{})};
   const found=faceTargetOf(seg.label,models.map(item=>item.model));
-  return {letter:seg.letter,label:seg.label,geometry,part:found?.part??seg.label,model:found?.model,...(seg.faceId?{faceId:seg.faceId}:{})};
+  return {letter:seg.letter,label:seg.label,geometry,part:found?.part??seg.label,model:found?.model,...(seg.faceId?{faceId:seg.faceId,pickedFingerprint:seg.pickedFingerprint}:{})};
 }
 const nodesFor=(text:string,models:RequirementModel[],pickedFaces:NonNullable<Props['pickedFaces']>={})=>parseTokens(text).flatMap(seg=>seg.kind==='text'?textNodes(seg.text):seg.kind==='face'?[makeFaceChip(faceChipFor(seg,models,pickedFaces))]:[makeChip(seg,models)]);
 
@@ -190,7 +192,7 @@ function serialize(root:Node):string{
     else if(isChip(child)&&child.dataset.face){
       const {entry,builder,part}=child.dataset;
       const geometry=child.dataset.geometry==='edge'||child.dataset.geometry==='object'?child.dataset.geometry:undefined;
-      out+=faceToken({label:child.dataset.label??'',letter:child.dataset.face,geometry,faceId:child.dataset.faceId,target:entry&&builder?{entry,builder,part}:undefined});
+      out+=faceToken({label:child.dataset.label??'',letter:child.dataset.face,geometry,faceId:child.dataset.faceId,pickedFingerprint:child.dataset.pickedFingerprint,target:entry&&builder?{entry,builder,part}:undefined});
     }
     else if(isChip(child))out+=tokenFor({label:child.dataset.label??'',entry:child.dataset.entry??'',builder:child.dataset.builder??'',part:child.dataset.part});
     else if(child.nodeName==='BR'){if(!isPad(child))out+='\n';}
@@ -205,7 +207,7 @@ function serialize(root:Node):string{
 
 export function partThumbnail(source:{item:PickItem},workspace?:string){
   const target=source.item;
-  const {entry,builder}=target.item.model;
+  const {entry,builder}=target.kind==='model'&&target.thumbnail?target.thumbnail:target.item.model;
   return modelThumbnail(entry,builder,workspace,target.kind==='part'?target.item.name:undefined);
 }
 
@@ -223,13 +225,26 @@ export function RequirementComposer({workspace,id,value,onChange,models,parts=[]
   const [empty,setEmpty]=useState(!value);
   const [position,setPosition]=useState<React.CSSProperties>({});
 
+  const stlByKey=useMemo(()=>{
+    const map=new Map<string,RequirementModel['model']>();
+    for(const item of models){
+      if(item.model.builder!=='$file')continue;
+      const parsed=parsePartFile(item.model.entry),key=partFileKey(item.model.entry);
+      if(parsed?.extension==='stl'&&key&&!map.has(key))map.set(key,item.model);
+    }
+    return map;
+  },[models]);
+
   const preview=useChipPreview(workspace);
   /** Model, part and face chips preview their model or part, like the `@` picker rows. */
   function hoverChip(event:React.MouseEvent){
     const target=(event.target as HTMLElement|null)?.closest?.('.req-chip');
     if(!isChip(target)||target.dataset.state!=='ok'){preview.hide();return;}
     const {entry,builder,part}=target.dataset;
-    if(entry&&builder)preview.show(target,chipThumbnailPath({entry,builder,part}));
+    if(!entry||!builder)return;
+    const key=builder==='$file'?partFileKey(entry):null;
+    const fast=key?stlByKey.get(key):undefined;
+    preview.show(target,chipThumbnailPath(fast?{...fast,part}:{entry,builder,part}),chipFilePath(target));
   }
 
   const query=mention?.query??'';
@@ -263,14 +278,20 @@ export function RequirementComposer({workspace,id,value,onChange,models,parts=[]
     // break. That node is lastChild, so the spare <br> was never added and the first
     // Shift+Enter drew no new line.
     const selection=window.getSelection();
-    let caretInRemoved=false;
+    let caretOnTrailingBreak=false;
     while(root.lastChild?.nodeType===Node.TEXT_NODE&&!(root.lastChild.textContent??'')){
-      if(selection?.anchorNode===root.lastChild)caretInRemoved=true;
+      if(selection?.anchorNode===root.lastChild)caretOnTrailingBreak=true;
       root.lastChild.remove();
+    }
+    // insertAt places the caret with setStartAfter(br), so anchorNode is the parent at
+    // offset past the break — not the empty text node. Detect that too; WebKit keeps the
+    // caret painted on the previous line until selection is re-applied before the pad.
+    if(!caretOnTrailingBreak&&selection?.isCollapsed&&root.lastChild?.nodeName==='BR'&&selection.anchorNode===root&&selection.anchorOffset>=root.childNodes.length){
+      caretOnTrailingBreak=true;
     }
     if(root.lastChild?.nodeName==='BR'){
       const pad=document.createElement('br');pad.dataset.pad='1';root.append(pad);
-      if(caretInRemoved&&selection){
+      if(caretOnTrailingBreak&&selection){
         const range=document.createRange();range.setStartBefore(pad);range.collapse(true);
         selection.removeAllRanges();selection.addRange(range);
       }
@@ -291,7 +312,16 @@ export function RequirementComposer({workspace,id,value,onChange,models,parts=[]
     const next=serialize(root);
     if(next!==lastValue.current){lastValue.current=next;onChange(next);}
   },[models]);
-  useEffect(()=>{if(autoFocus)editor.current?.focus();},[]);
+  useEffect(()=>{
+    const root=editor.current;
+    if(!autoFocus||!root)return;
+    root.focus();
+    const range=document.createRange();
+    range.selectNodeContents(root);
+    range.collapse(false);
+    const selection=window.getSelection();
+    selection?.removeAllRanges();selection?.addRange(range);
+  },[]);
 
   function place(){
     const root=editor.current;if(!root)return;
@@ -355,6 +385,14 @@ export function RequirementComposer({workspace,id,value,onChange,models,parts=[]
   if(handle)handle.current={
     insertFaces(faces,range){
       const root=editor.current;if(!root||!faces.length)return;
+      const chips=Array.from(root.querySelectorAll<HTMLElement>('.req-face-chip'));
+      const added=faces.filter(face=>{
+        const previous=chips.find(chip=>chip.dataset.face===face.letter);
+        if(!previous)return true;
+        previous.replaceWith(makeFaceChip(face));
+        return false;
+      });
+      if(!added.length){emit();return;}
       let at=range&&root.contains(range.commonAncestorContainer)?range.cloneRange():null;
       if(!at){
         at=document.createRange();at.selectNodeContents(root);
@@ -362,12 +400,14 @@ export function RequirementComposer({workspace,id,value,onChange,models,parts=[]
         at.collapse(false);
       }
       // A chip never runs into the word before it; the space after gives the caret somewhere to rest.
-      const text=at.startContainer.nodeType===Node.TEXT_NODE?at.startContainer.textContent??'':'';
-      const before=text.slice(0,at.startOffset),after=text.slice(at.startOffset);
+      const {startContainer:container,startOffset:offset}=at;
+      const text=container.nodeType===Node.TEXT_NODE?container.textContent:null;
+      const before=text===null?container.childNodes[offset-1]?.textContent??'':text.slice(0,offset);
+      const after=text===null?container.childNodes[offset]?.textContent??'':text.slice(offset);
       const nodes:Node[]=before&&!/\s$/.test(before)?[document.createTextNode(' ')]:[];
-      faces.forEach((face,index)=>{
+      added.forEach((face,index)=>{
         nodes.push(makeFaceChip(face));
-        if(index<faces.length-1||!/^\s/.test(after))nodes.push(document.createTextNode(' '));
+        if(index<added.length-1||!/^\s/.test(after))nodes.push(document.createTextNode(' '));
       });
       insertAt(at,nodes);
       emit();
@@ -434,8 +474,21 @@ export function RequirementComposer({workspace,id,value,onChange,models,parts=[]
       event.preventDefault();
       if(!event.shiftKey){onSubmit?.();return;}
       const selection=window.getSelection();
-      if(selection?.rangeCount)insertAt(selection.getRangeAt(0),[document.createElement('br')]);
-      emit();return;
+      if(selection?.rangeCount){
+        const br=document.createElement('br');
+        insertAt(selection.getRangeAt(0),[br]);
+        emit();
+        // Re-apply after padTrailing: WebKit can leave the caret on the previous line even
+        // when the DOM selection already sits after the break / before the spare pad.
+        if(br.isConnected){
+          const after=document.createRange();
+          if(br.nextSibling&&isPad(br.nextSibling))after.setStartBefore(br.nextSibling);
+          else after.setStartAfter(br);
+          after.collapse(true);
+          selection.removeAllRanges();selection.addRange(after);
+        }
+      }else emit();
+      return;
     }
     if((event.key==='Backspace'||event.key==='Delete')&&!event.metaKey&&!event.altKey&&!event.ctrlKey){
       const chip=adjacentChip(event.key==='Delete');

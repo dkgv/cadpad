@@ -5,13 +5,13 @@ import {Icon} from './ui';
 import {ConfirmDialog} from './confirm-dialog';
 import {indexedModels,loadSourceIndex,modelCaption,useSourceCatalogEpoch} from './source-catalog';
 import {RequirementComposer,type ComposerHandle,type RequirementPart} from './requirement-composer';
-import {faceLabel,faceLetters,geometryOf,mentionedModels,relabelFaces,withFaceIds} from './requirement-tokens';
+import {faceLabel,faceLetters,geometryOf,mentionedModels,parseTokens,relabelFaces,withFaceIds} from './requirement-tokens';
 import {encodeReferenceImage,type AttachedImage} from './reference-image';
 import './requirements.css';
 import {useRequirementCatalog} from './requirement-catalog';
-import {ChipText,RequirementCard,RunButton,type CardActions} from './requirement-cards';
+import {ChipText,RequirementCard,RunButton,StatusIcon,type CardActions} from './requirement-cards';
 import {RequirementReplayPanel,type DraftPreviewReply,type RequirementReplay} from './requirement-replay';
-import {pairText,readResult,reviewHashes,statusRank,statusOf,type RequirementInfo} from './requirement-review';
+import {pairText,readResult,sliceScalars,reviewHashes,statusRank,statusOf,type RequirementInfo} from './requirement-review';
 import {MAX_REFERENCES,type FacePickCanvas,type RequirementFace} from './session-host';
 import {referenceLetter,sameEntity,type SelectionMode} from '@cadpad/viewer';
 import {ChipPreviewWorkspace} from './chip-preview';
@@ -59,25 +59,27 @@ function placePickMenu(anchor:HTMLElement){
   return {top,left,width,maxHeight};
 }
 /**
- * Placeholder card where the requirement will appear once the assistant saves
- * it. Same frame as a real card: the sentence the user wrote leads, a badge
- * flags when it needs a reply, and a progress line shows work is underway.
+ * Placeholder row where the requirement will appear once the assistant saves
+ * it. The sentence is the row. One short status shares the line with the
+ * reply actions, the same way an approved requirement keeps its tools beside its summary.
  */
 function PendingRequirement({text,agentBusy,editing,onOpenAssistant,onDiscard}:{text:string;agentBusy:boolean;editing?:boolean;onOpenAssistant?:()=>void;onDiscard?:()=>void}){
   const status=agentBusy?(editing?'Updating checks…':'Preparing checks…'):'Waiting for your reply';
-  return <article className={`rq-card rq-pending${agentBusy?' is-busy':' is-waiting'}`} aria-busy={agentBusy} aria-label={`Pending requirement: ${status}`}>
-    <div className="rq-head">
-      <p className="rq-pending-text"><ChipText raw={text}/></p>
-      {!agentBusy&&<div className="rq-head-end"><span className="rq-badge warn">Needs reply</span></div>}
+  return <article className={`rq-card rq-pending rq-test is-${agentBusy?'running':'queued'}`} aria-busy={agentBusy} aria-label={`Pending requirement: ${status}`}>
+    <div className="rq-test-row">
+      <div className="rq-pending-main">
+        <StatusIcon state={agentBusy?'running':'queued'} label={status}/>
+        <p className="rq-pending-text"><ChipText raw={text}/></p>
+      </div>
+    </div>
+    <div className="rq-pending-foot" role="status">
+      <span className="rq-test-sub">{agentBusy?<span className="thinking-label">{status}</span>:<span className="rq-pending-wait">{status}</span>}</span>
+      {!agentBusy&&(onOpenAssistant||onDiscard)&&<div className="rq-pending-actions">
+        {onOpenAssistant&&<button type="button" className="rq-mini" onClick={onOpenAssistant} title="Open Assistant to reply">Reply</button>}
+        {onDiscard&&<button type="button" className="rq-mini" onClick={onDiscard} title="Show the requirement as it was">Keep original</button>}
+      </div>}
     </div>
     {agentBusy&&<div className="rq-pending-bar" aria-hidden="true"><span/></div>}
-    <div className="rq-pending-status" role="status">
-      <span>{agentBusy
-        ?<><span className="thinking-label">{status}</span> You’ll review them before anything runs.</>
-        :<><span className="rq-pending-wait">{status}</span> The assistant has a question.</>}</span>
-      {!agentBusy&&onOpenAssistant&&<button type="button" className="rq-mini rq-pending-open" onClick={onOpenAssistant} title="Open Assistant to reply">Reply</button>}
-      {!agentBusy&&onDiscard&&<button type="button" className="rq-mini" onClick={onDiscard} title="Show the requirement as it was">Keep original</button>}
-    </div>
   </article>;
 }
 /** What changes when the assistant saves a new draft of a requirement. */
@@ -113,7 +115,7 @@ export function useProjectModels(workspace?:string,revision?:string):Requirement
  * Lives in the shared sidebar, independent of the focused tab: models without a tab are
  * prepared in the background to run, and replay opens a separate temporary view.
  */
-export function Requirements({project,projectRunnable,models,focusedModel,faceCanvas,faceCanvases=faceCanvas?[faceCanvas]:[],modelViews,onCreate,onEdit,onChanged,onAsk,onOpenAssistant,agentBusy=false,busyChats=[],catalog:sharedCatalog}:{
+export function Requirements({project,projectRunnable,models,focusedModel,faceCanvas,faceCanvases=faceCanvas?[faceCanvas]:[],facePickWaiting=false,modelViews,onCreate,onEdit,onChanged,onAsk,onOpenAssistant,agentBusy=false,busyChats=[],catalog:sharedCatalog}:{
   /** Workspace that owns the catalog (project root, or a standalone design). */
   project:string;
   /** The project workspace is itself a design that unassigned requirements can run on. */
@@ -123,6 +125,8 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
   faceCanvas?:FacePickCanvas;
   /** Every visible model canvas; one picking session spans them all, so faces of several models go in at once. */
   faceCanvases?:FacePickCanvas[];
+  /** No canvas can take a pick yet because a model is still loading. */
+  facePickWaiting?:boolean;
   modelViews:()=>{entry:string;builder:string;workspace:string}[];
   /** `model` is the single target for now (first mention, else the focused model); `mentioned` lists every model the text mentions. */
   /** Resolves with the chat the assistant drafts it in, so several can be drafted at once. */
@@ -147,6 +151,10 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
   const [pendingDelete,setPendingDelete]=useState<RequirementInfo|null>(null);
   const [requirementReplay,setRequirementReplay]=useState<RequirementReplay|null>(null);
   const [creating,setCreating]=useState(false),[intent,setIntent]=useState(''),[target,setTarget]=useState(''),[editing,setEditing]=useState<string|null>(null);
+  /** Face lookup and handing the text to the assistant, while the editor stays open. */
+  const [submitting,setSubmitting]=useState(false);
+  const [submitError,setSubmitError]=useState('');
+  const submittingRef=useRef(false);
   /** New requirements the assistant is drafting, each in its own chat. */
   const [pendings,setPendings]=useState<PendingDraft[]>([]);
   const pendingSeq=useRef(0);
@@ -167,6 +175,7 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
   const pickMenuNode=useRef<HTMLDivElement>(null);
   const [menuBox,setMenuBox]=useState<ReturnType<typeof placePickMenu>|null>(null);
   const pickKind=pickKindOf(pickMode);
+  const pickBlockedReason=facePickWaiting?'The model is still loading in the canvas. You can pick once it is visible.':`Open a model in the canvas to pick ${pickKind.noun==='face'?'a':'an'} ${pickKind.noun}.`;
   const pickCenter=useCanvasCenter(picking);
   const [faceError,setFaceError]=useState('');
   /** The live picking session: faces so far, free letters, the kind of click, and the canvases it runs on. */
@@ -175,7 +184,8 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
   /** The faces in the text when picking began, to tell which chips to add or take out when it ends. */
   const pickStart=useRef<RequirementFace[]|null>(null);
   const autoStartPick=useRef(false);
-  const resumeEditor=useRef<{editor:HTMLElement;range:Range|null}|null>(null);
+  const repickLetters=useRef<string[]>([]);
+  const resumeEditor=useRef<{editor:HTMLElement;caret:{node:Node;offset:number}|null}|null>(null);
 
   useLayoutEffect(()=>{
     if(picking)return;
@@ -184,9 +194,10 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
     let range:Range|null=null;
     if(resume?.editor.isConnected){
       resume.editor.focus();
-      const selection=window.getSelection();
-      if(resume.range&&selection&&resume.editor.contains(resume.range.commonAncestorContainer)){
-        selection.removeAllRanges();selection.addRange(resume.range);range=resume.range;
+      if(resume.caret&&resume.editor.contains(resume.caret.node)){
+        const {node,offset}=resume.caret;
+        const length=node.nodeType===Node.TEXT_NODE?(node.textContent??'').length:node.childNodes.length;
+        range=document.createRange();range.setStart(node,Math.min(offset,length));range.collapse(true);
       }
     }
     if(!before)return;
@@ -194,6 +205,7 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
     const added=faces.filter(face=>!before.includes(face)),removed=before.filter(face=>!faces.includes(face));
     composer.current?.insertFaces(added.map(face=>({letter:face.letter,part:face.part,geometry:geometryOf(face.entity_id),label:faceLabel(face.model,face.part),model:face.model})),range);
     composer.current?.removeFaces(removed.map(face=>face.letter));
+    repickLetters.current=[];
   },[picking]);
 
   function finishFacePicking(){
@@ -212,6 +224,8 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
       const stop=canvas.begin(session.selected,(entity,part,keepPicking)=>{
         if(facePick.current!==session)return session.selected;
         const nextLetter=()=>{
+          const replacing=repickLetters.current.find(letter=>!session.selected.some(face=>face.letter===letter));
+          if(replacing)return replacing;
           for(let index=0;;index++){
             const letter=referenceLetter(index);
             if(!session.foreign.includes(letter)&&!session.selected.some(face=>face.letter===letter))return letter;
@@ -230,17 +244,18 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
   }
   function startFacePicking(){
     if(!faceCanvases.length)return;
+    const editor=document.getElementById('test-intent'),selection=window.getSelection();
+    const node=selection?.focusNode;
+    if(editor){
+      const caret=document.activeElement===editor&&selection&&node&&editor.contains(node)?{node,offset:selection.focusOffset}:null;
+      resumeEditor.current={editor,caret};
+    }
     setPickMenu(false);
     const start=liveFaces;
     // Letters already in the text that no picked face owns (an earlier draft's) stay taken.
     const foreign=faceLetters(intent).filter(letter=>!start.some(face=>face.letter===letter));
     facePick.current={selected:start,foreign,mode:pickMode,canvases:new Map()};
     if(!syncFaceCanvases()){facePick.current=null;setFaceError('The canvas is still loading. Try again when the model is visible.');return;}
-    const editor=document.getElementById('test-intent'),selection=window.getSelection();
-    if(editor){
-      const range=selection?.rangeCount?selection.getRangeAt(0):null;
-      resumeEditor.current={editor,range:range&&editor.contains(range.commonAncestorContainer)?range.cloneRange():null};
-    }
     pickStart.current=start;
     setFaces(start);setFaceError('');setPicking(true);
   }
@@ -262,6 +277,7 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
     finishFacePicking();
     resumeEditor.current=null;
     pickStart.current=null;
+    repickLetters.current=[];
     setFaces([]);setFaceError('');
     imageRequest.current++;
     setImage(null);
@@ -269,6 +285,8 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
     setEncodingImage(false);
     setImageDropDepth(0);
     setCreating(false);
+    setSubmitting(false);
+    setSubmitError('');
   }
 
   async function imageDrag(event:React.DragEvent,phase:'enter'|'over'|'leave'|'drop'){
@@ -367,7 +385,14 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
     ask:async(prompt,info)=>{if(!onAsk)throw new Error('The assistant is not available here.');await onAsk(prompt,mentionedRefs(info.text));},
     openAssistant:onOpenAssistant,
     editWording:info=>composeRequirement(info),
-    pickFaceAgain:info=>{autoStartPick.current=true;composeRequirement(info);},
+    pickFaceAgain:info=>{
+      repickLetters.current=info.diagnostics.flatMap(item=>{
+        if(item.code!=='E_FACE_UNIDENTIFIED'||!item.span)return [];
+        return parseTokens(sliceScalars(info.text,...item.span)).flatMap(token=>token.kind==='face'?[token.letter]:[]);
+      });
+      autoStartPick.current=true;
+      composeRequirement(info);
+    },
     replay:async(info,primitiveId,worst,passed)=>{
       const token=++replayRequest.current,sourceProject=latest.current.project;
       const replay=await invoke<RequirementReplay>('requirement_replay',{
@@ -409,46 +434,58 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
     const fallback=preferredChoice();
     setEditing(null);setIntent('');setTarget(fallback?.key??'');setCreating(true);
   }
-  const canSubmit=!encodingImage&&!!intent.trim()&&!(editing&&agentBusy)&&intent.length<=4096&&!!pickTarget(intent);
+  const canSubmit=!submitting&&!encodingImage&&!!intent.trim()&&!(editing&&agentBusy)&&intent.length<=4096&&!!pickTarget(intent);
   async function submit(event:React.FormEvent){
     event.preventDefault();
-    if(canSubmit)await prepare(intent.trim(),image?.data);
+    if(!canSubmit||submittingRef.current)return;
+    submittingRef.current=true;
+    setPickMenu(false);
+    setSubmitting(true);
+    setSubmitError('');
+    try{await prepare(intent.trim(),image?.data);}
+    finally{submittingRef.current=false;setSubmitting(false);}
   }
   async function prepare(typed:string,image?:string){
     const pick=pickTarget(typed);
     if(!typed||(editing&&agentBusy)||!pick)return;
     const {choice,mentioned}=pick;
     // The faces go in the order their chips appear, lettered A, B… again, as the chat letters its references.
-    const order=faceLetters(typed).flatMap(letter=>faces.filter(face=>face.letter===letter));
-    const sent=order.map((face,index)=>({...face,letter:referenceLetter(index)}));
-    let text=relabelFaces(typed,new Map(order.map((face,index)=>[face.letter,sent[index].letter])));
+    const letters=faceLetters(typed);
+    const renamed=new Map(letters.map((letter,index)=>[letter,referenceLetter(index)]));
+    const sent=letters.flatMap(letter=>faces.filter(face=>face.letter===letter)
+      .map(face=>({...face,letter:renamed.get(letter)!})));
+    let text=relabelFaces(typed,renamed);
     // The engine names each face now, so the compiler never depends on the assistant for it.
     // A face it can't name would be dropped from the check, so the request stops here and says why.
     const resolved=new Map<string,string>();
+    const fingerprints=new Map<string,string>();
     const failed:string[]=[];
     await Promise.all(sent.map(async face=>{
       // Only a face has an engine face id. An edge or a whole object stays the entity that was picked.
       if(!face.entity_id.startsWith('face:'))return;
       try{
-        const found=await invoke<{face:{face:string}}>('find_model_face',{workspace:face.workspace_id,entity:{revision:face.revision,instance_id:face.instance_id,entity_id:face.entity_id},model:face.model?{entry:face.model.entry,builder:face.model.builder}:null});
-        if(found?.face?.face)resolved.set(face.letter,found.face.face);
-        else failed.push(`${face.letter}: no matching face`);
+        const found=await invoke<{face:{face:string};fit:string;alternatives?:unknown[];picked_fingerprint?:string}>('find_model_face',{workspace:face.workspace_id,entity:{revision:face.revision,instance_id:face.instance_id,entity_id:face.entity_id},model:face.model?{entry:face.model.entry,builder:face.model.builder}:null});
+        if(found.fit==='exact'&&found.face?.face&&!found.alternatives?.length){
+          resolved.set(face.letter,found.face.face);
+          if(found.picked_fingerprint)fingerprints.set(face.letter,found.picked_fingerprint);
+        }else failed.push(`${face.letter}: ${found.alternatives?.length?'more than one fitted face matches':'no exact fitted face'}`);
       }catch(value){failed.push(`${face.letter}: ${errorText(value)}`);}
     }));
     if(failed.length){
-      const original=new Map(order.map((face,index)=>[sent[index].letter,face.letter]));
-      setError(`Cadpad couldn’t identify the picked face${failed.length>1?'s':''}, so the requirement wasn’t sent. ${failed.sort().map(line=>{const [letter,...rest]=line.split(': ');return `${original.get(letter)??letter}: ${rest.join(': ')}`;}).join(' · ')}`);
+      const original=new Map([...renamed].map(([before,after])=>[after,before]));
+      setSubmitError(`Cadpad couldn’t identify the picked face${failed.length>1?'s':''}, so the requirement wasn’t sent. ${failed.sort().map(line=>{const [letter,...rest]=line.split(': ');return `${original.get(letter)??letter}: ${rest.join(': ')}`;}).join(' · ')}`);
       return;
     }
-    if(resolved.size)text=withFaceIds(text,resolved);
-    closeSetup();setError('');
+    if(resolved.size)text=withFaceIds(text,resolved,fingerprints);
+    setError('');
     const id=++pendingSeq.current;
     const edited=editing?reqs.find(item=>item.id===editing):undefined;
     setPendings(list=>[...list.filter(item=>!editing||item.editOf!==editing),{id,text,...(edited?{editOf:edited.id,baseline:draftSignature(edited)}:{})}]);
     try{
       const chatId=edited?await onEdit?.(edited.id,text,choice.model,mentioned,sent):await onCreate(text,choice.model,mentioned,image,sent);
       setPendings(list=>list.map(item=>item.id===id?{...item,chatId:typeof chatId==='string'?chatId:'',started:true}:item));
-    }catch(value){setPendings(list=>list.filter(item=>item.id!==id));setError(errorText(value));}
+      closeSetup();
+    }catch(value){setPendings(list=>list.filter(item=>item.id!==id));setSubmitError(errorText(value));}
   }
   /** Today's single-model flow: the first mentioned model that is still in the project, else the focused one. */
   function pickTarget(text:string){
@@ -491,13 +528,14 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
     if(!creating)return;
     const onKey=(event:KeyboardEvent)=>{
       if(event.key!=='Escape'||event.defaultPrevented)return;
+      if(submitting){event.preventDefault();return;}
       if(pickMenu){event.preventDefault();setPickMenu(false);return;}
       if(picking){event.preventDefault();finishFacePicking();}
       else closeSetup();
     };
     window.addEventListener('keydown',onKey,picking);
     return()=>window.removeEventListener('keydown',onKey,picking);
-  },[creating,picking,pickMenu]);
+  },[creating,picking,pickMenu,submitting]);
   useLayoutEffect(()=>{
     if(!pickMenu){setMenuBox(null);return;}
     const place=()=>{const anchor=pickKindButton.current;if(anchor)setMenuBox(placePickMenu(anchor));};
@@ -567,14 +605,14 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
       {!!faces.length&&<span className="rq-face-count" role="status">{faces.length===MAX_REFERENCES?`Limit of ${MAX_REFERENCES} ${pickKind.plural} reached`:`${faces.length} selected`}</span>}
       <button type="button" className="primary-button" autoFocus onClick={finishFacePicking}>Done</button>
     </div>}
-    <div className="rq-setup-backdrop" hidden={picking} onMouseDown={event=>{if(event.target===event.currentTarget)closeSetup();}}>
-    <section className="rq-setup" role="dialog" aria-modal="true" aria-labelledby="rq-setup-title">
+    <div className="rq-setup-backdrop" hidden={picking} onMouseDown={event=>{if(submitting||event.target!==event.currentTarget)return;closeSetup();}}>
+    <section className="rq-setup" role="dialog" aria-modal="true" aria-busy={submitting||undefined} aria-labelledby="rq-setup-title">
       <header className="rq-setup-head">
         <h2 id="rq-setup-title">{editing?'Edit requirement':'New requirement'}</h2>
-        <button type="button" className="icon-button" aria-label="Close requirement setup" onClick={()=>closeSetup()}><Icon name="close" size={15}/></button>
+        <button type="button" className="icon-button" aria-label="Close requirement setup" disabled={submitting} onClick={()=>closeSetup()}><Icon name="close" size={15}/></button>
       </header>
       <div className="rq-setup-body">
-        <form className="test-composer rq-text-composer" onSubmit={event=>void submit(event)}
+        <form className={`test-composer rq-text-composer${submitting?' is-submitting':''}`} aria-busy={submitting||undefined} onSubmit={event=>void submit(event)}
           onDragEnter={event=>void imageDrag(event,'enter')} onDragOver={event=>void imageDrag(event,'over')}
           onDragLeave={event=>void imageDrag(event,'leave')} onDrop={event=>void imageDrag(event,'drop')}>
           {image&&<div className="composer-image" aria-label="Attached reference image"><img src={image.preview} alt=""/><span title={image.name}>{image.name}</span><button type="button" className="reference-remove" aria-label="Remove attached image" disabled={encodingImage} onClick={()=>setImage(null)}><Icon name="close" size={11}/></button></div>}
@@ -584,19 +622,21 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
           <RequirementComposer handle={composer} pickedFaces={Object.fromEntries(liveFaces.map(face=>[face.letter,{part:face.part,model:face.model}]))} workspace={project} id="test-intent" label="What should the model do?" value={intent} onChange={setIntent} models={models} parts={partSuggestions} openModels={modelViews().map(view=>({entry:view.entry,builder:view.builder}))} autoFocus onSubmit={()=>{if(canSubmit)void submit({preventDefault(){}} as React.FormEvent);}} placeholder="@ a model or part: it should move at least 50 mm."/>
           <div className="rq-face-attachments">
             <div className="rq-pick-pair" ref={pickKindRef}>
-              <button ref={pickKindButton} type="button" className="rq-pick-kind" aria-label="What to pick" aria-haspopup="menu" aria-expanded={pickMenu} aria-controls="rq-pick-kind-menu" disabled={!faceCanvases.length} title="Choose whether the next pick selects faces, edges, or objects"
+              <button ref={pickKindButton} type="button" className="rq-pick-kind" aria-label="What to pick" aria-haspopup="menu" aria-expanded={pickMenu} aria-controls="rq-pick-kind-menu" disabled={submitting||!faceCanvases.length} title={faceCanvases.length?'Choose whether the next pick selects faces, edges, or objects':pickBlockedReason} aria-describedby={faceCanvases.length?undefined:'rq-pick-blocked'}
                 onMouseDown={event=>event.preventDefault()} onClick={()=>setPickMenu(open=>!open)}>{pickKind.button}<Icon name="chevron" size={10}/></button>
               {pickMenu&&menuBox&&createPortal(<div ref={pickMenuNode} id="rq-pick-kind-menu" className="rq-pick-menu" role="menu" aria-label="What to pick" style={{top:menuBox.top,left:menuBox.left,width:menuBox.width,maxHeight:menuBox.maxHeight}}>
                 {PICK_KINDS.map(kind=><button type="button" key={kind.mode} role="menuitemradio" aria-checked={kind.mode===pickMode} onMouseDown={event=>event.preventDefault()} onClick={()=>{setPickMode(kind.mode);setPickMenu(false);}}>{kind.menu}</button>)}
               </div>,document.body)}
-              <button type="button" className="rq-pick-faces" disabled={!faceCanvases.length} title={faceCanvases.length?`Pick ${pickKind.plural} on the canvas`:`Open a model in the canvas to pick ${pickKind.noun==='face'?'a':'an'} ${pickKind.noun}`}
+              <button type="button" className="rq-pick-faces" disabled={submitting||!faceCanvases.length} title={faceCanvases.length?`Pick ${pickKind.plural} on the canvas`:pickBlockedReason} aria-describedby={faceCanvases.length?undefined:'rq-pick-blocked'}
                 onMouseDown={event=>event.preventDefault()} onClick={startFacePicking}><Icon name="scope" size={15}/>Pick</button>
             </div>
           </div>
+          {!faceCanvases.length&&<p id="rq-pick-blocked" role="status" className="rq-hint">{pickBlockedReason}</p>}
           {faceError&&<p role="status" className="rq-hint">{faceError}</p>}
+          {submitError&&<p role="alert" className="error">{submitError}</p>}
           <div className="test-composer-actions">
-            <button className="primary-button" type="submit" disabled={!canSubmit}>{editing?'Update checks':'Prepare requirement'}</button>
-            <button type="button" onClick={()=>closeSetup()}>Cancel</button>
+            <button className="primary-button" type="submit" disabled={!canSubmit} aria-busy={submitting||undefined}>{submitting?<><span className="cloud-spinner" aria-hidden="true"/>{editing?'Updating checks…':'Preparing checks…'}</>:editing?'Update checks':'Prepare requirement'}</button>
+            <button type="button" disabled={submitting} onClick={()=>closeSetup()}>Cancel</button>
           </div>
         </form>
       </div>

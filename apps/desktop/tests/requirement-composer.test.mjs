@@ -67,6 +67,10 @@ test('a face token carries the engine face id, escaped, and older tokens still r
   const [face]=parseTokens(token);
   assert.deepEqual({letter:face.letter,faceId:face.faceId,target:face.target},{letter:'A',faceId:'plane_3',target});
   assert.equal(serializeTokens(parseTokens(token)),token);
+  const fingerprint='a'.repeat(64);
+  const pinned=withFaceIds(token,new Map([['A','plane_3']]),new Map([['A',fingerprint]]));
+  assert.equal(parseTokens(pinned)[0].pickedFingerprint,fingerprint);
+  assert.equal(serializeTokens(parseTokens(pinned)),pinned);
   const odd=faceToken({label:'x',letter:'B',faceId:'a@b=(c)%',target});
   assert.equal(odd,'@[x](face:B=a%40b%3D%28c%29%25@frame.py#slab/model)');
   assert.equal(parseTokens(odd)[0].faceId,'a@b=(c)%');
@@ -118,6 +122,22 @@ test('token helpers parse, serialize and list mentions',async()=>{
   assert.deepEqual(parseTokens('@[x](nohash)'),[{kind:'text',text:'@[x](nohash)'}]);
   assert.deepEqual(parseTokens(''),[]);
  }finally{await cleanup();}
+});
+
+test('composer: re-picking a face replaces its chip in the same clause',async()=>{
+ const {module:{RequirementComposer},cleanup}=await load('../src/requirement-composer.tsx');
+ const dom=new JSDOM('<div id="root"></div>',{url:'https://tauri.localhost'});
+ for(const key of ['window','document','navigator','HTMLElement','HTMLBRElement','Node','Event','KeyboardEvent','MouseEvent'])Object.defineProperty(globalThis,key,{value:dom.window[key],configurable:true});
+ globalThis.IS_REACT_ACT_ENVIRONMENT=true;
+ const {createRoot}=await import('react-dom/client');
+ const root=createRoot(document.getElementById('root'));
+ const handle={current:null},model={entry:'frame.py',builder:'slab'};
+ let value='The screw sits between @[left](face:A=plane_1@frame.py#slab/model) and the right wall.';
+ try{
+  await act(async()=>root.render(React.createElement(RequirementComposer,{value,handle,models:[],label:'Requirement',onChange:next=>{value=next;}})));
+  await act(async()=>handle.current.insertFaces([{letter:'A',part:'model',model,label:'new left'}]));
+  assert.equal(value,'The screw sits between @[new left](face:A@frame.py#slab/model) and the right wall.');
+ }finally{await act(async()=>root.unmount());dom.window.close();await cleanup();}
 });
 
 test('composer: picker, chips, keyboard, paste, stale chips',async()=>{
@@ -273,6 +293,11 @@ test('composer: Enter prepares while Shift+Enter adds a line',async()=>{
   await key('Enter',{shiftKey:true});
   assert.equal(submits,1);
   assert.equal(value,'Door must open\n');
+  const pad=editor().querySelector('br[data-pad]');
+  assert.ok(pad,'a spare break keeps the new line visible');
+  const selection=window.getSelection();
+  assert.equal(selection.anchorNode,editor());
+  assert.equal(selection.anchorOffset,[...editor().childNodes].indexOf(pad));
  }finally{
   console.error=error;
   await act(async()=>root.unmount());dom.window.close();await cleanup();
@@ -457,6 +482,56 @@ test('composer: STL and STEP models of one part share a suggestion row',async()=
  }finally{
   console.error=error;
   await act(async()=>root.unmount());dom.window.close();await cleanup();
+ }
+});
+
+test('composer: STL+STEP rows and chips render their preview from the faster STL file',async()=>{
+ const {module:{RequirementComposer},cleanup}=await load('../src/requirement-composer.tsx');
+ const dom=new JSDOM('<div id="root"></div>',{url:'https://tauri.localhost'});
+ for(const key of ['window','document','navigator','HTMLElement','HTMLBRElement','Node','Event','KeyboardEvent','MouseEvent'])Object.defineProperty(globalThis,key,{value:dom.window[key],configurable:true});
+ const nativeTimeout=globalThis.setTimeout;
+ globalThis.setTimeout=(fn,ms,...args)=>{const id=nativeTimeout(fn,ms,...args);if(ms>=1000)id.unref?.();return id;};
+ const requests=[];
+ let nextId=0;
+ dom.window.__TAURI_INTERNALS__={
+  transformCallback:()=>++nextId,
+  invoke:async(command,args)=>{
+   if(command==='connect_mesh_thumbnail')requests.push(args.path);
+  }
+ };
+ globalThis.IS_REACT_ACT_ENVIRONMENT=true;
+ const {createRoot}=await import('react-dom/client');
+ const root=createRoot(document.getElementById('root'));
+ const models=[
+  {model:{entry:'parts/bracket.stp',builder:'$file'},label:'bracket.stp',detail:'parts/bracket.stp'},
+  {model:{entry:'parts/bracket.stl',builder:'$file'},label:'bracket.stl',detail:'parts/bracket.stl'},
+ ];
+ let value='';
+ const view=()=>React.createElement(RequirementComposer,{workspace:'ws',value,onChange:next=>{value=next;},models,label:'What should the model do?',placeholder:'Describe it'});
+ const editor=()=>document.querySelector('[role=textbox]');
+ const caret=(node,offset)=>{const range=document.createRange();range.setStart(node,offset);range.collapse(true);const selection=window.getSelection();selection.removeAllRanges();selection.addRange(range);};
+ const type=async text=>act(async()=>{const el=editor();let node=el.lastChild;if(!node||node.nodeType!==3){node=document.createTextNode('');el.append(node);}node.textContent+=text;caret(node,node.textContent.length);el.dispatchEvent(new window.Event('input',{bubbles:true}));});
+ const key=async(name,init={})=>{let event;await act(async()=>{event=new window.KeyboardEvent('keydown',{key:name,bubbles:true,cancelable:true,...init});editor().dispatchEvent(event);});return event;};
+ const error=console.error;console.error=()=>{};
+ try{
+  await act(async()=>root.render(view()));
+  await type('@');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(requests,['parts/bracket.stl']);
+
+  // Picking still targets exact STEP, and hovering the chip reuses the STL preview.
+  await key('ArrowDown');
+  await key('Enter');
+  assert.equal(value,'@[bracket.stp](parts/bracket.stp#$file) ');
+  requests.length=0;
+  const chip=document.querySelector('.req-chip');
+  await act(async()=>{chip.dispatchEvent(new window.MouseEvent('mouseover',{bubbles:true}));});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(requests,['parts/bracket.stl']);
+  assert.equal(document.querySelector('.req-chip-preview-path')?.textContent,'parts/bracket.stp');
+ }finally{
+  console.error=error;
+  await act(async()=>root.unmount());dom.window.close();globalThis.setTimeout=nativeTimeout;await cleanup();
  }
 });
 

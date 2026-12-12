@@ -15,7 +15,7 @@ export type TextSegment={kind:'text';text:string};
 export type TokenSegment={kind:'token';label:string;entry:string;builder:string;part?:string;raw:string};
 /** What a canvas pick was: a face, an edge, or a whole object. */
 export type PickGeometry='face'|'edge'|'object';
-export type FaceSegment={kind:'face';label:string;letter:string;geometry:PickGeometry;faceId?:string;target?:TokenTarget;raw:string};
+export type FaceSegment={kind:'face';label:string;letter:string;geometry:PickGeometry;faceId?:string;pickedFingerprint?:string;target?:TokenTarget;raw:string};
 /** The word a chip shows for a picked face, edge, or object. */
 export function pickWord(geometry?:PickGeometry){return geometry==='edge'?'Edge':geometry==='object'?'Object':'Face';}
 /** The chip kind of a picked entity id (`face:0`, `edge:1`, `part:0`). */
@@ -27,8 +27,8 @@ const TOKEN=/@\[([^\]\n]*)\]\(([^()\n]*)\)/g;
 const escapeTarget=(value:string)=>value.replace(/[%()]/g,char=>'%'+char.charCodeAt(0).toString(16).toUpperCase().padStart(2,'0'));
 const unescapeTarget=(value:string)=>value.replace(/%(25|28|29)/gi,(_,hex:string)=>String.fromCharCode(parseInt(hex,16)));
 // A face id sits between `=` and `@`, so those two are escaped as well.
-const escapeId=(value:string)=>value.replace(/[%()@=]/g,char=>'%'+char.charCodeAt(0).toString(16).toUpperCase().padStart(2,'0'));
-const unescapeId=(value:string)=>value.replace(/%(25|28|29|40|3D)/gi,(_,hex:string)=>String.fromCharCode(parseInt(hex,16)));
+const escapeId=(value:string)=>value.replace(/[%()@=~]/g,char=>'%'+char.charCodeAt(0).toString(16).toUpperCase().padStart(2,'0'));
+const unescapeId=(value:string)=>value.replace(/%(25|28|29|40|3D|7E)/gi,(_,hex:string)=>String.fromCharCode(parseInt(hex,16)));
 const cleanLabel=(label:string)=>label.replace(/[\[\]\s]+/g,' ').trim();
 
 /** The token text for one mention. */
@@ -55,9 +55,9 @@ export function faceTargetOf(label:string,models:ModelTarget[]):{model:ModelTarg
   return matches.length===1&&part?{model:matches[0],part}:undefined;
 }
 /** The token text for one canvas pick: `label` names its part, `letter` the reference, `target` the part it lies on. */
-export function faceToken(face:{label:string;letter:string;geometry?:PickGeometry;faceId?:string;target?:TokenTarget}):string{
+export function faceToken(face:{label:string;letter:string;geometry?:PickGeometry;faceId?:string;pickedFingerprint?:string;target?:TokenTarget}):string{
   const geometry=face.geometry??'face';
-  return `@[${cleanLabel(face.label)}](${geometry}:${face.letter}${geometry==='face'&&face.faceId?'='+escapeId(face.faceId):''}${face.target?'@'+targetText(face.target):''})`;
+  return `@[${cleanLabel(face.label)}](${geometry}:${face.letter}${geometry==='face'&&face.faceId?'='+escapeId(face.faceId)+(face.pickedFingerprint?'~'+face.pickedFingerprint:''):''}${face.target?'@'+targetText(face.target):''})`;
 }
 const targetText=(target:TokenTarget)=>`${escapeTarget(target.entry)}#${escapeTarget(target.part?`${target.builder}/${target.part}`:target.builder)}`;
 
@@ -81,7 +81,8 @@ export function parseTokens(text:string):Segment[]{
     const index=match.index??0;
     if(index>last)segments.push({kind:'text',text:text.slice(last,index)});
     const geometry=picked?.[1]==='edge'||picked?.[1]==='object'?picked[1]:'face';
-    segments.push(picked?{kind:'face',geometry,label:match[1],letter:picked[2],...(geometry==='face'&&picked[3]?{faceId:unescapeId(picked[3])}:{}),...(target?{target}:{}),raw:match[0]}:{kind:'token',label:match[1],...target!,raw:match[0]});
+    const pinned=picked?.[3]?.match(/^(.*)~([0-9a-f]{64})$/i);
+    segments.push(picked?{kind:'face',geometry,label:match[1],letter:picked[2],...(geometry==='face'&&picked[3]?{faceId:unescapeId(pinned?.[1]??picked[3]),...(pinned?{pickedFingerprint:pinned[2]}:{})}:{}),...(target?{target}:{}),raw:match[0]}:{kind:'token',label:match[1],...target!,raw:match[0]});
     last=index+match[0].length;
   }
   if(last<text.length)segments.push({kind:'text',text:text.slice(last)});
@@ -101,8 +102,8 @@ export function faceLetters(text:string):string[]{
 }
 
 /** `text` with each face chip whose letter is in `ids` carrying that engine face id (`face:A=plane_3@…`). */
-export function withFaceIds(text:string,ids:Map<string,string>):string{
-  return serializeTokens(parseTokens(text).map(segment=>segment.kind==='face'&&ids.has(segment.letter)?{...segment,faceId:ids.get(segment.letter)!}:segment));
+export function withFaceIds(text:string,ids:Map<string,string>,fingerprints=new Map<string,string>()):string{
+  return serializeTokens(parseTokens(text).map(segment=>segment.kind==='face'&&ids.has(segment.letter)?{...segment,faceId:ids.get(segment.letter)!,pickedFingerprint:fingerprints.get(segment.letter)}:segment));
 }
 
 /** `text` with face letters renamed by `rename` (old letter to new); other letters are kept. */

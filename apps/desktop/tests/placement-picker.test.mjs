@@ -14,10 +14,10 @@ async function load(){
  const directory=await mkdtemp(path.join(process.cwd(),'target/placement-unit-'));
  const stub={name:'tauri-stub',setup(b){
   b.onResolve({filter:/^@tauri-apps\/api\/core$/},()=>({path:'tauri-stub',namespace:'stub'}));
-  b.onLoad({filter:/.*/,namespace:'stub'},()=>({contents:'export const invoke=(...args)=>globalThis.__invoke(...args);export class Channel{};',loader:'js'}));
+  b.onLoad({filter:/.*/,namespace:'stub'},()=>({contents:'export const invoke=(...args)=>globalThis.__invoke(...args);let next=0;export class Channel{id=++next};',loader:'js'}));
   b.onLoad({filter:/requirements\.css$/},()=>({contents:'',loader:'js'}));
   b.onResolve({filter:/^@cadpad\/viewer\/placed-replay$/},()=>({path:'placed-stub',namespace:'placed-stub'}));
-  b.onLoad({filter:/.*/,namespace:'placed-stub'},()=>({contents:'export const decodeBase64=()=>new ArrayBuffer(0);export const placedReplayViewport=(node,scene)=>{globalThis.__scene=scene;return {fit(){},focus(){},setXray(){},dispose(){}};};',loader:'js'}));
+  b.onLoad({filter:/.*/,namespace:'placed-stub'},()=>({contents:'export const decodeBase64=()=>new ArrayBuffer(0);export const placedReplayViewport=(node,scene)=>{globalThis.__scene=scene;globalThis.__poses=[];return {fit(){},focus(){},setPoses(poses){globalThis.__poses.push(poses);},setXray(){},dispose(){}};};',loader:'js'}));
   b.onResolve({filter:/^@cadpad\/viewer$/},()=>({path:'viewer-stub',namespace:'viewer-stub'}));
   b.onLoad({filter:/.*/,namespace:'viewer-stub'},()=>({contents:'export class CadViewport{}',loader:'js'}));
  }};
@@ -348,9 +348,10 @@ test('the engine message for a placement choice is not repeated above the picker
  }finally{console.error=error;root.render(null);await cleanup();}
 });
 
-test('a picture opens the option in 3D; arrows step through the options and Choose places it', async()=>{
+test('a picture opens the option in 3D; arrows step through the options without refetching meshes and Choose places it', async()=>{
  const {module:m,cleanup}=await load();
  const window=dom();const calls=[];
+ m.meshCache.clear();
  globalThis.__invoke=async(command,args)=>{
   calls.push([command,args]);
   if(command==='placement_preview')return {size:8,pixels:btoa(String.fromCharCode(...new Array(8*8*3).fill(0)))};
@@ -361,20 +362,94 @@ test('a picture opens the option in 3D; arrows step through the options and Choo
  const {createRoot}=await import('react-dom/client');
  const root=createRoot(document.getElementById('root'));
  const parts=[{path:'screw.stl',pose,moving:false},{path:'nut.stl',pose,moving:true}];
- const value=fix([candidate({parts}),candidate({candidate_id:'cand_bbbbbbbbbbbb',parts})]);
+ const parts2=[{path:'screw.stl',pose,moving:false},{path:'nut.stl',pose:{...pose,translation:[0,0,5]},moving:true}];
+ const value=fix([candidate({parts}),candidate({candidate_id:'cand_bbbbbbbbbbbb',parts:parts2})]);
  const error=console.error;console.error=()=>{};
  try{
   await act(async()=>root.render(React.createElement(m.PlacementPicker,{fix:value,requirementId:'req-1',workspace:'ws'})));
   await act(async()=>{document.querySelector('button[aria-label="View option 1 in 3D"]').click();await new Promise(r=>setTimeout(r,20));});
   const dialog=document.querySelector('[role=dialog]');
   assert.ok(dialog);
+  assert.equal(dialog.querySelector('.eyebrow'),null,'no redundant eyebrow above the title');
   assert.match(dialog.textContent,/Option 1 of 2/);
   assert.match(dialog.textContent,/nut\.stl \(being placed\)/);
   assert.deepEqual(globalThis.__scene.sides.map(side=>side.focus),[false,true]);
+  assert.equal(calls.filter(([c])=>c==='placement_meshes').length,1);
   await act(async()=>{document.querySelector('button[aria-label="Next option"]').click();await new Promise(r=>setTimeout(r,10));});
   assert.match(document.querySelector('[role=dialog]').textContent,/Option 2 of 2/);
+  assert.equal(calls.filter(([c])=>c==='placement_meshes').length,1,'stepping options reuses cached meshes');
+  assert.equal(globalThis.__poses.length,1,'poses are updated in place');
+  assert.deepEqual(globalThis.__poses[0][1].translation,[0,0,5]);
   await act(async()=>{[...document.querySelectorAll('[role=dialog] button')].find(b=>b.textContent==='Choose option 2').click();await new Promise(r=>setTimeout(r,10));});
   assert.equal(calls.find(([c])=>c==='place_model')[1].candidateId,'cand_bbbbbbbbbbbb');
   assert.equal(document.querySelector('[role=dialog]'),null,'the 3D view closes once placed');
  }finally{console.error=error;root.render(null);await cleanup();}
+});
+
+test('3D option viewer uses the app spinner while loading and Choose shows Placing progress while in flight', async()=>{
+ const {module:m,cleanup}=await load();
+ const window=dom();
+ m.meshCache.clear();
+ let releaseMeshes,releasePlace;
+ globalThis.__invoke=async(command,args)=>{
+  if(command==='placement_preview')return {size:8,pixels:btoa(String.fromCharCode(...new Array(8*8*3).fill(0)))};
+  if(command==='placement_meshes')return new Promise(r=>{releaseMeshes=()=>r({parts:args.parts.map(p=>({path:p.path,name:p.path,moving:p.moving,pose:p.pose,positions:'',indices:''}))});});
+  if(command==='place_model')return new Promise(r=>{releasePlace=()=>r({instance:'inst_x',saved:[],chosen_by:'user',requirements:[{id:'req-1',ok:true,diagnostics:[]}]});});
+  throw new Error('unexpected '+command);
+ };
+ const {createRoot}=await import('react-dom/client');
+ const root=createRoot(document.getElementById('root'));
+ const parts=[{path:'screw.stl',pose,moving:false},{path:'nut.stl',pose,moving:true}];
+ const value=fix([candidate({parts})]);
+ const error=console.error;console.error=()=>{};
+ try{
+  await act(async()=>root.render(React.createElement(m.PlacementPicker,{fix:value,requirementId:'req-1',workspace:'ws'})));
+  await act(async()=>{document.querySelector('button[aria-label="View option 1 in 3D"]').click();});
+  assert.ok(document.querySelector('[role=dialog] .model-opening-spinner'),'uses the app model-opening-spinner while loading');
+  await act(async()=>{releaseMeshes();await new Promise(r=>setTimeout(r,15));});
+  assert.equal(document.querySelector('[role=dialog] .model-opening-spinner'),null);
+  await act(async()=>{[...document.querySelectorAll('[role=dialog] button')].find(b=>b.textContent==='Choose option 1').click();});
+  assert.ok(document.querySelector('[role=dialog] .cloud-spinner'),'modal button shows spinner while placing');
+  assert.match(document.body.textContent,/Placing…/);
+  assert.match(document.body.textContent,/Placing nut\.stl and updating requirement/);
+  await act(async()=>{releasePlace();await new Promise(r=>setTimeout(r,15));});
+  assert.equal(document.querySelector('[role=dialog]'),null);
+ }finally{console.error=error;root.render(null);await cleanup();}
+});
+
+test('a deferred placement search shows progress, cancels and can be retried', async()=>{
+ const {module:m,cleanup}=await load();
+ const window=dom();const calls=[];
+ let channel;
+ globalThis.__invoke=async(command,args)=>{
+  calls.push([command,args]);
+  if(command==='search_placements')channel=args.channel;
+ };
+ const {createRoot}=await import('react-dom/client');
+ const root=createRoot(document.getElementById('root'));
+ const face={model:{entry:'screw.stl',builder:'$file'},face:'plane_2'};
+ const request=fix([],{faces:[face],replace:'inst_old'});
+ const button=label=>[...document.querySelectorAll('button')].find(item=>item.textContent===label);
+ try{
+  await act(async()=>root.render(React.createElement(m.PlacementPicker,{fix:request,workspace:'ws',requirementId:'req'})));
+  assert.equal(calls.length,0);
+  await act(async()=>button('Find placements').click());
+  const first=channel;
+  assert.deepEqual(calls[0][1].ask.faces,[face]);
+  assert.equal(calls[0][1].replace,'inst_old');
+  await act(async()=>channel.onmessage({progress:'Checking candidate motion and overlap…'}));
+  assert.match(document.querySelector('[role=status]').textContent,/Checking candidate motion/);
+  await act(async()=>button('Cancel search').click());
+  assert.deepEqual(calls.at(-1),['disconnect_stream',{subscriptionId:first.id}]);
+  await act(async()=>first.onmessage({outcome:{candidates:[candidate()],fixed:request.fixed,faces:[face]}}));
+  assert.ok(button('Find placements'));
+  assert.equal(button('Choose'),undefined);
+  await act(async()=>button('Find placements').click());
+  await act(async()=>channel.onmessage({outcome:{candidates:[candidate()],fixed:request.fixed,faces:[face]}}));
+  assert.ok(button('Choose'));
+ }finally{
+  await act(async()=>root.unmount());
+  window.window.close();
+  await cleanup();
+ }
 });

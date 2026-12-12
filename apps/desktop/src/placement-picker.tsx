@@ -1,11 +1,12 @@
 import {useEffect,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
-import {invoke} from '@tauri-apps/api/core';
+import {Channel,invoke} from '@tauri-apps/api/core';
+import {connectNativeStream} from './native-stream';
 import {formatQuantity} from './requirement-review';
 import {useLengthUnit} from './units';
 import {Icon} from './ui';
 import {
-  appliedSummary,candidateHeadline,choosePlacementOf,collapsedNote,describeMotion,LruCache,placedSummary,placementAskOf,placementNames,problemSummary,
+  appliedSummary,candidateHeadline,choosePlacementOf,collapsedNote,describeMotion,LruCache,placedSummary,placementAskOf,placementNames,placementSearchKey,problemSummary,
   type AppliedFix,type ChooseInstanceFix,type ChoosePlacementFix,type PlaceReply,type PlacementCandidate,type PosedPart,
 } from './placement-review';
 
@@ -81,7 +82,7 @@ export function PlacementPreview({workspace,parts,label}:{workspace:string;parts
 const MOVING_COLOR='#3d7be0',FIXED_COLOR='#b9c0cc';
 
 /** One option as a compact row: a small picture (click for 3D) beside what it allows and, if usable, Choose. */
-function Card({candidate,index,workspace,busy,onChoose,onView}:{candidate:PlacementCandidate;index:number;workspace:string;busy:boolean;onChoose:(candidate:PlacementCandidate)=>void;onView:()=>void}){
+function Card({candidate,index,workspace,busy,choosing,onChoose,onView}:{candidate:PlacementCandidate;index:number;workspace:string;busy:boolean;choosing:boolean;onChoose:(candidate:PlacementCandidate)=>void;onView:()=>void}){
   const length=useLengthUnit();
   const label=`Option ${index+1}`;
   const hasParts=!!candidate.parts?.length;
@@ -98,7 +99,7 @@ function Card({candidate,index,workspace,busy,onChoose,onView}:{candidate:Placem
       <p className="rq-place-motion">{describeMotion(candidate.free,length)}</p>
       {!candidate.valid&&<p className="rq-place-why">{problemSummary(candidate.problems)}</p>}
       <div className="rq-place-actions">
-        {candidate.valid&&<button type="button" className="primary-button" disabled={busy} onClick={()=>onChoose(candidate)}>Choose</button>}
+        {candidate.valid&&<button type="button" className="primary-button" disabled={busy} onClick={()=>onChoose(candidate)}>{choosing?<><span className="cloud-spinner" aria-hidden="true"/>Placing…</>:'Choose'}</button>}
         <details className="rq-fine"><summary>Details</summary><div className="rq-detail">
           <ul className="rq-place-facts">{candidateHeadline(candidate).map((fact,at)=><li key={at}>{fact}</li>)}</ul>
           <p>Contact area {formatQuantity({value:candidate.contact_area_mm2,unit:'mm2'},false,length)}</p>
@@ -112,31 +113,53 @@ function Card({candidate,index,workspace,busy,onChoose,onView}:{candidate:Placem
 }
 
 type MeshReply={parts:{path:string;name:string;moving:boolean;pose:PosedPart['pose'];positions:string;indices:string}[]};
-type Controls={fit():void;focus():void;setXray(on:boolean):void;dispose():void};
+type CachedMesh={positions:Float32Array;indices?:Uint32Array};
+type Controls={fit():void;focus():void;setPoses?(poses:PosedPart['pose'][]):void;setXray(on:boolean):void;dispose():void};
+
+/** Decoded meshes already fetched for 3D option inspection, keyed by workspace and part path so stepping between options is instant. */
+export const meshCache=new LruCache<CachedMesh>(16);
+const meshCacheKey=(workspace:string,path:string)=>`${workspace}\0${path}`;
 
 /** One option in a real 3D view, with arrows to step through the others and Choose. Its own canvas: nothing enters the model tab. */
-function OptionViewer({fix,at,workspace,busy,onAt,onChoose,onClose}:{fix:ChoosePlacementFix;at:number;workspace:string;busy:boolean;onAt:(index:number)=>void;onChoose:(candidate:PlacementCandidate)=>void;onClose:()=>void}){
+function OptionViewer({fix,at,workspace,busy,choosing,onAt,onChoose,onClose}:{fix:ChoosePlacementFix;at:number;workspace:string;busy:boolean;choosing:boolean;onAt:(index:number)=>void;onChoose:(candidate:PlacementCandidate)=>void;onClose:()=>void}){
   const length=useLengthUnit();
   const names=placementNames(fix);
   const candidate=fix.candidates[at];
   const canvas=useRef<HTMLDivElement>(null),controls=useRef<Controls|null>(null);
   const [loading,setLoading]=useState(true),[error,setError]=useState(''),[xray,setXray]=useState(false);
   const parts=candidate?.parts??[];
-  const key=JSON.stringify([workspace,parts]);
+  const partsRef=useRef(parts);partsRef.current=parts;
+  const partsKey=JSON.stringify([workspace,parts.map(part=>[part.path,part.moving])]);
+  const posesKey=JSON.stringify(parts.map(part=>part.pose));
   useEffect(()=>{
     if(!canvas.current||!parts.length)return;
-    let active=true;setLoading(true);setError('');
-    void Promise.all([invoke<MeshReply>('placement_meshes',{workspace,parts}),import('@cadpad/viewer/placed-replay')]).then(([reply,{placedReplayViewport,decodeBase64}])=>{
+    let active=true;setError('');
+    const missing=parts.filter(part=>!meshCache.get(meshCacheKey(workspace,part.path)));
+    if(missing.length)setLoading(true);
+    const loadMeshes=missing.length?invoke<MeshReply>('placement_meshes',{workspace,parts:missing}):Promise.resolve<MeshReply>({parts:[]});
+    void Promise.all([loadMeshes,import('@cadpad/viewer/placed-replay')]).then(([reply,{placedReplayViewport,decodeBase64}])=>{
       if(!active)return;
-      const viewport=placedReplayViewport(canvas.current!,{sides:reply.parts.map(part=>({
-        positions:new Float32Array(decodeBase64(part.positions)),indices:new Uint32Array(decodeBase64(part.indices)),
-        pose:part.pose,color:part.moving?MOVING_COLOR:FIXED_COLOR,focus:part.moving,
-      }))});
+      for(const part of reply.parts){
+        const positions=new Float32Array(decodeBase64(part.positions));
+        const indices=part.indices?new Uint32Array(decodeBase64(part.indices)):undefined;
+        meshCache.set(meshCacheKey(workspace,part.path),{positions,indices});
+      }
+      const currentParts=partsRef.current;
+      const viewport=placedReplayViewport(canvas.current!,{sides:currentParts.map(part=>{
+        const mesh=meshCache.get(meshCacheKey(workspace,part.path))??{positions:new Float32Array(0)};
+        return {positions:mesh.positions,indices:mesh.indices,pose:part.pose,color:part.moving?MOVING_COLOR:FIXED_COLOR,focus:part.moving};
+      })});
       controls.current=viewport;viewport.focus();viewport.setXray(xray);
       setLoading(false);
     }).catch(value=>{if(active){setError(errorText(value));setLoading(false);}});
     return()=>{active=false;controls.current?.dispose();controls.current=null;};
-  },[key]);
+  },[partsKey]);
+  useEffect(()=>{
+    const viewport=controls.current;
+    if(!viewport||!parts.length)return;
+    viewport.setPoses?.(parts.map(part=>part.pose));
+    viewport.focus();
+  },[posesKey]);
   useEffect(()=>{controls.current?.setXray(xray);},[xray,loading]);
   const close=useRef(onClose);close.current=onClose;
   const step=useRef((delta:number)=>{});step.current=delta=>{const next=at+delta;if(next>=0&&next<fix.candidates.length)onAt(next);};
@@ -154,12 +177,9 @@ function OptionViewer({fix,at,workspace,busy,onAt,onChoose,onClose}:{fix:ChooseP
   if(!candidate)return null;
   const titleId='rq-option-title';
   return createPortal(<div className="rq-replay-backdrop" role="presentation" onMouseDown={event=>{if(event.target===event.currentTarget)onClose();}}>
-    <section className="rq-replay" role="dialog" aria-modal="true" aria-labelledby={titleId}>
+    <section className="rq-replay rq-option-modal" role="dialog" aria-modal="true" aria-labelledby={titleId}>
       <header>
-        <div>
-          <span className="eyebrow">Option {at+1} of {fix.candidates.length}</span>
-          <h2 id={titleId}>{names.moving} on {names.fixed}</h2>
-        </div>
+        <h2 id={titleId} title={`${names.moving} on ${names.fixed}`}>{names.moving} on {names.fixed}</h2>
         <button type="button" className="icon-button" onClick={onClose} aria-label="Close" autoFocus><Icon name="close" size={16}/></button>
       </header>
       <div className="rq-replay-body">
@@ -170,23 +190,32 @@ function OptionViewer({fix,at,workspace,busy,onAt,onChoose,onClose}:{fix:ChooseP
             <button type="button" onClick={()=>controls.current?.fit()}><Icon name="fit" size={15}/>Everything</button>
             <button type="button" aria-pressed={xray} onClick={()=>setXray(on=>!on)}><Icon name="eye" size={15}/>X-ray</button>
           </div>}
-          {loading&&!error&&<p className="rq-replay-status" role="status">Loading the models…</p>}
+          {loading&&!error&&<div className="rq-replay-loading" role="status"><span className="model-opening-spinner" aria-hidden="true"/><span>Loading models…</span></div>}
           {error&&<p className="rq-replay-error" role="alert">{error}</p>}
         </div>
-        <aside className="rq-replay-side" aria-label="Option">
+        <aside className="rq-replay-side rq-option-side" aria-label="Option">
           <div className="rq-option-nav">
             <button type="button" disabled={at===0} onClick={()=>onAt(at-1)} aria-label="Previous option">‹</button>
             <span>Option {at+1} of {fix.candidates.length}</span>
             <button type="button" disabled={at>=fix.candidates.length-1} onClick={()=>onAt(at+1)} aria-label="Next option">›</button>
           </div>
-          <div className="rq-option-legend">
-            <span><i style={{background:MOVING_COLOR}}/>{names.moving} (being placed)</span>
-            <span><i style={{background:FIXED_COLOR}}/>{names.fixed}</span>
-          </div>
-          <p className="rq-place-motion">{describeMotion(candidate.free,length)}</p>
-          {candidate.valid
-            ?<button type="button" className="primary-button" disabled={busy} onClick={()=>onChoose(candidate)}>{fix.replace?`Replace with option ${at+1}`:`Choose option ${at+1}`}</button>
-            :<p className="rq-place-why"><span className="rq-tag new">Can’t use</span> {problemSummary(candidate.problems)}</p>}
+          <section className="rq-option-section">
+            <h3>Parts</h3>
+            <div className="rq-option-legend">
+              <span><i style={{background:MOVING_COLOR}}/><span>{names.moving} <em className="rq-option-role">(being placed)</em></span></span>
+              <span><i style={{background:FIXED_COLOR}}/><span>{names.fixed}</span></span>
+            </div>
+          </section>
+          <section className="rq-option-section">
+            <h3>Motion</h3>
+            <p className="rq-place-motion">{describeMotion(candidate.free,length)}</p>
+            {!candidate.valid&&<p className="rq-place-why"><span className="rq-tag new">Can’t use</span> {problemSummary(candidate.problems)}</p>}
+          </section>
+          {candidate.valid&&<div className="rq-option-footer">
+            <button type="button" className="primary-button" disabled={busy} onClick={()=>onChoose(candidate)}>
+              {choosing?<><span className="cloud-spinner" aria-hidden="true"/>Placing…</>:(fix.replace?`Replace with option ${at+1}`:`Choose option ${at+1}`)}
+            </button>
+          </div>}
         </aside>
       </div>
     </section>
@@ -197,38 +226,74 @@ function OptionViewer({fix,at,workspace,busy,onAt,onChoose,onClose}:{fix:ChooseP
  * The engine's candidate placements for two models that are not placed together. The order is the engine's,
  * nothing is preselected, and only the user's Choose places the part.
  */
+type PlacementOutcome=Pick<ChoosePlacementFix,'candidates'|'fixed'|'intent'|'faces'|'equivalents_collapsed'|'no_placement_reason'>;
+type PlacementSearchMessage={progress:string}|{outcome:PlacementOutcome}|{error:unknown};
+
 export function PlacementPicker({fix,requirementId,workspace,onPlaced}:{fix:ChoosePlacementFix;requirementId:string;workspace:string;onPlaced?:()=>void}){
-  const [busy,setBusy]=useState(false),[error,setError]=useState(''),[done,setDone]=useState('');
+  const searchKey=JSON.stringify([workspace,requirementId,placementSearchKey(fix)]);
+  return <PlacementPickerContent key={searchKey} fix={fix} requirementId={requirementId} workspace={workspace} onPlaced={onPlaced}/>;
+}
+
+function PlacementPickerContent({fix:request,requirementId,workspace,onPlaced}:{fix:ChoosePlacementFix;requirementId:string;workspace:string;onPlaced?:()=>void}){
+  const [outcome,setOutcome]=useState<PlacementOutcome|null>(null);
+  const [progress,setProgress]=useState('');
+  const stop=useRef<(()=>void)|null>(null);
+  useEffect(()=>()=>stop.current?.(),[]);
+  const fix=outcome?{...request,...outcome}:request;
+  const searched=outcome!==null||(request.search_pending===undefined?request.candidates.length>0:!request.search_pending);
+  function cancelSearch(){
+    stop.current?.();stop.current=null;setProgress('');
+  }
+  function search(){
+    if(stop.current)return;
+    setProgress('Preparing models…');setError('');
+    const channel=new Channel<PlacementSearchMessage>();
+    channel.onmessage=message=>{
+      if('progress' in message){setProgress(message.progress);return;}
+      cancelSearch();
+      if('outcome' in message)setOutcome(message.outcome);
+      else setError(errorText(message.error));
+    };
+    stop.current=connectNativeStream('search_placements',channel,value=>{
+      cancelSearch();setError(errorText(value));
+    },{workspace,moving:request.moving,fixed:request.fixed,ask:placementAskOf(request),replace:request.replace??null});
+  }
+  const [choosingId,setChoosingId]=useState<string|null>(null),[error,setError]=useState(''),[done,setDone]=useState('');
   const [viewing,setViewing]=useState<number|null>(null);
   const mounted=useRef(true);
   useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;};},[]);
+  const busy=choosingId!==null;
   async function choose(candidate:PlacementCandidate){
-    setBusy(true);setError('');
+    setChoosingId(candidate.candidate_id);setError('');
     try{
       const reply=await invoke<PlaceReply>('place_model',{workspace,candidateId:candidate.candidate_id,moving:fix.moving,fixed:fix.fixed,ask:placementAskOf(fix),...(fix.replace?{replace:fix.replace}:{})});
       if(mounted.current){setDone(placedSummary(reply,requirementId));setViewing(null);}
       onPlaced?.();
     }catch(value){if(mounted.current)setError(errorText(value));}
-    finally{if(mounted.current)setBusy(false);}
+    finally{if(mounted.current)setChoosingId(null);}
   }
   const note=collapsedNote(fix.equivalents_collapsed);
   const names=placementNames(fix);
   const usable=fix.candidates.filter(candidate=>candidate.valid).length;
-  const card=(candidate:PlacementCandidate,index:number)=><Card key={candidate.candidate_id} candidate={candidate} index={index} workspace={workspace} busy={busy||!!done} onChoose={candidate=>void choose(candidate)} onView={()=>setViewing(index)}/>;
+  const card=(candidate:PlacementCandidate,index:number)=><Card key={candidate.candidate_id} candidate={candidate} index={index} workspace={workspace} busy={busy||!!done} choosing={choosingId===candidate.candidate_id} onChoose={candidate=>void choose(candidate)} onView={()=>setViewing(index)}/>;
   const usableCards=fix.candidates.flatMap((candidate,index)=>candidate.valid?[card(candidate,index)]:[]);
   const unusableCards=fix.candidates.flatMap((candidate,index)=>candidate.valid?[]:[card(candidate,index)]);
   return <section className="rq-place" aria-label={fix.replace?'Replace how the models sit together':'Choose how the models sit together'}>
     <p className="rq-lede">{fix.replace?<>Replace placement of <b>{names.moving}</b> on <b>{names.fixed}</b>?</>:<>Where does <b>{names.moving}</b> go on <b>{names.fixed}</b>?</>}</p>
     {fix.candidates.length>0&&<p className="rq-hint">{fix.candidates.length===1?'One way was found':`${fix.candidates.length} ways were found`}{usable<fix.candidates.length?`, ${usable===0?'none':usable} usable`:''}. Blue is {names.moving}; click a picture to see it in 3D.</p>}
-    {fix.candidates.length===0&&<p className="rq-hint">No placement was found for these models.</p>}
+    {!searched&&(progress
+      ?<div className="rq-place-actions"><p className="rq-place-busy" role="status"><span className="cloud-spinner" aria-hidden="true"/>{progress}</p><button type="button" onClick={cancelSearch}>Cancel search</button></div>
+      :<button type="button" className="primary-button" onClick={search}>Find placements</button>)}
+    {searched&&usable===0&&<p className="rq-hint" role="status">{fix.no_placement_reason??'No valid placement was found for these models.'}</p>}
     {usableCards.length>0&&<ul className="rq-place-list">{usableCards}</ul>}
     {unusableCards.length>0&&(usableCards.length>0
       ?<details className="rq-fine rq-place-more"><summary>{unusableCards.length===1?'1 option can’t be used':`${unusableCards.length} options can’t be used`}</summary><ul className="rq-place-list">{unusableCards}</ul></details>
       :<ul className="rq-place-list">{unusableCards}</ul>)}
     {note&&<p className="rq-hint">{note}</p>}
-    {done&&<p className="rq-callout blue" role="status"><span>{done}</span></p>}
+    {busy&&<p className="rq-place-busy" role="status"><span className="cloud-spinner" aria-hidden="true"/>Placing {names.moving} and updating requirement…</p>}
+    {done&&<p className="rq-callout blue rq-place-done" role="status"><span className="cloud-spinner" aria-hidden="true"/><span>{done}</span></p>}
     {error&&<p role="alert" className="error">{error}</p>}
-    {viewing!==null&&<OptionViewer fix={fix} at={viewing} workspace={workspace} busy={busy||!!done} onAt={setViewing} onChoose={candidate=>void choose(candidate)} onClose={()=>setViewing(null)}/>}
+    {viewing!==null&&<OptionViewer fix={fix} at={viewing} workspace={workspace} busy={busy||!!done} choosing={choosingId===fix.candidates[viewing]?.candidate_id} onAt={setViewing} onChoose={candidate=>void choose(candidate)} onClose={()=>setViewing(null)}/>}
   </section>;
 }
 
@@ -266,7 +331,7 @@ export function InstancePicker({fix,requirementId,workspace,onApplied}:{fix:Choo
 
 /**
  * The placement options of a requirement whose stored diagnostics do not carry them (an approved requirement that
- * lost its placement): asks the engine for them and shows the same picker. Computing them can take a couple of seconds.
+ * lost its placement): loads the search inputs and shows the same picker.
  */
 export function PlacementChoices({requirementId,workspace,onPlaced}:{requirementId:string;workspace:string;onPlaced?:()=>void}){
   const [fixes,setFixes]=useState<ChoosePlacementFix[]|null>(null),[error,setError]=useState('');
@@ -278,7 +343,7 @@ export function PlacementChoices({requirementId,workspace,onPlaced}:{requirement
     return()=>{active=false;};
   },[workspace,requirementId]);
   if(error)return <p role="alert" className="error">{error}</p>;
-  if(!fixes)return <p className="rq-hint" role="status" aria-busy="true">Looking for ways these models can sit together…</p>;
+  if(!fixes)return <p className="rq-hint" role="status" aria-busy="true">Loading placement details…</p>;
   if(!fixes.length)return <p className="rq-hint">No placement options were found for this requirement.</p>;
-  return <>{fixes.map(fix=><PlacementPicker key={JSON.stringify([fix.moving,fix.fixed])} fix={fix} requirementId={requirementId} workspace={workspace} onPlaced={onPlaced}/>)}</>;
+  return <>{fixes.map(fix=><PlacementPicker key={placementSearchKey(fix)} fix={fix} requirementId={requirementId} workspace={workspace} onPlaced={onPlaced}/>)}</>;
 }

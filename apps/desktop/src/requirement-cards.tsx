@@ -5,7 +5,7 @@ import {useChipHover} from './chip-preview';
 import {useLengthUnit} from './units';
 import {Icon} from './ui';
 import {InstancePicker,PlacementChoices,PlacementPicker} from './placement-picker';
-import {chooseInstanceOf,choosePlacementOf} from './placement-review';
+import {chooseInstanceOf,choosePlacementOf,placementSearchKey} from './placement-review';
 import {
   STATUS_TEXT,FINDING_TEXT,allowancePrompt,isClash,resultWording,answersPrompt,approveBlock,canAccept,errorsOf,findingStates,formatDiagnosticMessage,formatQuantity,headlinePrimitive,highlightSegments,needsApproval,notRun,
   numbersAlreadyShown,TEST_STATE_TEXT,testState,testSummary,timeAgo,type TestState,pairText,partNames,printDiff,reviewRows,pruneSelection,questionsOf,readResult,removeRulePrompt,reviewHashes,resultIsPrevious,sliceScalars,stateStrip,statusOf,statusTone,toggleSelection,
@@ -43,6 +43,7 @@ function renderTextWithMentions(
   knownFiles?:Set<string>,
   knownFolders?:Set<string>,
   keyPrefix='t',
+  hover?:(target:{entry:string;builder:string;part?:string}|string|undefined)=>React.HTMLAttributes<HTMLElement>,
 ):React.ReactNode[]{
   if((!resolveModel||!onOpenModel)&&!knownFiles?.size&&!knownFolders?.size)return [<React.Fragment key={keyPrefix}>{text}</React.Fragment>];
   const out:React.ReactNode[]=[];
@@ -60,9 +61,9 @@ function renderTextWithMentions(
     const atStart=match.index+prefix.length;
     if(atStart>last)out.push(<React.Fragment key={`${keyPrefix}-s${index}`}>{text.slice(last,atStart)}</React.Fragment>);
     if(target&&onOpenModel){
-      out.push(<button type="button" key={`${keyPrefix}-m${index}`} className="req-chip is-link" title={target.entry} onClick={()=>onOpenModel(target.entry,target.builder)}>@{clean}</button>);
+      out.push(<button type="button" key={`${keyPrefix}-m${index}`} className="req-chip is-link" title={target.builder&&target.builder!=='$file'?`${target.entry}#${target.builder}`:target.entry} onClick={()=>onOpenModel(target.entry,target.builder)} {...hover?.(target)}>@{clean}</button>);
     }else{
-      out.push(<span key={`${keyPrefix}-m${index}`} className={`req-chip${isKnownFolder?' folder-chip':''}`} title={normalized}>@{clean}</span>);
+      out.push(<span key={`${keyPrefix}-m${index}`} className={`req-chip${isKnownFolder?' folder-chip':''}`} title={normalized} {...(isKnownFile?hover?.(normalized):{})}>@{clean}</span>);
     }
     if(trailing)out.push(<React.Fragment key={`${keyPrefix}-e${index}`}>{trailing}</React.Fragment>);
     last=match.index+match[0].length;
@@ -84,7 +85,7 @@ export function ChipText({raw,resolveModel,onOpenModel,knownFiles,knownFolders}:
   const folderSet=useMemo(()=>knownFolders?.length?new Set(knownFolders.map(normalizeMentionPath)):undefined,[knownFolders]);
   const {hover,node}=useChipHover();
   return <>{parseTokens(raw).map((segment,index)=>segment.kind==='text'
-    ?<React.Fragment key={index}>{renderTextWithMentions(segment.text,resolveModel,onOpenModel,fileSet,folderSet,`seg-${index}`)}</React.Fragment>
+    ?<React.Fragment key={index}>{renderTextWithMentions(segment.text,resolveModel,onOpenModel,fileSet,folderSet,`seg-${index}`,hover)}</React.Fragment>
     :segment.kind==='face'
       ?<FaceChip key={index} letter={segment.letter} part={segment.label} geometry={segment.geometry} {...hover(segment.target)}/>
     :onOpenModel
@@ -231,7 +232,7 @@ function PlacementFixes({info,actions}:{info:RequirementInfo;actions:CardActions
     const seen=new Set<string>(),out:NonNullable<ReturnType<typeof choosePlacementOf>>[]=[];
     for(const item of info.diagnostics??[]){
       const fix=choosePlacementOf(item.fix);if(!fix)continue;
-      const key=JSON.stringify([fix.moving,fix.fixed]);
+      const key=placementSearchKey(fix);
       if(!seen.has(key)){seen.add(key);out.push(fix);}
     }
     return out;
@@ -240,7 +241,7 @@ function PlacementFixes({info,actions}:{info:RequirementInfo;actions:CardActions
   const [applied,setApplied]=useState('');
   if(!placements.length&&!instances.length)return applied?<p className="rq-callout blue" role="status"><span>{applied}</span></p>:null;
   return <>
-    {workspace!==undefined&&placements.map(fix=><PlacementPicker key={JSON.stringify([fix.moving,fix.fixed])} fix={fix} requirementId={info.id} workspace={workspace} onPlaced={actions.refresh}/>)}
+    {workspace!==undefined&&placements.map(fix=><PlacementPicker key={placementSearchKey(fix)} fix={fix} requirementId={info.id} workspace={workspace} onPlaced={actions.refresh}/>)}
     {workspace!==undefined&&instances.map((fix,index)=><InstancePicker key={index} fix={fix} requirementId={info.id} workspace={workspace} onApplied={message=>{setApplied(message);actions.refresh?.();}}/>)}
   </>;
 }
@@ -300,6 +301,12 @@ function ReviewBody({info,actions,previous,hideTitleProse}:{info:RequirementInfo
     {otherErrors.length===1&&<div className="rq-callout bad" role="alert" id={faceErrors.length?undefined:`block-${info.id}`} title={otherErrors[0].message}>{formatDiagnosticMessage(otherErrors[0].message)}</div>}
     {otherErrors.length>1&&<div className="rq-callout bad" role="alert" id={faceErrors.length?undefined:`block-${info.id}`}><ul>{otherErrors.map((item,index)=><li key={index} title={item.message}>{formatDiagnosticMessage(item.message)}</li>)}</ul></div>}
     {warnings.map((item,index)=><div key={index} className="rq-callout warn" role="note"><div title={item.message}>{formatDiagnosticMessage(item.message)}</div></div>)}
+    {!print&&!!info.draft_claims?.length&&<>
+      <span className="rq-label">Draft checks</span>
+      <ul className="rq-sets">{info.draft_claims.map(claim=><li key={claim.id}>
+        <ChipText raw={sliceScalars(info.text,...claim.span)}/> <span className="muted">· {claim.blocked?'Needs input':'Check proposed'}</span>
+      </li>)}</ul>
+    </>}
     <PlacementFixes info={info} actions={actions}/>
     {edited&&diff.length>0&&<><span className="rq-label">What changed since you approved</span><DiffTable rows={diff}/></>}
     {print&&<>
@@ -345,32 +352,38 @@ function ReviewCard({info,actions,previous,hideTitleProse}:{info:RequirementInfo
   return <>
     <ReviewBody info={info} actions={actions} previous={previous} hideTitleProse={hideTitleProse}/>
     <ProsePrintReview key={advisoryKey} info={info} actions={actions}/>
-    <div className="rq-actions">
-      {fixable.length>0
-        ?<button type="button" className="primary-button" disabled={actions.agentBusy} onClick={()=>void actions.ask(fixPrompt(info,fixable),info)}>Fix</button>
-        :<button type="button" className="primary-button" disabled={!!block||actions.busy===info.id} title={block??undefined} aria-describedby={block?`block-${info.id}`:undefined} onClick={()=>actions.approve(info)}>{actions.busy===info.id?'Approving…':edited?'Re-approve':'Approve'}</button>}
-      {actions.preview&&info.previewable!==false&&<PreviewButton info={info} preview={actions.preview} disabled={hasErrors}/>}
-      <button type="button" className="subtle-button rq-ghost" disabled={actions.agentBusy} onClick={()=>actions.editWording(info)}>Edit wording</button>
-    </div>
+    <ReviewBar info={info} actions={actions} previewDisabled={hasErrors} primary={fixable.length>0
+      ?<button type="button" className="primary-button" disabled={actions.agentBusy} onClick={()=>void actions.ask(fixPrompt(info,fixable),info)}>Fix</button>
+      :<button type="button" className="primary-button" disabled={!!block||actions.busy===info.id} title={block??undefined} aria-describedby={block?`block-${info.id}`:undefined} onClick={()=>actions.approve(info)}>{actions.busy===info.id?'Approving…':edited?'Re-approve':'Approve'}</button>}/>
     {block&&!hasErrors&&<p className="rq-hint" id={`block-${info.id}`}>{block}</p>}
     {!block&&(info.print?.lines??[]).some(line=>line.inferred)&&<p className="rq-hint">Approving also confirms the inferred {(info.print?.lines??[]).filter(line=>line.inferred).length===1?'rule':'rules'} above.</p>}
   </>;
 }
 
 /** Opens the draft in a temporary viewer: the parts and positions it will check. Nothing is measured. */
-function PreviewButton({info,preview,disabled}:{info:RequirementInfo;preview:(info:RequirementInfo)=>Promise<void>;disabled:boolean}){
-  const [opening,setOpening]=useState(false),[failed,setFailed]=useState('');
+function PreviewButton({info,preview,disabled,onError}:{info:RequirementInfo;preview:(info:RequirementInfo)=>Promise<void>;disabled:boolean;onError:(message:string)=>void}){
+  const [opening,setOpening]=useState(false);
   const ready=!!info.print&&!!reviewHashes(info)&&!disabled;
   const open=async()=>{
-    setOpening(true);setFailed('');
+    setOpening(true);onError('');
     try{await preview(info);}
-    catch(value){setFailed(value instanceof Error?value.message:typeof value==='object'&&value&&'message' in value?String((value as {message:unknown}).message):String(value));}
+    catch(value){onError(value instanceof Error?value.message:typeof value==='object'&&value&&'message' in value?String((value as {message:unknown}).message):String(value));}
     finally{setOpening(false);}
   };
-  return <>
-    <button type="button" className="subtle-button" disabled={!ready||opening} title={ready?'See which parts and positions this draft will check':disabled?'Fix the problems first':undefined} onClick={()=>void open()}>{opening?'Preparing preview…':'Preview in viewer'}</button>
-    {failed&&<p role="alert" className="error">{failed}</p>}
-  </>;
+  return <button type="button" className="rq-review-quiet" disabled={!ready||opening} title={ready?'See which parts and positions this draft will check':disabled?'Fix the problems first':undefined} aria-label={opening?'Preparing preview':'Preview in viewer'} onClick={()=>void open()}><Icon name="eye" size={13}/>{opening?'Preparing…':'Preview'}</button>;
+}
+
+/** The draft decision: the commit action on the left, preview and edit as one pair on the right. */
+function ReviewBar({primary,info,actions,previewDisabled}:{primary:React.ReactNode;info:RequirementInfo;actions:CardActions;previewDisabled:boolean}){
+  const [previewError,setPreviewError]=useState('');
+  return <div className="rq-review-bar">
+    {primary}
+    <div className="rq-review-side">
+      {actions.preview&&info.previewable!==false&&<PreviewButton info={info} preview={actions.preview} disabled={previewDisabled} onError={setPreviewError}/>}
+      <button type="button" className="rq-review-quiet" disabled={actions.agentBusy} title="Edit wording" aria-label="Edit wording" onClick={()=>actions.editWording(info)}><Icon name="edit" size={13}/>Edit</button>
+    </div>
+    {previewError&&<p role="alert" className="error">{previewError}</p>}
+  </div>;
 }
 
 function ProsePrintReview({info,actions}:{info:RequirementInfo;actions:CardActions}){
@@ -430,11 +443,7 @@ function NeedsReviewCard({info,result,actions}:{info:RequirementInfo;result:Resu
     <div className="rq-callout warn" role="note"><div>Cadpad did not re-check. Approve the new meaning first, so a result is never about something you haven’t read.</div></div>
     {result&&<PreviousLine result={result} info={info}/>}
     <PlacementFixes info={info} actions={actions}/>
-    <div className="rq-actions">
-      <button type="button" className="primary-button" disabled={!!block||actions.busy===info.id} aria-describedby={block?`block-${info.id}`:undefined} onClick={()=>actions.approve(info)}>{actions.busy===info.id?'Approving…':'Re-approve'}</button>
-      {actions.preview&&info.previewable!==false&&<PreviewButton info={info} preview={actions.preview} disabled={errorsOf(info.diagnostics).length>0}/>}
-      <button type="button" disabled={actions.agentBusy} onClick={()=>actions.editWording(info)}>Edit wording</button>
-    </div>
+    <ReviewBar info={info} actions={actions} previewDisabled={errorsOf(info.diagnostics).length>0} primary={<button type="button" className="primary-button" disabled={!!block||actions.busy===info.id} aria-describedby={block?`block-${info.id}`:undefined} onClick={()=>actions.approve(info)}>{actions.busy===info.id?'Approving…':'Re-approve'}</button>}/>
     {block&&<p className="rq-hint" id={`block-${info.id}`}>{block}</p>}
     {(info.rendered||info.approved?.rendered)&&<details className="rq-fine"><summary>See full print</summary><pre className="rq-pre">{info.rendered??info.approved?.rendered}</pre></details>}
   </>;
@@ -549,8 +558,7 @@ function ResultBody({info,result,previous,actions}:{info:RequirementInfo;result:
 }
 
 /** Test-runner status glyph: hollow while there is no verdict, spinning while running, filled once decided. */
-export function StatusIcon({state,size=16}:{state:TestState;size?:number}){
-  const label=TEST_STATE_TEXT[state];
+export function StatusIcon({state,size=16,label=TEST_STATE_TEXT[state]}:{state:TestState;size?:number;label?:string}){
   const ring=(extra='')=><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" strokeWidth="1.5" strokeDasharray={extra||undefined}/>;
   const disc=<circle cx="8" cy="8" r="7" fill="currentColor"/>;
   const glyph={

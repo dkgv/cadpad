@@ -13,7 +13,7 @@ export type FacePickCanvas={
   /** `mode` is what a click selects: a face, an edge, or a whole object (`part`). */
   begin:(faces:RequirementFace[],pick:(entity:Entity,part:string,keepPicking:boolean)=>RequirementFace[],mode:SelectionMode)=>void|(()=>void);
 };
-export type SelectionContext={workspace:string;revision:string;entities:AttachedEntity[];omitted:Set<string>;parts?:Project['model']['parts'];modelLabel?:string;capture:()=>string|null;toggleOmitted:(entity:Entity)=>void;clear:()=>void;faceCanvas?:FacePickCanvas};
+export type SelectionContext={workspace:string;revision:string;entities:AttachedEntity[];omitted:Set<string>;parts?:Project['model']['parts'];modelLabel?:string;capture:()=>string|null;toggleOmitted:(entity:Entity)=>void;clear:()=>void;faceCanvas?:FacePickCanvas;/** Visible canvas whose model is not ready to pick yet. */canvasLoading?:boolean};
 export type ToolTab='model'|'test'|'image'|'assistant';
 export type SessionHost={
   workspaceId:string;modelEntry?:{entry:string;builder:string};onOpenModel?:(entry:string,builder:string,sourceReload?:Promise<void>)=>Promise<void>;
@@ -36,6 +36,8 @@ export type SessionHost={
   focusSelection?:SelectionContext;
   /** Face-pick surfaces of every visible model canvas in the active project, so one pick can span tabs. */
   faceCanvases?:FacePickCanvas[];
+  /** A project model is open, but no canvas can take a pick yet because one is still loading. */
+  facePickWaiting?:boolean;
   /** Selections across all open model tabs belonging to the active project. */
   allSelections?:SelectionContext[];
   /** Number of references already used earlier in the active chat so labels continue past them. */
