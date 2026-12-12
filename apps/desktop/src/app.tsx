@@ -26,6 +26,7 @@ import {BuildDiagnostics} from './build-diagnostics';
 import {ModelHistory} from './model-history';
 import {captureSurfaces,rememberSnapshot,reviewSnapshot,volumeChange} from './model-review';
 import {ExternalChangesPanel} from './external-changes';
+import {BuilderNotice,BuilderReconciling,type BuilderStatus} from './builder-status';
 import {formatLength,useLengthUnit} from './units';
 import {toggleGridVisible,useGridVisible} from './grid-preference';
 import {StatusBar} from './status-bar';
@@ -75,7 +76,7 @@ const ConversationScroll=React.forwardRef<HTMLDivElement,React.PropsWithChildren
 
 type Parameter = {value:number;unit:string;minimum:number|null;maximum:number|null;description:string};
 type Recording = {id:string;name:string;revision:string;source_mode:string;frame_count:number;duration_s:number;capacity_reached:boolean};
-export type Project = { project_directory?:string|null; unsaved_changes?:boolean;model_parent?:string;model_source_dirty?:boolean;model_entry?:{entry:string;builder:string}|null; import_candidates?:string[]; display_generation?:string;display_error?:{code:string;message:string}|null;external_tracking:boolean; recordings:Recording[]; workspace_id:string; revision:string; files?:string[]; assets?:Record<string,string>; entry_point?:string; model:SceneModel; parameters:Record<string,Parameter>;activity:Job[]; name:string|null; saved_revision:string|null; dirty:boolean;motion:MotionSnapshot };
+export type Project = { builder_status?:BuilderStatus; project_directory?:string|null; unsaved_changes?:boolean;model_parent?:string;model_source_dirty?:boolean;model_entry?:{entry:string;builder:string}|null; import_candidates?:string[]; display_generation?:string;display_error?:{code:string;message:string}|null;external_tracking:boolean; recordings:Recording[]; workspace_id:string; revision:string; files?:string[]; assets?:Record<string,string>; entry_point?:string; model:SceneModel; parameters:Record<string,Parameter>;activity:Job[]; name:string|null; saved_revision:string|null; dirty:boolean;motion:MotionSnapshot };
 /** Model views create private adapter revisions without editing the user's project. */
 export function hasUnsavedChanges(project:Project){
   return project.unsaved_changes??(project.model_parent?!!project.model_source_dirty:project.dirty);
@@ -1419,7 +1420,7 @@ export function App({host}:{host?:SessionHost}={}) {
     if(!review)return;
     const leave=(event:KeyboardEvent)=>{
       if(event.key!=='Escape'||event.defaultPrevented)return;
-      const typing=(event.target as HTMLElement|null)?.closest('input,textarea,select,[contenteditable="true"]');
+      const typing=(event.target as Element|null)?.closest?.('input,textarea,select,[contenteditable="true"]');
       if(!typing&&viewer.current?.dismissRuler()){event.preventDefault();return;}
       event.preventDefault();endReview();
     };
@@ -1431,7 +1432,7 @@ export function App({host}:{host?:SessionHost}={}) {
   useEffect(()=>{
     const leave=(event:KeyboardEvent)=>{
       if(event.key!=='Escape'||event.defaultPrevented)return;
-      if((event.target as HTMLElement|null)?.closest('input,textarea,select,[contenteditable="true"]'))return;
+      if((event.target as Element|null)?.closest?.('input,textarea,select,[contenteditable="true"]'))return;
       if(viewer.current?.dismissRuler()){event.preventDefault();return;}
       if(review)return;
       if(ruler){event.preventDefault();setRuler(false);}
@@ -2247,6 +2248,12 @@ export function App({host}:{host?:SessionHost}={}) {
 
       </nav>}
       <div className="viewport" ref={container} onPointerDownCapture={rememberPromptBeforePick} onPointerCancelCapture={()=>{promptBeforePick.current=null;}} aria-busy={managedOpening||localModelOpening||scenePhase==='loading'||scenePhase==='lost'}/>
+      {project?.builder_status&&<div className="builder-status-slot">
+        <BuilderNotice workspace={project.workspace_id} revision={project.revision} status={project.builder_status}
+          refresh={()=>{const workspace=project.workspace_id;return invoke<Project>('project',{workspace}).then(next=>{if(activeWorkspace.current===workspace)adopt(next);});}}
+          onShow={bounds=>{viewer.current?.frameLocalBounds('model',bounds.min,bounds.max);}} onError={setError}/>
+        <BuilderReconciling status={project.builder_status}/>
+      </div>}
       {review&&review.workspace===project?.workspace_id&&<div className="review-banner" role="status" aria-label="Change review">
         <strong>Reviewing changes</strong>
         {review.error?<span className="review-error">{review.error}</span>

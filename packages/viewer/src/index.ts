@@ -1133,6 +1133,17 @@ export class CadViewport {
     }
     this.updateAnnotationPoses(); this.viewer.update(true);
   }
+  /** Frame a part-local box (for example a held builder-change region) with some surrounding geometry. False when the part is not shown. */
+  frameLocalBounds(instance_id:string,min:Vec3,max:Vec3){
+    const path=this.instancePaths.get(instance_id),parent=path?this.viewer.nestedGroup.groups[path]:undefined;
+    if(!parent||!this.visible.has(instance_id))return false;
+    this.viewer.nestedGroup.rootGroup?.updateMatrixWorld(true);
+    const box=new THREE.Box3(new THREE.Vector3(...min),new THREE.Vector3(...max));
+    box.expandByScalar(Math.max(1,box.getSize(new THREE.Vector3()).length()*0.5));
+    box.applyMatrix4(parent.matrixWorld);
+    this.frameBox(box);this.viewer.update(true);
+    return true;
+  }
   /** Center the current camera on a world box and zoom to fit it. */
   private frameBox(box:THREE.Box3){
     const center=box.getCenter(new THREE.Vector3()),location=this.viewer.getCameraLocationSettings();
@@ -1278,7 +1289,7 @@ export class CadViewport {
   /** Show a geometry diff over the presented scene; null leaves review mode. The diff must be computed against this scene. */
   setReview(diff:ReviewDiff|null){
     this.clearReview();
-    if(!diff||!this.presented||this.disposed)return;
+    if(!diff||(!diff.added.length&&!diff.removed.length)||!this.presented||this.disposed)return;
     const layer=(points:Float32Array,color:number,added:boolean)=>{
       if(!points.length)return;
       const geometry=new THREE.BufferGeometry();
@@ -1294,8 +1305,12 @@ export class CadViewport {
     };
     layer(diff.added,0x2fa84f,true);
     layer(diff.removed,0xe5484d,false);
+    // Both revisions use the current scene's display origin so mesh edits
+    // remain aligned even when the edit changes the model's bounds.
+    this.reviewGroup.position.fromArray(this.meshOrigin);
     this.viewer.setTransparent(true,false);
     this.viewer.scene.add(this.reviewGroup);
+    this.frameBox(new THREE.Box3().setFromObject(this.reviewGroup));
     this.viewer.update(true);
   }
   get reviewing(){return !!this.reviewGroup.parent;}

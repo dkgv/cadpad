@@ -239,6 +239,22 @@ async fn inspect(
         .map_err(error)
 }
 #[tauri::command]
+async fn resolve_builder_change(
+    core: State<'_, Core>,
+    workspace: String,
+    choice: String,
+) -> Result<Value, Value> {
+    core.dispatch(
+        &cadpad_core::tools::ToolContext {
+            actor: "local-user".into(),
+        },
+        "resolve_builder_change",
+        json!({"workspace_id": workspace, "choice": choice}),
+    )
+    .await
+    .map_err(error)
+}
+#[tauri::command]
 async fn artifact(
     core: State<'_, Core>,
     workspace: String,
@@ -331,6 +347,7 @@ fn main() {
             parameter,
             annotation,
             inspect,
+            resolve_builder_change,
             export,
             export_files,
             cancel_export,
