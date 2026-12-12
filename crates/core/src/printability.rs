@@ -88,6 +88,9 @@ pub struct PrintabilityReport {
     pub boundary_edges: usize,
     pub nonmanifold_edges: usize,
     pub degenerate_triangles: usize,
+    /// Triangles folded over themselves: coplanar, opposite-facing and
+    /// overlapping another triangle.
+    pub folded_faces: usize,
     pub bounds_mm: Bounds,
     pub exceeds_build_volume: Vec<String>,
     pub min_edge_mm: f64,
@@ -189,6 +192,15 @@ pub fn analyze(bytes: &[u8], preset: Preset, source: &str) -> Result<Printabilit
         }
     }
     let watertight = boundary == 0 && nonmanifold == 0;
+    let folded_faces = if watertight {
+        let soup: Vec<[[f32; 3]; 3]> = triangles
+            .iter()
+            .map(|triangle| triangle.map(|point| point.map(|c| c as f32)))
+            .collect();
+        crate::mesh_surface::fold_triangle_keys(&soup).len()
+    } else {
+        0
+    };
 
     let size = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
     let mut exceeds = Vec::new();
@@ -222,6 +234,16 @@ pub fn analyze(bytes: &[u8], preset: Preset, source: &str) -> Result<Printabilit
             "degenerate_triangles",
             "warning",
             format!("{degenerate} zero-area triangles may confuse slicers."),
+        );
+    }
+    if folded_faces > 0 {
+        warn(
+            &mut warnings,
+            "folded_faces",
+            "warning",
+            format!(
+                "{folded_faces} triangles are folded over themselves (coplanar, opposite-facing and overlapping)."
+            ),
         );
     }
     if !exceeds.is_empty() {
@@ -276,6 +298,7 @@ pub fn analyze(bytes: &[u8], preset: Preset, source: &str) -> Result<Printabilit
         boundary_edges: boundary,
         nonmanifold_edges: nonmanifold,
         degenerate_triangles: degenerate,
+        folded_faces,
         bounds_mm: Bounds { min, max, size },
         exceeds_build_volume: exceeds,
         min_edge_mm: if min_edge.is_finite() { min_edge } else { 0.0 },

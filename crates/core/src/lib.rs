@@ -23,6 +23,7 @@ mod mesh_edit;
 mod mesh_extend;
 mod mesh_flush;
 mod mesh_move_edge;
+mod mesh_source;
 mod mesh_step;
 mod mesh_surface;
 pub mod mesh_thumbnail;
@@ -121,6 +122,8 @@ pub struct Inputs {
     pub entry_point: String,
     #[serde(default)]
     pub assets: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) mesh_edits: BTreeMap<String, portable::MeshEditRecord>,
     #[serde(default)]
     pub dependencies: BTreeMap<String, String>,
 }
@@ -137,6 +140,7 @@ impl Default for Inputs {
             mechanism: json!({}),
             entry_point: "model.py".into(),
             assets: BTreeMap::new(),
+            mesh_edits: BTreeMap::new(),
             dependencies: BTreeMap::new(),
         }
     }
@@ -1041,6 +1045,10 @@ impl Core {
             if draft.inputs.mechanism == json!({}) && draft.inputs.parameters == json!({})
                 && let Some((entry, digest)) = project_entry::stl_model_asset(&draft.inputs)
             {
+                if draft.restore_revision.is_some() {
+                    self.restore_replaced_mesh_source(workspace_id, &entry, &draft.inputs)
+                        .await?;
+                }
                 slot = Some(self.construction_slot(cancel.clone()).await?);
                 stl_publication = Some(self.display_publication.read().await);
                 let model = self.publish_stl(workspace_id, &revision_id, draft.inputs.clone(),
@@ -1488,6 +1496,7 @@ impl Core {
                 | "export"
                 | "trace_mesh_edges"
                 | "mesh_edge_segments"
+                | "mesh_face_neighbors"
                 | "trace_cad_edge"
                 | "match_mesh_edge"
         ) {
@@ -1511,7 +1520,10 @@ impl Core {
             }
             self.query_stl(workspace_id, revision, model, inputs, method, args, receive)
                 .await?
-        } else if matches!(method, "trace_mesh_edges" | "mesh_edge_segments") {
+        } else if matches!(
+            method,
+            "trace_mesh_edges" | "mesh_edge_segments" | "mesh_face_neighbors"
+        ) {
             return Err(Error::domain(
                 "UNSUPPORTED_OPERATION",
                 "Edge adjacency tracing requires an STL mesh revision",

@@ -232,6 +232,9 @@ pub struct Inspect {
     pub pose_version: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_names: Option<bool>,
+    /// Return ordered context for multiple picks from the same revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_context: Option<bool>,
 }
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -258,6 +261,45 @@ struct PartSourceTrace {
     publication: Option<crate::geometry::SourceLocation>,
     /// Asset path when the linked source is a mesh or CAD exchange file.
     asset_path: Option<String>,
+    /// Python `show()` that wrote this STL, recorded by export_stl. Absent when
+    /// no export recorded one. The file name is not a substitute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    produced_by: Option<crate::mesh_source::MeshProducer>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ReplaceModel {
+    workspace_id: String,
+    expected_base_revision: String,
+    /// Project-relative path, such as `parts/knob.stl` or `parts/knobs.py`.
+    entry: String,
+    /// Builder id. Omit for an STL or STEP file (`$file`). Python models need the catalog id.
+    #[serde(default)]
+    builder: Option<String>,
+    /// Optional long-poll duration in milliseconds (0–30000). Defaults to 30000.
+    #[serde(default)]
+    wait_ms: Option<u64>,
+    /// Include raw worker logs when the build finishes within wait_ms.
+    #[serde(default)]
+    include_logs: Option<bool>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct SectionCheck {
+    before_extent_mm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    after_extent_mm: Option<f64>,
+    normal: [f64; 3],
+    /// What the two extents compare.
+    note: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct ReplaceModelReply {
+    job: crate::Job,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    section_check: Option<SectionCheck>,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
@@ -543,7 +585,7 @@ fn build_definitions() -> Vec<ToolSpec> {
         ),
         spec::<Inspect>(
             "inspect",
-            "Query CAD or STL mesh properties and distances between revision-scoped entities. The result reports exact CAD or mesh accuracy. Coordinates and lengths are millimetres; quaternions use xyzw.",
+            "Query CAD or STL mesh properties and distances between revision-scoped entities. Set local_context=true with multiple picks to retain pick order and report resolved face readings, fitted_round when a flat pick interrupts a cylinder, parallel-plane separations, and a riser relationship whose signed_separation_mm is the step height (picks[0] is the riser, picks[1] is the plane). A mesh face reports reading, planarity_error_mm, and section when it is a planar cut through a round section. Coordinates and lengths are millimetres; quaternions use xyzw.",
         ),
         spec::<TraceMeshEdges>(
             "trace_mesh_edges",
@@ -559,7 +601,7 @@ fn build_definitions() -> Vec<ToolSpec> {
         ),
         spec::<TracePartSource>(
             "trace_part_source",
-            "Use when the user asks where a selected face, edge, or part comes from. Pass its instance_id and current revision from the message or get_selection. Returns a Python show() file and line when known, or the path of a linked STL or STEP asset. Use read_source with start_line around the publication line, then find_symbol for the builder. This traces the containing part. Individual face and edge creation history is unavailable.",
+            "Use when the user asks where a selected face, edge, or part comes from. Pass its instance_id and current revision from the message or get_selection. Returns a Python show() file and line when known, or the path of a linked STL or STEP asset. produced_by is the Python show() recorded by export_stl; when it is absent, no builder was recorded and the file name is not one. Use read_source with start_line around the publication line, then find_symbol for the builder. This traces the containing part. Individual face and edge creation history is unavailable.",
         ),
         spec::<SetParameter>(
             "set_parameter",
@@ -676,7 +718,7 @@ fn build_definitions() -> Vec<ToolSpec> {
         ),
         spec::<crate::project_files::ExportStl>(
             "export_stl",
-            "Save 1 to 64 binary STL files from the current committed model directly into its saved project folder (macOS). Supply outputs with .stl paths relative to the project root or to the optional project-relative directory, and optional instance_id values from get_project. Omit instance_id for the entire posed assembly. Individual parts export in part-local coordinates, without the published position or mechanism pose. For mechanisms pass the current pose_version from get_motion. Destination directories must exist; use create_directory if needed. Existing files are preserved. Geometry is generated before saving, and filesystem failures are reported per file. Use export for a downloadable artifact.",
+            "Save 1 to 64 binary STL files from the current committed model directly into its saved project folder (macOS). Supply outputs with .stl paths relative to the project root or to the optional project-relative directory, and optional instance_id values from get_project. Omit instance_id for the entire posed assembly. Individual parts export in part-local coordinates, without the published position or mechanism pose. For mechanisms pass the current pose_version from get_motion. Destination directories must exist; use create_directory if needed. Existing files are preserved. Geometry is generated before saving, and filesystem failures are reported per file. Use export for a downloadable artifact. A part saved from a project Python show() is recorded as produced_by for trace_part_source. A generated STL view is not.",
         ),
         spec::<Undo>(
             "undo",
@@ -685,6 +727,42 @@ fn build_definitions() -> Vec<ToolSpec> {
         spec::<crate::mesh_ops::TransformMesh>(
             "transform_mesh",
             "Apply a rigid transform (translate mm, rotate axis+angle_deg, per-axis scale, mirror_axis) to a managed STL mesh asset, then rebuild as a new revision. Use for simple dimensional tweaks on STL assets — inspect get_project's assets map for the asset key. Only .stl assets qualify; CadQuery/BRep parts must be edited through source or set_parameter. Returns a build job; poll get_job.",
+        ),
+        spec::<crate::mesh_ops::RoundMeshCorner>(
+            "round_mesh_corner",
+            "Round a picked flat strip, ledge, lip or chamfer on the current standalone project STL into the corner it sits in: Cadpad finds the two faces on either side and stages a round tangent to both, over the strip's own length. Pass the user's pick as face. radius_mm defaults to the neighboring round's radius, which Cadpad measures; pass radius_mm only when the user gave one, and never a section's crest radius or a cylinder radius from a reading. When there is no neighboring round to measure, the edit fails and you ask the user. Returns draft_id, the operation chosen, and change (how far the surface moved and where). Build the draft to apply it. Use this whenever the user asks for an edge or face to be rounded or to follow a neighboring round.",
+        ),
+        spec::<crate::mesh_ops::MakeMeshFlush>(
+            "make_mesh_flush",
+            "Level the end of a picked face on the current standalone project STL with a reference, by raising it (adding material) or lowering it (removing material), by any distance when the result stays valid. Pass the out-of-level pick as face and what it should match as reference (a face) or reference_edge (an STL edge). A pad top (parallel to the reference) or a riser (perpendicular to it) is projected onto the reference plane, so neighboring walls extend or shrink to meet it. Any other face, such as a slanted strip, keeps its lower end and its far end moves: the face's boundary toward the level, plus the smooth faces that continue it and a small flat ledge at its height, slides along the faces beside it onto the level, and the face stretches and tilts to follow. The level is the reference's own plane when the end can reach it; otherwise it is the plane through the reference's extreme boundary along the move (for a side wall, its top end), which change.reading states, with the direction (raised or lowered) and the distance. reference_edge levels the end with that edge along the plane of a face that meets it. There is no distance limit; change.reading always states the distance moved. When the level is ambiguous, or the move would flip, fold or cross faces or leave the mesh open (for example lowering past the feature's base), the edit is refused with INVALID_REQUEST and the measured reason, and the refusal lists the faces next to the reference (ids, normals, extents along X, Y, Z) or the faces meeting the reference edge that you could pick instead; pick again. Height, top and bottom mean the model's +Z and -Z unless the user says otherwise; read a face's extent along Z from its reading (it spans Z lo-hi). An edge pick that should move onto another edge, a face or a point goes to move_mesh_edge. Returns draft_id, the operation chosen, and change. Build the draft to apply it.",
+        ),
+        spec::<crate::mesh_ops::MoveMeshEdge>(
+            "move_mesh_edge",
+            "Move a picked STL edge on the current standalone project STL onto a target and let the faces around it stretch and tilt to follow. Pass the edge as edge (an edge:N reference from get_selection or trace_mesh_edges; the collinear run of crease or open edges that continues it moves with it) and exactly one target: to_edge (onto the line through another edge; a parallel edge moves rigidly, otherwise each vertex is projected onto that line), to_face (onto that face's plane), to_point (the edge's line through the point) or offset_mm ([x, y, z] translation). direction ([x, y, z]) constrains the move to that direction instead of the shortest move, and fails when the direction cannot reach the target. Triangles squeezed to zero area by the move are removed. The edit is refused with UNSUPPORTED_EDIT, and the reason with measured numbers, when it would flip, fold or cross triangles or leave the mesh open. Returns draft_id, the operation, and change (how far the surface moved and where). Build the draft to apply it.",
+        ),
+        spec::<crate::mesh_ops::RemoveMeshStep>(
+            "remove_mesh_step",
+            "Close a step on the current standalone project STL: a small face (a sliver, seam or ledge) where two surfaces that run straight through it fail to line up, for example a rounded edge swept along an axis whose profile changes slightly partway along, or two flats of different height. inspect reads such a face as a step and names this tool. Pass the user's pick as face. The surface that runs the shorter distance along the sweep conforms: its outline, and every row of its surface along the sweep, moves onto the profile of the other side, so it stays a straight sweep, and the face collapses to zero area and is removed. Pass keep (a face or edge on the side that stays unchanged) to choose the side yourself; when the two sides run comparable distances and keep is missing the request is refused with INVALID_REQUEST and both lengths, and you ask the user or pass keep. A step of any size is taken when the result stays valid; the edit is refused with UNSUPPORTED_EDIT, and the reason with measured numbers, when it would flip, fold or cross triangles or leave the mesh open, or when the face is not a step. Returns draft_id, the operation, and change (change.reading says which side moved and by how much). Build the draft to apply it.",
+        ),
+        spec::<crate::mesh_ops::ExtendMeshFace>(
+            "extend_mesh_face",
+            "Carry a picked face out to an edge or another face on the current standalone project STL, replacing whatever lies in between (a round, a chamfer, a ledge, a sliver) with a sharp corner. Pass the face to carry out as face and exactly one stop: to_face (a face: its far boundary edge is the corner, and the face beyond it, not parallel to face, is the wall; a to_face that is itself a wall is taken as the wall) or to_edge (an edge:N: the corner's edge). Pass level_with (a face or an edge:N) to give face that pick's height first, the way make_mesh_flush does, then carry it out; a riser or sliver that closes to zero height in the process is removed. Every vertex of the strip between the face and the wall moves, row by row along the strip's sweep, onto the line where the face's plane meets the wall's plane, so the strip collapses and is removed and the face meets the wall in a sharp corner; end caps and the wall stay planar. Works at any scale and orientation, for convex and concave corners, adding or removing material; change.reading states which and how far. The edit is refused with UNSUPPORTED_EDIT, and the reason with measured sizes and angles, when the face and the wall are parallel, when the strip is not a sweep that maps row by row, or when it would flip, fold or cross triangles or leave the mesh open. Returns draft_id, the operation, and change. Build the draft to apply it.",
+        ),
+        spec::<crate::mesh_ops::RepairMeshFolds>(
+            "repair_mesh_folds",
+            "Remove faces folded over themselves from the current standalone project STL: coplanar triangles that face opposite ways and overlap (a zero-volume double layer). Each plane is laid out again over its net coverage and no vertex leaves its plane. inspect reports folded_triangles on a face that has them and check_printability reports folded_faces for the mesh. Fails with UNSUPPORTED_EDIT when the mesh has none. Other mesh edits run this first on their own. Returns draft_id, the operation, and change. Build the draft to apply it.",
+        ),
+        spec::<crate::mesh_ops::StageMeshEdit>(
+            "stage_mesh_edit",
+            "Validate and stage a batch of bounded edits on the current standalone project STL. Prefer round_mesh_corner and make_mesh_flush when the user picked the faces. continue_plane removes material on the positive side of a plane whose boundary contains every removed vertex. continue_cylinder replaces one flat patch with the neighboring round from fitted_round, rounding the corner with that radius when the round would stop short of the next face. round_corner replaces an edge strip with a round of radius_mm tangent to the faces on either side. drop_to_plane projects the connected step that holds region_point (its pad top and the risers that reach the plane) onto a reference plane, by any distance when the result stays valid and otherwise refused with the measured reason; the normal points toward the step. level_end moves the far end of the face through face_point and face_normal (its boundary toward the level, the smooth faces that continue it and a small flat ledge at its height) up or down onto a reference face or edge, adding or removing material. Returns draft_id, a geometric summary, and change: max_deviation_mm and changed bounds say how much the surface actually moved. Pass the draft to build to apply the edit as one revision of the open STL. UNSUPPORTED_EDIT means this mesh cannot take that edit. MESH_EDIT_FAILED is a defect in the edit: report it and do not work around it with other operations.",
+        ),
+        spec::<crate::mesh_ops::ReplaceMeshOriginal>(
+            "replace_mesh_original",
+            "Write the active edited standalone STL over its Explorer source file. Verifies the on-disk source still matches the edit's source digest, retains the prior bytes under .cadpad/mesh-edits for undo, validates the replacement, then rebuilds so the file watcher accepts the new source. Returns a build job_id; poll get_job. Use export_stl to Save As a copy without replacing the original.",
+        ),
+        spec::<ReplaceModel>(
+            "replace_model",
+            "Replace the open model with a project STL, STEP, or Python builder and build that revision. Pass entry and, for Python, the builder id. Use the builder recorded on the selection or from trace_part_source (produced_by). This commits a new revision of the current workspace and does not overwrite the open file. An STL mesh cannot be edited in place; rigid moves stay on transform_mesh. When a mesh face was selected, section_check reports how far the model extended along that face's normal inside its axial span, before and after.",
         ),
         spec::<CheckPrintability>(
             "check_printability",
@@ -748,6 +826,19 @@ fn build_definitions() -> Vec<ToolSpec> {
             "trace_cad_edge" => Some(result_schema::<CadEdgeTraceReply>()),
             "match_mesh_edge" => Some(result_schema::<MeshEdgeMatchResult>()),
             "trace_part_source" => Some(result_schema::<PartSourceTrace>()),
+            "replace_model" => Some(result_schema::<ReplaceModelReply>()),
+            "stage_mesh_edit" => Some(result_schema::<crate::mesh_ops::StagedMeshEdit>()),
+            "round_mesh_corner"
+            | "make_mesh_flush"
+            | "move_mesh_edge"
+            | "remove_mesh_step"
+            | "extend_mesh_face"
+            | "repair_mesh_folds" => {
+                Some(result_schema::<crate::mesh_ops::StagedSelectionEdit>())
+            }
+            "replace_mesh_original" => {
+                Some(result_schema::<crate::mesh_ops::ReplacedMeshOriginal>())
+            }
             "inspect" => Some(result_schema::<crate::geometry::InspectionReply>()),
             "check_printability" => {
                 Some(result_schema::<crate::printability::PrintabilityReport>())
@@ -918,10 +1009,22 @@ impl Core {
                             if activity.len() > 20 {
                                 activity.drain(..activity.len() - 20);
                             }
+                            // Queued and running jobs store null diagnostics, and Job
+                            // omits that key. Activity requires the field, so a missing
+                            // or null value becomes an empty object before parsing.
+                            // Sections are applied after this parse.
                             for job in activity {
-                                if let Some(diagnostics) = job.get_mut("diagnostics") {
-                                    *diagnostics = json!({"code":diagnostics["code"],"message":diagnostics["message"]});
-                                }
+                                let Some(object) = job.as_object_mut() else {
+                                    continue;
+                                };
+                                let projected = match object.get("diagnostics") {
+                                    Some(diagnostics) if !diagnostics.is_null() => json!({
+                                        "code": diagnostics["code"],
+                                        "message": diagnostics["message"]
+                                    }),
+                                    _ => json!({}),
+                                };
+                                object.insert("diagnostics".into(), projected);
                             }
                         }
                         let mut project: crate::project_result::Project =
@@ -1319,6 +1422,77 @@ impl Core {
                 let args: crate::mesh_ops::TransformMesh = parse(arguments)?;
                 Ok(json!(self.transform_mesh(&context.actor, args).await?))
             }
+            "stage_mesh_edit" => {
+                let args: crate::mesh_ops::StageMeshEdit = parse(arguments)?;
+                Ok(json!(self.stage_mesh_edit(&context.actor, args).await?))
+            }
+            "round_mesh_corner" => {
+                let args: crate::mesh_ops::RoundMeshCorner = parse(arguments)?;
+                Ok(json!(self.round_mesh_corner(&context.actor, args).await?))
+            }
+            "repair_mesh_folds" => {
+                let args: crate::mesh_ops::RepairMeshFolds = parse(arguments)?;
+                Ok(json!(self.repair_mesh_folds(&context.actor, args).await?))
+            }
+            "move_mesh_edge" => {
+                let args: crate::mesh_ops::MoveMeshEdge = parse(arguments)?;
+                Ok(json!(self.move_mesh_edge(&context.actor, args).await?))
+            }
+            "remove_mesh_step" => {
+                let args: crate::mesh_ops::RemoveMeshStep = parse(arguments)?;
+                Ok(json!(self.remove_mesh_step(&context.actor, args).await?))
+            }
+            "extend_mesh_face" => {
+                let args: crate::mesh_ops::ExtendMeshFace = parse(arguments)?;
+                Ok(json!(self.extend_mesh_face(&context.actor, args).await?))
+            }
+            "make_mesh_flush" => {
+                let args: crate::mesh_ops::MakeMeshFlush = parse(arguments)?;
+                Ok(json!(self.make_mesh_flush(&context.actor, args).await?))
+            }
+            "replace_mesh_original" => {
+                let args: crate::mesh_ops::ReplaceMeshOriginal = parse(arguments)?;
+                Ok(json!(
+                    self.replace_mesh_original(&context.actor, args).await?
+                ))
+            }
+            "replace_model" => {
+                let args: ReplaceModel = parse(arguments)?;
+                let wait_ms = args.wait_ms.unwrap_or(DEFAULT_JOB_WAIT_MS);
+                if wait_ms > MAX_JOB_WAIT_MS {
+                    return Err(Error::domain(
+                        "INVALID_REQUEST",
+                        "wait_ms must be between 0 and 30000",
+                    ));
+                }
+                let builder = model_builder(&args.entry, args.builder.as_deref())?;
+                let section =
+                    selected_mesh_section(self, &args.workspace_id, &args.expected_base_revision)
+                        .await;
+                let mut job = self
+                    .work_on_project_builder(
+                        &args.workspace_id,
+                        &args.expected_base_revision,
+                        &args.entry,
+                        &builder,
+                        &context.actor,
+                    )
+                    .await?;
+                if wait_ms > 0 {
+                    job = self
+                        .wait_job(
+                            &args.workspace_id,
+                            &job.id,
+                            std::time::Duration::from_millis(wait_ms),
+                            &context.actor,
+                        )
+                        .await?;
+                }
+                project_job_diagnostics(&mut job, args.include_logs);
+                let section_check =
+                    section_check_after(self, &args.workspace_id, &job, section).await;
+                Ok(json!(ReplaceModelReply { job, section_check }))
+            }
             "check_printability" => {
                 let args: CheckPrintability = parse(arguments)?;
                 Ok(json!(
@@ -1367,8 +1541,11 @@ impl Core {
             }
             "inspect" => {
                 let args: Inspect = parse(arguments)?;
+                let include_local_context =
+                    args.local_context.unwrap_or(false) && args.entities.len() > 1;
                 let mut payload = serde_json::to_value(&args)?;
                 payload.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+                payload.as_object_mut().unwrap().remove("local_context");
                 let result = self
                     .query_as_actor(
                         &context.actor,
@@ -1378,7 +1555,25 @@ impl Core {
                         payload,
                     )
                     .await?;
-                let reply: crate::geometry::InspectionReply = serde_json::from_value(result)?;
+                let mut reply: crate::geometry::InspectionReply = serde_json::from_value(result)?;
+                if include_local_context {
+                    let mut local = crate::geometry::local_context(&args.entities, &reply);
+                    let adjacency = self
+                        .display_face_adjacencies(&args.workspace_id, &args.entities)
+                        .await;
+                    for pick in &mut local.picks {
+                        if let Some(neighbors) = adjacency.get(&(
+                            pick.reference.instance_id.clone(),
+                            pick.reference.entity_id.clone(),
+                        )) {
+                            match neighbors {
+                                Ok(neighbors) => pick.adjacent_faces = neighbors.clone(),
+                                Err(reason) => pick.adjacency_note = Some(reason.clone()),
+                            }
+                        }
+                    }
+                    reply.local_context = Some(local);
+                }
                 Ok(json!(reply))
             }
             "trace_mesh_edges" => {
@@ -1472,11 +1667,19 @@ impl Core {
                     }
                     _ => (None, None),
                 };
+                let produced_by = asset_path.as_deref().and_then(|path| {
+                    workspaces[&args.workspace_id]
+                        .stored
+                        .project
+                        .as_ref()
+                        .and_then(|binding| crate::mesh_source::lookup(&binding.directory, path))
+                });
                 Ok(json!(PartSourceTrace {
                     revision: args.revision,
                     instance_id: args.instance_id,
                     publication,
-                    asset_path
+                    asset_path,
+                    produced_by,
                 }))
             }
             "set_parameter" => {
@@ -1691,5 +1894,354 @@ fn project_job_diagnostics(job: &mut crate::Job, include_logs: Option<bool>) {
                 details.remove("logs_truncated");
             }
         }
+    }
+}
+
+fn model_builder(entry: &str, builder: Option<&str>) -> Result<String> {
+    crate::portable::relative(entry)?;
+    let builder = match builder.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(builder) => builder.to_string(),
+        None if crate::portable::model_file_format(entry).is_some() => "$file".into(),
+        None => {
+            return Err(Error::domain(
+                "INVALID_REQUEST",
+                "Python models need a builder id",
+            ));
+        }
+    };
+    if builder.is_empty()
+        || builder.len() > 128
+        || builder.contains(['/', '\\'])
+        || builder.chars().any(char::is_control)
+    {
+        return Err(Error::domain("INVALID_REQUEST", "Invalid builder id"));
+    }
+    if builder == "$file" && crate::portable::model_file_format(entry).is_none() {
+        return Err(Error::domain(
+            "INVALID_REQUEST",
+            "Only STL and STEP files open with builder $file",
+        ));
+    }
+    if builder != "$file" && !entry.to_ascii_lowercase().ends_with(".py") {
+        return Err(Error::domain(
+            "INVALID_REQUEST",
+            "A Python model path has to end in .py",
+        ));
+    }
+    Ok(builder)
+}
+
+enum SectionExtent {
+    Measured(f64),
+    OutsideSpan,
+    Unmeasured,
+}
+
+/// The selected mesh face's round section, measured before the workspace is
+/// retargeted. Absent when the open model is not an STL or no face is selected.
+async fn selected_mesh_section(
+    core: &Core,
+    workspace: &str,
+    revision: &str,
+) -> Option<crate::geometry::MeshSection> {
+    let selection: crate::geometry::SelectionReply =
+        serde_json::from_value(core.get_selection(workspace).await.ok()?).ok()?;
+    if selection.revision != revision || selection.expired {
+        return None;
+    }
+    let face = selection
+        .entities
+        .iter()
+        .find(|entity| entity.revision == revision && entity.entity_id.starts_with("face:"))?;
+    let index = face.entity_id.strip_prefix("face:")?.parse().ok()?;
+    let model = {
+        let workspaces = core.workspace(workspace).await.ok()?;
+        let stored = &workspaces.get(workspace)?.stored;
+        if stored.current != revision {
+            return None;
+        }
+        stored.current_revision().model.clone()
+    };
+    if !crate::stl_model::is_mesh(&model) {
+        return None;
+    }
+    let part = model["parts"]
+        .as_array()?
+        .iter()
+        .find(|part| part["instance_id"].as_str() == Some(face.instance_id.as_str()))?;
+    let buffers = &part["mesh"]["buffers"];
+    let vertices_handle = buffers["vertices"]["handle"].as_str()?;
+    let counts_handle = buffers["triangles_per_face"]["handle"].as_str()?;
+    let (vertices, counts) = tokio::try_join!(
+        core.read_artifact(workspace, revision, vertices_handle),
+        core.read_artifact(workspace, revision, counts_handle),
+    )
+    .ok()?;
+    let (all, face_tris) = stl_face_triangles(&vertices, &counts, index)?;
+    crate::mesh_reading::read_face(&all, &face_tris).section
+}
+
+async fn section_check_after(
+    core: &Core,
+    workspace: &str,
+    job: &crate::Job,
+    section: Option<crate::geometry::MeshSection>,
+) -> Option<SectionCheck> {
+    let section = section?;
+    let (after, note) = if job.state == crate::JobState::Succeeded {
+        if let Some(revision) = job.resulting_revision.as_deref() {
+            match committed_extent(core, workspace, revision, &section).await {
+                SectionExtent::Measured(extent) => (
+                    Some(extent),
+                    "Extent along the selected face normal inside its axial span, before and after. before_extent_mm is the open mesh; after_extent_mm is the committed model.",
+                ),
+                SectionExtent::OutsideSpan => (
+                    None,
+                    "The committed model has no vertices inside the selected face's axial span, so after_extent_mm is absent. before_extent_mm is the open mesh along that normal.",
+                ),
+                SectionExtent::Unmeasured => (
+                    None,
+                    "The committed model could not be measured, so after_extent_mm is absent. before_extent_mm is the open mesh along the selected face normal inside its axial span.",
+                ),
+            }
+        } else {
+            (
+                None,
+                "The build did not commit a new revision. before_extent_mm is how far the open mesh extended along the selected face normal inside its axial span.",
+            )
+        }
+    } else {
+        (
+            None,
+            "The build did not commit a new revision. before_extent_mm is how far the open mesh extended along the selected face normal inside its axial span.",
+        )
+    };
+    Some(SectionCheck {
+        before_extent_mm: section.extent_mm,
+        after_extent_mm: after,
+        normal: section.normal,
+        note: note.into(),
+    })
+}
+
+async fn committed_extent(
+    core: &Core,
+    workspace: &str,
+    revision: &str,
+    section: &crate::geometry::MeshSection,
+) -> SectionExtent {
+    let model = {
+        let Ok(workspaces) = core.workspace(workspace).await else {
+            return SectionExtent::Unmeasured;
+        };
+        let Some(stored) = workspaces.get(workspace).map(|ws| &ws.stored) else {
+            return SectionExtent::Unmeasured;
+        };
+        if stored.current == revision {
+            stored.current_revision().model.clone()
+        } else {
+            match stored.revisions.load(revision).await {
+                Ok(loaded) => loaded.model.clone(),
+                Err(_) => return SectionExtent::Unmeasured,
+            }
+        }
+    };
+    let Some(parts) = model["parts"].as_array() else {
+        return SectionExtent::Unmeasured;
+    };
+    let mut points = Vec::new();
+    let mut read_any = false;
+    for part in parts {
+        let Some(handle) = part["mesh"]["buffers"]["vertices"]["handle"].as_str() else {
+            continue;
+        };
+        let Ok(bytes) = core
+            .read_revision_artifact(workspace, revision, handle)
+            .await
+        else {
+            continue;
+        };
+        read_any = true;
+        points.extend(xyz_points(&bytes, part_offset(part)));
+    }
+    if !read_any {
+        return SectionExtent::Unmeasured;
+    }
+    match crate::mesh_reading::extent_in_section(&points, section) {
+        Some(extent) => SectionExtent::Measured(extent),
+        None => SectionExtent::OutsideSpan,
+    }
+}
+
+fn part_offset(part: &Value) -> glam::DVec3 {
+    let at = part["position"].as_array();
+    let coordinate = |index: usize| {
+        at.and_then(|values| values.get(index))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+    };
+    glam::DVec3::new(coordinate(0), coordinate(1), coordinate(2))
+}
+
+fn xyz_points(bytes: &[u8], offset: glam::DVec3) -> Vec<glam::DVec3> {
+    bytes
+        .chunks_exact(12)
+        .map(|chunk| {
+            let coordinate = |index: usize| {
+                f32::from_le_bytes(chunk[index..index + 4].try_into().unwrap()) as f64
+            };
+            glam::DVec3::new(coordinate(0), coordinate(4), coordinate(8)) + offset
+        })
+        .collect()
+}
+
+fn stl_face_triangles(
+    vertices: &[u8],
+    counts: &[u8],
+    index: usize,
+) -> Option<(Vec<[glam::DVec3; 3]>, Vec<[glam::DVec3; 3]>)> {
+    if !counts.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut spans = vec![0usize];
+    for count in counts.chunks_exact(4) {
+        let count = u32::from_le_bytes(count.try_into().ok()?) as usize;
+        spans.push(spans.last().copied()? + count);
+    }
+    let end = *spans.last()?;
+    if end.checked_mul(36)? != vertices.len() || index + 1 >= spans.len() {
+        return None;
+    }
+    let decode = |bytes: &[u8]| -> Option<Vec<[glam::DVec3; 3]>> {
+        if !bytes.len().is_multiple_of(36) {
+            return None;
+        }
+        Some(
+            bytes
+                .chunks_exact(36)
+                .map(|triangle| {
+                    std::array::from_fn(|corner| {
+                        let offset = corner * 12;
+                        glam::DVec3::new(
+                            f32::from_le_bytes(triangle[offset..offset + 4].try_into().unwrap())
+                                as f64,
+                            f32::from_le_bytes(triangle[offset + 4..offset + 8].try_into().unwrap())
+                                as f64,
+                            f32::from_le_bytes(
+                                triangle[offset + 8..offset + 12].try_into().unwrap(),
+                            ) as f64,
+                        )
+                    })
+                })
+                .collect(),
+        )
+    };
+    Some((
+        decode(vertices)?,
+        decode(&vertices[spans[index] * 36..spans[index + 1] * 36])?,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Core, Job, worker::WorkerConfig};
+
+    #[test]
+    fn a_face_slice_uses_the_triangle_counts() {
+        let triangle = |y: f32| {
+            let mut bytes = Vec::new();
+            for point in [[0.0, y, 0.0], [1.0, y, 0.0], [0.0, y, 1.0]] {
+                for coordinate in point {
+                    bytes.extend(coordinate.to_le_bytes());
+                }
+            }
+            bytes
+        };
+        let mut vertices = triangle(0.0);
+        vertices.extend(triangle(2.0));
+        let counts: Vec<u8> = [1u32, 1].into_iter().flat_map(u32::to_le_bytes).collect();
+        let (all, face) = stl_face_triangles(&vertices, &counts, 1).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(face.len(), 1);
+        assert!((face[0][0].y - 2.0).abs() < 1e-6);
+        assert!(stl_face_triangles(&vertices, &counts, 2).is_none());
+    }
+
+    #[tokio::test]
+    async fn get_project_fills_diagnostics_for_inflight_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(
+            dir.path().into(),
+            WorkerConfig::bundled("unused-worker".into()),
+        )
+        .await
+        .unwrap();
+        let context = ToolContext {
+            actor: "external-session".into(),
+        };
+        let ws = core.create_workspace("local-user").await.unwrap();
+        {
+            let mut all = core.workspaces.lock().await;
+            let stored = &mut all.get_mut(&ws).unwrap().stored;
+            let queued: Job = serde_json::from_value(json!({
+                "id": "queued",
+                "draft_id": "draft",
+                "actor": "local-user",
+                "state": "running",
+                "diagnostics": null,
+                "created_at": 1
+            }))
+            .unwrap();
+            let failed: Job = serde_json::from_value(json!({
+                "id": "failed",
+                "draft_id": "draft",
+                "actor": "local-user",
+                "state": "failed",
+                "diagnostics": {
+                    "code": "BUILD_FAILED",
+                    "message": "boom",
+                    "details": {"logs": "traceback"}
+                },
+                "created_at": 2
+            }))
+            .unwrap();
+            stored.jobs.insert(queued.id.clone(), queued);
+            stored.jobs.insert(failed.id.clone(), failed);
+        }
+
+        let schema = jsonschema::validator_for(
+            definition("get_project")
+                .unwrap()
+                .output_schema
+                .as_ref()
+                .unwrap(),
+        )
+        .unwrap();
+        let project = core
+            .dispatch(&context, "get_project", json!({"workspace_id": ws}))
+            .await
+            .unwrap();
+        assert!(schema.is_valid(&project), "{project}");
+        let activity = project["activity"].as_array().unwrap();
+        assert_eq!(activity.len(), 2);
+        assert_eq!(activity[0]["id"], "queued");
+        assert_eq!(activity[0]["state"], "running");
+        assert_eq!(activity[0]["diagnostics"], json!({}));
+        assert_eq!(activity[1]["diagnostics"]["code"], "BUILD_FAILED");
+        assert_eq!(activity[1]["diagnostics"]["message"], "boom");
+        assert!(activity[1]["diagnostics"].get("details").is_none());
+
+        let header = core
+            .dispatch(
+                &context,
+                "get_project",
+                json!({"workspace_id": ws, "sections": []}),
+            )
+            .await
+            .unwrap();
+        assert!(schema.is_valid(&header), "{header}");
+        assert!(header.get("activity").is_none());
+        assert_eq!(header["revision"], project["revision"]);
     }
 }

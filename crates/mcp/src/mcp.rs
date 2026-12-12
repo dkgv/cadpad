@@ -52,7 +52,7 @@ impl ServerHandler for Bridge {
                 .build(),
         );
         info.server_info = Implementation::new("cadpad-mcp", env!("CARGO_PKG_VERSION"));
-        info.instructions=Some("Cadpad connects to a running desktop app. Call get_project to discover workspace IDs, then use an explicit workspace_id and expected revision (pass sections=[] or only the sections you need when you do not need the full project payload). Use find_symbol to locate Python definitions, imports and calls across a project. Use search_source to locate literal text across project Python files or in one path. Publication hits can carry whole-part entities for inspect and instance IDs shared with capture metadata. Use the hit path and read_source with start_line to read around a match or a component source location. Use trace_mesh_edges for selected STL edge adjacency and trace_part_source for component publication or asset paths. Use match_mesh_edge with a corresponding CAD model, then trace_cad_edge for native adjacency and source evidence. Stage Python with update_source and build the draft (build waits up to 30s by default; only call get_job if it returns queued or running), inspect exact geometry, and repair failed drafts. Never infer exact dimensions from pixels. Python cached_shape(unique_name,builder), also context.cached_shape, optionally reuses deterministic CadQuery Shapes (.val() for Workplanes). Callbacks must depend only on project source, published parameters, managed assets and pinned dependencies; never cache I/O, time/randomness, side effects or mutable external state. Source still executes and invalid caches rebuild. If project files were edited outside Cadpad, redraw_canvas re-presents the viewport and re-checks the saved folder; external reloads and builds finish asynchronously, so poll get_project with sections=[] before claiming the new revision is displayed. No shell or independent headless workspace is exposed.".into());
+        info.instructions=Some("Cadpad connects to a running desktop app. Call get_project to discover workspace IDs, then use an explicit workspace_id and expected revision (pass sections=[] or only the sections you need when you do not need the full project payload). Use find_symbol to locate Python definitions, imports and calls across a project. Use search_source to locate literal text across project Python files or in one path. Publication hits can carry whole-part entities for inspect and instance IDs shared with capture metadata. Use the hit path and read_source with start_line to read around a match or a component source location. Use trace_mesh_edges for selected STL edge adjacency and trace_part_source for component publication or asset paths. Use match_mesh_edge with a corresponding CAD model, then trace_cad_edge for native adjacency and source evidence. Stage Python with update_source and build the draft (build waits up to 30s by default; only call get_job if it returns queued or running), inspect exact geometry, and repair failed drafts. Never infer exact dimensions from pixels. Python cached_shape(unique_name,builder), also context.cached_shape, optionally reuses deterministic CadQuery Shapes (.val() for Workplanes). Callbacks must depend only on project source, published parameters, managed assets and pinned dependencies; never cache I/O, time/randomness, side effects or mutable external state. Source still executes and invalid caches rebuild. If project files were edited outside Cadpad, redraw_canvas re-presents the viewport and re-checks the saved folder; external reloads and builds finish asynchronously, so poll get_project with sections=[] before claiming the new revision is displayed. When the result is a new model file, or you renamed the open file and wrote a replacement, call open_model so the canvas shows that file. redraw_canvas does not switch files. No shell or independent headless workspace is exposed.".into());
         info
     }
     async fn list_tools(
@@ -319,6 +319,46 @@ mod uri_tests {
             "cadpad://w/r/%2fetc",
         ] {
             assert!(parse_resource_uri(uri).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod mesh_edge_tool_tests {
+    use cadpad_core::tools;
+
+    /// Offline discovery lists move_mesh_edge with a strict input schema.
+    #[test]
+    fn the_tool_list_offers_move_mesh_edge_with_its_targets() {
+        let definitions = tools::input_definitions();
+        let tool = definitions
+            .iter()
+            .find(|tool| tool.name == "move_mesh_edge")
+            .expect("move_mesh_edge is listed");
+        assert!(tool.description.contains("to_edge"));
+        let schema = &tool.input_schema;
+        assert_eq!(schema["additionalProperties"], false);
+        let properties = schema["properties"].as_object().unwrap();
+        for name in [
+            "workspace_id",
+            "expected_base_revision",
+            "edge",
+            "to_edge",
+            "to_face",
+            "to_point",
+            "offset_mm",
+            "direction",
+        ] {
+            assert!(properties.contains_key(name), "missing {name}");
+        }
+        let required: Vec<_> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|name| name.as_str())
+            .collect();
+        for name in ["workspace_id", "expected_base_revision", "edge"] {
+            assert!(required.contains(&name), "{name} must be required");
         }
     }
 }

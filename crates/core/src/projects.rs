@@ -370,7 +370,10 @@ impl Core {
             crate::project_entry::keep_model_view_entry(&inputs, &mut loaded.inputs);
         }
         let model_file_changed = model_file.as_ref().is_some_and(|(_, asset)| {
-            model_file_hash.as_deref() != inputs.assets.get(asset).map(String::as_str)
+            let expected = inputs.mesh_edits.get(asset)
+                .map(|record| record.source_digest.as_str())
+                .or_else(|| inputs.assets.get(asset).map(String::as_str));
+            model_file_hash.as_deref() != expected
         });
         let changed = loaded.fingerprint != binding.fingerprint || model_file_changed;
         let fingerprint = if model_file.is_some() {
@@ -571,14 +574,25 @@ impl Core {
         }
         let mut inputs = loaded.inputs;
         if ws.stored.model_parent.is_some() {
+            let current = &ws.stored.current_revision().inputs;
             crate::project_entry::keep_model_view_entry(
-                &ws.stored.current_revision().inputs,
+                current,
                 &mut inputs,
             );
             if let Some((_, asset)) = &model_file {
-                if let Some((digest, _)) = &model_file_blob {
+                if let Some(record) = current.mesh_edits.get(asset) {
+                    if model_file_blob.as_ref().map(|(digest, _)| digest) != Some(&record.source_digest) {
+                        return Err(Error::domain("REVISION_CONFLICT", "The source STL changed on disk. Save the edited mesh separately before adopting a new source."));
+                    }
+                    if !inputs.mesh_edits.contains_key(asset) {
+                        inputs.assets.insert(asset.clone(), record.mesh_digest.clone());
+                        inputs.mesh_edits.insert(asset.clone(), record.clone());
+                    }
+                } else if let Some((digest, _)) = &model_file_blob
+                    && !inputs.mesh_edits.contains_key(asset)
+                {
                     inputs.assets.insert(asset.clone(), digest.clone());
-                } else {
+                } else if !inputs.mesh_edits.contains_key(asset) {
                     inputs.assets.remove(asset);
                 }
             }

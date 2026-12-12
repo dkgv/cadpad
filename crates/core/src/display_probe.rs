@@ -10,6 +10,125 @@ use crate::requirements::placed::faces::FaceProbe;
 use crate::tools::Entity;
 use crate::{Core, stl_model};
 use glam::{DMat3, DVec3};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Shared triangle edges between displayed faces. Faces can have duplicated
+/// vertex indices, so edges are keyed by their quantized coordinates.
+pub(crate) fn face_adjacency_from_buffers(
+    vertices: &[u8],
+    triangles: &[u8],
+    per_face: &[u8],
+    face_ids: &[String],
+    entity_id: &str,
+) -> Result<Vec<crate::geometry::FaceAdjacency>, String> {
+    let vertices = f32s(vertices)?;
+    let triangles = u32s(triangles)?;
+    let counts = u32s(per_face)?;
+    if counts.len() != face_ids.len() {
+        return Err("display face metadata is inconsistent".into());
+    }
+    let selected = face_ids
+        .iter()
+        .position(|id| id == entity_id)
+        .ok_or_else(|| format!("{entity_id} is not a displayed face"))?;
+    let total_triangles: usize = counts.iter().map(|count| *count as usize).sum();
+    const MAX_DISPLAY_TRIANGLES: usize = 2_000_000;
+    const MAX_SELECTED_FACE_TRIANGLES: usize = 100_000;
+    if total_triangles > MAX_DISPLAY_TRIANGLES {
+        return Err(format!(
+            "local adjacency skipped: display has {total_triangles} triangles; limit is {MAX_DISPLAY_TRIANGLES}"
+        ));
+    }
+    let selected_count = *counts
+        .get(selected)
+        .ok_or("face is not in the display mesh")? as usize;
+    if selected_count > MAX_SELECTED_FACE_TRIANGLES {
+        return Err(format!(
+            "local adjacency skipped: selected face has {selected_count} triangles; limit is {MAX_SELECTED_FACE_TRIANGLES}"
+        ));
+    }
+    let quantized = |index: u32| -> Result<[i64; 3], String> {
+        let start = index as usize * 3;
+        let point = vertices
+            .get(start..start + 3)
+            .ok_or("display triangle refers past the vertices")?;
+        Ok([
+            (point[0] * 100_000.0).round() as i64,
+            (point[1] * 100_000.0).round() as i64,
+            (point[2] * 100_000.0).round() as i64,
+        ])
+    };
+    if total_triangles.checked_mul(3) != Some(triangles.len()) {
+        return Err("display face triangle counts do not match the index buffer".into());
+    }
+    let mut selected_edges = BTreeSet::new();
+    let mut face_spans = Vec::with_capacity(counts.len());
+    let mut offset = 0usize;
+    for (face_index, count) in counts.iter().enumerate() {
+        let end = offset
+            .checked_add(*count as usize)
+            .ok_or("display triangle count overflow")?;
+        let indices = triangles
+            .get(offset * 3..end * 3)
+            .ok_or("display triangles are truncated")?;
+        face_spans.push((offset, end));
+        if face_index == selected {
+            for tri in indices.chunks_exact(3) {
+                let points = [quantized(tri[0])?, quantized(tri[1])?, quantized(tri[2])?];
+                for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                    selected_edges.insert(if points[a] <= points[b] {
+                        (points[a], points[b])
+                    } else {
+                        (points[b], points[a])
+                    });
+                }
+            }
+        }
+        offset = end;
+    }
+    let mut shared_edges: BTreeMap<usize, BTreeSet<([i64; 3], [i64; 3])>> = BTreeMap::new();
+    for (face_index, (start, end)) in face_spans.into_iter().enumerate() {
+        if face_index == selected {
+            continue;
+        }
+        let indices = &triangles[start * 3..end * 3];
+        for tri in indices.chunks_exact(3) {
+            let points = [quantized(tri[0])?, quantized(tri[1])?, quantized(tri[2])?];
+            for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                let edge = if points[a] <= points[b] {
+                    (points[a], points[b])
+                } else {
+                    (points[b], points[a])
+                };
+                if selected_edges.contains(&edge) {
+                    shared_edges.entry(face_index).or_default().insert(edge);
+                }
+            }
+        }
+    }
+    Ok(shared_edges
+        .into_iter()
+        .map(|(index, edges)| {
+            let length = edges
+                .iter()
+                .map(|edge| {
+                    DVec3::new(
+                        (edge.0[0] - edge.1[0]) as f64,
+                        (edge.0[1] - edge.1[1]) as f64,
+                        (edge.0[2] - edge.1[2]) as f64,
+                    )
+                    .length()
+                        / 100_000.0
+                })
+                .sum::<f64>();
+            crate::geometry::FaceAdjacency {
+                face_id: face_ids[index].clone(),
+                shared_edge_count: edges.len(),
+                shared_boundary_length_mm: (length * 1000.0).round() / 1000.0,
+            }
+        })
+        .collect())
+}
 
 /// Normals within this angle of the mean normal make a face planar.
 const PLANAR_COS: f64 = 0.999_847_7; // cos(1 degree)
@@ -156,6 +275,100 @@ fn cylinder_radius(corners: &[DVec3], normals: &[(DVec3, f64)]) -> Option<f64> {
 }
 
 impl Core {
+    /// Read each selected STL instance's display artifacts once, then return
+    /// exact shared-edge evidence for all selected faces in that instance.
+    pub(crate) async fn display_face_adjacencies(
+        &self,
+        workspace: &str,
+        entities: &[Entity],
+    ) -> std::collections::BTreeMap<
+        (String, String),
+        Result<Vec<crate::geometry::FaceAdjacency>, String>,
+    > {
+        let Some(revision) = entities.first().map(|entity| entity.revision.as_str()) else {
+            return Default::default();
+        };
+        let model = {
+            let Ok(workspaces) = self.workspace(workspace).await else {
+                return Default::default();
+            };
+            let Some(stored) = workspaces.get(workspace).map(|workspace| &workspace.stored) else {
+                return Default::default();
+            };
+            if stored.current == revision {
+                stored.current_revision().model.clone()
+            } else {
+                let Ok(loaded) = stored.revisions.load(revision).await else {
+                    return Default::default();
+                };
+                loaded.model.clone()
+            }
+        };
+        if !stl_model::is_mesh(&model) {
+            return Default::default();
+        }
+        let Some(parts) = model["parts"].as_array() else {
+            return Default::default();
+        };
+        let mut results = std::collections::BTreeMap::new();
+        let mut instances = BTreeSet::new();
+        for entity in entities {
+            if entity.revision != entities[0].revision
+                || !instances.insert(entity.instance_id.clone())
+            {
+                continue;
+            }
+            let Some(part) = parts
+                .iter()
+                .find(|p| p["instance_id"] == entity.instance_id)
+            else {
+                continue;
+            };
+            let mesh = &part["mesh"];
+            let Some(face_ids) = mesh["face_ids"].as_array().map(|ids| {
+                ids.iter()
+                    .map(|v| v.as_str().unwrap_or_default().to_owned())
+                    .collect::<Vec<_>>()
+            }) else {
+                continue;
+            };
+            let buffers = &mesh["buffers"];
+            let handle = |name: &str| buffers[name]["handle"].as_str();
+            let (Some(vh), Some(th), Some(ch)) = (
+                handle("vertices"),
+                handle("triangles"),
+                handle("triangles_per_face"),
+            ) else {
+                continue;
+            };
+            let (vertices, triangles, counts) = tokio::join!(
+                self.read_revision_artifact(workspace, &entities[0].revision, vh),
+                self.read_revision_artifact(workspace, &entities[0].revision, th),
+                self.read_revision_artifact(workspace, &entities[0].revision, ch),
+            );
+            let (Ok(vertices), Ok(triangles), Ok(counts)) = (vertices, triangles, counts) else {
+                continue;
+            };
+            for entity in entities
+                .iter()
+                .filter(|e| e.instance_id == part["instance_id"].as_str().unwrap_or_default())
+            {
+                let neighbors = face_adjacency_from_buffers(
+                    &vertices,
+                    &triangles,
+                    &counts,
+                    &face_ids,
+                    &entity.entity_id,
+                );
+                results.insert(
+                    (entity.instance_id.clone(), entity.entity_id.clone()),
+                    neighbors,
+                );
+            }
+        }
+        results
+    }
+
     /// The probe of a picked face of a code model, from the stored display
     /// mesh of its revision (current or older). `None` when the display mesh
     /// is not there to read (unknown revision, a mesh model, buffers missing
@@ -228,6 +441,28 @@ mod tests {
     }
     fn bytes_u(v: &[u32]) -> Vec<u8> {
         v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn shared_display_edge_reports_adjacent_face_and_length() {
+        // Two triangles with duplicated vertex indices share the diagonal
+        // from (1, 0, 0) to (0, 1, 0).
+        let vertices = bytes_f(&[
+            0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 1., 0., 1., 0., 0., 1., 1., 0.,
+        ]);
+        let triangles = bytes_u(&[0, 1, 2, 3, 4, 5]);
+        let adjacency = face_adjacency_from_buffers(
+            &vertices,
+            &triangles,
+            &bytes_u(&[1, 1]),
+            &["face:a".into(), "face:b".into()],
+            "face:a",
+        )
+        .unwrap();
+        assert_eq!(adjacency.len(), 1);
+        assert_eq!(adjacency[0].face_id, "face:b");
+        assert_eq!(adjacency[0].shared_edge_count, 1);
+        assert!((adjacency[0].shared_boundary_length_mm - 2.0_f64.sqrt()).abs() < 1e-3);
     }
 
     /// A cube [0,2]^3 with six display faces of two triangles each (face

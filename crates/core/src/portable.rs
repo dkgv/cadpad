@@ -2,6 +2,7 @@
 //! snapshots. Credentials, UI preferences, workers and derived meshes stay out.
 use crate::{Error, Inputs, Result, Revision, id, validate_path};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -12,7 +13,12 @@ use std::{
 
 pub const SOURCE_FILE_LIMIT: usize = 4096;
 pub const PROJECT_BROWSER_SOURCE: &str = "# Cadpad project browser. Select a part in Explorer.\n";
+/// Empty model file written for File → New and Explorer → New Model.
+pub const STARTER_SOURCE: &str = "# Describe a part to get started.\n";
 pub const GENERATED_ENTRY_HEADER: &str = "# Generated Cadpad entry point.";
+pub fn is_starter_source(source: &str) -> bool {
+    source.trim() == STARTER_SOURCE.trim()
+}
 /// Folder projects keep generated entry points under `.cadpad/entries/` so
 /// they do not clutter the user's source tree. Revisions still key them by
 /// their plain file name, so builds, fingerprints and history are unchanged.
@@ -51,6 +57,16 @@ pub(crate) fn project_import_key(entry: &str) -> Option<String> {
     is_generated_project_import(&name).then_some(name)
 }
 
+pub(crate) fn mesh_edit_key(entry: &str) -> Option<String> {
+    if model_file_format(entry) != Some("stl") {
+        return None;
+    }
+    match entry.strip_prefix("assets/") {
+        Some(asset) => relative(asset).ok().map(|()| asset.to_owned()),
+        None => project_import_key(entry),
+    }
+}
+
 /// Entry path whose generated adapter imports `asset`, when `asset` is a
 /// project-file copy key.
 pub(crate) fn original_model_for_import(
@@ -80,6 +96,88 @@ pub const ASSET_LIMIT: usize = 256 * 1024 * 1024;
 /// Every managed mesh in one project, together.
 pub(crate) const TOTAL_LIMIT: usize = 1024 * 1024 * 1024;
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MeshEditRecord {
+    pub source_digest: String,
+    pub mesh_digest: String,
+    pub operations: Value,
+}
+
+fn edited_mesh_path(digest: &str) -> String {
+    format!(".cadpad/mesh-edits/{digest}.stl")
+}
+
+pub(crate) fn read_edited_project_mesh(root: &Path, entry: &str) -> Result<Option<Vec<u8>>> {
+    let Some(key) = mesh_edit_key(entry) else {
+        return Ok(None);
+    };
+    if metadata_directory(root)? == root {
+        return Ok(None);
+    }
+    let manifest = read_manifest(root)?;
+    let Some(record) = manifest.mesh_edits.get(&key) else {
+        return Ok(None);
+    };
+    if !valid_hash(&record.mesh_digest) || !manifest.assets.contains(&key) {
+        return Err(Error::domain("INVALID_REQUEST", "Invalid edited STL record"));
+    }
+    let bytes = read_bounded(&checked_path(root, &edited_mesh_path(&record.mesh_digest))?, ASSET_LIMIT)?;
+    if bytes_hash(&bytes) != record.mesh_digest {
+        return Err(Error::domain("INVALID_GEOMETRY", "Saved edited STL is missing or changed"));
+    }
+    Ok(Some(bytes))
+}
+
+/// Keep the pre-replace source STL under `.cadpad/mesh-edits/` for undo/recovery.
+pub(crate) fn retain_mesh_source(root: &Path, source_digest: &str, bytes: &[u8]) -> Result<()> {
+    if !valid_hash(source_digest) || bytes_hash(bytes) != source_digest {
+        return Err(Error::domain(
+            "INVALID_GEOMETRY",
+            "Retained STL digest mismatch",
+        ));
+    }
+    if metadata_directory(root)? == root {
+        return Err(Error::domain(
+            "INVALID_REQUEST",
+            "Save this model to a project folder first",
+        ));
+    }
+    let path = edited_mesh_path(source_digest);
+    if checked_path(root, &path)?.is_file() {
+        let existing = read_bounded(&checked_path(root, &path)?, ASSET_LIMIT)?;
+        if bytes_hash(&existing) == source_digest {
+            return Ok(());
+        }
+    }
+    atomic_write(root, &path, bytes)
+}
+
+/// When undoing past Replace Original, put the retained prior source back on disk.
+pub(crate) fn restore_mesh_source(root: &Path, entry: &str, source_digest: &str) -> Result<()> {
+    if !valid_hash(source_digest) {
+        return Err(Error::domain("INVALID_REQUEST", "Invalid retained STL digest"));
+    }
+    if metadata_directory(root)? == root {
+        return Ok(());
+    }
+    let current = read_bounded(&checked_path(root, entry)?, ASSET_LIMIT)?;
+    if bytes_hash(&current) == source_digest {
+        return Ok(());
+    }
+    let retained = read_bounded(
+        &checked_path(root, &edited_mesh_path(source_digest))?,
+        ASSET_LIMIT,
+    )?;
+    if bytes_hash(&retained) != source_digest {
+        return Err(Error::domain(
+            "INVALID_GEOMETRY",
+            "Retained prior STL is missing or changed",
+        ));
+    }
+    atomic_write(root, entry, &retained)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -89,6 +187,8 @@ pub struct Manifest {
     pub dependencies: BTreeMap<String, String>,
     pub source_files: Vec<String>,
     pub assets: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) mesh_edits: BTreeMap<String, MeshEditRecord>,
     pub saved_revision: String,
     #[serde(default)]
     pub retained_sources: BTreeMap<String, String>,
@@ -808,6 +908,7 @@ pub(crate) fn initialize_folder_with(
             dependencies: BTreeMap::new(),
             source_files: paths,
             assets: vec![],
+            mesh_edits: BTreeMap::new(),
             saved_revision: String::new(),
             retained_sources: BTreeMap::new(),
             retained_assets: BTreeMap::new(),
@@ -890,6 +991,7 @@ fn read_project_with_assets(directory: &Path, retain_blobs: bool) -> Result<Load
         parameters: json_file(&metadata, "parameters.json")?,
         annotations: json_file(&metadata, "annotations.json")?,
         mechanism: json_file(&metadata, "mechanism.json")?,
+        mesh_edits: manifest.mesh_edits.clone(),
         ..Inputs::default()
     };
     inputs.files.clear();
@@ -939,6 +1041,18 @@ fn read_project_with_assets(directory: &Path, retain_blobs: bool) -> Result<Load
         }
     }
     let mut staged = Vec::new();
+    for (asset, record) in &manifest.mesh_edits {
+        if model_file_format(asset) != Some("stl")
+            || !manifest.assets.contains(asset)
+            || !valid_hash(&record.source_digest)
+            || !valid_hash(&record.mesh_digest)
+        {
+            return Err(Error::domain("INVALID_REQUEST", "Invalid edited STL record"));
+        }
+        if metadata != root {
+            staged.push((asset.clone(), checked_path(&root, &edited_mesh_path(&record.mesh_digest))?));
+        }
+    }
     // A leftover hash copy is read only when the project file it duplicates is
     // gone. While that file is present, its bytes are adopted below.
     if metadata != root {
@@ -950,6 +1064,7 @@ fn read_project_with_assets(directory: &Path, retain_blobs: bool) -> Result<Load
                 let asset = format!("imports/{relative_path}");
                 if is_generated_project_import(&asset)
                     && manifest.assets.iter().any(|name| name == &asset)
+                    && !manifest.mesh_edits.contains_key(&asset)
                     && !original_import_is_present(&root, &inputs, &asset)
                 {
                     staged.push((
@@ -961,6 +1076,9 @@ fn read_project_with_assets(directory: &Path, retain_blobs: bool) -> Result<Load
         }
     }
     for asset in &asset_paths {
+        if metadata != root && manifest.mesh_edits.contains_key(asset) {
+            continue;
+        }
         if metadata != root && is_generated_project_import(asset) {
             if original_import_is_present(&root, &inputs, asset)
                 || !manifest.assets.iter().any(|name| name == asset)
@@ -1010,6 +1128,11 @@ fn read_project_with_assets(directory: &Path, retain_blobs: bool) -> Result<Load
     }
     if metadata != root {
         adopt_original_model_files(&root, &mut inputs, &mut blobs, &mut total, retain_blobs)?;
+    }
+    for (asset, record) in &inputs.mesh_edits {
+        if inputs.assets.get(asset) != Some(&record.mesh_digest) {
+            return Err(Error::domain("INVALID_GEOMETRY", "Saved edited STL is missing or changed"));
+        }
     }
     // A file deleted in Finder is an external change. A symlink standing in for
     // the entry is still rejected so its target is never read.
@@ -1174,6 +1297,18 @@ fn validate_project_inputs(inputs: &Inputs, require_entry: bool) -> Result<()> {
             return Err(Error::domain("INVALID_REQUEST", "Invalid asset digest"));
         }
     }
+    if serde_json::to_vec(&inputs.mesh_edits)?.len() > SOURCE_LIMIT {
+        return Err(Error::domain("INVALID_REQUEST", "Mesh edit metadata exceeds 1 MiB"));
+    }
+    for (asset, record) in &inputs.mesh_edits {
+        if model_file_format(asset) != Some("stl")
+            || inputs.assets.get(asset) != Some(&record.mesh_digest)
+            || !valid_hash(&record.source_digest)
+            || !record.operations.is_array()
+        {
+            return Err(Error::domain("INVALID_REQUEST", "Invalid edited STL record"));
+        }
+    }
     Ok(())
 }
 
@@ -1295,6 +1430,10 @@ fn write_inputs(
                 "Managed asset digest mismatch",
             ));
         }
+        if folder && inputs.mesh_edits.contains_key(name) {
+            atomic_write(root, &edited_mesh_path(hash), &bytes)?;
+            continue;
+        }
         // The project file is the source. Writing the hash copy would put a
         // second STL next to it. An orphan copy, whose original is gone, is
         // still stored so the mesh can be reopened.
@@ -1334,6 +1473,7 @@ fn write_inputs(
         dependencies: inputs.dependencies.clone(),
         source_files: inputs.files.keys().cloned().collect(),
         assets: inputs.assets.keys().cloned().collect(),
+        mesh_edits: inputs.mesh_edits.clone(),
         saved_revision: if folder {
             String::new()
         } else {

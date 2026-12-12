@@ -558,6 +558,76 @@ fn trace_edges<'a>(
     }))
 }
 
+/// The faces that share an edge with each requested face: id, normal, extent
+/// along the model axes and the length of the shared border.
+fn face_neighbors<'a>(
+    refs: &[Value],
+    spans: &[usize],
+    vertices: &[u8],
+    selected: impl Fn(&Value) -> Result<Selection<'a>>,
+) -> Result<Value> {
+    let mut owner = vec![0usize; *spans.last().unwrap()];
+    for face in 0..spans.len() - 1 {
+        owner[spans[face]..spans[face + 1]].fill(face);
+    }
+    let mut by_edge = ahash::AHashMap::<EdgeKey, Vec<usize>>::new();
+    for (index, triangle) in read_vertices(vertices).enumerate() {
+        let keys = triangle.map(vertex_key);
+        for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+            let faces = by_edge.entry(edge_key(keys[a], keys[b])).or_default();
+            if !faces.contains(&owner[index]) {
+                faces.push(owner[index]);
+            }
+        }
+    }
+    let mut reply = Vec::with_capacity(refs.len());
+    for reference in refs {
+        let Selection::Surface(face) = selected(reference)? else {
+            return Err(Error::domain("INVALID_REQUEST", "Select STL faces"));
+        };
+        let own = reference["entity_id"]
+            .as_str()
+            .and_then(|id| id.strip_prefix("face:"))
+            .and_then(|index| index.parse::<usize>().ok())
+            .unwrap_or(usize::MAX);
+        let mut shared = std::collections::BTreeMap::<usize, f64>::new();
+        for triangle in read_vertices(face) {
+            let [a, b, c] = points(triangle);
+            let keys = triangle.map(vertex_key);
+            for ((x, y), (p, q)) in [(0, 1), (1, 2), (2, 0)]
+                .into_iter()
+                .zip([(a, b), (b, c), (c, a)])
+            {
+                for &other in &by_edge[&edge_key(keys[x], keys[y])] {
+                    if other != own {
+                        *shared.entry(other).or_default() += p.distance(q);
+                    }
+                }
+            }
+        }
+        let neighbors: Vec<Value> = shared
+            .into_iter()
+            .map(|(other, border)| {
+                let triangles = &vertices[spans[other] * 36..spans[other + 1] * 36];
+                let mut stats = Stats::default();
+                for triangle in read_vertices(triangles) {
+                    stats.add(triangle, cross(triangle).length() / 2.);
+                }
+                let first = read_vertices(triangles).next().map(cross).unwrap_or_default();
+                json!({"face_id":format!("face:{other}"),
+                    "normal":first.normalize_or_zero().to_array(),
+                    "bounds":stats.bounds(),"area":stats.area,"shared_border_mm":border})
+            })
+            .collect();
+        let mut stats = Stats::default();
+        for triangle in read_vertices(face) {
+            stats.add(triangle, cross(triangle).length() / 2.);
+        }
+        reply.push(json!({"face_id":reference["entity_id"],"bounds":stats.bounds(),"neighbors":neighbors}));
+    }
+    Ok(json!(reply))
+}
+
 fn inspect(
     model: &Value,
     args: &Value,
@@ -630,6 +700,9 @@ fn inspect(
             .collect::<Result<Vec<_>>>()?;
         return Ok(json!(segments));
     }
+    if method == "mesh_face_neighbors" {
+        return face_neighbors(refs, &spans, vertices, selected);
+    }
     let mut result = json!({"revision":revision,"pose_version":args["pose_version"],"accuracy":"mesh","units":"mm"});
     if args["query"] == "distance" {
         use parry3d_f64::{
@@ -687,10 +760,12 @@ fn inspect(
         ));
     }
     let mut entities = Vec::with_capacity(refs.len());
+    let mut fold_keys: Option<std::collections::HashSet<[[u32; 3]; 3]>> = None;
+    let mut step_mesh: Option<crate::mates::types::Mesh> = None;
     for reference in refs {
         let mut item = match selected(reference)? {
-            Selection::Surface(vertices) => {
-                let mut triangles = read_vertices(vertices);
+            Selection::Surface(face) => {
+                let mut triangles = read_vertices(face);
                 let first = triangles
                     .next()
                     .ok_or_else(|| Error::domain("INVALID_GEOMETRY", "Empty STL selection"))?;
@@ -698,17 +773,90 @@ fn inspect(
                 for triangle in std::iter::once(first).chain(triangles) {
                     stats.add(triangle, cross(triangle).length() / 2.);
                 }
+                let all_points = read_vertices(vertices).map(points).collect::<Vec<_>>();
+                let face_points = read_vertices(face).map(points).collect::<Vec<_>>();
+                let mut report = crate::mesh_reading::read_face(&all_points, &face_points);
+                // A small face that two surfaces run through, and that they do
+                // not line up on, is a step: not a cylinder section or a round.
+                let step = (report.surface_type == "PLANE")
+                    .then(|| {
+                        let [a, b, c] = points(first);
+                        let mesh = step_mesh.get_or_insert_with(|| {
+                            crate::mates::types::Mesh::from_soup(
+                                &read_vertices(vertices).collect::<Vec<_>>(),
+                            )
+                        });
+                        crate::mesh_step::step_reading(
+                            mesh,
+                            (a + b + c) / 3.0,
+                            cross(first).normalize(),
+                        )
+                    })
+                    .flatten();
+                let round = if step.is_some() {
+                    None
+                } else {
+                    crate::mesh_reading::fit_adjacent_round(&all_points, &face_points)
+                };
+                if let Some(step) = step {
+                    report.reading = step;
+                    report.section = None;
+                }
                 let normal = cross(first).normalize().to_array();
                 let center = stats.center();
-                json!({"kind":"face","bounds":stats.bounds(),"center":center,"surface_type":"PLANE",
-                "normal":normal,"world_normal":normal,"area":stats.area,
-                "anchor":{"kind":"local_point","instance_id":"model","point":center}})
+                let mut reading = report.reading;
+                if let Some(round) = &round {
+                    reading.push_str(&format!(
+                        " Neighboring round of radius {:.2} mm, axis ({:.3}, {:.3}, {:.3}), fit error {:.3} mm.",
+                        round.radius_mm,
+                        round.axis_direction[0],
+                        round.axis_direction[1],
+                        round.axis_direction[2],
+                        round.fit_error_mm
+                    ));
+                }
+                if let (Some(min), Some(max)) = (stats.min, stats.max) {
+                    reading.push(' ');
+                    reading.push_str(&crate::geometry::axis_extent(min.to_array(), max.to_array()));
+                }
+                let mut item = json!({"kind":"face","bounds":stats.bounds(),"center":center,
+                "surface_type":report.surface_type,"planarity_error_mm":report.planarity_error_mm,
+                "reading":reading,"normal":normal,"world_normal":normal,"area":stats.area,
+                "anchor":{"kind":"local_point","instance_id":"model","point":center}});
+                if let Some(section) = report.section {
+                    item["section"] = json!(section);
+                }
+                let keys = fold_keys.get_or_insert_with(|| {
+                    crate::mesh_surface::fold_triangle_keys(
+                        &read_vertices(vertices).collect::<Vec<_>>(),
+                    )
+                });
+                let folded = read_vertices(face)
+                    .filter(|triangle| keys.contains(&crate::mesh_surface::triangle_key(triangle)))
+                    .count();
+                if folded > 0 {
+                    item["folded_triangles"] = json!(folded);
+                    let text = format!(
+                        " {folded} of this face's triangles are folded over themselves (coplanar, opposite-facing and overlapping)."
+                    );
+                    let reading = item["reading"].as_str().unwrap_or_default().to_owned();
+                    item["reading"] = json!(reading + &text);
+                }
+                if let Some(round) = round {
+                    item["fitted_round"] = json!(round);
+                }
+                item
             }
             Selection::Edge([a, b]) => {
                 let min = a.min(b);
                 let max = a.max(b);
                 let center = ((a + b) / 2.).to_array();
-                json!({"kind":"edge", "curve_type":"LINE","length":a.distance(b),"center":center,
+                let reading = format!(
+                    "Straight edge, {:.2} mm long. {}",
+                    a.distance(b),
+                    crate::geometry::axis_extent(min.to_array(), max.to_array())
+                );
+                json!({"kind":"edge", "curve_type":"LINE","length":a.distance(b),"center":center,"reading":reading,
                 "bounds":{"min":min.to_array(),"max":max.to_array(),"size":(max-min).to_array()},
                 "anchor":{"kind":"local_point","instance_id":"model","point":center}})
             }

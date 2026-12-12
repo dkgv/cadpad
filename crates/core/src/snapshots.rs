@@ -272,6 +272,9 @@ impl<T: Snapshot> Snapshots<T> {
     pub fn clear(&mut self) {
         self.entries.clear();
     }
+    pub fn remove(&mut self, id: &str) -> Option<Arc<T>> {
+        self.entries.remove(id).and_then(|entry| entry.value)
+    }
     pub fn append(&mut self, other: Self) {
         self.entries.extend(other.entries);
     }

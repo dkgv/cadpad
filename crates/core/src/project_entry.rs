@@ -86,6 +86,14 @@ pub(crate) fn stl_model_asset(inputs: &crate::Inputs) -> Option<(String, String)
 }
 
 pub(crate) async fn read_project_model_file(directory: PathBuf, entry: &str) -> Result<Vec<u8>> {
+    read_project_model_bytes(directory, entry, false).await
+}
+
+async fn read_project_model_bytes(
+    directory: PathBuf,
+    entry: &str,
+    edited: bool,
+) -> Result<Vec<u8>> {
     let relative = entry.to_owned();
     tokio::task::spawn_blocking(move || {
         let root = match directory.canonicalize() {
@@ -98,6 +106,11 @@ pub(crate) async fn read_project_model_file(directory: PathBuf, entry: &str) -> 
             }
             Err(error) => return Err(error.into()),
         };
+        if edited && portable::model_file_format(&relative) == Some("stl") {
+            if let Some(bytes) = portable::read_edited_project_mesh(&root, &relative)? {
+                return Ok(bytes);
+            }
+        }
         let path = portable::checked_path(&root, &relative)?;
         let path = match path.canonicalize() {
             Ok(path) => path,
@@ -165,12 +178,13 @@ pub(crate) fn inputs_model_entry(inputs: &crate::Inputs) -> Option<(String, Stri
         .and_then(|source| generated_model_entry(source))
 }
 
-/// When a model view targets a project STL/STEP file outside `assets/`, return
+/// When a model view targets an edited STL or a project mesh outside `assets/`, return
 /// `(project_relative_entry, managed_asset_key)` so external reloads re-read it.
 pub(crate) fn model_file_view_entry(inputs: &crate::Inputs) -> Option<(String, String)> {
     let (entry, builder) = inputs_model_entry(inputs)?;
-    if builder == MODEL_FILE_BUILDER && !entry.starts_with("assets/") {
-        Some((entry.clone(), model_file_asset(&entry)))
+    let asset = (builder == MODEL_FILE_BUILDER).then(|| model_file_asset(&entry))?;
+    if !entry.starts_with("assets/") || inputs.mesh_edits.contains_key(&asset) {
+        Some((entry, asset))
     } else {
         None
     }
@@ -1063,7 +1077,7 @@ impl Core {
         let mut mesh_file = None;
         let disk = if let Some(directory) = directory {
             let disk = if mesh_base.is_some() {
-                let bytes = read_project_model_file(directory.clone(), entry).await?;
+                let bytes = read_project_model_bytes(directory.clone(), entry, true).await?;
                 mesh_file = Some((portable::bytes_hash(&bytes), bytes));
                 None
             } else {
@@ -1088,7 +1102,7 @@ impl Core {
                     Some(hash.clone())
                 } else if out_of_tree_asset && portable::model_file_format(entry).is_some() {
                     Some(portable::bytes_hash(
-                        &read_project_model_file(directory.clone(), entry).await?,
+                        &read_project_model_bytes(directory.clone(), entry, true).await?,
                     ))
                 } else {
                     None
@@ -1387,21 +1401,44 @@ impl Core {
         } else {
             None
         };
-        let (adapter, staged) = if builder == MODEL_FILE_BUILDER {
+        let (adapter, staged, raw_entry) = if builder == MODEL_FILE_BUILDER {
             let format = portable::model_file_format(entry)
                 .ok_or_else(|| Error::domain("INVALID_REQUEST", "Choose a STEP or STL file"))?;
-            let directory = self.project_directory(workspace).await?;
-            let bytes = read_project_model_file(directory, entry).await?;
             let asset = model_file_asset(entry);
-            let digest = self.store_asset_blob(bytes).await?;
+            let edited = {
+                let all = self.workspace(workspace).await?;
+                all[workspace]
+                    .stored
+                    .current_revision()
+                    .inputs
+                    .mesh_edits
+                    .get(&asset)
+                    .map(|record| record.mesh_digest.clone())
+            };
+            let digest = if let Some(digest) = edited {
+                digest
+            } else {
+                let directory = self.project_directory(workspace).await?;
+                let bytes = read_project_model_bytes(directory, entry, true).await?;
+                self.store_asset_blob(bytes).await?
+            };
             let adapter = model_file_adapter(entry, &asset, format)?;
-            (adapter, Some((asset, digest)))
+            (adapter, Some((asset, digest)), false)
         } else {
-            (
-                self.project_builder_adapter(workspace, revision, entry, builder)
-                    .await?,
-                None,
-            )
+            let source = self.read_source(workspace, revision, entry).await?;
+            let text = source["source"].as_str().unwrap_or_default().to_string();
+            // Empty Explorer → New Model files are the entry themselves so
+            // allow_empty applies and the assistant edits this path in place.
+            if portable::is_starter_source(&text) {
+                (text, None, true)
+            } else {
+                (
+                    self.project_builder_adapter(workspace, revision, entry, builder)
+                        .await?,
+                    None,
+                    false,
+                )
+            }
         };
         let draft = {
             let mut all = self.workspace(workspace).await?;
@@ -1421,7 +1458,12 @@ impl Core {
                 draft.inputs.assets.insert(asset, digest);
                 self.validate_asset_budget(&draft.inputs).await?;
             }
-            set_builder_entry(&mut draft.inputs, adapter);
+            if raw_entry {
+                draft.inputs.files.insert(entry.to_string(), adapter);
+                draft.inputs.entry_point = entry.to_string();
+            } else {
+                set_builder_entry(&mut draft.inputs, adapter);
+            }
             portable::validate_inputs(&draft.inputs)?;
             let mut next = ws.stored.clone();
             next.drafts.insert(draft.id.clone(), draft.clone());
