@@ -138,8 +138,8 @@ export function Workbench(){
   const [known,setKnown]=useState<{workspace_id:string;name:string;running:number;model_parent?:string;project_directory?:string|null}[]>([]);
   const state=useRef(layout);state.current=layout;
   const activePane=useRef<HTMLElement|null>(null);
-  type SwitcherTab={id:string;title:string;dirty:boolean;icon:'cube'|'file'|'chat'};
-  type Switcher={area:'canvas'|'chats';groupId:string;tabs:SwitcherTab[];index:number;origin:string};
+  type SwitcherTab={id:string;title:string;dirty:boolean;icon:'cube'|'file'|'chat';area:'canvas'|'chats';groupId:string};
+  type Switcher={tabs:SwitcherTab[];index:number;origin:string;originArea:'canvas'|'chats'};
   const [switcher,setSwitcher]=useState<Switcher|null>(null);
   const switcherRef=useRef<Switcher|null>(null);
   const ctrlDown=useRef(false);
@@ -481,29 +481,45 @@ export function Workbench(){
       groups(next.canvas).find(pane=>pane.id===owner?.id)?.active??groups(next.canvas).map(pane=>pane.active).find(Boolean)??documents[0]?.id??'';
     return {...next,documents,focus};
   });}
+  function chatStrips(){
+    return [...document.querySelectorAll<HTMLElement>('[data-dock-area="chats"] [data-dock-group]')].flatMap(dock=>{
+      if(dock.closest('[hidden]'))return [];
+      const buttons=[...dock.querySelectorAll<HTMLElement>(':scope > .dock-tabs [role="tab"]')];
+      if(!buttons.length)return [];
+      const groupId=dock.dataset.dockGroup||'';
+      const selected=buttons.find(button=>button.getAttribute('aria-selected')==='true')?.dataset.tab||buttons[0].dataset.tab||'';
+      const tabs:SwitcherTab[]=buttons.map(button=>({id:button.dataset.tab||'',title:button.querySelector('span')?.textContent?.trim()||'Chat',dirty:false,icon:'chat',area:'chats',groupId}));
+      return [{groupId,selected,tabs}];
+    });
+  }
   function resolveTabStrip(){
     const current=state.current;if(!current)return null;
     const pane=activePane.current?.isConnected?activePane.current:null;
     const dock=pane?.matches('[data-dock-group]')?pane:pane?.closest<HTMLElement>('[data-dock-group]')??null;
     const area=dock?.closest<HTMLElement>('[data-dock-area]')?.dataset.dockArea;
-    if(area==='chats'&&dock){
-      const buttons=[...dock.querySelectorAll<HTMLElement>(':scope > .dock-tabs [role="tab"]')];
-      if(buttons.length>=2){
-        const selected=buttons.find(button=>button.getAttribute('aria-selected')==='true')?.dataset.tab||buttons[0].dataset.tab||'';
-        return {area:'chats' as const,groupId:dock.dataset.dockGroup||'',selected,tabs:buttons.map(button=>({id:button.dataset.tab||'',title:button.querySelector('span')?.textContent?.trim()||'Chat',dirty:false,icon:'chat' as const}))};
-      }
-    }
-    const focused=area==='canvas'&&dock?.dataset.dockGroup?groups(current.canvas).find(group=>group.id===dock.dataset.dockGroup):undefined;
-    const owner=focused??groups(current.canvas).find(group=>group.tabs.includes(current.focus));
-    if(!owner||owner.tabs.length<2)return null;
-    const selected=(focused?.active&&owner.tabs.includes(focused.active)?focused.active:undefined)??(owner.tabs.includes(current.focus)?current.focus:owner.active??owner.tabs[0]);
-    if(!selected)return null;
-    return {area:'canvas' as const,groupId:owner.id,selected,tabs:owner.tabs.map(id=>{const doc=current.documents.find(item=>item.id===id);return {id,title:doc?.name||'Tab',dirty:!!doc?.dirty,icon:(doc?.kind==='changes'?'file':'cube') as const};})};
+    const chats=chatStrips();
+    const focusedChat=area==='chats'&&dock?chats.find(strip=>strip.groupId===(dock.dataset.dockGroup||'')):undefined;
+    const orderedChats=focusedChat?[focusedChat,...chats.filter(strip=>strip.groupId!==focusedChat.groupId)]:chats;
+    const chatTabs=orderedChats.flatMap(strip=>strip.tabs);
+    const focusedCanvas=area==='canvas'&&dock?.dataset.dockGroup?groups(current.canvas).find(group=>group.id===dock.dataset.dockGroup):undefined;
+    const owner=focusedCanvas??groups(current.canvas).find(group=>group.tabs.includes(current.focus));
+    const canvasSelected=owner?((focusedCanvas?.active&&owner.tabs.includes(focusedCanvas.active)?focusedCanvas.active:undefined)??(owner.tabs.includes(current.focus)?current.focus:owner.active??owner.tabs[0])??''):'';
+    const canvasTabs:SwitcherTab[]=owner&&canvasSelected?owner.tabs.map(id=>{const doc=current.documents.find(item=>item.id===id);return {id,title:doc?.name||'Tab',dirty:!!doc?.dirty,icon:doc?.kind==='changes'?'file':'cube',area:'canvas',groupId:owner.id};}):[];
+    let origin:{id:string;area:'canvas'|'chats'}|null=null;
+    if(focusedChat?.selected)origin={id:focusedChat.selected,area:'chats'};
+    else if(canvasSelected)origin={id:canvasSelected,area:'canvas'};
+    else{const strip=orderedChats.find(item=>item.selected);if(strip)origin={id:strip.selected,area:'chats'};}
+    if(!origin)return null;
+    const tabs=origin.area==='chats'?[...chatTabs,...canvasTabs]:[...canvasTabs,...chatTabs];
+    const selectedIndex=tabs.findIndex(tab=>tab.area===origin.area&&tab.id===origin.id);
+    if(tabs.length<2||selectedIndex<0)return null;
+    return {tabs,selectedIndex,origin};
   }
   function activateTab(area:'canvas'|'chats',groupId:string,id:string){
+    const group=[...document.querySelectorAll<HTMLElement>(`[data-dock-area="${area}"] [data-dock-group]`)].find(node=>node.dataset.dockGroup===groupId);
+    if(group)activePane.current=group;
     if(area==='chats'){
-      const group=[...document.querySelectorAll<HTMLElement>('[data-dock-area="chats"] [data-dock-group]')].find(node=>node.dataset.dockGroup===groupId);
-      [...group?.querySelectorAll<HTMLElement>('[role="tab"]')||[]].find(button=>button.dataset.tab===id)?.click();
+      [...group?.querySelectorAll<HTMLElement>(':scope > .dock-tabs [role="tab"]')||[]].find(button=>button.dataset.tab===id)?.click();
       return;
     }
     focus('canvas',groupId,id);
@@ -517,21 +533,19 @@ export function Workbench(){
     const open=switcherRef.current;
     if(open){showSwitcher({...open,index:(open.index+offset+open.tabs.length)%open.tabs.length});return;}
     const strip=resolveTabStrip();if(!strip)return;
-    const currentIndex=Math.max(0,strip.tabs.findIndex(tab=>tab.id===strip.selected));
-    showSwitcher({area:strip.area,groupId:strip.groupId,tabs:strip.tabs,origin:strip.selected,index:(currentIndex+offset+strip.tabs.length)%strip.tabs.length});
+    showSwitcher({tabs:strip.tabs,origin:strip.origin.id,originArea:strip.origin.area,index:(strip.selectedIndex+offset+strip.tabs.length)%strip.tabs.length});
   }
   function commitSwitcher(){
     const open=switcherRef.current;if(!open)return;
     showSwitcher(null);
     const tab=open.tabs[open.index];
-    if(tab&&tab.id!==open.origin)activateTab(open.area,open.groupId,tab.id);
+    if(tab&&(tab.id!==open.origin||tab.area!==open.originArea))activateTab(tab.area,tab.groupId,tab.id);
   }
   function cancelSwitcher(){if(switcherRef.current)showSwitcher(null);}
   function cycleImmediately(offset:number){
     const strip=resolveTabStrip();if(!strip)return;
-    const index=Math.max(0,strip.tabs.findIndex(tab=>tab.id===strip.selected));
-    const tab=strip.tabs[(index+offset+strip.tabs.length)%strip.tabs.length];
-    if(tab&&tab.id!==strip.selected)activateTab(strip.area,strip.groupId,tab.id);
+    const tab=strip.tabs[(strip.selectedIndex+offset+strip.tabs.length)%strip.tabs.length];
+    if(tab&&(tab.id!==strip.origin.id||tab.area!==strip.origin.area))activateTab(tab.area,tab.groupId,tab.id);
   }
   function closeActiveTab(){
     const current=state.current;if(!current)return;
@@ -718,7 +732,7 @@ export function Workbench(){
     window.addEventListener('pointerdown',pointer,true);
     return()=>{window.removeEventListener('keydown',shortcuts,true);window.removeEventListener('keyup',release,true);window.removeEventListener('blur',commitSwitcher);window.removeEventListener('pointerdown',pointer,true);};
   },[]);
-  useLayoutEffect(()=>{document.getElementById('tab-switcher-active')?.scrollIntoView({block:'nearest'});},[switcher?.index,switcher?.groupId]);
+  useLayoutEffect(()=>{document.getElementById('tab-switcher-active')?.scrollIntoView({block:'nearest'});},[switcher?.index,switcher?.tabs?.[switcher.index]?.id,switcher?.tabs?.[switcher.index]?.area]);
   useEffect(()=>()=>{
     if(menuBridge.current)menuBridge.current.onmessage=()=>{};
     const view=viewBridge.current;
@@ -794,7 +808,7 @@ export function Workbench(){
       {!!layout.documents.length&&groups(layout.right).some(g=>g.tabs.length)&&<><WidthDivider side="right" value={layout.rightWidth} onChange={width=>update(current=>({...current,rightWidth:width}))}/><div className="docked-sidebar right" style={{width:layout.rightWidth}}>{area('right')}</div></>}
     </div>
     {switcher&&<div className="tab-switcher" role="listbox" aria-label="Open tabs" aria-activedescendant="tab-switcher-active">
-      {switcher.tabs.map((tab,index)=><div key={tab.id} id={index===switcher.index?'tab-switcher-active':undefined} role="option" aria-selected={index===switcher.index} className={index===switcher.index?'active':''}><Icon name={tab.icon} size={14}/><span>{tab.title}</span>{tab.dirty&&<i className="tab-dirty" aria-label="Unsaved changes"/>}</div>)}
+      {switcher.tabs.map((tab,index)=><div key={`${tab.area}:${tab.groupId}:${tab.id}`} id={index===switcher.index?'tab-switcher-active':undefined} role="option" aria-selected={index===switcher.index} className={`${index===switcher.index?'active':''}${index>0&&tab.area!==switcher.tabs[index-1].area?' switcher-group':''}`}><Icon name={tab.icon} size={14}/><span>{tab.title}</span>{tab.dirty&&<i className="tab-dirty" aria-label="Unsaved changes"/>}</div>)}
       <p>Release to switch</p>
       <span className="visually-hidden" role="status">{switcher.tabs[switcher.index]?.title}</span>
     </div>}
