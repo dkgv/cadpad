@@ -14,7 +14,7 @@ impl Default for Limits {
         Self {
             operation_timeout_ms: 300_000,
             cpu_time_ms: 900_000,
-            memory_bytes: 4 * 1024 * 1024 * 1024,
+            memory_bytes: 8 * 1024 * 1024 * 1024,
         }
     }
 }

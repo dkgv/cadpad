@@ -17,11 +17,11 @@ pub const DEFAULT_DISPLAY_TARGET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const DEFAULT_DISK_QUOTA_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 /// Hard admission limit for Core-owned native interpreter families. Each admitted
 /// family reserves its per-worker memory budget until the capacity lease drops.
-/// The default matches six families at the default 4 GiB per-worker budget so the
+/// The default matches six families at the default 8 GiB per-worker budget so the
 /// file-lease ceiling binds first; tighter quotas are set with `open_with_quotas`.
 /// Idle retirement can free reservations; busy families keep them. This is not a
 /// kernel allocation cap or a webview/GPU bound.
-pub const DEFAULT_RAM_QUOTA_BYTES: u64 = 24 * 1024 * 1024 * 1024;
+pub const DEFAULT_RAM_QUOTA_BYTES: u64 = 48 * 1024 * 1024 * 1024;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DiskUsage {
     pub quota_bytes: u64,

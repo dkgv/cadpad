@@ -993,6 +993,10 @@ class Model:
                       format="cadpad-mesh-v2", tolerance_mm=0.1,
                       cache_policy=self._display_policy)
         self._meshes[fingerprint] = result
+        # The tessellator keeps every mesh (up to 256 MB) in a process-wide cache;
+        # buffers are already on disk, so drop it to keep large builds under budget.
+        from ocp_tessellate.tessellator import cache as tessellation_cache
+        tessellation_cache.clear()
         return result
 
     def entity(self, ref):
