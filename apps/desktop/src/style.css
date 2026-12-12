@@ -297,11 +297,15 @@ details.step-summary[open]>.agent-steps{margin-top:6px;clear:both}
 
 .chat-removal{font-size:11px;color:var(--muted);padding:5px 10px;border-top:1px solid var(--line)}.chat-removal button{min-height:22px;padding:1px 4px;border:0;background:transparent;color:#0b63c5;font-size:11px}
 .chat-removal[hidden]{display:none}
-.assistant-panel .dock-tab .tab-close:hover:not(:disabled){background:#fbe9e7;color:#a23e36}
 
 .stop-glyph{display:block;width:10px;height:10px;border-radius:2px;background:currentColor}
 
-.empty .start-actions{display:flex;flex-direction:column;align-items:center;gap:12px}
+.empty .start-composer{width:min(560px,100%);margin:0;padding:0;border:0;background:transparent;text-align:left}
+.empty .start-composer .mention-editor{text-align:left}
+.empty .start-composer .composer-actions{justify-content:flex-end}
+.empty .start-composer .send-prompt{width:29px;min-width:29px;height:29px;min-height:29px;padding:5px;border-radius:8px;font-size:13px}
+.empty .start-or{display:flex;flex-direction:row;align-items:center;gap:12px;width:min(560px,100%);margin:16px 0 14px;color:var(--muted);font-size:11px;font-weight:650;letter-spacing:.08em;text-transform:uppercase}
+.empty .start-or::before,.empty .start-or::after{content:"";flex:1;height:1px;background:var(--line)}
 .empty .start-file-actions{display:flex;flex-wrap:wrap;justify-content:center;gap:8px}
 .empty .start-file-actions button{min-height:30px;padding:6px 10px;font-size:12px}.empty .start-file-actions button:not(.primary-button){color:#3d4450;background:var(--surface)}
 

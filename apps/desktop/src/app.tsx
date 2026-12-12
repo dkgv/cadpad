@@ -382,6 +382,8 @@ export function App({host}:{host?:SessionHost}={}) {
   const [agentActivity,setAgentActivity]=useState('');
   const [chat,setChat]=useState<ChatMessage[]>([]),[agentTurn,setAgentTurn]=useState<AgentTurn|null>(null);
   const [prompt,updatePrompt]=useState('');
+  const [startDraft,setStartDraft]=useState('');
+  const startModelSend=useRef(false);
   const [chatList,setChatList]=useState<ChatSummary[]>([]),[activeChatId,setActiveChatId]=useState<string|null>(null),[chatBusy,setChatBusy]=useState(false);
   const [chatMessages,setChatMessages]=useState<Record<string,ChatMessage[]>>({});
   const [chatUsage,setChatUsage]=useState<Record<string,TokenUsage>>({});
@@ -552,7 +554,18 @@ export function App({host}:{host?:SessionHost}={}) {
     if(!result||!Array.isArray(result.messages))throw new Error('The conversation reply is invalid. Your project is unchanged.');
     const id=result.active_chat_id??null,previous=selectedChat.current;
     if(!previous||previous.workspace!==workspace||previous.id!==id)updatePrompt(chatDrafts.current.get(`${workspace}:${id??'legacy'}`)||'');
-    selectedChat.current={workspace,id};setActiveChatId(id);setChatList(result.chats??[]);setChat(result.messages);if(id)setChatMessages(current=>({...current,[id]:result.messages}));
+    const saved=result.chats??[];
+    setChatList(current=>{
+      const drafts=previous?.workspace===workspace
+        ?current.filter(chat=>chat.message_count===0&&(chat.id===id||chatDrafts.current.get(`${workspace}:${chat.id}`))&&!saved.some(summary=>summary.id===chat.id))
+        :[];
+      // Empty conversations are selectable on the server but omitted from its history.
+      if(id&&!result.messages.length&&!saved.some(chat=>chat.id===id)&&!drafts.some(chat=>chat.id===id)){
+        drafts.push({id,title:'New chat',created_at:0,updated_at:0,message_count:0});
+      }
+      return [...saved,...drafts];
+    });
+    selectedChat.current={workspace,id};setActiveChatId(id);setChat(result.messages);if(id)setChatMessages(current=>({...current,[id]:result.messages}));
     setChatUsage(current=>{
       const next={...current};
       for(const summary of result.chats??[])if(summary.usage)next[summary.id]=summary.usage;
@@ -577,7 +590,7 @@ export function App({host}:{host?:SessionHost}={}) {
       const result=await invoke<{messages:ChatMessage[];turn:AgentTurn|null;active_chat_id:string;chats:ChatSummary[]}>('agent_chat',{workspace,action,chatId:id??null});
       if(chatScope()!==workspace)return false;
       const previousChatId=selectedChat.current?.id;
-      acceptChat(workspace,result);if(action==='remove'&&id)updateQueued(list=>{const next=list.filter(item=>item.chatId!==id);if(!next.some(item=>item.workspace===workspace))queueBlocked.current.delete(workspace);return next;});if(action==='new'){setPrompt('');setAttachedImage(null);}setOmitted(new Set());focusPromptPending.current=true;if(result.active_chat_id===previousChatId)requestAnimationFrame(()=>{const input=document.getElementById('model-prompt');if(input){focusPromptPending.current=false;input.focus();}});return true;
+      acceptChat(workspace,result);if(action==='remove'&&id)updateQueued(list=>{const next=list.filter(item=>item.chatId!==id);if(!next.some(item=>item.workspace===workspace))queueBlocked.current.delete(workspace);return next;});if(action==='new'&&result.active_chat_id!==previousChatId)setAttachedImage(null);setOmitted(new Set());focusPromptPending.current=true;if(result.active_chat_id===previousChatId)requestAnimationFrame(()=>{const input=document.getElementById('model-prompt');if(input){focusPromptPending.current=false;input.focus();}});return true;
     }catch(error){if(chatScope()===workspace)setError(message(error));return false;}
     finally{chatChangePending.current=null;setChatBusy(false);}
   }
@@ -816,6 +829,7 @@ export function App({host}:{host?:SessionHost}={}) {
       }
       return true;
     }catch(error){
+      console.error('agent_start failed',error);
       dropPendingStart(pendingTab);
       if(queued)queueBlocked.current.add(workspace);
       if(pending.cancelRequested&&!pending.turn){
@@ -826,6 +840,22 @@ export function App({host}:{host?:SessionHost}={}) {
       return false;
     }
     finally{if(pendingAgentStarts.current.get(workspace)===pending){pendingAgentStarts.current.delete(workspace);starting(workspace);}}
+  }
+  /** The empty canvas box starts a fresh chat. An open conversation is left as it is. */
+  async function startModelFromPrompt(text:string){
+    const submitted=text.trim();
+    if(!submitted||startModelSend.current||chatBusy)return;
+    startModelSend.current=true;
+    try{
+      setPanel('assistant');
+      if(chat.length){
+        const opened=await changeChat('new');
+        if(!opened)return;
+      }
+      // Text only: the assistant composer's image, folders, and selection stay put.
+      const sent=await sendPrompt(submitted,undefined,undefined,undefined,undefined,{references:[]});
+      if(sent)setStartDraft(current=>current.trim()===submitted?'':current);
+    }finally{startModelSend.current=false;}
   }
   async function flushQueued(workspace:string){
     if(queueBlocked.current.has(workspace)||queueFlushing.current.has(workspace))return;
@@ -1046,6 +1076,7 @@ export function App({host}:{host?:SessionHost}={}) {
     }).catch(error=>{if(!cancelled&&hostRef.current?.chrome)setError(message(error));});
     return()=>{cancelled=true;};
   },[host?.chrome,host?.focusWorkspace,host?.workspaceId]);
+  useEffect(()=>{setStartDraft('');},[project?.workspace_id]);
   const chatWorkspace=host?.chrome?(host.projectWorkspace||host.focusWorkspace):project?.workspace_id;
   useEffect(()=>{
     if(!chatWorkspace)return;
@@ -2212,10 +2243,10 @@ export function App({host}:{host?:SessionHost}={}) {
 
       {!host&&importSetup}
       {localModelOpening&&<ModelOpening/>}
-      {!host?.modelEntry&&(generatedProjectView||!project?.model.parts.length)&&job?.state!=='failed'&&(project?.external_tracking&&(project.files?.length??0)>1?<div className="empty">
+      {!!project&&!(host?.modelEntry&&(modelBuildPending||localModelOpening||managedOpening&&!viewProblem))&&(generatedProjectView||!project.model.parts.length)&&job?.state!=='failed'&&(project?.external_tracking&&(project.files?.length??0)>1&&!host?.modelEntry?<div className="empty">
         <h1>No model open</h1>
         {job&&['queued','running'].includes(job.state)?<p role="status">Building selected model…</p>:<p>Choose a model in Explorer to open it here.</p>}
-      </div>:<div className="empty"><h1>Start a model</h1><p>Import a model or ask the assistant to create one.</p><div className="start-actions"><div className="start-file-actions"><button className="primary-button" disabled={working||!project} aria-label="Import model" onClick={()=>void run('import_model')}><Icon name="import" size={15}/>Import model…</button><button disabled={working||!project} onClick={requestImageToModel}><Icon name="sparkles" size={15}/>Model from image…</button></div></div></div>)}
+      </div>:<div className="empty"><h1>Start a model</h1><p>Describe what you want to make.</p><form className="prompt-form start-composer" onSubmit={event=>{event.preventDefault();void startModelFromPrompt(startDraft);}}><div className="composer"><MentionTextarea id="start-model-prompt" aria-label="Describe a new model" placeholder="Describe the model you want…  Type @ to add files or folders" autoFocus value={startDraft} items={mentionItems} workspace={mentionWorkspace} openModels={openMentionModels} onValueChange={setStartDraft} onKeyDown={event=>{if(event.key==='Enter'&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();void startModelFromPrompt(startDraft);}}}/><div className="composer-actions"><button className="send-prompt" title="Send message" aria-label="Send message" disabled={!project||!startDraft.trim()||chatBusy||savingProvider} type="submit"><Icon name="arrowUp" size={18}/></button></div></div></form><div className="start-or"><span>or</span></div><div className="start-file-actions"><button className="primary-button" disabled={working||!project} aria-label="Import model" onClick={()=>void run('import_model')}><Icon name="import" size={15}/>Import model…</button><button disabled={working||!project} onClick={requestImageToModel}><Icon name="sparkles" size={15}/>Model from image…</button></div></div>)}
       {!advancedView&&modelInCanvas&&<nav className="camera-controls" aria-label="Camera views">
         <ViewCube getQuaternion={()=>viewer.current?.cameraQuaternion()??null} onView={chooseCamera}/>
         <button className="camera-fit" aria-label="Fit model in view" title="Fit model" onClick={()=>chooseCamera('fit')}><Icon name="fit" size={18}/><small>Fit</small></button>
@@ -2253,6 +2284,10 @@ export function App({host}:{host?:SessionHost}={}) {
           onNew={()=>{setQuestionDismissedInNew(true);return changeChat('new');}}
           onSelect={id=>changeChat('select',id)}
           onClose={id=>changeChat('remove',id)}
+          onDiscardDraft={id=>{
+            setDraft(id,'');
+            setChatList(current=>current.filter(chat=>chat.id!==id||chat.message_count>0));
+          }}
           onRestore={id=>changeChat('restore',id)}
           renderChat={chatId=>{
             const messages=chatId===(activeChatId||'new')?chat:chatMessages[chatId]||[];
@@ -2290,7 +2325,7 @@ export function App({host}:{host?:SessionHost}={}) {
                   {messages.map((entry,index)=>{
                     const summaryFolders=(entry.folders??[]).filter(path=>!textMentionsFolder(entry.text,path));
                     const knownFolders=entry.folders?.length?[...new Set([...folderOptions,...entry.folders])]:folderOptions;
-                    return <div key={`${project?.workspace_id}:${chatId}:${index}`} className={`chat-message ${entry.role}`}>{entry.role==='user'?<div className="user-message-head"><strong>You</strong>{!(editingMessage?.chatId===chatId&&editingMessage.index===index)&&<div className="user-message-actions"><button className="message-revert" disabled={busy||working||agentWorking||agentSending||editingMessageBusy} onClick={()=>setEditingMessage({...entry,text:entry.display??entry.text,wrapped:entry.display?entry.text:undefined,chatId,index})}><Icon name="edit" size={12}/>Edit</button>{(entry.checkpoint_revision||entry.actor)&&<button className="message-revert" title="Undo this chat's model changes from this message on" disabled={busy||working||agentWorking||agentSending||restoringMessage} onClick={()=>setPendingRestore({checkpoint_revision:entry.checkpoint_revision,chatId,index})}><Icon name="undo" size={12}/>Restore</button>}</div>}</div>:<strong>Cadpad</strong>}{entry.role==='user'?<>{editingMessage?.chatId===chatId&&editingMessage.index===index?<div className="message-edit"><textarea aria-label="Edit message" onKeyDown={event=>{if(event.key==='Escape'&&!editingMessageBusy){event.preventDefault();setEditingMessage(null);requestAnimationFrame(()=>document.getElementById('model-prompt')?.focus());}else if(event.key==='Enter'&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();if(!editingMessageBusy&&editingMessage.text.trim())void submitMessageEdit();}}} value={editingMessage.text} onChange={event=>setEditingMessage({...editingMessage,text:event.target.value})}/><p>Sending replaces this message and removes all later replies and messages.</p><button disabled={editingMessageBusy} onClick={()=>setEditingMessage(null)}>Cancel</button><button className="primary-button" disabled={editingMessageBusy||!editingMessage.text.trim()} onClick={()=>void submitMessageEdit()}>{editingMessageBusy?'Restoring…':'Send'}</button></div>:<p><ChipPreviewWorkspace.Provider value={project?.workspace_id}><ChipText raw={entry.display??entry.text} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel} knownFiles={projectPaths} knownFolders={knownFolders}/></ChipPreviewWorkspace.Provider></p>}{(()=>{const imgs=entry.images?.length?entry.images:entry.image?[entry.image]:[];return imgs.length>1?<div className="message-images">{imgs.map((img,i)=><ChatImage key={i} image={img}/>)}</div>:imgs.length===1?<ChatImage image={imgs[0]}/>:null;})()}</>:(()=>{const failureMessage=entry.state==='failed'||entry.error?(entry.error?.message||'The agent could not finish this change.'):'';const cancelled=entry.state==='cancelled';const replyText=failureMessage&&entry.text.trim()===failureMessage.trim()?'':cancelled&&entry.text.trim()==='Stopped.'?'':entry.text;return <><FinishedReply text={replyText} steps={entry.steps} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel}/>{failureMessage&&<p className="agent-failure" title={entry.error?.code||undefined}>{failureMessage}</p>}{cancelled&&<p className="muted">Stopped. The last committed model is still available.</p>}{reviewTarget&&index===messages.length-1&&<button className="message-review" aria-pressed={reviewing} onClick={()=>toggleReview(reviewTarget,!reviewing)}><Icon name="history" size={13}/>{reviewing?'Exit review':'Review changes'}</button>}</>;})()}{(()=>{const references=unlistedReferences(entry);return !!references.length&&<ul className="message-references" aria-label="Referenced geometry">{references.map(chip=>{
+                    return <div key={`${project?.workspace_id}:${chatId}:${index}`} className={`chat-message ${entry.role}`}>{entry.role==='user'?<div className="user-message-head"><strong>You</strong>{!(editingMessage?.chatId===chatId&&editingMessage.index===index)&&<div className="user-message-actions"><button className="message-revert" disabled={busy||working||agentWorking||agentSending||editingMessageBusy} onClick={()=>setEditingMessage({...entry,text:entry.display??entry.text,wrapped:entry.display?entry.text:undefined,chatId,index})}><Icon name="edit" size={12}/>Edit</button>{(entry.checkpoint_revision||entry.actor)&&<button className="message-revert" title="Revert this chat's model changes from this message on" disabled={busy||working||agentWorking||agentSending||restoringMessage} onClick={()=>setPendingRestore({checkpoint_revision:entry.checkpoint_revision,chatId,index})}><Icon name="undo" size={12}/>Revert</button>}</div>}</div>:<strong>Cadpad</strong>}{entry.role==='user'?<>{editingMessage?.chatId===chatId&&editingMessage.index===index?<div className="message-edit"><textarea aria-label="Edit message" onKeyDown={event=>{if(event.key==='Escape'&&!editingMessageBusy){event.preventDefault();setEditingMessage(null);requestAnimationFrame(()=>document.getElementById('model-prompt')?.focus());}else if(event.key==='Enter'&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();if(!editingMessageBusy&&editingMessage.text.trim())void submitMessageEdit();}}} value={editingMessage.text} onChange={event=>setEditingMessage({...editingMessage,text:event.target.value})}/><p>Sending replaces this message and removes all later replies and messages.</p><button disabled={editingMessageBusy} onClick={()=>setEditingMessage(null)}>Cancel</button><button className="primary-button" disabled={editingMessageBusy||!editingMessage.text.trim()} onClick={()=>void submitMessageEdit()}>{editingMessageBusy?'Restoring…':'Send'}</button></div>:<p><ChipPreviewWorkspace.Provider value={project?.workspace_id}><ChipText raw={entry.display??entry.text} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel} knownFiles={projectPaths} knownFolders={knownFolders}/></ChipPreviewWorkspace.Provider></p>}{(()=>{const imgs=entry.images?.length?entry.images:entry.image?[entry.image]:[];return imgs.length>1?<div className="message-images">{imgs.map((img,i)=><ChatImage key={i} image={img}/>)}</div>:imgs.length===1?<ChatImage image={imgs[0]}/>:null;})()}</>:(()=>{const failureMessage=entry.state==='failed'||entry.error?(entry.error?.message||'The agent could not finish this change.'):'';const cancelled=entry.state==='cancelled';const replyText=failureMessage&&entry.text.trim()===failureMessage.trim()?'':cancelled&&entry.text.trim()==='Stopped.'?'':entry.text;return <><FinishedReply text={replyText} steps={entry.steps} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel}/>{failureMessage&&<p className="agent-failure" title={entry.error?.code||undefined}>{failureMessage}</p>}{cancelled&&<p className="muted">Stopped. The last committed model is still available.</p>}{reviewTarget&&index===messages.length-1&&<button className="message-review" aria-pressed={reviewing} onClick={()=>toggleReview(reviewTarget,!reviewing)}><Icon name="history" size={13}/>{reviewing?'Exit review':'Review changes'}</button>}</>;})()}{(()=>{const references=unlistedReferences(entry);return !!references.length&&<ul className="message-references" aria-label="Referenced geometry">{references.map(chip=>{
                     const target=chip.file?resolveModelForFile(chip.file):undefined;
                     const title=`${chip.part} · ${chip.entity_id}${chip.file?` · ${chip.file}:${chip.line}`:''}`;
                     const content=<>{chip.letter&&<b className="reference-letter">{chip.letter}</b>}<span className="reference-part">{chip.part}</span><span className="reference-detail">{chip.label}</span></>;
@@ -2322,7 +2357,7 @@ export function App({host}:{host?:SessionHost}={}) {
         {!!imageDropDepth&&<div className="assistant-image-drop" aria-hidden="true">Drop image to attach</div>}
       </aside>);
   const externalReview=(<>{(host?.chrome||externalReviewOpen)&&<ExternalChangesPanel changes={external?.changed?external.changes:{}} conflicts={external?.changed?external.conflicts:[]} resolutions={externalResolutions} reloadFailed={externalReloadFailed} busy={working||agentSending||agentWorking} onResolve={(path,value)=>setExternalResolutions(values=>({...values,[path]:value}))} onClose={()=>{if(host)host.closeChanges();else setExternalReviewOpen(false);}} onReload={()=>{void reloadExternal();}}/>}</>);
-  const restoreDialog=(pendingRestore&&<ConfirmDialog title="Restore model?" message="Undo the model changes this chat made from this message on? Changes from other chats and your own edits are kept. This message and all later replies will be removed." confirmLabel={restoringMessage?'Restoring…':'Restore'} busy={restoringMessage} onConfirm={()=>void confirmMessageRestore()} onCancel={()=>{if(!restoringMessage)setPendingRestore(null);}}/>)
+  const restoreDialog=(pendingRestore&&<ConfirmDialog title="Revert changes?" message="Revert the model changes this chat made from this message on? Changes from other chats and your own edits are kept. This message and all later replies will be removed." confirmLabel={restoringMessage?'Reverting…':'Revert'} busy={restoringMessage} onConfirm={()=>void confirmMessageRestore()} onCancel={()=>{if(!restoringMessage)setPendingRestore(null);}}/>)
     ||(revertConflict&&<ConfirmDialog title="Changes overlap" message={`${revertConflict.text} Restore the whole model to its state before this message instead? That also removes the later changes.`} confirmLabel={resolvingConflict?'Restoring…':'Restore everything'} busy={resolvingConflict} onConfirm={()=>void confirmRevertConflict()} onCancel={()=>{if(!resolvingConflict)setRevertConflict(null);}}/>);
   const exportCurrent=host?.focusModelEntry??host?.modelEntry??project?.model_entry??undefined;
   const exportDialog=project?<ExportDialog open={exportOpen} workspace={project.workspace_id} revision={project.revision} currentEntry={exportCurrent?.entry} currentBuilder={exportCurrent?.builder} initialFormat={exportPreset} busy={exportBusy} cancelling={exportCancelling} status={exportStatusText} progress={exportProgress} failure={exportFailure} loadParts={loadExportParts} onClose={()=>{if(!exportBusy){setExportFailure('');setExportOpen(false);}}} onCancelExport={requestExportCancel} onExport={(models,format,plates)=>{void exportSelection(models,format,plates);}}/>:null;

@@ -1362,6 +1362,55 @@ test('chat history searches date groups and supports keyboard selection and dism
   assert.ok(!popup());
 });
 
+test('closing a completed chat keeps it in the history dropdown and reopens it',async()=>{
+  const messages={'chat-open':[{role:'assistant',text:'Still open.'}],'chat-done':[{role:'assistant',text:'Bracket finished.'}]};
+  let chats=[
+    {id:'chat-open',title:'Open chat',created_at:1,updated_at:3,message_count:2},
+    {id:'chat-done',title:'Finished bracket',created_at:1,updated_at:2,message_count:4,archived:true},
+  ];
+  let activeId='chat-open';
+  const original=harness.invoke.bind(harness);
+  const reply=()=>({active_chat_id:activeId,chats:structuredClone(chats),messages:structuredClone(messages[activeId]||[]),turn:null});
+  harness.invoke=async(command,args)=>{
+    if(command==='agent_chat'){
+      harness.calls.push([command,args]);
+      if(args.action==='remove'){
+        const chat=chats.find(item=>item.id===args.chatId);
+        if(chat)chat.archived=true;
+        if(activeId===args.chatId)activeId=chats.find(item=>!item.archived&&item.message_count>0)?.id??'empty-chat';
+      }else if(args.action==='restore'){
+        const chat=chats.find(item=>item.id===args.chatId);
+        if(chat)delete chat.archived;
+      }else if(args.action==='select'){
+        const chat=chats.find(item=>item.id===args.chatId);
+        if(!chat||chat.archived)throw new Error('This chat does not belong to the current project');
+        activeId=args.chatId;
+      }
+      return reply();
+    }
+    if(command==='agent_conversation')return reply();
+    return original(command,args);
+  };
+  await act(async()=>harness.agent.onmessage({kind:'refresh'}));await flush();
+  const tabs=()=>[...document.querySelectorAll('#panel-assistant-dock .dock-tab [role="tab"]')].map(tab=>tab.dataset.tab);
+  const trigger=()=>document.querySelector('[aria-label="Chat history"]');
+  const options=()=>[...document.querySelectorAll('.chat-history-popover [role="option"]')].map(option=>option.textContent);
+  assert.deepEqual(tabs(),['chat-open']);
+  await click(trigger());
+  assert.deepEqual(options(),['Open chat','Finished bracket']);
+  await click(trigger());
+  await click(document.querySelector('[aria-label="Close Open chat tab"]'));
+  await flush();
+  assert.deepEqual(tabs(),[],'Closing the tab leaves the conversation out of the tab strip');
+  await click(trigger());
+  assert.deepEqual(options(),['Open chat','Finished bracket'],'The closed chat stays in history with chats closed earlier');
+  await click([...document.querySelectorAll('.chat-history-popover [role="option"]')].find(option=>option.textContent==='Open chat'));
+  await flush();
+  assert.deepEqual(tabs(),['chat-open']);
+  assert.match(document.querySelector('.conversation').textContent,/Still open/);
+  assert.deepEqual(harness.calls.filter(([command])=>command==='agent_chat').map(([,args])=>[args.action,args.chatId]),[['remove','chat-open'],['restore','chat-open'],['select','chat-open']]);
+});
+
 test('assistant chat tabs can split beside each other like other panes',async()=>{
   const chats=[{id:'chat-1',title:'Rail dimensions',created_at:1,updated_at:2,message_count:2},{id:'chat-2',title:'Motor setup',created_at:3,updated_at:4,message_count:2}];
   const messages={'chat-1':[{role:'user',text:'Make the rail longer'},{role:'assistant',text:'Rail updated.'}],'chat-2':[{role:'user',text:'Set up the motor'},{role:'assistant',text:'Motor configured.'}]};
@@ -1982,10 +2031,16 @@ test('Assistant creates fresh chats and resumes old messages and per-chat drafts
   assert.equal(document.activeElement.id,'model-prompt','Opening a new chat tab focuses the message textbox');
   assert.equal(document.querySelectorAll('#panel-assistant-dock .dock-tab').length,3,'The empty chat appears as its own tab');
   assert.equal(chatTab('New chat').getAttribute('aria-selected'),'true');
+  const face={revision:'r1',instance_id:'rail',entity_id:'face:2'};
+  await act(async()=>harness.select(face));
   await setValue(document.getElementById('model-prompt'),'Fresh chat draft');
   await click(chatTab('Rail dimensions'));
   assert.match(document.querySelector('.conversation').textContent,/Rail updated/);
   assert.equal(document.getElementById('model-prompt').textContent,'Unsaved rail follow-up');
+  assert.ok(chatTab('New chat'),'Switching away keeps the draft tab open');
+  await click(chatTab('New chat'));
+  assert.equal(document.getElementById('model-prompt').textContent,'Fresh chat draft');
+  assert.match(document.querySelector('.composer-references').textContent,/rail/i);
   await click(chatTab('Motor setup'));
   assert.match(document.querySelector('.conversation').textContent,/Motor configured/);
   await setValue(document.getElementById('model-prompt'),'Continue with this motor');await click(document.querySelector('[aria-label="Send message"]'));await flush();
@@ -2071,7 +2126,55 @@ test('empty model offers one combined import action and project opening',async()
   assert.deepEqual(call[1],{workspace:'workspace-1',revision:'r1'});
   assert.equal(button('Describe a part'),undefined);
   assert.ok(button('Model from image…'));
-  assert.equal(document.querySelectorAll('.empty button').length,2);
+  assert.equal(document.querySelectorAll('.empty .start-file-actions button').length,2);
+  assert.ok(document.getElementById('start-model-prompt'));
+  assert.equal(document.querySelector('.start-composer [aria-label="Send message"]').disabled,true);
+  assert.equal(document.querySelector('.empty .start-or').textContent,'or');
+});
+
+test('empty model composer starts a new chat from the typed prompt',async()=>{
+  harness.project.model.parts=[];harness.project.parameters={};harness.project.motion.joints=[];
+  await act(async()=>{harness.menu.onmessage('save');await new Promise(resolve=>setTimeout(resolve,10));});
+  await setValue(document.getElementById('start-model-prompt'),'A 20 mm bracket with two holes');
+  assert.equal(document.querySelector('.start-composer [aria-label="Send message"]').disabled,false);
+  await click(document.querySelector('.start-composer [aria-label="Send message"]'));
+  await flush();
+  const start=harness.calls.findLast(([name])=>name==='agent_start');
+  assert.ok(start);
+  assert.equal(start[1].prompt,'A 20 mm bracket with two holes');
+  assert.equal(start[1].chatId,undefined);
+  assert.deepEqual(start[1].references,[]);
+  assert.equal(document.getElementById('start-model-prompt').textContent,'');
+  assert.equal(harness.calls.some(([name,args])=>name==='agent_chat'&&args.action==='new'),false);
+});
+
+test('empty model composer opens a new chat when one is already going',async()=>{
+  let activeId='chat-1';
+  const chats=[{id:'chat-1',title:'Earlier',created_at:1,updated_at:1,message_count:1}];
+  const conversation=()=>({active_chat_id:activeId,chats:structuredClone(chats),messages:activeId==='chat-1'?[{role:'user',text:'Earlier idea'}]:[],turn:null});
+  const original=harness.invoke.bind(harness);
+  harness.invoke=async(command,args)=>{
+    if(command==='agent_chat'){
+      harness.calls.push([command,args]);
+      if(args.action==='new'&&!chats.some(chat=>chat.id==='chat-2')){activeId='chat-2';chats.push({id:'chat-2',title:'New chat',created_at:2,updated_at:2,message_count:0});}
+      return conversation();
+    }
+    if(command==='agent_conversation')return conversation();
+    if(command==='agent_start'){harness.calls.push([command,args]);return {id:'turn-new',workspace_id:'workspace-1',chat_id:args.chatId,state:'succeeded',text:'Done',activity:'Ready',artifacts:[]};}
+    return original(command,args);
+  };
+  harness.project.model.parts=[];harness.project.parameters={};harness.project.motion.joints=[];
+  await act(async()=>root.unmount());
+  root=createRoot(document.getElementById('root'));
+  await act(async()=>{root.render(React.createElement(App));});await flush(30);
+  await setValue(document.getElementById('start-model-prompt'),'Make a lid');
+  await click(document.querySelector('.start-composer [aria-label="Send message"]'));
+  await flush();
+  assert.ok(harness.calls.some(([name,args])=>name==='agent_chat'&&args.action==='new'),'An open conversation is not reused');
+  const start=harness.calls.findLast(([name])=>name==='agent_start');
+  assert.equal(start[1].prompt,'Make a lid');
+  assert.equal(start[1].chatId,'chat-2');
+  assert.equal(document.getElementById('start-model-prompt').textContent,'');
 });
 
 
@@ -4151,7 +4254,7 @@ test('the project Assistant reviews changes in the model tab it edited',async()=
   assert.ok(button('Review changes'),'leaving review resets the Assistant control');
 });
 
-test('pressing the restore button on a previous message shows a confirmation dialog before reverting',async()=>{
+test('pressing the revert button on a previous message shows a confirmation dialog before reverting',async()=>{
   const original=harness.invoke.bind(harness);
   let revision='r2';
   let messages=[{role:'user',text:'Make the bracket thicker',checkpoint_revision:'checkpoint-1'},{role:'assistant',text:'Updated thickness.'}];
@@ -4163,11 +4266,11 @@ test('pressing the restore button on a previous message shows a confirmation dia
     return original(command,args);
   };
   await act(async()=>harness.agent.onmessage({kind:'refresh'}));await flush();
-  const restoreButton=[...document.querySelectorAll('.chat-message.user .message-revert')].find(button=>button.textContent.includes('Restore'));
-  assert.ok(restoreButton,'Restore button is rendered for message with checkpoint_revision');
+  const restoreButton=[...document.querySelectorAll('.chat-message.user .message-revert')].find(button=>button.textContent.includes('Revert'));
+  assert.ok(restoreButton,'Revert button is rendered for message with checkpoint_revision');
   await click(restoreButton);await flush();
   let dialog=document.querySelector('.confirm-dialog');
-  assert.ok(dialog&&dialog.open,'Confirmation dialog opens on Restore click');
+  assert.ok(dialog&&dialog.open,'Confirmation dialog opens on Revert click');
   assert.equal(harness.calls.some(([name])=>name==='restore_checkpoint'),false,'Does not revert before confirmation');
   await click([...dialog.querySelectorAll('footer button')].find(button=>button.textContent==='Cancel'));await flush();
   assert.equal(document.querySelector('.confirm-dialog'),null,'Cancel closes the confirmation dialog');
@@ -4186,7 +4289,7 @@ test('pressing the restore button on a previous message shows a confirmation dia
   assert.ok(harness.viewer.some(([name])=>name==='redraw'),'Confirm retriggers canvas redraw');
 });
 
-test('restore confirmation dialog opens in hosted chrome even when the chrome session is not active',async()=>{
+test('revert confirmation dialog opens in hosted chrome even when the chrome session is not active',async()=>{
   const original=harness.invoke.bind(harness);
   let revision='r2';
   let messages=[{role:'user',text:'Make the bracket thicker',checkpoint_revision:'checkpoint-2'},{role:'assistant',text:'Updated thickness.'}];
@@ -4212,7 +4315,7 @@ test('restore confirmation dialog opens in hosted chrome even when the chrome se
   await act(async()=>root.unmount());
   root=createRoot(document.getElementById('root'));
   await act(async()=>{root.render(React.createElement(App,{host}));});await flush();
-  const restoreButton=[...assistantHost.querySelectorAll('.chat-message.user .message-revert')].find(button=>button.textContent.includes('Restore'));
+  const restoreButton=[...assistantHost.querySelectorAll('.chat-message.user .message-revert')].find(button=>button.textContent.includes('Revert'));
   assert.ok(restoreButton);
   await click(restoreButton);await flush();
   const dialog=document.querySelector('.confirm-dialog');

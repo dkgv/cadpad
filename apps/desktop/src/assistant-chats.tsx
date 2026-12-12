@@ -5,10 +5,10 @@ import {DockArea,DockContent,group,groups,placeTabs,removeTab,updateGroup,type D
 import {DockDragProvider,type DockDragPayload,type DockTarget} from './dock-drag';
 
 export type ChatOrigin='assistant'|'requirement';
-export type ChatSummary={id:string;title:string;created_at:number;updated_at:number;message_count:number;/** Where the chat was started from. */origin?:ChatOrigin;usage?:{input_tokens:number;output_tokens:number;cached_input_tokens?:number;context_tokens?:number;context_window?:number}};
+export type ChatSummary={id:string;title:string;created_at:number;updated_at:number;message_count:number;/** Closed tabs stay in history until reopened. */archived?:boolean;/** Where the chat was started from. */origin?:ChatOrigin;usage?:{input_tokens:number;output_tokens:number;cached_input_tokens?:number;context_tokens?:number;context_window?:number}};
 
 export function chatTabIds(chats:ChatSummary[],activeId:string|null){
-  const ids=chats.filter(chat=>chat.message_count>0).map(chat=>chat.id);
+  const ids=chats.filter(chat=>!chat.archived).map(chat=>chat.id);
   if(activeId&&!ids.includes(activeId))ids.push(activeId);
   return ids.length?ids:[activeId||'new'];
 }
@@ -60,6 +60,7 @@ export function AssistantChatDock({
   onNew,
   onSelect,
   onClose,
+  onDiscardDraft,
   onRestore,
 }:{
   workspaceKey:string;
@@ -75,6 +76,7 @@ export function AssistantChatDock({
   onNew:()=>Promise<boolean>;
   onSelect:(id:string)=>Promise<boolean>;
   onClose:(id:string)=>Promise<boolean>;
+  onDiscardDraft?:(id:string)=>void;
   onRestore:(id:string)=>Promise<boolean>;
 }){
   const dock=useRef<HTMLDivElement>(null);
@@ -164,8 +166,9 @@ export function AssistantChatDock({
     if(!closing.length)return;
     const coversAll=ids.every(id=>closing.includes(id));
     const persisted=closing.filter(tab=>chats.some(chat=>chat.id===tab&&chat.message_count>0));
-    const emptied=persisted.length<closing.length;
-    if(coversAll||emptied)setEmptyClosed(true);
+    const closesActiveDraft=activeId&&closing.includes(activeId)&&!persisted.includes(activeId);
+    if(coversAll||closesActiveDraft)setEmptyClosed(true);
+    for(const tab of closing)if(!persisted.includes(tab))onDiscardDraft?.(tab);
     if(persisted.length)setClosingIds(current=>[...new Set([...current,...persisted])]);
     setTree(current=>{
       let next=current;
@@ -237,7 +240,7 @@ export function AssistantChatDock({
         onChange={setTree}
         onDrop={(tab,source,groupId,edge,before)=>drop(tab,source,groupId,edge,before)}
         onClose={ids=>{void closeMany(ids);}}
-        extra={pane=><><button type="button" className="icon-button" disabled={busy} title="New chat" aria-label="New chat" onClick={()=>void startNew(pane.id)}><Icon name="plus" size={14}/></button><ChatHistory key={workspaceKey} chats={chats} activeId={activeId} busy={busy} onSelect={async id=>{const owner=groups(tree).find(pane=>pane.tabs.includes(id));return owner?focus(owner.id,id):false;}}/></>}
+        extra={pane=><><button type="button" className="icon-button" disabled={busy} title="New chat" aria-label="New chat" onClick={()=>void startNew(pane.id)}><Icon name="plus" size={14}/></button><ChatHistory key={workspaceKey} chats={chats} activeId={activeId} busy={busy} onSelect={async id=>{const owner=groups(tree).find(pane=>pane.tabs.includes(id));if(owner)return focus(owner.id,id);if(!chats.some(chat=>chat.id===id&&chat.archived))return false;if(!await onRestore(id))return false;setRemoved(current=>current===id?null:current);return onSelect(id);}}/></>}
       />
       <div className="chat-removal" hidden={!removed}>Chat removed. <button type="button" disabled={busy} onClick={async()=>{if(removed&&await onRestore(removed))setRemoved(null);}}>Undo</button></div>
       {busy&&<span className="visually-hidden">Wait for the assistant to finish or stop it before changing chats.</span>}
