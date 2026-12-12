@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
-import {PrimitiveSpans,PickGeometry,scenePicking,pickTopology,pickTopologyInRect,geometryCenter,type PickInstance} from '../src/picking.ts';
+import {PrimitiveSpans,PickGeometry,scenePicking,pickTopology,pickTopologyInRect,pickEdgeSnap,geometryCenter,type PickInstance} from '../src/picking.ts';
 
 const size={width:200,height:200};
 test('indexed dense picking preserves bytes, native identities, clipping and transformed poses',()=>{
@@ -74,6 +74,20 @@ test('edge picking uses CSS pixels in orthographic and perspective views and sup
   instance.matrix.makeRotationZ(Math.PI/2).setPosition(3,0,0);
   assert.deepEqual(pickTopology(camera(),new THREE.Vector2(0.3,-0.2),size,'edge',[instance]),{instance_id:'wire',entity_id:'edge:1'});
   instance.geometry.dispose();
+});
+test('ruler drag snaps to an edge within a few pixels and ignores anything farther',()=>{
+  const instance=wire(),view=camera();
+  const nearCursor=new THREE.Vector2(-0.2,0.08);
+  const snapped=pickEdgeSnap(view,nearCursor,size,[instance]);
+  assert.equal(snapped?.entity_id,'edge:1');
+  assert.ok(snapped!.gap<=10);
+  assert.ok(Math.abs(snapped!.point.y)<1e-4);
+  assert.ok(Math.abs(snapped!.point.x+2)<1e-2);
+  assert.equal(pickTopology(view,nearCursor,size,'edge',[instance]),null);
+  assert.equal(pickEdgeSnap(view,new THREE.Vector2(-0.2,0.14),size,[instance]),null);
+  const blocked=plate(1);
+  assert.equal(pickEdgeSnap(view,new THREE.Vector2(-0.2,0),size,[instance,blocked]),null);
+  instance.geometry.dispose();blocked.geometry.dispose();
 });
 test('edge candidates behind visible faces are rejected and coplanar edges stay pickable',()=>{
   const edge=wire(),front=plate(1),view=camera();
@@ -292,4 +306,84 @@ test('fill region crosses undrawn coplanar seams but stops at drawn edges and cr
   assert.deepEqual(geometry.fillRegion('face:2'),['face:2']);
   assert.deepEqual(geometry.fillRegion('face:9'),[]);
   geometry.dispose();
+});
+function chainGeometry(polylines:[number,number,number][][],edgeIds?:(string|null)[]){
+  const points:number[]=[],counts:number[]=[];
+  for(const line of polylines){
+    let count=0;
+    for(let i=0;i+1<line.length;i++){points.push(...line[i],...line[i+1]);count++;}
+    counts.push(count);
+  }
+  const buffers={vertices:new Float32Array(),triangles:new Uint32Array(),triangles_per_face:new Uint32Array(),edges:new Float32Array(points),segments_per_edge:new Uint32Array(counts)};
+  return new PickGeometry(buffers,edgeIds?{face_ids:[],edge_ids:edgeIds}:undefined);
+}
+const chainOf=(geometry:PickGeometry,id:string)=>geometry.fillRegion(id).map(item=>Number(item.slice(5))).sort((a,b)=>a-b);
+test('edge fill follows a tangent chain and stops at a corner or a branch',()=>{
+  const turn=(degrees:number):[number,number,number][][]=>{
+    const radians=degrees*Math.PI/180;
+    return [[[0,0,0],[1,0,0]],[[1,0,0],[1+Math.cos(radians),Math.sin(radians),0]]];
+  };
+  const gentle=chainGeometry(turn(30)),corner=chainGeometry(turn(45));
+  assert.deepEqual(chainOf(gentle,'edge:0'),[0,1]);
+  assert.deepEqual(chainOf(corner,'edge:0'),[0]);
+  assert.deepEqual(chainOf(corner,'edge:1'),[1]);
+  gentle.dispose();corner.dispose();
+
+  const wave:[number,number,number][]=[];
+  for(let i=0;i<=6;i++)wave.push([i,Math.sin(i*0.5),0]);
+  const segments:[number,number,number][][]=[];
+  for(let i=0;i<wave.length-1;i++)segments.push([wave[i],wave[i+1]]);
+  const end=wave[wave.length-1];
+  segments.push([end,[end[0],end[1],2]]);
+  const wavy=chainGeometry(segments);
+  assert.deepEqual(chainOf(wavy,'edge:0'),[0,1,2,3,4,5]);
+  assert.deepEqual(chainOf(wavy,'edge:3'),[0,1,2,3,4,5]);
+  assert.deepEqual(chainOf(wavy,'edge:6'),[6]);
+  wavy.dispose();
+
+  const spur=chainGeometry([
+    [[0,0,0],[2,0,0]],
+    [[2,0,0],[4,0,0]],
+    [[2,0,0],[2,2,0]],
+  ]);
+  assert.deepEqual(chainOf(spur,'edge:0'),[0,1]);
+  assert.deepEqual(chainOf(spur,'edge:2'),[2]);
+  spur.dispose();
+
+  const branch=chainGeometry([
+    [[0,0,0],[2,0,0]],
+    [[2,0,0],[4,0.2,0]],
+    [[2,0,0],[4,-0.2,0]],
+  ]);
+  assert.deepEqual(chainOf(branch,'edge:0'),[0]);
+  branch.dispose();
+
+  const reversed=chainGeometry([[[0,0,0],[1,0,0]],[[2,0,0],[1,0,0]]]);
+  assert.deepEqual(chainOf(reversed,'edge:0'),[0,1]);
+  reversed.dispose();
+
+  const welded=chainGeometry([[[0,0,0],[1,0,0]],[[1.00004,0,0],[2,0,0]]]);
+  const gapped=chainGeometry([[[0,0,0],[1,0,0]],[[1.01,0,0],[2,0,0]]]);
+  assert.deepEqual(chainOf(welded,'edge:0'),[0,1]);
+  assert.deepEqual(chainOf(gapped,'edge:0'),[0]);
+  welded.dispose();gapped.dispose();
+
+  const hidden=chainGeometry([[[0,0,0],[1,0,0]],[[1,0,0],[2,0,0]],[[2,0,0],[3,0,0]]],['edge:0',null,'edge:2']);
+  assert.deepEqual(hidden.fillRegion('edge:0'),['edge:0']);
+  assert.deepEqual(hidden.fillRegion('edge:2'),['edge:2']);
+  hidden.dispose();
+
+  const curve=chainGeometry([[[0,0,0],[1,0,0],[2,0.2,0]],[[2,0.2,0],[3,0.4,0]]]);
+  assert.deepEqual(chainOf(curve,'edge:0'),[0,1]);
+  curve.dispose();
+
+  const gon=(sides:number)=>{
+    const points:[number,number,number][]=[];
+    for(let i=0;i<sides;i++)points.push([Math.cos(i*2*Math.PI/sides),Math.sin(i*2*Math.PI/sides),0]);
+    return points.map((point,index)=>[point,points[(index+1)%sides]] as [number,number,number][]);
+  };
+  const loop=chainGeometry(gon(12)),octagon=chainGeometry(gon(8));
+  assert.deepEqual(chainOf(loop,'edge:4'),Array.from({length:12},(_,index)=>index));
+  assert.deepEqual(chainOf(octagon,'edge:0'),[0]);
+  loop.dispose();octagon.dispose();
 });

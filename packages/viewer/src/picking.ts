@@ -29,6 +29,8 @@ export class PrimitiveSpans {
 export interface PickTopology {face_ids:(string|null)[];edge_ids:(string|null)[]}
 /** Matches the STL crease angle that decides which edges are drawn. */
 const FILL_CREASE_DOT=Math.cos(25*Math.PI/180);
+/** A tangent edge chain continues while the turn stays within this angle. */
+const EDGE_FILL_DOT=Math.cos(30*Math.PI/180);
 /** Position grid for welding duplicated vertices (0.1 µm in model millimetres). */
 const FILL_WELD=1e4;
 /**
@@ -113,6 +115,77 @@ export class FillTopology {
     return order;
   }
 }
+/**
+ * Tangent chains for edge fill. Each selectable edge contributes its two ends.
+ * From the clicked edge, walk both ways through the unique continuation whose
+ * turn is at most 30°. A corner, a branch, or a free end stops the walk, so a
+ * wavy profile becomes one selection and a cube edge stays one segment.
+ */
+export class EdgeFill {
+  private readonly vertex:Int32Array;
+  private readonly ax:Float64Array;
+  private readonly ay:Float64Array;
+  private readonly az:Float64Array;
+  private readonly at:Map<number,number[]>;
+  constructor(buffers:MeshBuffers,edges:PrimitiveSpans,edgeIds:readonly (string|null)[]){
+    const positions=buffers.edges??new Float32Array();
+    const count=edges.ends.length;
+    this.vertex=new Int32Array(count*2).fill(-1);
+    this.ax=new Float64Array(count*2);this.ay=new Float64Array(count*2);this.az=new Float64Array(count*2);
+    const ids=new Map<string,number>();
+    const weld=(x:number,y:number,z:number)=>{
+      const key=`${Math.round(x*FILL_WELD)+0},${Math.round(y*FILL_WELD)+0},${Math.round(z*FILL_WELD)+0}`;
+      let id=ids.get(key);if(id===undefined){id=ids.size;ids.set(key,id);}return id;
+    };
+    const at=new Map<number,number[]>();
+    const link=(slot:number,x:number,y:number,z:number,dx:number,dy:number,dz:number)=>{
+      const length=Math.hypot(dx,dy,dz);if(!(length>1e-6))return;
+      const vertex=weld(x,y,z);
+      this.vertex[slot]=vertex;this.ax[slot]=dx/length;this.ay[slot]=dy/length;this.az[slot]=dz/length;
+      let list=at.get(vertex);if(!list){list=[];at.set(vertex,list);}list.push(slot);
+    };
+    for(let edge=0;edge<count;edge++){
+      if(!edgeIds[edge])continue;
+      const range=edges.range(edge);if(!range)continue;
+      let first=-1,last=-1;
+      for(let segment=range[0];segment<range[1];segment++){
+        const i=segment*6,dx=positions[i+3]-positions[i],dy=positions[i+4]-positions[i+1],dz=positions[i+5]-positions[i+2];
+        if(dx*dx+dy*dy+dz*dz>1e-12){if(first<0)first=segment;last=segment;}
+      }
+      if(first<0)continue;
+      const a=first*6,b=last*6;
+      link(edge*2,positions[a],positions[a+1],positions[a+2],positions[a+3]-positions[a],positions[a+4]-positions[a+1],positions[a+5]-positions[a+2]);
+      link(edge*2+1,positions[b+3],positions[b+4],positions[b+5],positions[b]-positions[b+3],positions[b+1]-positions[b+4],positions[b+2]-positions[b+5]);
+    }
+    this.at=at;
+  }
+  /** Edge indices on the tangent chain of `edge`, seed first. */
+  chain(edge:number):number[]{
+    const order=[edge],seen=new Set([edge]);
+    this.walk(edge,1,order,seen);this.walk(edge,0,order,seen);return order;
+  }
+  private walk(edge:number,end:number,order:number[],seen:Set<number>){
+    let slot=edge*2+end;
+    for(;;){
+      const vertex=this.vertex[slot];if(vertex<0)return;
+      const list=this.at.get(vertex);if(!list)return;
+      let best=-1,bestAlign=-2,smooth=0;
+      const ax=this.ax[slot],ay=this.ay[slot],az=this.az[slot];
+      for(const other of list){
+        if((other>>1)===(slot>>1))continue;
+        const align=-(ax*this.ax[other]+ay*this.ay[other]+az*this.az[other]);
+        // Float32 edge coordinates wobble the dot by ~1e-7. That is far below the
+        // gap from this cutoff to a real corner.
+        if(align<EDGE_FILL_DOT-1e-4)continue;
+        smooth++;if(align>bestAlign){bestAlign=align;best=other;}
+      }
+      // Two smooth departures is a branch. A corner has none.
+      if(smooth!==1||best<0)return;
+      const next=best>>1;if(seen.has(next))return;
+      seen.add(next);order.push(next);slot=next*2+(1-(best&1));
+    }
+  }
+}
 /** Immutable CPU-only topology and geometry; each occurrence owns its raycast pose. */
 class PickResources {
   readonly faces:PrimitiveSpans;
@@ -133,6 +206,10 @@ class PickResources {
   private fillIndex?:FillTopology;
   get fill(){
     return this.fillIndex??=new FillTopology(this.buffers,this.faces);
+  }
+  private edgeFillIndex?:EdgeFill;
+  get edgeFill(){
+    return this.edgeFillIndex??=new EdgeFill(this.buffers,this.edges,this.edgeIds);
   }
   users=0;
   released=false;
@@ -191,12 +268,19 @@ export class PickGeometry {
   /** Published identities are normally ordinal; keep sparse mappings correct. */
   private faceAt(index:number){const id=`face:${index}`;return this.faceIds[index]===id?index:this.faceIds.indexOf(id);}
   private edgeAt(index:number){const id=`edge:${index}`;return this.edgeIds[index]===id?index:this.edgeIds.indexOf(id);}
-  /** Face ids sharing the drawn-edge-bounded region of `entity_id`, seed first. */
+  /** Face ids of a drawn-edge region, or edge ids of a tangent chain. Seed first. */
   fillRegion(entity_id:string):string[]{
+    const edge=entity_id.startsWith('edge:');
+    const ids=edge?this.edgeIds:this.faceIds;
     const ordinal=Number(entity_id.slice(5));
-    const face=Number.isSafeInteger(ordinal)&&this.faceIds[ordinal]===entity_id?ordinal:this.faceIds.indexOf(entity_id);
-    if(this.disposed||face<0||!this.buffers.triangles?.length)return face<0?[]:[entity_id];
-    return this.resources.fill.region(face,this.faces).flatMap(index=>this.faceIds[index]?[this.faceIds[index]!]:[]);
+    const index=Number.isSafeInteger(ordinal)&&ids[ordinal]===entity_id?ordinal:ids.indexOf(entity_id);
+    if(this.disposed||index<0)return index<0?[]:[entity_id];
+    if(edge){
+      if(!this.buffers.edges?.length)return [entity_id];
+      return this.resources.edgeFill.chain(index).flatMap(item=>this.edgeIds[item]?[this.edgeIds[item]!]:[]);
+    }
+    if(!this.buffers.triangles?.length)return [entity_id];
+    return this.resources.fill.region(index,this.faces).flatMap(item=>this.faceIds[item]?[this.faceIds[item]!]:[]);
   }
   private derivedEntry(kind:SelectionMode,index:number){
     const key=`${kind}:${index}`;
@@ -334,15 +418,33 @@ export interface TopologyHit {instance_id:string;entity_id:string}
 export function pickTopology(camera:THREE.Camera,ndc:THREE.Vector2,size:{width:number;height:number},mode:SelectionMode,instances:PickInstance[],pixels=6):TopologyHit|null{
   if(size.width<=0||size.height<=0)return null;
   camera.updateMatrixWorld();
-  const raycaster=new THREE.Raycaster();raycaster.setFromCamera(ndc,camera);
-  const meshes=instances.map(instance=>{instance.geometry.surface.matrixWorld.copy(instance.matrix);return instance.geometry.surface;});
   if(mode!=='edge'){
+    const raycaster=new THREE.Raycaster();raycaster.setFromCamera(ndc,camera);
+    const meshes=instances.map(instance=>{instance.geometry.surface.matrixWorld.copy(instance.matrix);return instance.geometry.surface;});
     const hit=raycaster.intersectObjects(meshes,false).find(hit=>{const z=hit.point.clone().project(camera).z;return hit.faceIndex!=null&&z>=-1&&z<=1;});
     if(hit){const instance=instances.find(instance=>instance.geometry.surface===hit.object);if(instance){const face=instance.geometry.faces.entity(hit.faceIndex!);if(face!==null&&instance.geometry.faceIds[face])return {instance_id:instance.instance_id,entity_id:mode==='part'?'part:0':instance.geometry.faceIds[face]!};}}
     if(mode==='face')return null;
     // Standalone wires have no face mesh but remain selectable as parts.
   }
-  const candidates:{instance:PickInstance;edge:number;point:THREE.Vector3;gap:number;depth:number}[]=[];
+  const edge=visibleEdge(camera,ndc,size,instances,pixels);
+  return edge?{instance_id:edge.instance.instance_id,entity_id:mode==='part'?'part:0':edge.instance.geometry.edgeIds[edge.edge]!}:null;
+}
+/** A few pixels past a click, so a ruler drag can suggest an edge without grabbing the middle of a face. */
+export const RULER_SNAP_PIXELS=10;
+export interface EdgeSnap {instance_id:string;entity_id:string;point:THREE.Vector3;gap:number}
+/** Closest visible edge within `pixels`, and the point on that edge nearest the cursor ray. */
+export function pickEdgeSnap(camera:THREE.Camera,ndc:THREE.Vector2,size:{width:number;height:number},instances:PickInstance[],pixels=RULER_SNAP_PIXELS):EdgeSnap|null{
+  const edge=visibleEdge(camera,ndc,size,instances,pixels);
+  const entity=edge&&edge.instance.geometry.edgeIds[edge.edge];
+  return edge&&entity?{instance_id:edge.instance.instance_id,entity_id:entity,point:edge.point.clone(),gap:edge.gap}:null;
+}
+interface EdgeCandidate {instance:PickInstance;edge:number;point:THREE.Vector3;gap:number;depth:number}
+function visibleEdge(camera:THREE.Camera,ndc:THREE.Vector2,size:{width:number;height:number},instances:PickInstance[],pixels:number):EdgeCandidate|null{
+  if(size.width<=0||size.height<=0||pixels<0)return null;
+  camera.updateMatrixWorld();
+  const raycaster=new THREE.Raycaster();raycaster.setFromCamera(ndc,camera);
+  const meshes=instances.map(instance=>{instance.geometry.surface.matrixWorld.copy(instance.matrix);return instance.geometry.surface;});
+  const candidates:EdgeCandidate[]=[];
   const direction=camera.getWorldDirection(new THREE.Vector3());
   const nearDepth=new THREE.Vector3(0,0,-1).unproject(camera).dot(direction);
   const farDepth=new THREE.Vector3(0,0,1).unproject(camera).dot(direction);
@@ -378,7 +480,7 @@ export function pickTopology(camera:THREE.Camera,ndc:THREE.Vector2,size:{width:n
       }
       const point=hit.point.clone().project(camera);
       const gap=Math.hypot((point.x-ndc.x)*size.width/2,(point.y-ndc.y)*size.height/2);
-      if(gap<=pixels)candidates.push({instance,edge,point:hit.point,gap,depth:clippedDepth});
+      if(gap<=pixels)candidates.push({instance,edge,point:hit.point.clone(),gap,depth:clippedDepth});
     }
   }
   candidates.sort((a,b)=>a.gap-b.gap||a.depth-b.depth);
@@ -400,7 +502,7 @@ export function pickTopology(camera:THREE.Camera,ndc:THREE.Vector2,size:{width:n
       return gap*Math.abs(normal.dot(raycaster.ray.direction))>tolerance;
     });
     if(occluded)continue;
-    return {instance_id:candidate.instance.instance_id,entity_id:mode==='part'?'part:0':candidate.instance.geometry.edgeIds[candidate.edge]!};
+    return candidate;
   }
   return null;
 }

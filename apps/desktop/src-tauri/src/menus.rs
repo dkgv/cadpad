@@ -159,11 +159,11 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
             )?,
         ));
     }
-    // Face picks grow to every face bounded by the same drawn edges.
+    // Face picks grow across a surface. Edge picks grow along a tangent chain.
     let fill_selection = CheckMenuItem::with_id(
         app,
         "cadpad.select-fill",
-        "Fill Faces to Edges",
+        "Chain Faces to Edges",
         true,
         false,
         None::<&str>,
@@ -428,14 +428,25 @@ pub fn update_native_menu(
         item.set_checked(*id == status.selection_mode)
             .map_err(|e| e.to_string())?;
     }
+    let fill_edges = status.selection_mode == "edge";
     state
         .fill_selection
         .set_checked(status.fill_selection)
         .map_err(|e| e.to_string())?;
-    // Filling only applies to face picks.
     state
         .fill_selection
-        .set_enabled(status.selection_mode.is_empty() || status.selection_mode == "face")
+        .set_text(if fill_edges {
+            "Chain Along Edges"
+        } else {
+            "Chain Faces to Edges"
+        })
+        .map_err(|e| e.to_string())?;
+    // Whole objects have nothing to grow into. An empty mode is the startup default.
+    state
+        .fill_selection
+        .set_enabled(
+            status.selection_mode.is_empty() || status.selection_mode == "face" || fill_edges,
+        )
         .map_err(|e| e.to_string())?;
     for (id, item) in &state.scopes {
         item.set_checked(*id == status.dimension_scope)

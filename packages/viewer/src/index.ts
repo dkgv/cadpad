@@ -10,7 +10,7 @@ import {sceneEntity,sameEntity,referenceLetter} from './entities';
 export {sceneEntity,sameEntity,referenceLetter} from './entities';
 import {revisionBuffers,type BufferDescriptor} from './buffers';
 import {shareRenderBuffers,revisionRenderBuffers} from './render-buffers';
-import {PickGeometry,scenePicking,pickTopology,pickTopologyInRect,type SelectionMode,type MeshBuffers} from './picking';
+import {PickGeometry,scenePicking,pickTopology,pickTopologyInRect,pickEdgeSnap,RULER_SNAP_PIXELS,type SelectionMode,type MeshBuffers} from './picking';
 import {closestSegments,closestTriangles,edgeSoup,faceSoup,type MeasureSpan} from './measure';
 export type {SelectionMode} from './picking';
 import { partMotion, manipulationJoint, interpolateSimulation, previewJoint, applyRequirementMoves, sliderDelta, hingeDelta, unwrapStep, pathCoordinate, sliderScreenMap, hingeScreenMap, type MotionSnapshot, type JointState, type Ray, type RequirementMove, type Pose } from './motion';
@@ -29,10 +29,10 @@ export type {ReviewDiff,ReviewPart,ReviewSnapshot} from './review-diff';
 
 export type Vec3 = [number, number, number];
 export interface Entity { revision: string; instance_id: string; entity_id: string }
-/** `additive` is a ⌘/Ctrl click that adds or removes a reference; `marquee` is Shift+drag rectangle selection (Bambu-style); `fill` is a face click with fill-to-edges on, batching every face up to the drawn edges; `mode` is a pick-mode change. */
-export type SelectOrigin='replacement'|'additive'|'mode'|'marquee'|'marquee-add'|'fill'|'fill-add';
+/** `additive` is a ⌘/Ctrl click that adds or removes a reference; `marquee` is Shift+drag rectangle selection (Bambu-style); `fill` batches a face region or a tangent edge chain; `mode` is a pick-mode change. */
+export type SelectOrigin='replacement'|'additive'|'marquee'|'marquee-add'|'fill'|'fill-add';
 export type SelectHandler=(entity:Entity|null,origin?:SelectOrigin,batch?:Entity[])=>void;
-type HighlightKind='capture'|'hover'|'selected'|'reference'|'motion'|'measure';
+type HighlightKind='capture'|'hover'|'selected'|'reference'|'motion'|'measure'|'suggest';
 type SurfaceHit={instance:string;local:THREE.Vector3;world:THREE.Vector3};
 type RulerAnchor={kind:'face'|'edge';entity:Entity}|{kind:'point';point:SurfaceHit};
 type RulerReading={kind:'face'|'edge'|'point';start:{instance:string;local:THREE.Vector3};end:{instance:string;local:THREE.Vector3};entities?:[Entity,Entity]};
@@ -148,6 +148,8 @@ export class CadViewport {
   private hoverGeometry=new THREE.BufferGeometry();
   private hoverAttribute:THREE.BufferAttribute|null=null;
   private hoverMesh:THREE.Mesh|null=null;
+  /** One stroke for an edge-fill hover. Owned here so the shared stroke material survives. */
+  private hoverChain:THREE.BufferGeometry|null=null;
   private references:Entity[]=[];
   private unlettered:Entity[]=[];
   private referenceLabels?:string[];
@@ -198,11 +200,12 @@ export class CadViewport {
   private pressMarker=document.createElement('div');
   private pressedPointer:number|null=null;
   private contextLost=false;
-  /** Transient canvas measurement. Clicks follow the pick control; a drag reads two surface points. */
+  /** Transient canvas measurement. Clicks follow the pick control. A drag reads two surface points and lightly suggests a nearby edge or a face other than the one it started on. */
   private ruler=false;
   private rulerAnchor:RulerAnchor|null=null;
   private rulerReading:RulerReading|null=null;
-  private rulerDrag:{pointer:number;start:SurfaceHit;last:SurfaceHit|null;moved:boolean}|null=null;
+  private rulerDrag:{pointer:number;start:SurfaceHit;last:SurfaceHit|null;moved:boolean;face:Entity|null}|null=null;
+  private rulerSuggestion:Entity|null=null;
   private rulerGroup=new THREE.Group();
   private rulerLine:ReturnType<typeof dimensionStroke>|null=null;
   private rulerLeader:ReturnType<typeof dimensionStroke>|null=null;
@@ -485,21 +488,23 @@ export class CadViewport {
     const hit=pickTopology(this.viewer.camera.getCamera(),new THREE.Vector2((event.clientX-rect.left)/rect.width*2-1,-(event.clientY-rect.top)/rect.height*2+1),rect,mode,this.pickInstances());
     return hit?{revision:this.revision,...hit}:null;
   }
-  /** Fill to edges: a face pick grows to every face bounded by the same drawn edges. */
+  /** Fill: a face grows up to drawn edges, and an edge grows along its tangent chain. */
   setFillSelection(enabled:boolean){
     if(this.fillFaces===enabled)return;
     this.fillFaces=enabled;this.cancelHover();this.setHover(null);
   }
   private fillRegion(entity:Entity|null):Entity[]{
-    if(!entity||!this.fillFaces||!entity.entity_id.startsWith('face:'))return entity?[entity]:[];
+    if(!entity||!this.fillFaces)return entity?[entity]:[];
+    const kind=entity.entity_id.startsWith('face:')?'face':entity.entity_id.startsWith('edge:')?'edge':'';
+    if(!kind)return [entity];
     const geometry=this.pickGeometry.get(entity.instance_id);
-    const faces=geometry?.fillRegion(entity.entity_id)??[];
-    return faces.length?faces.map(entity_id=>({...entity,entity_id})):[entity];
+    const region=geometry?.fillRegion(entity.entity_id)??[];
+    return region.length?region.map(entity_id=>({...entity,entity_id})):[entity];
   }
   setSelectionMode(mode:SelectionMode){
     if(this.selectionMode===mode)return;
     this.selectionMode=mode;this.cancelHover();this.setHover(null);
-    if(this.selectedEntity&&!this.selectedEntity.entity_id.startsWith(`${mode}:`)){this.selectEntity(null);this.onSelect(null,'mode');}
+    // The selection survives a mode change, so faces and edges can be referenced together.
     if(this.rulerAnchor)this.clearRulerAnchor();
     else this.updateRulerHint();
   }
@@ -508,6 +513,7 @@ export class CadViewport {
     this.highlights=this.highlights.filter(item=>{
       if(kind!==undefined&&item.kind!==kind)return true;
       item.object.removeFromParent();
+      if(item.object.geometry===this.hoverChain){this.hoverChain.dispose();this.hoverChain=null;}
       // Cached overlays and materials are shared across hover moves and owned
       // elsewhere; only per-highlight views are disposable.
       if(item.owned){
@@ -540,7 +546,21 @@ export class CadViewport {
   private drawHoverOverlay(items:Entity[]){
     const first=items.length?this.highlightTarget(items[0]):null;if(!first)return;
     const {kind}=first;
-    if(kind==='edge'||kind==='part'&&!first.geometry.buffers.triangles?.length){
+    if(kind==='edge'){
+      const same=items.length>1&&items.every(item=>item.instance_id===items[0].instance_id&&item.entity_id.startsWith('edge:'));
+      if(!same){for(const item of items)this.drawEntity(item,'hover');return;}
+      const indexes=items.map(item=>Number(item.entity_id.slice(5)));
+      let vertices=0;for(const index of indexes)vertices+=first.geometry.overlayVertexCount('edge',index);
+      if(!vertices)return;
+      const positions=new Float32Array(vertices*3);let written=0;
+      for(const index of indexes)written+=first.geometry.copyOverlay('edge',index,positions.subarray(written*3));
+      if(written!==vertices)return;
+      const entity=items[0],capability=this.motion?partMotion(this.motion,entity.instance_id):null;
+      const color=this.manipulate?(capability?.kind==='draggable'?'#0b9b83':capability?.kind==='linked'?'#b88830':'#8591a0'):'#f4c76c';
+      const stroke=strokeGeometry(pairFloats(positions.subarray(0,written*3)));
+      this.hoverChain=stroke;this.addHighlight(first.parent,this.overlayStroke(stroke,color,3.2),'hover',false);return;
+    }
+    if(kind==='part'&&!first.geometry.buffers.triangles?.length){
       for(const item of items)this.drawEntity(item,'hover');return;
     }
     const prefix=kind==='face'?'face:':'part:';
@@ -575,7 +595,7 @@ export class CadViewport {
   private addHighlight(parent:THREE.Object3D,object:THREE.Mesh|null,kind:HighlightKind,owned=true){
     if(!object)return;
     object.raycast=()=>{};parent.add(object);this.highlights.push({object,kind,owned});
-    if(kind!=='hover'){
+    if(kind!=='hover'&&kind!=='suggest'){
       // Badges track camera and pose changes from whichever selected highlight
       // draws first in a frame; never culled so offscreen badges still hide.
       object.frustumCulled=false;
@@ -594,9 +614,9 @@ export class CadViewport {
   /** Draws one entity and returns its part-local center for badge placement. */
   private drawEntity(entity:Entity|null,kindOf:HighlightKind):{parent:THREE.Object3D;anchor:THREE.Vector3}|null{
     const target=this.highlightTarget(entity);if(!target)return null;
-    const {parent,geometry,kind,index}=target,hover=kindOf==='hover',motionHint=kindOf==='motion';
+    const {parent,geometry,kind,index}=target,hover=kindOf==='hover',motionHint=kindOf==='motion',suggest=kindOf==='suggest';
     const capability=entity&&this.motion?partMotion(this.motion,entity.instance_id):null;
-    const color=kindOf==='measure'?'#c45c26':motionHint?'#0b9b83':hover&&this.manipulate?(capability?.kind==='draggable'?'#0b9b83':capability?.kind==='linked'?'#b88830':'#8591a0'):hover?'#f4c76c':'#2484c5';
+    const color=kindOf==='measure'||suggest?'#c45c26':motionHint?'#0b9b83':hover&&this.manipulate?(capability?.kind==='draggable'?'#0b9b83':capability?.kind==='linked'?'#b88830':'#8591a0'):hover?'#f4c76c':'#2484c5';
     const mesh=geometry.overlay(kind,index);if(!mesh)return null;
     // Hover is a per-frame preview across potentially tens of thousands of
     // surfaces. Anchors and boundary strokes are only consumed by committed
@@ -605,16 +625,16 @@ export class CadViewport {
     if(kind==='edge'||kind==='part'&&!geometry.buffers.triangles?.length){
       // Edges and wires have no fill, so hover still needs their stroke.
       const stroke=geometry.outline(kind,index,fill=>fill?strokeGeometry(segmentPairs(fill.getAttribute('position') as THREE.BufferAttribute)):null);
-      this.addHighlight(parent,this.overlayStroke(stroke,color,kind==='edge'?3.2:2.2),kindOf,false);
+      this.addHighlight(parent,this.overlayStroke(stroke,color,suggest?2:kind==='edge'?3.2:2.2),kindOf,false);
       return {parent,anchor};
     }
-    const opacity=kindOf==='measure'?0.42:motionHint?0.10:kind==='face'?(hover?0.38:0.5):(hover?0.22:0.32);
+    const opacity=suggest?0.18:kindOf==='measure'?0.42:motionHint?0.10:kind==='face'?(hover?0.38:0.5):(hover?0.22:0.32);
     const material=this.cachedMaterial(`fill:${color}:${opacity}`,()=>new THREE.MeshBasicMaterial({color,transparent:true,opacity,depthWrite:false,side:THREE.DoubleSide,polygonOffset:true,polygonOffsetFactor:-2,polygonOffsetUnits:-2}));
     const fill=new THREE.Mesh(mesh,material);
     fill.renderOrder=motionHint?8:10;this.addHighlight(parent,fill,kindOf,false);
     if(!hover){
       const stroke=geometry.outline(kind,index,fill=>strokeGeometry(kind==='face'?(fill?faceBoundary(fill):[]):pairFloats(geometry.buffers.edges??[])));
-      this.addHighlight(parent,this.overlayStroke(stroke,color,kind==='face'?2.2:1.7),kindOf,false);
+      this.addHighlight(parent,this.overlayStroke(stroke,color,suggest?1.5:kind==='face'?2.2:1.7),kindOf,false);
     }
     return {parent,anchor};
   }
@@ -783,12 +803,12 @@ export class CadViewport {
     if(!this.presented)return;
     if(this.rulerDrag&&event.pointerId===this.rulerDrag.pointer){
       event.preventDefault();event.stopPropagation();
-      if(!this.rulerDrag.moved&&Math.hypot(event.clientX-this.pointerStart[0],event.clientY-this.pointerStart[1])>4)this.rulerDrag.moved=true;
+      if(!this.rulerDrag.moved&&Math.hypot(event.clientX-this.pointerStart[0],event.clientY-this.pointerStart[1])>4){this.rulerDrag.moved=true;this.clearHighlights('measure');}
       if(!this.rulerDrag.moved)return;
-      const end=this.pickSurface(event);
-      if(!end)return;
-      this.rulerDrag.last=end;
-      this.layoutRuler(this.rulerDrag.start.world,end.world,'point');
+      const end=this.previewRulerDrag(event,this.rulerDrag);
+      if(!end.hit)return;
+      this.rulerDrag.last=end.hit;
+      this.layoutRuler(this.rulerDrag.start.world,end.hit.world,'point',end.note);
       this.queueRulerFrame();
       return;
     }
@@ -873,7 +893,7 @@ export class CadViewport {
   };
   private pointerCancel=(event:PointerEvent)=>{
     if(this.pressedPointer===event.pointerId)this.clearPressMarker();
-    if(this.rulerDrag?.pointer===event.pointerId){const moved=this.rulerDrag.moved;this.cancelRulerGesture();if(moved)this.syncRuler();return;}
+    if(this.rulerDrag?.pointer===event.pointerId){const moved=this.rulerDrag.moved;this.cancelRulerGesture();if(moved){this.syncRuler();this.paintMeasure();}return;}
     if(this.marquee?.pointer===event.pointerId){this.cancelMarquee();return;}
     if(this.drag?.pointer===event.pointerId){const drag=this.drag;this.cancelDrag();this.onJointTarget(drag.joint.id,drag.target,drag.joint.unit,true);if(this.motion)this.applyPoses(this.motion.poses);}
   };
@@ -899,7 +919,7 @@ export class CadViewport {
     const height=Math.abs(this.marquee.currentY-this.marquee.startY);
     Object.assign(this.marqueeElement.style,{left:`${left}px`,top:`${top}px`,width:`${width}px`,height:`${height}px`});
   }
-  /** Reports a fill region as one batch; false when the pick is a lone face. */
+  /** Reports a fill region as one batch; false when the pick is a single entity. */
   private selectFill(entity:Entity,additive:boolean){
     const region=this.fillRegion(entity);
     if(region.length<2)return false;
@@ -1347,7 +1367,8 @@ export class CadViewport {
     if(!point)return;
     event.preventDefault();event.stopPropagation();
     this.container.setPointerCapture(event.pointerId);
-    this.rulerDrag={pointer:event.pointerId,start:point,last:null,moved:false};
+    const face=this.pick(event,'face');
+    this.rulerDrag={pointer:event.pointerId,start:point,last:null,moved:false,face:face?.instance_id===point.instance?face:null};
   }
   private finishRulerGesture(event:PointerEvent){
     const drag=this.rulerDrag;
@@ -1356,9 +1377,9 @@ export class CadViewport {
     this.rulerDrag=null;
     if(this.container.hasPointerCapture(drag.pointer))this.container.releasePointerCapture(drag.pointer);
     if(drag.moved){
-      const end=this.pickSurface(event)??drag.last;
+      const end=this.previewRulerDrag(event,drag).hit??drag.last;
       if(end&&end.world.distanceTo(drag.start.world)>1e-4)this.commitPoints(drag.start,end);
-      else this.syncRuler();
+      else {this.setRulerSuggestion(null);this.syncRuler();this.paintMeasure();}
       if(this.presented)this.viewer.update(true);
       return true;
     }
@@ -1368,8 +1389,39 @@ export class CadViewport {
   private cancelRulerGesture(){
     const drag=this.rulerDrag;
     this.rulerDrag=null;
+    this.setRulerSuggestion(null);
     this.cancelRulerFrame();
     if(drag&&this.container.hasPointerCapture(drag.pointer))this.container.releasePointerCapture(drag.pointer);
+  }
+  /** Edge snap pulls the endpoint onto the edge. A different face is only highlighted. */
+  private previewRulerDrag(event:PointerEvent,drag:{face:Entity|null}):{hit:SurfaceHit|null;note?:string}{
+    const surface=this.pickSurface(event);
+    const placed=this.pointerPlacement(event);
+    if(!placed){this.setRulerSuggestion(null);return {hit:surface};}
+    const edge=pickEdgeSnap(this.viewer.camera.getCamera(),placed.ndc,placed.rect,this.pickInstances(),RULER_SNAP_PIXELS);
+    if(edge){
+      const local=this.localOn(edge.instance_id,edge.point);
+      if(local){
+        this.setRulerSuggestion({revision:this.revision,instance_id:edge.instance_id,entity_id:edge.entity_id});
+        return {hit:{instance:edge.instance_id,world:edge.point.clone(),local},note:'Snapped to a nearby edge'};
+      }
+    }
+    const face=surface?this.pick(event,'face'):null;
+    if(face&&!sameEntity(face,drag.face)){this.setRulerSuggestion(face);return {hit:surface,note:'On this face'};}
+    this.setRulerSuggestion(null);
+    return {hit:surface};
+  }
+  private pointerPlacement(event:PointerEvent){
+    const rect=this.viewer.renderer.domElement.getBoundingClientRect();
+    if(rect.width<=0||rect.height<=0)return null;
+    return {rect,ndc:new THREE.Vector2((event.clientX-rect.left)/rect.width*2-1,-(event.clientY-rect.top)/rect.height*2+1)};
+  }
+  private setRulerSuggestion(entity:Entity|null){
+    if(sameEntity(this.rulerSuggestion,entity))return;
+    if(!entity&&!this.rulerSuggestion)return;
+    this.rulerSuggestion=entity?{...entity}:null;
+    this.clearHighlights('suggest');
+    if(this.rulerSuggestion)this.drawEntity(this.rulerSuggestion,'suggest');
   }
   private onRulerClick(event:PointerEvent,surface:SurfaceHit|null){
     const mode=this.selectionMode;
@@ -1414,6 +1466,7 @@ export class CadViewport {
   }
   private finishReading(){
     this.rulerAnchor=null;
+    this.setRulerSuggestion(null);
     this.rulerMark.hidden=true;
     this.syncRuler();
     this.paintMeasure();
@@ -1479,7 +1532,7 @@ export class CadViewport {
     if(!start||!end){this.hideRulerLine();return;}
     this.layoutRuler(start,end,reading.kind);
   }
-  private layoutRuler(start:THREE.Vector3,end:THREE.Vector3,kind:RulerReading['kind']){
+  private layoutRuler(start:THREE.Vector3,end:THREE.Vector3,kind:RulerReading['kind'],note?:string){
     this.ensureRulerVisual();
     moveDimensionStroke(this.rulerLine!,[{start,end,arrows:true}]);
     this.rulerMid.copy(start).add(end).multiplyScalar(.5);
@@ -1487,7 +1540,7 @@ export class CadViewport {
     const distance=start.distanceTo(end);
     const label=kind==='face'?'Faces':kind==='edge'?'Edges':'Points';
     this.rulerLabel!.textContent=dimensionText({label,kind:'distance',value:distance},this.lengthUnit);
-    this.rulerLabel!.title=distance<0.005?'These meet':`Shortest distance between the two ${label.toLowerCase()}`;
+    this.rulerLabel!.title=note??(distance<0.005?'These meet':`Shortest distance between the two ${label.toLowerCase()}`);
     this.rulerLabel!.style.display='';
     this.rulerLine!.visible=true;
     this.rulerLeader!.visible=true;
@@ -1576,6 +1629,7 @@ export class CadViewport {
   private clearRulerMeasurement(){
     this.cancelRulerGesture();
     this.rulerAnchor=null;
+    this.setRulerSuggestion(null);
     this.rulerReading=null;
     this.rulerMark.hidden=true;
     this.hideRulerLine();

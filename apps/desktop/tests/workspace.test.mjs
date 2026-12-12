@@ -213,6 +213,23 @@ test('toolbar selection and dimension scope use native checked menus',async()=>{
   assert.equal(status.selection_mode,'part');
   assert.equal(status.dimension_scope,'all');
 });
+test('chain is available for faces and for a continuous edge',async()=>{
+  const chain=()=>button('Chain');
+  assert.ok(chain(),'Chain is available while picking faces');
+  assert.match(chain().title,/face/);
+  await click(chain());
+  assert.equal(chain().getAttribute('aria-pressed'),'true');
+  assert.ok(harness.viewer.some(([name,enabled])=>name==='fillSelection'&&enabled===true));
+  await act(async()=>harness.menu.onmessage('select-edge'));
+  assert.ok(chain(),'Chain stays available while picking edges');
+  assert.match(chain().title,/continuous edge/);
+  assert.equal(chain().getAttribute('aria-pressed'),'true');
+  const status=harness.calls.findLast(([name])=>name==='update_native_menu')[1].status;
+  assert.equal(status.selection_mode,'edge');
+  assert.equal(status.fill_selection,true);
+  await act(async()=>harness.menu.onmessage('select-part'));
+  assert.equal(chain(),undefined,'Chain does not apply to whole objects');
+});
 test('dimension overlays toggle without a Measure inspector',async()=>{
   assert.equal(document.getElementById('tab-measure'),null);
   assert.equal(document.getElementById('panel-measure'),null);
@@ -233,6 +250,7 @@ test('ruler toggles on the canvas toolbar',async()=>{
   const ruler=button('Ruler');
   assert.equal(ruler.getAttribute('aria-pressed'),'false');
   assert.match(ruler.getAttribute('title'),/two faces/);
+  assert.match(ruler.getAttribute('title'),/nearby edge/);
   await click(ruler);
   assert.equal(ruler.getAttribute('aria-pressed'),'true');
   assert.ok(harness.viewer.some(([name,enabled])=>name==='ruler'&&enabled===true));
