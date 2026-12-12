@@ -918,12 +918,30 @@ impl Core {
     }
 
     async fn write_run_sources(&self, root: &std::path::Path, inputs: &Inputs) -> Result<()> {
-        for (path, source) in &inputs.files {
+        for path in inputs.files.keys() {
             validate_path(path)?;
-            let path = root.join(path);
-            tokio::fs::create_dir_all(path.parent().unwrap()).await?;
-            tokio::fs::write(path, source).await?;
         }
+        // One blocking pass: per-file async writes cost two thread hops each,
+        // which dominates for projects with hundreds of modules.
+        let files: Vec<(PathBuf, String)> = inputs
+            .files
+            .iter()
+            .map(|(path, source)| (root.join(path), source.clone()))
+            .collect();
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            let mut created = std::collections::HashSet::new();
+            for (path, source) in files {
+                let parent = path.parent().unwrap();
+                if !created.contains(parent) {
+                    std::fs::create_dir_all(parent)?;
+                    created.insert(parent.to_path_buf());
+                }
+                std::fs::write(&path, source)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| Error::domain("IO_ERROR", "Could not write run sources"))??;
         for (name, digest) in &inputs.assets {
             portable::relative(name)?;
             if !portable::valid_hash(digest) {
