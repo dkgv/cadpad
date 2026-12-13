@@ -37,43 +37,20 @@ export function axisAnchor(qx:number,qy:number,qz:number,qw:number,cube=48):Geom
  * Screen position of an axis letter, in pixels from the cube center.
  * The letter is drawn in a flat overlay so it stays upright and in front of the faces.
  * `anchor` is the geom-space corner sign from `axisAnchor`; omit it to compute that corner.
- * The letter sits beside the arrow. A spot that would cover a face name, or fall off the
- * cube's corner of the window, loses to a spot further back along the same shaft.
+ * Center each letter 11px beyond its arrow tip.
  */
 export function axisLabelPoint(qx:number,qy:number,qz:number,qw:number,step:readonly [number,number,number],cube=48,anchor?:readonly [number,number,number]):[number,number]{
   const camera=cssMatrix(qx,qy,qz,qw);
   const project=(x:number,y:number,z:number)=>projectGeom(camera,x,y,z);
   const [cx,cy,cz]=anchor??axisAnchor(qx,qy,qz,qw,cube);
-  const {half,from,to}=axisGeometry([cx,cy,cz],step,cube);
-  const origin=project(cx*half+step[0]*from,cy*half+step[1]*from,cz*half+step[2]*from);
+  const {half,to}=axisGeometry([cx,cy,cz],step,cube);
+  const origin=project(cx*half,cy*half,cz*half);
   const tip=project(cx*half+step[0]*to,cy*half+step[1]*to,cz*half+step[2]*to);
   let dx=tip.x-origin.x,dy=tip.y-origin.y;
   const length=Math.hypot(dx,dy);
   if(!(length>1))return [tip.x,tip.y-11];
   dx/=length;dy/=length;
-  // Hidden faces still project into the cube, so only the labels facing the camera count.
-  const faces=faceCenters(cube).map(([x,y,z])=>project(x,y,z)).filter(face=>face.z>1);
-  const limit=cube*0.95,yMax=cube*1.12;
-  let best:[number,number]|null=null,bestScore=Infinity;
-  for(const along of [1,0.82,0.62]){
-    const baseX=origin.x+(tip.x-origin.x)*along;
-    const baseY=origin.y+(tip.y-origin.y)*along;
-    for(const [px,py] of [[-dy,dx],[dy,-dx]] as const){
-      const past=along===1?5:0;
-      const x=baseX+dx*past+px*11,y=baseY+dy*past+py*11;
-      let score=Math.hypot(x-tip.x,y-tip.y);
-      if(along<1)score+=8;
-      if(Math.abs(x)>limit)score+=(Math.abs(x)-limit)*6;
-      if(y>yMax)score+=(y-yMax)*6;
-      if(y<-limit)score+=(-limit-y)*6;
-      let nearest=Infinity;
-      for(const face of faces)nearest=Math.min(nearest,Math.hypot(x-face.x,y-face.y));
-      if(nearest<13)score+=(13-nearest)*10;
-      if(px*tip.x+py*tip.y<0)score+=3;
-      if(score<bestScore){bestScore=score;best=[x,y];}
-    }
-  }
-  return best!;
+  return [tip.x+dx*11,tip.y+dy*11];
 }
 
 /**
@@ -89,18 +66,14 @@ export const cubeAxes={
   z:{step:[0,-1,0] as const,turn:{axis:'z' as const,degrees:-90}},
 };
 
-/**
- * True when +step leaves the cube, so the shaft has to run back along the edge
- * and the head sits at the corner, still pointing in the positive direction.
- */
-export function axisRunsBackAlongEdge(anchor:readonly [number,number,number],step:readonly [number,number,number]){
+/** Flip positive steps that would leave the cube at the shared corner. */
+export function axisNeedsFlip(anchor:readonly [number,number,number],step:readonly [number,number,number]){
   return anchor[0]*step[0]+anchor[1]*step[1]+anchor[2]*step[2]>0;
 }
 
-export function axisRayTransform(turn:{axis:'x'|'y'|'z';degrees:number}|null,backAlongEdge=false){
+export function axisRayTransform(turn:{axis:'x'|'y'|'z';degrees:number}|null,flip=false){
   const aim=turn?`rotate${turn.axis.toUpperCase()}(${turn.degrees}deg)`:'';
-  const shift=backAlongEdge?'translateX(calc(-1 * (var(--axis-len) + var(--axis-head))))':'';
-  return [aim,shift].filter(Boolean).join(' ');
+  return [aim,flip?'scaleX(-1)':''].filter(Boolean).join(' ');
 }
 
 /**
@@ -128,25 +101,19 @@ export function axisHead(qx:number,qy:number,qz:number,qw:number,step:readonly [
   return {x:tip.x,y:tip.y,angle:Math.atan2(dy,dx)*180/Math.PI,length,points};
 }
 
-/** Shaft runs `from` → `to` along +step. The head occupies the last stretch, from `shaftEnd` to `to`. */
+/** Shaft runs `from` → `to` away from the shared corner. The head occupies the last stretch, from `shaftEnd` to `to`. */
 function axisGeometry(anchor:readonly [number,number,number],step:readonly [number,number,number],cube:number){
   const half=cube/2+cubeAxisMetrics.out;
   const lengthPx=cube*cubeAxisMetrics.length;
   const headPx=cube*cubeAxisMetrics.head;
   const span=lengthPx+headPx;
-  const back=axisRunsBackAlongEdge(anchor,step);
-  return {half,from:back?-span:0,to:back?0:span,shaftEnd:back?-headPx:lengthPx};
+  const sign=axisNeedsFlip(anchor,step)?-1:1;
+  return {half,to:sign*span,shaftEnd:sign*lengthPx};
 }
 
 /** geom (x, y, z) → Z-up world (x, -z, -y). */
 export function geomToWorld(x:number,y:number,z:number):[number,number,number]{
   return [x,-z,-y];
-}
-
-/** Geom-space centers of the six cube faces. The face name is drawn here. */
-function faceCenters(cube:number):[number,number,number][]{
-  const half=cube/2;
-  return [[0,0,half],[0,0,-half],[half,0,0],[-half,0,0],[0,-half,0],[0,half,0]];
 }
 
 function projectGeom(camera:number[],x:number,y:number,z:number){

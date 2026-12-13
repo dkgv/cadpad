@@ -75,7 +75,7 @@ test('axis arrow size in CSS matches the letter placement',()=>{
 test('axis letters stay upright and point along Z-up X, Y and Z',()=>{
   const file=join(dirname(fileURLToPath(import.meta.url)),'../src/view-cube-math.ts');
   const result=spawnSync(process.execPath,['--experimental-strip-types','--input-type=module','-e',`
-    import {axisAnchor,axisHead,axisLabelPoint,axisRayTransform,axisRunsBackAlongEdge,cameraToCssMatrix,cubeAxes,cubeAxisMetrics,geomToWorld} from ${JSON.stringify(pathToFileURL(file).href)};
+    import {axisAnchor,axisHead,axisLabelPoint,axisRayTransform,axisNeedsFlip,cameraToCssMatrix,cubeAxes,cubeAxisMetrics,geomToWorld} from ${JSON.stringify(pathToFileURL(file).href)};
     import {Matrix4,Quaternion,Vector3} from 'three';
     const parse=value=>value.slice('matrix3d('.length,-1).split(',').map(Number);
     const turn=(step,ray)=>{
@@ -114,12 +114,13 @@ test('axis letters stay upright and point along Z-up X, Y and Z',()=>{
       const span=48*(cubeAxisMetrics.length+cubeAxisMetrics.head);
       for(const name of ['x','y','z']){
         const step=cubeAxes[name].step;
-        const runsBack=axisRunsBackAlongEdge(anchor,step);
-        const tip=corner.map((value,index)=>value+step[index]*28);
+        const runsBack=axisNeedsFlip(anchor,step);
+        const tip=corner.map((value,index)=>value+step[index]*(runsBack?-span:span));
+        if(tip.some(value=>Math.abs(value)!==24))throw new Error('Arrow must end at an adjacent corner');
         const screen=project(tip);
         delta[name]=[screen[0]-origin[0],screen[1]-origin[1]];
         back[name]=runsBack;
-        head[name]=project(corner.map((value,index)=>value+step[index]*(runsBack?0:span)));
+        head[name]=screen;
         point[name]=axisLabelPoint(q.x,q.y,q.z,q.w,step,48,anchor);
         pose[name]=axisHead(q.x,q.y,q.z,q.w,step,48,anchor);
       }
@@ -141,9 +142,9 @@ test('axis letters stay upright and point along Z-up X, Y and Z',()=>{
   assert.ok(byView.front.x[0]>12,`front X should point right ${JSON.stringify(byView.front)}`);
   assert.ok(byView.front.z[1]<-12,`front Z should point up ${JSON.stringify(byView.front)}`);
   assert.ok(Math.hypot(...byView.front.y)<6,`front Y should recede ${JSON.stringify(byView.front)}`);
-  assert.ok(byView.iso.x[0]>4&&byView.iso.z[1]<0,`iso axes stay readable ${JSON.stringify(byView.iso)}`);
+  assert.ok(byView.iso.x[0]<-4&&byView.iso.z[1]<0,`iso axes stay readable ${JSON.stringify(byView.iso)}`);
   const iso=checks.find(check=>check.view==='iso');
-  assert.equal(iso.back.x,true,'home iso X runs back along the front edge');
+  assert.equal(iso.back.x,true,'home iso X points left from the shared corner');
   assert.equal(iso.back.y,false);
   assert.equal(iso.back.z,false);
   assert.deepEqual(checks.find(check=>check.view==='screenshot').back,{x:false,y:false,z:false});
@@ -157,12 +158,12 @@ test('axis letters stay upright and point along Z-up X, Y and Z',()=>{
       const check=checks.find(item=>item.view===view);
       const along=byView[view][name];
       const place=check.point[name];
-      const rel=[place[0]-check.origin[0],place[1]-check.origin[1]];
       const span=Math.hypot(...along);
-      const aside=span<2?Math.hypot(...rel):Math.abs(along[0]*rel[1]-along[1]*rel[0])/span;
-      assert.ok(aside>4,`${view} ${name} label sits on its shaft (${aside.toFixed(1)}px)`);
       const pose=check.pose[name];
       const tip=check.head[name];
+      const offset=[place[0]-tip[0],place[1]-tip[1]];
+      assert.ok(Math.abs(Math.hypot(...offset)-11)<0.05);
+      if(pose.points)assert.ok((offset[0]*along[0]+offset[1]*along[1])/span>10.95,`${view} ${name} label should extend past the tip`);
       assert.ok(Math.hypot(pose.x-tip[0],pose.y-tip[1])<0.05,`${view} ${name} head misses the tip`);
       if(pose.length<=1.5){
         assert.equal(pose.points,'',`${view} ${name} edge-on head should be hidden`);

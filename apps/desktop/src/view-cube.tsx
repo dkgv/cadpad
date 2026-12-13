@@ -1,5 +1,5 @@
 import React,{useEffect,useRef} from 'react';
-import {axisAnchor,axisHead,axisLabelPoint,axisRayTransform,axisRunsBackAlongEdge,cameraToCssMatrix,cubeAxes} from './view-cube-math';
+import {axisAnchor,axisHead,axisLabelPoint,axisRayTransform,axisNeedsFlip,cameraToCssMatrix,cubeAxes} from './view-cube-math';
 
 export type ViewCubeDirection='iso'|'front'|'rear'|'top'|'bottom'|'left'|'right'|[number,number,number];
 export {cameraToCssMatrix} from './view-cube-math';
@@ -61,7 +61,7 @@ export function ViewCube({getQuaternion,onView}:Props){
         for(const name of axisNames){
           const step=cubeAxes[name].step;
           const ray=rays.current[name];
-          if(ray)ray.style.transform=axisRayTransform(cubeAxes[name].turn,axisRunsBackAlongEdge(anchor,step));
+          if(ray)ray.style.transform=axisRayTransform(cubeAxes[name].turn,axisNeedsFlip(anchor,step));
           const head=heads.current[name];
           if(head){
             const pose=axisHead(...quaternion,step,cube,anchor);
