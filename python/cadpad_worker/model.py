@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import cadquery as cq
 
 from .errors import DomainError
+from . import topology
 
 
 def finite(value):
@@ -133,13 +134,21 @@ def source_dependencies(source_root, entry_path):
     """Project-relative POSIX paths of the Python files this build ran: the entry
     point plus every loaded module whose file lies under this build's source root.
     Modules from site-packages or the worker are outside the root and never listed."""
+    # Hundreds of imported modules share a handful of directories. Resolve
+    # each directory once per build, still following individual file symlinks.
+    directories = {}
     found = set()
     for module in list(sys.modules.values()):
         file = getattr(module, "__file__", None)
         if not isinstance(file, str) or not file.endswith(".py"):
             continue
         try:
-            path = Path(file).resolve()
+            directory, name = os.path.split(file)
+            if directory not in directories:
+                directories[directory] = Path(directory).resolve()
+            path = directories[directory] / name
+            if path.is_symlink():
+                path = path.resolve()
             if path.is_relative_to(source_root) and path.is_file():
                 relative = path.relative_to(source_root)
                 if not {"site-packages", "dist-packages"} & set(relative.parts):
@@ -447,8 +456,8 @@ class Model:
             if not isinstance(shape, cq.Shape) or shape.isNull() or (not thumbnail and not shape.isValid()):
                 raise DomainError("INVALID_GEOMETRY", f"Invalid published shape: {name}")
             if kind is not None and (kind not in ("solid", "surface", "wire") or
-                    kind == "solid" and not shape.Solids() or
-                    kind == "surface" and not shape.Faces() or
+                    kind == "solid" and not topology.has_solids(shape) or
+                    kind == "surface" and not topology.faces(shape) or
                     kind == "wire" and not shape.Wires()):
                 raise DomainError("INVALID_GEOMETRY", f"{name} does not match intended {kind} geometry")
             if len(position) != 3:
@@ -845,16 +854,16 @@ class Model:
         intrinsic = self._intrinsic_properties.get(fingerprint) if reusable else None
         if intrinsic is None:
             intrinsic = finite(dict(
-                bounds=bounds(shape), volume=shape.Volume() if shape.Solids() else None,
+                bounds=bounds(shape), volume=shape.Volume() if topology.has_solids(shape) else None,
                 area=shape.Area(), shape_kind=shape.ShapeType(),
-                face_count=len(shape.Faces()), edge_count=len(shape.Edges())))
+                face_count=len(topology.faces(shape)), edge_count=len(topology.edges(shape))))
             if reusable:
                 self._intrinsic_properties[fingerprint] = intrinsic
         intrinsic = copy.deepcopy(intrinsic)
         feature_entities = {}
         feature_kinds = {}
         if part.features:
-            faces, edges = shape.Faces(), shape.Edges()
+            faces, edges = topology.faces(shape), topology.edges(shape)
             for name, selected in part.features.items():
                 selected = selected.vals() if isinstance(selected, cq.Workplane) else [selected]
                 feature_entities[name] = [f"{kind}:{i}" for kind, entities in (("face", faces), ("edge", edges))
@@ -913,7 +922,7 @@ class Model:
         # STL import is a shell of one triangular face per facet, not a solid.
         # Those edges are the triangle boundaries. Publishing them makes the
         # viewer draw a screen-space line over every facet.
-        triangle_mesh = not shape.Solids() and len(displayed_faces) > 1
+        triangle_mesh = not topology.has_solids(shape) and len(displayed_faces) > 1
         if triangle_mesh:
             for face in displayed_faces:
                 count = 0
@@ -981,15 +990,15 @@ class Model:
             tess = dict(tess, edges=[], segments_per_edge=[], edge_types=[])
         mappings = {}
         for kind, get_published, displayed, counts in (
-                ("face", shape.Faces, displayed_faces, tess["triangles_per_face"]),
-                ("edge", shape.Edges, displayed_edges, tess["segments_per_edge"])):
+                ("face", topology.faces, displayed_faces, tess["triangles_per_face"]),
+                ("edge", topology.edges, displayed_edges, tess["segments_per_edge"])):
             if len(displayed) != len(counts):
                 raise DomainError("INVALID_GEOMETRY", "Tessellator topology does not match the published shape")
             if not displayed:
                 mappings[kind] = []
                 continue
             indices = TopTools_IndexedMapOfShape()
-            for entity in get_published():
+            for entity in get_published(shape):
                 indices.Add(entity.wrapped)
             identifiers = []
             for entity in displayed:

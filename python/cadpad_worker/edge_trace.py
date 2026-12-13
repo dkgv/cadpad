@@ -4,6 +4,7 @@ import math
 
 import cadquery as cq
 
+from . import topology
 from .errors import DomainError
 
 _OPERATIONS = frozenset("""
@@ -66,14 +67,14 @@ class OperationTrace:
                     operands = (value,)
                 for operand in operands:
                     for shape in _shapes(operand):
-                        edges = shape.Edges()
+                        edges = topology.edges(shape)
                         self.remaining = max(0, self.remaining - len(edges))
                         if not self.remaining:
                             return
                         inputs.update(edges)
             site = dict(file=filename[len(self.prefix):], line=caller.f_lineno, operation=code.co_name)
             for shape in _shapes(result):
-                edges = shape.Edges()
+                edges = topology.edges(shape)
                 self.remaining = max(0, self.remaining - len(edges))
                 if not self.remaining:
                     return

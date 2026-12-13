@@ -8,6 +8,7 @@ import hashlib
 
 import cadquery as cq
 
+from . import topology
 from .model import DomainError, bounds, vector, geometry_fingerprint, FINGERPRINT_FORMAT
 
 
@@ -204,7 +205,7 @@ def _automatic_circle_candidates(model, instance, part):
     """Intrinsic, unambiguous circular anchors; no occurrence presentation."""
     from OCP.BRepAdaptor import BRepAdaptor_Surface
     seen, candidates = [], []
-    for shape in [*part.shape.Faces(), *part.shape.Edges()]:
+    for shape in [*topology.faces(part.shape), *topology.edges(part.shape)]:
         kind = shape.ShapeType()
         if kind == "Face" and shape.geomType() == "CYLINDER":
             surface = BRepAdaptor_Surface(shape.wrapped)
