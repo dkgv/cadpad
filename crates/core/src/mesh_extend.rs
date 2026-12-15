@@ -72,7 +72,13 @@ impl<'a> Ctx<'a> {
     fn new(mesh: &'a Mesh) -> Self {
         let (low, high, largest) = mesh.vertices.iter().fold(
             (DVec3::splat(f64::MAX), DVec3::splat(f64::MIN), 0.0_f64),
-            |(low, high, largest), p| (low.min(*p), high.max(*p), largest.max(p.abs().max_element())),
+            |(low, high, largest), p| {
+                (
+                    low.min(*p),
+                    high.max(*p),
+                    largest.max(p.abs().max_element()),
+                )
+            },
         );
         let diag = if mesh.vertices.is_empty() {
             0.0
@@ -218,8 +224,12 @@ fn level_first(
 ) -> Result<Option<(Mesh, String, DVec3)>, MeshEditError> {
     match target {
         LevelTarget::Edge { .. } => {
-            let (edited, reading) =
-                crate::mesh_flush::level_end(mesh, face_point.to_array(), face_normal.to_array(), target)?;
+            let (edited, reading) = crate::mesh_flush::level_end(
+                mesh,
+                face_point.to_array(),
+                face_normal.to_array(),
+                target,
+            )?;
             Ok(Some((edited, reading, face_point)))
         }
         LevelTarget::Face { point, normal } => {
@@ -239,7 +249,11 @@ fn level_first(
             if height.abs() <= tol {
                 return Ok(None);
             }
-            let toward = if height > 0.0 { plane_normal } else { -plane_normal };
+            let toward = if height > 0.0 {
+                plane_normal
+            } else {
+                -plane_normal
+            };
             // A plane that is really axis-aligned must be handed over exactly so.
             let toward = [DVec3::X, DVec3::Y, DVec3::Z]
                 .into_iter()
@@ -263,7 +277,10 @@ fn level_first(
                     Ok(Some((edited, reading, landed)))
                 }
                 Err(error)
-                    if short_pad && error.to_string().contains("no faces connect it to the plane") =>
+                    if short_pad
+                        && error
+                            .to_string()
+                            .contains("no faces connect it to the plane") =>
                 {
                     let (edited, reading) = crate::mesh_flush::level_end(
                         mesh,
@@ -292,14 +309,17 @@ fn candidates(
     // can be the foot of a corner; one that runs along it cannot.
     let across = |a: u32, b: u32| {
         let along = (ctx.point(b) - ctx.point(a)).normalize_or_zero();
-        along != DVec3::ZERO && along.dot(normal).abs() <= SWEEP_COS && along.dot(direction).abs() <= 0.5
+        along != DVec3::ZERO
+            && along.dot(normal).abs() <= SWEEP_COS
+            && along.dot(direction).abs() <= 0.5
     };
     match stop {
         LevelTarget::Edge { start, end } => {
             let (start, end) = (DVec3::from_array(*start), DVec3::from_array(*end));
             let (Some(a), Some(b)) = (ctx.vertex_at(start), ctx.vertex_at(end)) else {
                 return reject(
-                    "the stop edge does not match an edge of the current mesh; pick it again".into(),
+                    "the stop edge does not match an edge of the current mesh; pick it again"
+                        .into(),
                 );
             };
             if a == b {
@@ -307,7 +327,10 @@ fn candidates(
             }
             Ok(vec![Candidate { a, b, wall: None }])
         }
-        LevelTarget::Face { point, normal: stop_normal } => {
+        LevelTarget::Face {
+            point,
+            normal: stop_normal,
+        } => {
             let point = DVec3::from_array(*point);
             let stop_normal = DVec3::from_array(*stop_normal).normalize();
             let Some(seed) = ctx.locate(point, stop_normal) else {
@@ -477,9 +500,7 @@ fn attempt(
     }
     let in_wall = |t: usize| {
         ctx.normals[t].dot(wall_normal) >= 0.99
-            && ctx
-                .mesh
-                .triangles[t]
+            && ctx.mesh.triangles[t]
                 .iter()
                 .all(|&id| (ctx.point(id) - la).dot(wall_normal).abs() <= line_tol)
     };
@@ -499,7 +520,9 @@ fn attempt(
         .iter()
         .flat_map(|&(p, q)| [p, q])
         .map(|id| ctx.point(id).dot(sweep0))
-        .fold((f64::MAX, f64::MIN), |(lo, hi), value| (lo.min(value), hi.max(value)));
+        .fold((f64::MAX, f64::MIN), |(lo, hi), value| {
+            (lo.min(value), hi.max(value))
+        });
     let within = |t: usize| {
         ctx.mesh.triangles[t].iter().all(|&id| {
             let along = ctx.point(id).dot(sweep0);
@@ -590,7 +613,11 @@ fn attempt(
             let (p, q) = (tri[k], tri[(k + 1) % 3]);
             if ctx.users(p, q).iter().any(|u| face.contains(u)) {
                 let along = ctx.point(q) - ctx.point(p);
-                sweep += if along.dot(sweep0) < 0.0 { -along } else { along };
+                sweep += if along.dot(sweep0) < 0.0 {
+                    -along
+                } else {
+                    along
+                };
             }
         }
     }
@@ -598,7 +625,11 @@ fn attempt(
     if sweep == DVec3::ZERO || sweep.dot(sweep0).abs() < 0.9 {
         return Err(format!(
             "the face's end edge runs {:.1} degrees away from the stop edge, so the strip between them is not a straight sweep this edit can map row by row",
-            if sweep == DVec3::ZERO { 90.0 } else { degrees(sweep.dot(sweep0)) }
+            if sweep == DVec3::ZERO {
+                90.0
+            } else {
+                degrees(sweep.dot(sweep0))
+            }
         ));
     }
     if let Some(&bad) = region
@@ -623,7 +654,8 @@ fn attempt(
     }
     let plane_offset = normal.dot(origin);
     let wall_offset = wall_normal.dot(la);
-    let corner_point = (wall_normal.cross(corner) * plane_offset + corner.cross(normal) * wall_offset)
+    let corner_point = (wall_normal.cross(corner) * plane_offset
+        + corner.cross(normal) * wall_offset)
         / corner.length_squared();
     Ok(Plan {
         region,
@@ -655,7 +687,9 @@ pub(crate) fn extend_face(
     // Which way to extend: from the face toward the stop pick, in the face's plane.
     let stop_at = match stop {
         LevelTarget::Face { point, .. } => DVec3::from_array(*point),
-        LevelTarget::Edge { start, end } => (DVec3::from_array(*start) + DVec3::from_array(*end)) / 2.0,
+        LevelTarget::Edge { start, end } => {
+            (DVec3::from_array(*start) + DVec3::from_array(*end)) / 2.0
+        }
     };
     let toward = stop_at - face_point;
     let toward = toward - face_normal * toward.dot(face_normal);
@@ -748,7 +782,10 @@ pub(crate) fn extend_face(
     let edited = commit_moves_collapsing(
         base,
         moved,
-        &format!("extending the picked face {} mm to the stop", round3(reach.abs())),
+        &format!(
+            "extending the picked face {} mm to the stop",
+            round3(reach.abs())
+        ),
     )?;
 
     let before = volume(base);

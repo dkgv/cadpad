@@ -17,7 +17,8 @@ use crate::mesh_move_edge::crossings;
 use crate::mesh_surface::{
     WELD, edge_map, ensure_closed, new_folds, repair_collapsed, repair_folds, retriangulate_planes,
     vertex_triangles,
-};use glam::DVec3;
+};
+use glam::DVec3;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// A surface whose normal is this close to the face's plane (|cos| to the
@@ -739,9 +740,10 @@ pub(crate) fn face_note(mesh: &Mesh, triangle: usize) -> String {
         .iter()
         .flat_map(|&t| mesh.triangles[t])
         .map(|id| ctx.point(id))
-        .fold((DVec3::splat(f64::MAX), DVec3::splat(f64::MIN)), |(lo, hi), p| {
-            (lo.min(p), hi.max(p))
-        });
+        .fold(
+            (DVec3::splat(f64::MAX), DVec3::splat(f64::MIN)),
+            |(lo, hi), p| (lo.min(p), hi.max(p)),
+        );
     let size = high - low;
     let mut text = format!(
         "the face with normal {} centred at {} ({} mm², spanning {} x {} x {} mm)",
@@ -876,7 +878,12 @@ fn commit_step(
 /// faces only some of whose triangles collapse, are left to the generic
 /// collapse repair.
 pub(crate) fn collapsing_faces(mesh: &Mesh, moved: &HashMap<u32, DVec3>) -> HashSet<usize> {
-    let position = |id: u32| moved.get(&id).copied().unwrap_or(mesh.vertices[id as usize]);
+    let position = |id: u32| {
+        moved
+            .get(&id)
+            .copied()
+            .unwrap_or(mesh.vertices[id as usize])
+    };
     let height = |corners: [DVec3; 3]| {
         let [p, q, r] = corners;
         let longest = [(q - p), (r - q), (p - r)]
@@ -898,8 +905,7 @@ pub(crate) fn collapsing_faces(mesh: &Mesh, moved: &HashMap<u32, DVec3>) -> Hash
         .iter()
         .copied()
         .filter(|&t| {
-            height(mesh.corners(t)) > WELD
-                && height(mesh.triangles[t].map(position)) <= WELD
+            height(mesh.corners(t)) > WELD && height(mesh.triangles[t].map(position)) <= WELD
         })
         .collect();
     let edges = edge_map(mesh);
@@ -922,7 +928,10 @@ pub(crate) fn collapsing_faces(mesh: &Mesh, moved: &HashMap<u32, DVec3>) -> Hash
                         continue;
                     }
                     let flat = mesh.cross(other).normalize_or_zero().dot(normal) >= COPLANAR_COS
-                        && mesh.corners(other).iter().all(|p| (p.dot(normal) - offset).abs() <= WELD);
+                        && mesh
+                            .corners(other)
+                            .iter()
+                            .all(|p| (p.dot(normal) - offset).abs() <= WELD);
                     if flat {
                         component.insert(other);
                         queue.push_back(other);
@@ -1204,14 +1213,23 @@ fn stitch(mesh: &mut Mesh) -> Result<(), MeshEditError> {
 mod tests {
     use super::*;
 
-    const REAL: &str = "/Users/gustavvalentinyde/Code/stringer/.cadpad/mesh-edits/3da9e1b46b6eef16dc67cfd61afb9e748237ba1afc2225bfc3f91b445c2def38.stl";
+    /// The real mesh whose step face lies between a 1 mm lip and the body
+    /// behind it, kept as `fixtures/mesh/lip_step.stl`.
+    fn lip_step_fixture() -> std::path::PathBuf {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/mesh/lip_step.stl");
+        assert!(
+            path.is_file(),
+            "missing mesh fixture {}; copy the STL into fixtures/mesh/ so this test can run",
+            path.display()
+        );
+        path
+    }
 
     /// The real mesh's step face between a 1 mm lip and the body behind it.
     #[test]
     fn the_real_lip_step_closes_to_zero_area() {
-        let Ok(bytes) = std::fs::read(REAL) else {
-            return;
-        };
+        let bytes = std::fs::read(lip_step_fixture()).expect("read the lip step fixture");
         let mesh = Mesh::from_binary_stl(&bytes).unwrap();
         let point = [0.1, 5.0, 32.55];
         let normal = [0.0, -1.0, 0.0];

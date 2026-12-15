@@ -6,8 +6,8 @@
 use crate::mates::types::Mesh;
 use crate::mesh_edit::{EdgeTarget, MeshEditError};
 use crate::mesh_surface::{
-    WELD, edge_map, ensure_closed, new_folds, repair_collapsed, repair_folds,
-    retriangulate_planes, vertex_triangles,
+    WELD, edge_map, ensure_closed, new_folds, repair_collapsed, repair_folds, retriangulate_planes,
+    vertex_triangles,
 };
 use glam::DVec3;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -78,8 +78,9 @@ impl<'a> Plan<'a> {
                 }
             }
             EdgeTarget::Plane { point, normal } => {
-                if !finite(&[point[0], point[1], point[2], normal[0], normal[1], normal[2]])
-                    || DVec3::from_array(*normal).length_squared() < 1e-18
+                if !finite(&[
+                    point[0], point[1], point[2], normal[0], normal[1], normal[2],
+                ]) || DVec3::from_array(*normal).length_squared() < 1e-18
                 {
                     return reject("the target plane needs a point and a normal".into());
                 }
@@ -306,8 +307,7 @@ fn chain(mesh: &Mesh, plan: &Plan<'_>) -> Result<Vec<u32>, MeshEditError> {
     seeds = (0..mesh.vertices.len() as u32)
         .filter(|&id| {
             let p = mesh.vertices[id as usize];
-            found.contains(&id)
-                || (on_line(p) && (low - WELD..=high + WELD).contains(&along(p)))
+            found.contains(&id) || (on_line(p) && (low - WELD..=high + WELD).contains(&along(p)))
         })
         .collect();
     // A vertex no triangle uses is not part of the surface.
@@ -352,9 +352,7 @@ pub(crate) fn crossings(mesh: &Mesh, changed: &HashSet<usize>) -> usize {
         |(low, high), &i| (low.min(boxes[i].0), high.max(boxes[i].1)),
     );
     let near: Vec<usize> = (0..corners.len())
-        .filter(|&i| {
-            boxes[i].0.cmple(high + WELD).all() && boxes[i].1.cmpge(low - WELD).all()
-        })
+        .filter(|&i| boxes[i].0.cmple(high + WELD).all() && boxes[i].1.cmpge(low - WELD).all())
         .collect();
     let mut count = 0;
     for &i in changed {
@@ -485,12 +483,14 @@ pub(crate) fn commit_moves(
         vertices[id as usize] = p;
     }
     let candidates: HashSet<u32> = moved.keys().copied().collect();
-    let edited = repair_collapsed(vertices, mesh.triangles.clone(), &candidates, WELD)
-        .map_err(|error| match error {
-            MeshEditError::Rejected(_) => error,
-            other => MeshEditError::Rejected(format!(
-                "{subject} would squeeze triangles that cannot be removed cleanly ({other})"
-            )),
+    let edited =
+        repair_collapsed(vertices, mesh.triangles.clone(), &candidates, WELD).map_err(|error| {
+            match error {
+                MeshEditError::Rejected(_) => error,
+                other => MeshEditError::Rejected(format!(
+                    "{subject} would squeeze triangles that cannot be removed cleanly ({other})"
+                )),
+            }
         })?;
     ensure_closed(&edited).map_err(|_| {
         MeshEditError::Rejected(format!(
@@ -520,9 +520,7 @@ pub(crate) fn commit_moves(
     }
     // Triangles that carry a moved position, plus anything new, must not
     // cross the rest of the surface.
-    let key = |p: DVec3| {
-        [p.x, p.y, p.z].map(|value| (value / (WELD * 0.1)).round() as i64)
-    };
+    let key = |p: DVec3| [p.x, p.y, p.z].map(|value| (value / (WELD * 0.1)).round() as i64);
     let landed: HashSet<[i64; 3]> = moved.values().map(|p| key(*p)).collect();
     let changed: HashSet<usize> = (0..edited.triangles.len())
         .filter(|&index| {
@@ -548,13 +546,7 @@ mod tests {
     /// A profile in (x, z) extruded along y, as a welded mesh.
     fn extrusion(profile: &[[f64; 2]], depth: f64) -> Mesh {
         let n = profile.len();
-        let at = |i: usize, y: f64| {
-            [
-                profile[i % n][0] as f32,
-                y as f32,
-                profile[i % n][1] as f32,
-            ]
-        };
+        let at = |i: usize, y: f64| [profile[i % n][0] as f32, y as f32, profile[i % n][1] as f32];
         let mut soup = Vec::new();
         for i in 0..n {
             let (a, b, c, d) = (at(i, 0.0), at(i + 1, 0.0), at(i + 1, depth), at(i, depth));
@@ -614,6 +606,11 @@ mod tests {
                 .all(|p| !((p.z - 8.27).abs() < 1e-6 && (p.x - 7.0).abs() < 1e-6))
         );
         // Nothing but the squeezed corner moved.
-        assert!(edited.vertices.iter().any(|p| (p.z - 8.27).abs() < 1e-6 && (p.x - 7.3).abs() < 1e-6));
+        assert!(
+            edited
+                .vertices
+                .iter()
+                .any(|p| (p.z - 8.27).abs() < 1e-6 && (p.x - 7.3).abs() < 1e-6)
+        );
     }
 }

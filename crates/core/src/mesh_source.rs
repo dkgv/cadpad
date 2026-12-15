@@ -181,7 +181,10 @@ pub(crate) fn snapshot_sources(
         if portable::bytes_hash(&bytes) != *hash {
             return Err(missing());
         }
-        texts.insert(path.clone(), String::from_utf8(bytes).map_err(|_| missing())?);
+        texts.insert(
+            path.clone(),
+            String::from_utf8(bytes).map_err(|_| missing())?,
+        );
     }
     Ok(texts)
 }

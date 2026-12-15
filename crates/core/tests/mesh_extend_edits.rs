@@ -64,7 +64,15 @@ fn near(a: f64, b: f64, k: f64) -> bool {
 
 /// The face whose normal is along `axis` (+1 / -1 on x, y or z) and whose
 /// center is within a millimetre-scaled box of (x, z).
-async fn face_at(opened: &Opened, frame: Frame, k: f64, axis: usize, sign: f64, x: f64, z: f64) -> Value {
+async fn face_at(
+    opened: &Opened,
+    frame: Frame,
+    k: f64,
+    axis: usize,
+    sign: f64,
+    x: f64,
+    z: f64,
+) -> Value {
     find_face(opened, |normal, center| {
         let local_normal = match frame {
             Frame::Axis => DVec3::from_array(normal),
@@ -129,7 +137,10 @@ fn assert_box(mesh: &[[[f64; 3]; 3]], k: f64, size: [f64; 3]) {
             high = high.max(p);
         }
         let cross = (b - a).cross(c - a);
-        assert!(cross.length() > 1e-12 * k * k, "an empty triangle {triangle:?}");
+        assert!(
+            cross.length() > 1e-12 * k * k,
+            "an empty triangle {triangle:?}"
+        );
         let normal = cross.normalize();
         assert!(
             normal.abs().max_element() > 0.9999,
@@ -215,12 +226,17 @@ async fn extend_mesh_face_replaces_a_chamfer_with_a_sharp_corner_against_a_wall_
         assert!(reading.contains("Added about"), "{reading}");
         let revision = build_and_check(&opened, &staged).await;
         assert_eq!(folded_faces(&opened, &revision).await, 0);
-        assert_box(&mesh_of(&opened, &revision, Frame::Axis).await, k, [20.0, 10.0, 8.0]);
+        assert_box(
+            &mesh_of(&opened, &revision, Frame::Axis).await,
+            k,
+            [20.0, 10.0, 8.0],
+        );
     }
 }
 
 #[tokio::test]
-async fn extend_mesh_face_replaces_a_chamfer_with_a_sharp_corner_against_a_wall_edge_in_a_skew_frame() {
+async fn extend_mesh_face_replaces_a_chamfer_with_a_sharp_corner_against_a_wall_edge_in_a_skew_frame()
+ {
     let opened = open(Frame::Skew.stl(&chamfered(), 1.0)).await;
     let top = face_at(&opened, Frame::Skew, 1.0, 2, 1.0, 9.0, 8.0).await;
     let edge = edge_at(&opened, Frame::Skew, 1.0, 20.0, 6.0).await;
@@ -229,7 +245,11 @@ async fn extend_mesh_face_replaces_a_chamfer_with_a_sharp_corner_against_a_wall_
         .unwrap();
     let revision = build_and_check(&opened, &staged).await;
     assert_eq!(folded_faces(&opened, &revision).await, 0);
-    assert_box(&mesh_of(&opened, &revision, Frame::Skew).await, 1.0, [20.0, 10.0, 8.0]);
+    assert_box(
+        &mesh_of(&opened, &revision, Frame::Skew).await,
+        1.0,
+        [20.0, 10.0, 8.0],
+    );
 }
 
 /// A floor at z = 2 that rises through a 45 degree fillet into a wall at
@@ -348,8 +368,86 @@ async fn make_mesh_flush_lowers_a_lip_onto_a_deck_across_a_riser_that_closes() {
         assert!(!left, "a face is left at the old riser");
         // The lip's top is at the deck's height where it used to be 0.1 higher.
         assert!(
-            mesh.iter().flatten().all(|p| !(p[0] > 10.5 * k && p[0] < 17.5 * k && near(p[2], 5.1 * k, k))),
+            mesh.iter()
+                .flatten()
+                .all(|p| !(p[0] > 10.5 * k && p[0] < 17.5 * k && near(p[2], 5.1 * k, k))),
             "the lip is still 0.1 high"
         );
     }
+}
+
+/// The extension step persists its picked face alias, surface signature and its
+/// stop region (I04), and reads back as a native `ExtendFace` feature.
+#[tokio::test]
+async fn extend_mesh_face_step_persists_its_face_signature_and_stop_region() {
+    use cadpad_core::mesh_ops::features::{MeshFeatureKind, RegionRole, features_of_steps};
+    let opened = open(Frame::Axis.stl(&chamfered(), 1.0)).await;
+    let top = face_at(&opened, Frame::Axis, 1.0, 2, 1.0, 9.0, 8.0).await;
+    let wall = face_at(&opened, Frame::Axis, 1.0, 0, 1.0, 20.0, 3.0).await;
+    let top_alias = top["entity_id"].as_str().unwrap().to_owned();
+    let inspect = |entity: &Value| {
+        let core = &opened.core;
+        let tab = opened.tab.clone();
+        let entity = entity.clone();
+        let base = opened.base.clone();
+        async move {
+            let reply = core
+                .dispatch(
+                    &actor(),
+                    "inspect",
+                    json!({"workspace_id": tab, "revision": base, "entities": [entity]}),
+                )
+                .await
+                .unwrap();
+            reply["entities"][0].clone()
+        }
+    };
+    let top_face = inspect(&top).await;
+    let wall_face = inspect(&wall).await;
+    let staged = extend(&opened, json!({"face": top, "to_face": wall}))
+        .await
+        .unwrap();
+    assert_eq!(staged["operation"]["kind"], "extend_face");
+    let revision = build_and_check(&opened, &staged).await;
+    opened
+        .core
+        .save_project_folder(&opened.tab, &revision, None)
+        .await
+        .unwrap();
+
+    let root = opened._temp.path().join("project");
+    let manifest: Value = serde_json::from_slice(
+        &std::fs::read(root.join(".cadpad/project.json")).unwrap(),
+    )
+    .unwrap();
+    let record = manifest["mesh_edits"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    let steps = record["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 1);
+    let regions = steps[0]["regions"]
+        .as_array()
+        .expect("the extension persists its regions");
+    assert_eq!(regions.len(), 2, "{regions:?}");
+    assert_eq!(regions[0]["role"], "face");
+    assert_eq!(regions[0]["alias"], json!(top_alias));
+    let signature = &regions[0]["signature"];
+    assert!(signature["normal"][2].as_f64().unwrap() > 0.99, "{signature}");
+    assert!(signature["normal"][0].as_f64().unwrap().abs() < 1e-6, "{signature}");
+    assert!(signature["normal"][1].as_f64().unwrap().abs() < 1e-6, "{signature}");
+    assert!(signature["area_mm2"].as_f64().unwrap() > 0.0, "{signature}");
+    assert_eq!(signature["center_mm"], top_face["center"]);
+    assert_eq!(regions[1]["role"], "stop");
+    assert_eq!(regions[1]["point_mm"], wall_face["center"]);
+
+    let features = features_of_steps(&record["steps"]);
+    assert_eq!(features.len(), 1);
+    assert_eq!(features[0].kind, MeshFeatureKind::ExtendFace);
+    assert_eq!(features[0].regions.len(), 2);
+    assert_eq!(features[0].regions[0].role, RegionRole::Face);
+    assert_eq!(features[0].regions[0].alias.as_deref(), Some(top_alias.as_str()));
+    assert_eq!(features[0].regions[1].role, RegionRole::Stop);
 }

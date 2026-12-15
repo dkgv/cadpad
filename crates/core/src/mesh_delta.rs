@@ -61,7 +61,9 @@ fn sorted_triangles(bytes: &[u8]) -> Result<Vec<Triangle>> {
 }
 
 fn canonical_digest(triangles: &[Triangle]) -> Result<String> {
-    Ok(bytes_hash(&mesh_canonical::from_triangles(triangles.to_vec())?))
+    Ok(bytes_hash(&mesh_canonical::from_triangles(
+        triangles.to_vec(),
+    )?))
 }
 
 /// Build the delta that rebuilds `input_bytes` from `output_bytes`. Both must
@@ -110,8 +112,7 @@ pub fn build(input_bytes: &[u8], output_bytes: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn encode(delta: &Delta) -> Vec<u8> {
-    let mut out =
-        Vec::with_capacity(HEADER_LEN + (delta.remove.len() + delta.add.len()) * 36);
+    let mut out = Vec::with_capacity(HEADER_LEN + (delta.remove.len() + delta.add.len()) * 36);
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
     for digest in [

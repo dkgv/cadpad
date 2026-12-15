@@ -166,6 +166,9 @@ pub enum MeshEditError {
     InvalidRadius,
     #[error("mesh is not a closed orientable two-manifold")]
     InvalidTopology,
+    /// The operation needs a closed solid and the mesh is an open surface.
+    #[error("this edit needs a closed solid: the mesh has {boundary_edges} open boundary edges")]
+    RequiresClosed { boundary_edges: usize },
     #[error("plane cut must produce exactly one simple cross-section loop")]
     UnsupportedCrossSection,
     #[error("the boundary polygon does not contain every removed vertex projection")]
@@ -271,7 +274,12 @@ pub fn validate_operation(operation: &MeshEditOperation) -> Result<(), MeshEditE
             face_normal,
             keep_point,
         } => {
-            finite_coords(face_point.iter().chain(face_normal).chain(keep_point.iter().flatten()))?;
+            finite_coords(
+                face_point
+                    .iter()
+                    .chain(face_normal)
+                    .chain(keep_point.iter().flatten()),
+            )?;
             if face_normal.iter().map(|v| v * v).sum::<f64>() <= f64::EPSILON {
                 return Err(MeshEditError::ZeroNormal);
             }
@@ -298,9 +306,7 @@ pub fn validate_operation(operation: &MeshEditOperation) -> Result<(), MeshEditE
                     LevelTarget::Edge { start, end } => {
                         finite_coords(start.iter().chain(end))?;
                         if DVec3::from_array(*start).distance(DVec3::from_array(*end)) <= 1e-9 {
-                            return Err(MeshEditError::Rejected(
-                                "the edge has no length".into(),
-                            ));
+                            return Err(MeshEditError::Rejected("the edge has no length".into()));
                         }
                     }
                 }
@@ -318,6 +324,58 @@ fn finite_coords<'a>(mut values: impl Iterator<Item = &'a f64>) -> Result<(), Me
     }
 }
 
+/// Which topology a mesh has, and how many open boundary edges it carries.
+///
+/// Edges shared by three or more facets are not counted as open: they are a
+/// non-manifold connection, which [`crate::mesh_surface::ensure_closed`] reports
+/// on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceKind {
+    /// Every edge is shared by exactly two facets.
+    Closed,
+    /// The surface is missing facets along `boundary_edges` edges.
+    Open { boundary_edges: usize },
+}
+
+/// Whether an operation needs a closed solid (plan I03).
+///
+/// Only the rigid `transform_mesh` step runs on an open surface: it moves every
+/// vertex by the same matrix and cannot change which edges are open. Every
+/// operation in [`MeshEditOperation`] picks a region and re-skins it, so it
+/// needs a closed solid, and a request on an open surface is refused with
+/// [`MeshEditError::RequiresClosed`], whose message carries the boundary edge
+/// count.
+pub fn requires_closed_solid(operation: &MeshEditOperation) -> bool {
+    match operation {
+        MeshEditOperation::ContinuePlane { .. }
+        | MeshEditOperation::ContinueCylinder { .. }
+        | MeshEditOperation::RoundCorner { .. }
+        | MeshEditOperation::DropToPlane { .. }
+        | MeshEditOperation::RepairFolds {}
+        | MeshEditOperation::MoveEdge { .. }
+        | MeshEditOperation::LevelEnd { .. }
+        | MeshEditOperation::RemoveStep { .. }
+        | MeshEditOperation::ExtendFace { .. } => true,
+    }
+}
+
+/// Classify a mesh by the edges used by exactly one facet.
+pub fn surface_kind(mesh: &crate::mates::types::Mesh) -> SurfaceKind {
+    let mut uses: BTreeMap<(u32, u32), usize> = BTreeMap::new();
+    for triangle in &mesh.triangles {
+        for (start, end) in [(0, 1), (1, 2), (2, 0)] {
+            let (a, b) = (triangle[start], triangle[end]);
+            *uses.entry((a.min(b), a.max(b))).or_default() += 1;
+        }
+    }
+    let boundary_edges = uses.values().filter(|count| **count == 1).count();
+    if boundary_edges == 0 {
+        SurfaceKind::Closed
+    } else {
+        SurfaceKind::Open { boundary_edges }
+    }
+}
+
 /// Apply one operation. Plane cuts keep their boundary rule. A round or a step
 /// the kernel cannot separate from the rest of the mesh is [`MeshEditError::UnsupportedEdit`].
 /// The edit's result, plus a plain-words reading of what it measured on this
@@ -327,6 +385,11 @@ pub fn apply_edit_described(
     operation: &MeshEditOperation,
 ) -> Result<(crate::mates::types::Mesh, Option<String>), MeshEditError> {
     validate_operation(operation)?;
+    if requires_closed_solid(operation)
+        && let SurfaceKind::Open { boundary_edges } = surface_kind(mesh)
+    {
+        return Err(MeshEditError::RequiresClosed { boundary_edges });
+    }
     if let MeshEditOperation::LevelEnd {
         face_point,
         face_normal,
@@ -784,6 +847,80 @@ mod tests {
     #[test]
     fn accepts_finite_coplanar_boundary() {
         assert_eq!(validate_planar_edit(&request()), Ok(()));
+    }
+
+    #[test]
+    fn open_surfaces_refuse_every_local_edit_and_closed_solids_accept_them() {
+        let open = crate::mates::types::Mesh {
+            vertices: vec![DVec3::ZERO, DVec3::X, DVec3::Y],
+            triangles: vec![[0, 1, 2]],
+        };
+        assert_eq!(
+            surface_kind(&open),
+            SurfaceKind::Open { boundary_edges: 3 }
+        );
+        assert_eq!(surface_kind(&box_mesh()), SurfaceKind::Closed);
+
+        let point = [0.0; 3];
+        let operations = [
+            request(),
+            MeshEditOperation::ContinueCylinder {
+                axis_point: point,
+                axis_direction: [0.0, 0.0, 1.0],
+                radius_mm: 1.0,
+                region_point: point,
+                region_normal: [0.0, 0.0, 1.0],
+            },
+            MeshEditOperation::RoundCorner {
+                region_point: point,
+                region_normal: [0.0, 0.0, 1.0],
+                radius_mm: Some(1.0),
+            },
+            MeshEditOperation::DropToPlane {
+                plane_point: point,
+                plane_normal: [0.0, 0.0, 1.0],
+                region_point: point,
+            },
+            MeshEditOperation::RepairFolds {},
+            MeshEditOperation::MoveEdge {
+                edge_start: point,
+                edge_end: [0.0, 1.0, 0.0],
+                target: EdgeTarget::Point { point },
+                direction: None,
+            },
+            MeshEditOperation::LevelEnd {
+                face_point: point,
+                face_normal: [0.0, 0.0, 1.0],
+                target: LevelTarget::Face {
+                    point,
+                    normal: [0.0, 0.0, 1.0],
+                },
+            },
+            MeshEditOperation::RemoveStep {
+                face_point: point,
+                face_normal: [0.0, 0.0, 1.0],
+                keep_point: None,
+            },
+            MeshEditOperation::ExtendFace {
+                face_point: point,
+                face_normal: [0.0, 0.0, 1.0],
+                stop: LevelTarget::Edge {
+                    start: point,
+                    end: [0.0, 1.0, 0.0],
+                },
+                level_with: None,
+            },
+        ];
+        for operation in &operations {
+            assert!(requires_closed_solid(operation), "{operation:?}");
+            assert!(
+                matches!(
+                    apply_edit_described(&open, operation),
+                    Err(MeshEditError::RequiresClosed { boundary_edges: 3 })
+                ),
+                "{operation:?}"
+            );
+        }
     }
 
     #[test]

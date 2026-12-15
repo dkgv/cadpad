@@ -201,11 +201,9 @@ fn unrotate(point: [f64; 3]) -> [f64; 3] {
     (turn().inverse() * (DVec3::from_array(point) - DVec3::new(5.0, -3.0, 11.0))).to_array()
 }
 
-async fn open_file(path: &str) -> Option<Opened> {
-    let Ok(bytes) = std::fs::read(path) else {
-        eprintln!("skipping: {path} missing");
-        return None;
-    };
+async fn open_file(name: &str) -> Opened {
+    let bytes = std::fs::read(crate::mesh_selection_edits::mesh_fixture(name))
+        .expect("read the mesh fixture");
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("project");
     std::fs::create_dir_all(&root).unwrap();
@@ -229,12 +227,12 @@ async fn open_file(path: &str) -> Option<Opened> {
         .await
         .unwrap();
     let base = model.resulting_revision.unwrap();
-    Some(Opened {
+    Opened {
         _temp: temp,
         core,
         tab,
         base,
-    })
+    }
 }
 
 /// Every triangle of a revision's mesh.
@@ -574,15 +572,12 @@ async fn make_mesh_flush_without_a_reference_closes_a_step_face() {
     assert!(format!("{error:?}").contains("Say what the face should be level with"));
 }
 
-const STEP_MESH: &str = "/Users/gustavvalentinyde/Code/stringer/.cadpad/mesh-edits/3da9e1b46b6eef16dc67cfd61afb9e748237ba1afc2225bfc3f91b445c2def38.stl";
-
-/// The real part: face:172 is a 0.025 mm² sliver at Y = 5 where a 1 mm lip of a
-/// rounded edge meets the body behind it with a profile 0.04 mm off.
+/// The real part (`fixtures/mesh/lip_step.stl`): face:172 is a 0.025 mm² sliver
+/// at Y = 5 where a 1 mm lip of a rounded edge meets the body behind it with a
+/// profile 0.04 mm off.
 #[tokio::test]
 async fn remove_mesh_step_closes_the_real_sliver_at_the_lip() {
-    let Some(opened) = open_file(STEP_MESH).await else {
-        return;
-    };
+    let opened = open_file("lip_step.stl").await;
     let face = json!({"revision": opened.base, "instance_id": "model", "entity_id": "face:172"});
     let reply = opened
         .core

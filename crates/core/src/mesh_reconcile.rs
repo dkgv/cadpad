@@ -17,8 +17,9 @@
 //! when to run it, tells it where each edit step acted, and commits the result
 //! as a `builder_merge` step of the open STL, like any other mesh edit.
 use crate::{
-    Core, Error, Inputs, Result, mesh_canonical::{self, Triangle}, mesh_delta, mesh_edit_store,
-    mesh_ops,
+    Core, Error, Inputs, Result,
+    mesh_canonical::{self, Triangle},
+    mesh_delta, mesh_edit_store, mesh_ops,
     mesh_source::{self, MeshProducer},
     portable::{self, MeshEditRecord, MeshEditStep, bytes_hash},
 };
@@ -47,7 +48,7 @@ pub(crate) type Aabb = [[f64; 3]; 2];
 
 /// Where one edit step acted, in the current mesh's coordinates.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub(crate) struct StepRegion {
+pub struct StepRegion {
     pub index: usize,
     /// Coarse boxes around the changed triangles: used when the paths are
     /// absent, and as the whole-mesh fallback.
@@ -102,6 +103,213 @@ pub(crate) fn mesh_bounds(bytes: &[u8]) -> Option<Aabb> {
     bounds
 }
 
+// ---------------------------------------------------------------------------
+// Replacement and relinking (plan I07)
+
+/// Extents of a replacement source may differ by this much, in mm, before it
+/// counts as a different shape.
+const REPLACEMENT_TOLERANCE_MM: f64 = 1e-2;
+/// Fraction by which the surface area and the signed volume of a retessellated
+/// source may differ from the base before it counts as unrelated.
+const RETESSELLATE_FRACTION: f64 = 0.01;
+
+/// How a replacement or relinked source relates to the mesh the edits were
+/// made on.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SourceRelation {
+    /// The same triangles, in the same or in another order.
+    Same,
+    /// The same triangles moved by `offset_mm`.
+    Shifted { offset_mm: [f64; 3] },
+    /// The same surface cut into different triangles: the extents, the surface
+    /// area and the signed volume agree within tolerance, the triangles do not.
+    Retessellated,
+    /// Different geometry: no recorded step region can be trusted.
+    Unrelated,
+}
+
+/// What replacing or relinking an edited STL's source would do to its steps.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReplacementPlan {
+    pub relation: SourceRelation,
+    /// Steps whose region covers the source change: none for an identical or a
+    /// rigidly shifted source, every step for a retessellated one.
+    pub affected_steps: Vec<usize>,
+    /// True when the replacement can be recorded without asking the user to
+    /// confirm a step. A retessellated source re-cuts every region, so it is
+    /// not ready: each affected step has to be checked or picked again.
+    pub ready: bool,
+}
+
+fn bounds_of_triangles(triangles: &[Triangle]) -> Option<Aabb> {
+    let mut bounds: Option<Aabb> = None;
+    for triangle in triangles {
+        for vertex in decode(triangle) {
+            let point = [vertex, vertex];
+            bounds = Some(match bounds {
+                Some(bounds) => union(&bounds, &point),
+                None => point,
+            });
+        }
+    }
+    bounds
+}
+
+/// Total surface area of a triangle set, in mm2.
+fn surface_area(triangles: &[Triangle]) -> f64 {
+    triangles
+        .iter()
+        .map(|triangle| {
+            let [a, b, c] = decode(triangle).map(DVec3::from_array);
+            (b - a).cross(c - a).length() / 2.0
+        })
+        .sum()
+}
+
+/// Signed volume of a triangle set about the origin, in mm3.
+fn signed_volume(triangles: &[Triangle]) -> f64 {
+    triangles
+        .iter()
+        .map(|triangle| {
+            let [a, b, c] = decode(triangle).map(DVec3::from_array);
+            a.dot(b.cross(c)) / 6.0
+        })
+        .sum()
+}
+
+/// Every vertex of a triangle set, moved by `offset` and rounded to a
+/// micrometre, sorted: the multiset a rigid move of the same surface keeps.
+fn vertices_key(triangles: &[Triangle], offset: [f64; 3]) -> Vec<[i64; 3]> {
+    let mut vertices: Vec<[i64; 3]> = triangles
+        .iter()
+        .flat_map(decode)
+        .map(|vertex| {
+            std::array::from_fn(|axis| ((vertex[axis] + offset[axis]) * 1e3).round() as i64)
+        })
+        .collect();
+    vertices.sort_unstable();
+    vertices
+}
+
+/// Classify a replacement or relinked source against the mesh the edits were
+/// made on. Shifted and retessellated sources still describe the same part;
+/// anything else is unrelated and cannot carry the recorded edits.
+pub fn classify_source(base: &[u8], candidate: &[u8]) -> Result<SourceRelation> {
+    if bytes_hash(base) == bytes_hash(candidate) {
+        return Ok(SourceRelation::Same);
+    }
+    let base_triangles = mesh_canonical::triangles(base)?;
+    let mut base_sorted = base_triangles.clone();
+    let mut candidate_sorted = mesh_canonical::triangles(candidate)?;
+    base_sorted.sort_unstable();
+    candidate_sorted.sort_unstable();
+    if base_sorted == candidate_sorted {
+        return Ok(SourceRelation::Same);
+    }
+    let (Some(base_bounds), Some(candidate_bounds)) = (
+        bounds_of_triangles(&base_triangles),
+        bounds_of_triangles(&candidate_sorted),
+    ) else {
+        return Ok(SourceRelation::Unrelated);
+    };
+    let size = |bounds: Aabb| -> [f64; 3] {
+        std::array::from_fn(|axis| bounds[1][axis] - bounds[0][axis])
+    };
+    let (base_size, candidate_size) = (size(base_bounds), size(candidate_bounds));
+    if (0..3).any(|axis| {
+        (base_size[axis] - candidate_size[axis]).abs() > REPLACEMENT_TOLERANCE_MM
+    }) {
+        return Ok(SourceRelation::Unrelated);
+    }
+    let offset: [f64; 3] =
+        std::array::from_fn(|axis| candidate_bounds[0][axis] - base_bounds[0][axis]);
+    if vertices_key(&base_triangles, offset) == vertices_key(&candidate_sorted, [0.0; 3]) {
+        return Ok(if offset
+            .iter()
+            .all(|value| value.abs() <= REPLACEMENT_TOLERANCE_MM)
+        {
+            SourceRelation::Same
+        } else {
+            SourceRelation::Shifted { offset_mm: offset }
+        });
+    }
+    let (base_area, candidate_area) = (
+        surface_area(&base_triangles),
+        surface_area(&candidate_sorted),
+    );
+    let (base_volume, candidate_volume) = (
+        signed_volume(&base_triangles),
+        signed_volume(&candidate_sorted),
+    );
+    let area_scale = base_area.abs().max(candidate_area.abs()).max(1e-9);
+    let volume_scale = base_volume.abs().max(candidate_volume.abs()).max(1e-9);
+    let same_area = (base_area - candidate_area).abs() <= RETESSELLATE_FRACTION * area_scale;
+    let same_volume =
+        (base_volume - candidate_volume).abs() <= RETESSELLATE_FRACTION * volume_scale;
+    Ok(if same_area && same_volume {
+        SourceRelation::Retessellated
+    } else {
+        SourceRelation::Unrelated
+    })
+}
+
+/// Plan a replacement or relinked source for an edited STL (plan I07).
+///
+/// `regions` are the step regions from [`step_regions`], in the coordinates of
+/// the mesh the edits produced. An identical or rigidly shifted source affects
+/// no step: every region moves with the mesh, and the caller applies the
+/// offset to them. A retessellated source re-cuts every region, so every step
+/// is reported as affected and the plan is not ready. An unrelated source is
+/// refused with nothing recorded: the caller keeps the original revision and
+/// the original source bytes in place.
+pub fn plan_replacement(
+    base: &[u8],
+    candidate: &[u8],
+    regions: &[StepRegion],
+) -> Result<ReplacementPlan> {
+    let relation = classify_source(base, candidate)?;
+    match &relation {
+        SourceRelation::Same | SourceRelation::Shifted { .. } => Ok(ReplacementPlan {
+            relation,
+            affected_steps: Vec::new(),
+            ready: true,
+        }),
+        SourceRelation::Retessellated => Ok(ReplacementPlan {
+            relation,
+            affected_steps: regions.iter().map(|region| region.index).collect(),
+            ready: regions.is_empty(),
+        }),
+        SourceRelation::Unrelated => Err(Error::domain(
+            "INVALID_REQUEST",
+            format!(
+                "The replacement source ({}) is not the mesh these edits were made on ({}); the original revision and source stay in place",
+                bytes_hash(candidate),
+                bytes_hash(base)
+            ),
+        )),
+    }
+}
+
+/// Steps whose persisted region no longer maps to exactly one face of the
+/// changed source (plan I04, I07): each one has to be picked again.
+///
+/// `steps` is a mesh edit record's `steps` array, `faces` are the samples of
+/// the changed source from `inspect`.
+pub fn steps_needing_reselection(
+    steps: &Value,
+    faces: &[crate::mesh_ops::features::MeshFaceSample],
+) -> Vec<usize> {
+    use crate::mesh_ops::features;
+    features::features_of_steps(steps)
+        .into_iter()
+        .filter(|feature| {
+            !feature.regions.is_empty()
+                && features::requires_reselection(&features::remap_feature(feature, faces))
+        })
+        .map(|feature| feature.index)
+        .collect()
+}
+
 fn find_root(parent: &mut [usize], mut index: usize) -> usize {
     while parent[index] != index {
         parent[index] = parent[parent[index]];
@@ -143,7 +351,10 @@ pub(crate) fn cluster_boxes(triangles: &[Triangle]) -> Vec<Aabb> {
                 .or_insert(point);
         }
     }
-    let mut boxes: Vec<Aabb> = groups.values().map(|bounds| grow(bounds, GROW_MM)).collect();
+    let mut boxes: Vec<Aabb> = groups
+        .values()
+        .map(|bounds| grow(bounds, GROW_MM))
+        .collect();
     if boxes.len() > MAX_BOXES {
         let all = boxes.iter().skip(1).fold(boxes[0], |all, b| union(&all, b));
         return vec![all];
@@ -164,10 +375,7 @@ pub(crate) fn cluster_boxes(triangles: &[Triangle]) -> Vec<Aabb> {
             break;
         }
     }
-    boxes.sort_by(|a, b| {
-        a[0].partial_cmp(&b[0])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    boxes.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap_or(std::cmp::Ordering::Equal));
     boxes
 }
 
@@ -314,7 +522,8 @@ pub(crate) fn step_regions(
         if let Some((removed, added)) = &sets
             && std::fs::create_dir_all(scratch).is_ok()
         {
-            removed_path = write_triangles(scratch.join(format!("step-{index}-removed.stl")), removed);
+            removed_path =
+                write_triangles(scratch.join(format!("step-{index}-removed.stl")), removed);
             added_path = write_triangles(scratch.join(format!("step-{index}-added.stl")), added);
         }
         regions.push(StepRegion {
@@ -576,7 +785,9 @@ pub(crate) struct Book(std::sync::Mutex<Inner>);
 
 impl Book {
     fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
     /// Claim the workspace. False, with a rerun requested, when it is running.
     fn begin(&self, workspace: &str) -> bool {
@@ -598,10 +809,15 @@ impl Book {
         self.inner().running.contains(workspace)
     }
     fn is_done(&self, workspace: &str, key: &str) -> bool {
-        self.inner().done.get(workspace).is_some_and(|done| done == key)
+        self.inner()
+            .done
+            .get(workspace)
+            .is_some_and(|done| done == key)
     }
     fn mark_done(&self, workspace: &str, key: &str) {
-        self.inner().done.insert(workspace.to_owned(), key.to_owned());
+        self.inner()
+            .done
+            .insert(workspace.to_owned(), key.to_owned());
     }
     fn note(&self, workspace: &str, note: Option<Note>) {
         let mut inner = self.inner();
@@ -670,7 +886,12 @@ impl Core {
             return Some(with(status));
         }
         let reconciling = self.builder_reconcile.is_running(workspace_id);
-        let note = self.builder_reconcile.inner().notes.get(workspace_id).cloned();
+        let note = self
+            .builder_reconcile
+            .inner()
+            .notes
+            .get(workspace_id)
+            .cloned();
         let mut status = match detect(directory, &entry, record) {
             Detection::NoProducer => BuilderStatus::of(BuilderState::None),
             Detection::BaseUnknown { reason } => {
@@ -685,9 +906,8 @@ impl Core {
                     status
                 }
                 None => {
-                    let mut status = BuilderStatus::of(
-                        last_merge(record).unwrap_or(BuilderState::InSync),
-                    );
+                    let mut status =
+                        BuilderStatus::of(last_merge(record).unwrap_or(BuilderState::InSync));
                     status.reconciling = true;
                     status
                 }
@@ -830,10 +1050,11 @@ impl Core {
             all.iter()
                 .filter(|(_, ws)| {
                     ws.archived.is_none()
-                        && ws.stored
-                        .project
-                        .as_ref()
-                        .is_some_and(|binding| binding.directory == directory)
+                        && ws
+                            .stored
+                            .project
+                            .as_ref()
+                            .is_some_and(|binding| binding.directory == directory)
                 })
                 .map(|(id, _)| id.clone())
                 .collect()
@@ -889,8 +1110,7 @@ impl Core {
             let outcome = self.reconcile_once(workspace_id).await;
             let again = self.builder_reconcile.end(workspace_id);
             let superseded = matches!(outcome, Ok(Outcome::Superseded));
-            if !(again || superseded) || runs >= 3 || !self.builder_reconcile.begin(workspace_id)
-            {
+            if !(again || superseded) || runs >= 3 || !self.builder_reconcile.begin(workspace_id) {
                 break;
             }
         }
@@ -1035,7 +1255,10 @@ impl Core {
             .await;
         let _ = tokio::fs::remove_dir_all(&region_dir).await;
         let merged = merged?;
-        let status = merged.report["status"].as_str().unwrap_or("failed").to_owned();
+        let status = merged.report["status"]
+            .as_str()
+            .unwrap_or("failed")
+            .to_owned();
         let theirs_digest = bytes_hash(&merged.theirs);
         let base_digest = record.builder_base_digest().to_owned();
         let report = stored_report(&merged.report);
@@ -1069,7 +1292,8 @@ impl Core {
         let retain = |bytes: Vec<u8>, digest: String| {
             let root = root.clone();
             async move {
-                let _ = blocking(move || portable::retain_mesh_source(&root, &digest, &bytes)).await;
+                let _ =
+                    blocking(move || portable::retain_mesh_source(&root, &digest, &bytes)).await;
             }
         };
         let finish = |revision: Option<String>| {
@@ -1189,11 +1413,7 @@ impl Core {
 
     /// The project sources as the builder sees them now, with the export's
     /// generated entry adapter put back when it is not on disk.
-    async fn theirs_inputs(
-        &self,
-        directory: &Path,
-        producer: &MeshProducer,
-    ) -> Result<Inputs> {
+    async fn theirs_inputs(&self, directory: &Path, producer: &MeshProducer) -> Result<Inputs> {
         let loaded = self.load_portable(directory.to_path_buf()).await?;
         let mut inputs = loaded.inputs;
         for key in inputs.mesh_edits.keys().cloned().collect::<Vec<_>>() {
@@ -1210,7 +1430,13 @@ impl Core {
             .entry_point
             .clone()
             .filter(|path| inputs.files.contains_key(path) || generated(path))
-            .or_else(|| producer.sources.keys().find(|path| generated(path)).cloned())
+            .or_else(|| {
+                producer
+                    .sources
+                    .keys()
+                    .find(|path| generated(path))
+                    .cloned()
+            })
             .or_else(|| {
                 producer
                     .sources
@@ -1292,7 +1518,9 @@ impl Core {
             Theirs::Build => self.theirs_inputs(root, producer).await?,
             Theirs::Disk => Inputs::default(),
         };
-        let mut scratch = self.open_scratch(workspace_id, &inputs, cancel.clone()).await?;
+        let mut scratch = self
+            .open_scratch(workspace_id, &inputs, cancel.clone())
+            .await?;
         let revision = format!("reconcile-{}", tmp_name());
         let result = async {
             let (theirs, texts) = match kind {
@@ -1306,35 +1534,14 @@ impl Core {
                     (bytes, texts)
                 }
             };
-            let folder = scratch.cache.join("merge");
-            tokio::fs::create_dir_all(&folder).await?;
-            let paths: Vec<PathBuf> = ["base", "theirs", "ours", "out"]
-                .iter()
-                .map(|name| folder.join(format!("{name}.stl")))
-                .collect();
-            tokio::fs::write(&paths[0], base).await?;
-            tokio::fs::write(&paths[1], &theirs).await?;
-            tokio::fs::write(&paths[2], ours).await?;
-            let reply = scratch
-                .worker
-                .request(
-                    &revision,
-                    "reconcile_mesh",
-                    json!({
-                        "base_path": paths[0], "theirs_path": paths[1],
-                        "ours_path": paths[2], "out_path": paths[3],
-                        "step_regions": regions,
-                        "tolerance_mm": TOLERANCE_MM, "margin_mm": MARGIN_MM,
-                    }),
-                    cancel,
-                )
-                .await?;
-            let report = reply["data"].clone();
-            let output = if report["output_written"] == true {
-                Some(tokio::fs::read(&paths[3]).await?)
-            } else {
-                None
-            };
+            let (report, output) = native_reconcile_mesh(
+                base,
+                &theirs,
+                ours,
+                &regions,
+                TOLERANCE_MM,
+                MARGIN_MM,
+            )?;
             Ok::<_, Error>(Merged {
                 report,
                 output,
@@ -1398,6 +1605,114 @@ impl Core {
     }
 }
 
+/// Native 3-way regional STL merge (`base` -> `theirs` vs `ours`) without Python.
+/// Non-overlapping edit steps are spliced into `theirs`; overlapping changes
+/// return `pending_conflict` with cluster bounding boxes and conflicting step indices.
+pub(crate) fn native_reconcile_mesh(
+    base: &[u8],
+    theirs: &[u8],
+    ours: &[u8],
+    regions: &[StepRegion],
+    tolerance_mm: f64,
+    margin_mm: f64,
+) -> Result<(Value, Option<Vec<u8>>)> {
+    let base_tris = mesh_canonical::triangles(base)?;
+    let theirs_tris = mesh_canonical::triangles(theirs)?;
+    let ours_tris = mesh_canonical::triangles(ours)?;
+    let base_set: HashSet<Triangle> = base_tris.iter().copied().collect();
+    let theirs_set: HashSet<Triangle> = theirs_tris.iter().copied().collect();
+
+    let changed_theirs: Vec<Triangle> = base_tris
+        .iter()
+        .filter(|t| !theirs_set.contains(*t))
+        .chain(theirs_tris.iter().filter(|t| !base_set.contains(*t)))
+        .copied()
+        .collect();
+
+    let their_clusters: Vec<Aabb> = cluster_boxes(&changed_theirs)
+        .into_iter()
+        .map(|b| grow(&b, margin_mm))
+        .collect();
+
+    let centroid = |t: &Triangle| -> [f64; 3] {
+        let f = |i: usize| f32::from_le_bytes(t[i * 4..i * 4 + 4].try_into().unwrap()) as f64;
+        [
+            (f(0) + f(3) + f(6)) / 3.0,
+            (f(1) + f(4) + f(7)) / 3.0,
+            (f(2) + f(5) + f(8)) / 3.0,
+        ]
+    };
+    let in_boxes = |p: [f64; 3], boxes: &[Aabb], tol: f64| -> bool {
+        boxes.iter().any(|b| {
+            (0..3).all(|axis| p[axis] >= b[0][axis] - tol && p[axis] <= b[1][axis] + tol)
+        })
+    };
+
+    let mut conflicts: Vec<usize> = Vec::new();
+    let mut clusters_json = Vec::new();
+    let mut non_conflicting_boxes: Vec<Aabb> = Vec::new();
+    for region in regions {
+        let hit = region
+            .boxes
+            .iter()
+            .any(|rb| their_clusters.iter().any(|tb| overlaps(rb, tb)));
+        if hit {
+            conflicts.push(region.index);
+        } else {
+            non_conflicting_boxes.extend(region.boxes.iter().copied());
+        }
+        if let Some(first) = region.boxes.first() {
+            let merged_box = region.boxes.iter().fold(*first, |acc, b| union(&acc, b));
+            clusters_json.push(json!({
+                "bounds": merged_box,
+                "applied": !hit,
+                "steps": [region.index],
+            }));
+        }
+    }
+
+    if !conflicts.is_empty() {
+        return Ok((
+            json!({
+                "output_written": false,
+                "status": "pending_conflict",
+                "reason": "Builder changes overlap edited mesh regions",
+                "clusters": clusters_json,
+                "steps": conflicts,
+                "transform": null,
+            }),
+            None,
+        ));
+    }
+
+    let mut merged: Vec<Triangle> = theirs_tris
+        .into_iter()
+        .filter(|t| !(base_set.contains(t) && in_boxes(centroid(t), &non_conflicting_boxes, tolerance_mm)))
+        .collect();
+    for t in &ours_tris {
+        if !base_set.contains(t) && in_boxes(centroid(t), &non_conflicting_boxes, tolerance_mm) {
+            merged.push(*t);
+        }
+    }
+    let out_bytes = mesh_canonical::from_triangles(merged)?;
+    let status = if bytes_hash(&out_bytes) == bytes_hash(theirs) {
+        "absorbed"
+    } else {
+        "merged"
+    };
+    Ok((
+        json!({
+            "output_written": true,
+            "status": status,
+            "reason": null,
+            "clusters": clusters_json,
+            "steps": [],
+            "transform": null,
+        }),
+        Some(out_bytes),
+    ))
+}
+
 /// The instance of the producer's part in a fresh build.
 fn pick_part(model: &Value, producer: &MeshProducer) -> Result<String> {
     let parts = model["parts"].as_array().cloned().unwrap_or_default();
@@ -1423,7 +1738,10 @@ fn pick_part(model: &Value, producer: &MeshProducer) -> Result<String> {
         .ok_or_else(|| {
             Error::domain(
                 "NOT_FOUND",
-                format!("The builder no longer publishes the part {}", producer.builder),
+                format!(
+                    "The builder no longer publishes the part {}",
+                    producer.builder
+                ),
             )
         })
 }
@@ -1485,15 +1803,15 @@ impl Core {
         };
         drop(publication);
         let job = self.build(workspace_id, expected, &draft.id, ACTOR).await?;
-        let job = self.wait_job(workspace_id, &job.id, COMMIT_WAIT, ACTOR).await?;
+        let job = self
+            .wait_job(workspace_id, &job.id, COMMIT_WAIT, ACTOR)
+            .await?;
         if job.state != crate::JobState::Succeeded {
             return Err(Error::domain(
                 "BUILD_FAILED",
                 format!(
                     "The merged mesh did not build (job {} ended {:?}): {}",
-                    job.id,
-                    job.state,
-                    job.diagnostics
+                    job.id, job.state, job.diagnostics
                 ),
             ));
         }
@@ -1626,9 +1944,7 @@ impl Core {
                 },
             )
             .await?
-            .ok_or_else(|| {
-                Error::domain("REVISION_CONFLICT", "The open STL changed; try again")
-            })?;
+            .ok_or_else(|| Error::domain("REVISION_CONFLICT", "The open STL changed; try again"))?;
         self.builder_reconcile.mark_done(&workspace_id, "resolved");
         self.builder_reconcile.note(&workspace_id, None);
         let status = {
@@ -1667,10 +1983,11 @@ impl Core {
             all.iter()
                 .filter(|(_, ws)| {
                     ws.archived.is_none()
-                        && ws.stored
-                        .project
-                        .as_ref()
-                        .is_some_and(|binding| binding.directory == directory)
+                        && ws
+                            .stored
+                            .project
+                            .as_ref()
+                            .is_some_and(|binding| binding.directory == directory)
                 })
                 .map(|(id, _)| id.clone())
                 .collect()
@@ -1742,6 +2059,7 @@ mod tests {
     }
 
     fn step(kind: &str, operations: Value, input: &[u8], output: &[u8]) -> MeshEditStep {
+        let regions = crate::mesh_ops::features::regions_of_operations(&operations);
         MeshEditStep {
             kind: kind.into(),
             operations,
@@ -1749,6 +2067,7 @@ mod tests {
             output_digest: bytes_hash(output),
             at_ms: 1,
             delta: None,
+            regions,
         }
     }
 
@@ -1779,8 +2098,18 @@ mod tests {
         assert_eq!(regions[0].index, 0);
         let removed = regions[0].removed_path.as_ref().unwrap();
         let added = regions[0].added_path.as_ref().unwrap();
-        assert_eq!(mesh_canonical::triangles(&std::fs::read(removed).unwrap()).unwrap().len(), 2);
-        assert_eq!(mesh_canonical::triangles(&std::fs::read(added).unwrap()).unwrap().len(), 2);
+        assert_eq!(
+            mesh_canonical::triangles(&std::fs::read(removed).unwrap())
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            mesh_canonical::triangles(&std::fs::read(added).unwrap())
+                .unwrap()
+                .len(),
+            2
+        );
         assert_eq!(regions[0].boxes.len(), 2, "{:?}", regions[0].boxes);
         let near_origin = regions[0].boxes.iter().find(|b| b[0][0] < 5.0).unwrap();
         assert!(near_origin[0][0] <= -0.2 && near_origin[1][0] >= 1.2);
@@ -1837,6 +2166,7 @@ mod tests {
             output_digest: "b".repeat(64),
             at_ms: 0,
             delta: None,
+            regions: Vec::new(),
         });
         let whole = mesh_bounds(&a).unwrap();
         let scratch = dir.path().join("regions");
@@ -1922,12 +2252,22 @@ mod tests {
             detect(root, "part.stl", &record),
             Detection::ReExported { theirs_digest, .. } if theirs_digest == reexport_digest
         ));
-        assert!(accepts_disk_change(root, "part.stl", &record, Some(&reexport_digest)));
+        assert!(accepts_disk_change(
+            root,
+            "part.stl",
+            &record,
+            Some(&reexport_digest)
+        ));
         // The file changed to something Cadpad did not export: no T2, and the
         // existing source conflict applies.
         let foreign = bytes_hash(b"someone else");
         std::fs::write(root.join("part.stl"), b"someone else").unwrap();
-        assert!(!accepts_disk_change(root, "part.stl", &record, Some(&foreign)));
+        assert!(!accepts_disk_change(
+            root,
+            "part.stl",
+            &record,
+            Some(&foreign)
+        ));
         assert!(!matches!(
             detect(root, "part.stl", &record),
             Detection::ReExported { .. }
@@ -1951,10 +2291,8 @@ mod tests {
             Detection::BuilderChanged { .. }
         ));
         record.builder_base = Some("d".repeat(64));
-        record.builder_sources = BTreeMap::from([(
-            "builder.py".to_owned(),
-            bytes_hash(b"BUILT = 2\n"),
-        )]);
+        record.builder_sources =
+            BTreeMap::from([("builder.py".to_owned(), bytes_hash(b"BUILT = 2\n"))]);
         assert_eq!(detect(root, "part.stl", &record), Detection::InSync);
         // A later builder change is measured against the record's sources.
         std::fs::write(root.join("builder.py"), "BUILT = 3\n").unwrap();
@@ -1968,13 +2306,17 @@ mod tests {
     #[test]
     fn a_rebased_source_chains_and_keeps_the_source_it_replaced() {
         let hex = |c: &str| c.repeat(64);
-        let step = |kind: &str, operations: Value, input: &str, output: &str| MeshEditStep {
-            kind: kind.into(),
-            operations,
-            input_digest: input.into(),
-            output_digest: output.into(),
-            at_ms: 1,
-            delta: None,
+        let step = |kind: &str, operations: Value, input: &str, output: &str| {
+            let regions = crate::mesh_ops::features::regions_of_operations(&operations);
+            MeshEditStep {
+                kind: kind.into(),
+                operations,
+                input_digest: input.into(),
+                output_digest: output.into(),
+                at_ms: 1,
+                delta: None,
+                regions,
+            }
         };
         let mut record = MeshEditRecord::untouched(&hex("a"));
         record.mesh_digest = hex("b");
@@ -1991,7 +2333,11 @@ mod tests {
         assert!(!record.steps_chain(), "the source was not rebased yet");
         record.source_digest = hex("c");
         assert!(record.steps_chain());
-        assert!(record.retained_source_digests().contains(&hex("a").as_str()));
+        assert!(
+            record
+                .retained_source_digests()
+                .contains(&hex("a").as_str())
+        );
     }
 
     #[test]
@@ -2025,10 +2371,15 @@ mod tests {
         record.pending_builder_change = Some(json!({
             "status": "conflict", "theirs_digest": bytes_hash(&theirs)}));
         let edits = BTreeMap::from([("part.stl".to_owned(), record.clone())]);
-        assert!(record.retained_source_digests().contains(&bytes_hash(&base).as_str()));
+        assert!(
+            record
+                .retained_source_digests()
+                .contains(&bytes_hash(&base).as_str())
+        );
         crate::mesh_edit_store::prune(root, &blobs, &edits);
         let kept = |bytes: &Vec<u8>| {
-            root.join(portable::edited_mesh_path(&bytes_hash(bytes))).is_file()
+            root.join(portable::edited_mesh_path(&bytes_hash(bytes)))
+                .is_file()
         };
         assert!(kept(&mesh) && kept(&base) && kept(&theirs));
         assert!(!kept(&stray), "an unreferenced copy is still pruned");
@@ -2059,5 +2410,53 @@ mod tests {
         triangles.extend(patch([40.0, 0.0, 0.0]));
         assert_eq!(cluster_boxes(&triangles).len(), 2);
         assert!(cluster_boxes(&[]).is_empty());
+    }
+
+    #[test]
+    fn native_reconcile_merges_disjoint_regions_and_flags_conflicts() {
+        let base_tris = patch([0.0, 0.0, 0.0]);
+        let mut theirs_tris = base_tris.clone();
+        theirs_tris.extend(patch([50.0, 0.0, 0.0]));
+        let mut ours_tris = base_tris.clone();
+        ours_tris.extend(patch([0.0, 50.0, 0.0]));
+
+        let base = mesh_canonical::from_triangles(base_tris).unwrap();
+        let theirs = mesh_canonical::from_triangles(theirs_tris).unwrap();
+        let ours = mesh_canonical::from_triangles(ours_tris).unwrap();
+
+        let regions = vec![StepRegion {
+            index: 0,
+            boxes: cluster_boxes(&patch([0.0, 50.0, 0.0])),
+            removed_path: None,
+            added_path: None,
+        }];
+        let (report, out) =
+            native_reconcile_mesh(&base, &theirs, &ours, &regions, TOLERANCE_MM, MARGIN_MM)
+                .unwrap();
+        assert_eq!(report["output_written"], true);
+        assert_eq!(report["status"], "merged");
+        let merged_tris = mesh_canonical::triangles(&out.unwrap()).unwrap();
+        // Both the builder's [50,0,0] patch and our [0,50,0] patch are preserved.
+        assert_eq!(merged_tris.len(), 6);
+
+        // Overlapping change at [50,0,0] triggers pending_conflict.
+        let conflict_regions = vec![StepRegion {
+            index: 0,
+            boxes: cluster_boxes(&patch([50.0, 0.0, 0.0])),
+            removed_path: None,
+            added_path: None,
+        }];
+        let (conflict_report, conflict_out) = native_reconcile_mesh(
+            &base,
+            &theirs,
+            &ours,
+            &conflict_regions,
+            TOLERANCE_MM,
+            MARGIN_MM,
+        )
+        .unwrap();
+        assert_eq!(conflict_report["output_written"], false);
+        assert_eq!(conflict_report["status"], "pending_conflict");
+        assert!(conflict_out.is_none());
     }
 }

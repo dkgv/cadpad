@@ -43,7 +43,11 @@ fn cube_stl(s: f32) -> Vec<u8> {
 }
 
 fn cube() -> String {
-    extruded_stl(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]], 0.0, 10.0)
+    extruded_stl(
+        &[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
+        0.0,
+        10.0,
+    )
 }
 
 async fn finished(core: &Core, workspace: &str, job_id: &str) -> cadpad_core::Job {
@@ -81,7 +85,12 @@ async fn cut(opened: &Opened, base: &str, z: f64) -> String {
         .unwrap();
     let job = opened
         .core
-        .build(&opened.tab, base, staged["draft_id"].as_str().unwrap(), "user")
+        .build(
+            &opened.tab,
+            base,
+            staged["draft_id"].as_str().unwrap(),
+            "user",
+        )
         .await
         .unwrap();
     let job = finished(&opened.core, &opened.tab, &job.id).await;
@@ -114,7 +123,12 @@ fn link_producer(root: &Path, digest: &str) {
 /// The one saved edit record, with its asset key.
 fn saved_record(root: &Path) -> (String, Value) {
     let manifest = read_json(&root.join(".cadpad/project.json"));
-    let (key, record) = manifest["mesh_edits"].as_object().unwrap().iter().next().unwrap();
+    let (key, record) = manifest["mesh_edits"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .next()
+        .unwrap();
     (key.clone(), record.clone())
 }
 
@@ -159,7 +173,13 @@ async fn pending_conflict(base_copy: Option<&[u8]>) -> Pending {
     )
     .unwrap();
     let mut manifest = read_json(&root.join(".cadpad/project.json"));
-    let key = manifest["mesh_edits"].as_object().unwrap().keys().next().unwrap().clone();
+    let key = manifest["mesh_edits"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
     manifest["mesh_edits"][&key]["pending_builder_change"] = json!({
         "status": "conflict",
         "reason": "The builder change overlaps an edit",
@@ -179,7 +199,11 @@ async fn pending_conflict(base_copy: Option<&[u8]>) -> Pending {
     write_json(&root.join(".cadpad/project.json"), &manifest);
     link_producer(&root, &source_digest);
 
-    let project = opened.core.open_project(root.clone(), "user").await.unwrap();
+    let project = opened
+        .core
+        .open_project(root.clone(), "user")
+        .await
+        .unwrap();
     let (tab, job) = opened
         .core
         .open_project_model(
@@ -231,7 +255,10 @@ async fn a_conflict_waiting_for_a_choice_is_reported_with_its_clusters() {
     assert_eq!(reported["builder"], "builder.py:1 part");
     // Nothing is waiting once the choice is made, so a second choice is refused.
     resolve(&pending, "keep_edits").await.unwrap();
-    assert_eq!(resolve(&pending, "keep_edits").await.unwrap_err().code(), "INVALID_REQUEST");
+    assert_eq!(
+        resolve(&pending, "keep_edits").await.unwrap_err().code(),
+        "INVALID_REQUEST"
+    );
 }
 
 #[tokio::test]
@@ -271,7 +298,10 @@ async fn use_builder_commits_the_builder_export_as_a_builder_merge_step() {
     assert_eq!(merge["operations"][0]["resolution"], "use_builder");
     // The sources of the chosen export are the record's; the producer link is
     // only ever written by exports.
-    assert_eq!(record["builder_sources"], json!({"builder.py": builder_hash()}));
+    assert_eq!(
+        record["builder_sources"],
+        json!({"builder.py": builder_hash()})
+    );
     let producers = read_json(&pending.root.join(".cadpad/mesh-sources.json"));
     assert_eq!(
         producers["files"]["part.stl"]["stl_digest"],
@@ -306,7 +336,10 @@ async fn keep_edits_keeps_the_mesh_and_records_the_builder_export_as_handled() {
     assert_eq!(record["mesh_digest"], json!(pending.mesh_digest));
     assert_eq!(record["builder_base"], json!(pending.theirs_digest));
     assert!(record.get("pending_builder_change").is_none());
-    assert_eq!(record["steps"].as_array().unwrap().len(), pending.steps_before);
+    assert_eq!(
+        record["steps"].as_array().unwrap().len(),
+        pending.steps_before
+    );
     assert_eq!(
         record["builder_sources"],
         json!({"builder.py": builder_hash()}),
@@ -339,7 +372,10 @@ async fn saving_prunes_around_the_builder_base_and_the_pending_export() {
             .is_file()
     };
     assert!(stored(&bytes_hash(&base_copy)), "builder_base is protected");
-    assert!(stored(&pending.theirs_digest), "the pending export is protected");
+    assert!(
+        stored(&pending.theirs_digest),
+        "the pending export is protected"
+    );
     assert!(stored(&pending.mesh_digest));
     let (_, record) = saved_record(&pending.root);
     assert_eq!(record["builder_base"], json!(bytes_hash(&base_copy)));
@@ -360,14 +396,26 @@ async fn only_a_cadpad_re_export_is_not_an_external_source_conflict() {
         let (core, tab, applied) = (opened.core.clone(), opened.tab.clone(), applied.clone());
         async move {
             let scan = core.scan_external_changes(&tab).await.unwrap();
-            core.stage_external_changes(&tab, &applied, scan["fingerprint"].as_str().unwrap(), "user")
-                .await
+            core.stage_external_changes(
+                &tab,
+                &applied,
+                scan["fingerprint"].as_str().unwrap(),
+                "user",
+            )
+            .await
         }
     };
 
     // Someone else rewrote the file: the source conflict stands.
-    std::fs::write(root.join("part.stl"), cube().replace("solid part", "solid changed")).unwrap();
-    assert_eq!(stage(&opened).await.unwrap_err().code(), "REVISION_CONFLICT");
+    std::fs::write(
+        root.join("part.stl"),
+        cube().replace("solid part", "solid changed"),
+    )
+    .unwrap();
+    assert_eq!(
+        stage(&opened).await.unwrap_err().code(),
+        "REVISION_CONFLICT"
+    );
 
     // Cadpad exported the part again over the file: the change is reconciled
     // instead, so staging the reload succeeds.
@@ -379,7 +427,10 @@ async fn only_a_cadpad_re_export_is_not_an_external_source_conflict() {
 
     // A different file that merely sits at the same path is still a conflict.
     std::fs::write(root.join("part.stl"), cube_stl(13.0)).unwrap();
-    assert_eq!(stage(&opened).await.unwrap_err().code(), "REVISION_CONFLICT");
+    assert_eq!(
+        stage(&opened).await.unwrap_err().code(),
+        "REVISION_CONFLICT"
+    );
 }
 
 #[tokio::test]
@@ -397,12 +448,19 @@ async fn an_stl_without_a_builder_link_reports_none() {
         )
         .await
         .unwrap_err();
-    assert!(matches!(refused.code(), "INVALID_REQUEST" | "UNSUPPORTED_OPERATION"));
+    assert!(matches!(
+        refused.code(),
+        "INVALID_REQUEST" | "UNSUPPORTED_OPERATION"
+    ));
 }
 
 /// Open the saved project again, as after closing it, and its STL tab.
 async fn reopen(opened: &Opened, root: &Path) -> String {
-    let project = opened.core.open_project(root.to_path_buf(), "user").await.unwrap();
+    let project = opened
+        .core
+        .open_project(root.to_path_buf(), "user")
+        .await
+        .unwrap();
     let (tab, job) = opened
         .core
         .open_project_model(
@@ -423,7 +481,11 @@ async fn a_merge_that_was_never_saved_does_not_read_as_base_unknown() {
     let opened = open(cube()).await;
     let root = root_of(&opened);
     let applied = cut(&opened, &opened.base, 8.0).await;
-    opened.core.save_project_folder(&opened.tab, &applied, None).await.unwrap();
+    opened
+        .core
+        .save_project_folder(&opened.tab, &applied, None)
+        .await
+        .unwrap();
     let (key, record) = saved_record(&root);
     // The record carries a merge (base and sources of the builder export it was
     // merged against). The producer link still names the old export: only
@@ -437,7 +499,11 @@ async fn a_merge_that_was_never_saved_does_not_read_as_base_unknown() {
 
     let tab = reopen(&opened, &root).await;
     let project = opened.core.get_project(&tab).await.unwrap();
-    assert_eq!(project["builder_status"]["status"], "in_sync", "{}", project["builder_status"]);
+    assert_eq!(
+        project["builder_status"]["status"], "in_sync",
+        "{}",
+        project["builder_status"]
+    );
     assert!(project["builder_status"].get("reconciling").is_none());
 }
 
@@ -446,7 +512,11 @@ async fn replace_original_works_after_a_re_export_became_the_source() {
     let opened = open(cube()).await;
     let root = root_of(&opened);
     let applied = cut(&opened, &opened.base, 8.0).await;
-    opened.core.save_project_folder(&opened.tab, &applied, None).await.unwrap();
+    opened
+        .core
+        .save_project_folder(&opened.tab, &applied, None)
+        .await
+        .unwrap();
     let (key, record) = saved_record(&root);
     let (source, mesh) = (
         record["source_digest"].as_str().unwrap().to_owned(),
@@ -485,7 +555,10 @@ async fn replace_original_works_after_a_re_export_became_the_source() {
         .await
         .expect("the re-export is the source, so the check against disk passes");
     assert_eq!(replaced["previous_source_sha256"], json!(reexport_digest));
-    assert_eq!(bytes_hash(&std::fs::read(root.join("part.stl")).unwrap()), mesh);
+    assert_eq!(
+        bytes_hash(&std::fs::read(root.join("part.stl")).unwrap()),
+        mesh
+    );
 }
 
 fn worker() -> WorkerConfig {
@@ -572,7 +645,10 @@ async fn a_builder_change_merges_into_the_edited_stl_in_the_background() {
         model(".faces('<Z').workplane().hole(4, 6)"),
     )
     .unwrap();
-    let scan = core.scan_external_changes(&project.workspace_id).await.unwrap();
+    let scan = core
+        .scan_external_changes(&project.workspace_id)
+        .await
+        .unwrap();
     let draft = core
         .stage_external_changes(
             &project.workspace_id,
@@ -604,15 +680,222 @@ async fn a_builder_change_merges_into_the_edited_stl_in_the_background() {
     // external change before saving (saving would otherwise overwrite it).
     let scan = core.scan_external_changes(&tab).await.unwrap();
     let draft = core
-        .stage_external_changes(&tab, &settled.0, scan["fingerprint"].as_str().unwrap(), "user")
+        .stage_external_changes(
+            &tab,
+            &settled.0,
+            scan["fingerprint"].as_str().unwrap(),
+            "user",
+        )
         .await
         .unwrap();
     let adopted = build_project(&core, &tab, &settled.0, &draft.id).await;
-    core.save_project_folder(&tab, &adopted, None).await.unwrap();
+    core.save_project_folder(&tab, &adopted, None)
+        .await
+        .unwrap();
     let (_, record) = saved_record(&root);
     let steps = record["steps"].as_array().unwrap();
     assert!(
         steps.iter().any(|step| step["kind"] == "builder_merge"),
         "{record}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Replacement, relinking and reselection (I07, I04).
+
+/// The triangles of a canonical STL as f32 corner triples.
+fn coordinates(bytes: &[u8]) -> Vec<[[f32; 3]; 3]> {
+    mesh_canonical::triangles(bytes)
+        .unwrap()
+        .iter()
+        .map(|triangle| {
+            std::array::from_fn(|vertex| {
+                std::array::from_fn(|axis| {
+                    let at = (vertex * 3 + axis) * 4;
+                    f32::from_le_bytes(triangle[at..at + 4].try_into().unwrap())
+                })
+            })
+        })
+        .collect()
+}
+
+/// The reverse of [`coordinates`]: canonical bytes of a triangle list.
+fn stl_of(triangles: Vec<[[f32; 3]; 3]>) -> Vec<u8> {
+    mesh_canonical::from_triangles(
+        triangles
+            .into_iter()
+            .map(|corners| tri(corners[0], corners[1], corners[2]))
+            .collect(),
+    )
+    .unwrap()
+}
+
+/// The same triangles moved rigidly.
+fn translated(bytes: &[u8], offset: [f32; 3]) -> Vec<u8> {
+    stl_of(
+        coordinates(bytes)
+            .into_iter()
+            .map(|triangle| {
+                triangle.map(|point| -> [f32; 3] {
+                    std::array::from_fn(|axis| point[axis] + offset[axis])
+                })
+            })
+            .collect(),
+    )
+}
+
+/// The same surface cut into four triangles per facet.
+fn subdivided(bytes: &[u8]) -> Vec<u8> {
+    let midpoint = |p: [f32; 3], q: [f32; 3]| -> [f32; 3] {
+        std::array::from_fn(|axis| (p[axis] + q[axis]) / 2.0)
+    };
+    let mut out = Vec::new();
+    for [a, b, c] in coordinates(bytes) {
+        let (ab, bc, ca) = (midpoint(a, b), midpoint(b, c), midpoint(c, a));
+        out.extend([[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]]);
+    }
+    stl_of(out)
+}
+
+fn step_region(index: usize, bounds: [[f64; 3]; 2]) -> cadpad_core::mesh_reconcile::StepRegion {
+    cadpad_core::mesh_reconcile::StepRegion {
+        index,
+        boxes: vec![bounds],
+        removed_path: None,
+        added_path: None,
+    }
+}
+
+#[test]
+fn classify_source_tells_shifted_retessellated_and_unrelated_apart() {
+    use cadpad_core::mesh_reconcile::{SourceRelation, classify_source};
+    let base = cube_stl(10.0);
+    // The same bytes, and the same triangles in another order, are the same mesh.
+    assert_eq!(classify_source(&base, &base).unwrap(), SourceRelation::Same);
+    let mut reordered = coordinates(&base);
+    reordered.reverse();
+    assert_eq!(
+        classify_source(&base, &stl_of(reordered)).unwrap(),
+        SourceRelation::Same
+    );
+
+    // A rigid move of the same triangles is shifted by the bounds offset.
+    let moved = translated(&base, [5.0, 0.0, 0.0]);
+    assert_eq!(
+        classify_source(&base, &moved).unwrap(),
+        SourceRelation::Shifted {
+            offset_mm: [5.0, 0.0, 0.0]
+        }
+    );
+
+    // Each facet cut into four: same extents, area and volume, other triangles.
+    assert_eq!(
+        classify_source(&base, &subdivided(&base)).unwrap(),
+        SourceRelation::Retessellated
+    );
+
+    // Another size is another shape.
+    assert_eq!(
+        classify_source(&base, &cube_stl(12.0)).unwrap(),
+        SourceRelation::Unrelated
+    );
+
+    // The same extents but hollow: a different solid with the same box.
+    let at = |point: [f32; 3]| -> [f32; 3] { [point[0] + 3.0, point[1] + 3.0, point[2] + 3.0] };
+    let mut hollow = coordinates(&base);
+    for [a, b, c] in coordinates(&cube_stl(4.0)) {
+        // The cavity faces point inward.
+        hollow.push([at(a), at(c), at(b)]);
+    }
+    assert_eq!(
+        classify_source(&base, &stl_of(hollow)).unwrap(),
+        SourceRelation::Unrelated
+    );
+}
+
+#[test]
+fn planning_a_replacement_shows_affected_steps_and_refuses_an_unrelated_source() {
+    use cadpad_core::mesh_reconcile::{SourceRelation, plan_replacement};
+    let base = cube_stl(10.0);
+    let regions = [
+        step_region(0, [[0.0, 0.0, 0.0], [10.0, 10.0, 5.0]]),
+        step_region(1, [[0.0, 0.0, 5.0], [10.0, 10.0, 10.0]]),
+    ];
+    // An identical source changes nothing and affects no step.
+    let same = plan_replacement(&base, &base, &regions).unwrap();
+    assert_eq!(same.relation, SourceRelation::Same);
+    assert!(same.affected_steps.is_empty() && same.ready);
+    // A shifted source moves every region with it: no step is affected and the
+    // caller carries the offset.
+    let shifted = translated(&base, [5.0, 0.0, 0.0]);
+    let plan = plan_replacement(&base, &shifted, &regions).unwrap();
+    assert_eq!(
+        plan.relation,
+        SourceRelation::Shifted {
+            offset_mm: [5.0, 0.0, 0.0]
+        }
+    );
+    assert!(plan.affected_steps.is_empty() && plan.ready);
+    // A retessellated source re-cuts every region: every step is affected and
+    // the plan waits until each one has been checked or picked again.
+    let plan = plan_replacement(&base, &subdivided(&base), &regions).unwrap();
+    assert_eq!(plan.relation, SourceRelation::Retessellated);
+    assert_eq!(plan.affected_steps, vec![0, 1]);
+    assert!(!plan.ready);
+    // An unrelated source is refused: nothing is recorded and the original
+    // revision and source stay in place.
+    let error = plan_replacement(&base, &cube_stl(12.0), &regions).unwrap_err();
+    assert_eq!(error.code(), "INVALID_REQUEST");
+    assert!(
+        error.to_string().contains("original revision and source stay in place"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_changed_source_asks_for_a_new_pick_when_a_region_no_longer_maps_to_one_face() {
+    use cadpad_core::mesh_ops::features::{
+        MeshFaceSample, MeshRegionReference, MeshRegionSignature, RegionRole,
+    };
+    use cadpad_core::mesh_reconcile::steps_needing_reselection;
+    let signature = MeshRegionSignature {
+        area_mm2: 100.0,
+        center_mm: [10.0, 5.0, 5.0],
+        normal: [1.0, 0.0, 0.0],
+        bounds_min_mm: [10.0, 0.0, 0.0],
+        bounds_max_mm: [10.0, 10.0, 10.0],
+    };
+    let region = MeshRegionReference {
+        alias: Some("face:3".into()),
+        role: RegionRole::Face,
+        point_mm: [10.0, 5.0, 5.0],
+        normal: Some([1.0, 0.0, 0.0]),
+        signature: Some(signature.clone()),
+    };
+    let steps = json!([{
+        "kind": "mesh_edit",
+        "operations": [{"kind": "round_corner", "region_point": [10.0, 5.0, 5.0],
+            "region_normal": [1.0, 0.0, 0.0]}],
+        "regions": [serde_json::to_value(&region).unwrap()],
+    }]);
+    // One face of the changed source matches: the step keeps its region.
+    let one = [MeshFaceSample {
+        alias: "face:7".into(),
+        signature: signature.clone(),
+    }];
+    assert!(steps_needing_reselection(&steps, &one).is_empty());
+    // Two matching faces: the region is ambiguous and the step needs a pick.
+    let twins = [
+        MeshFaceSample {
+            alias: "face:7".into(),
+            signature: signature.clone(),
+        },
+        MeshFaceSample {
+            alias: "face:11".into(),
+            signature,
+        },
+    ];
+    assert_eq!(steps_needing_reselection(&steps, &twins), vec![0]);
+    // No matching face at all: also a new pick.
+    assert_eq!(steps_needing_reselection(&steps, &[]), vec![0]);
 }

@@ -90,7 +90,10 @@ pub(crate) fn retain_python_scripts(root: &Path, edits: &BTreeMap<String, MeshEd
         .filter_map(|step| step.operations.as_array()?.first())
         .filter_map(|operation| {
             let text = operation["script"].as_str()?;
-            Some((operation["script_hash"].as_str()?.to_owned(), text.to_owned()))
+            Some((
+                operation["script_hash"].as_str()?.to_owned(),
+                text.to_owned(),
+            ))
         })
         .collect();
     // A text that does not match its hash is skipped by the content check.
@@ -155,7 +158,12 @@ pub(crate) fn prune(root: &Path, blobs: &Path, edits: &BTreeMap<String, MeshEdit
     let mut protected = BTreeSet::new();
     for record in edits.values() {
         protected.insert(record.mesh_digest.clone());
-        protected.extend(record.retained_source_digests().into_iter().map(str::to_owned));
+        protected.extend(
+            record
+                .retained_source_digests()
+                .into_iter()
+                .map(str::to_owned),
+        );
     }
     let candidates: Vec<String> = entries
         .flatten()

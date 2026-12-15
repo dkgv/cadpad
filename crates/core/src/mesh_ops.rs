@@ -6,6 +6,826 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// Native feature references for recorded mesh edits (plan I01, I04).
+///
+/// Every recorded mesh step is a native feature: the operation kind plus the
+/// regions the user picked, each kept under the entity alias it was picked by
+/// (`face:{index}` or `edge:{index}`) with a geometric signature of the surface
+/// measured on the revision the edit started from. The signature lets the same
+/// region be found again after the source mesh changes; when it matches more
+/// than one surface the edit is not replayed blind and the region must be
+/// picked again.
+pub mod features {
+    use serde::{Deserialize, Serialize};
+    use serde_json::Value;
+
+    /// Facet normal agreement a signature match needs (cosine).
+    pub const NORMAL_DOT: f64 = 0.999;
+    /// Largest centroid distance, in mm, that still counts as the same surface.
+    pub const CENTER_MM: f64 = 0.5;
+    /// Largest relative area difference that still counts as the same surface.
+    pub const AREA_FRACTION: f64 = 0.05;
+
+    /// Native kind of a recorded mesh step or operation.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum MeshFeatureKind {
+        TransformMesh,
+        ContinuePlane,
+        ContinueCylinder,
+        RoundCorner,
+        DropToPlane,
+        RepairFolds,
+        MoveEdge,
+        LevelEnd,
+        RemoveStep,
+        ExtendFace,
+        PythonStep,
+        ReplaceOriginal,
+        BuilderMerge,
+        Legacy,
+        Unknown,
+    }
+
+    impl MeshFeatureKind {
+        /// Kind of a recorded step or operation `kind` string.
+        pub fn of_kind(kind: &str) -> Self {
+            match kind {
+                "transform_mesh" => Self::TransformMesh,
+                "continue_plane" => Self::ContinuePlane,
+                "continue_cylinder" => Self::ContinueCylinder,
+                "round_corner" => Self::RoundCorner,
+                "drop_to_plane" => Self::DropToPlane,
+                "repair_folds" => Self::RepairFolds,
+                "move_edge" => Self::MoveEdge,
+                "level_end" => Self::LevelEnd,
+                "remove_step" => Self::RemoveStep,
+                "extend_face" => Self::ExtendFace,
+                "python_step" => Self::PythonStep,
+                "replace_original" => Self::ReplaceOriginal,
+                "builder_merge" => Self::BuilderMerge,
+                "legacy" => Self::Legacy,
+                _ => Self::Unknown,
+            }
+        }
+
+        /// The recorded `kind` string of this feature.
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Self::TransformMesh => "transform_mesh",
+                Self::ContinuePlane => "continue_plane",
+                Self::ContinueCylinder => "continue_cylinder",
+                Self::RoundCorner => "round_corner",
+                Self::DropToPlane => "drop_to_plane",
+                Self::RepairFolds => "repair_folds",
+                Self::MoveEdge => "move_edge",
+                Self::LevelEnd => "level_end",
+                Self::RemoveStep => "remove_step",
+                Self::ExtendFace => "extend_face",
+                Self::PythonStep => "python_step",
+                Self::ReplaceOriginal => "replace_original",
+                Self::BuilderMerge => "builder_merge",
+                Self::Legacy => "legacy",
+                Self::Unknown => "unknown",
+            }
+        }
+    }
+
+    /// What part of the picked geometry a region names.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum RegionRole {
+        /// The picked face: the surface the edit changes.
+        Face,
+        /// The picked edge.
+        Edge,
+        /// The reference plane of a cut or a step projection.
+        Plane,
+        /// The face or edge the edit stops at.
+        Stop,
+        /// The face or edge the edit is levelled with.
+        LevelWith,
+        /// The side of a step that stays unchanged.
+        Keep,
+    }
+
+    /// True for the `face:{index}` and `edge:{index}` entity aliases of a
+    /// published STL. Aliases keep this form; a signature never replaces one.
+    pub fn valid_alias(alias: &str) -> bool {
+        alias.split_once(':').is_some_and(|(kind, index)| {
+            matches!(kind, "face" | "edge")
+                && !index.is_empty()
+                && index.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    }
+
+    /// Geometric signature of a picked surface, persisted with the step.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct MeshRegionSignature {
+        pub area_mm2: f64,
+        pub center_mm: [f64; 3],
+        pub normal: [f64; 3],
+        pub bounds_min_mm: [f64; 3],
+        pub bounds_max_mm: [f64; 3],
+    }
+
+    impl MeshRegionSignature {
+        /// Signature of a face from one entity of a published `inspect` reply,
+        /// or `None` when the reply carries no finite measurement of it.
+        pub fn of_face(entity: &Value) -> Option<Self> {
+            let signature = Self {
+                area_mm2: entity["area"].as_f64()?,
+                center_mm: vector(&entity["center"])?,
+                normal: vector(&entity["normal"])?,
+                bounds_min_mm: vector(&entity["bounds"]["min"])?,
+                bounds_max_mm: vector(&entity["bounds"]["max"])?,
+            };
+            let finite = signature.area_mm2.is_finite()
+                && [
+                    signature.center_mm,
+                    signature.normal,
+                    signature.bounds_min_mm,
+                    signature.bounds_max_mm,
+                ]
+                .iter()
+                .all(|value| finite(*value));
+            finite.then_some(signature)
+        }
+
+        /// True when `other` is the same surface: the normal agrees to
+        /// [`NORMAL_DOT`], the centroid lies within [`CENTER_MM`] and the area
+        /// within [`AREA_FRACTION`].
+        pub fn matches(&self, other: &Self) -> bool {
+            let area = self.area_mm2.abs().max(other.area_mm2.abs()).max(1e-12);
+            dot(unit(self.normal), unit(other.normal)) >= NORMAL_DOT
+                && distance(self.center_mm, other.center_mm) <= CENTER_MM
+                && (self.area_mm2 - other.area_mm2).abs() <= AREA_FRACTION * area
+        }
+    }
+
+    /// One region a recorded step acted on.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct MeshRegionReference {
+        /// Entity id the user picked, such as `face:12`. Absent for a point an
+        /// operation recorded without a pick and for migrated legacy steps.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub alias: Option<String>,
+        pub role: RegionRole,
+        pub point_mm: [f64; 3],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub normal: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub signature: Option<MeshRegionSignature>,
+    }
+
+    /// A pick a staged edit was built from: the selected entity and, for a
+    /// face, the signature measured on the revision the edit started from.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct MeshPick {
+        pub alias: String,
+        pub signature: Option<MeshRegionSignature>,
+    }
+
+    /// The native feature a recorded step is.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct NativeMeshFeature {
+        pub index: usize,
+        pub step_kind: String,
+        pub kind: MeshFeatureKind,
+        pub regions: Vec<MeshRegionReference>,
+    }
+
+    /// A face of the changed source mesh a region can be remapped onto.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct MeshFaceSample {
+        pub alias: String,
+        pub signature: MeshRegionSignature,
+    }
+
+    impl MeshFaceSample {
+        /// Samples from the entities of a published `inspect` reply. Entities
+        /// without a `face:{index}` alias or a finite measurement are skipped.
+        pub fn from_inspect(reply: &Value) -> Vec<Self> {
+            reply["entities"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|entity| {
+                    let alias = entity["reference"]["entity_id"].as_str()?;
+                    let signature = MeshRegionSignature::of_face(entity)?;
+                    valid_alias(alias).then(|| Self {
+                        alias: alias.to_owned(),
+                        signature,
+                    })
+                })
+                .collect()
+        }
+    }
+
+    /// Where a persisted region lands on a changed source mesh.
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum MeshRegionRemap {
+        /// Exactly one surface matches; the region now names it.
+        Unique(MeshRegionReference),
+        /// Several surfaces match; the region has to be picked again.
+        Ambiguous { candidates: Vec<String> },
+        /// Nothing matches; the region has to be picked again.
+        Missing,
+    }
+
+    fn finite(value: [f64; 3]) -> bool {
+        value.iter().all(|axis| axis.is_finite())
+    }
+
+    fn vector(value: &Value) -> Option<[f64; 3]> {
+        let items = value.as_array()?;
+        let point: [f64; 3] =
+            std::array::from_fn(|axis| items.get(axis).and_then(Value::as_f64).unwrap_or(f64::NAN));
+        finite(point).then_some(point)
+    }
+
+    fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
+        (0..3).map(|axis| (a[axis] - b[axis]).powi(2)).sum::<f64>().sqrt()
+    }
+
+    fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+        (0..3).map(|axis| a[axis] * b[axis]).sum()
+    }
+
+    fn unit(value: [f64; 3]) -> [f64; 3] {
+        let length = dot(value, value).sqrt();
+        if length > 0.0 {
+            value.map(|axis| axis / length)
+        } else {
+            [0.0; 3]
+        }
+    }
+
+    fn region(
+        role: RegionRole,
+        point: Option<[f64; 3]>,
+        normal: Option<[f64; 3]>,
+    ) -> Option<MeshRegionReference> {
+        Some(MeshRegionReference {
+            alias: None,
+            role,
+            point_mm: point.filter(|at| finite(*at))?,
+            normal: normal.filter(|value| finite(*value)),
+            signature: None,
+        })
+    }
+
+    /// The region a level or edge target names, if it names a place on the mesh.
+    fn target_region(role: RegionRole, target: &Value) -> Option<MeshRegionReference> {
+        match target["to"].as_str()? {
+            "face" | "plane" => region(
+                role,
+                vector(&target["point"]),
+                vector(&target["normal"]),
+            ),
+            "edge" => region(role, vector(&target["start"]), None),
+            "point" => region(role, vector(&target["point"]), None),
+            _ => None,
+        }
+    }
+
+    /// The regions one recorded operation names, in the order it reads them.
+    pub fn operation_regions(operation: &Value) -> Vec<MeshRegionReference> {
+        let kind = operation["kind"].as_str().unwrap_or_default();
+        let at = |key: &str| vector(&operation[key]);
+        let mut regions: Vec<MeshRegionReference> = Vec::new();
+        match kind {
+            "continue_plane" => regions.extend(region(
+                RegionRole::Plane,
+                at("plane_point"),
+                at("plane_normal"),
+            )),
+            "continue_cylinder" | "round_corner" => regions.extend(region(
+                RegionRole::Face,
+                at("region_point"),
+                at("region_normal"),
+            )),
+            "drop_to_plane" => regions.extend(region(
+                RegionRole::Face,
+                at("region_point"),
+                at("plane_normal"),
+            )),
+            "level_end" | "remove_step" | "extend_face" => regions.extend(region(
+                RegionRole::Face,
+                at("face_point"),
+                at("face_normal"),
+            )),
+            "move_edge" => regions.extend(region(RegionRole::Edge, at("edge_start"), None)),
+            _ => {}
+        }
+        match kind {
+            "level_end" => regions.extend(target_region(RegionRole::Stop, &operation["target"])),
+            "extend_face" => {
+                regions.extend(target_region(RegionRole::Stop, &operation["stop"]));
+                regions.extend(target_region(
+                    RegionRole::LevelWith,
+                    &operation["level_with"],
+                ));
+            }
+            "remove_step" => regions.extend(region(RegionRole::Keep, at("keep_point"), None)),
+            "move_edge" => regions.extend(target_region(RegionRole::Stop, &operation["target"])),
+            _ => {}
+        }
+        regions
+    }
+
+    /// Regions of every recorded operation, aliases absent.
+    pub fn regions_of_operations(operations: &Value) -> Vec<MeshRegionReference> {
+        regions_with_picks(operations, &[])
+    }
+
+    /// Regions of every recorded operation, each operation's own pick carrying
+    /// the alias and signature it was staged from.
+    pub fn regions_with_picks(
+        operations: &Value,
+        picks: &[Option<MeshPick>],
+    ) -> Vec<MeshRegionReference> {
+        let mut regions_out = Vec::new();
+        let operations = operations.as_array().map(Vec::as_slice).unwrap_or(&[]);
+        for (index, operation) in operations.iter().enumerate() {
+            let mut regions = operation_regions(operation);
+            if let Some(pick) = picks.get(index).and_then(Option::as_ref)
+                && let Some(first) = regions.first_mut()
+                && valid_alias(&pick.alias)
+                && matches!(first.role, RegionRole::Face | RegionRole::Edge | RegionRole::Plane)
+            {
+                first.alias = Some(pick.alias.clone());
+                first.signature = pick.signature.clone();
+            }
+            regions_out.extend(regions);
+        }
+        regions_out
+    }
+
+    /// The native feature of one entry of a mesh edit record's `steps` array.
+    /// Regions the record did not persist are derived from its operations.
+    pub fn feature_of_step(index: usize, step: &Value) -> NativeMeshFeature {
+        let step_kind = step["kind"].as_str().unwrap_or_default().to_owned();
+        let operations = step.get("operations").cloned().unwrap_or(Value::Null);
+        let persisted: Vec<MeshRegionReference> = step["regions"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|region| serde_json::from_value(region.clone()).ok())
+            .collect();
+        let regions = if persisted.is_empty() {
+            regions_of_operations(&operations)
+        } else {
+            persisted
+        };
+        let kind = match step_kind.as_str() {
+            "mesh_edit" => operations
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+                .iter()
+                .find(|operation| operation["kind"] != "repair_folds")
+                .or(operations.as_array().and_then(|ops| ops.first()))
+                .map(|operation| MeshFeatureKind::of_kind(operation["kind"].as_str().unwrap_or_default()))
+                .unwrap_or(MeshFeatureKind::Unknown),
+            other => MeshFeatureKind::of_kind(other),
+        };
+        NativeMeshFeature {
+            index,
+            step_kind,
+            kind,
+            regions,
+        }
+    }
+
+    /// Every recorded step of one mesh edit record as a native feature, oldest
+    /// first. `steps` is the record's `steps` array from the saved manifest.
+    pub fn features_of_steps(steps: &Value) -> Vec<NativeMeshFeature> {
+        steps
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+            .iter()
+            .enumerate()
+            .map(|(index, step)| feature_of_step(index, step))
+            .collect()
+    }
+
+    /// Remap one region onto the faces of a changed source mesh, by its
+    /// signature when it has one and by its point and normal otherwise. An
+    /// edge region has no face signature, so it only remaps from a point.
+    pub fn remap_region(
+        region: &MeshRegionReference,
+        faces: &[MeshFaceSample],
+    ) -> MeshRegionRemap {
+        let point = region.point_mm;
+        let normal = region.normal.map(unit).unwrap_or([0.0; 3]);
+        let matches: Vec<&MeshFaceSample> = faces
+            .iter()
+            .filter(|face| match &region.signature {
+                Some(signature) => signature.matches(&face.signature),
+                None => {
+                    distance(point, face.signature.center_mm) <= CENTER_MM
+                        && (normal == [0.0; 3]
+                            || dot(normal, unit(face.signature.normal)) >= NORMAL_DOT)
+                }
+            })
+            .collect();
+        match matches.as_slice() {
+            [] => MeshRegionRemap::Missing,
+            [only] => {
+                let mut remapped = region.clone();
+                remapped.alias = Some(only.alias.clone());
+                remapped.signature = Some(only.signature.clone());
+                MeshRegionRemap::Unique(remapped)
+            }
+            many => MeshRegionRemap::Ambiguous {
+                candidates: many.iter().map(|face| face.alias.clone()).collect(),
+            },
+        }
+    }
+
+    /// Remap every region of a feature onto a changed source mesh.
+    pub fn remap_feature(
+        feature: &NativeMeshFeature,
+        faces: &[MeshFaceSample],
+    ) -> Vec<MeshRegionRemap> {
+        feature
+            .regions
+            .iter()
+            .map(|region| remap_region(region, faces))
+            .collect()
+    }
+
+    /// True when any region needs a fresh pick: an ambiguous or a missing match.
+    pub fn requires_reselection(remaps: &[MeshRegionRemap]) -> bool {
+        remaps
+            .iter()
+            .any(|remap| !matches!(remap, MeshRegionRemap::Unique(_)))
+    }
+
+    /// The aliases a set of remaps resolved to, when every region resolved
+    /// uniquely. `None` while a region still needs a pick.
+    pub fn remapped_aliases(remaps: &[MeshRegionRemap]) -> Option<Vec<String>> {
+        remaps
+            .iter()
+            .map(|remap| match remap {
+                MeshRegionRemap::Unique(region) => region.alias.clone(),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// Boolean operations across mesh bodies: the candidate study that has to run
+/// before a library is selected (plan I05) and the rules mixed solid/mesh
+/// operations follow (plan I06).
+///
+/// No mesh boolean kernel is selected or linked yet. Until the study below is
+/// run and recorded, a request to combine two mesh bodies has no
+/// implementation: `inspect` answers `UNSUPPORTED_OPERATION` for mesh volume
+/// interference, and the only mesh operations that exist act on one body at a
+/// time (`stage_mesh_edit`, `make_mesh_flush`, `move_mesh_edge`,
+/// `remove_mesh_step`, `extend_mesh_face`, `transform_mesh`).
+pub mod boolean {
+    use serde::{Deserialize, Serialize};
+
+    /// One candidate boolean library for triangle meshes.
+    #[derive(Clone, Copy, Debug)]
+    pub struct BooleanCandidate {
+        pub name: &'static str,
+        pub license: &'static str,
+        pub packaging: &'static str,
+        pub interface: &'static str,
+        /// What is known about robustness, and what still has to be measured.
+        pub robustness: &'static str,
+        /// What is known about output fidelity, and what a library cannot preserve.
+        pub fidelity: &'static str,
+        /// What is known about speed, and whether it was measured on these fixtures.
+        pub speed: &'static str,
+        pub provenance: &'static str,
+    }
+
+    /// One capability to measure before choosing a library: the fixture it runs
+    /// on, what Cadpad does with that fixture today and what the library owes.
+    #[derive(Clone, Copy, Debug)]
+    pub struct BooleanCapability {
+        pub id: &'static str,
+        pub fixture: &'static str,
+        pub today: &'static str,
+        pub required: &'static str,
+    }
+
+    /// The study a boolean selection has to cite: question, method, candidates,
+    /// the capabilities measured today and the decision it supports.
+    #[derive(Clone, Copy, Debug)]
+    pub struct BooleanLibraryStudy {
+        pub question: &'static str,
+        pub method: &'static [&'static str],
+        pub candidates: &'static [BooleanCandidate],
+        pub capabilities: &'static [BooleanCapability],
+        pub decision: &'static str,
+    }
+
+    /// Candidate libraries. Licences are recorded as published by each project;
+    /// the packaging column is why a candidate is or is not shippable in the
+    /// native app without Python or Node at runtime.
+    pub const CANDIDATES: &[BooleanCandidate] = &[
+        BooleanCandidate {
+            name: "manifold",
+            license: "Apache-2.0",
+            packaging: "C++ library with Rust bindings and a Python wheel; the wheel is already a worker dependency, the C++ core is what a native build would link",
+            interface: "indexed triangle mesh in, guaranteed-manifold triangle mesh out",
+            robustness: "claims exact predicates and manifold output by construction; not measured on this repository's fixtures",
+            fidelity: "keeps triangle boundaries; no B-rep output",
+            speed: "not measured on these fixtures; project notes report fast deterministic booleans on closed manifold meshes",
+            provenance: "elalish/manifold",
+        },
+        BooleanCandidate {
+            name: "cgal-nef-polyhedron",
+            license: "GPL-3.0-or-later or commercial",
+            packaging: "C++ header and library, heavy compile; GPL forbids shipping inside the closed app without the commercial licence",
+            interface: "Nef polyhedra and polygon soups, exact arithmetic",
+            robustness: "strongest exactness claim of the candidates; not measured here",
+            fidelity: "exact, but vertices are re-computed and can move off the input planes",
+            speed: "not measured on these fixtures; exact predicates are slower than floating-point booleans",
+            provenance: "CGAL",
+        },
+        BooleanCandidate {
+            name: "opencascade-brep",
+            license: "LGPL-2.1 with OCCT exception",
+            packaging: "already linked in the worker for STEP and B-rep work",
+            interface: "BRepAlgoAPI on B-rep solids; triangle meshes are tessellated B-reps, not shells",
+            robustness: "mature on analytic solids; triangle soups have to be sewn into a shell first and sewing is the known failure mode",
+            fidelity: "would turn a mesh into a B-rep, which plan I06 forbids as a silent conversion",
+            speed: "not measured on these fixtures; worker startup and shell sewing dominate small meshes, exact booleans are moderate on large solids",
+            provenance: "OpenCASCADE 7.8.1, already vendored under target/occt",
+        },
+        BooleanCandidate {
+            name: "igl-csg",
+            license: "MPL-2.0",
+            packaging: "C++ header-only; file-level copyleft, needs a licence review before shipping",
+            interface: "triangle soups through libigl's mesh boolean wrappers",
+            robustness: "depends on the wrapped backend (CGAL or Manifold); it is not a kernel of its own",
+            fidelity: "passes the backend's output through",
+            speed: "not measured on these fixtures; depends on the wrapped backend",
+            provenance: "libigl",
+        },
+        BooleanCandidate {
+            name: "clipper2",
+            license: "BSL-1.0",
+            packaging: "C++ and Rust crates, permissive",
+            interface: "2D polygon clipping only; meshes would have to be sliced, offset and re-stitched by Cadpad",
+            robustness: "exact for integer-scaled 2D polygons; the 3D stitching would be Cadpad's own code",
+            fidelity: "no 3D kernel, so no fidelity claim until the stitching exists",
+            speed: "not measured on these fixtures; 2D clipping is fast but no 3D stitching exists to compare",
+            provenance: "AngusJohnson/Clipper2",
+        },
+    ];
+
+    /// What Cadpad can do today on the three shapes the plan names, before any
+    /// library is chosen. `today` describes the shipped code, not a wish list.
+    pub const CAPABILITIES: &[BooleanCapability] = &[
+        BooleanCapability {
+            id: "holes",
+            fixture: "fixtures/mesh/boolean_holes.stl (block with through and blind holes, closed, millimetre scale)",
+            today: "no subtractive boolean between two mesh bodies; a hole can only be drawn by the builder that exports the STL, or approximated by move_mesh_edge and round_corner on an existing surface",
+            required: "difference of a closed solid mesh by a closed tool mesh, closed output, volume within 1e-4 mm3 of the analytic value",
+        },
+        BooleanCapability {
+            id: "adapters",
+            fixture: "fixtures/mesh/boolean_adapter.stl (pipe stub meeting a block at an angle, two closed bodies)",
+            today: "no union; continue_plane only clips one body against a plane and requires a single cross-section loop, so it cannot join two bodies",
+            required: "union of two closed meshes, one closed manifold out, no self-intersection left inside",
+        },
+        BooleanCapability {
+            id: "embossing",
+            fixture: "fixtures/mesh/boolean_emboss.stl (raised text or logo solid on a face, closed)",
+            today: "no union or difference; an emboss is only available from the builder that made the STL",
+            required: "union or difference of a thin closed body against a face, closed output, the original face's deviation outside the embossed region unchanged",
+        },
+    ];
+
+    /// The study (I05). Anything that selects a boolean library has to cite this
+    /// record and the measurements behind it; `decision` stays undecided until
+    /// the measurements exist.
+    pub const BOOLEAN_LIBRARY_STUDY: BooleanLibraryStudy = BooleanLibraryStudy {
+        question: "Which boolean implementation can combine closed mesh bodies for Cadpad's native path without changing a mesh into a B-rep, without Python at runtime, and within the packaging and licence rules",
+        method: &[
+            "Run the same fixture bytes through every candidate on the reference machine, at one tolerance (1e-4 mm) and with no pre-decimation",
+            "Gate on licence and packaging first: a candidate that needs Python or Node at runtime, or whose licence forbids shipping in the desktop bundle, is recorded and dropped before any timing",
+            "For each capability record closedness of the output (boundary edges, non-manifold edges), signed volume against the analytic value, the largest deviation of vertices that were not near the boolean seam, and wall-clock time",
+            "Record the same measurements for Cadpad's current operations on the same fixture, so the comparison shows what the new library adds rather than only that it works",
+            "Repeat each run twice: the first with the fixture as shipped, the second after a small rigid transform of one operand, to expose tolerance-dependent failures",
+            "Keep the outcome in this constant and in the step format: a candidate must be able to report which step regions it touched, so I04 signatures keep working",
+        ],
+        candidates: CANDIDATES,
+        capabilities: CAPABILITIES,
+        decision: "undecided: no candidate has been measured on the three fixtures yet, so no boolean library is selected or linked in the native path",
+    };
+
+    /// What a body is, when a solid and a mesh meet.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum BodyKind {
+        /// A B-rep solid: the shape a builder or a STEP file holds.
+        Solid,
+        /// A triangle mesh: an imported or edited STL.
+        Mesh,
+    }
+
+    /// How the result of a mixed operation is represented. Never inferred from
+    /// the operands: a caller states it, and a mesh operand never yields B-rep.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum OutputRepresentation {
+        /// A B-rep solid. Only reachable when both operands are solids.
+        Brep,
+        /// A triangle mesh, tessellated from the solid operand at the stated
+        /// tolerance when one takes part.
+        Mesh,
+    }
+
+    /// One mixed operation Cadpad defines, and what it owes the user.
+    #[derive(Clone, Copy, Debug)]
+    pub struct MixedOperationRule {
+        pub operation: &'static str,
+        pub operands: &'static [BodyKind],
+        pub output: OutputRepresentation,
+        /// Tessellation tolerance in mm the solid operand is meshed at. `None`
+        /// only when no solid operand takes part.
+        pub tessellation_tolerance_mm: Option<f64>,
+        pub notes: &'static str,
+    }
+
+    /// The mixed operations the plan allows (I06). Every one of them works on
+    /// both bodies at once, so the solid is tessellated and the output is a
+    /// mesh: the original B-rep tools stay in the document untouched.
+    pub const MIXED_OPERATIONS: &[MixedOperationRule] = &[
+        MixedOperationRule {
+            operation: "cut_mesh_with_solid",
+            operands: &[BodyKind::Mesh, BodyKind::Solid],
+            output: OutputRepresentation::Mesh,
+            tessellation_tolerance_mm: Some(0.01),
+            notes: "the solid stays a solid tool; the mesh result is a new mesh revision, the mesh source bytes stay readable",
+        },
+        MixedOperationRule {
+            operation: "union_mesh_with_solid",
+            operands: &[BodyKind::Mesh, BodyKind::Solid],
+            output: OutputRepresentation::Mesh,
+            tessellation_tolerance_mm: Some(0.01),
+            notes: "adds the solid to the mesh as a triangle set; the solid is not edited",
+        },
+        MixedOperationRule {
+            operation: "intersect_mesh_with_solid",
+            operands: &[BodyKind::Mesh, BodyKind::Solid],
+            output: OutputRepresentation::Mesh,
+            tessellation_tolerance_mm: Some(0.01),
+            notes: "keeps the common volume as a mesh; the solid is not edited",
+        },
+    ];
+
+    impl MixedOperationRule {
+        /// The rule for a named mixed operation, if Cadpad defines one.
+        pub fn of(operation: &str) -> Option<&'static Self> {
+            MIXED_OPERATIONS
+                .iter()
+                .find(|rule| rule.operation == operation)
+        }
+    }
+
+    /// Why a mixed operation request is refused.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum MixedOperationError {
+        /// Cadpad defines no such mixed operation.
+        UnknownOperation { operation: String },
+        /// The request does not name one solid and one mesh.
+        NotMixed { operation: String },
+        /// A mesh cannot become a B-rep: the triangles have no faces to edit,
+        /// and a STEP written from them would claim editable faces it lacks.
+        MeshAsBrep {
+            operation: String,
+            mesh_instance: String,
+        },
+        /// The tessellation tolerance of the solid operand is absent or unusable.
+        MissingTessellationTolerance { operation: String },
+        /// The request does not say how the result is represented.
+        MissingOutput { operation: String },
+        /// The solid operand would be replaced by the mesh result; the original
+        /// B-rep tool has to stay in the document.
+        OriginalToolNotPreserved { operation: String },
+    }
+
+    impl std::fmt::Display for MixedOperationError {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::UnknownOperation { operation } => {
+                    write!(formatter, "{operation} is not a mixed solid and mesh operation Cadpad defines")
+                }
+                Self::NotMixed { operation } => write!(
+                    formatter,
+                    "{operation} needs one solid operand and one mesh operand"
+                ),
+                Self::MeshAsBrep { operation, mesh_instance } => write!(
+                    formatter,
+                    "{mesh_instance} is a mesh: {operation} cannot turn its triangles into editable faces, and a STEP written from them would claim faces it does not have"
+                ),
+                Self::MissingTessellationTolerance { operation } => write!(
+                    formatter,
+                    "{operation} tessellates the solid operand: pass a finite tessellation tolerance in millimetres"
+                ),
+                Self::MissingOutput { operation } => write!(
+                    formatter,
+                    "{operation} must say whether the result is a brep or a mesh"
+                ),
+                Self::OriginalToolNotPreserved { operation } => write!(
+                    formatter,
+                    "{operation} must keep the original solid tool: the result is a new mesh, not a replacement of the solid"
+                ),
+            }
+        }
+    }
+
+    /// A request to combine a solid and a mesh body.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct MixedOperationRequest {
+        pub operation: String,
+        pub solid: Option<String>,
+        pub mesh: Option<String>,
+        pub output: Option<OutputRepresentation>,
+        pub tessellation_tolerance_mm: Option<f64>,
+        /// Whether the solid operand stays in the document as a tool of its own.
+        pub keeps_original_tool: bool,
+    }
+
+    /// Smallest tessellation tolerance a mixed operation may ask for, in mm:
+    /// finer than this, float32 STL coordinates cannot hold the chord error.
+    pub const MIN_TESSELLATION_TOLERANCE_MM: f64 = 1e-4;
+    /// Largest tessellation tolerance a mixed operation may ask for, in mm.
+    pub const MAX_TESSELLATION_TOLERANCE_MM: f64 = 1.0;
+
+    /// Check a mixed operation request against the rules of plan I06. Returns
+    /// the rule that applies, or the typed reason the request is refused.
+    pub fn validate_mixed_operation(
+        request: &MixedOperationRequest,
+    ) -> Result<&'static MixedOperationRule, MixedOperationError> {
+        let operation = request.operation.clone();
+        let Some(rule) = MixedOperationRule::of(&request.operation) else {
+            return Err(MixedOperationError::UnknownOperation { operation });
+        };
+        if request.solid.is_none() || request.mesh.is_none() {
+            return Err(MixedOperationError::NotMixed { operation });
+        }
+        match request.output {
+            None => return Err(MixedOperationError::MissingOutput { operation }),
+            Some(OutputRepresentation::Brep) => {
+                return Err(MixedOperationError::MeshAsBrep {
+                    operation,
+                    mesh_instance: request.mesh.clone().unwrap_or_default(),
+                });
+            }
+            Some(OutputRepresentation::Mesh) => {}
+        }
+        let tolerance = request.tessellation_tolerance_mm;
+        if !tolerance.is_some_and(|value| {
+            value.is_finite()
+                && (MIN_TESSELLATION_TOLERANCE_MM..=MAX_TESSELLATION_TOLERANCE_MM).contains(&value)
+        }) {
+            return Err(MixedOperationError::MissingTessellationTolerance { operation });
+        }
+        if !request.keeps_original_tool {
+            return Err(MixedOperationError::OriginalToolNotPreserved { operation });
+        }
+        Ok(rule)
+    }
+
+    /// The tolerance a mixed operation tessellates the solid operand at, when
+    /// the request passes validation.
+    pub fn tessellation_tolerance(
+        request: &MixedOperationRequest,
+    ) -> Result<f64, MixedOperationError> {
+        validate_mixed_operation(request)?;
+        request.tessellation_tolerance_mm.ok_or_else(|| {
+            MixedOperationError::MissingTessellationTolerance {
+                operation: request.operation.clone(),
+            }
+        })
+    }
+}
+
+/// STL asset validation and import records (plan I02). An imported STL is an
+/// immutable asset: the bytes are stored as they arrived and the unit, scale
+/// and transform the import chose are recorded beside them.
+pub mod asset {
+    pub use crate::stl_model::{
+        StlAssetRecord, StlImportOptions, StlUnits, StlValidationReport, import_stl_asset,
+        validate_stl,
+    };
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MirrorAxis {
@@ -141,20 +961,19 @@ pub(crate) fn mesh_change(
     // Corners alone miss a surface that sweeps between two far corners (a
     // facet joining two moved edges), so the middle of every changed facet's
     // sides is measured as well.
-    let with_midpoints = |from: &crate::mates::types::Mesh,
-                          other: &HashSet<[[u32; 3]; 3]>,
-                          corners: &[DVec3]| {
-        let mut samples = corners.to_vec();
-        for t in from
-            .triangles
-            .iter()
-            .filter(|t| !other.contains(&facet_key(from, t)))
-        {
-            let [a, b, c] = t.map(|id| from.vertices[id as usize]);
-            samples.extend([(a + b) / 2.0, (b + c) / 2.0, (c + a) / 2.0]);
-        }
-        samples
-    };
+    let with_midpoints =
+        |from: &crate::mates::types::Mesh, other: &HashSet<[[u32; 3]; 3]>, corners: &[DVec3]| {
+            let mut samples = corners.to_vec();
+            for t in from
+                .triangles
+                .iter()
+                .filter(|t| !other.contains(&facet_key(from, t)))
+            {
+                let [a, b, c] = t.map(|id| from.vertices[id as usize]);
+                samples.extend([(a + b) / 2.0, (b + c) / 2.0, (c + a) / 2.0]);
+            }
+            samples
+        };
     let added_samples = with_midpoints(after, &before_facets, &added);
     let removed_samples = with_midpoints(before, &after_facets, &removed);
     let surface = |mesh: &crate::mates::types::Mesh| {
@@ -322,6 +1141,17 @@ pub(crate) struct StagedSelectionEdit {
     operation: crate::mesh_edit::MeshEditOperation,
 }
 
+/// One face the user picked, measured on the revision they picked it on. The
+/// pick travels into the step so its region keeps the `face:{index}` alias and
+/// a signature that can find the same surface again after the source changes.
+struct PickedFace {
+    center: DVec3,
+    normal: DVec3,
+    /// Radius of the round beside the face, when one was fitted.
+    fitted_round: Option<f64>,
+    pick: features::MeshPick,
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReplaceMeshOriginal {
@@ -343,9 +1173,10 @@ fn edit_failure(index: Option<usize>, error: crate::mesh_edit::MeshEditError) ->
     let code = match &error {
         MeshEditError::UnsupportedEdit(_)
         | MeshEditError::Rejected(_)
-        | MeshEditError::UnsupportedDirection => {
-            "UNSUPPORTED_EDIT"
-        }
+        // An edit that needs a closed solid says how open the surface is in its
+        // message, so the caller can tell the user what is missing.
+        | MeshEditError::RequiresClosed { .. }
+        | MeshEditError::UnsupportedDirection => "UNSUPPORTED_EDIT",
         MeshEditError::NonFinitePlane
         | MeshEditError::ZeroNormal
         | MeshEditError::InvalidBoundary
@@ -525,6 +1356,55 @@ pub(crate) fn write_stl_binary(triangles: &[[[f64; 3]; 3]]) -> Result<Vec<u8>> {
     crate::mesh_canonical::canonicalize(&out)
 }
 
+/// What a fold repair would change, measured on the source bytes without
+/// writing anything (plan I03).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FoldRepairPreview {
+    /// Digest of the unrepaired source the preview was measured on.
+    pub source_digest: String,
+    pub triangles_before: usize,
+    pub triangles_after: usize,
+    /// Folded pairs found: coplanar triangles facing opposite ways.
+    pub folded_pairs: usize,
+    /// Folded faces the repair removes.
+    pub removed: usize,
+}
+
+/// Preview the fold repair on an STL without touching its bytes (plan I03).
+/// The repair itself is a staged edit: it becomes a recorded step over the
+/// unrepaired source, so it can be previewed before it is kept and undone after
+/// it is, and the unrepaired source stays readable either way.
+pub fn preview_fold_repair(bytes: &[u8]) -> Result<FoldRepairPreview> {
+    let triangles = read_triangles(bytes)?;
+    let soup: Vec<[[f32; 3]; 3]> = triangles
+        .into_iter()
+        .map(|triangle| triangle.map(|point| point.map(|coordinate| coordinate as f32)))
+        .collect();
+    let mesh = crate::mates::types::Mesh::from_soup(&soup);
+    if let crate::mesh_edit::SurfaceKind::Open { boundary_edges } =
+        crate::mesh_edit::surface_kind(&mesh)
+    {
+        return Err(Error::domain(
+            "UNSUPPORTED_EDIT",
+            crate::mesh_edit::MeshEditError::RequiresClosed { boundary_edges }.to_string(),
+        ));
+    }
+    let folded = crate::mesh_surface::find_folds(&mesh);
+    let (repaired, removed) = if folded.is_empty() {
+        (mesh.clone(), 0)
+    } else {
+        crate::mesh_surface::repair_folds(&mesh)
+            .map_err(|error| Error::domain("UNSUPPORTED_EDIT", error.to_string()))?
+    };
+    Ok(FoldRepairPreview {
+        source_digest: portable::bytes_hash(bytes),
+        triangles_before: mesh.triangles.len(),
+        triangles_after: repaired.triangles.len(),
+        folded_pairs: folded.len(),
+        removed,
+    })
+}
+
 /// Resolve a caller-supplied asset reference to a managed `inputs.assets` key.
 /// Accepts the bare key, an `assets/`-prefixed path, or the stripped form.
 fn resolve_asset_key<'a>(assets: &'a BTreeMap<String, String>, requested: &str) -> Result<&'a str> {
@@ -579,6 +1459,18 @@ impl Core {
         &self,
         actor: &str,
         args: StageMeshEdit,
+    ) -> Result<StagedMeshEdit> {
+        self.stage_mesh_edit_picked(actor, args, &[]).await
+    }
+
+    /// Stage an edit together with the picks it was built from, so the step
+    /// records each region under the entity alias the user selected and the
+    /// signature of that surface. `picks` is aligned with `args.operations`.
+    async fn stage_mesh_edit_picked(
+        &self,
+        actor: &str,
+        args: StageMeshEdit,
+        picks: &[Option<features::MeshPick>],
     ) -> Result<StagedMeshEdit> {
         use crate::{mates::types::Mesh, mesh_edit};
 
@@ -635,7 +1527,8 @@ impl Core {
         };
         let blobs = self.root.join("blobs");
         let input_digest = digest.clone();
-        let (bytes, before_facets, after_facets, min, max, change, operations) = blocking(move || {
+        let (bytes, before_facets, after_facets, min, max, change, operations, prefixed) =
+            blocking(move || {
             if !portable::valid_hash(&digest) {
                 return Err(Error::domain(
                     "INVALID_GEOMETRY",
@@ -681,6 +1574,9 @@ impl Core {
                     .0;
                 recorded.insert(0, mesh_edit::MeshEditOperation::RepairFolds {});
             }
+            // A repair recorded ahead of the edit has no pick of its own, so the
+            // caller's picks move along with the operations they belong to.
+            let prefixed = recorded.len() > args.operations.len();
             let operations = serde_json::to_value(&recorded)?;
             let mut readings: Vec<String> = Vec::new();
             for (index, operation) in args.operations.iter().enumerate() {
@@ -745,6 +1641,7 @@ impl Core {
                 max.to_array(),
                 change,
                 operations,
+                prefixed,
             ))
         })
         .await?;
@@ -768,7 +1665,17 @@ impl Core {
             .mesh_edits
             .remove(&asset)
             .unwrap_or_else(|| portable::MeshEditRecord::untouched(&source_digest));
-        record.push_step("mesh_edit", operations, &input_digest, &digest);
+        let mut step_picks = picks.to_vec();
+        if prefixed {
+            step_picks.insert(0, None);
+        }
+        record.push_step_picked(
+            "mesh_edit",
+            operations,
+            &input_digest,
+            &digest,
+            &step_picks,
+        );
         draft.inputs.assets.insert(asset.clone(), digest);
         draft.inputs.mesh_edits.insert(asset, record);
         self.validate_asset_budget(&draft.inputs).await?;
@@ -794,7 +1701,7 @@ impl Core {
         actor: &str,
         workspace_id: &str,
         face: &crate::tools::Entity,
-    ) -> Result<(DVec3, DVec3, Option<f64>)> {
+    ) -> Result<PickedFace> {
         let reply = self
             .query_as_actor(
                 actor,
@@ -838,11 +1745,15 @@ impl Core {
                 "The picked face has no center or normal",
             ));
         }
-        Ok((
+        Ok(PickedFace {
             center,
-            normal.normalize(),
-            entity["fitted_round"]["radius_mm"].as_f64(),
-        ))
+            normal: normal.normalize(),
+            fitted_round: entity["fitted_round"]["radius_mm"].as_f64(),
+            pick: features::MeshPick {
+                alias: face.entity_id.clone(),
+                signature: features::MeshRegionSignature::of_face(entity),
+            },
+        })
     }
 
     /// Round a picked flat strip into the corner it sits in.
@@ -851,7 +1762,12 @@ impl Core {
         actor: &str,
         args: RoundMeshCorner,
     ) -> Result<StagedSelectionEdit> {
-        let (center, normal, fitted) = self
+        let PickedFace {
+            center,
+            normal,
+            fitted_round: fitted,
+            pick,
+        } = self
             .picked_mesh_face(actor, &args.workspace_id, &args.face)
             .await?;
         // Cadpad measures the radius from the neighboring round when none is
@@ -869,7 +1785,7 @@ impl Core {
             radius_mm,
         };
         let staged = self
-            .stage_mesh_edit(
+            .stage_mesh_edit_picked(
                 actor,
                 StageMeshEdit {
                     workspace_id: args.workspace_id,
@@ -877,6 +1793,7 @@ impl Core {
                     instance_id: args.face.instance_id,
                     operations: vec![operation.clone()],
                 },
+                &[Some(pick)],
             )
             .await?;
         Ok(StagedSelectionEdit { staged, operation })
@@ -982,7 +1899,12 @@ impl Core {
                 ));
             }
         }
-        let (center, normal, _) = self
+        let PickedFace {
+            center,
+            normal,
+            pick,
+            ..
+        } = self
             .picked_mesh_face(actor, &args.workspace_id, &args.face)
             .await?;
         let keep_point = match &args.keep {
@@ -999,7 +1921,7 @@ impl Core {
             keep_point,
         };
         let staged = self
-            .stage_mesh_edit(
+            .stage_mesh_edit_picked(
                 actor,
                 StageMeshEdit {
                     workspace_id: args.workspace_id,
@@ -1007,6 +1929,7 @@ impl Core {
                     instance_id: args.face.instance_id,
                     operations: vec![operation.clone()],
                 },
+                &[Some(pick)],
             )
             .await?;
         Ok(StagedSelectionEdit { staged, operation })
@@ -1026,10 +1949,10 @@ impl Core {
                 end: end.to_array(),
             })
         } else {
-            let (point, normal, _) = self.picked_mesh_face(actor, workspace_id, pick).await?;
+            let face = self.picked_mesh_face(actor, workspace_id, pick).await?;
             Ok(crate::mesh_edit::LevelTarget::Face {
-                point: point.to_array(),
-                normal: normal.to_array(),
+                point: face.center.to_array(),
+                normal: face.normal.to_array(),
             })
         }
     }
@@ -1081,7 +2004,12 @@ impl Core {
                 ));
             }
         }
-        let (center, normal, _) = self
+        let PickedFace {
+            center,
+            normal,
+            pick,
+            ..
+        } = self
             .picked_mesh_face(actor, &args.workspace_id, &args.face)
             .await?;
         let stop = self
@@ -1108,7 +2036,7 @@ impl Core {
             level_with,
         };
         let staged = self
-            .stage_mesh_edit(
+            .stage_mesh_edit_picked(
                 actor,
                 StageMeshEdit {
                     workspace_id: args.workspace_id,
@@ -1116,6 +2044,7 @@ impl Core {
                     instance_id: args.face.instance_id,
                     operations: vec![operation.clone()],
                 },
+                &[Some(pick)],
             )
             .await?;
         Ok(StagedSelectionEdit { staged, operation })
@@ -1130,7 +2059,12 @@ impl Core {
         if args.reference.is_none() && args.reference_edge.is_none() {
             // A face that is itself a step between two surfaces needs no
             // reference: closing it is what "flush" means there.
-            let (center, normal, _) = self
+            let PickedFace {
+                center,
+                normal,
+                pick,
+                ..
+            } = self
                 .picked_mesh_face(actor, &args.workspace_id, &args.face)
                 .await?;
             let operation = crate::mesh_edit::MeshEditOperation::RemoveStep {
@@ -1139,7 +2073,7 @@ impl Core {
                 keep_point: None,
             };
             let staged = self
-                .stage_mesh_edit(
+                .stage_mesh_edit_picked(
                     actor,
                     StageMeshEdit {
                         workspace_id: args.workspace_id.clone(),
@@ -1147,6 +2081,7 @@ impl Core {
                         instance_id: args.face.instance_id.clone(),
                         operations: vec![operation.clone()],
                     },
+                    &[Some(pick)],
                 )
                 .await;
             match staged {
@@ -1176,7 +2111,12 @@ impl Core {
                 "reference_edge must be an edge of the STL; pass a face as reference instead",
             ));
         }
-        let (face_center, face_normal, _) = self
+        let PickedFace {
+            center: face_center,
+            normal: face_normal,
+            pick,
+            ..
+        } = self
             .picked_mesh_face(actor, &args.workspace_id, &args.face)
             .await?;
         if let Some(edge) = &args.reference_edge {
@@ -1191,12 +2131,13 @@ impl Core {
                     end: end.to_array(),
                 },
             };
-            return self.stage_level_end(actor, args, operation).await;
+            return self.stage_level_end(actor, args, operation, pick).await;
         }
         let reference = args.reference.as_ref().expect("checked above");
-        let (plane_point, plane_normal, _) = self
+        let reference_face = self
             .picked_mesh_face(actor, &args.workspace_id, reference)
             .await?;
+        let (plane_point, plane_normal) = (reference_face.center, reference_face.normal);
         let alignment = face_normal.dot(plane_normal).abs();
         if alignment > 0.25 && alignment < 0.9 {
             // Neither a pad top nor a riser: the face's far end is what moves.
@@ -1208,7 +2149,7 @@ impl Core {
                     normal: plane_normal.to_array(),
                 },
             };
-            return self.stage_level_end(actor, args, operation).await;
+            return self.stage_level_end(actor, args, operation, pick).await;
         }
         // The riser's center is half the step above the plane; a pad top is the
         // whole step. Either way its side of the plane is the side to project.
@@ -1265,7 +2206,7 @@ impl Core {
             "Raised the picked face"
         };
         let staged = self
-            .stage_mesh_edit(
+            .stage_mesh_edit_picked(
                 actor,
                 StageMeshEdit {
                     workspace_id: args.workspace_id,
@@ -1273,6 +2214,7 @@ impl Core {
                     instance_id: args.face.instance_id,
                     operations: vec![operation.clone()],
                 },
+                &[Some(pick.clone())],
             )
             .await;
         let mut staged = match staged {
@@ -1284,7 +2226,7 @@ impl Core {
                     && error.code() == "UNSUPPORTED_EDIT"
                     && format!("{error:?}").contains("no faces connect it to the plane") =>
             {
-                return self.stage_level_end(actor, fallback, raise_instead).await;
+                return self.stage_level_end(actor, fallback, raise_instead, pick).await;
             }
             staged => staged?,
         };
@@ -1303,6 +2245,7 @@ impl Core {
         actor: &str,
         args: MakeMeshFlush,
         operation: crate::mesh_edit::MeshEditOperation,
+        pick: features::MeshPick,
     ) -> Result<StagedSelectionEdit> {
         let MakeMeshFlush {
             workspace_id,
@@ -1312,7 +2255,7 @@ impl Core {
             reference_edge,
         } = args;
         let staged = self
-            .stage_mesh_edit(
+            .stage_mesh_edit_picked(
                 actor,
                 StageMeshEdit {
                     workspace_id: workspace_id.clone(),
@@ -1320,6 +2263,7 @@ impl Core {
                     instance_id: face.instance_id,
                     operations: vec![operation.clone()],
                 },
+                &[Some(pick)],
             )
             .await;
         match staged {
@@ -1513,12 +2457,10 @@ impl Core {
                 end: to.to_array(),
             }
         } else if let Some(face) = &args.to_face {
-            let (point, normal, _) = self
-                .picked_mesh_face(actor, &args.workspace_id, face)
-                .await?;
+            let face = self.picked_mesh_face(actor, &args.workspace_id, face).await?;
             EdgeTarget::Plane {
-                point: point.to_array(),
-                normal: normal.to_array(),
+                point: face.center.to_array(),
+                normal: face.normal.to_array(),
             }
         } else if let Some(point) = args.to_point {
             EdgeTarget::Point { point }
@@ -1533,8 +2475,14 @@ impl Core {
             target,
             direction: args.direction,
         };
+        // An edge pick carries its `edge:{index}` alias; only a face has a
+        // surface signature, so the edge records its endpoints alone.
+        let pick = features::MeshPick {
+            alias: args.edge.entity_id.clone(),
+            signature: None,
+        };
         let mut staged = self
-            .stage_mesh_edit(
+            .stage_mesh_edit_picked(
                 actor,
                 StageMeshEdit {
                     workspace_id: args.workspace_id,
@@ -1542,6 +2490,7 @@ impl Core {
                     instance_id: args.edge.instance_id,
                     operations: vec![operation.clone()],
                 },
+                &[Some(pick)],
             )
             .await?;
         if let crate::mesh_edit::MeshEditOperation::MoveEdge {
@@ -1791,7 +2740,7 @@ impl Core {
         if args.asset.len() > 512 || !args.asset.to_ascii_lowercase().ends_with(".stl") {
             return Err(Error::domain(
                 "INVALID_REQUEST",
-                "transform_mesh only applies to .stl assets; edit CadQuery source for BRep parts",
+                "transform_mesh only applies to .stl assets; edit the native model or source for BRep parts",
             ));
         }
         let _memory = self.pin_workspace(&args.workspace_id).await?;
@@ -1898,257 +2847,6 @@ impl Core {
             actor,
         )
         .await
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Python mesh step
-
-pub(crate) const PYTHON_STEP: &str = "python_step";
-const PYTHON_SCRIPT_LIMIT: usize = 64 * 1024;
-const PYTHON_DESCRIPTION_LIMIT: usize = 200;
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum PythonStepMode {
-    /// Union the feature into the mesh.
-    Add,
-    /// Subtract the feature from the mesh.
-    Cut,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ApplyPythonMeshStep {
-    pub workspace_id: String,
-    /// Current committed revision the draft is based on.
-    pub expected_base_revision: String,
-    /// `add` unions the feature into the open STL, `cut` subtracts it.
-    pub mode: PythonStepMode,
-    /// A short CadQuery script that builds only the feature, as one closed
-    /// solid in the STL's own coordinates (mm), and assigns it to `result` (a
-    /// cq.Workplane or cq.Shape). `cq`, `math` and `mesh_bounds` (the mesh's
-    /// ((minx, miny, minz), (maxx, maxy, maxz))) are predefined; there is no
-    /// need to import anything. Never rebuild the whole part.
-    #[schemars(length(min = 1, max = 65536))]
-    pub script: String,
-    /// What the feature is, for the model history: "M8 thread, 12 mm".
-    #[schemars(length(min = 1, max = 200))]
-    pub description: String,
-}
-
-/// The one-line history reading of a python step, with its volume effect.
-fn python_step_reading(mode: PythonStepMode, description: &str, volume_change_mm3: f64) -> String {
-    let verb = match mode {
-        PythonStepMode::Add => "Added",
-        PythonStepMode::Cut => "Cut",
-    };
-    let volume = if volume_change_mm3.abs() >= 100.0 {
-        format!("{:+.2} cm³", volume_change_mm3 / 1000.0)
-    } else {
-        format!("{volume_change_mm3:+.2} mm³")
-    };
-    format!("{verb} '{description}' ({volume}).")
-}
-
-impl Core {
-    /// Add a CadQuery feature solid to the open standalone STL, or cut it from
-    /// it, as one logged mesh edit step. The script runs in a scratch worker.
-    pub(crate) async fn apply_python_mesh_step(
-        &self,
-        actor: &str,
-        args: ApplyPythonMeshStep,
-    ) -> Result<StagedMeshEdit> {
-        use crate::mates::types::Mesh;
-
-        if args.script.trim().is_empty() || args.script.len() > PYTHON_SCRIPT_LIMIT {
-            return Err(Error::domain(
-                "INVALID_REQUEST",
-                "script must be 1 byte to 64 KiB",
-            ));
-        }
-        let description: String = args
-            .description
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        if description.is_empty() || description.chars().count() > PYTHON_DESCRIPTION_LIMIT {
-            return Err(Error::domain(
-                "INVALID_REQUEST",
-                "description must be 1 to 200 characters",
-            ));
-        }
-        let _memory = self.pin_workspace(&args.workspace_id).await?;
-        let (asset, digest, source_digest, bytes) = {
-            let _publication = self.blob_publication.read().await;
-            let (asset, digest, source_digest) = {
-                let workspaces = self.workspace(&args.workspace_id).await?;
-                self.ensure_actor_active(actor)?;
-                let current = workspaces[&args.workspace_id].stored.current_revision();
-                if current.id != args.expected_base_revision {
-                    return Err(Error::domain(
-                        "REVISION_CONFLICT",
-                        "Expected base is no longer current",
-                    ));
-                }
-                let (entry, digest) = crate::project_entry::stl_model_asset(&current.inputs)
-                    .filter(|_| crate::stl_model::is_mesh(&current.model))
-                    .ok_or_else(|| {
-                        Error::domain(
-                            "UNSUPPORTED_OPERATION",
-                            "Open a standalone STL to edit its mesh",
-                        )
-                    })?;
-                let asset = portable::mesh_edit_key(&entry).ok_or_else(|| {
-                    Error::domain(
-                        "UNSUPPORTED_OPERATION",
-                        "This edit requires a managed project STL",
-                    )
-                })?;
-                let source_digest = current
-                    .inputs
-                    .mesh_edits
-                    .get(&asset)
-                    .map_or_else(|| digest.clone(), |edit| edit.source_digest.clone());
-                (asset, digest, source_digest)
-            };
-            let blobs = self.root.join("blobs");
-            let read_digest = digest.clone();
-            let bytes = blocking(move || {
-                if !portable::valid_hash(&read_digest) {
-                    return Err(Error::domain(
-                        "INVALID_GEOMETRY",
-                        "Invalid STL asset digest",
-                    ));
-                }
-                const MAX_EDIT_INPUT_BYTES: usize = 32 * 1024 * 1024;
-                let bytes =
-                    portable::read_bounded(&blobs.join(&read_digest), MAX_EDIT_INPUT_BYTES)?;
-                if portable::bytes_hash(&bytes) != read_digest {
-                    return Err(Error::domain(
-                        "INVALID_GEOMETRY",
-                        "Managed STL asset digest mismatch",
-                    ));
-                }
-                Ok(bytes)
-            })
-            .await?;
-            (asset, digest, source_digest, bytes)
-        };
-        let input_digest = digest;
-        // The worker reads binary STL only; an untouched original may be ASCII.
-        let bytes = blocking(move || write_stl_binary(&read_triangles(&bytes)?)).await?;
-
-        // The worker runs without the publication lock: a build must not wait
-        // behind a script.
-        let mode = match args.mode {
-            PythonStepMode::Add => "add",
-            PythonStepMode::Cut => "cut",
-        };
-        let (mut report, mut outputs) = self
-            .scratch_call(
-                actor,
-                &args.workspace_id,
-                "python_mesh_step",
-                &[("in.stl", &bytes)],
-                |folder| {
-                    serde_json::json!({
-                        "mesh_path": folder.join("in.stl"), "out_path": folder.join("out.stl"),
-                        "script": args.script, "mode": mode,
-                    })
-                },
-                &["out.stl"],
-            )
-            .await?;
-        let output = outputs.pop().unwrap_or_default();
-        let volume_change = report["volume_change"].as_f64().unwrap_or(0.0);
-        let reading = python_step_reading(args.mode, &description, volume_change);
-        let script = args.script;
-        let (bytes, before_facets, after_facets, min, max, change) = blocking(move || {
-            let input = Mesh::from_binary_stl(&bytes).ok_or_else(|| {
-                Error::domain("INVALID_GEOMETRY", "Could not read the input STL")
-            })?;
-            let before_facets = input.triangles.len();
-            let collapsed_before = f32_collapsed(&input);
-            let triangles = read_triangles(&output)?;
-            let bytes = write_stl_binary(&triangles)?;
-            let encoded = Mesh::from_binary_stl(&bytes).ok_or_else(|| {
-                Error::domain("INVALID_GEOMETRY", "Could not read the edited STL")
-            })?;
-            if encoded.triangles.len() != triangles.len()
-                || f32_collapsed(&encoded) > collapsed_before
-            {
-                return Err(Error::domain(
-                    "MESH_EDIT_FAILED",
-                    "The edited mesh merges verts or facets once written as STL. This is a defect in the edit, not a precision limit of the model: tell the user the edit failed and do not try other operations to work around it.",
-                ));
-            }
-            let mut change = mesh_change(&input, &encoded);
-            change.reading = format!("{reading} {}", change.reading);
-            let (min, max) = encoded.vertices.iter().copied().fold(
-                (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
-                |(min, max), vertex| (min.min(vertex), max.max(vertex)),
-            );
-            Ok((
-                bytes,
-                before_facets,
-                triangles.len(),
-                min.to_array(),
-                max.to_array(),
-                change,
-            ))
-        })
-        .await?;
-        let script_hash = portable::bytes_hash(script.as_bytes());
-        if let Some(object) = report.as_object_mut() {
-            object.remove("mode");
-        }
-        // The script text stays in the step: a project that was never saved has
-        // no `.cadpad/sources` yet, and saving retains it there by its hash.
-        let operations = serde_json::json!([{
-            "kind": PYTHON_STEP, "mode": args.mode, "script_hash": script_hash,
-            "description": description, "script": script, "report": report,
-        }]);
-
-        let _publication = self.blob_publication.read().await;
-        let digest = self.store_asset_blob(bytes).await?;
-        let mut workspaces = self.workspace(&args.workspace_id).await?;
-        self.ensure_actor_active(actor)?;
-        let stored = &mut workspaces.get_mut(&args.workspace_id).unwrap().stored;
-        if stored.current != args.expected_base_revision {
-            return Err(Error::domain(
-                "REVISION_CONFLICT",
-                "Expected base is no longer current",
-            ));
-        }
-        let mut draft = Self::input_draft(
-            stored.current_revision().inputs.clone(),
-            &stored.current,
-            actor,
-        );
-        let mut record = draft
-            .inputs
-            .mesh_edits
-            .remove(&asset)
-            .unwrap_or_else(|| portable::MeshEditRecord::untouched(&source_digest));
-        record.push_step(PYTHON_STEP, operations, &input_digest, &digest);
-        draft.inputs.assets.insert(asset.clone(), digest);
-        draft.inputs.mesh_edits.insert(asset, record);
-        self.validate_asset_budget(&draft.inputs).await?;
-        portable::validate_inputs(&draft.inputs)?;
-        let mut next = stored.clone();
-        next.drafts.insert(draft.id.clone(), draft.clone());
-        self.persist(&next).await?;
-        *stored = next;
-        Ok(StagedMeshEdit {
-            draft_id: draft.id,
-            base_revision: draft.base_revision,
-            before_facets,
-            after_facets,
-            bounds_min_mm: min,
-            bounds_max_mm: max,
-            change,
-        })
     }
 }
 

@@ -495,7 +495,10 @@ pub(crate) fn fit_adjacent_round(
             if (*point - centroid).dot(normal).abs() <= 0.05 {
                 continue;
             }
-            if points.iter().any(|face_point| point.distance(*face_point) <= reach) {
+            if points
+                .iter()
+                .any(|face_point| point.distance(*face_point) <= reach)
+            {
                 samples.push(*point);
             }
         }
@@ -756,10 +759,7 @@ mod tests {
         }
         mesh.extend(face.clone());
         let round = fit_adjacent_round(&mesh, &face).expect("tangent ledge should fit a round");
-        assert!(
-            (round.radius_mm - radius).abs() < 0.08,
-            "{round:?}"
-        );
+        assert!((round.radius_mm - radius).abs() < 0.08, "{round:?}");
         assert!(round.axis_direction[1].abs() > 0.9, "{round:?}");
     }
 

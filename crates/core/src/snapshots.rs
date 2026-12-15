@@ -93,7 +93,12 @@ fn latest_mesh_step(inputs: &Inputs) -> Option<(String, String)> {
         .filter_map(|record| {
             let step = record.steps.last()?;
             let label = mesh_step_label(step)?;
-            let key = format!("{}:{}:{}", record.steps.len(), step.at_ms, step.output_digest);
+            let key = format!(
+                "{}:{}:{}",
+                record.steps.len(),
+                step.at_ms,
+                step.output_digest
+            );
             Some((step.at_ms, label, key))
         })
         .max_by_key(|(at, _, _)| *at)

@@ -19,7 +19,8 @@ async fn export_records_sources_digest_and_retained_texts() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("design");
     std::fs::create_dir(&root).unwrap();
-    let helper = "import cadquery as cq\n\ndef block():\n    return cq.Workplane().box(10, 10, 10)\n";
+    let helper =
+        "import cadquery as cq\n\ndef block():\n    return cq.Workplane().box(10, 10, 10)\n";
     std::fs::write(root.join("helper.py"), helper).unwrap();
     std::fs::write(root.join("unused.py"), "VALUE = 1\n").unwrap();
     std::fs::write(
@@ -92,7 +93,10 @@ async fn export_records_sources_digest_and_retained_texts() {
         sources.keys().map(String::as_str).collect::<Vec<_>>(),
         ["helper.py", "model.py"]
     );
-    assert_eq!(sources["helper.py"], portable::bytes_hash(helper.as_bytes()));
+    assert_eq!(
+        sources["helper.py"],
+        portable::bytes_hash(helper.as_bytes())
+    );
     let stored = root
         .join(".cadpad/sources")
         .join(sources["helper.py"].as_str().unwrap());

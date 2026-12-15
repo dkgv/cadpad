@@ -193,11 +193,8 @@ async fn make_mesh_flush_lowers_a_pad_beside_a_taller_wall_onto_the_deck() {
 
 #[tokio::test]
 async fn make_mesh_flush_on_the_real_crown_end_bay() {
-    let path = "/Users/gustavvalentinyde/Code/stringer/.cadpad/mesh-edits/9011aff06d54a120a4c29218ccf8d98270ca88cb38ab49d37ddadce82482f47a.stl";
-    let Ok(bytes) = std::fs::read(path) else {
-        eprintln!("skipping: {path} missing");
-        return;
-    };
+    let bytes = std::fs::read(mesh_fixture("crown_end_bay.stl"))
+        .expect("read the crown end bay fixture");
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("project");
     std::fs::create_dir_all(&root).unwrap();
@@ -306,15 +303,62 @@ async fn round_mesh_corner_rounds_a_lip_into_the_corner() {
     build_and_check(&opened, &staged).await;
 }
 
-const FOLDED_MESH: &str = "/Users/gustavvalentinyde/Code/stringer/.cadpad/mesh-edits/922f2caa7503455b21aea5a830fa70ab81539eef23f5ec761a9c4e41f1a3ec7b.stl";
+/// A mesh fixture under `fixtures/mesh/`, by file name. A missing fixture fails
+/// the test with the file it needs: no test passes by skipping.
+pub(crate) fn mesh_fixture(name: &str) -> std::path::PathBuf {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/mesh")
+        .join(name);
+    assert!(
+        path.is_file(),
+        "missing mesh fixture {}; copy the STL into fixtures/mesh/ so this test can run",
+        path.display()
+    );
+    path
+}
 
-/// A real STL whose cap carries folded faces, opened as a project; `None` when
-/// the file is not on this machine.
-async fn open_folded_mesh() -> Option<Opened> {
-    let Ok(bytes) = std::fs::read(FOLDED_MESH) else {
-        eprintln!("skipping: {FOLDED_MESH} missing");
-        return None;
+/// Two boxes stacked with shifted footprints: the contact patch is a coplanar
+/// double layer facing opposite ways, so the mesh carries folded faces.
+fn stacked_folded_stl() -> String {
+    let cuboid = |lo: [f64; 3], hi: [f64; 3]| -> Vec<[[f64; 3]; 3]> {
+        let p = |i: usize| {
+            [
+                if i & 1 == 0 { lo[0] } else { hi[0] },
+                if i & 2 == 0 { lo[1] } else { hi[1] },
+                if i & 4 == 0 { lo[2] } else { hi[2] },
+            ]
+        };
+        [
+            [0, 2, 3, 1],
+            [4, 5, 7, 6],
+            [0, 1, 5, 4],
+            [2, 6, 7, 3],
+            [0, 4, 6, 2],
+            [1, 3, 7, 5],
+        ]
+        .iter()
+        .flat_map(|&[a, b, c, d]| [[p(a), p(b), p(c)], [p(a), p(c), p(d)]])
+        .collect()
     };
+    let mut facets = cuboid([0.0, 0.0, 0.0], [2.0, 2.0, 1.0]);
+    facets.extend(cuboid([1.0, 0.0, 1.0], [3.0, 2.0, 2.0]));
+    let mut stl = String::from("solid part\n");
+    for [a, b, c] in facets {
+        stl.push_str("facet normal 0 0 0\nouter loop\n");
+        for [x, y, z] in [a, b, c] {
+            stl.push_str(&format!("vertex {x} {y} {z}\n"));
+        }
+        stl.push_str("endloop\nendfacet\n");
+    }
+    stl.push_str("endsolid part\n");
+    stl
+}
+
+/// A real STL whose cap carries folded faces (`fixtures/mesh/crown_folded.stl`),
+/// opened as a project.
+async fn open_folded_mesh() -> Opened {
+    let bytes = std::fs::read(mesh_fixture("crown_folded.stl"))
+        .expect("read the folded mesh fixture");
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("project");
     std::fs::create_dir_all(&root).unwrap();
@@ -338,12 +382,12 @@ async fn open_folded_mesh() -> Option<Opened> {
         .await
         .unwrap();
     let base = model.resulting_revision.unwrap();
-    Some(Opened {
+    Opened {
         _temp: temp,
         core,
         tab,
         base,
-    })
+    }
 }
 
 pub(crate) async fn folded_faces(opened: &Opened, revision: &str) -> u64 {
@@ -362,9 +406,7 @@ pub(crate) async fn folded_faces(opened: &Opened, revision: &str) -> u64 {
 
 #[tokio::test]
 async fn repair_mesh_folds_removes_the_folded_cap_of_a_real_mesh() {
-    let Some(opened) = open_folded_mesh().await else {
-        return;
-    };
+    let opened = open_folded_mesh().await;
     let cap = json!({"revision": opened.base, "instance_id": "model", "entity_id": "face:171"});
     let inspected = opened
         .core
@@ -395,6 +437,64 @@ async fn repair_mesh_folds_removes_the_folded_cap_of_a_real_mesh() {
     assert_eq!(staged["operation"]["kind"], "repair_folds");
     let revision = build_and_check(&opened, &staged).await;
     assert_eq!(folded_faces(&opened, &revision).await, 0);
+}
+
+#[tokio::test]
+async fn a_fold_repair_is_previewable_undoable_and_keeps_the_unrepaired_source() {
+    let stl = stacked_folded_stl();
+    let opened = open(stl.clone()).await;
+    let root = opened._temp.path().join("project");
+    let source = root.join("part.stl");
+    let original = std::fs::read(&source).unwrap();
+    assert_eq!(original, stl.as_bytes(), "opening the STL leaves its bytes untouched");
+    let source_digest = portable::bytes_hash(&original);
+    assert!(folded_faces(&opened, &opened.base).await > 0);
+
+    // Previewing the explicit fold repair reads the source bytes and writes
+    // nothing: the unrepaired source stays as imported.
+    let preview = cadpad_core::mesh_ops::preview_fold_repair(&original).unwrap();
+    assert_eq!(preview.source_digest, source_digest);
+    assert!(preview.folded_pairs > 0, "{preview:?}");
+    // The repair removes every folded pair; the net outline can be laid out
+    // with more triangles than the folded layers it replaces.
+    assert_eq!(preview.removed, preview.folded_pairs, "{preview:?}");
+    assert!(preview.triangles_after > 0, "{preview:?}");
+    assert_eq!(std::fs::read(&source).unwrap(), original, "preview wrote nothing");
+
+    // The repair is a recorded step over the unrepaired source.
+    let staged = opened
+        .core
+        .dispatch(
+            &actor(),
+            "repair_mesh_folds",
+            json!({"workspace_id": opened.tab, "expected_base_revision": opened.base}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(staged["operation"]["kind"], "repair_folds");
+    let revision = build_and_check(&opened, &staged).await;
+    assert_eq!(folded_faces(&opened, &revision).await, 0);
+    assert_eq!(
+        std::fs::read(&source).unwrap(),
+        original,
+        "the repair step preserves the unrepaired source"
+    );
+
+    // Undo restores the folded mesh and still leaves the source file alone.
+    opened
+        .core
+        .save_project_folder(&opened.tab, &revision, None)
+        .await
+        .unwrap();
+    let undo = opened.core.undo(&opened.tab, &revision, "user").await.unwrap();
+    let undo = done(&opened.core, &opened.tab, undo).await;
+    assert_eq!(undo.state, JobState::Succeeded, "{:?}", undo.diagnostics);
+    let restored = undo.resulting_revision.unwrap();
+    assert!(
+        folded_faces(&opened, &restored).await > 0,
+        "undo brings the folded mesh back"
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), original);
 }
 
 #[tokio::test]
@@ -548,7 +648,10 @@ async fn move_mesh_edge_offsets_the_top_edge_of_a_box() {
     assert_eq!(staged["operation"]["kind"], "move_edge");
     assert!((staged["bounds_max_mm"][2].as_f64().unwrap() - 8.5).abs() < 1e-4);
     let reading = staged["change"]["reading"].as_str().unwrap();
-    assert!(reading.contains("Moved the edge 0.500 mm along (0, 0, 1)"), "{reading}");
+    assert!(
+        reading.contains("Moved the edge 0.500 mm along (0, 0, 1)"),
+        "{reading}"
+    );
     build_and_check(&opened, &staged).await;
 
     // Both a target and an offset, or neither, is a malformed request.
@@ -561,9 +664,12 @@ async fn move_mesh_edge_refuses_a_move_that_flips_the_face_beside_it() {
     let profile = [[0.0, 0.0], [20.0, 0.0], [20.0, 8.0], [0.0, 8.0]];
     let opened = open(extruded_stl(&profile, 0.0, 10.0)).await;
     let edge = find_edge(&opened, |a, b| near(a, 20.0, 8.0) && near(b, 20.0, 8.0)).await;
-    let error = move_edge(&opened, json!({"edge": edge, "offset_mm": [-30.0, 0.0, 0.0]}))
-        .await
-        .unwrap_err();
+    let error = move_edge(
+        &opened,
+        json!({"edge": edge, "offset_mm": [-30.0, 0.0, 0.0]}),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code(), "UNSUPPORTED_EDIT");
     let message = format!("{error:?}");
     assert!(message.contains("would flip"), "{message}");
@@ -595,10 +701,20 @@ pub(crate) fn rotated(stl: &str) -> String {
         .map(|line| match line.strip_prefix("vertex ") {
             Some(rest) => {
                 let c: Vec<f64> = rest.split(' ').map(|v| v.parse().unwrap()).collect();
-                let p = turn * glam::DVec3::new(c[0], c[1], c[2]) + glam::DVec3::new(5.0, -3.0, 11.0);
+                let p =
+                    turn * glam::DVec3::new(c[0], c[1], c[2]) + glam::DVec3::new(5.0, -3.0, 11.0);
                 format!("vertex {} {} {}", p.x, p.y, p.z)
             }
-            None => line.to_owned(),
+            None => match line.strip_prefix("facet normal ") {
+                // Rewrite the stored normal with the same rotation; a mesh
+                // transform that only moves vertices leaves stale normals.
+                Some(rest) => {
+                    let c: Vec<f64> = rest.split(' ').map(|v| v.parse().unwrap()).collect();
+                    let n = turn * glam::DVec3::new(c[0], c[1], c[2]);
+                    format!("facet normal {} {} {}", n.x, n.y, n.z)
+                }
+                None => line.to_owned(),
+            },
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -607,7 +723,8 @@ pub(crate) fn rotated(stl: &str) -> String {
 pub(crate) fn unrotated(point: [f64; 3]) -> [f64; 3] {
     let axis = glam::DVec3::new(1.0, 2.0, 3.0).normalize();
     let turn = glam::DQuat::from_axis_angle(axis, 37f64.to_radians());
-    (turn.inverse() * (glam::DVec3::from_array(point) - glam::DVec3::new(5.0, -3.0, 11.0))).to_array()
+    (turn.inverse() * (glam::DVec3::from_array(point) - glam::DVec3::new(5.0, -3.0, 11.0)))
+        .to_array()
 }
 
 /// A slanted strip ends in a 0.3 mm ledge 0.23 mm under the top edge of the
@@ -667,7 +784,14 @@ async fn edge_again(opened: &Opened) -> Value {
 
 #[tokio::test]
 async fn move_mesh_edge_to_a_face_plane_and_a_point_follow_the_smallest_move() {
-    let profile = [[0.0, 0.0], [20.0, 0.0], [20.0, 7.5], [10.0, 7.5], [10.0, 8.0], [0.0, 8.0]];
+    let profile = [
+        [0.0, 0.0],
+        [20.0, 0.0],
+        [20.0, 7.5],
+        [10.0, 7.5],
+        [10.0, 8.0],
+        [0.0, 8.0],
+    ];
     let opened = open(extruded_stl(&profile, 0.0, 10.0)).await;
     let edge = find_edge(&opened, |a, b| near(a, 20.0, 7.5) && near(b, 20.0, 7.5)).await;
     let top = find_face(&opened, |n, c| n[2] > 0.99 && (c[2] - 8.0).abs() < 1e-3).await;
@@ -683,9 +807,12 @@ async fn move_mesh_edge_to_a_face_plane_and_a_point_follow_the_smallest_move() {
     );
     build_and_check(&opened, &staged).await;
     let opened = open(extruded_stl(&profile, 0.0, 10.0)).await;
-    let staged = move_edge(&opened, json!({"edge": edge_again(&opened).await, "to_point": [20.0, 5.0, 7.75]}))
-        .await
-        .unwrap();
+    let staged = move_edge(
+        &opened,
+        json!({"edge": edge_again(&opened).await, "to_point": [20.0, 5.0, 7.75]}),
+    )
+    .await
+    .unwrap();
     assert!((staged["bounds_max_mm"][2].as_f64().unwrap() - 8.0).abs() < 1e-4);
     assert!(
         staged["change"]["reading"]
@@ -698,9 +825,7 @@ async fn move_mesh_edge_to_a_face_plane_and_a_point_follow_the_smallest_move() {
 /// The strip face of the real part, snapped onto the wall top beside it.
 #[tokio::test]
 async fn move_mesh_edge_snaps_the_real_strip_top_onto_the_wall_top() {
-    let Some(opened) = open_folded_mesh().await else {
-        return;
-    };
+    let opened = open_folded_mesh().await;
     // The strip's visible upper edge is where its tiny top faces (face:10,
     // face:17) meet the wall (face:71), 0.23 mm under the wall's top edge.
     let edges = all_edges(&opened, &opened.base).await;
@@ -722,22 +847,35 @@ async fn move_mesh_edge_snaps_the_real_strip_top_onto_the_wall_top() {
     let staged = move_edge(&opened, json!({"edge": strip_top, "to_edge": wall_top}))
         .await
         .unwrap();
-    eprintln!("move_mesh_edge took {:?}: {}", started.elapsed(), staged["change"]["reading"]);
-    let top = staged["change"]["changed_bounds_max_mm"][2].as_f64().unwrap();
+    eprintln!(
+        "move_mesh_edge took {:?}: {}",
+        started.elapsed(),
+        staged["change"]["reading"]
+    );
+    let top = staged["change"]["changed_bounds_max_mm"][2]
+        .as_f64()
+        .unwrap();
     assert!((top - 48.5).abs() < 1e-3, "{staged}");
     let revision = build_and_check(&opened, &staged).await;
     assert_eq!(folded_faces(&opened, &revision).await, 0);
     for (_, [a, b], _) in all_edges(&opened, &revision).await {
         for p in [a, b] {
             assert!(
-                !((p[2] - 48.2718).abs() < 1e-3 && (p[0] - 7.0).abs() < 1e-3 && p[1] > 10.5 && p[1] < 12.3),
+                !((p[2] - 48.2718).abs() < 1e-3
+                    && (p[0] - 7.0).abs() < 1e-3
+                    && p[1] > 10.5
+                    && p[1] < 12.3),
                 "strip top left at {p:?}"
             );
         }
     }
 }
 
-async fn flush(opened: &Opened, face: &Value, reference: &Value) -> Result<Value, cadpad_core::Error> {
+async fn flush(
+    opened: &Opened,
+    face: &Value,
+    reference: &Value,
+) -> Result<Value, cadpad_core::Error> {
     opened
         .core
         .dispatch(
@@ -805,7 +943,10 @@ async fn raise_strip_to_the_wall_top(
     let staged = flush(&opened, &strip, &wall).await.unwrap();
     assert_eq!(staged["operation"]["kind"], "level_end");
     let reading = staged["change"]["reading"].as_str().unwrap();
-    assert!(reading.starts_with("Raised the end of the picked face by 0.230 mm"), "{reading}");
+    assert!(
+        reading.starts_with("Raised the end of the picked face by 0.230 mm"),
+        "{reading}"
+    );
     assert!(reading.contains(end), "{reading}");
     let deviation = staged["change"]["max_deviation_mm"].as_f64().unwrap();
     assert!(deviation > 0.1 && deviation < 0.231, "{staged}");
@@ -814,7 +955,10 @@ async fn raise_strip_to_the_wall_top(
     for (_, [a, b], _) in all_edges(&opened, &revision).await {
         for p in [a, b] {
             let p = point(p);
-            assert!(!((p[2] - 8.27).abs() < 1e-3 && (p[0] - 7.0).abs() < 1e-3), "strip end left at {p:?}");
+            assert!(
+                !((p[2] - 8.27).abs() < 1e-3 && (p[0] - 7.0).abs() < 1e-3),
+                "strip end left at {p:?}"
+            );
         }
     }
 }
@@ -885,19 +1029,26 @@ const STRIP_WITH_LEDGE: [[f64; 2]; 8] = [
 ];
 
 #[tokio::test]
-async fn make_mesh_flush_asks_which_level_when_the_wall_is_ambiguous_and_raises_the_ledge_to_the_top() {
+async fn make_mesh_flush_asks_which_level_when_the_wall_is_ambiguous_and_raises_the_ledge_to_the_top()
+ {
     let opened = open(extruded_stl(&STRIP_WITH_LEDGE, 0.0, 10.0)).await;
     let (strip, wall, top) = strip_wall_top(&opened, identity, identity).await;
     let error = flush(&opened, &strip, &wall).await.unwrap_err();
     assert_eq!(error.code(), "INVALID_REQUEST");
     let message = format!("{error:?}");
-    assert!(message.contains("0.300 mm") && message.contains("0.230 mm"), "{message}");
+    assert!(
+        message.contains("0.300 mm") && message.contains("0.230 mm"),
+        "{message}"
+    );
     let top_id = top["entity_id"].as_str().unwrap();
     assert!(message.contains(top_id), "{message}");
 
     let staged = flush(&opened, &strip, &top).await.unwrap();
     let reading = staged["change"]["reading"].as_str().unwrap();
-    assert!(reading.starts_with("Raised the end of the picked face by 0.230 mm"), "{reading}");
+    assert!(
+        reading.starts_with("Raised the end of the picked face by 0.230 mm"),
+        "{reading}"
+    );
     let revision = build_and_check(&opened, &staged).await;
     assert_eq!(folded_faces(&opened, &revision).await, 0);
     for (_, [a, b], _) in all_edges(&opened, &revision).await {
@@ -926,7 +1077,10 @@ async fn make_mesh_flush_levels_a_strip_end_with_a_wall_top_edge() {
         .await
         .unwrap();
     let reading = staged["change"]["reading"].as_str().unwrap();
-    assert!(reading.starts_with("Raised the end of the picked face by 0.230 mm"), "{reading}");
+    assert!(
+        reading.starts_with("Raised the end of the picked face by 0.230 mm"),
+        "{reading}"
+    );
     build_and_check(&opened, &staged).await;
 }
 
@@ -948,7 +1102,10 @@ async fn make_mesh_flush_lowers_a_tilted_strip_end_that_sticks_out() {
     let top = find_face(&opened, |n, c| n[2] > 0.99 && (c[2] - 8.0).abs() < 1e-3).await;
     let staged = flush(&opened, &strip, &top).await.unwrap();
     let reading = staged["change"]["reading"].as_str().unwrap();
-    assert!(reading.starts_with("Lowered the end of the picked face by 0.270 mm"), "{reading}");
+    assert!(
+        reading.starts_with("Lowered the end of the picked face by 0.270 mm"),
+        "{reading}"
+    );
     let revision = build_and_check(&opened, &staged).await;
     assert_eq!(folded_faces(&opened, &revision).await, 0);
 }
@@ -961,7 +1118,10 @@ async fn flush_strip_to_edge(
     scale: f64,
     edge_at: [f64; 2],
 ) -> (Opened, Result<Value, cadpad_core::Error>) {
-    let scaled: Vec<[f64; 2]> = profile.iter().map(|p| [p[0] * scale, p[1] * scale]).collect();
+    let scaled: Vec<[f64; 2]> = profile
+        .iter()
+        .map(|p| [p[0] * scale, p[1] * scale])
+        .collect();
     let opened = open(extruded_stl(&scaled, 0.0, 10.0 * scale)).await;
     // The tilted strip: neither flat nor upright.
     let strip = find_face(&opened, |n, _| n[0] > 0.05 && n[2] > 0.5 && n[2] < 0.995).await;
@@ -995,7 +1155,10 @@ async fn make_mesh_flush_raises_a_strip_end_by_any_distance_at_any_scale() {
         let (opened, staged) = flush_strip_to_edge(&profile, scale, [7.0, 23.27]).await;
         let staged = staged.unwrap_or_else(|error| panic!("scale {scale}: {error:?}"));
         let reading = staged["change"]["reading"].as_str().unwrap();
-        let expected = format!("Raised the end of the picked face by {:.3} mm", 15.0 * scale);
+        let expected = format!(
+            "Raised the end of the picked face by {:.3} mm",
+            15.0 * scale
+        );
         assert!(reading.starts_with(&expected), "scale {scale}: {reading}");
         let revision = build_and_check(&opened, &staged).await;
         assert_eq!(folded_faces(&opened, &revision).await, 0, "scale {scale}");
@@ -1019,7 +1182,10 @@ async fn make_mesh_flush_lowers_a_strip_end_by_any_distance_at_any_scale() {
         let (opened, staged) = flush_strip_to_edge(&profile, scale, [7.0, 26.0]).await;
         let staged = staged.unwrap_or_else(|error| panic!("scale {scale}: {error:?}"));
         let reading = staged["change"]["reading"].as_str().unwrap();
-        let expected = format!("Lowered the end of the picked face by {:.3} mm", 15.0 * scale);
+        let expected = format!(
+            "Lowered the end of the picked face by {:.3} mm",
+            15.0 * scale
+        );
         assert!(reading.starts_with(&expected), "scale {scale}: {reading}");
         let revision = build_and_check(&opened, &staged).await;
         assert_eq!(folded_faces(&opened, &revision).await, 0, "scale {scale}");
@@ -1047,7 +1213,10 @@ async fn make_mesh_flush_lowers_a_pad_22_mm_to_a_pocket_floor_below_the_deck() {
     let floor = find_face(&opened, |n, c| n[2] > 0.99 && (c[2] + 6.0).abs() < 1e-3).await;
     let staged = flush(&opened, &pad, &floor).await.unwrap();
     let reading = staged["change"]["reading"].as_str().unwrap();
-    assert!(reading.starts_with("Lowered the picked face by 22.000 mm"), "{reading}");
+    assert!(
+        reading.starts_with("Lowered the picked face by 22.000 mm"),
+        "{reading}"
+    );
     let revision = build_and_check(&opened, &staged).await;
     assert_eq!(folded_faces(&opened, &revision).await, 0);
 }
@@ -1074,7 +1243,9 @@ async fn make_mesh_flush_refuses_a_drop_past_the_base_for_what_it_would_do() {
     let message = format!("{error:?}");
     assert!(message.contains("22.000 mm"), "{message}");
     assert!(
-        message.contains("fold") || message.contains("through the surface") || message.contains("flip"),
+        message.contains("fold")
+            || message.contains("through the surface")
+            || message.contains("flip"),
         "{message}"
     );
     assert!(!message.contains("limit"), "{message}");
@@ -1103,16 +1274,25 @@ async fn mesh_readings_state_the_extent_along_z() {
 /// The real strip, picked as the user did: raised to the wall's top.
 #[tokio::test]
 async fn make_mesh_flush_raises_the_real_strip_to_the_wall_top() {
-    let Some(opened) = open_folded_mesh().await else {
-        return;
-    };
+    let opened = open_folded_mesh().await;
     let pick = |id: &str| json!({"revision": opened.base, "instance_id": "model", "entity_id": id});
     let started = std::time::Instant::now();
-    let staged = flush(&opened, &pick("face:9"), &pick("face:71")).await.unwrap();
-    eprintln!("make_mesh_flush took {:?}: {}", started.elapsed(), staged["change"]["reading"]);
+    let staged = flush(&opened, &pick("face:9"), &pick("face:71"))
+        .await
+        .unwrap();
+    eprintln!(
+        "make_mesh_flush took {:?}: {}",
+        started.elapsed(),
+        staged["change"]["reading"]
+    );
     let reading = staged["change"]["reading"].as_str().unwrap();
-    assert!(reading.starts_with("Raised the end of the picked face by 0.228 mm"), "{reading}");
-    let top = staged["change"]["changed_bounds_max_mm"][2].as_f64().unwrap();
+    assert!(
+        reading.starts_with("Raised the end of the picked face by 0.228 mm"),
+        "{reading}"
+    );
+    let top = staged["change"]["changed_bounds_max_mm"][2]
+        .as_f64()
+        .unwrap();
     assert!((top - 48.5).abs() < 1e-3, "{staged}");
     let revision = build_and_check(&opened, &staged).await;
     assert_eq!(folded_faces(&opened, &revision).await, 0);

@@ -267,7 +267,11 @@ impl Candidate {
                 tuple(self.direction)
             )
         };
-        format!("{} ({}; {state})", self.what, where_is(self.direction, self.level))
+        format!(
+            "{} ({}; {state})",
+            self.what,
+            where_is(self.direction, self.level)
+        )
     }
 }
 
@@ -302,8 +306,8 @@ pub(crate) fn level_end(
     };
     let face = ctx.flat_patch(seed);
     let face_verts = ctx.vertices_of(&face);
-    let face_center = face_verts.iter().map(|&id| ctx.point(id)).sum::<DVec3>()
-        / face_verts.len() as f64;
+    let face_center =
+        face_verts.iter().map(|&id| ctx.point(id)).sum::<DVec3>() / face_verts.len() as f64;
     let face_area: f64 = face.iter().map(|&t| mesh.area(t)).sum();
 
     let mut exclude: HashSet<usize> = HashSet::new();
@@ -334,9 +338,8 @@ pub(crate) fn level_end(
             }
             exclude = reference.clone();
             let tilt = face_normal.dot(normal).abs().min(1.0).acos().to_degrees();
-            context = format!(
-                "the picked face is tilted {tilt:.1} degrees from the reference face"
-            );
+            context =
+                format!("the picked face is tilted {tilt:.1} degrees from the reference face");
             // The reference's own plane, taken from the picked face's side.
             let side = normal.dot(point - face_center);
             let direction = if side >= 0.0 { normal } else { -normal };
@@ -358,7 +361,12 @@ pub(crate) fn level_end(
                 let ids = mesh.triangles[triangle];
                 for (a, b) in [(0, 1), (1, 2), (2, 0)] {
                     let key = (ids[a].min(ids[b]), ids[a].max(ids[b]));
-                    if ctx.edges[&key].iter().filter(|t| reference.contains(t)).count() != 1 {
+                    if ctx.edges[&key]
+                        .iter()
+                        .filter(|t| reference.contains(t))
+                        .count()
+                        != 1
+                    {
                         continue;
                     }
                     let (p, q) = (ctx.point(ids[a]), ctx.point(ids[b]));
@@ -370,7 +378,10 @@ pub(crate) fn level_end(
                     }
                     let length = p.distance(q);
                     perimeter += length;
-                    match runs.iter_mut().find(|(seen, _)| seen.dot(outward) >= 0.9999) {
+                    match runs
+                        .iter_mut()
+                        .find(|(seen, _)| seen.dot(outward) >= 0.9999)
+                    {
                         Some((_, total)) => *total += length,
                         None => runs.push((outward, length)),
                     }
@@ -561,7 +572,13 @@ pub(crate) fn level_end(
                 .iter()
                 .find(|other| first.dot(**other).abs() < 0.9999)
                 .and_then(|second| unit(first.cross(*second)))
-                .map(|line| if line.dot(direction) < 0.0 { -line } else { line })
+                .map(|line| {
+                    if line.dot(direction) < 0.0 {
+                        -line
+                    } else {
+                        line
+                    }
+                })
                 .filter(|line| planes.iter().all(|plane| line.dot(*plane).abs() <= 1e-3))
                 .or_else(|| {
                     // Every plane parallel: one plane's slide serves.
@@ -598,7 +615,10 @@ pub(crate) fn level_end(
     let edited = commit_moves_collapsing(
         mesh,
         moved,
-        &format!("{gerund} the end of the picked face {} mm", round3(distance)),
+        &format!(
+            "{gerund} the end of the picked face {} mm",
+            round3(distance)
+        ),
     )?;
     let reading = format!(
         "{verb} the end of the picked face by {distance:.3} mm along {} to level with {what} at {}.",
