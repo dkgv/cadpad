@@ -6,14 +6,26 @@ import {connectNativeStream} from './native-stream';
 import {modelThumbnail} from './model-thumbnail';
 import {fuzzyScoreBest,normalizeFuzzy} from './fuzzy-match';
 import {indexedModels,loadSourceIndex,modelCaption,useSourceCatalogEpoch,type IndexedModel} from './source-catalog';
+import {
+  buildNativeCatalog,isManagedNativePath,nativeCatalogFromIndex,nativeQuickOpenRows,rankNativeQuickOpen,
+  type NativeCatalogMock,type NativeQuickOpenRow,
+} from './native-catalog';
 
 const recentKey=(workspace:string)=>`cadpad.recent-models.v1:${workspace}`;
 const modelKey=(entry:string,builder:string)=>JSON.stringify([entry,builder]);
 
+/** A recent entry never points into the hidden generator store. */
+function recentEntry(key:string){
+  try{
+    const [entry]=JSON.parse(key) as [unknown,unknown];
+    return typeof entry==='string'&&!isManagedNativePath(entry);
+  }catch{return false;}
+}
+
 function recentModels(workspace:string):string[]{
   try{
     const stored:unknown=JSON.parse(window.localStorage.getItem(recentKey(workspace))??'[]');
-    return Array.isArray(stored)?stored.filter((key):key is string=>typeof key==='string'):[];
+    return Array.isArray(stored)?stored.filter((key):key is string=>typeof key==='string').filter(recentEntry):[];
   }catch{return [];}
 }
 
@@ -28,12 +40,13 @@ export function QuickModelSelector({open,workspace,revision,historyWorkspace=wor
 }){
   const [query,setQuery]=useState(''),[highlight,setHighlight]=useState(0),[loading,setLoading]=useState(false),[error,setError]=useState('');
   const [models,setModels]=useState<IndexedModel[]>([]);
+  const [nativeCatalog,setNativeCatalog]=useState<NativeCatalogMock|null>(null);
   const popup=useRef<HTMLDivElement>(null),input=useRef<HTMLInputElement>(null);
   const close=useRef(onClose);close.current=onClose;
   const choose=useRef(onChoose);choose.current=onChoose;
   const id=useId();
   const catalogEpoch=useSourceCatalogEpoch();
-  const hasPython=open&&models.some(({file})=>file.path.endsWith('.py'));
+  const hasPython=open&&!nativeCatalog&&models.some(({file})=>file.path.endsWith('.py'));
   useEffect(()=>{
     if(!hasPython)return;
     return connectNativeStream('prepare_thumbnail_runtime',new Channel(),()=>{});
@@ -55,10 +68,19 @@ export function QuickModelSelector({open,workspace,revision,historyWorkspace=wor
     }
     return ranked.sort((a,b)=>a.score-b.score).map(({model})=>model);
   },[models,search,recentRanks]);
+  const nativeRows=useMemo<NativeQuickOpenRow[]>(()=>{
+    if(!nativeCatalog)return [];
+    return rankNativeQuickOpen(nativeQuickOpenRows(buildNativeCatalog(nativeCatalog)),query).slice(0,60);
+  },[nativeCatalog,query]);
   useEffect(()=>{
     if(!open)return;
-    let active=true;setQuery('');setHighlight(0);setLoading(true);setError('');setModels([]);
-    loadSourceIndex(undefined,workspace,revision).then(result=>{if(active)setModels(indexedModels(result.files));})
+    let active=true;setQuery('');setHighlight(0);setLoading(true);setError('');setModels([]);setNativeCatalog(null);
+    loadSourceIndex(undefined,workspace,revision).then(result=>{
+      if(!active)return;
+      const catalog=nativeCatalogFromIndex({project:{id:workspace,name:workspace},files:result.files,directories:result.directories});
+      setNativeCatalog(catalog);
+      setModels(catalog?[]:indexedModels(result.files));
+    })
       .catch(value=>{if(active)setError(errorText(value));}).finally(()=>{if(active)setLoading(false);});
     return()=>{active=false;};
   },[open,workspace,revision,catalogEpoch]);
@@ -75,20 +97,40 @@ export function QuickModelSelector({open,workspace,revision,historyWorkspace=wor
     if(!open)return;
     const option=popup.current?.querySelector(`[data-result-index="${highlight}"]`) as HTMLElement|null;
     option?.scrollIntoView?.({block:'nearest'});
-  },[highlight,open,query,matches.length]);
+  },[highlight,open,query,matches.length,nativeRows.length]);
   function select(path:string,builder:string){if(busy)return;choose.current(path,builder);close.current();}
+  const opensNative=(row:NativeQuickOpenRow)=>row.kind==='model'||row.kind==='output'||row.kind==='modelFile';
+  const chooseNative=(row:NativeQuickOpenRow|undefined)=>{
+    if(!row||busy||!opensNative(row))return;
+    choose.current(row.file,'$native');
+    close.current();
+  };
+  const optionCount=nativeCatalog?nativeRows.length:matches.length;
   if(!open)return null;
   return createPortal(<div className="quick-model-backdrop" role="presentation">
     <div ref={popup} id={id} role="dialog" aria-label="Quick model selector" className="quick-model-popover" onKeyDown={event=>{
       if(event.key==='ArrowDown'||event.key==='ArrowUp'){
-        event.preventDefault();setHighlight(current=>matches.length?(current+(event.key==='ArrowDown'?1:-1)+matches.length)%matches.length:0);input.current?.focus();
-      }else if(event.key==='Enter'&&event.target===input.current){event.preventDefault();const match=matches[highlight];if(match)select(match.file.path,match.builder.id);}
+        event.preventDefault();setHighlight(current=>optionCount?(current+(event.key==='ArrowDown'?1:-1)+optionCount)%optionCount:0);input.current?.focus();
+      }else if(event.key==='Enter'&&event.target===input.current){
+        event.preventDefault();
+        if(nativeCatalog)chooseNative(nativeRows[highlight]);
+        else{const match=matches[highlight];if(match)select(match.file.path,match.builder.id);}
+      }
     }}>
-      <div className="quick-model-search"><Icon name="search" size={18}/><input ref={input} type="search" autoCorrect="off" autoComplete="off" autoCapitalize="off" spellCheck={false} aria-label="Search models" placeholder="Go to model…" value={query} onChange={event=>setQuery(event.target.value)} role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls={`${id}-results`} aria-activedescendant={matches[highlight]?`${id}-option-${highlight}`:undefined}/></div>
-      <div className="quick-model-results" role="listbox" id={`${id}-results`} aria-label="Project models" aria-busy={loading||!!busy}>
+      <div className="quick-model-search"><Icon name="search" size={18}/><input ref={input} type="search" autoCorrect="off" autoComplete="off" autoCapitalize="off" spellCheck={false} aria-label={nativeCatalog?'Search native project':'Search models'} placeholder={nativeCatalog?'Go to model, output or folder…':'Go to model…'} value={query} onChange={event=>setQuery(event.target.value)} role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls={`${id}-results`} aria-activedescendant={optionCount?`${id}-option-${highlight}`:undefined}/></div>
+      <div className="quick-model-results" role="listbox" id={`${id}-results`} aria-label={nativeCatalog?'Native project entries':'Project models'} aria-busy={loading||!!busy}>
         {loading&&<p className="quick-model-empty" role="status">Indexing project models…</p>}
         {error&&<p className="quick-model-empty" role="alert">{error}</p>}
-        {!loading&&!error&&matches.map(({file,builder},index)=>{
+        {!loading&&!error&&nativeCatalog&&nativeRows.map((row,index)=>{
+          const current=activeEntry===row.file&&(activeBuilder===row.entry||(row.entry==='$native'&&activeBuilder==='$native'));
+          const kindLabel=row.kind==='folder'?'folder':row.kind==='modelFile'?'model file':row.kind;
+          return <button key={row.id} id={`${id}-option-${index}`} data-result-index={index} type="button" role="option" aria-selected={current} disabled={busy||!opensNative(row)} className={`quick-model-row ${index===highlight?'highlighted':''}`} title={`${row.detail} · ${kindLabel}`} onPointerMove={()=>setHighlight(index)} onClick={()=>chooseNative(row)}>
+            <span className="quick-model-copy"><strong>{row.label}</strong><small>{row.detail}</small></span>
+            <span className="quick-model-kind">{kindLabel}</span>
+            {current&&<span className="quick-model-current">Open</span>}
+          </button>;
+        })}
+        {!loading&&!error&&!nativeCatalog&&matches.map(({file,builder},index)=>{
           const current=activeEntry===file.path&&activeBuilder===builder.id;
           return <button key={`${file.path}:${builder.id}`} id={`${id}-option-${index}`} data-result-index={index} type="button" role="option" aria-selected={current} disabled={busy} className={`quick-model-row ${index===highlight?'highlighted':''}`} title={`${file.path}:${builder.line} · ${builder.label}`} onPointerMove={()=>setHighlight(index)} onClick={()=>select(file.path,builder.id)}>
             {modelThumbnail(file.path,builder.id,workspace)}
@@ -96,7 +138,7 @@ export function QuickModelSelector({open,workspace,revision,historyWorkspace=wor
             {current&&<span className="quick-model-current">Open</span>}
           </button>;
         })}
-        {!loading&&!error&&!matches.length&&<p className="quick-model-empty" role="status">{search?'No matching models':'No models found in this project'}</p>}
+        {!loading&&!error&&optionCount===0&&<p className="quick-model-empty" role="status">{search?(nativeCatalog?'No matching models.':'No matching models'):(nativeCatalog?'No models in this project.':'No models found in this project')}</p>}
       </div>
     </div>
   </div>,document.body);

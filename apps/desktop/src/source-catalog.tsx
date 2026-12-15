@@ -7,9 +7,11 @@ import {SourcePreview} from './source-preview';
 import {watchProjectFiles} from './project-files';
 import {fuzzyMatch} from './fuzzy-match';
 import {writeMentionDrag} from './mention-drag';
+import {isManagedNativePath} from './native-catalog';
 
 export type Builder={id:string;label:string;available:boolean;reason:string;line:number;kind?:'geometry_candidate'|'part'|'assembly'|'function'|'model_file'};
-export type SourceFile={path:string;description:string;builders:Builder[];diagnostic:string|null;recommended?:string|null;source?:string};
+export type SourceFile={path:string;description:string;builders:Builder[];diagnostic:string|null;recommended?:string|null;source?:string;legacy?:boolean;exported_from?:{source:string;builder:string};stale?:boolean};
+const isLegacyPython=(file:SourceFile)=>file.legacy===true||(file.path.toLocaleLowerCase().endsWith('.py')&&indexedModels([file]).length===0);
 export type IndexedModel={file:SourceFile;builder:Builder};
 type SourceIndex={files:SourceFile[];directories?:string[];fingerprint?:string};
 type BranchOverrides=Record<string,{context:string;open:boolean}>;
@@ -69,7 +71,7 @@ export function refreshSourceIndex(requestId?:string,workspace?:string,revision?
   refreshing.set(key,state);return state.promise;
 }
 export function modelCaption(builder:Builder){
-  if(builder.kind==='model_file')return builder.label;
+  if(builder.kind==='model_file'||builder.id==='$native')return builder.label;
   return builder.id.split(':')[0].replace(/_/g,' ').replace(/^./,letter=>letter.toUpperCase());
 }
 export function indexedModels(files:SourceFile[]):IndexedModel[]{
@@ -78,7 +80,7 @@ export function indexedModels(files:SourceFile[]):IndexedModel[]{
     .filter(builder=>!file.builders.some(other=>other.id.startsWith(builder.id+':')&&other.available))
     .map(builder=>({file,builder})));
 }
-const title=(name:string)=>name.replace(/\.py$/,'').replace(/_/g,' ').replace(/^./,letter=>letter.toUpperCase());
+const title=(name:string)=>name.replace(/\.(py|cadpad)$/,'').replace(/_/g,' ').replace(/^./,letter=>letter.toUpperCase());
 const byName=new Intl.Collator(undefined,{sensitivity:'base'}).compare;
 const baseName=(path:string)=>path.split('/').pop()||path;
 /** True when some ancestor path already satisfies `query`, so this node matched only by inheritance. */
@@ -123,6 +125,8 @@ export function readGitStatus(value:unknown):{repo:boolean;entries:GitEntry[]}|n
     const directory=entry.directory===true||entry.path.endsWith('/');
     const path=entry.path.replaceAll('\\','/').replace(/^\.\//,'').replace(/\/+$/,'');
     if(!path||path.split('/').some(part=>!part||part==='.'||part==='..'))continue;
+    // Managed generator files are hidden inputs: a change to one is reported against the model that owns it.
+    if(isManagedNativePath(path))continue;
     entries.push({path,change:entry.change,directory});
   }
   return {repo:record.repo,entries};
@@ -151,9 +155,9 @@ export function folderGit(path:string,git:ReturnType<typeof indexGit>){return gi
 /** Drag payload for an Explorer folder dropped on the Assistant. */
 export const FOLDER_DRAG_TYPE='application/x-cadpad-folder';
 // The desktop shell uses the OS menu, like the editor tabs. Tests and the browser build use the in-page menu.
-const nativeMenus=typeof window!=='undefined'&&'__TAURI_INTERNALS__' in window;
+export const nativeMenus=typeof window!=='undefined'&&'__TAURI_INTERNALS__' in window;
 let nativeFileMenu:Menu|null=null;
-async function popupFinderMenu(onNewModel:()=>void,onNewFolder:()=>void,onReveal:()=>void){
+export async function popupFinderMenu(onNewModel:()=>void,onNewFolder:()=>void,onReveal:()=>void){
   void nativeFileMenu?.close().catch(()=>{});
   const menu=nativeFileMenu=await Menu.new({items:[
     {id:'new-model',text:'New Model',action:onNewModel},
@@ -163,7 +167,7 @@ async function popupFinderMenu(onNewModel:()=>void,onNewFolder:()=>void,onReveal
   ]});
   await menu.popup();
 }
-function FinderMenu({x,y,onNewModel,onNewFolder,onReveal,onDismiss}:{x:number;y:number;onNewModel:()=>void;onNewFolder:()=>void;onReveal:()=>void;onDismiss:()=>void}){
+export function FinderMenu({x,y,onNewModel,onNewFolder,onReveal,onDismiss}:{x:number;y:number;onNewModel:()=>void;onNewFolder:()=>void;onReveal:()=>void;onDismiss:()=>void}){
   const ref=useRef<HTMLDivElement>(null);
   useLayoutEffect(()=>{
     const node=ref.current;if(!node)return;
@@ -195,18 +199,18 @@ export function unusedFolderName(parent:string,taken:Iterable<string>){
   while(used.has(join(name)))name=`untitled folder ${n++}`;
   return name;
 }
-/** Unique `untitled.py` / `untitled 2.py` under `parent`. */
+/** Unique `untitled.cadpad` / `untitled 2.cadpad` under `parent`. */
 export function unusedModelName(parent:string,taken:Iterable<string>){
   const used=new Set(taken);
   const join=(name:string)=>parent?`${parent}/${name}`:name;
-  let name='untitled.py',n=2;
-  while(used.has(join(name)))name=`untitled ${n++}.py`;
+  let name='untitled.cadpad',n=2;
+  while(used.has(join(name)))name=`untitled ${n++}.cadpad`;
   return name;
 }
-/** Builder id used when opening an empty Explorer → New Model starter file. */
-export const NEW_MODEL_BUILDER='model';
+/** Builder id used when opening a native Explorer starter model. */
+export const NEW_MODEL_BUILDER='$native';
 function gitMark(change?:GitChange){if(!change)return '';return change==='added'||change==='untracked'?'git-new':`git-${change}`;}
-export function SourceCatalog({requestId,workspace,revision,disabled,onChoose,compact=false,filterQuery,compactView='models',onLoadingChange,activeModel,openingModel,visible=true,onReferenceFolder,onNewModel,revealToken=0}:{onReferenceFolder?:(path:string)=>void;/** Open a newly created starter model in a canvas tab. */onNewModel?:(path:string)=>void;requestId?:string;workspace?:string;revision?:string;disabled?:boolean;onChoose:(path:string,builder:string)=>void;compact?:boolean;filterQuery?:string;compactView?:'models'|'files';onLoadingChange?:(loading:boolean)=>void;activeModel?:{entry:string;builder:string};openingModel?:{entry:string;builder:string};visible?:boolean;/** Increment to scroll to and focus the active model, like IntelliJ's scope button. */revealToken?:number}){
+export function SourceCatalog({requestId,workspace,revision,disabled,onChoose,compact=false,filterQuery,compactView='models',onLoadingChange,activeModel,openingModel,visible=true,onReferenceFolder,onNewModel,onLegacyFilesChange,revealToken=0}:{onReferenceFolder?:(path:string)=>void;/** Open a newly created starter model in a canvas tab. */onNewModel?:(path:string)=>void;/** Report legacy Python files to Explorer so it can render a dedicated section. */onLegacyFilesChange?:(files:SourceFile[],openSource:(path:string)=>void)=>void;requestId?:string;workspace?:string;revision?:string;disabled?:boolean;onChoose:(path:string,builder:string)=>void;compact?:boolean;filterQuery?:string;compactView?:'models'|'files';onLoadingChange?:(loading:boolean)=>void;activeModel?:{entry:string;builder:string};openingModel?:{entry:string;builder:string};visible?:boolean;/** Increment to scroll to and focus the active model, like IntelliJ's scope button. */revealToken?:number}){
   const [sourcePath,setSourcePath]=useState<string|null>(null);
   const [finderMenu,setFinderMenu]=useState<{path:string;kind:'file'|'folder';x:number;y:number}|null>(null);
   const [folderDraft,setFolderDraft]=useState<{parent:string;name:string;key:number}|null>(null);
@@ -329,12 +333,35 @@ export function SourceCatalog({requestId,workspace,revision,disabled,onChoose,co
   },[revealToken]);
   const matching=useMemo(()=>search?files.map(file=>({...file,builders:file.builders.filter(builder=>fuzzyMatch(search,`${file.path} ${builder.label} ${file.description}`))}))
     .filter(file=>file.builders.length||fuzzyMatch(search,file.path)):files,[files,search]);
-  const groups=useMemo(()=>compact&&showGit?[]:matching.map(file=>({...file,builders:indexedModels([file]).map(item=>item.builder)})).filter(file=>file.builders.length),[matching,compact,showGit]);
+  const legacyFiles=useMemo(()=>{
+    const python=files.filter(isLegacyPython);
+    return search?python.filter(file=>fuzzyMatch(search,file.path)):python;
+  },[files,search]);
+  const legacyCallback=useRef(onLegacyFilesChange);legacyCallback.current=onLegacyFilesChange;
+  useEffect(()=>{
+    legacyCallback.current?.(legacyFiles,path=>setSourcePath(path));
+  },[legacyFiles]);
+  const groups=useMemo(()=>compact&&showGit?[]:matching.filter(file=>!compact||!isLegacyPython(file)).map(file=>({...file,builders:indexedModels([file]).map(item=>item.builder)})).filter(file=>file.builders.length),[matching,compact,showGit]);
   const selected=groups.find(file=>'file:'+file.path===location||location.startsWith('entry:'+file.path+'#'));
   const activeFolder=compact&&highlighted?highlighted.entry.split('/').slice(0,-1).join('/'):'';
   const folder=selected?selected.path.split('/').slice(0,-1).join('/'):location.startsWith('folder:')?location.slice(7):'';
   const parts=(search?groups:selected?[selected]:[]).flatMap(file=>file.builders.map(builder=>({file,builder}))).filter(item=>!search||fileRank(search,item.file)<2);
   type Tree={folders:Map<string,Tree>;files:SourceFile[];count:number;direct:boolean;reveal:boolean};
+  // An exported STL nests under the listed source file it came from. With no listed source
+  // (deleted, or hidden by the search) it stays a normal top-level entry.
+  const [collapsedExports,setCollapsedExports]=useState<ReadonlySet<string>>(()=>new Set());
+  const exportNest=useMemo(()=>{
+    const list=showGit?matching:groups;
+    const placed=new Set(list.map(file=>file.path));
+    const bySource=new Map<string,SourceFile[]>(),nested=new Set<string>();
+    for(const file of list){
+      const source=file.exported_from?.source;
+      if(!source||source===file.path||!placed.has(source))continue;
+      nested.add(file.path);
+      bySource.set(source,[...(bySource.get(source)??[]),file]);
+    }
+    return {bySource,nested};
+  },[matching,groups,showGit]);
   const tree=useMemo(()=>{
     const root:Tree={folders:new Map(),files:[],count:0,direct:false,reveal:false};
     const ensureFolder=(segments:string[],count=0)=>{
@@ -370,6 +397,7 @@ export function SourceCatalog({requestId,workspace,revision,disabled,onChoose,co
       }
     }
     for(const file of showGit?matching:groups){
+      if(exportNest.nested.has(file.path))continue;
       const segments=file.path.split('/').filter(Boolean);segments.pop();
       const {node,chain}=ensureFolder(segments,file.builders.length);
       node.files.push(file);
@@ -377,7 +405,7 @@ export function SourceCatalog({requestId,workspace,revision,disabled,onChoose,co
       if(search&&fileRank(search,file)<2)for(const ancestor of chain)ancestor.reveal=true;
     }
     return root;
-  },[directories,groups,matching,lazyModels,search,showGit]);
+  },[directories,groups,matching,lazyModels,search,showGit,exportNest]);
   const caption=modelCaption;
   const openEntry=(file:SourceFile,builder:Builder)=>{
     locations.set(key,'entry:'+file.path+'#'+builder.id);for(const listener of listeners)listener();
@@ -468,7 +496,7 @@ export function SourceCatalog({requestId,workspace,revision,disabled,onChoose,co
       modelDraftInput.current?.select();
       return;
     }
-    if(!name.endsWith('.py'))name=`${name}.py`;
+    if(!/\.(py|cadpad)$/.test(name))name=`${name}.cadpad`;
     const path=modelDraft.parent?`${modelDraft.parent}/${name}`:name;
     folderBusyRef.current=true;
     setFolderBusy(true);
@@ -542,6 +570,30 @@ export function SourceCatalog({requestId,workspace,revision,disabled,onChoose,co
       writeMentionDrag(event.dataTransfer,paths);
     },
   });
+  /** STLs exported from `file` under this builder. A builder the file no longer lists falls to its first row. */
+  const exportChildren=(file:SourceFile,builder:Builder,all=false)=>(exportNest.bySource.get(file.path)??[]).filter(item=>{
+    const wanted=item.exported_from!.builder;
+    return all||wanted===builder.id||(file.builders[0]?.id===builder.id&&!file.builders.some(other=>other.id===wanted));
+  });
+  const exportTail=(file:SourceFile,builder:Builder,child:(item:SourceFile)=>React.ReactNode,all=false)=>{
+    const items=exportChildren(file,builder,all);
+    if(!items.length)return null;
+    const key=`${file.path}#${builder.id}`,open=!collapsedExports.has(key);
+    return <>
+      <button type="button" className="export-toggle" aria-expanded={open} aria-label={`${open?'Hide':'Show'} ${items.length} exported ${items.length===1?'file':'files'} of ${baseName(file.path)}`}
+        onClick={()=>setCollapsedExports(current=>{const next=new Set(current);if(!next.delete(key))next.add(key);return next;})}><Icon name="chevron" size={12}/></button>
+      {open&&<ul className="export-children" aria-label={`Exported from ${baseName(file.path)}`}>{items.map(child)}</ul>}
+    </>;
+  };
+  const exportedRow=(item:SourceFile)=>{
+    const name=baseName(item.path),builder=item.builders[0],drag=mentionDrag([item.path]);
+    return <li key={item.path} className="export-child" {...drag} onContextMenu={event=>showFinderMenu(event,item.path,'file')}>
+      <button type="button" {...drag} className="library-part-link" title={item.stale?`${item.path} · source changed since export`:`${item.path} · exported`} disabled={disabled||!builder} onClick={event=>{if(event.ctrlKey||event.button!==0||!builder)return;openEntry(item,builder);}}>
+        <Icon name="cube" size={13}/><span className="library-model-name">{name}</span>
+        <small className="export-hint">exported</small>{item.stale&&<small className="export-stale" role="img" aria-label="Out of date: the source or the STL changed since this export">stale</small>}
+      </button>
+    </li>;
+  };
   const modelTree=(node:Tree,prefix:string,showAll=false)=>{
     const visible:Tree={...node,files:node.files.filter(file=>!search||showAll||fileRank(search,file)<2)};
     const entries=sortedModels(visible);
@@ -554,7 +606,7 @@ export function SourceCatalog({requestId,workspace,revision,disabled,onChoose,co
     }
     const row=({file,builder}:IndexedModel)=>{
       const drag=mentionDrag([builder.kind==='model_file'?file.path:`${file.path}#${builder.id}`]);
-      return <li key={`${file.path}:${builder.id}`} {...drag} onContextMenu={event=>showFinderMenu(event,file.path,'file')}><button type="button" {...drag} className="library-part-link" aria-busy={openingModel?.entry===file.path&&openingModel.builder===builder.id||undefined} title={builder.kind==='model_file'?file.path:`${file.path}:${builder.line} · ${builder.label}`} aria-current={highlighted?.entry===file.path&&highlighted.builder===builder.id?'true':undefined} disabled={disabled} onClick={event=>{if(event.ctrlKey||event.button!==0)return;openEntry(file,builder);}}><Icon name="cube" size={13}/><span className="library-model-name">{caption(builder)}</span>{builder.kind!=='model_file'&&<small className="library-source-file">{file.path.split('/').at(-1)}</small>}</button></li>;
+      return <li key={`${file.path}:${builder.id}`} {...drag} onContextMenu={event=>showFinderMenu(event,file.path,'file')}><button type="button" {...drag} className="library-part-link" aria-busy={openingModel?.entry===file.path&&openingModel.builder===builder.id||undefined} title={builder.kind==='model_file'?file.path:`${file.path}:${builder.line} · ${builder.label}`} aria-current={highlighted?.entry===file.path&&highlighted.builder===builder.id?'true':undefined} disabled={disabled} onClick={event=>{if(event.ctrlKey||event.button!==0)return;openEntry(file,builder);}}><Icon name="cube" size={13}/><span className="library-model-name">{caption(builder)}</span>{builder.kind!=='model_file'&&<small className="library-source-file">{file.path.split('/').at(-1)}</small>}</button>{exportTail(file,builder,exportedRow)}</li>;
     };
     return entries.map(model=>{
       if(model.builder.kind!=='model_file')return row(model);
@@ -603,7 +655,7 @@ export function SourceCatalog({requestId,workspace,revision,disabled,onChoose,co
     })}</li>;
   })}{draftRows(prefix)}{lazyModels?modelTree(node,prefix,showAll):visibleFiles.map(file=>{
     const name=file.path.split('/').at(-1)!,change=showGit?fileGit(file.path,git):undefined,mark=gitMark(change),drag=mentionDrag([file.path]);
-    return <li key={file.path} {...drag} onContextMenu={event=>showFinderMenu(event,file.path,'file')}>{compact?<button type="button" {...drag} className={`library-file-link${mark?` ${mark}`:''}`} aria-current={activeModel?.entry===file.path?'true':undefined} title={file.path} aria-label={change?`${name}, ${GIT_LABEL[change]}`:undefined} disabled={file.builders[0]?.kind==='model_file'&&disabled} onClick={event=>{if(event.ctrlKey||event.button!==0)return;const builder=file.builders[0];if(builder?.kind==='model_file')openEntry(file,builder);else setSourcePath(file.path);}}><Icon name="file" size={14}/><span className="tree-label">{name}</span>{mark?<i className="git-dot" aria-hidden="true"/>:null}</button>:<details open={!!search}><summary {...drag} onClick={event=>{if(event.ctrlKey||event.button!==0)event.preventDefault();}} className={mark||undefined} title={change?`${file.description} · ${GIT_LABEL[change]}`:file.description} aria-label={change?`${name}, ${GIT_LABEL[change]}`:undefined}><span className="tree-label">{name}</span>{mark?<i className="git-dot" aria-hidden="true"/>:null}</summary>{file.diagnostic&&<p role="status">{file.diagnostic}</p>}<ul>{[...file.builders].sort((a,b)=>byName(a.label,b.label)||byName(a.id,b.id)).map(builder=><li key={builder.id}><button type="button" disabled={disabled||!builder.available} title={builder.reason||`Line ${builder.line}`} onClick={()=>onChoose(file.path,builder.id)}>{builder.label}</button></li>)}</ul></details>}</li>;
+    return <li key={file.path} {...drag} onContextMenu={event=>showFinderMenu(event,file.path,'file')}>{compact?<button type="button" {...drag} className={`library-file-link${mark?` ${mark}`:''}`} aria-current={activeModel?.entry===file.path?'true':undefined} title={file.path} aria-label={change?`${name}, ${GIT_LABEL[change]}`:undefined} disabled={file.builders[0]?.kind==='model_file'&&disabled} onClick={event=>{if(event.ctrlKey||event.button!==0)return;const builder=file.builders[0];if(builder?.kind==='model_file')openEntry(file,builder);else setSourcePath(file.path);}}><Icon name="file" size={14}/><span className="tree-label">{name}</span>{mark?<i className="git-dot" aria-hidden="true"/>:null}</button>:<details open={!!search}><summary {...drag} onClick={event=>{if(event.ctrlKey||event.button!==0)event.preventDefault();}} className={mark||undefined} title={change?`${file.description} · ${GIT_LABEL[change]}`:file.description} aria-label={change?`${name}, ${GIT_LABEL[change]}`:undefined}><span className="tree-label">{name}</span>{mark?<i className="git-dot" aria-hidden="true"/>:null}</summary>{file.diagnostic&&<p role="status">{file.diagnostic}</p>}<ul>{[...file.builders].sort((a,b)=>byName(a.label,b.label)||byName(a.id,b.id)).map(builder=><li key={builder.id}><button type="button" disabled={disabled||!builder.available} title={builder.reason||`Line ${builder.line}`} onClick={()=>onChoose(file.path,builder.id)}>{builder.label}</button></li>)}</ul></details>}{file.builders[0]&&exportTail(file,file.builders[0],exportedRow,true)}</li>;
   })}</ul>;
   };
   const finderMenuNode=finderMenu&&createPortal(<FinderMenu x={finderMenu.x} y={finderMenu.y} onNewModel={()=>startNewModel(finderMenu.path,finderMenu.kind)} onNewFolder={()=>startNewFolder(finderMenu.path,finderMenu.kind)} onReveal={()=>reveal(finderMenu.path)} onDismiss={()=>setFinderMenu(null)}/>,document.body);
@@ -616,7 +668,7 @@ export function SourceCatalog({requestId,workspace,revision,disabled,onChoose,co
     {error&&<p role="alert">{error} <button type="button" onClick={()=>setAttempt(value=>value+1)}>Retry indexing</button></p>}
     {!loading&&!error&&(view==='files'?<div className="catalog-file-tree" aria-label="Project files">{fileTree(tree)}</div>:<>
       <nav className="library-breadcrumbs" aria-label="Library location"><button type="button" onClick={()=>go('')}>Geometry candidates</button>{folder.split('/').filter(Boolean).map((segment,index,array)=><React.Fragment key={index}><span>/</span><button type="button" onClick={()=>go('folder:'+array.slice(0,index+1).join('/'))}>{segment}</button></React.Fragment>)}{selected&&<><span>/</span><span>{title(selected.path.split('/').at(-1)!)}</span></>}</nav>
-      <p className="library-inference">Entries are inferred from source. Building an entry determines the geometry it produces.</p>
+      <p className="library-inference">Entries are models in this project. Opening one builds its geometry.</p>
       <header className="library-heading"><h2>{search?'Search results':selected?title(selected.path.split('/').at(-1)!):title(folder.split('/').at(-1)||'Geometry candidates')}</h2><p>{search?`${parts.length} matches`:selected?selected.description:`${current.folders.size} folders · ${current.count} geometry candidates`}</p></header>
       {search||selected?<ul className="library-part-list" aria-label="Source entries">{[...parts].sort((a,b)=>modelRank(a.file,a.builder)-modelRank(b.file,b.builder)||byName(caption(a.builder),caption(b.builder))||byName(a.file.path,b.file.path)||byName(a.builder.id,b.builder.id)).slice(0,limit).map(({file,builder})=><li key={`${file.path}:${builder.id}`}><Icon name="cube" size={17}/><div><strong>{caption(builder)}</strong><small>{search?file.path.split('/').at(-1)!:'Geometry candidate'}</small></div><button type="button" disabled={disabled} aria-label={`Open ${caption(builder)}`} onClick={()=>onChoose(file.path,builder.id)}>Open</button></li>)}</ul>:<ul className="library-group-list" aria-label="Source groups">{sortedFolders(current,folder?`${folder}/`:'').map(([name,child])=><li key={name}><button type="button" onClick={()=>go('folder:'+(folder?folder+'/':'')+name)}><Icon name="folder" size={18}/><strong>{title(name)}</strong><small>{child.count} entries</small><span>›</span></button></li>)}{sortedModels(current).map(({file,builder})=><li key={`${file.path}:${builder.id}`}><button type="button" disabled={disabled} title={`${file.path}:${builder.line}`} onClick={()=>openEntry(file,builder)}><Icon name="cube" size={18}/><strong>{caption(builder)}</strong><small>Geometry candidate</small><span>Open</span></button></li>)}</ul>}
       {parts.length>limit&&<button type="button" onClick={()=>setLimit(value=>value+60)}>Show more entries</button>}

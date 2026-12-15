@@ -1,0 +1,430 @@
+// Live native project integration: Explorer catalog from the project index, quick open,
+// real parts/steps/assembly/approval panel and native import/share command wiring.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp,writeFile,rm} from 'node:fs/promises';
+import {build} from 'esbuild';
+import {JSDOM} from 'jsdom';
+import path from 'node:path';
+import {pathToFileURL} from 'node:url';
+import React,{act} from 'react';
+
+const directory=await mkdtemp(path.join(process.cwd(),'target/native-live-'));
+const result=await build({
+  stdin:{contents:"export {ProjectExplorer} from './explorer';export {QuickModelSelector} from './quick-model';export {NativeAuthoring,readPendingApprovals,nativeStepPlan} from './native-authoring';export {resetSourceCatalogCache} from './source-catalog';export {resetProjectFileWatches} from './project-files';export {ImageToModel} from './image-to-model';",
+    resolveDir:new URL('../src/',import.meta.url).pathname,loader:'tsx'},
+  bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom'],
+  plugins:[{name:'native-live-fixture',setup(builder){
+    builder.onResolve({filter:/^@tauri-apps\/api\/core$/},()=>({path:'native',namespace:'fixture'}));
+    builder.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const invoke=(...args)=>globalThis.__nativeLiveInvoke(...args);export class Channel{id=1;onmessage=()=>{};}',loader:'js'}));
+    builder.onResolve({filter:/^@tauri-apps\/api\/menu$/},()=>({path:'@tauri-apps/api/menu',namespace:'fixturedep'}));
+    builder.onLoad({filter:/.*/,namespace:'fixturedep'},()=>({contents:'export class Menu{static async new(){return {popup:async()=>{},close:async()=>{}};}}',loader:'js'}));
+  }}],
+});
+const file=path.join(directory,'native-live.mjs');
+await writeFile(file,result.outputFiles[0].text);
+const dom=new JSDOM('<div id="root"></div>',{url:'https://cadpad.test'});
+for(const key of ['window','document','navigator','HTMLElement','HTMLDialogElement','Node','Event','MouseEvent','KeyboardEvent','localStorage','Storage','CustomEvent','FormData'])Object.defineProperty(globalThis,key,{value:dom.window[key],configurable:true});
+if(!dom.window.Element.prototype.scrollIntoView)dom.window.Element.prototype.scrollIntoView=function(){};
+dom.window.HTMLDialogElement.prototype.showModal=function(){this.open=true;};
+dom.window.HTMLDialogElement.prototype.close=function(){this.open=false;};
+globalThis.IS_REACT_ACT_ENVIRONMENT=true;
+const {createRoot}=await import('react-dom/client');
+const {ProjectExplorer,QuickModelSelector,NativeAuthoring,resetSourceCatalogCache,resetProjectFileWatches,ImageToModel}=await import(pathToFileURL(file));
+
+const nativeFiles=[
+  {path:'cad/rotor.cadpad',description:'Native CAD model',diagnostic:null,recommended:'$native',
+    builders:[{id:'$native',kind:'model_file',label:'Rotor',available:true,reason:'',line:1}],
+    native:{title:'Rotor',name:'Rotor',file_name:'rotor.cadpad',available:true,diagnostic:null,legacy:false,parts:1,features:2,parameters:2,
+      outputs:[{id:'out:main',name:'Main',occurrences:['occ:body'],formats:['step','stl']},{id:'out:blade',name:'Blade',occurrences:['occ:blade']}],
+      part_list:[{id:'part:body',name:'Body',features:2}]}},
+  {path:'cad/frame.cadpad',description:'Native CAD model',diagnostic:null,recommended:'$native',
+    builders:[{id:'$native',kind:'model_file',label:'Frame',available:true,reason:'',line:1}],
+    native:{title:'Frame',name:'Frame',file_name:'frame.cadpad',available:true,diagnostic:null,legacy:false,parts:1,features:1,parameters:0,
+      outputs:[{id:'out:main',name:'Main',occurrences:['occ:frame']}],part_list:[{id:'part:frame',name:'Frame',features:1}]}},
+  {path:'cad/rotor/frame.cadpad',description:'Native CAD model',diagnostic:null,recommended:'$native',
+    builders:[{id:'$native',kind:'model_file',label:'Frame',available:true,reason:'',line:1}],
+    native:{title:'Frame',name:'Frame',file_name:'frame.cadpad',available:true,diagnostic:null,legacy:false,parts:1,features:1,parameters:0,
+      outputs:[{id:'out:main',name:'Main',occurrences:['occ:frame']}],part_list:[{id:'part:frame',name:'Frame',features:1}]}},
+  {path:'out/rotor-print.step',description:'CAD file',diagnostic:null,
+    builders:[{id:'$file',kind:'model_file',label:'rotor-print.step',available:true,reason:'',line:0}],
+    exported_from:{source:'cad/rotor.cadpad',builder:'$native'},stale:true},
+  {path:'legacy/twisted.py',description:'Legacy Python model',diagnostic:null,builders:[],legacy:true},
+];
+
+const click=async node=>{assert.ok(node,'expected an element');await act(async()=>{node.click();});};
+const typeInto=async(input,value)=>act(async()=>{
+  Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype,'value').set.call(input,value);
+  input.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+});
+const rowId=needle=>[...document.querySelectorAll('.native-models .native-row')].map(item=>item.dataset.rowId).find(id=>id?.endsWith(needle));
+const rowOf=needle=>{const id=rowId(needle);return id?document.querySelector(`.native-models [data-row-id="${id}"]`):null;};
+/** Right-clicks `node` and chooses `label` from the menu it opens. */
+const chooseFromMenu=async(node,label)=>{
+  assert.ok(node,'expected a row to right-click');
+  await act(async()=>{node.dispatchEvent(new dom.window.MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:4,clientY:4}));});
+  const item=[...document.querySelectorAll('[role="menuitem"]')].find(button=>button.textContent===label);
+  assert.ok(item,`menu item ${label}`);
+  await click(item);
+};
+const partRow=name=>[...document.querySelectorAll('.native-part')].find(row=>row.querySelector('.native-part-name')?.textContent===name);
+
+test('live Explorer renders named outputs, folders, exports, legacy migration, search and active reveal from the project index',async()=>{
+  resetSourceCatalogCache();resetProjectFileWatches();
+  const calls=[];
+  globalThis.__nativeLiveInvoke=async(command,args)=>{
+    calls.push([command,args]);
+    if(command==='project_source_index')return {files:nativeFiles,directories:['cad','cad/rotor','out','legacy']};
+    if(command==='project_git_status')return {repo:false,entries:[]};
+    return {};
+  };
+  const root=createRoot(document.getElementById('root'));
+  const opened=[];let upgraded=0;
+  const base={workspace:'live-ws',revision:'r1',parts:[],hidden:new Set(),onChooseBuilder:(...args)=>opened.push(args),onSelect:()=>{},onToggleVisibility:()=>{},onShowAll:()=>{},onUpgradeLegacy:()=>{upgraded+=1;},activeModel:{entry:'cad/rotor.cadpad',builder:'$native'}};
+  try{
+    await act(async()=>root.render(React.createElement(ProjectExplorer,base)));
+    await act(async()=>{await new Promise(resolve=>setTimeout(resolve,10));});
+    assert.ok(document.querySelector('[aria-label="Native models"]'),'the live project index feeds the native Models tree');
+    assert.equal(document.querySelector('[aria-label="Indexed models"]'),null,'the legacy source catalog is not mounted for a native project');
+    const active=document.querySelector('.native-models [aria-current="true"]');
+    assert.equal(active?.dataset.rowId,'live-ws|cad/rotor.cadpad#$native','the active native model reveals its output row');
+    assert.ok(rowOf('live-ws|cad/rotor.cadpad#$native'),'the model file exposes its named output');
+    assert.equal(rowOf('live-ws|cad/rotor.cadpad#$native').dataset.kind,'model');
+    assert.match(rowOf('live-ws|cad/rotor.cadpad#$native').textContent,/Main/);
+    assert.ok(rowOf('live-ws|cad/rotor.cadpad#out:blade'),'a second named output is a child row');
+    assert.match(rowOf('live-ws|cad/rotor.cadpad#out:blade').textContent,/Blade/);
+    const print=rowOf('live-ws|out/rotor-print.step#');
+    assert.ok(print,'the exported STEP file is listed under its origin');
+    assert.ok(print.closest('.native-row').textContent.includes('stale')||print.textContent.includes('stale'));
+    await click(rowOf('live-ws|cad/rotor#$folder').querySelector('[data-native-row]'));
+    const frameA=rowOf('live-ws|cad/frame.cadpad#$native');
+    const frameB=rowOf('live-ws|cad/rotor/frame.cadpad#$native');
+    assert.ok(frameA&&frameB,'same-named model files keep distinct rows keyed by path');
+    assert.notEqual(frameA.dataset.rowId,frameB.dataset.rowId);
+    await click(frameA.querySelector('[data-native-row]'));
+    await click(frameB.querySelector('[data-native-row]'));
+    assert.deepEqual(opened.slice(-2),[['cad/frame.cadpad','$native'],['cad/rotor/frame.cadpad','$native']]);
+
+    const search=document.querySelector('[aria-label="Search Explorer"]');
+    await typeInto(search,'blade');
+    assert.ok([...document.querySelectorAll('.native-models .library-model-name')].some(node=>node.textContent==='Blade'),'live search finds named outputs');
+    await click(document.querySelector('[aria-label="Clear Explorer search"]'));
+    await click(rowOf('live-ws|cad/rotor.cadpad#out:blade').querySelector('[data-native-row]'));
+    assert.deepEqual(opened.at(-1),['cad/rotor.cadpad','out:blade'],'opening an output passes its file and row identity');
+
+    const legacySection=[...document.querySelectorAll('.sidebar-section')].find(section=>section.textContent.includes('Legacy models'));
+    assert.ok(legacySection,'legacy Python files remain in their own section');
+    await click([...legacySection.querySelectorAll('summary')].find(node=>node.textContent==='legacy'));
+    assert.ok(legacySection.textContent.includes('twisted.py'));
+    await click(legacySection.querySelector('.legacy-upgrade-button'));
+    assert.equal(upgraded,1,'the legacy section offers Migrate');
+    await click(rowOf('live-ws|legacy#$folder').querySelector('[data-native-row]'));
+    const legacyRow=rowOf('live-ws|legacy/twisted.py#$file');
+    assert.ok(legacyRow,'legacy Python is also a discoverable row in Models');
+    assert.ok(legacyRow.dataset.kind==='legacy');
+    assert.equal(rowOf('live-ws|out/rotor-print.step#').dataset.depth,'3','the export nests under the origin output');
+  }finally{
+    await act(async()=>root.unmount());
+  }
+});
+
+test('live quick open searches folders, files, named outputs and exports and opens a native model',async()=>{
+  resetSourceCatalogCache();
+  globalThis.__nativeLiveInvoke=async(command)=>{
+    if(command==='project_source_index')return {files:nativeFiles,directories:['cad','cad/rotor','out','legacy']};
+    if(command==='project_git_status')return {repo:false,entries:[]};
+    return {};
+  };
+  const root=createRoot(document.getElementById('root'));
+  const chosen=[];
+  try{
+    await act(async()=>root.render(React.createElement(QuickModelSelector,{open:true,workspace:'live-ws',revision:'r1',onClose:()=>{},onChoose:(...args)=>chosen.push(args)})));
+    await act(async()=>{await new Promise(resolve=>setTimeout(resolve,10));});
+    const input=document.querySelector('[role="combobox"]');
+    assert.ok(input);
+    assert.ok([...document.querySelectorAll('.quick-model-row strong')].some(node=>node.textContent==='rotor.cadpad'),'model files are quick-open candidates');
+    assert.ok([...document.querySelectorAll('.quick-model-row strong')].some(node=>node.textContent==='rotor'),'folders are quick-open candidates');
+    assert.ok([...document.querySelectorAll('.quick-model-row small')].some(node=>node.textContent==='out/rotor-print.step'),'exports are quick-open candidates');
+    await typeInto(input,'blade');
+    const blade=[...document.querySelectorAll('.quick-model-row strong')].find(node=>node.textContent==='Blade');
+    assert.ok(blade,'named outputs are searchable');
+    await click(blade.closest('button'));
+    assert.deepEqual(chosen.at(-1),['cad/rotor.cadpad','$native'],'choosing a named output opens the native file with the native builder');
+  }finally{
+    await act(async()=>root.unmount());
+  }
+});
+
+const approvalOrigin='This feature\'s logic is managed for this project.';
+const baseReply=()=>({
+  workspace_id:'native-ws',revision:'r1',
+  document:{name:'Rotor',parts:[
+    {id:'part:blade',name:'Blade',features:[
+      {id:'feat:extrude',kind:'extrude',params:{height:12,profile:{kind:'circle',diameter:20}}},
+      {id:'feat:gen',kind:'generator',params:{generator:'gen:blades'}},
+    ],references:[]},
+    {id:'part:frame',name:'Frame',features:[{id:'feat:frame',kind:'box',params:{size:[40,20,5]}}],link:{path:'cad/frame.cadpad'}},
+  ],occurrences:[
+    {id:'occ:blade1',name:'Blade 1',part:'part:blade',parent:'occ:frame'},
+    {id:'occ:blade2',name:'Blade 2',part:'part:blade'},
+    {id:'occ:frame',name:'Frame 1',part:'part:frame'},
+  ]},
+  document_digest:'digest:r1',
+  linkable_files:['cad/frame.cadpad'],
+  parameters:{height:{value:12,unit:'mm',minimum:1,maximum:100,description:'Blade height'}},
+  parts_list:[
+    {instance_id:'Blade 1',occurrence_id:'occ:blade1',definition_id:'part:blade',name:'Blade 1',kind:'shared',shared_instances:2,accuracy:'exact',units:'mm',volume_mm3:1234.5,mass_kg:0.01},
+    {instance_id:'Blade 2',occurrence_id:'occ:blade2',definition_id:'part:blade',name:'Blade 2',kind:'shared',shared_instances:2,accuracy:'exact',units:'mm',volume_mm3:1234.5,mass_kg:0.01},
+    {instance_id:'Frame 1',occurrence_id:'occ:frame',definition_id:'part:frame',name:'Frame 1',kind:'independent',shared_instances:1,accuracy:'exact',units:'mm',volume_mm3:4000,mass_kg:0.03},
+  ],
+  assembly:{
+    grounded:['Frame 1'],solve_order:['Frame 1','Blade 1'],
+    outcomes:[{id:'mate:1',kind:'coincident',status:'conflict',message:'Blade 1 cannot stay against Blade 2.',residual_mm:1.25,residual_deg:0.5}],
+    redundant:['mate:0'],conflicts:['mate:1'],residual_max_mm:1.25,residual_max_deg:0.5,degrees_of_freedom:1,
+    preserved_last_valid_pose:false,tolerance_mm:0.01,tolerance_deg:0.1,motion_gated:true,
+  },
+  pending_approvals:[{
+    generator:'gen:blades',feature:'feat:gen',part:'part:blade',api:1,runtime:'bounded-sync',source_kind:'managed',
+    source_path:'.cadpad/generators/deadbeef.js',source_digest:'deadbeef',outputs:['blade_body'],state:'inspect_only',approved:false,
+    origin:approvalOrigin,
+    effects:'TypeError: bad loft\n    at loft (/Users/dev/.cadpad/generators/deadbeef.js:12:7)',
+  }],
+});
+
+test('NativeAuthoring renders real parts, steps, assembly diagnostics, approvals and typed edits; selection survives revision repair',async()=>{
+  resetSourceCatalogCache();
+  const calls=[];let reply=baseReply();
+  globalThis.__nativeLiveInvoke=async(command,args)=>{
+    calls.push([command,args]);
+    if(command==='native_document')return structuredClone(reply);
+    if(command==='approve_generator')return {workspace_id:'native-ws',generator:args.generator,approved:true};
+    if(command==='revoke_generator')return {workspace_id:'native-ws',generator:args.generator,approved:false};
+    return {};
+  };
+  const root=createRoot(document.getElementById('root'));
+  const edits=[];const parameters=[];const openedModels=[];
+  const props={workspace:'native-ws',revision:'r1',onEdit:edit=>edits.push(edit),onParameter:(...args)=>parameters.push(args),onOpenModel:(...args)=>openedModels.push(args)};
+  try{
+    await act(async()=>root.render(React.createElement(NativeAuthoring,props)));
+    await act(async()=>{await new Promise(resolve=>setTimeout(resolve,10));});
+    assert.ok(document.querySelector('.native-parts'),'real parts render');
+    assert.equal(document.querySelector('.native-feature'),null);
+    await chooseFromMenu(partRow('Blade 1'),'Rename definition…');
+    const rename=document.querySelector('[aria-label="Rename Blade"]');
+    await act(async()=>{rename.value='New blade';rename.blur();});
+    assert.deepEqual(edits.at(-1).edit,{kind:'rename_part',part:'part:blade',name:'New blade'});
+    await click(partRow('Blade 1').querySelector('.native-part-row'));
+    const toggle=partRow('Frame 1').querySelector('.export-toggle');
+    await act(async()=>toggle.click());
+    assert.equal(partRow('Blade 1'),undefined);
+    assert.ok(partRow('Blade 2'));
+    await act(async()=>toggle.click());
+    assert.ok(partRow('Blade 1'));
+    assert.ok(document.querySelector('[aria-label="Feature tree"]'),'the feature tree renders');
+    assert.equal(document.querySelectorAll('.native-part').length,3,'each occurrence is listed once');
+    assert.equal(partRow('Blade 1').querySelector('.native-part-shared').textContent,'×2','a shared definition shows its instance count');
+    assert.match(partRow('Blade 1').querySelector('.native-part-row').title,/Shared definition, 2 occurrences change together\./);
+    assert.match(partRow('Blade 1').querySelector('.native-part-row').title,/1234\.5 mm³/);
+    assert.equal(partRow('Frame 1').querySelector('.native-part-shared'),null,'an independent part has no count');
+    await click(partRow('Frame 1').querySelector('[aria-label="Isolate Frame 1"]'));
+    assert.ok(partRow('Blade 1').classList.contains('is-hidden'),'isolating a part hides the others');
+    assert.match(document.querySelector('.native-parts-hidden').textContent,/2 hidden/);
+    assert.equal(partRow('Frame 1').querySelector('[aria-label="Unfocus Frame 1"]').getAttribute('aria-pressed'),'true');
+    assert.equal(partRow('Frame 1').querySelector('[aria-label="Hide Frame 1"]'),null,'the focused part cannot be hidden');
+    await act(async()=>{partRow('Frame 1').dispatchEvent(new dom.window.MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:4,clientY:4}));});
+    const focusedItems=[...document.querySelectorAll('[role="menuitem"]')];
+    assert.equal(focusedItems.some(item=>item.textContent==='Hide'),false,'the focused part menu omits Hide');
+    await click(focusedItems.find(item=>item.textContent==='Unfocus'));
+    assert.equal(partRow('Blade 1').classList.contains('is-hidden'),false,'unfocusing shows every part again');
+    assert.equal(document.querySelector('.native-parts-hidden'),null);
+    await act(async()=>window.dispatchEvent(new CustomEvent('cadpad-canvas-visibility',{detail:{workspace:'native-ws',revision:'r1',hidden:['Blade 1','Blade 2'],source:'app'}})));
+    assert.ok(partRow('Blade 1').classList.contains('is-hidden'),'canvas visibility changes sync into the tree');
+    assert.ok(partRow('Frame 1').querySelector('[aria-label="Unfocus Frame 1"]'));
+    await click(partRow('Frame 1').querySelector('[aria-label="Unfocus Frame 1"]'));
+    assert.equal(partRow('Blade 1').classList.contains('is-hidden'),false);
+    assert.match(document.querySelector('.native-assembly').textContent,/Largest position error 1\.250 mm; largest angle error 0\.500°/);
+    assert.match(document.querySelector('.native-assembly').textContent,/Blade 1 cannot stay against Blade 2\./);
+    assert.match(document.querySelector('.native-assembly').textContent,/1 repeated placement rule ignored/);
+
+    const approvals=document.querySelector('[aria-label="Generator approvals"]');
+    assert.ok(approvals,'the generator approval panel renders');
+    assert.match(approvals.textContent,/Waiting for your approval/);
+    assert.match(approvals.textContent,/Produces: blade_body\./);
+    assert.doesNotMatch(approvals.textContent,/\.js\b|\.cadpad|\/Users\/|deadbeef|TypeError|at loft|source_path|source_digest/,'approval text never exposes code, paths, digests or stack traces');
+    const approve=approvals.querySelector('button[type="button"]');
+    assert.equal(approve.textContent,'Approve');
+    await click(approve);
+    await act(async()=>{await new Promise(resolve=>setTimeout(resolve,10));});
+    assert.ok(calls.some(([command,args])=>command==='approve_generator'&&args.generator==='gen:blades'&&args.workspace==='native-ws'));
+    assert.match(document.querySelector('[aria-label="Generator approvals"]').textContent,/Allowed to rebuild/);
+    const revoke=[...document.querySelectorAll('[aria-label="Generator approvals"] button')].find(button=>button.textContent==='Revoke');
+    assert.equal(revoke.disabled,false);
+    await click(revoke);
+    await act(async()=>{await new Promise(resolve=>setTimeout(resolve,10));});
+    assert.ok(calls.some(([command,args])=>command==='revoke_generator'&&args.generator==='gen:blades'));
+    assert.match(document.querySelector('[aria-label="Generator approvals"]').textContent,/Waiting for your approval/);
+
+    assert.equal(document.getElementById('step:feat:extrude:height'),null,'step dimensions show only for the selected step');
+    await click(document.querySelector('[data-step-id="feat:extrude"] .native-step-row'));
+    const stepInput=document.getElementById('step:feat:extrude:height');
+    assert.ok(stepInput,'step dimensions are typed inputs');
+    assert.equal(stepInput.value,'12');
+    await act(async()=>{
+      Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype,'value').set.call(stepInput,'20');
+      stepInput.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+      stepInput.dispatchEvent(new dom.window.Event('focusout',{bubbles:true}));
+    });
+    assert.equal(edits.at(-1).edit.kind,'update_feature');
+    assert.equal(edits.at(-1).edit.part,'part:blade');
+    assert.equal(edits.at(-1).edit.feature,'feat:extrude');
+    assert.deepEqual(edits.at(-1).edit.params,{height:20,profile:{kind:'circle',diameter:20}},'the nested profile is preserved');
+    assert.equal(edits.at(-1).document_digest,'digest:r1');
+
+    const parameterInput=document.getElementById('native-parameter:height');
+    assert.ok(parameterInput,'document parameters are typed inputs');
+    await act(async()=>{
+      Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype,'value').set.call(parameterInput,'15');
+      parameterInput.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+    });
+    await act(async()=>{
+      parameterInput.dispatchEvent(new dom.window.Event('focusout',{bubbles:true}));
+    });
+    assert.deepEqual(parameters.at(-1),['height',15,'mm']);
+
+    await chooseFromMenu(partRow('Frame 1'),'Open definition');
+    assert.deepEqual(openedModels.at(-1),['cad/frame.cadpad','$native'],'Open definition opens the linked native model');
+    await chooseFromMenu(partRow('Blade 1'),'Edit all instances');
+    assert.ok(document.querySelector('[aria-label="Selected part parameters"]'),'Edit all selects the shared part definition');
+    const partParameterInput=document.getElementById('native-parameter:part:part:blade:height');
+    assert.ok(partParameterInput,'the shared part exposes its parameters for edit-all');
+    await act(async()=>{
+      Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype,'value').set.call(partParameterInput,'18');
+      partParameterInput.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+    });
+    await act(async()=>{
+      partParameterInput.dispatchEvent(new dom.window.Event('focusout',{bubbles:true}));
+    });
+    assert.deepEqual(edits.at(-1).edit,{kind:'set_part_parameter',part:'part:blade',parameter:'height',value:18});
+    await chooseFromMenu(partRow('Blade 1'),'Make independent…');
+    assert.match(document.querySelector('.native-occurrence-confirm').textContent,/1 other instance share this definition/);
+    await click([...document.querySelectorAll('.native-occurrence-confirm button')].find(button=>button.textContent==='Make independent'));
+    assert.equal(edits.at(-1).edit.kind,'make_independent');
+    assert.equal(edits.at(-1).edit.occurrence,'occ:blade1');
+    assert.match(edits.at(-1).edit.new_part,/^part:/);
+    assert.match(edits.at(-1).edit.new_name,/Blade 1 independent/);
+
+    const stepRow=document.querySelector('[data-step-id="feat:extrude"] .native-step-row');
+    await click(stepRow);
+    assert.equal(document.querySelector('[data-step-id="feat:extrude"] .native-step-row').getAttribute('aria-pressed'),'true');
+
+    reply={...baseReply(),revision:'r2',document_digest:'digest:r2'};
+    await act(async()=>root.render(React.createElement(NativeAuthoring,{...props,revision:'r2'})));
+    await act(async()=>{await new Promise(resolve=>setTimeout(resolve,10));});
+    assert.equal(document.querySelector('[data-step-id="feat:extrude"] .native-step-row').getAttribute('aria-pressed'),'true','selection survives a regeneration revision');
+
+    reply={...baseReply(),revision:'r3',document_digest:'digest:r3',
+      document:{...baseReply().document,parts:[{id:'part:blade',name:'Blade',features:[{id:'feat:other',kind:'box',params:{size:[10,10,10]}}],references:[]}]},
+      parts_list:[{instance_id:'Blade 1',occurrence_id:'occ:blade1',definition_id:'part:blade',name:'Blade 1',kind:'independent',shared_instances:1,accuracy:'exact'}]};
+    await act(async()=>root.render(React.createElement(NativeAuthoring,{...props,revision:'r3'})));
+    await act(async()=>{await new Promise(resolve=>setTimeout(resolve,10));});
+    const lost=document.querySelector('.native-selection-lost');
+    assert.ok(lost,'a selection removed by a revision prompts for repair');
+    await click([...lost.querySelectorAll('button')].find(button=>button.textContent==='Repair selection'));
+    assert.equal(document.querySelector('.native-selection-lost'),null);
+    assert.equal(document.querySelector('[data-step-id="feat:other"] .native-step-row').getAttribute('aria-pressed'),'true');
+  }finally{
+    await act(async()=>root.unmount());
+  }
+});
+
+test('a native model lists its parts under its own row in Models and its features in their own section',async()=>{
+  resetSourceCatalogCache();resetProjectFileWatches();
+  globalThis.__nativeLiveInvoke=async command=>{
+    if(command==='project_source_index')return {files:nativeFiles,directories:['cad','cad/rotor','out','legacy']};
+    if(command==='project_git_status')return {repo:false,entries:[]};
+    if(command==='native_document')return baseReply();
+    return {};
+  };
+  const root=createRoot(document.getElementById('root'));
+  const tree=React.createElement(NativeAuthoring,{workspace:'native-ws',revision:'r1',failureMessage:'Build failed',onEdit:()=>{}});
+  const props={workspace:'live-ws',revision:'r1',parts:[],hidden:new Set(),tree,selectionPanel:React.createElement('p',null,'Face area'),onChooseBuilder:()=>{},onSelect:()=>{},onToggleVisibility:()=>{},onShowAll:()=>{},
+    activeModel:{entry:'cad/rotor.cadpad',builder:'$native'}};
+  try{
+    await act(async()=>root.render(React.createElement(ProjectExplorer,props)));
+    await act(async()=>{await new Promise(resolve=>setTimeout(resolve,10));});
+    const model=rowOf('live-ws|cad/rotor.cadpad#$native');
+    assert.ok(model,'the open model has a row');
+    const list=model.nextElementSibling;
+    assert.ok(list?.classList.contains('native-model-parts'),'the parts follow the open model row');
+    assert.deepEqual([...list.querySelectorAll('.native-part-name')].map(node=>node.textContent),['Blade 2','Frame 1','Blade 1']);
+    assert.ok(Number(list.style.paddingLeft.replace('px',''))>Number(model.style.paddingLeft.replace('px','')||0),'parts are indented one level under the model');
+    assert.equal(document.querySelectorAll('.native-part').length,3,'parts are listed only once');
+    assert.equal(document.querySelector('.explorer-loaded-model'),null,'there is no separate Parts section for a native model');
+    const features=[...document.querySelectorAll('.sidebar-section')].find(section=>section.querySelector('[aria-label="Feature tree"]'));
+    assert.ok(features,'features have their own section');
+    assert.equal(features.querySelectorAll('.native-part').length,0,'the Features section does not repeat the parts');
+    assert.equal(document.querySelector('[aria-label="Collapse Selection section"]'),null);
+    const inspector=document.querySelector('[aria-label="Geometry inspector"]');
+    assert.equal(inspector.hidden,true);
+    await click(document.querySelector('.inspect-pick'));
+    assert.equal(inspector.hidden,false);
+    assert.match(inspector.textContent,/Face area/);
+    await act(async()=>document.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Escape'})));
+    assert.equal(inspector.hidden,true);
+    assert.match(features.textContent,/Select a part/);
+    assert.doesNotMatch(features.textContent,/Build failed/);
+    assert.equal(features.querySelector('.native-selection-filters,.native-feature-group,button[aria-label="Insert model"]'),null);
+    const add=document.querySelector('.sidebar-section-heading [aria-label="Add profile / plane"]');
+    assert.ok(add.disabled);
+    await click(partRow('Blade 2').querySelector('.native-part-row'));
+    assert.ok(features.querySelector('[data-step-id="feat:extrude"]'));
+    assert.match(inspector.textContent,/Part mass10 g/);
+    assert.equal(features.querySelector('[data-step-id="feat:frame"]'),null);
+    await click(add);
+    assert.ok(document.querySelector('.native-model-forms form'));
+    await act(async()=>window.dispatchEvent(new CustomEvent('cadpad-canvas-selection-changed',{detail:{
+      workspace:'native-ws',revision:'r1',entity:{instance_id:'Frame 1',entity_id:'face:2'}
+    }})));
+    assert.ok(features.querySelector('[data-step-id="feat:frame"]'));
+    assert.equal(features.querySelector('[data-step-id="feat:extrude"]'),null);
+    assert.ok(add.disabled);
+    assert.equal(document.querySelector('.native-model-forms form'),null);
+    await click(model.querySelector('.export-toggle'));
+    assert.equal(document.querySelector('.native-model-parts'),null,'collapsing the model hides its parts');
+    assert.equal(document.querySelectorAll('.native-part').length,0,'collapsed parts are not drawn anywhere else');
+    await click(rowOf('live-ws|cad/rotor.cadpad#$native').querySelector('.export-toggle'));
+    assert.equal(document.querySelectorAll('.native-model-parts .native-part').length,3,'expanding the model shows its parts again');
+
+    // A part picked in the viewport while its model is collapsed reveals and selects it.
+    await click(rowOf('live-ws|cad/rotor.cadpad#$native').querySelector('.export-toggle'));
+    await click(document.querySelector('[aria-label="Collapse Models section"]'));
+    assert.equal(document.querySelector('.native-model-parts'),null);
+    await act(async()=>window.dispatchEvent(new CustomEvent('cadpad-canvas-selection-changed',{detail:{
+      workspace:'native-ws',revision:'r1',entity:{instance_id:'Blade 1',entity_id:'face:1'}
+    }})));
+    assert.equal(document.querySelectorAll('.native-model-parts .native-part').length,3,'the model row opens to show the selected part');
+    assert.ok(document.querySelector('[aria-label="Collapse Models section"]'),'the Models section opens too');
+    assert.ok(partRow('Blade 1').classList.contains('selected'),'the picked part is selected in the tree');
+    await click(rowOf('live-ws|cad/rotor.cadpad#$native').querySelector('.export-toggle'));
+    assert.equal(document.querySelector('.native-model-parts'),null,'the user can still collapse it while the part stays selected');
+  }finally{
+    await act(async()=>root.unmount());
+  }
+});
+
+test('Model from Image is hidden for native projects',async()=>{
+  const root=createRoot(document.getElementById('root'));
+  try{
+    await act(async()=>root.render(React.createElement(ImageToModel,{
+      signedIn:true,signingIn:false,image:null,guidance:'',generating:false,versions:[],staged:0,disabled:false,
+      unavailableReason:'Model from Image is available for Python projects. Native models are edited with native tools.',
+      onSignIn:()=>{},onChoose:()=>{},onFile:()=>{},onClear:()=>{},onGuidance:()=>{},onGenerate:()=>{},onVersion:()=>{},onDismissVersions:()=>{},
+    })));
+    assert.match(document.querySelector('.image-model-unavailable').textContent,/available for Python projects/);
+    assert.equal(document.querySelector('.image-model-generate'),null,'the Generate action is hidden for native projects');
+    assert.equal(document.querySelector('.image-model-drop'),null);
+  }finally{
+    await act(async()=>root.unmount());
+    await rm(directory,{recursive:true,force:true});
+  }
+});

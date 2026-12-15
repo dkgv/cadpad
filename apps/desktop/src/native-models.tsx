@@ -1,0 +1,467 @@
+/**
+ * Native Models section (U03/U04/U05/U09). Renders the mock project catalog under
+ * Models with the Explorer's grouping, indentation, disclosure and ordering, and
+ * keeps the selected output, expansion and scroll position per project.
+ */
+import React,{useEffect,useMemo,useRef,useState} from 'react';
+import {createPortal} from 'react-dom';
+import {invoke} from '@tauri-apps/api/core';
+import {Icon,errorText as describeError} from './ui';
+import {FinderMenu,popupFinderMenu,nativeMenus,unusedFolderName,unusedModelName,resetSourceCatalogCache,FOLDER_DRAG_TYPE} from './source-catalog';
+import {writeMentionDrag} from './mention-drag';
+import {
+  buildNativeCatalog,flattenNativeCatalog,searchNativeCatalog,nativeRowName,nativeAncestors,findNativeRow,FILE_ENTRY,baseName,parentFolder,
+  type NativeCatalogMock,NativeCatalogNode,
+} from './native-catalog';
+import {readNativeProjectState,writeNativeProjectState,indexStatusText,indexErrorText,type IndexStatus,type NativeSelection,IDLE_INDEX_STATUS} from './native-ui-state';
+import {moveTreeFocus,rowBudget} from './native-keyboard';
+import {nativeRowGit,type NativeGitIndex,type LinkRepair} from './native-project-links';
+import {MANAGED_ACTION_LABEL,type ManagedFileAction,type ManagedFileRow} from './native-managed-files';
+
+export type NativeModelsTreeProps={
+  mock:NativeCatalogMock;
+  /** Model open in the canvas; drives `aria-current` and active reveal. */
+  active?:NativeSelection|null;
+  opening?:NativeSelection|null;
+  disabled?:boolean;
+  /** Filter text; the tree renders its own field when this is undefined. */
+  query?:string;
+  status?:IndexStatus;
+  /** Bump to scroll to and focus the active row, like Explorer's scope button. */
+  revealToken?:number;
+  /** Rows rendered before "Show more"; large projects render a bounded list. */
+  rowLimit?:number;
+  onOpen:(file:string,entry:string)=>void;
+  onPreview?:(row:NativeCatalogNode)=>void;
+  onRelink?:(row:NativeCatalogNode)=>void;
+  onMigrate?:(row:NativeCatalogNode)=>void;
+  /** Project workspace; enables the right-click menu (New Model, New Folder, Reveal in Finder). */
+  workspace?:string;
+  /** Called with the path of a model created from the tree, to open it. */
+  onNewModel?:(path:string)=>void;
+  onReferenceFolder?:(folder:string)=>void;
+  /** Git status marks for files and folders. */
+  git?:NativeGitIndex;
+  /** Links broken by a move, rename or deletion, each with repair options. */
+  repairs?:LinkRepair[];
+  onRepair?:(repair:LinkRepair,option:string)=>void;
+  /** Generated logic that is missing, conflicting or changed, filed under the model that owns it. */
+  managedFiles?:ManagedFileRow[];
+  onManagedAction?:(row:ManagedFileRow,action:ManagedFileAction)=>void;
+  /**
+   * Receives the list under the open model where its parts render. Pass a stable
+   * function such as a state setter: it is used as a ref.
+   */
+  onPartsHost?:(element:HTMLUListElement|null)=>void;
+  /** Changes when a part of the open model is selected: opens the model row and its folders. */
+  partsRevealToken?:number;
+};
+
+const GIT_LABEL:Record<string,string>={untracked:'New',added:'New',modified:'Changed',deleted:'Deleted',conflict:'Conflict'};
+
+const sameSelection=(left:NativeSelection|null|undefined,right:NativeSelection|null|undefined)=>
+  !!left&&!!right&&left.file===right.file&&left.entry===right.entry;
+
+const KIND_ICON=(row:NativeCatalogNode)=>row.kind==='folder'?'folder':row.kind==='export'?'export':row.kind==='import'?'import':row.kind==='legacy'?'file':row.kind==='modelFile'?'file':'model';
+
+/** A native model whose document can't be read or compiled. */
+const isBroken=(row:NativeCatalogNode)=>(row.kind==='model'||row.kind==='output'||row.kind==='modelFile')&&!!row.readOnlyReason;
+/** Rows that carry children and can be opened or closed by the user. */
+const expandable=(row:NativeCatalogNode)=>row.children.length>0;
+/** Group rows (a model or output with exports) start open; folders start collapsed. */
+const startsOpen=(row:NativeCatalogNode)=>row.kind==='model'||row.kind==='output';
+
+export function NativeModelsTree({
+  mock,active,opening,disabled,query,status=IDLE_INDEX_STATUS,revealToken=0,rowLimit=400,
+  workspace,onOpen,onPreview,onRelink,onMigrate,onNewModel,onReferenceFolder,git,repairs=[],onRepair,managedFiles=[],onManagedAction,onPartsHost,partsRevealToken,
+}:NativeModelsTreeProps){
+  const project=mock.project.id;
+  const roots=useMemo(()=>buildNativeCatalog(mock),[mock]);
+  const [state,setState]=useState(()=>readNativeProjectState(project));
+  const [stateProject,setStateProject]=useState(project);
+  const [filter,setFilter]=useState('');
+  const [clicked,setClicked]=useState<NativeSelection|null>(null);
+  const [menu,setMenu]=useState<string|null>(null);
+  const [preview,setPreview]=useState<string|null>(null);
+  const [limit,setLimit]=useState(rowLimit);
+  const scroller=useRef<HTMLDivElement>(null);
+  const superseded=useRef<NativeSelection[]>([]);
+  const savedScroll=useRef(0);
+  const wasFiltering=useRef(false);
+  const [finderMenu,setFinderMenu]=useState<{path:string;kind:'file'|'folder';x:number;y:number}|null>(null);
+  const [draft,setDraft]=useState<{type:'folder'|'model';parent:string;name:string;key:number}|null>(null);
+  const [draftBusy,setDraftBusy]=useState(false);
+  const draftBusyRef=useRef(false);
+  const draftInput=useRef<HTMLInputElement>(null);
+  const [fileError,setFileError]=useState('');
+
+  // Reset to the project's saved layout during render so a project switch never
+  // writes the previous project's state or reveals its selection in the new tree.
+  if(stateProject!==project){
+    setStateProject(project);
+    setState(readNativeProjectState(project));
+    setClicked(null);
+    setPreview(null);
+    setMenu(null);
+    setLimit(rowLimit);
+    setFinderMenu(null);
+    setDraft(null);
+    setFileError('');
+    superseded.current=[];
+  }
+  useEffect(()=>{writeNativeProjectState(project,state);},[project,state]);
+  useEffect(()=>{setLimit(rowLimit);},[rowLimit]);
+
+  const searchText=(query??filter).trim();
+  const search=useMemo(()=>searchNativeCatalog(roots,searchText),[roots,searchText]);
+
+  /** A late `active` response never replaces a newer selection. */
+  useEffect(()=>{
+    if(!active)return;
+    if(sameSelection(active,clicked)){setClicked(null);superseded.current=[];return;}
+    if(superseded.current.some(entry=>sameSelection(entry,active)))return;
+    // A pending local selection is newer than any `active` response that does not confirm it.
+  },[active?.file,active?.entry,clicked?.file,clicked?.entry]);
+
+  const selection=clicked??active??state.selected??null;
+  /** The model open in the canvas lists its parts under its own row. */
+  const partsRowId=onPartsHost&&active?`${project}|${active.file}#${active.entry}`:null;
+  const selectionId=selection?`${project}|${selection.file}#${selection.entry}`:null;
+  const openRowIds=(ids:string[])=>setState(current=>{
+    if(ids.every(id=>current.openRows.includes(id))&&!ids.some(id=>current.collapsedRows.includes(id)))return current;
+    return {...current,openRows:[...new Set([...current.openRows,...ids])],collapsedRows:current.collapsedRows.filter(id=>!ids.includes(id))};
+  });
+
+  // Active reveal: open the selected row and its branch once; the user can
+  // collapse it afterwards without a catalog refresh reopening it.
+  const revealedSelection=useRef<string|null>(null);
+  useEffect(()=>{
+    if(!selectionId||revealedSelection.current===selectionId)return;
+    const chain=nativeAncestors(roots,selectionId);
+    if(!chain)return;
+    revealedSelection.current=selectionId;
+    openRowIds([...chain.map(row=>row.id),selectionId]);
+  },[roots,selectionId]);
+
+  useEffect(()=>{
+    if(!partsRevealToken||!partsRowId)return;
+    const chain=nativeAncestors(roots,partsRowId);
+    if(!chain)return;
+    openRowIds([...chain.map(row=>row.id),partsRowId]);
+  },[partsRevealToken]);
+
+  const openIds=useMemo(()=>{
+    const open=new Set<string>(state.openRows);
+    for(const id of search.expand)open.add(id);
+    const closed=new Set(state.collapsedRows);
+    const result=new Set<string>();
+    const visit=(rows:NativeCatalogNode[])=>{
+      for(const row of rows){
+        if(row.kind==='folder'||row.kind==='modelFile'){if(open.has(row.id))result.add(row.id);}
+        else if((expandable(row)||row.id===partsRowId)&&startsOpen(row)&&!closed.has(row.id))result.add(row.id);
+        else if(open.has(row.id))result.add(row.id);
+        visit(row.children);
+      }
+    };
+    visit(roots);
+    return result;
+  },[roots,state.openRows,state.collapsedRows,search.expand,partsRowId]);
+
+  const rows=useMemo(()=>{
+    const visible=flattenNativeCatalog(roots,openIds);
+    const matched=searchText?visible.filter(row=>search.keep.has(row.id)):visible;
+    return rowBudget(matched,limit);
+  },[roots,openIds,search.keep,searchText,limit]);
+
+  // Clearing the filter restores the previous expansion and scroll position.
+  const filtering=searchText!=='';
+  useEffect(()=>{
+    const node=scroller.current;
+    if(!node)return;
+    if(filtering&&!wasFiltering.current)savedScroll.current=node.scrollTop;
+    else if(!filtering&&wasFiltering.current)node.scrollTop=savedScroll.current;
+    wasFiltering.current=filtering;
+  },[filtering]);
+
+  const revealActive=(focus:boolean)=>{
+    const node=scroller.current;
+    if(!node)return;
+    const row=node.querySelector<HTMLElement>('[aria-current="true"]')?.closest<HTMLElement>('.native-row');
+    if(!row)return;
+    node.scrollTop=Math.max(0,row.offsetTop-(node.clientHeight||0)/2);
+    if(focus)row.focus({preventScroll:true});
+  };
+  const activeSeen=useRef<string|null>(null);
+  useEffect(()=>{
+    if(!selectionId||activeSeen.current===selectionId)return;
+    activeSeen.current=selectionId;
+    revealActive(false);
+  },[selectionId,rows.rows.length]);
+  useEffect(()=>{
+    if(!revealToken||!selectionId)return;
+    revealActive(true);
+  },[revealToken]);
+
+  const setOpen=(row:NativeCatalogNode,open:boolean)=>{
+    setState(current=>{
+      const openRows=open?[...new Set([...current.openRows,row.id])]:current.openRows.filter(id=>id!==row.id);
+      const collapsedRows=open?current.collapsedRows.filter(id=>id!==row.id):[...new Set([...current.collapsedRows,row.id])];
+      return {...current,openRows,collapsedRows};
+    });
+  };
+  const choose=(row:NativeCatalogNode)=>{
+    if(row.kind==='export'||row.kind==='import'){
+      setPreview(row.id);onPreview?.(row);return;
+    }
+    if(row.kind==='legacy'){setPreview(row.id);onPreview?.(row);return;}
+    // A model that cannot be read or built explains why instead of silently ignoring the click.
+    if(row.readOnlyReason){setPreview(row.id);return;}
+    if(disabled)return;
+    const next={file:row.file,entry:row.entry};
+    if(clicked)superseded.current=[...superseded.current,clicked];
+    setClicked(next);
+    setState(current=>({...current,selected:next}));
+    const chain=nativeAncestors(roots,row.id);
+    if(chain)openRowIds([...chain.map(ancestor=>ancestor.id),row.id]);
+    onOpen(next.file,next.entry);
+  };
+
+  /** Folder that holds new files created from `row`: the folder itself, or the row's parent folder. */
+  const draftParent=(path:string,kind:'file'|'folder')=>kind==='folder'?path:parentFolder(path);
+  const takenPaths=()=>{
+    const taken=new Set<string>(mock.folders??[]);
+    const visit=(nodes:NativeCatalogNode[])=>{for(const node of nodes){taken.add(node.path);if(node.file)taken.add(node.file);visit(node.children);}};
+    visit(roots);
+    return taken;
+  };
+  const findFolder=(nodes:NativeCatalogNode[],path:string):NativeCatalogNode|null=>{
+    for(const node of nodes){
+      if(node.kind==='folder'&&node.path===path)return node;
+      const found=findFolder(node.children,path);
+      if(found)return found;
+    }
+    return null;
+  };
+  const openFolder=(path:string)=>{
+    if(!path)return;
+    const folder=findFolder(roots,path);
+    if(!folder)return;
+    const ids=[...(nativeAncestors(roots,folder.id)??[]).map(row=>row.id),folder.id];
+    setState(current=>({...current,openRows:[...new Set([...current.openRows,...ids])],collapsedRows:current.collapsedRows.filter(id=>!ids.includes(id))}));
+  };
+  const startDraft=(type:'folder'|'model',path:string,kind:'file'|'folder')=>{
+    setFinderMenu(null);
+    setMenu(null);
+    setFileError('');
+    const parent=draftParent(path,kind);
+    const name=type==='folder'?unusedFolderName(parent,takenPaths()):unusedModelName(parent,takenPaths());
+    openFolder(parent);
+    setDraft({type,parent,name,key:Date.now()});
+  };
+  const reveal=(path:string)=>{
+    setFinderMenu(null);
+    setMenu(null);
+    if(!workspace)return;
+    void invoke('reveal_in_finder',{workspace,path}).catch(error=>setFileError(describeError(error)));
+  };
+  const cancelDraft=()=>{if(!draftBusyRef.current)setDraft(null);};
+  const commitDraft=()=>{
+    if(!workspace||!draft||draftBusyRef.current)return;
+    let name=draft.name.trim();
+    if(!name||name.includes('/')||name==='.'||name==='..'){
+      setFileError(draft.type==='folder'?'Enter a folder name without slashes':'Enter a model file name without slashes');
+      draftInput.current?.focus();
+      draftInput.current?.select();
+      return;
+    }
+    if(draft.type==='model'&&!/\.(py|cadpad)$/.test(name))name=`${name}.cadpad`;
+    const path=draft.parent?`${draft.parent}/${name}`:name;
+    draftBusyRef.current=true;
+    setDraftBusy(true);
+    setFileError('');
+    void invoke<{path:string}>(draft.type==='folder'?'create_project_directory':'create_project_model',{workspace,path}).then(created=>{
+      const type=draft.type;
+      setDraft(null);
+      resetSourceCatalogCache();
+      if(type==='model')onNewModel?.(created.path);
+    }).catch(error=>{
+      setFileError(describeError(error));
+      draftInput.current?.focus();
+      draftInput.current?.select();
+    }).finally(()=>{draftBusyRef.current=false;setDraftBusy(false);});
+  };
+  useEffect(()=>{
+    if(!draft)return;
+    draftInput.current?.focus();
+    const name=draftInput.current?.value??'';
+    const dot=draft.type==='model'?name.lastIndexOf('.'):-1;
+    draftInput.current?.setSelectionRange(0,dot>0?dot:name.length);
+  },[draft?.key]);
+  const rowFilePath=(row:NativeCatalogNode)=>row.kind==='folder'?row.path:row.file||row.path;
+  const showFinderMenu=(event:React.MouseEvent,row:NativeCatalogNode)=>{
+    if(!workspace)return;
+    const path=rowFilePath(row);
+    if(!path)return;
+    event.preventDefault();
+    event.stopPropagation();
+    const kind=row.kind==='folder'?'folder':'file';
+    const x=event.clientX,y=event.clientY;
+    setFileError('');
+    setMenu(null);
+    if(nativeMenus){
+      void popupFinderMenu(()=>startDraft('model',path,kind),()=>startDraft('folder',path,kind),()=>reveal(path)).catch(()=>setFinderMenu({path,kind,x,y}));
+      return;
+    }
+    setFinderMenu({path,kind,x,y});
+  };
+  const rowDrag=(row:NativeCatalogNode):React.HTMLAttributes<HTMLElement>=>{
+    const path=rowFilePath(row);
+    if(!path||row.missing)return {};
+    return {draggable:true,onDragStart:event=>{
+      event.stopPropagation();
+      if(row.kind==='folder'){
+        if(!onReferenceFolder){event.preventDefault();return;}
+        event.dataTransfer.setData(FOLDER_DRAG_TYPE,path);
+        event.dataTransfer.setData('text/plain',path);
+        event.dataTransfer.effectAllowed='copy';
+        return;
+      }
+      writeMentionDrag(event.dataTransfer,[path]);
+    }};
+  };
+
+  const rowActions=(row:NativeCatalogNode)=>{
+    const items:Array<{id:string;label:string;onClick:()=>void}>=[];
+    // Folder actions live in the right-click menu (New Model, New Folder, Reveal in Finder); drag references a folder.
+    if(row.kind==='legacy'&&onMigrate)items.push({id:'migrate',label:'Migrate…',onClick:()=>onMigrate(row)});
+    if((row.kind==='export'||row.kind==='import')&&row.missing&&onRelink)items.push({id:'relink',label:'Relink…',onClick:()=>onRelink(row)});
+    return items;
+  };
+
+  const renderRow=(row:NativeCatalogNode)=>{
+    const open=openIds.has(row.id);
+    const label=(
+      <>
+        <Icon name={KIND_ICON(row)} size={row.kind==='folder'?14:13}/>
+        <span className={row.kind==='folder'?'tree-label':'library-model-name'}>{row.label}</span>
+        {(row.kind==='model'||row.kind==='output')&&<small className="library-source-file">{baseName(row.file)}</small>}
+        {row.badge&&<small className="export-hint">{row.badge}</small>}
+        {row.stale&&<small className="export-stale" role="img" aria-label="Out of date: the source or the exported file changed">stale</small>}
+        {row.missing&&<small className="native-missing" role="img" aria-label="File missing">missing</small>}
+        {isBroken(row)&&<small className="native-broken" role="img" aria-label="Can’t be built" title={row.readOnlyReason}>error</small>}
+      </>
+    );
+    const current=selectionId===row.id?'true':undefined;
+    const busy=!!opening&&sameSelection({file:row.file,entry:row.entry},opening)||undefined;
+    const change=nativeRowGit(row,git);
+    const mark=change?change==='added'||change==='untracked'?'git-new':`git-${change}`:'';
+    const disclosure=expandable(row)||row.id===partsRowId?(
+      <button type="button" className="export-toggle" aria-expanded={open} aria-label={`${open?'Hide':'Show'} contents of ${row.label}`}
+        onClick={()=>setOpen(row,!open)}><Icon name="chevron" size={12}/></button>
+    ):null;
+    const actions=rowActions(row);
+    const rowButton=row.kind==='folder'||row.kind==='modelFile'
+      ?<button type="button" className={`library-file-link${mark?` ${mark}`:''}`} data-native-row={row.id} data-row-id={row.id} aria-label={change?nativeRowName(row)+', '+GIT_LABEL[change]:nativeRowName(row)} title={change?`${row.path} · ${GIT_LABEL[change]}`:row.path}
+        aria-expanded={open} aria-current={current} onClick={()=>setOpen(row,!open)}>{label}{mark?<i className="git-dot" aria-hidden="true"/>:null}</button>
+      :<button type="button" className={`library-part-link${mark?` ${mark}`:''}`} data-native-row={row.id} data-row-id={row.id} aria-label={change?nativeRowName(row)+', '+GIT_LABEL[change]:nativeRowName(row)} title={change?`${row.path} · ${GIT_LABEL[change]}`:row.path} disabled={disabled&&!row.readOnlyReason}
+        aria-current={current} aria-busy={busy||undefined} aria-pressed={preview===row.id?true:undefined}
+        onClick={()=>choose(row)}>{label}{mark?<i className="git-dot" aria-hidden="true"/>:null}</button>;
+    return <li key={row.id} tabIndex={-1} className={`native-row native-row-${row.kind}${current?' selected':''}${row.missing?' is-missing':''}${isBroken(row)?' is-broken':''}`}
+      data-row-id={row.id} data-depth={row.depth} data-kind={row.kind} style={{paddingLeft:`${row.depth*12}px`}}
+      onContextMenu={event=>showFinderMenu(event,row)} {...rowDrag(row)}>
+      <div className="native-row-line">
+        {disclosure}
+        {rowButton}
+        {row.kind==='legacy'&&<button type="button" className="native-row-action" disabled={disabled||!onMigrate} onClick={()=>onMigrate?.(row)}>Migrate…</button>}
+        {(row.kind==='export'||row.kind==='import')&&<button type="button" className="native-row-action" aria-label={`Open ${row.label}`} onClick={()=>onOpen(row.path,FILE_ENTRY)}>Open</button>}
+        {row.kind==='export'&&row.missing&&onRelink&&<button type="button" className="native-row-action" disabled={disabled} aria-label={`Relink ${row.label}`} onClick={()=>onRelink(row)}>Relink…</button>}
+        {!!actions.length&&<button type="button" className="native-row-action" aria-haspopup="menu" aria-expanded={menu===row.id}
+          aria-label={`More actions for ${row.label}`} onClick={()=>setMenu(menu===row.id?null:row.id)}>⋯</button>}
+      </div>
+      {menu===row.id&&<div role="menu" className="native-row-menu" aria-label={`Actions for ${row.label}`}>
+        {actions.map(action=><button key={action.id} type="button" role="menuitem" disabled={disabled} onClick={()=>{setMenu(null);action.onClick();}}>{action.label}</button>)}
+      </div>}
+    </li>;
+  };
+
+  const draftRow=(depth:number)=>draft&&<li key={`__draft-${draft.key}`} className="native-row native-draft-row" style={{paddingLeft:`${depth*12}px`}}>
+    <div className="native-row-line">
+      <Icon name={draft.type==='folder'?'folder':'file'} size={draft.type==='folder'?14:13}/>
+      <input ref={draftInput} aria-label={draft.type==='folder'?'New folder name':'New model name'} value={draft.name} disabled={draftBusy}
+        onChange={event=>setDraft(current=>current?{...current,name:event.target.value}:null)}
+        onKeyDown={event=>{if(event.key==='Enter'){event.preventDefault();commitDraft();}if(event.key==='Escape'){event.preventDefault();cancelDraft();}}}
+        onBlur={()=>{if(draftBusy)return;if(draft.name.trim())commitDraft();else cancelDraft();}}/>
+    </div>
+  </li>;
+  const treeRows=()=>{
+    const out:React.ReactNode[]=[];
+    const parentIndex=draft&&draft.parent?rows.rows.findIndex(row=>row.kind==='folder'&&row.path===draft.parent):-1;
+    if(draft&&parentIndex<0)out.push(draftRow(0));
+    rows.rows.forEach((row,index)=>{
+      out.push(renderRow(row));
+      if(row.id===partsRowId&&openIds.has(row.id)&&onPartsHost)out.push(<li key="$parts" className="native-model-parts" style={{paddingLeft:`${(row.depth+1)*12}px`}}>
+        <ul ref={onPartsHost} className="native-tree" aria-label="Parts in this model"/>
+      </li>);
+      if(draft&&index===parentIndex)out.push(draftRow(row.depth+1));
+    });
+    return out;
+  };
+  const finderMenuNode=finderMenu&&createPortal(<FinderMenu x={finderMenu.x} y={finderMenu.y}
+    onNewModel={()=>startDraft('model',finderMenu.path,finderMenu.kind)} onNewFolder={()=>startDraft('folder',finderMenu.path,finderMenu.kind)}
+    onReveal={()=>reveal(finderMenu.path)} onDismiss={()=>setFinderMenu(null)}/>,document.body);
+
+  const statusText=indexStatusText(status);
+  const errorText=indexErrorText(status);
+  const previewNode=preview?findNativeRow(roots,preview):null;
+  const managedIssues=managedFiles.filter(row=>row.state!=='ok');
+
+  return <div className="native-models" onKeyDown={event=>{
+    if(event.key!=='ArrowDown'&&event.key!=='ArrowUp'&&event.key!=='Home'&&event.key!=='End')return;
+    if(!scroller.current?.contains(event.target as Node))return;
+    if(!moveTreeFocus(scroller.current,event.key,event.target as HTMLElement))return;
+    event.preventDefault();
+  }}>
+    {query===undefined&&<div className="explorer-filter">
+      <Icon name="search" size={15}/>
+      <input type="search" aria-label="Search native models" placeholder="Search models…" value={filter} disabled={disabled}
+        onChange={event=>{setFilter(event.target.value);setLimit(rowLimit);}} onKeyDown={event=>{if(event.key==='Escape')setFilter('');}}/>
+      {!!filter&&<button type="button" className="icon-button" aria-label="Clear native model search" onClick={()=>setFilter('')}><Icon name="close" size={13}/></button>}
+    </div>}
+    {!!statusText&&<span className="sidebar-section-loading native-models-status" role="status" aria-label={statusText}>{statusText}</span>}
+    {!!errorText&&<p role="alert" className="native-models-error">{errorText}</p>}
+    {!!fileError&&<p role="alert" className="native-models-error">{fileError}</p>}
+    {!!repairs.length&&<section className="native-repairs" aria-label="Links to repair">
+      {repairs.map(repair=><p key={repair.id} role="alert" className="native-repair">{repair.reason}
+        {repair.options.map(option=><button key={option} type="button" disabled={disabled} onClick={()=>onRepair?.(repair,option)}>{option}</button>)}
+      </p>)}
+    </section>}
+    {!!managedIssues.length&&<section className="native-managed-files" aria-label="Generated logic needs attention">
+      {managedIssues.map(row=><p key={row.digest} role="alert" className="native-managed-row">{row.message}
+        {row.actions.map(action=><button key={action} type="button" disabled={disabled} onClick={()=>onManagedAction?.(row,action)}>{MANAGED_ACTION_LABEL[action]}</button>)}
+      </p>)}
+    </section>}
+    <div ref={scroller} className="native-models-scroll">
+      <nav aria-label="Native models">
+        {rows.rows.length||draft
+          ?<ul className="native-tree">{treeRows()}</ul>
+          :<p className="muted" role="status">{searchText?'No matching models.':'No models in this project.'}</p>}
+        {rows.hidden>0&&<button type="button" className="native-show-more" onClick={()=>setLimit(value=>value+rowLimit)}>Show {Math.min(rows.hidden,rowLimit)} more</button>}
+      </nav>
+    </div>
+    {previewNode&&<div className="native-asset-preview" role="region" aria-label={`Details of ${previewNode.label}`}>
+      <header><strong>{previewNode.label}</strong><button type="button" className="icon-button" aria-label="Close preview" onClick={()=>setPreview(null)}><Icon name="close" size={12}/></button></header>
+      <p className="native-asset-kind">{previewNode.kind==='legacy'?'Legacy Python model':isBroken(previewNode)?'This model can’t be built':previewNode.kind==='export'
+        ?`Exported ${(previewNode.format??'step').toUpperCase()}`:`Imported ${(previewNode.format??'step').toUpperCase()}`}</p>
+      <p className="muted">{isBroken(previewNode)?previewNode.file:previewNode.note??previewNode.path}</p>
+      {previewNode.stale&&<p className="export-stale" role="status">Out of date: the source changed since this file was exported.</p>}
+      {previewNode.missing&&<p role="status">File is missing at this location. Relink it to keep the model using it.</p>}
+      {previewNode.readOnlyReason&&(isBroken(previewNode)?<pre className="native-broken-reason">{previewNode.readOnlyReason}</pre>:<p className="muted">{previewNode.readOnlyReason}</p>)}
+      <div className="native-preview-actions">
+        {previewNode.kind!=='legacy'&&!isBroken(previewNode)&&<button type="button" disabled={disabled} onClick={()=>onOpen(previewNode.path,FILE_ENTRY)}>Open</button>}
+        {previewNode.missing&&onRelink&&<button type="button" disabled={disabled} onClick={()=>onRelink(previewNode)}>Relink…</button>}
+        {previewNode.kind==='legacy'&&onMigrate&&<button type="button" disabled={disabled} onClick={()=>onMigrate(previewNode)}>Migrate…</button>}
+      </div>
+    </div>}
+    {finderMenuNode}
+  </div>;
+}

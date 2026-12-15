@@ -23,9 +23,9 @@ test('source candidates use generic labels and shared Explorer sections',async()
  assert.equal(unusedFolderName('cad',['cad/parts']),'untitled folder');
  assert.equal(unusedFolderName('cad',['cad/untitled folder','cad/untitled folder 2']),'untitled folder 3');
  assert.equal(unusedFolderName('',['untitled folder']),'untitled folder 2');
- assert.equal(unusedModelName('cad',['cad/brake.py']),'untitled.py');
- assert.equal(unusedModelName('cad',['cad/untitled.py']),'untitled 2.py');
- assert.equal(NEW_MODEL_BUILDER,'model');
+ assert.equal(unusedModelName('cad',['cad/brake.py']),'untitled.cadpad');
+ assert.equal(unusedModelName('cad',['cad/untitled.cadpad']),'untitled 2.cadpad');
+ assert.equal(NEW_MODEL_BUILDER,'$native');
  const inherited=indexGit([{path:'cad',change:'untracked',directory:true},{path:'cad/brake.py',change:'modified',directory:false},{path:'zoo/nested/yoke.py',change:'untracked',directory:false}]);
  assert.equal(fileGit('cad/brake.py',inherited),'modified');
  assert.equal(fileGit('cad/axle.py',inherited),'untracked');
@@ -36,7 +36,7 @@ test('source candidates use generic labels and shared Explorer sections',async()
  try{
   await act(async()=>root.render(React.createElement(SourceCatalog,{workspace:'ws',revision:'r1',onChoose:(...args)=>chosen.push(args)})));
   assert.equal(calls.filter(([command])=>command==='project_source_index').length,1);
-  assert.match(document.querySelector('.library-inference').textContent,/inferred from source/);
+  assert.match(document.querySelector('.library-inference').textContent,/models in this project/);
   assert.doesNotMatch(document.body.textContent,/detected parts|parts and assemblies|Assembly|Component/);
 
   assert.match(document.body.textContent,/2 folders · 4 geometry candidates/);
@@ -200,12 +200,12 @@ test('source candidates use generic labels and shared Explorer sections',async()
   await act(async()=>finderItem('New Model').click());
   const modelDraft=document.querySelector('[aria-label="New model name"]');
   assert.ok(modelDraft,'New Model starts an inline name field');
-  assert.equal(modelDraft.value,'untitled.py');
+  assert.equal(modelDraft.value,'untitled.cadpad');
   await act(async()=>{Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype,'value').set.call(modelDraft,'knob');modelDraft.dispatchEvent(new dom.window.Event('input',{bubbles:true}));});
   await act(async()=>modelDraft.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Enter',bubbles:true})));
   await act(async()=>undefined);
-  assert.deepEqual(calls.findLast(call=>call[0]==='create_project_model'),['create_project_model',{workspace:'ws',path:'cad/knob.py'}],'a model is created inside the right-clicked directory');
-  assert.deepEqual(opened,['cad/knob.py'],'creating a model opens it in a canvas tab');
+  assert.deepEqual(calls.findLast(call=>call[0]==='create_project_model'),['create_project_model',{workspace:'ws',path:'cad/knob.cadpad'}],'a model is created inside the right-clicked directory');
+  assert.deepEqual(opened,['cad/knob.cadpad'],'creating a model opens it in a canvas tab');
   assert.equal(document.querySelector('[aria-label="New model name"]'),null,'creating a model clears the draft');
   await openFinderMenu(finderPin);
   await act(async()=>document.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Escape',bubbles:true})));
@@ -464,6 +464,26 @@ test('source candidates use generic labels and shared Explorer sections',async()
   await openFormatsMenu(rail);
   await act(async()=>[...document.querySelectorAll('.explorer-menu [role="menuitem"]')].find(item=>item.textContent==='Reveal in Finder').click());
   assert.deepEqual(calls.findLast(call=>call[0]==='reveal_in_finder'),['reveal_in_finder',{workspace:'formats',path:'parts/rail.step'}],'the collapsed format row reveals a file');
+
+  const nativeBuilder=label=>({id:'$native',kind:'model_file',label,available:true,reason:'',line:1});
+  const stlEntry=(path,extra)=>({path,description:'CAD file',diagnostic:null,builders:[{id:'$file',kind:'model_file',label:path.split('/').pop(),available:true,reason:'',line:0}],...extra});
+  const exportFiles=[
+    {path:'frame.cadpad',description:'Native CAD model',diagnostic:null,builders:[nativeBuilder('frame')]},
+    stlEntry('out/frame-print.stl',{exported_from:{source:'frame.cadpad',builder:'$native'},stale:true}),
+    stlEntry('out/orphan.stl',{exported_from:{source:'deleted.cadpad',builder:'$native'},stale:false}),
+  ];
+  globalThis.__indexInvoke=async(...args)=>{calls.push(args);return args[0]==='project_source_index'?{files:exportFiles,directories:['out']}:{files:[]};};
+  await act(async()=>root.render(React.createElement(SourceCatalog,{workspace:'exports',revision:'r1',compact:true,onChoose:()=>{}})));
+  const exportsNav=document.querySelector('[aria-label="Indexed models"]');
+  const nested=exportsNav.querySelector('ul.export-children');
+  assert.ok(nested,'an exported STL nests under its source');
+  assert.equal(nested.closest('li').querySelector(':scope>button .library-model-name').textContent,'frame');
+  assert.deepEqual([...nested.querySelectorAll('.library-model-name')].map(node=>node.textContent),['frame-print.stl']);
+  assert.ok(nested.querySelector('.export-hint')&&nested.querySelector('.export-stale'),'the nested row is marked exported and stale');
+  assert.equal(exportsNav.querySelectorAll('.export-children').length,1);
+  assert.ok([...exportsNav.querySelectorAll('.library-model-name')].some(node=>node.textContent==='orphan.stl')||[...exportsNav.querySelectorAll('summary .tree-label')].some(node=>node.textContent==='out'),'an STL whose source is gone stays an ordinary entry');
+  await act(async()=>exportsNav.querySelector('.export-toggle').click());
+  assert.equal(exportsNav.querySelector('ul.export-children'),null,'the nested list collapses');
 
  }finally{await act(async()=>root.unmount());dom.window.close();await rm(directory,{recursive:true,force:true});delete globalThis.__indexInvoke;}
 });

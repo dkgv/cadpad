@@ -4,7 +4,8 @@ import {App,hasUnsavedChanges,type Project} from './app';
 import {DockArea,DockContent,group,groups,placeTab,placeTabs,removeTab,updateGroup,validateDock,dockId,type DockNode,type DockTab,type DockEdge} from './dock-layout';
 import {DockDragProvider,DockOuterTarget,type DockDragPayload} from './dock-drag';
 import type {SessionHost,ToolTab,MessageSink,SelectionContext,FacePickCanvas} from './session-host';
-import {Icon,ModelOpening} from './ui';
+import {Icon,ModelOpening,ModelOpenFailure} from './ui';
+import {StartupFailure} from './startup';
 import {measureModelOpen} from './model-open-timing';
 import {StlPreview,StlPreviewStream} from './stl-preview';
 import {rememberRecentModel} from './quick-model';
@@ -15,7 +16,7 @@ import {toggleGridVisible,useGridVisible} from './grid-preference';
 import './workbench.css';
 
 type Area='canvas'|'left'|'right';
-type DocumentTab={kind?:'changes';id:string;workspace:string;name:string;dirty:boolean;projectHome?:boolean;pending?:boolean;opening?:boolean;checkingSource?:boolean;modelEntry?:{entry:string;builder:string;project:string}};
+type DocumentTab={kind?:'changes';id:string;workspace:string;name:string;dirty:boolean;projectHome?:boolean;pending?:boolean;opening?:boolean;failure?:string;checkingSource?:boolean;modelEntry?:{entry:string;builder:string;project:string}};
 type ModelOpen={identity:string;cancelled:boolean;dropped:boolean;reused:boolean;docClosed:boolean;workspace:string;jobId:string;docId:string;promise:Promise<void>};
 function modelJob(job:unknown):{id:string;state:string}|undefined{
   if(!job||typeof job!=='object')return;
@@ -38,7 +39,9 @@ function modelTabTitle(project:Project|undefined,fallback:string,entry?:{builder
     const basename=entry.entry?.split(/[\\/]/).pop();
     if(builder==='$file'&&basename)return basename;
     const filename=basename?.replace(/\.[^.]+$/,'');
-    return titleCase(builder==='model'&&filename?filename:builder);
+    // `model` and internal entries such as `$native` name the file, not a builder the user picked.
+    if((builder==='model'||builder.startsWith('$'))&&filename)return titleCase(filename);
+    return titleCase(builder.replace(/^\$/,''));
   }
   // A generated view left on the project root is not a model the user opened.
   if(project?.model_entry)return fallback;
@@ -317,7 +320,24 @@ export function Workbench(){
     }
     throw new Error('The model is still building; try again shortly');
   }
-  async function openModel(document:string,entry:string,builder:string,sourceReload?:Promise<void>,repair=false){
+  /** Stops every queued or running build of a model view that is no longer wanted. */
+  function stopBuilds(workspace:string){
+    const view=projects.current.get(workspace);
+    for(const job of view?.activity??[])if(job.state==='queued'||job.state==='running')void invoke('stop',{workspace,jobId:job.id}).catch(()=>{});
+  }
+  /** Closing a model tab cancels its pending build; a still-opening tab releases its view. */
+  function cancelClosedBuilds(ids:string[]){
+    const current=state.current;if(!current)return;
+    for(const id of ids){
+      const doc=current.documents.find(item=>item.id===id);
+      if(!doc?.modelEntry)continue;
+      const open=[...openingModels.current.values()].find(item=>item.docId===id&&!item.cancelled);
+      if(open){releaseOpen(open);continue;}
+      if(doc.pending||current.documents.some(item=>!ids.includes(item.id)&&item.workspace===doc.workspace))continue;
+      if(projects.current.get(doc.workspace)?.model_parent)stopBuilds(doc.workspace);
+    }
+  }
+  async function openModel(document:string,entry:string,builder:string,sourceReload?:Promise<void>,repair=false,retryDoc?:string){
     const started=performance.now();
     const current=state.current,source=current?.documents.find(doc=>doc.id===document)
       ??(chromeDocument.current?.document.id===document?chromeDocument.current.document:undefined);
@@ -326,6 +346,7 @@ export function Workbench(){
     const root=current.documents.find(doc=>doc.workspace===project&&!doc.modelEntry)||source;
     const identity=JSON.stringify([project,entry,builder]);
     const existing=current.documents.find(doc=>!doc.pending&&doc.modelEntry?.project===project&&doc.modelEntry.entry===entry&&doc.modelEntry.builder===builder);
+    const retrying=retryDoc?current.documents.find(doc=>doc.id===retryDoc&&doc.pending):undefined;
     const pending=openingModels.current.get(identity);
     if(pending&&!pending.cancelled){
       if(current.documents.some(doc=>doc.id===pending.docId)){
@@ -349,7 +370,7 @@ export function Workbench(){
     const open:ModelOpen={identity,cancelled:false,dropped:false,reused:false,docClosed:false,workspace:'',jobId:'',docId:'',promise:Promise.resolve()};
     const timing=measureModelOpen(entry,builder,started,()=>open.reused);
     openingModels.current.set(identity,open);
-    const placeholder:DocumentTab=existing??{id:dockId(),workspace:project,name:modelTabTitle(undefined,entry,{entry,builder}),dirty:false,pending:true,opening:true,modelEntry:{entry,builder,project}};
+    const placeholder:DocumentTab=existing??retrying??{id:dockId(),workspace:project,name:modelTabTitle(undefined,entry,{entry,builder}),dirty:false,pending:true,opening:true,modelEntry:{entry,builder,project}};
     open.docId=placeholder.id;
     if(!existing)openTimings.current.set(placeholder.id,timing);
     let preview:Channel<ArrayBuffer>|undefined;
@@ -361,7 +382,8 @@ export function Workbench(){
         if(!open.cancelled&&state.current?.documents.some(doc=>doc.id===open.docId&&doc.opening))stream.push(chunk);
       };
     }
-    if(!existing)update(layout=>{
+    if(retrying)update(layout=>({...layout,documents:layout.documents.map(doc=>doc.id===open.docId?{...doc,opening:true,failure:undefined}:doc)}));
+    else if(!existing)update(layout=>{
       const target=groups(layout.canvas).find(pane=>pane.tabs.includes(layout.focus))||groups(layout.canvas)[0];
       return {...layout,documents:[...layout.documents,placeholder],canvas:placeTab(layout.canvas,placeholder.id,target.id),focus:placeholder.id};
     });
@@ -396,12 +418,21 @@ export function Workbench(){
         if(existing)openTimings.current.set(existing.id,timing);
         if(modelViews.current.size>=128&&!modelViews.current.has(identity))modelViews.current.delete(modelViews.current.keys().next().value!);
         modelViews.current.set(identity,{workspace:result.project.workspace_id,sourceRevision:sourceProject.revision});
+        // The tab now shows a fresh view: the build of the one it replaces is superseded.
+        if(existing&&existing.workspace!==result.project.workspace_id)stopBuilds(existing.workspace);
         projects.current.set(result.project.workspace_id,result.project);
-        update(layout=>({...layout,documents:layout.documents.map(doc=>doc.id===open.docId?{...doc,workspace:result.project.workspace_id,pending:false,opening:true,dirty:hasUnsavedChanges(result.project)}:doc)}));
+        update(layout=>({...layout,documents:layout.documents.map(doc=>doc.id===open.docId?{...doc,workspace:result.project.workspace_id,pending:false,opening:true,failure:undefined,dirty:hasUnsavedChanges(result.project)}:doc)}));
         if(open.cancelled)releaseOpen(open);
       }catch(error){
-        if(!open.cancelled&&state.current?.projectWorkspace===project&&!removedFile(error))setFailure(describeError(error));
-        if(!existing)closeDocument(open.docId);
+        const gone=removedFile(error);
+        const live=!open.cancelled&&state.current?.projectWorkspace===project&&state.current.documents.some(doc=>doc.id===open.docId);
+        if(!existing&&live&&!gone){
+          // Never leave the spinner up: the tab shows the failure with a Retry.
+          update(layout=>({...layout,documents:layout.documents.map(doc=>doc.id===open.docId?{...doc,opening:false,pending:true,failure:describeError(error)}:doc)}));
+        }else{
+          if(!open.cancelled&&state.current?.projectWorkspace===project&&!gone)setFailure(describeError(error));
+          if(!existing)closeDocument(open.docId);
+        }
       }finally{
         if(openingModels.current.get(identity)===open){
           openingModels.current.delete(identity);
@@ -454,7 +485,7 @@ export function Workbench(){
     return {...current,documents:existing?current.documents:[...current.documents,doc],canvas:placeTab(current.canvas,doc.id,target.id),focus:doc.id};
   });}
   function closeChanges(){const doc=state.current?.documents.find(doc=>doc.kind==='changes');if(doc)closeTabs('canvas',[doc.id]);}
-  function closeTabs(area:Area,ids:string[]){if(!ids.length)return;update(current=>{
+  function closeTabs(area:Area,ids:string[]){if(!ids.length)return;cancelClosedBuilds(ids);update(current=>{
     const owner=groups(current.canvas).find(pane=>pane.tabs.includes(current.focus));
     let tree=current[area];
     for(const id of ids)tree=removeTab(tree,id);
@@ -758,7 +789,7 @@ export function Workbench(){
     // Closed model views can hold large scene metadata; reopening fetches a fresh project.
     for(const workspace of projects.current.keys())if(!workspaces.has(workspace)&&workspace!==layout?.projectWorkspace)projects.current.delete(workspace);
   },[layout?.documents]);
-  if(!layout)return <div className="cadpad-startup" role={failure?'alert':'status'}>{failure||<div className="cadpad-loading"><span className="cadpad-loading-mark" aria-hidden="true"/><span>Opening your workspace…</span></div>}</div>;
+  if(!layout)return failure?<StartupFailure title="Cadpad couldn’t open your workspace" message={failure}/>:<div className="cadpad-startup" role="status"><div className="cadpad-loading"><span className="cadpad-loading-mark" aria-hidden="true"/><span>Opening your workspace…</span></div></div>;
   const activeGroups=groups(layout.canvas),visible=new Set(activeGroups.map(g=>g.active));
   const visibleTools=layout.expanded.filter(id=>groups(layout.left).concat(groups(layout.right)).some(g=>g.tabs.includes(id)));
   const docs=Object.fromEntries(layout.documents.map(doc=>[doc.id,{id:doc.id,title:doc.name,dirty:doc.dirty,icon:doc.kind==='changes'?'file' as const:'cube' as const}]));
@@ -815,10 +846,12 @@ export function Workbench(){
       <span className="visually-hidden" role="status">{switcher.tabs[switcher.index]?.title}</span>
     </div>}
     <StatusBar barRef={setStatus}/>
-    {layout.documents.filter(doc=>doc.opening).map(doc=>{
+    {layout.documents.filter(doc=>doc.opening||doc.failure).map(doc=>{
       const preview=previews.current.get(doc.id);
       return <DockContent key={`opening:${doc.id}`} host={host(doc.id)}>
-        <ModelOpening/>{preview&&visible.has(doc.id)&&<StlPreview {...preview}/>}
+        {doc.failure&&doc.modelEntry
+          ?<ModelOpenFailure title={doc.name} message={doc.failure} onRetry={()=>void openModel(doc.id,doc.modelEntry!.entry,doc.modelEntry!.builder,undefined,false,doc.id)}/>
+          :<><ModelOpening title={doc.name}/>{preview&&visible.has(doc.id)&&<StlPreview {...preview}/>}</>}
       </DockContent>;
     })}
     {[...layout.documents,...(chromeDocument.current&&!layout.documents.some(doc=>doc.id===chromeId.current)?[chromeDocument.current.document]:[])].filter(doc=>{

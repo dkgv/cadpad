@@ -40,3 +40,9 @@ export function watchProjectFiles(workspace:string,onChange:()=>void,onError:(er
 
 /** A successful Save / Save As can bind the same workspace to a different folder. */
 export function reconnectProjectFiles(workspace:string){watches.get(workspace)?.reconnect();}
+
+/** Close all shared project file watches (used by UI test teardown). */
+export function resetProjectFileWatches(){
+  for(const watch of watches.values())watch.close();
+  watches.clear();
+}

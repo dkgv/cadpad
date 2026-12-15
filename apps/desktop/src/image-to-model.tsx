@@ -20,13 +20,15 @@ export function readModelImage(file:File):Promise<ModelImage>{
   });
 }
 
-export function ImageToModel({signedIn,signingIn,image,guidance,generating,versions,staged,disabled,history=[],historyLoading=false,historyError,onSignIn,onChoose,onFile,onClear,onGuidance,onGenerate,onVersion,onDismissVersions,onSelectHistory}:{
+export function ImageToModel({signedIn,signingIn,image,guidance,generating,versions,staged,disabled,unavailableReason,history=[],historyLoading=false,historyError,onSignIn,onChoose,onFile,onClear,onGuidance,onGenerate,onVersion,onDismissVersions,onSelectHistory}:{
   /** null while the keychain check is pending. */
   signedIn:boolean|null;signingIn:boolean;
   image:ModelImage|null;guidance:string;generating:boolean;
   versions:ModelVersionChoice[];staged:number;
   /** No open model, or another change or build is running. */
   disabled:boolean;
+  /** Model-from-image is unavailable for this project; the action is hidden. */
+  unavailableReason?:string;
   history?:CloudHistoryItem[];historyLoading?:boolean;historyError?:string;
   onSignIn:()=>void;onChoose:()=>void;onFile:(file:File)=>void;onClear:()=>void;onGuidance:(value:string)=>void;onGenerate:()=>void;onVersion:(index:number)=>void;onDismissVersions:()=>void;
   onSelectHistory?:(item:CloudHistoryItem)=>void;
@@ -35,7 +37,7 @@ export function ImageToModel({signedIn,signingIn,image,guidance,generating,versi
   const [historyOpen,setHistoryOpen]=useState(false);
   const firstImage=(list:DataTransferItemList|FileList|null)=>[...(list??[])].map(item=>item instanceof File?item:item.kind==='file'?item.getAsFile():null).find((file):file is File=>!!file&&file.type.startsWith('image/'));
   const drag=(event:React.DragEvent,phase:'enter'|'over'|'leave'|'drop')=>{
-    if(!event.dataTransfer.types.includes('Files'))return;
+    if(unavailableReason||!event.dataTransfer.types.includes('Files'))return;
     event.preventDefault();
     if(phase==='over'){event.dataTransfer.dropEffect=generating?'none':'copy';return;}
     if(phase==='enter'){setDropDepth(depth=>depth+1);return;}
@@ -45,9 +47,10 @@ export function ImageToModel({signedIn,signingIn,image,guidance,generating,versi
     if(file&&!generating)onFile(file);
   };
   return <aside className="image-model-panel inspector-page" id="panel-image" aria-label="Cadpad Cloud" tabIndex={-1}
-    onPaste={event=>{if((event.target as HTMLElement).closest('textarea'))return;const file=firstImage(event.clipboardData.items);if(file&&!generating){event.preventDefault();onFile(file);}}}>
+    onPaste={event=>{if(unavailableReason||(event.target as HTMLElement).closest('textarea'))return;const file=firstImage(event.clipboardData.items);if(file&&!generating){event.preventDefault();onFile(file);}}}>
     <div className="image-model-content">
       <p className="muted">Turn a photo, sketch or screenshot into an editable model in the open document.</p>
+      {unavailableReason?<p className="image-model-unavailable" role="status">{unavailableReason}</p>:<>
       {signedIn===false&&<section className="image-model-signin">
         <strong>Sign in to Cadpad</strong>
         <p className="muted">Images are processed by Cadpad Cloud.</p>
@@ -73,6 +76,7 @@ export function ImageToModel({signedIn,signingIn,image,guidance,generating,versi
       </button>
       {generating&&<p className="muted" role="status">This can take a minute or two. The result opens as a new revision of the current model.</p>}
       {!generating&&disabled&&image&&<p className="muted">Open a model and wait for any build to finish before generating.</p>}
+      </>}
       {!!versions.length&&<section className="image-model-versions" aria-label="Generated versions">
         <header><strong>Versions</strong><button type="button" className="icon-button" aria-label="Dismiss generated versions" onClick={onDismissVersions}><Icon name="close" size={13}/></button></header>
         <p className="muted">Pick the version closest to your image. Each choice is saved as a new revision.</p>

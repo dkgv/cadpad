@@ -1,22 +1,73 @@
-import React,{useEffect,useId,useMemo,useRef,useState} from 'react';
+import React,{useCallback,useEffect,useId,useMemo,useRef,useState} from 'react';
 import type {SceneModel} from '@cadpad/viewer';
 import {Icon} from './ui';
 import {fuzzyMatch} from './fuzzy-match';
-import {SourceCatalog} from './source-catalog';
+import {SourceCatalog,loadSourceIndex,refreshSourceIndex,useSourceCatalogEpoch,type SourceFile} from './source-catalog';
+import {watchProjectFiles} from './project-files';
+import {writeMentionDrag} from './mention-drag';
 import {SidebarSections} from './sidebar-sections';
 import {createPortal} from 'react-dom';
 import type {DockTab} from './dock-layout';
+import {NativeModelsTree} from './native-models';
+import {nativeCatalogFromIndex,type NativeCatalogMock} from './native-catalog';
+import {SourcePreview} from './source-preview';
+import {NativeExplorerHosts} from './native-parts';
+import {readNativeProjectState,writeNativeProjectState} from './native-ui-state';
+import type {LinkRepair} from './native-project-links';
+
+type LegacyFolder={folders:Map<string,LegacyFolder>;files:SourceFile[]};
+/** Read-only legacy Python files, drawn as the same folder tree as Models. */
+function LegacyTree({files,onOpen,forceOpen}:{files:SourceFile[];onOpen:(path:string)=>void;forceOpen:boolean}){
+  const [open,setOpen]=useState<Set<string>>(()=>new Set());
+  const root=useMemo(()=>{
+    const root:LegacyFolder={folders:new Map(),files:[]};
+    for(const file of files){
+      const segments=file.path.split('/');segments.pop();
+      let node=root;
+      for(const segment of segments){
+        let child=node.folders.get(segment);
+        if(!child){child={folders:new Map(),files:[]};node.folders.set(segment,child);}
+        node=child;
+      }
+      node.files.push(file);
+    }
+    return root;
+  },[files]);
+  const byName=(a:string,b:string)=>a.localeCompare(b,undefined,{numeric:true,sensitivity:'base'});
+  const render=(node:LegacyFolder,prefix:string):React.ReactNode=><ul>
+    {[...node.folders].sort(([a],[b])=>byName(a,b)).map(([name,child])=>{
+      const path=prefix+name,expanded=forceOpen||open.has(path);
+      return <li key={path}><details open={expanded}>
+        <summary onClick={event=>{event.preventDefault();setOpen(current=>{const next=new Set(current);if(next.has(path))next.delete(path);else next.add(path);return next;});}}><Icon name="folder" size={14}/><span className="tree-label">{name}</span></summary>
+        {expanded&&render(child,path+'/')}
+      </details></li>;
+    })}
+    {[...node.files].sort((a,b)=>byName(a.path,b.path)).map(file=><li key={file.path} draggable onDragStart={event=>{event.stopPropagation();writeMentionDrag(event.dataTransfer,[file.path]);}}>
+      <button type="button" className="library-file-link" title={`${file.path} (read-only Python reference)`} onClick={()=>onOpen(file.path)}><Icon name="file" size={14}/><span className="tree-label">{file.path.split('/').at(-1)}</span></button>
+    </li>)}
+  </ul>;
+  return <div className="source-catalog catalog-compact"><nav aria-label="Legacy Python models">{render(root,'')}</nav></div>;
+}
 
 type ExplorerProps={
-  workspace:string;revision:string;catalogWorkspace?:string;catalogRevision?:string;activeModel?:{entry:string;builder:string};openingModel?:{entry:string;builder:string};selectionPanel?:React.ReactNode;builderDisabled?:boolean;onChooseBuilder:(path:string,builder:string)=>void;parameters?:React.ReactNode;parts:SceneModel['parts'];selected?:string;
+  workspace:string;revision:string;catalogWorkspace?:string;catalogRevision?:string;activeModel?:{entry:string;builder:string};openingModel?:{entry:string;builder:string};selectionPanel?:React.ReactNode;builderDisabled?:boolean;onChooseBuilder:(path:string,builder:string)=>void;parameters?:React.ReactNode;tree?:React.ReactNode;parts:SceneModel['parts'];selected?:string;
   /** Attach an Explorer folder (project-relative path) to the next Assistant message. */
   onReferenceFolder?:(path:string)=>void;
   /** Open a starter model created from Explorer → New Model. */
   onNewModel?:(path:string)=>void;
+  /** Open the legacy Python migration assistant. */
+  onUpgradeLegacy?:()=>void;
+  /** Native catalog override (tests); production derives the same rows from the live project index. */
+  nativeCatalog?:NativeCatalogMock;
+  /** Ordered steps and occurrences for the active model, rendered above Parts. */
+  nativeModel?:React.ReactNode;
+  /** Links broken by a move or external change, each with repair options. */
+  nativeRepairs?:LinkRepair[];
+  onRepairLink?:(repair:LinkRepair)=>void;
   hidden:Set<string>;onSelect:(id:string)=>void;onToggleVisibility:(id:string)=>void;onShowAll:()=>void;
 };
-const sectionNames=['components','objects','parameters','selection'];
-const defaultSections=['components','parameters','selection'];
+const sectionNames=['components','legacy','objects','steps','parameters'];
+const defaultSections=['components','legacy','steps','parameters'];
 const explorerKey=(workspace:string)=>`cadpad.explorer.v1:${workspace}`;
 
 function readSections(workspace:string):{expanded:string[];weights:Record<string,number>}{
@@ -36,19 +87,72 @@ export function ProjectExplorer(props:ExplorerProps){
   return <Explorer key={props.catalogWorkspace??props.workspace} {...props}/>;
 }
 
-function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision=revision,activeModel,openingModel,selectionPanel,builderDisabled,onChooseBuilder,parts,parameters,selected,hidden,onSelect,onToggleVisibility,onShowAll,onReferenceFolder,onNewModel}:ExplorerProps){
+function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision=revision,activeModel,openingModel,selectionPanel,builderDisabled,onChooseBuilder,parts,parameters,tree,selected,hidden,onSelect,onToggleVisibility,onShowAll,onReferenceFolder,onNewModel,onUpgradeLegacy,nativeCatalog,nativeModel,nativeRepairs,onRepairLink}:ExplorerProps){
   const [query,setQuery]=useState('');
   const [reveal,setReveal]=useState(0);
+  const [liveIndex,setLiveIndex]=useState<{files:SourceFile[];directories?:string[]}|null>(null);
+  const [partsHost,setPartsHost]=useState<HTMLUListElement|null>(null);
+  const [selectionHost,setSelectionHost]=useState<HTMLDivElement|null>(null);
+  const [actionsHost,setActionsHost]=useState<HTMLSpanElement|null>(null);
+  const [formsHost,setFormsHost]=useState<HTMLDivElement|null>(null);
+  const [partsReveal,setPartsReveal]=useState(0);
+  const revealParts=useCallback(()=>{
+    setSections(current=>current.expanded.includes('components')?current:{...current,expanded:[...current.expanded,'components']});
+    setPartsReveal(value=>value+1);
+  },[]);
+  const nativeHosts=useMemo(()=>({parts:partsHost,selection:selectionHost,actions:actionsHost,forms:formsHost,revealParts}),[partsHost,selectionHost,actionsHost,formsHost,revealParts]);
+  const [sourcePreview,setSourcePreview]=useState<{path:string;source?:string}|null>(null);
+  const catalogEpoch=useSourceCatalogEpoch();
   const prefix=useId();
   const ids=useMemo(()=>Object.fromEntries(sectionNames.map(name=>[name,`${prefix}-${name}`])),[prefix]);
   const hosts=useMemo(()=>Object.fromEntries(Object.values(ids).map(id=>{const host=document.createElement('div');host.className='explorer-section-host';return [id,host];})),[ids]);
-  const [sections,setSections]=useState(()=>readSections(catalogWorkspace));
+  useEffect(()=>{
+    if(nativeCatalog)return;
+    if(!catalogWorkspace){setLiveIndex(null);return;}
+    let active=true;
+    loadSourceIndex(undefined,catalogWorkspace,catalogRevision).then(result=>{
+      if(active)setLiveIndex(result);
+    }).catch(()=>{if(active)setLiveIndex(null);});
+    return()=>{active=false;};
+  },[nativeCatalog,catalogWorkspace,catalogRevision,catalogEpoch]);
+  useEffect(()=>{
+    if(nativeCatalog||!catalogWorkspace)return;
+    return watchProjectFiles(catalogWorkspace,()=>{void refreshSourceIndex(undefined,catalogWorkspace,catalogRevision);});
+  },[nativeCatalog,catalogWorkspace,catalogRevision]);
+  const liveNativeCatalog=useMemo(()=>nativeCatalog||!liveIndex?null:nativeCatalogFromIndex({
+    project:{id:catalogWorkspace??workspace,name:catalogWorkspace??workspace},
+    files:liveIndex.files,
+    directories:liveIndex.directories,
+  }),[nativeCatalog,liveIndex,catalogWorkspace,workspace]);
+  const effectiveNativeCatalog=nativeCatalog??liveNativeCatalog;
+  const nativeProject=effectiveNativeCatalog?.project.id;
+  const readProjectSections=()=>{
+    if(!nativeProject)return readSections(catalogWorkspace);
+    const saved=readNativeProjectState(nativeProject);
+    return {expanded:sectionNames.filter(name=>!saved.collapsedSections.includes(name)),weights:saved.weights};
+  };
+  const [sections,setSections]=useState(readProjectSections);
   const expanded=sections.expanded.map(name=>ids[name]);
   const weights=Object.fromEntries(Object.entries(sections.weights).map(([name,weight])=>[ids[name],weight]));
   const [indexing,setIndexing]=useState<Record<string,boolean>>({});
+  const [legacyState,setLegacyState]=useState<{files:SourceFile[];openSource:(path:string)=>void}>({files:[],openSource:()=>{}});
   useEffect(()=>{
+    if(nativeProject){
+      const saved=readNativeProjectState(nativeProject);
+      writeNativeProjectState(nativeProject,{...saved,collapsedSections:sectionNames.filter(name=>!sections.expanded.includes(name)),weights:sections.weights});
+      return;
+    }
     try{window.localStorage.setItem(explorerKey(catalogWorkspace),JSON.stringify(sections));}catch{}
-  },[catalogWorkspace,sections]);
+  },[catalogWorkspace,nativeProject,sections]);
+  useEffect(()=>{if(nativeProject)setSections(readProjectSections());},[nativeProject]);
+  useEffect(()=>{
+    if(!liveNativeCatalog||!liveIndex)return;
+    const legacyFiles=liveIndex.files.filter(file=>file.path.toLocaleLowerCase().endsWith('.py'));
+    setLegacyState({
+      files:legacyFiles,
+      openSource:path=>setSourcePreview({path,source:liveIndex.files.find(file=>file.path===path)?.source}),
+    });
+  },[liveNativeCatalog,liveIndex]);
   useEffect(()=>{setQuery('');},[workspace]);
   const activeKey=JSON.stringify(activeModel?[activeModel.entry,activeModel.builder]:[]);
   const previousActive=useRef(activeKey);
@@ -65,28 +169,73 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
   const contents:Record<string,React.ReactNode>={};
   const tabs:Record<string,DockTab>={};
   const section=(name:string,title:string,content:React.ReactNode)=>{tabs[ids[name]]={id:ids[name],title};contents[ids[name]]=content;};
-  section('components','Models',<SourceCatalog compact visible={!!search||expanded.includes(ids.components)} activeModel={activeModel} openingModel={openingModel} revealToken={reveal} onLoadingChange={loading=>setIndexing(values=>values[ids.components]===loading?values:{...values,[ids.components]:loading})} filterQuery={query} disabled={builderDisabled} workspace={catalogWorkspace} revision={catalogRevision} onChoose={onChooseBuilder} onReferenceFolder={onReferenceFolder} onNewModel={onNewModel}/>);
-  section('objects','Parts',parts.length?<div className="explorer-loaded-model">
-    {!!search&&!visibleParts.length&&<p className="muted" role="status">No matching parts.</p>}
+  const nativeSelection=(model?:{entry:string;builder:string}|null)=>model?{file:model.entry,entry:model.builder==='$file'?'$native':model.builder}:null;
+  section('components','Models',effectiveNativeCatalog
+    ?<><div className="native-model-forms" ref={setFormsHost}/><NativeModelsTree mock={effectiveNativeCatalog} workspace={catalogWorkspace} active={nativeSelection(activeModel)} opening={nativeSelection(openingModel)} revealToken={reveal} partsRevealToken={partsReveal} query={query} disabled={builderDisabled} onOpen={onChooseBuilder} onReferenceFolder={onReferenceFolder} onNewModel={onNewModel} repairs={nativeRepairs} onRepair={onRepairLink} onMigrate={onUpgradeLegacy?()=>onUpgradeLegacy():undefined} onPartsHost={tree?setPartsHost:undefined}/></>
+    :<SourceCatalog compact visible={!!search||expanded.includes(ids.components)} activeModel={activeModel} openingModel={openingModel} revealToken={reveal} onLoadingChange={loading=>setIndexing(values=>values[ids.components]===loading?values:{...values,[ids.components]:loading})} filterQuery={query} disabled={builderDisabled} workspace={catalogWorkspace} revision={catalogRevision} onChoose={onChooseBuilder} onReferenceFolder={onReferenceFolder} onNewModel={onNewModel} onLegacyFilesChange={(files,openSource)=>setLegacyState({files,openSource})}/>);
+  if(legacyState.files.length){
+    section('legacy','Legacy models',<LegacyTree files={legacyState.files} onOpen={legacyState.openSource} forceOpen={!!search}/>);
+  }
+  // Native models list their parts under the open model in Models; features get their own section.
+  if(tree)section('steps','Features',<div className="native-features-host"><NativeExplorerHosts.Provider value={nativeHosts}>{tree}</NativeExplorerHosts.Provider></div>);
+  else section('objects','Parts',parts.length||nativeModel?<div className="explorer-loaded-model">
+    {nativeModel}
+    {!!search&&!visibleParts.length&&!!parts.length&&<p className="muted" role="status">No matching parts.</p>}
     {!!hidden.size&&<button className="explorer-show-all" onClick={onShowAll}>Show all parts</button>}
-    <ul className="explorer-parts" aria-label="Parts in this model">{visibleParts.map(part=><li className={`part-row ${selected===part.instance_id?'selected':''} ${hidden.has(part.instance_id)?'is-hidden':''}`} key={part.instance_id}>
-      <button className="part-select" aria-pressed={selected===part.instance_id} onClick={()=>onSelect(part.instance_id)}><Icon name="cube" size={17}/><span className="explorer-part-caption"><span>{part.name}</span><small>{part.accuracy==='exact'?'CAD geometry':'Mesh reference'}</small></span></button>
-      <button className="visibility-toggle" aria-label={`${hidden.has(part.instance_id)?'Show':'Hide'} ${part.name}`} title={hidden.has(part.instance_id)?'Show part':'Hide part'} onClick={()=>onToggleVisibility(part.instance_id)}><Icon name={hidden.has(part.instance_id)?'eyeOff':'eye'} size={17}/></button>
-    </li>)}</ul>
+    {!!parts.length&&<ul className="explorer-parts" aria-label="Parts in this model">{visibleParts.map(part=>{
+      const focused=!hidden.has(part.instance_id)&&hidden.size>0&&parts.every(item=>item.instance_id===part.instance_id||hidden.has(item.instance_id));
+      return <li className={`part-row ${selected===part.instance_id?'selected':''} ${hidden.has(part.instance_id)?'is-hidden':''}`} key={part.instance_id}>
+        <button className="part-select" aria-pressed={selected===part.instance_id} onClick={()=>onSelect(part.instance_id)}><Icon name="cube" size={17}/><span className="explorer-part-caption"><span>{part.name}</span><small>{part.accuracy==='exact'?'CAD geometry':'Mesh reference'}</small></span></button>
+        {!focused&&<button className="visibility-toggle" aria-label={`${hidden.has(part.instance_id)?'Show':'Hide'} ${part.name}`} title={hidden.has(part.instance_id)?'Show part':'Hide part'} onClick={()=>onToggleVisibility(part.instance_id)}><Icon name={hidden.has(part.instance_id)?'eyeOff':'eye'} size={17}/></button>}
+      </li>;
+    })}</ul>}
   </div>:<p className="explorer-section-empty">No parts in the active model.</p>);
   if(React.Children.count(parameters))section('parameters','Parameters',parameters);
-  if(selectionPanel)section('selection','Selection',selectionPanel);
+  const [inspecting,setInspecting]=useState(false);
+  const inspector=useRef<HTMLDivElement>(null);
+  const inspectButton=useRef<HTMLButtonElement>(null);
+  const hasSelection=!!selectionPanel;
+  useEffect(()=>{setInspecting(false);},[workspace,hasSelection]);
+  useEffect(()=>{
+    if(!inspecting)return;
+    const dismiss=(event:PointerEvent)=>{
+      if(!inspector.current?.contains(event.target as Node)&&!inspectButton.current?.contains(event.target as Node))setInspecting(false);
+    };
+    const escape=(event:KeyboardEvent)=>{
+      if(event.key==='Escape'){setInspecting(false);inspectButton.current?.focus();}
+    };
+    document.addEventListener('pointerdown',dismiss);
+    document.addEventListener('keydown',escape);
+    return()=>{
+      document.removeEventListener('pointerdown',dismiss);
+      document.removeEventListener('keydown',escape);
+    };
+  },[inspecting]);
   const order=Object.keys(tabs);
-  const actions:Record<string,React.ReactNode>=activeModel?{
-    [ids.components]:<button type="button" className="icon-button explorer-scope" aria-label="Scroll to open model" title="Scroll to open model" onClick={()=>{
-      setQuery('');
-      setSections(current=>current.expanded.includes('components')?current:{...current,expanded:[...current.expanded,'components']});
-      setReveal(value=>value+1);
-    }}><Icon name="scope" size={14}/></button>,
-  }:{};
+  const actions:Record<string,React.ReactNode>={
+    ...(activeModel||tree?{
+      [ids.components]:<><span ref={setActionsHost}/>{activeModel&&<button type="button" className="icon-button explorer-scope" aria-label="Scroll to open model" title="Scroll to open model" onClick={()=>{
+        setQuery('');
+        setSections(current=>current.expanded.includes('components')?current:{...current,expanded:[...current.expanded,'components']});
+        setReveal(value=>value+1);
+      }}><Icon name="scope" size={14}/></button>}</>,
+    }:{}),
+    ...(legacyState.files.length?{
+      [ids.legacy]:<span className="legacy-section-actions"><span className="legacy-models-count">{legacyState.files.length}</span>{onUpgradeLegacy&&<button type="button" className="legacy-upgrade-button" title="Migrate legacy Python models to native .cadpad" onClick={onUpgradeLegacy}>Migrate</button>}</span>,
+    }:{}),
+  };
   return <div className="project-explorer">
-    <div className="explorer-filter"><Icon name="search" size={15}/><input type="search" aria-label="Search Explorer" placeholder="Search Explorer…" value={query} onChange={event=>setQuery(event.target.value)} onKeyDown={event=>{if(event.key==='Escape')setQuery('');}}/>{query&&<button type="button" className="icon-button" aria-label="Clear Explorer search" onClick={()=>setQuery('')}><Icon name="close" size={13}/></button>}</div>
-    <SidebarSections sectionMode loading={indexing} actions={actions} area="left" group={{kind:'group',id:prefix,tabs:order,active:order[0]}} tabs={tabs} hosts={hosts} expanded={search?[...new Set([...expanded,ids.components,ids.objects])]:expanded} weights={weights} onToggle={id=>{
+    <div className="explorer-tools">
+      <div className="explorer-filter"><Icon name="search" size={15}/><input type="search" aria-label="Search Explorer" placeholder="Search Explorer…" value={query} onChange={event=>setQuery(event.target.value)} onKeyDown={event=>{if(event.key==='Escape')setQuery('');}}/>{query&&<button type="button" className="icon-button" aria-label="Clear Explorer search" onClick={()=>setQuery('')}><Icon name="close" size={13}/></button>}</div>
+      {hasSelection&&<button ref={inspectButton} type="button" className="inspect-pick" aria-expanded={inspecting}
+        title="Inspect selected geometry" onClick={()=>setInspecting(value=>!value)}>Inspect</button>}
+    </div>
+    {hasSelection&&<div ref={inspector} hidden={!inspecting} className="pick-inspector" role="region" aria-label="Geometry inspector">
+      <button type="button" className="icon-button" aria-label="Close inspector" onClick={()=>{setInspecting(false);inspectButton.current?.focus();}}><Icon name="close" size={13}/></button>
+      {selectionPanel}
+      {tree&&<div ref={setSelectionHost} className="native-selection-parameters-host"/>}
+    </div>}
+    <SidebarSections sectionMode loading={indexing} actions={actions} area="left" group={{kind:'group',id:prefix,tabs:order,active:order[0]}} tabs={tabs} hosts={hosts} expanded={search?[...new Set([...expanded,ids.components,ids.legacy,ids.objects])]:expanded} weights={weights} onToggle={id=>{
       const name=id.slice(prefix.length+1);
       setSections(current=>({...current,expanded:current.expanded.includes(name)?current.expanded.filter(value=>value!==name):[...current.expanded,name]}));
     }} onDrop={()=>{}} onResize={next=>{
@@ -94,5 +243,6 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
       setSections(current=>({...current,weights:{...current.weights,...changes}}));
     }}/>
     {Object.entries(contents).map(([id,content])=>createPortal(content,hosts[id],id))}
+    {sourcePreview&&catalogWorkspace&&catalogRevision&&<SourcePreview workspace={catalogWorkspace} revision={catalogRevision} path={sourcePreview.path} source={sourcePreview.source} onClose={()=>setSourcePreview(null)}/>}
   </div>;
 }

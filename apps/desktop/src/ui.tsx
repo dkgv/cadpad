@@ -1,7 +1,7 @@
 import type {Inspection} from '@cadpad/viewer';
 import {fromMm,unitSymbol,useLengthUnit} from './units';
 
-export type IconName='chat'|'search'|'trash'|'cube'|'viewIso'|'viewFront'|'viewTop'|'viewRight'|'sparkles'|'measure'|'dimensions'|'ruler'|'grid'|'seeThrough'|'motion'|'settings'|'undo'|'export'|'save'|'eye'|'eyeOff'|'fit'|'chevron'|'close'|'arrowUp'|'plus'|'sliders'|'recordings'|'tests'|'folder'|'file'|'import'|'physics'|'history'|'edit'|'splitRight'|'splitDown'|'chain'|'image'|'scope';
+export type IconName='chat'|'search'|'trash'|'cube'|'model'|'viewIso'|'viewFront'|'viewTop'|'viewRight'|'sparkles'|'measure'|'dimensions'|'ruler'|'grid'|'seeThrough'|'motion'|'settings'|'undo'|'export'|'save'|'eye'|'eyeOff'|'fit'|'chevron'|'close'|'arrowUp'|'plus'|'sliders'|'recordings'|'tests'|'folder'|'file'|'import'|'physics'|'history'|'edit'|'splitRight'|'splitDown'|'chain'|'image'|'scope'|'isolate';
 const cameraCube=['M12 2.5 22 8v9L12 22.5 2 17V8Z','M2 8l10 5.5L22 8','M12 13.5v9'];
 const cameraFaces:Partial<Record<IconName,string>>={
   viewIso:'M12 2.5 22 8v9L12 22.5 2 17V8Z',
@@ -13,10 +13,14 @@ const paths:Record<IconName,string[]>={
   chat:['M21 15a3 3 0 0 1-3 3H8l-5 4V6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3Z'],
   search:['M21 21l-5-5','M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0'],
   scope:['M12 5a7 7 0 1 0 0 14 7 7 0 0 0 0-14','M12 2v3','M12 19v3','M2 12h3','M19 12h3','M12 12h.01'],
+  // A single cube inside a ring: isolate one part, distinct from the crosshair scope.
+  isolate:['M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17','M12 8l3.5 2v4L12 16l-3.5-2v-4Z'],
   trash:['M4 7h16','M10 4h4','M6 7l1 13h10l1-13','M10 11v6','M14 11v6'],
   splitRight:['M3 4h18v16H3Z','M12 4v16'],
   splitDown:['M3 4h18v16H3Z','M3 12h18'],
   cube:['M12 3 3 8v9l9 5 9-5V8Z','m3 8 9 5 9-5','M12 13v9','m7.5 5.5 9 5'],
+  // A model groups parts: three stacked boxes, distinct from the single-part cube.
+  model:['M2.97 12.92A2 2 0 0 0 2 14.63v3.24a2 2 0 0 0 .97 1.71l3 1.8a2 2 0 0 0 2.06 0L12 19v-5.5l-5-3-4.03 2.42Z','m7 16.5-4.74-2.85','m7 16.5 5-3','M7 16.5v5.17','M12 13.5V19l3.97 2.38a2 2 0 0 0 2.06 0l3-1.8a2 2 0 0 0 .97-1.71v-3.24a2 2 0 0 0-.97-1.71L17 10.5l-5 3Z','m17 16.5-5-3','m17 16.5 4.74-2.85','M17 16.5v5.17','M7.97 4.42A2 2 0 0 0 7 6.13v4.37l5 3 5-3V6.13a2 2 0 0 0-.97-1.71l-3-1.8a2 2 0 0 0-2.06 0l-3 1.8Z','M12 8 7.26 5.15','m12 8 4.74-2.85','M12 13.5V8'],
   // A consistent cube silhouette, with the requested viewing face highlighted.
   viewIso:cameraCube,viewFront:cameraCube,viewTop:cameraCube,viewRight:cameraCube,
   sparkles:['m12 3 2.3 6.7L21 12l-6.7 2.3L12 21l-2.3-6.7L3 12l6.7-2.3Z','m20 2 .6 1.4L22 4l-1.4.6L20 6l-.6-1.4L18 4l1.4-.6Z'],
@@ -56,8 +60,12 @@ export function errorSummary(value:string){
 }
 /** User-facing text for a caught value; JSON.stringify drops an Error's message. */
 export function errorText(error:unknown){return error instanceof Error?error.message:errorSummary(typeof error==='string'?error:JSON.stringify(error));}
-export function ModelOpening(){
-  return <div className="model-opening" role="status"><span className="model-opening-spinner" aria-hidden="true"/><strong>Opening model…</strong></div>;
+export function ModelOpening({title}:{title?:string}={}){
+  return <div className="model-opening" role="status" aria-label={title?`Opening ${title}`:undefined}><span className="model-opening-spinner" aria-hidden="true"/><strong>Opening model…</strong></div>;
+}
+/** Replaces the opening spinner when a model could not be opened or built. */
+export function ModelOpenFailure({title,message,onRetry}:{title?:string;message:string;onRetry:()=>void}){
+  return <div className="model-opening model-open-failure" role="alert" aria-label={title?`${title} could not be built`:undefined}><strong>This model couldn’t be built</strong><p>{message}</p><button onClick={onRetry}>Retry</button></div>;
 }
 export function PropertySummary({inspection}:{inspection:Inspection|null}){
   const unit=useLengthUnit();

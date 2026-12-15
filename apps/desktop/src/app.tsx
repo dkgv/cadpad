@@ -22,7 +22,7 @@ import {questionsOf} from './requirement-review';
 import {mentionedModels,parseTokens} from './requirement-tokens';
 import {PanelResizeHandle,usePanelSizes} from './panel-resize';
 import {AssistantChatDock,chatTabIds,type ChatOrigin,type ChatSummary} from './assistant-chats';
-import {BuildDiagnostics} from './build-diagnostics';
+import {BuildDiagnostics,buildErrorInfo} from './build-diagnostics';
 import {ModelHistory} from './model-history';
 import {captureSurfaces,rememberSnapshot,reviewSnapshot,volumeChange} from './model-review';
 import {ExternalChangesPanel} from './external-changes';
@@ -35,6 +35,7 @@ import {Toast} from './toast';
 import {ConfirmDialog} from './confirm-dialog';
 import {ProjectExplorer} from './explorer';
 import {ParameterControl} from './parameter-control';
+import {NativeAuthoring} from './native-authoring';
 import {FOLDER_DRAG_TYPE,loadSourceIndex,refreshSourceIndex} from './source-catalog';
 import {modelFileKey,modelFileKeys,replacementModel,splitModelKey} from './replacement-model';
 import {MentionTextarea,projectFileMentions,projectFiles,projectFolders,projectModelMentions,type MentionItem} from './mention-textarea';
@@ -42,6 +43,7 @@ import type {SlashCommand} from './slash-commands';
 import {resetSourceCatalogCache} from './source-catalog';
 import {QuickModelSelector} from './quick-model';
 import {ExportDialog,type ExportChoice,type ExportFormat,type PlatePart} from './export-dialog';
+import {MigrationAssistant,buildMigrationPrompt,type LegacyProjectScan,type MigrationDestination,type MigrationStage} from './migration-assistant';
 import {LiveReply,FinishedReply,Markdown,ChatLinks,type AgentStep} from './agent-steps';
 import {useDockDrag} from './dock-drag';
 import {ViewCube,type ViewCubeDirection} from './view-cube';
@@ -82,6 +84,16 @@ export function hasUnsavedChanges(project:Project){
   return project.unsaved_changes??(project.model_parent?!!project.model_source_dirty:project.dirty);
 }
 type Job = { id:string;kind?:string;state:string;diagnostics:unknown;actor?:string };
+function isNativeModelEntry(entry?:string|null){return !!entry&&entry.toLocaleLowerCase().endsWith('.cadpad');}
+function nativeJobFailure(activity:Job[]){
+  const failed=[...activity].reverse().find(job=>job.state==='failed');
+  if(!failed||typeof failed.diagnostics!=='object'||!failed.diagnostics)return {feature:null as string|null,message:null as string|null};
+  const diagnostics=failed.diagnostics as {message?:unknown;details?:{feature?:unknown}};
+  return {
+    feature:typeof diagnostics.details?.feature==='string'?diagnostics.details.feature:null,
+    message:typeof diagnostics.message==='string'?diagnostics.message:null,
+  };
+}
 /** `context_tokens`/`context_window` are levels (latest request); the rest are sums over the chat. */
 type TokenUsage = {input_tokens:number;output_tokens:number;cached_input_tokens?:number;context_tokens?:number;context_window?:number};
 /** Composer label and tooltip: how full the context is, with what the chat has processed in the tooltip. */
@@ -210,7 +222,7 @@ export function App({host}:{host?:SessionHost}={}) {
   }
   function removeFolderReference(path:string){setFolderReferences(current=>current.filter(item=>item!==path));}
   function setReferences(next:AttachedEntity[]){referencesNow.current=next;updateReferences(next);}
-  function choosePrimary(entity:Entity|null){const current=currentProject.current;selectionIntent.current=entity&&current?{workspace:current.workspace_id,entity}:null;updateSelection(entity);}
+  function choosePrimary(entity:Entity|null){const current=currentProject.current;selectionIntent.current=entity&&current?{workspace:current.workspace_id,entity}:null;updateSelection(entity);if(current)window.dispatchEvent(new CustomEvent('cadpad-canvas-selection-changed',{detail:{workspace:current.workspace_id,revision:current.revision,entity}}));}
   /** Replaces the selection, keeping the reference set when `entity` already belongs to it. */
   function setSelection(entity:Entity|null,replace=false){
     choosePrimary(entity);
@@ -229,8 +241,10 @@ export function App({host}:{host?:SessionHost}={}) {
     setReferences(next);choosePrimary(primary);viewer.current?.selectEntity(primary);
   }
   const [graphicsLost,setGraphicsLost]=useState(false);
+  const graphicsLostRef=useRef(false);
   const [startupError,setStartupError]=useState(''),[viewportAttempt,setViewportAttempt]=useState(0);
   const [viewStatus,setViewStatus]=useState<ViewStatus|null>(null),[viewAttempt,setViewAttempt]=useState(0);
+  const viewStatusRef=useRef<ViewStatus|null>(null);
   // Geometry review compares a captured pre-turn surface with the presented revision.
   const [review,setReview]=useState<(ReviewTarget&{diff:ReviewDiff|null;error?:string})|null>(null);
   const [remoteReview,setRemoteReview]=useState<ReviewTarget|null>(null);
@@ -270,13 +284,43 @@ export function App({host}:{host?:SessionHost}={}) {
       setSelection({revision:detail.revision,instance_id:detail.instanceId,entity_id:'part:0'});
     };
     const onVisibility=(event:Event)=>{
-      const detail=(event as CustomEvent<{workspace:string;hidden:string[]}>).detail;
-      if(detail.workspace!==project.workspace_id)return;
+      const detail=(event as CustomEvent<{workspace:string;hidden:string[];source?:string}>).detail;
+      if(detail.workspace!==project.workspace_id||detail.source==='app')return;
       applyVisibility(new Set(detail.hidden));
+    };
+    const isCurrentNativeEvent=(detail?:{workspace?:string;revision?:string})=>!!detail&&detail.workspace===project.workspace_id&&detail.revision===project.revision;
+    const onNativeHover=(event:Event)=>{
+      const detail=(event as CustomEvent<{workspace:string;revision:string;featureId:string|null;partId?:string|null}>).detail;
+      if(!isCurrentNativeEvent(detail))return;
+      viewer.current?.setNativeHover?.(detail.featureId?{part:detail.partId||project.model.parts[0]?.instance_id,feature:detail.featureId}:null);
+    };
+    const onNativeCandidate=(event:Event)=>{
+      const detail=(event as CustomEvent<{workspace:string;revision:string;candidate:{part:string;feature:string;role:string}|null}>).detail;
+      if(!isCurrentNativeEvent(detail))return;
+      viewer.current?.setCandidateHighlight?.(detail.candidate);
+    };
+    const onNativeSelect=(event:Event)=>{
+      const detail=(event as CustomEvent<{workspace:string;revision:string;featureIds:string[];partId?:string|null}>).detail;
+      if(!isCurrentNativeEvent(detail)||!detail.partId)return;
+      const part=project.model.parts.find(item=>item.instance_id===detail.partId||item.name===detail.partId);
+      const instanceId=part?.instance_id??detail.partId;
+      if(viewer.current?.hasScene(detail.workspace,detail.revision))viewer.current.select(instanceId);
+      setSelection({revision:detail.revision,instance_id:instanceId,entity_id:'part:0'});
     };
     window.addEventListener('cadpad-canvas-select',onSelect);
     window.addEventListener('cadpad-canvas-visibility',onVisibility);
-    return()=>{window.removeEventListener('cadpad-canvas-select',onSelect);window.removeEventListener('cadpad-canvas-visibility',onVisibility);};
+    window.addEventListener('cadpad-native-hover',onNativeHover);
+    window.addEventListener('cadpad-native-candidate-highlight',onNativeCandidate);
+    window.addEventListener('cadpad-native-select',onNativeSelect);
+    return()=>{
+      window.removeEventListener('cadpad-canvas-select',onSelect);
+      window.removeEventListener('cadpad-canvas-visibility',onVisibility);
+      window.removeEventListener('cadpad-native-hover',onNativeHover);
+      window.removeEventListener('cadpad-native-candidate-highlight',onNativeCandidate);
+      window.removeEventListener('cadpad-native-select',onNativeSelect);
+      viewer.current?.setNativeHover?.(null);
+      viewer.current?.setCandidateHighlight?.(null);
+    };
   },[host?.active,project?.workspace_id,project?.revision]);
   useEffect(()=>{
     const onRedraw=()=>{
@@ -341,6 +385,8 @@ export function App({host}:{host?:SessionHost}={}) {
   const [externalReviewOpen,setExternalReviewOpen]=useState(false);
   const [externalReloadFailed,setExternalReloadFailed]=useState(false);
   const externalReloadAttempt=useRef('');
+  const externalReloadJobId=useRef('');
+  const supersededCancelId=useRef('');
   const externalReloadTask=useRef<Promise<void>|undefined>(undefined);
   /** Latest disk re-check, so a viewport redraw can also pick up external edits. */
   const externalCheck=useRef<() => void>(()=>{});
@@ -356,6 +402,12 @@ export function App({host}:{host?:SessionHost}={}) {
   const focusedSelection=remoteSelection&&displayProject&&host?.focusSelection&&host.focusSelection.workspace===displayProject.workspace_id&&host.focusSelection.revision===displayProject.revision?host.focusSelection:undefined;
   /** Explorer follows the focused canvas, so its selection panel inspects that canvas's workspace. */
   const explorer=displayProject||project;
+  const nativeExplorer=!!explorer&&(
+    isNativeModelEntry(explorer.entry_point)||isNativeModelEntry(explorer.model_entry?.entry)
+    ||isNativeModelEntry(host?.focusModelEntry?.entry)||isNativeModelEntry(host?.modelEntry?.entry)
+  );
+  const imageProject=host?.chrome&&host.focusWorkspace&&focusProject?.workspace_id===host.focusWorkspace?focusProject:project;
+  const nativeImageProject=!!imageProject&&(isNativeModelEntry(imageProject.entry_point)||isNativeModelEntry(imageProject.model_entry?.entry)||isNativeModelEntry(host?.focusModelEntry?.entry));
   const explorerSelection=host?.chrome&&!host.active
     ?(host.focusSelection&&explorer&&host.focusSelection.workspace===explorer.workspace_id&&host.focusSelection.revision===explorer.revision?host.focusSelection.entities.at(-1)??null:null)
     :selection;
@@ -800,6 +852,7 @@ export function App({host}:{host?:SessionHost}={}) {
     // Show the outbound message immediately; refreshChat reconciles with the server.
     // Only composer sends carry the attached folders; programmatic prompts start without them.
     if(chatScope()===workspace){
+      chatEpoch.current++;
       const optimistic=queued?queued.message:{role:'user',text:submitted,display,image:images[0],...(images.length>1?{images}:{}),references:edit?.references,folders};
       const base=!targetChat||targetChat===activeChatId?chat:chatMessages[targetChat]||[];
       const next=[...(edit?base.slice(0,edit.index):base),optimistic];
@@ -972,7 +1025,7 @@ export function App({host}:{host?:SessionHost}={}) {
     currentMotion.current=snapshot;viewer.current?.setMotion(snapshot);setMotion(snapshot);
   }
   async function refreshMotion(){const current=currentProject.current;if(current)receiveMotion(await invoke<MotionSnapshot>('motion',{workspace:current.workspace_id,revision:current.revision}));}
-  function adopt(next:Project) { if(!sessionAlive.current)return; if(!next||typeof next.workspace_id!=='string'||typeof next.revision!=='string'||!Array.isArray(next.model?.parts)||!Array.isArray(next.activity)||!next.parameters||typeof next.parameters!=='object')throw new Error('The workspace reply is invalid. Open another project or rebuild this workspace; existing projects are unchanged.'); if(hostRef.current&&next.workspace_id!==hostRef.current.workspaceId)return; const switching=currentProject.current?.workspace_id!==next.workspace_id;const rebuilding=currentProject.current?.revision!==next.revision;activeWorkspace.current=next.workspace_id;currentProject.current=next;setProject(next);hostRef.current?.onProject(next);if(switching||rebuilding)currentMotion.current=null;receiveMotion(next.motion);if(switching)setJob(next.activity.find(job=>['queued','running'].includes(job.state))||next.activity.at(-1)||null); }
+  function adopt(next:Project) { if(!sessionAlive.current)return; if(!next||typeof next.workspace_id!=='string'||typeof next.revision!=='string'||!Array.isArray(next.model?.parts)||!Array.isArray(next.activity)||!next.parameters||typeof next.parameters!=='object')throw new Error('The workspace reply is invalid. Open another project or rebuild this workspace; existing projects are unchanged.'); if(hostRef.current&&next.workspace_id!==hostRef.current.workspaceId)return; const switching=currentProject.current?.workspace_id!==next.workspace_id;const rebuilding=currentProject.current?.revision!==next.revision;activeWorkspace.current=next.workspace_id;currentProject.current=next;setProject(next);hostRef.current?.onProject(next);if(switching||rebuilding){currentMotion.current=null;if(rebuilding)setError('');}receiveMotion(next.motion);if(switching)setJob(next.activity.find(job=>['queued','running'].includes(job.state))||next.activity.at(-1)||null); }
   useEffect(()=>{invoke<{workspace_id:string;name:string;running:number;model_parent?:string}[]>('workspaces').then(setWorkspaces).catch(e=>setError(message(e)));},[project?.workspace_id,project?.name,job?.state]);
   useEffect(()=>{
     if(project)updateThumbnailRevision(project.workspace_id,project.revision);
@@ -1027,8 +1080,10 @@ export function App({host}:{host?:SessionHost}={}) {
         }else if(!current || activeWorkspace.current!==request.workspace_id || current.workspace_id!==request.workspace_id)throw {code:'APP_UNAVAILABLE',message:'Open the requested workspace in Cadpad to capture or change its viewport'};
         else if(current.revision!==request.revision)throw {code:'STALE_ENTITY',message:'The requested revision is not displayed'};
         else if(request.command==='capture'){
+          if(graphicsLostRef.current)throw {code:'VIEW_NOT_READY',message:'Graphics context is restoring. Retry after graphics recovery.'};
           // A background tab may have dropped its mesh under the resident budget.
-          if(viewer.current&&!viewer.current.hasScene(request.workspace_id,request.revision)){
+          const readyForCapture=viewStatusRef.current?.workspace===request.workspace_id&&viewStatusRef.current?.revision===request.revision&&viewStatusRef.current?.phase==='ready';
+          if(readyForCapture&&viewer.current&&!viewer.current.hasScene(request.workspace_id,request.revision)){
             const browseGenerated=!hostRef.current?.modelEntry&&!!current.model_entry;
             const model=current.display_error||browseGenerated?{parts:[]}:current.model;
             const incoming=meshBytes(model);
@@ -1045,6 +1100,7 @@ export function App({host}:{host?:SessionHost}={}) {
           viewer.current?.setDimensions(request.arguments!.visible,request.arguments!.scope);setDimensions(request.arguments!.visible);setScope(request.arguments!.scope);
           reply={data:{visible:request.arguments!.visible,scope:request.arguments!.scope,revision:current.revision,workspace_id:current.workspace_id}};
         }else if(request.command==='redraw'){
+          if(graphicsLostRef.current)throw {code:'VIEW_NOT_READY',message:'Graphics context is restoring. Retry after graphics recovery.'};
           if(!viewer.current?.hasScene(request.workspace_id,request.revision))throw {code:'VIEW_NOT_READY',message:'The requested scene has no displayed geometry yet. Build or restore its display, then retry.'};
           // A canvas redraw also refreshes external edits, so a changed source or STL file is reloaded by the normal review path.
           externalCheck.current();viewer.current.redraw();flashCanvas();
@@ -1335,9 +1391,9 @@ export function App({host}:{host?:SessionHost}={}) {
           const primary=next[next.length-1]??null;
           setReferences(next);choosePrimary(primary);viewport.selectEntity(primary);if(primary&&!toolPanelOpen.current)setModelOpen(true);return;
         }
-        if(origin==='replacement'&&current&&intendedSelection(current))return;setSelection(entity,origin!=='replacement');},item=>{if(!active||!item.parameter)return;const current=currentProject.current;if(!current||!viewport.hasScene(current.workspace_id,current.revision))return;setPanel('model');requestAnimationFrame(()=>document.getElementById(`parameter:${item.parameter}`)?.focus());},state=>{if(!active)return;setGraphicsLost(state==='lost');if(state==='restored')setViewAttempt(attempt=>attempt+1);},()=>hostRef.current?.openTiming?.('pick'));
+        if(origin==='replacement'&&current&&intendedSelection(current))return;setSelection(entity,origin!=='replacement');},item=>{if(!active||!item.parameter)return;const current=currentProject.current;if(!current||!viewport.hasScene(current.workspace_id,current.revision))return;setPanel('model');requestAnimationFrame(()=>document.getElementById(`parameter:${item.parameter}`)?.focus());},state=>{if(!active)return;graphicsLostRef.current=state==='lost';setGraphicsLost(state==='lost');if(state==='restored')setViewAttempt(attempt=>attempt+1);},()=>hostRef.current?.openTiming?.('pick'));
       hostRef.current?.openTiming?.('renderer');
-      viewer.current=viewport;viewport.setLengthUnit(lengthUnitRef.current);viewport.setGrid(gridVisibleRef.current);if(hoverStatus.current)viewport.setStatusContainer(hoverStatus.current);setGraphicsLost(false);
+      viewer.current=viewport;viewport.setLengthUnit(lengthUnitRef.current);viewport.setGrid(gridVisibleRef.current);if(hoverStatus.current)viewport.setStatusContainer(hoverStatus.current);graphicsLostRef.current=false;setGraphicsLost(false);
       return()=>{active=false;releaseMesh(viewport);viewer.current=null;viewport.dispose();};
     }catch(error){viewer.current=null;setStartupError(message(error));return()=>{active=false;};}
   },[viewportAttempt]);
@@ -1351,7 +1407,7 @@ export function App({host}:{host?:SessionHost}={}) {
     if (!project || !viewport || graphicsLost) return;
     let active=true;
     const scoped=()=>active&&currentProject.current?.workspace_id===project.workspace_id&&currentProject.current?.revision===project.revision&&currentProject.current?.display_generation===project.display_generation;
-    const status=(phase:ViewStatus['phase'],message?:string)=>{if(scoped())setViewStatus({workspace:project.workspace_id,revision:project.revision,generation:project.display_generation,phase,message});};
+    const status=(phase:ViewStatus['phase'],message?:string)=>{if(scoped()){const next={workspace:project.workspace_id,revision:project.revision,generation:project.display_generation,phase,message};viewStatusRef.current=next;setViewStatus(next);}};
     if(project.display_error&&viewport.sceneState(project.workspace_id,project.revision)){status('missing',project.display_error.message);return;}
     const browseGenerated=!host?.modelEntry&&!!project.model_entry;
     const model=project.display_error||browseGenerated?{parts:[]}:project.model;
@@ -1554,9 +1610,10 @@ export function App({host}:{host?:SessionHost}={}) {
     try {
       const revision=target?.revision;
       if(!revision)return;
-      const next=await invoke<Job&{cancelled?:boolean}>(command,{workspace,revision,...args});
+      const next=await invoke<Job&{cancelled?:boolean;job?:Job}>(command,{workspace,revision,...args});
       if(!next.cancelled){
-        liveJob.current=next;setJob(next);
+        const job=next.job&&typeof next.job==='object'&&'state' in next.job?next.job:next;
+        liveJob.current=job;setJob(job);
         if(focus&&workspace===focus.workspace_id)invoke<Project>('project',{workspace}).then(setFocusProject).catch(()=>{});
       }
     } catch(e){setError(message(e));}finally{mutationBusy.current=false;setBusy(false);}
@@ -1595,6 +1652,7 @@ export function App({host}:{host?:SessionHost}={}) {
   /** Send an image to Cadpad Cloud and stage the generated CadQuery into the open model. */
   async function generateFromImage(image:ModelImage,prompt?:string):Promise<boolean>{
     if(cloudGenerating)return false;
+    if(nativeImageProject){setError('Turning an image into a model is not available for native .cadpad models. Open a Python project to use Model from Image.');return false;}
     setCloudImage(image);if(prompt!==undefined)setCloudGuidance(prompt);openImageTool();
     if(!await cloudSignedIn()){setError(signInPrompt);return false;}
     setCloudGenerating(true);
@@ -1630,6 +1688,7 @@ export function App({host}:{host?:SessionHost}={}) {
   }
   /** Menu and empty-state entry. Generation state lives in the chrome session that owns the panel. */
   function requestImageToModel(){
+    if(nativeImageProject){setError('Turning an image into a model is not available for native .cadpad models. Open a Python project to use Model from Image.');return;}
     if(hostRef.current&&!hostRef.current.chrome){window.dispatchEvent(new CustomEvent('cadpad-image-to-model'));return;}
     void pickImageForCad(true);
   }
@@ -1641,8 +1700,9 @@ export function App({host}:{host?:SessionHost}={}) {
     }
   }
   async function openModelEntry(entry:string,builder:string){
-    if(!hostRef.current?.onOpenModel){await run('work_on_project_builder',{entry,builder});return;}
-    await hostRef.current.onOpenModel(entry,builder,externalReloadTask.current);
+    const resolved=builder&&entry.toLocaleLowerCase().endsWith('.cadpad')&&!['$native','$file',''].includes(builder)?'$native':builder;
+    if(!hostRef.current?.onOpenModel){await run('work_on_project_builder',{entry,builder:resolved});return;}
+    await hostRef.current.onOpenModel(entry,resolved,externalReloadTask.current);
   }
   openModelRef.current=openModelEntry;
   focusRevision.current=host?.focusWorkspace&&focusProject?.workspace_id===host.focusWorkspace?focusProject.revision:project?.revision||'';
@@ -1671,6 +1731,20 @@ export function App({host}:{host?:SessionHost}={}) {
       publishExportStatus(null);
     }
   }
+  async function shareProject(){
+    const current=currentProject.current;
+    if(!current||sharingProject)return;
+    setSharingProject(true);setError('');setNotice('');
+    try{
+      const entry=current.entry_point??current.model_entry?.entry??'';
+      const result=await invoke<{cancelled?:boolean;path?:string;destination?:string;name?:string;files?:number}>('export_cadpack',{workspace:current.workspace_id,entry});
+      if(!result.cancelled){
+        const name=result.name??result.path?.split(/[\\/]/).pop()??result.destination?.split(/[\\/]/).pop()??'project.cadpack';
+        setNotice(`Shared ${name}. To reopen it on another computer, choose Open Project and select the shared file or the folder where it was unpacked.`);
+      }
+    }catch(e){setError(message(e));}
+    finally{setSharingProject(false);}
+  }
   async function download(format:string){
     const current=currentProject.current;
     if(!current?.model.parts.length){
@@ -1681,6 +1755,7 @@ export function App({host}:{host?:SessionHost}={}) {
   }
   const [exportOpen,setExportOpen]=useState(false);
   const [exportPreset,setExportPreset]=useState<ExportFormat|undefined>();
+  const [sharingProject,setSharingProject]=useState(false);
   const [exportBusy,setExportBusy]=useState(false);
   const [exportCancelling,setExportCancelling]=useState(false);
   const [exportStatusText,setExportStatusText]=useState('');
@@ -1879,36 +1954,82 @@ export function App({host}:{host?:SessionHost}={}) {
     void check();
     return()=>{active=false;externalCheck.current=()=>{};close();};
   },[project?.workspace_id,project?.revision,project?.saved_revision,project?.external_tracking,trackExternal]);
-  async function reloadExternal(automatic=false){
-    const current=currentProject.current,observed=externalNow.current;
+  async function reloadExternal(automatic=false,overrideObserved?:NonNullable<typeof externalScan>){
+    const current=currentProject.current,observed=overrideObserved??externalNow.current;
     if(!current||!observed?.changed||observed.workspace!==activeWorkspace.current||observed.workspace!==current.workspace_id||observed.revision!==current.revision||observed.savedRevision!==current.saved_revision||mutationBusy.current)return;
     if(liveJob.current&&['queued','running'].includes(liveJob.current.state))return;
     if(automatic&&(observed.conflicts?.length||hostRef.current?.openingModel))return;
     const workspace=current.workspace_id;
     externalReloadAttempt.current=JSON.stringify([workspace,observed.fingerprint]);
-    mutationBusy.current=true;setBusy(true);setExternalReloadFailed(false);
+    mutationBusy.current=true;setBusy(true);setExternalReloadFailed(false);setError('');
     const task=(async()=>{
       try{
         // The shared header belongs to this project, even when a child model has focus.
         const next=await invoke<Job>('reload_project',{workspace,revision:current.revision,fingerprint:observed.fingerprint,resolutions:automatic?{}:externalResolutions});
         if(activeWorkspace.current!==workspace)return;
+        externalReloadJobId.current=next.id;
         liveJob.current=next;setJob(next);
         if(next.state==='succeeded'){
           const refreshed=await invoke<Project>('project',{workspace});
           if(activeWorkspace.current===workspace)adopt(refreshed);
         }else if(next.state==='failed')setExternalReloadFailed(true);
-      }catch(error){if(activeWorkspace.current===workspace){setExternalReloadFailed(true);if(!fileRemoved(error))setError(message(error));}}
-      finally{externalReloadTask.current=undefined;mutationBusy.current=false;if(activeWorkspace.current===workspace)setBusy(false);}
+      }catch(error){
+        if(activeWorkspace.current===workspace){
+          const code=error&&typeof error==='object'&&'code' in error?String((error as {code:unknown}).code):'';
+          if(code==='REVISION_CONFLICT'){
+            externalReloadAttempt.current='';
+            externalCheck.current();
+          }else{
+            setExternalReloadFailed(true);
+            if(!fileRemoved(error))setError(message(error));
+          }
+        }
+      }
+      finally{externalReloadTask.current=undefined;mutationBusy.current=false;setBusy(false);}
     })();
     externalReloadTask.current=task;
     await task;
   }
+  async function retryBuild(){
+    const current=currentProject.current;
+    if(!current||mutationBusy.current)return;
+    if(liveJob.current&&['queued','running'].includes(liveJob.current.state)){
+      setError('Wait for the current build to finish before changing the model.');
+      return;
+    }
+    if(current.external_tracking){
+      try{
+        const next=await invoke<{revision?:string;changed:boolean;fingerprint:string;changes:Record<string,string>;conflicts?:string[];source_kind?:string;placements?:PlacementsScan;model_entry?:{entry:string;builder:string}|null}>('check_external',{workspace:current.workspace_id});
+        if(activeWorkspace.current===current.workspace_id&&currentProject.current?.revision===current.revision){
+          const observed={...next,workspace:current.workspace_id,revision:current.revision,savedRevision:current.saved_revision};
+          setExternal(observed);
+          if(next.changed){
+            if(next.conflicts?.length||(current.entry_point&&next.changes[current.entry_point]==='deleted')){
+              if(hostRef.current)hostRef.current.openChanges();
+              else setExternalReviewOpen(true);
+              return;
+            }
+            await reloadExternal(false,observed);
+            return;
+          }
+        }
+      }catch(error){if(!fileRemoved(error))setError(message(error));return;}
+    }
+    await run('rebuild');
+  }
   useEffect(()=>{
-    if(!trackExternal||!project||!external?.changed||external.conflicts?.length||working||agentSending||agentWorking||host?.openingModel)return;
+    if(!trackExternal||!project||!external?.changed||external.conflicts?.length||agentSending||agentWorking||host?.openingModel)return;
     // Removing the entry in Finder stays on the review button; reloading it cannot build.
     if(project.entry_point&&external.changes[project.entry_point]==='deleted')return;
     const key=JSON.stringify([project.workspace_id,external.fingerprint]);
     if(externalReloadAttempt.current===key)return;
+    if(working){
+      if(liveJob.current&&['queued','running'].includes(liveJob.current.state)&&liveJob.current.id===externalReloadJobId.current&&supersededCancelId.current!==liveJob.current.id&&!mutationBusy.current){
+        supersededCancelId.current=liveJob.current.id;
+        void invoke('cancel_job',{workspace:project.workspace_id,jobId:liveJob.current.id}).catch(()=>{});
+      }
+      return;
+    }
     // Coalesce editor saves and wait until any Cadpad mutation has finished.
     const timer=window.setTimeout(()=>void reloadExternal(true),350);
     return()=>window.clearTimeout(timer);
@@ -1965,16 +2086,18 @@ export function App({host}:{host?:SessionHost}={}) {
     const rect=element.getBoundingClientRect();void invoke('popup_native_menu',{kind,x:rect.left,y:rect.bottom+3}).catch(e=>setError(message(e)));
   }
   function showAllParts(){
-    applyVisibility(new Set());
+    applyVisibility(new Set(),true);
   }
-  function applyVisibility(next:Set<string>){
+  function applyVisibility(next:Set<string>,broadcast=false){
     if(!project)return;setHidden(next);if(selectionIntent.current&&next.has(selectionIntent.current.entity.instance_id))setSelection(null);
     if(viewer.current?.hasScene(project.workspace_id,project.revision))for(const part of project.model.parts)viewer.current.setVisible(part.instance_id,!next.has(part.instance_id));
+    if(broadcast)window.dispatchEvent(new CustomEvent('cadpad-canvas-visibility',{detail:{workspace:project.workspace_id,revision:project.revision,hidden:[...next],source:'app'}}));
   }
   function isolatePart(){
     if(!project||!selection)return;
-    const next=new Set(project.model.parts.filter(part=>part.instance_id!==selection.instance_id).map(part=>part.instance_id));
-    applyVisibility(next);
+    const others=project.model.parts.filter(part=>part.instance_id!==selection.instance_id).map(part=>part.instance_id);
+    const focused=hidden.size>0&&!hidden.has(selection.instance_id)&&others.every(id=>hidden.has(id));
+    applyVisibility(focused?new Set():new Set(others),true);
   }
   menuAction.current=action=>{
     if(action.startsWith('workspace:')){const id=action.slice('workspace:'.length);if(!busy&&workspaces.some(ws=>ws.workspace_id===id))void switchWorkspace(id);return;}
@@ -1987,7 +2110,7 @@ export function App({host}:{host?:SessionHost}={}) {
       case 'save':if(!busy)void save();break;
       case 'save-as':if(!busy)void save(true);break;
       case 'import':if(!working)void run('import_model');break;
-      case 'model-from-image':requestImageToModel();break;
+      case 'model-from-image':if(!nativeImageProject)requestImageToModel();break;
       case 'rebuild':if(!working)void run('rebuild');break;
       case 'export-step':void download('STEP');break;
       case 'export-stl':void download('STL');break;
@@ -2014,7 +2137,7 @@ export function App({host}:{host?:SessionHost}={}) {
     const refresh=()=>setEditing(!!document.activeElement?.matches('input:not([type=range]):not([type=checkbox]),textarea,[contenteditable=true]'));
     document.addEventListener('focusin',refresh);document.addEventListener('focusout',refresh);return()=>{document.removeEventListener('focusin',refresh);document.removeEventListener('focusout',refresh);};
   },[]);
-  useEffect(()=>{if(host&&!host.active)return;void invoke('update_native_menu',{status:{has_project:!!project,has_parts:!!project?.model.parts.length,working,busy,can_undo:!!project?.activity.some(job=>job.state==='succeeded'),editing,dimensions,grid:gridVisible,advanced:advancedView,document_name:project?.name||'Untitled',inspector:panel,model_browser_open:modelOpen,motion_panel_open:motionOpen,has_selection:!!selection,has_hidden_parts:!!hidden.size,selection_mode:selectionMode,fill_selection:fillSelection,dimension_scope:scope,workspaces:workspaces.filter(ws=>!ws.model_parent).map(ws=>({id:ws.workspace_id,name:ws.name,selected:ws.workspace_id===(project?.model_parent||project?.workspace_id),running:!!ws.running}))}}).catch(e=>setError(message(e)));},[project?.workspace_id,project?.name,project?.revision,project?.model.parts.length,working,busy,editing,dimensions,gridVisible,advancedView,panel,modelOpen,motionOpen,selection,hidden,selectionMode,fillSelection,scope,workspaces,host?.active]);
+  useEffect(()=>{if(host&&!host.active)return;void invoke('update_native_menu',{status:{has_project:!!project,has_parts:!!project?.model.parts.length,working,busy,native_model:!!nativeImageProject,can_undo:!!project?.activity.some(job=>job.state==='succeeded'),editing,dimensions,grid:gridVisible,advanced:advancedView,document_name:project?.name||'Untitled',inspector:panel,model_browser_open:modelOpen,motion_panel_open:motionOpen,has_selection:!!selection,has_hidden_parts:!!hidden.size,selection_mode:selectionMode,fill_selection:fillSelection,dimension_scope:scope,workspaces:workspaces.filter(ws=>!ws.model_parent).map(ws=>({id:ws.workspace_id,name:ws.name,selected:ws.workspace_id===(project?.model_parent||project?.workspace_id),running:!!ws.running}))}}).catch(e=>setError(message(e)));},[project?.workspace_id,project?.name,project?.revision,project?.model.parts.length,working,busy,editing,dimensions,gridVisible,advancedView,panel,modelOpen,motionOpen,selection,hidden,selectionMode,fillSelection,scope,workspaces,host?.active]);
   useEffect(()=>{
     const dialog=settingsDialog.current;if(!dialog)return;
     if(providerOpen&&!dialog.open)dialog.showModal();else if(!providerOpen&&dialog.open)dialog.close();
@@ -2026,9 +2149,13 @@ export function App({host}:{host?:SessionHost}={}) {
   const retainedView=!!project&&!!viewer.current?.hasScene(project.workspace_id,project.revision);
   const managedOpening=!!host?.onOpeningSettled;
   const viewProblem=scenePhase==='lost'||scenePhase==='failed'||scenePhase==='missing'||!!project?.display_error;
+  // A model view whose build ended in failure has nothing to wait for: the opening
+  // overlay must give way to the failure state instead of spinning forever.
+  const failedModelJob=host?.modelEntry&&!modelBuildPending&&!project?.model.parts.length?project?.activity.at(-1):undefined;
+  const modelBuildFailed=failedModelJob?.state==='failed'||failedModelJob?.state==='cancelled';
   useEffect(()=>{
-    if(viewProblem||scenePhase==='ready'&&!modelBuildPending)hostRef.current?.onOpeningSettled?.();
-  },[managedOpening,scenePhase,modelBuildPending,viewProblem]);
+    if(viewProblem||modelBuildFailed||scenePhase==='ready'&&!modelBuildPending)hostRef.current?.onOpeningSettled?.();
+  },[managedOpening,scenePhase,modelBuildPending,viewProblem,modelBuildFailed]);
   const [openFrame,setOpenFrame]=useState<ModelOpenFrame>();
   useEffect(()=>{
     const timing=hostRef.current?.openTiming;
@@ -2099,7 +2226,8 @@ export function App({host}:{host?:SessionHost}={}) {
     ?(focusJob?.workspace===displayProject.workspace_id?focusJob.job:displayProject.activity.at(-1))
     :job;
   const statusExportMessage=sharedExportStatus?.workspace===displayProject?.workspace_id?sharedExportStatus?.message:exportMessage;
-  const statusSignal=resolveStatusSignal(displayProject,statusTargetJob,statusExportMessage,!remoteSelection);
+  const hasActiveCanvasModel=!remoteSelection&&!!displayProject?.model.parts.length&&!(generatedProjectView&&!host?.focusModelEntry);
+  const statusSignal=resolveStatusSignal(displayProject,statusTargetJob,statusExportMessage,hasActiveCanvasModel);
   const statusIndicator=statusSignal&&<div className={`status-indicator is-${statusSignal.tone}`} role="status" aria-live="polite" title={statusSignal.detail||statusSignal.label}>
     <span className="status-signal-dot" aria-hidden="true"/>
     <span className="status-indicator-label">{statusSignal.label}</span>
@@ -2114,6 +2242,7 @@ export function App({host}:{host?:SessionHost}={}) {
       <div className="titlebar-tools">
         <ModelHistory entries={modelHistory} disabled={working} onUndo={()=>void run('undo')} onRestore={target=>void run('restore_checkpoint',{target})}/>
         {external?.changed&&<button type="button" className="external-changes-trigger" aria-label="Review files changed outside Cadpad" onClick={()=>{if(host)host.openChanges();else setExternalReviewOpen(true);}}><Icon name="file" size={14}/>Files changed <span>{Object.keys(external.changes).length}</span></button>}
+        <button type="button" className="titlebar-assistant" aria-label="Share or export project" title="Save this project as one shared file. To reopen it, choose Open Project and select the shared file." disabled={!project||sharingProject} onClick={()=>void shareProject()}><Icon name="folder" size={16}/><span>{sharingProject?'Sharing…':'Share'}</span></button>
         <button type="button" className="titlebar-assistant" aria-label="Export models" title="Export" aria-expanded={exportOpen} disabled={!project} onClick={()=>{setExportPreset(undefined);setExportOpen(true);}}><Icon name="export" size={16}/><span>Export</span></button>
         <button id="tab-assistant" className="titlebar-assistant" aria-label="Toggle Assistant panel" title="Toggle Assistant" aria-controls="panel-assistant-dock" aria-expanded={host?host.visibleTools.includes('assistant'):assistantOpen} onClick={()=>{if(host)host.showTool('assistant',true);else setAssistantOpen(!assistantOpen);setFocusedTool('assistant');}}><Icon name="chat" size={16}/><span>Assistant</span></button>
       </div>
@@ -2132,6 +2261,7 @@ export function App({host}:{host?:SessionHost}={}) {
 
 </div>);
   const imagePanel=(<ImageToModel signedIn={cloudSettings?cloudSettings.configured:null} signingIn={signingInCloud}
+    unavailableReason={nativeImageProject?'Model from Image is available for Python projects. Native models are edited with native tools.':undefined}
     image={cloudImage} guidance={cloudGuidance} generating={cloudGenerating}
     versions={cloudVersions&&cloudVersions.workspace===(focusProject??project)?.workspace_id?cloudVersions.versions.map((version,index)=>({label:index===0?'Best match':`Option ${index+1}`,title:version.model||version.member||undefined})):[]}
     staged={cloudVersions?.staged??0} disabled={!project||working}
@@ -2226,7 +2356,7 @@ export function App({host}:{host?:SessionHost}={}) {
             {!host&&<PanelResizeHandle panel="model" value={panelSizes.model} onChange={value=>resizePanel('model',value)}/>}
             {!host&&<header className="dock-heading"><strong>Explorer</strong><button className="icon-button" aria-label="Close Explorer" onClick={()=>{setModelOpen(false);requestAnimationFrame(()=>document.getElementById('tab-model')?.focus());}}><Icon name="close" size={16}/></button></header>}
             <div className="model-browser-content">
-          {explorer?<ProjectExplorer catalogWorkspace={host?.chrome?project?.workspace_id:undefined} catalogRevision={host?.chrome?project?.revision:undefined} activeModel={host?.chrome?host.focusModelEntry:host?.modelEntry} openingModel={host?.openingModel} selectionPanel={explorerSelection?<div><p className="selection-name">{explorer.model.parts.find(part=>part.instance_id===explorerSelection.instance_id)?.name||explorerSelection.instance_id}<span>{explorerSelection.entity_id.startsWith('part:')?'Object':selectedMesh&&explorerSelection.entity_id.startsWith('face:')?'Surface':humanLabel(explorerSelection.entity_id.split(':')[0])}</span></p><button onClick={isolatePart}>Isolate object</button><p className="muted">{selectedMesh?'Measured from STL triangles.':'Measured on the current model.'}</p>{inspectStatus?<><p className="muted">{inspectStatus}</p><button disabled={working} onClick={()=>run('rebuild')}>Rebuild as new revision</button></>:<> <PropertySummary inspection={properties}/> {!selectedMesh&&['face','edge'].some(kind=>explorerSelection.entity_id.startsWith(`${kind}:`))&&<button disabled={historyTraceBusy||working} onClick={()=>void traceSelectedHistory()}>{historyTraceBusy?'Tracing CAD history…':'Trace CAD history'}</button>}{properties?.entities?.[0]?.history_references?.length?<ul className="history-reference-list">{properties.entities[0].history_references.map(reference=><li key={reference.name}><code>{reference.name}</code><small>{reference.positional?'Positional name · exact hash required':reference.basis.replaceAll('_',' ')}</small></li>)}</ul>:properties?.entities?.[0]?.history_references_status==='unavailable'&&<p className="muted">{properties.entities[0].history_references_reason||'No reliable history name is available.'}</p>}</>}</div>:undefined} workspace={explorer.workspace_id} revision={explorer.revision} builderDisabled={modelPickerBusy} onChooseBuilder={(entry,builder)=>void openModelEntry(entry,builder)} onReferenceFolder={referenceFolder} onNewModel={path=>void openModelEntry(path,'model')} parts={generatedProjectView&&explorer.workspace_id===project?.workspace_id&&!host?.focusModelEntry?[]:explorer.model.parts} parameters={Object.entries(explorer.parameters).map(([name,p])=><ParameterControl key={`${explorer.revision}:${name}`} name={name} label={humanLabel(name)} value={p.value} unit={p.unit} minimum={p.minimum} maximum={p.maximum} description={p.description} disabled={working} onCommit={value=>run('parameter',{parameter:name,value,unit:p.unit})}/>)} selected={explorerSelection?.instance_id} hidden={hidden} onShowAll={showAllParts} onSelect={id=>{const entity={revision:explorer.revision,instance_id:id,entity_id:'part:0'};if(viewer.current?.hasScene(explorer.workspace_id,explorer.revision))viewer.current.select(id);else window.dispatchEvent(new CustomEvent('cadpad-canvas-select',{detail:{workspace:explorer.workspace_id,revision:explorer.revision,instanceId:id}}));setSelection(entity);}} onToggleVisibility={id=>{const next=new Set(hiddenIntent.current);if(next.has(id))next.delete(id);else next.add(id);applyVisibility(next);window.dispatchEvent(new CustomEvent('cadpad-canvas-visibility',{detail:{workspace:explorer.workspace_id,hidden:[...next]}}));}}/>:<div className="panel-empty"><h3>No project open</h3><p>Open a project to browse its models and parts.</p><button disabled={working} onClick={()=>open('open_project')}>Open a project</button></div>}
+          {explorer?<ProjectExplorer catalogWorkspace={host?.chrome?project?.workspace_id:undefined} catalogRevision={host?.chrome?project?.revision:undefined} activeModel={host?.chrome?host.focusModelEntry:host?.modelEntry} openingModel={host?.openingModel} tree={nativeExplorer?<NativeAuthoring workspace={explorer.workspace_id} revision={explorer.revision} disabled={working} failedFeature={nativeJobFailure(explorer.activity).feature} failureMessage={nativeJobFailure(explorer.activity).message} canRollback={!!explorer.activity.some(job=>job.state==='succeeded')} canUndo={!!explorer.activity.some(job=>job.state==='succeeded')} onRollback={()=>void run('undo')} onUndo={()=>void run('undo')} onEdit={args=>void run('edit_native',args)} onParameter={(name,value,unit)=>void run('parameter',{parameter:name,value,unit})} onOpenModel={(entry,builder)=>void openModelEntry(entry,builder)}/>:null} selectionPanel={explorerSelection?<div><p className="selection-name">{explorer.model.parts.find(part=>part.instance_id===explorerSelection.instance_id)?.name||explorerSelection.instance_id}<span>{explorerSelection.entity_id.startsWith('part:')?'Object':selectedMesh&&explorerSelection.entity_id.startsWith('face:')?'Surface':humanLabel(explorerSelection.entity_id.split(':')[0])}</span></p>{selectedMesh&&<p className="muted">Measured from STL triangles.</p>}{inspectStatus?<><p className="muted">{inspectStatus}</p><button disabled={working} onClick={()=>run('rebuild')}>Rebuild as new revision</button></>:<> <PropertySummary inspection={properties}/> {!selectedMesh&&['face','edge'].some(kind=>explorerSelection.entity_id.startsWith(`${kind}:`))&&<button disabled={historyTraceBusy||working} onClick={()=>void traceSelectedHistory()}>{historyTraceBusy?'Tracing CAD history…':'Trace CAD history'}</button>}{properties?.entities?.[0]?.history_references?.length?<ul className="history-reference-list">{properties.entities[0].history_references.map(reference=><li key={reference.name}><code>{reference.name}</code><small>{reference.positional?'Positional name · exact hash required':reference.basis.replaceAll('_',' ')}</small></li>)}</ul>:properties?.entities?.[0]?.history_references_status==='unavailable'&&<p className="muted">{properties.entities[0].history_references_reason||'No reliable history name is available.'}</p>}</>}</div>:undefined} workspace={explorer.workspace_id} revision={explorer.revision} builderDisabled={modelPickerBusy} onChooseBuilder={(entry,builder)=>void openModelEntry(entry,builder)} onReferenceFolder={referenceFolder} onNewModel={path=>void openModelEntry(path,path.endsWith('.cadpad')?'$native':'model')} onUpgradeLegacy={()=>void openMigrationPlan()} parts={generatedProjectView&&explorer.workspace_id===project?.workspace_id&&!host?.focusModelEntry?[]:explorer.model.parts} parameters={Object.entries(explorer.parameters).map(([name,p])=><ParameterControl key={`${explorer.revision}:${name}`} name={name} label={humanLabel(name)} value={p.value} unit={p.unit} minimum={p.minimum} maximum={p.maximum} description={p.description} disabled={working} onCommit={value=>run('parameter',{parameter:name,value,unit:p.unit})}/>)} selected={explorerSelection?.instance_id} hidden={hidden} onShowAll={showAllParts} onSelect={id=>{const entity={revision:explorer.revision,instance_id:id,entity_id:'part:0'};if(viewer.current?.hasScene(explorer.workspace_id,explorer.revision))viewer.current.select(id);else window.dispatchEvent(new CustomEvent('cadpad-canvas-select',{detail:{workspace:explorer.workspace_id,revision:explorer.revision,instanceId:id}}));setSelection(entity);}} onToggleVisibility={id=>{const current=hiddenIntent.current;if(!current.has(id)&&current.size>0&&explorer.model.parts.every(part=>part.instance_id===id||current.has(part.instance_id)))return;const next=new Set(current);if(next.has(id))next.delete(id);else next.add(id);applyVisibility(next);window.dispatchEvent(new CustomEvent('cadpad-canvas-visibility',{detail:{workspace:explorer.workspace_id,hidden:[...next]}}));}}/>:<div className="panel-empty"><h3>No project open</h3><p>Open a project to browse its models and parts.</p><button disabled={working} onClick={()=>open('open_project')}>Open a project</button></div>}
 
         </div>
           </aside>);
@@ -2245,6 +2375,7 @@ export function App({host}:{host?:SessionHost}={}) {
         <button className={dimensions?'active':''} aria-pressed={dimensions} onClick={()=>setDimensions(!dimensions)}><Icon name="dimensions" size={16}/>Dimensions</button><button className={ruler?'active':''} aria-pressed={ruler} title="Ruler: click two faces or two edges, using the pick control, or drag between two points. A drag suggests a nearby edge or another face. Hold ⌥ and drag to orbit." onClick={()=>setRuler(value=>!value)}><Icon name="ruler" size={16}/>Ruler</button><span className="tool-divider"/>
         <button className={gridVisible?'active':''} aria-pressed={gridVisible} title="Grid: show or hide the 3D ground grid" onClick={toggleGridVisible}><Icon name="grid" size={16}/>Grid</button><span className="tool-divider"/>
         <button className={seeThrough?'active':''} aria-pressed={seeThrough} title="Xray: make components translucent so you can look inside" onClick={()=>setSeeThrough(!seeThrough)}><Icon name="seeThrough" size={16}/>Xray</button>
+        {!!hidden.size&&<button type="button" className="unfocus-parts" title={`Unfocus · show ${hidden.size} hidden part${hidden.size===1?'':'s'}`} onClick={()=>{showAllParts();chooseCamera('fit');}}><Icon name="eye" size={16}/>Unfocus</button>}
 
       </nav>}
       <div className="viewport" ref={container} onPointerDownCapture={rememberPromptBeforePick} onPointerCancelCapture={()=>{promptBeforePick.current=null;}} aria-busy={managedOpening||localModelOpening||scenePhase==='loading'||scenePhase==='lost'}/>
@@ -2274,19 +2405,25 @@ export function App({host}:{host?:SessionHost}={}) {
       </div></div>}
 
 
+      {modelBuildFailed&&failedModelJob?.state==='failed'&&<div className="view-recovery build-failed-view"><div className="view-recovery-card" role="alert">
+        <strong>This model couldn’t be built</strong>
+        <p>{buildErrorInfo(failedModelJob.diagnostics).summary}</p>
+        <button disabled={working} onClick={()=>void run('rebuild')}>Retry</button>
+      </div></div>}
+      {working&&!!project?.model.parts.length&&<div className="build-preview-label" role="status">Showing the last verified revision while the new build completes.</div>}
       {!host&&importSetup}
       {localModelOpening&&<ModelOpening/>}
       {!!project&&!(host?.modelEntry&&(modelBuildPending||localModelOpening||managedOpening&&!viewProblem))&&(generatedProjectView||!project.model.parts.length)&&job?.state!=='failed'&&(project?.external_tracking&&(project.files?.length??0)>1&&!host?.modelEntry?<div className="empty">
         <h1>No model open</h1>
         {job&&['queued','running'].includes(job.state)?<p role="status">Building selected model…</p>:<p>Choose a model in Explorer to open it here.</p>}
-      </div>:<div className="empty"><h1>Start a model</h1><p>Describe what you want to make.</p><form className="prompt-form start-composer" onSubmit={event=>{event.preventDefault();void startModelFromPrompt(startDraft);}}><div className="composer"><MentionTextarea id="start-model-prompt" aria-label="Describe a new model" placeholder="Describe the model you want…  Type @ to add files or folders" autoFocus value={startDraft} items={mentionItems} workspace={mentionWorkspace} openModels={openMentionModels} onValueChange={setStartDraft} onKeyDown={event=>{if(event.key==='Enter'&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();void startModelFromPrompt(startDraft);}}}/><div className="composer-actions"><button className="send-prompt" title="Send message" aria-label="Send message" disabled={!project||!startDraft.trim()||chatBusy||savingProvider} type="submit"><Icon name="arrowUp" size={18}/></button></div></div></form><div className="start-or"><span>or</span></div><div className="start-file-actions"><button className="primary-button" disabled={working||!project} aria-label="Import model" onClick={()=>void run('import_model')}><Icon name="import" size={15}/>Import model…</button><button disabled={working||!project} onClick={requestImageToModel}><Icon name="sparkles" size={15}/>Model from image…</button></div></div>)}
+      </div>:<div className="empty"><h1>Start a model</h1><p>Describe what you want to make.</p><form className="prompt-form start-composer" onSubmit={event=>{event.preventDefault();void startModelFromPrompt(startDraft);}}><div className="composer"><MentionTextarea id="start-model-prompt" aria-label="Describe a new model" placeholder="Describe the model you want…  Type @ to add files or folders" autoFocus value={startDraft} items={mentionItems} workspace={mentionWorkspace} openModels={openMentionModels} onValueChange={setStartDraft} onKeyDown={event=>{if(event.key==='Enter'&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();void startModelFromPrompt(startDraft);}}}/><div className="composer-actions"><button className="send-prompt" title="Send message" aria-label="Send message" disabled={!project||!startDraft.trim()||chatBusy||savingProvider} type="submit"><Icon name="arrowUp" size={18}/></button></div></div></form><div className="start-or"><span>or</span></div><div className="start-file-actions"><button className="primary-button" disabled={working||!project} aria-label="Import model" onClick={()=>void run('import_model')}><Icon name="import" size={15}/>Import model…</button>{!nativeImageProject&&<button disabled={working||!project} onClick={requestImageToModel}><Icon name="sparkles" size={15}/>Model from image…</button>}</div></div>)}
       {!advancedView&&modelInCanvas&&<nav className="camera-controls" aria-label="Camera views">
         <ViewCube getQuaternion={()=>viewer.current?.cameraQuaternion()??null} onView={chooseCamera}/>
         <button className="camera-fit" aria-label="Fit model in view" title="Fit model" onClick={()=>chooseCamera('fit')}><Icon name="fit" size={18}/><small>Fit</small></button>
       </nav>}
       {!project?.model.parts.length&&job?.state==='failed'&&<div className="build-empty"><strong>Model could not build</strong><p>Review the error below to continue.</p></div>}
       </div>
-      {job?.state==='failed'&&!agentWorking&&!agentSending&&<BuildDiagnostics key={job.id} diagnostics={job.diagnostics} onRetry={()=>void run('rebuild')}/>}
+      {job?.state==='failed'&&!agentWorking&&!agentSending&&<BuildDiagnostics key={job.id} diagnostics={job.diagnostics} onRetry={()=>void retryBuild()}/>}
     </section>);
   const partCount=generatedProjectView?0:project?.model.parts.length??0;
   const modelStatus=<>
@@ -2355,6 +2492,7 @@ export function App({host}:{host?:SessionHost}={}) {
             return <div className={`assistant-chat-pane${emptyChat?' is-empty':''}`} data-chat-id={chatId} tabIndex={-1} onPointerDown={event=>{if(!(event.target as HTMLElement).closest('button,input,textarea,select,a,summary,[contenteditable="true"]'))event.currentTarget.focus({preventScroll:true});}}>
               <ChatLinks.Provider value={chatLinks}><ConversationScroll key={`${project?.workspace_id}:${chatId}`} ref={activePane?conversationRef:undefined} scrollTrigger={activePane?scrollTrigger:0}>
                 <div className="inspector-page" id={activePane?'panel-assistant':undefined} role="region" aria-label="Assistant conversation">
+                  {activePane&&error&&<div className="error-banner" role="alert"><div><strong>Action needed</strong><p>{errorSummary(error)}</p></div><button type="button" className="icon-button" aria-label="Dismiss error" onClick={()=>setError('')}><Icon name="close" size={14}/></button></div>}
                   {messages.map((entry,index)=>{
                     const summaryFolders=(entry.folders??[]).filter(path=>!textMentionsFolder(entry.text,path));
                     const knownFolders=entry.folders?.length?[...new Set([...folderOptions,...entry.folders])]:folderOptions;
@@ -2390,11 +2528,127 @@ export function App({host}:{host?:SessionHost}={}) {
         {!!imageDropDepth&&<div className="assistant-image-drop" aria-hidden="true">Drop image to attach</div>}
       </aside>);
   const externalReview=(<>{(host?.chrome||externalReviewOpen)&&<ExternalChangesPanel changes={external?.changed?external.changes:{}} conflicts={external?.changed?external.conflicts:[]} resolutions={externalResolutions} reloadFailed={externalReloadFailed} busy={working||agentSending||agentWorking} onResolve={(path,value)=>setExternalResolutions(values=>({...values,[path]:value}))} onClose={()=>{if(host)host.closeChanges();else setExternalReviewOpen(false);}} onReload={()=>{void reloadExternal();}}/>}</>);
+  const [migrationState,setMigrationState]=useState<{scan:LegacyProjectScan;stage:MigrationStage}|null>(null);
+  const [migrationBusy,setMigrationBusy]=useState(false);
+  const [migrationError,setMigrationError]=useState('');
+  const migrationPrompted=useRef(new Set<string>());
+  useEffect(()=>{
+    const workspaceId=project?.workspace_id;
+    if(!workspaceId||(host&&!host.chrome)||chatBusy)return;
+    let pending:string|null=null;
+    try{pending=window.sessionStorage.getItem(`cadpad.pending-migration:${workspaceId}`);}catch{}
+    if(pending){
+      const key=`cadpad.pending-migration:${workspaceId}`;
+      let parsed:{prompt:string;display:string};
+      try{parsed=JSON.parse(pending);}catch{
+        try{window.sessionStorage.removeItem(key);}catch{}
+        return;
+      }
+      setPanel('assistant');
+      // A freshly opened project is still loading its chat book and agent settings; sendPrompt
+      // rejects silently until then, and those guards are refs that never re-run this effect.
+      let active=true,timer=0;
+      const started=Date.now();
+      const attempt=()=>{
+        if(!active)return;
+        const ready=!agentConfigPending.current&&!chatChangePending.current&&!!currentProject.current&&!!chatScope();
+        if(!ready){
+          if(Date.now()-started>20000){
+            try{window.sessionStorage.removeItem(key);}catch{}
+            setError('Could not start the migration chat. Send the migration request from the Assistant panel.');
+            return;
+          }
+          timer=window.setTimeout(attempt,200);
+          return;
+        }
+        try{window.sessionStorage.removeItem(key);}catch{}
+        // Start failures surface their own error (and open provider settings when unconfigured).
+        void sendPrompt(parsed.prompt,undefined,undefined,undefined,undefined,{display:parsed.display});
+      };
+      attempt();
+      return ()=>{active=false;window.clearTimeout(timer);};
+    }
+    if(migrationPrompted.current.has(workspaceId))return;
+    let active=true;
+    void invoke<LegacyProjectScan>('scan_legacy_project',{workspace:workspaceId}).then(scan=>{
+      if(!active||!scan.has_legacy_python||scan.native_files.length>0||scan.project_name==='native'||/^native-\d+$/.test(scan.project_name))return;
+      migrationPrompted.current.add(workspaceId);
+      try{if(window.localStorage.getItem(`cadpad.migration.dismissed:${scan.directory}`))return;}catch{}
+      setMigrationError('');
+      setMigrationState({scan,stage:'onboarding'});
+    }).catch(()=>{});
+    return ()=>{active=false;};
+  },[project?.workspace_id,host?.chrome,chatBusy]);
+  async function openMigrationPlan(){
+    const workspaceId=project?.workspace_id;
+    if(!workspaceId)return;
+    setMigrationError('');
+    try{
+      const scan=await invoke<LegacyProjectScan>('scan_legacy_project',{workspace:workspaceId});
+      setMigrationState({scan,stage:'plan'});
+    }catch(error){
+      setPanel('assistant');
+      setError(message(error));
+    }
+  }
+  function dismissMigration(){
+    if(migrationBusy)return;
+    if(migrationState?.stage==='onboarding'){
+      try{window.localStorage.setItem(`cadpad.migration.dismissed:${migrationState.scan.directory}`,'1');}catch{}
+    }
+    setMigrationState(null);
+    setMigrationError('');
+  }
+  async function startMigration({selectedPaths,destination,instructions}:{selectedPaths:string[];destination:MigrationDestination;instructions:string}){
+    const workspaceId=project?.workspace_id;
+    if(!workspaceId||!migrationState)return;
+    const {scan}=migrationState;
+    setMigrationBusy(true);
+    setMigrationError('');
+    try{
+      const display=`Migrate ${selectedPaths.length} legacy Python ${selectedPaths.length===1?'model':'models'} to native .cadpad`;
+      if(destination==='copy'){
+        const prepared=await invoke<{source_workspace_id:string;target_project:Project;scan:LegacyProjectScan}>('prepare_migration_project',{workspace:workspaceId});
+        const prompt=buildMigrationPrompt({
+          scan:prepared.scan,
+          selectedPaths,
+          sourceWorkspaceId:prepared.source_workspace_id,
+          targetWorkspaceId:prepared.target_project.workspace_id,
+          destination,
+          instructions,
+        });
+        try{
+          window.sessionStorage.setItem(`cadpad.pending-migration:${prepared.target_project.workspace_id}`,JSON.stringify({prompt,display}));
+        }catch{}
+        setMigrationState(null);
+        setPanel('assistant');
+        if(hostRef.current){hostRef.current.onOpen(prepared.target_project,{replace:true});}
+        else{adopt(prepared.target_project);setJob(null);}
+      }else{
+        const prompt=buildMigrationPrompt({
+          scan,
+          selectedPaths,
+          sourceWorkspaceId:workspaceId,
+          targetWorkspaceId:workspaceId,
+          destination,
+          instructions,
+        });
+        setMigrationState(null);
+        setPanel('assistant');
+        await sendPrompt(prompt,undefined,undefined,undefined,undefined,{display});
+      }
+    }catch(error){
+      setMigrationError(message(error));
+    }finally{
+      setMigrationBusy(false);
+    }
+  }
   const restoreDialog=(pendingRestore&&<ConfirmDialog title="Revert changes?" message="Revert the model changes this chat made from this message on? Changes from other chats and your own edits are kept. This message and all later replies will be removed." confirmLabel={restoringMessage?'Reverting…':'Revert'} busy={restoringMessage} onConfirm={()=>void confirmMessageRestore()} onCancel={()=>{if(!restoringMessage)setPendingRestore(null);}}/>)
     ||(revertConflict&&<ConfirmDialog title="Changes overlap" message={`${revertConflict.text} Restore the whole model to its state before this message instead? That also removes the later changes.`} confirmLabel={resolvingConflict?'Restoring…':'Restore everything'} busy={resolvingConflict} onConfirm={()=>void confirmRevertConflict()} onCancel={()=>{if(!resolvingConflict)setRevertConflict(null);}}/>);
   const exportCurrent=host?.focusModelEntry??host?.modelEntry??project?.model_entry??undefined;
   const exportDialog=project?<ExportDialog open={exportOpen} workspace={project.workspace_id} revision={project.revision} currentEntry={exportCurrent?.entry} currentBuilder={exportCurrent?.builder} initialFormat={exportPreset} busy={exportBusy} cancelling={exportCancelling} status={exportStatusText} progress={exportProgress} failure={exportFailure} loadParts={loadExportParts} onClose={()=>{if(!exportBusy){setExportFailure('');setExportOpen(false);}}} onCancelExport={requestExportCancel} onExport={(models,format,plates)=>{void exportSelection(models,format,plates);}}/>:null;
   const dialogs=(<>{error&&<AppAlert message={error} active={!host||host.active||host.chrome} onDismiss={()=>setError('')}/>}{(!host||host.active)&&(exportMessage?<Toast message={exportMessage}/>:notice&&<Toast message={notice} onDismiss={()=>setNotice('')}/>)}{project&&<QuickModelSelector open={quickModelOpen} workspace={project.workspace_id} revision={project.revision} historyWorkspace={host?.projectWorkspace} activeEntry={host?.modelEntry?.entry} activeBuilder={host?.modelEntry?.builder} busy={modelPickerBusy} onClose={()=>setQuickModelOpen(false)} onChoose={(entry,builder)=>void openModelEntry(entry,builder)}/>}</>);
+  const migrationDialog=(migrationState&&<MigrationAssistant scan={migrationState.scan} initialStage={migrationState.stage} busy={migrationBusy} error={migrationError} onDismiss={dismissMigration} onStartMigration={options=>void startMigration(options)}/>);
   const providerDialog=(<SettingsDialog
       open={providerOpen}
       dialogRef={settingsDialog}
@@ -2439,6 +2693,7 @@ export function App({host}:{host?:SessionHost}={}) {
     {/* Shared chrome can outlive the canvas tab that owns its settings. */}
     {(host.active||host.chrome)&&createPortal(restoreDialog,document.body)}
     {(host.active||host.chrome)&&createPortal(providerDialog,document.body)}
+    {(host.active||host.chrome)&&migrationDialog&&createPortal(migrationDialog,document.body)}
   </>;
   return <div className={`app ${/Mac/.test(navigator.platform)?'macos':''}`} style={{'--model-width':`${panelSizes.model}px`,'--assistant-width':`${panelSizes.assistant}px`,'--motion-width':`${panelSizes.motion}px`} as React.CSSProperties}>
     {headerBar}
@@ -2458,6 +2713,6 @@ export function App({host}:{host?:SessionHost}={}) {
       {assistantPanel}
     </main>
     <StatusBar>{statusIndicator}{modelStatus}</StatusBar>
-    {externalReview}{dialogs}{exportDialog}{exportNote&&<Toast message={exportNote} onDismiss={()=>setExportNote('')}/>}{restoreDialog}{providerDialog}
+    {externalReview}{dialogs}{exportDialog}{exportNote&&<Toast message={exportNote} onDismiss={()=>setExportNote('')}/>}{restoreDialog}{providerDialog}{migrationDialog}
   </div>;
 }

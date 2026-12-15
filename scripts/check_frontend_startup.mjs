@@ -17,8 +17,12 @@ const resources={interceptors:[requestInterceptor(async request=>{
 const console=new VirtualConsole();
 const failures=[];console.on('jsdomError',error=>{if(!error.message.includes('getContext')&&!error.message.includes('Could not parse CSS stylesheet'))failures.push(error.message);});
 const dom=new JSDOM(html,{url:'https://tauri.localhost',pretendToBeVisual:true,runScripts:'outside-only',resources,virtualConsole:console});
-for(const key of ['window','document','navigator','HTMLElement','HTMLScriptElement','Element','HTMLCanvasElement','HTMLDialogElement','Node','MutationObserver','getComputedStyle'])Object.defineProperty(globalThis,key,{value:dom.window[key],configurable:true});
+for(const key of ['window','document','navigator','HTMLElement','HTMLScriptElement','Element','HTMLCanvasElement','HTMLDialogElement','Node','MutationObserver','getComputedStyle','localStorage','sessionStorage','CustomEvent','Event','KeyboardEvent','MouseEvent','PointerEvent','requestIdleCallback'])Object.defineProperty(globalThis,key,{value:dom.window[key],configurable:true});
 globalThis.requestAnimationFrame=dom.window.requestAnimationFrame.bind(dom.window);globalThis.cancelAnimationFrame=dom.window.cancelAnimationFrame.bind(dom.window);
+// CPU-only startup has no layout engine. A no-op observer keeps resize wiring
+// from turning into an unhandled startup failure; the viewer still uses its
+// non-WebGL fallback.
+globalThis.ResizeObserver=class{observe(){}unobserve(){}disconnect(){}};
 globalThis.fetch=async input=>{
  const parsed=new URL(typeof input==='string'?input:input.url||String(input),window.location.href);
  const file=parsed.protocol==='file:'?fileURLToPath(parsed):path.join(root,parsed.pathname);
@@ -34,6 +38,10 @@ window.__TAURI_INTERNALS__={transformCallback:()=>1,unregisterCallback:()=>{},in
  if(command==='agent_settings')return {provider:'fixture',model:'fixture',configured:false,credential_storage:'fixture'};
  if(command==='mcp_settings')return {config:{},bridge_installed:true,sessions:[]};
  if(command==='requirements')return {catalog:'fixture',requirements:[],settings:{}};
+ if(command==='model_history')return {entries:[]};
+ if(command==='project_source_index')return {files:[],directories:[]};
+ if(command==='project_meshes')return {files:[]};
+ if(command==='project_git_status')return {repo:false,entries:[]};
  return null;
 }};
 try{
@@ -42,11 +50,11 @@ try{
  const src=html.match(/<script[^>]*type="module"[^>]*src="([^"]+)"/)[1];
  await import(pathToFileURL(path.join(root,src.replace(/^\//,''))).href);
  const deadline=Date.now()+5000;
- while(!document.querySelector('.app')&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,20));
- assert.ok(document.querySelector('.app'),'Production entry did not render the workspace: '+document.getElementById('root').textContent);
+ while(!document.querySelector('.app, .docked-workbench')&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,20));
+ assert.ok(document.querySelector('.app, .docked-workbench'),'Production entry did not render the workspace: '+document.getElementById('root').textContent);
  while(!calls.includes('agent_conversation')&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,20));
  await new Promise(resolve=>setTimeout(resolve,100));
- assert.ok(document.querySelector('.app'),'Workspace disappeared after native startup replies');
+ assert.ok(document.querySelector('.app, .docked-workbench'),'Workspace disappeared after native startup replies');
  assert.ok(calls.includes('initialize')&&calls.includes('agent_conversation'));
  assert.equal(failures.length,0,failures.join('\n'));
  process.stdout.write(JSON.stringify({status:'passed',production_entry:src,embedded_assets:true,real_native_startup_reply:true,viewer:'actual dependency, expected CPU-only graphics fallback',native_transport:'mocked',ui_launched:false})+'\n');

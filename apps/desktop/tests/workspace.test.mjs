@@ -61,7 +61,7 @@ async function setValue(element,value,event='input'){
 
 before(async()=>{
   await mkdir(path.join(repo,'target'),{recursive:true});directory=await mkdtemp(path.join(repo,'target/ui-tests-'));
-  const result=await build({stdin:{contents:`export {App} from './app';export {Workbench} from './workbench';export * from './dock-layout';export {buildErrorInfo} from './build-diagnostics';export {dockEdgeAt} from './dock-drag';export {resetSourceCatalogCache} from './source-catalog';export {replacementModel,modelFileKey} from './replacement-model';export {meshBytes,trackMesh,noteMeshBytes,reclaimHiddenMeshes,resetMeshResidency,MESH_RESIDENT_BUDGET} from './mesh-residency';`,resolveDir:path.join(repo,'apps/desktop/src'),loader:'tsx'},bundle:true,platform:'node',format:'esm',jsx:'automatic',write:false,loader:{'.css':'empty'},external:['react','react/jsx-runtime','react-dom'],plugins:[{
+  const result=await build({stdin:{contents:`export {App} from './app';export {Workbench} from './workbench';export * from './dock-layout';export {buildErrorInfo} from './build-diagnostics';export {dockEdgeAt} from './dock-drag';export {resetSourceCatalogCache} from './source-catalog';export {resetProjectFileWatches} from './project-files';export {replacementModel,modelFileKey} from './replacement-model';export {meshBytes,trackMesh,noteMeshBytes,reclaimHiddenMeshes,resetMeshResidency,MESH_RESIDENT_BUDGET} from './mesh-residency';`,resolveDir:path.join(repo,'apps/desktop/src'),loader:'tsx'},bundle:true,platform:'node',format:'esm',jsx:'automatic',write:false,loader:{'.css':'empty'},external:['react','react/jsx-runtime','react-dom'],plugins:[{
     name:'isolated-native-and-webgl',setup(builder){
       builder.onResolve({filter:/^(@cadpad\/viewer(?:\/stl-preview)?|@tauri-apps\/api\/core)$/},args=>({path:args.path,namespace:'harness'}));
       builder.onLoad({filter:/.*/,namespace:'harness'},args=>({loader:'js',resolveDir:repo,contents:args.path.startsWith('@tauri')?
@@ -137,6 +137,7 @@ afterEach(async()=>{
   await flush();
   await act(async()=>root.unmount());
   docking?.resetMeshResidency?.();
+  docking?.resetProjectFileWatches?.();
   harness.viewer.length=0;harness.calls.length=0;harness.viewports=[];
   globalThis.__cadpadUiHarness=harness;
 });
@@ -171,6 +172,7 @@ test('model inspector preserves part selection, exact properties and visibility 
   assert.equal(document.getElementById('panel-model').hidden,false);
   await click(button('rail'));await flush(180);
   assert.ok(harness.viewer.some(call=>call[0]==='select'&&call[1]==='rail'));
+  await click(button('Inspect'));
   assert.match(document.querySelector('.property-grid').textContent,/6[,.]000/);
   assert.equal(document.querySelector('.technical-details').open,false);
   await click(document.querySelector('[aria-label="Hide rail"]'));
@@ -1109,8 +1111,22 @@ test('native Model commands share inspector visibility and publish current menu 
   await act(async()=>harness.menu.onmessage('isolate'));
   assert.ok(harness.viewer.some(([name,id,visible])=>name==='visible'&&id==='carriage'&&visible===false));
   assert.ok(document.querySelector('[aria-label="Show carriage"]'));
+  assert.equal(document.querySelector('[aria-label="Hide rail"]'),null,'the focused part cannot be hidden');
+  assert.ok(button('Unfocus'),'isolating exposes an Unfocus action in the viewport');
   let menu=harness.calls.filter(([name])=>name==='update_native_menu').at(-1)[1].status;
   assert.equal(menu.has_selection,true);assert.equal(menu.has_hidden_parts,true);
+  await act(async()=>harness.menu.onmessage('isolate'));
+  assert.ok(harness.viewer.some(([name,id,visible])=>name==='visible'&&id==='carriage'&&visible===true),'isolating the focused part again unfocuses it');
+  assert.ok(document.querySelector('[aria-label="Hide rail"]'),'unfocusing restores the focused part Hide control');
+  assert.equal(button('Unfocus'),undefined);
+  await act(async()=>harness.menu.onmessage('isolate'));
+  assert.ok(harness.viewer.some(([name,id,visible])=>name==='visible'&&id==='carriage'&&visible===false));
+  const fitCalls=harness.viewer.filter(([name])=>name==='fit').length;
+  await click(button('Unfocus'));
+  assert.ok(harness.viewer.some(([name,id,visible])=>name==='visible'&&id==='carriage'&&visible===true),'Unfocus shows every part again');
+  assert.ok(harness.viewer.filter(([name])=>name==='fit').length>fitCalls,'Unfocus fits the restored model');
+  assert.equal(button('Unfocus'),undefined);
+  await act(async()=>harness.menu.onmessage('isolate'));
   await act(async()=>harness.menu.onmessage('show-all'));
   assert.ok(document.querySelector('[aria-label="Hide carriage"]'));
   assert.ok(harness.viewer.some(([name,id,visible])=>name==='visible'&&id==='carriage'&&visible===true));
@@ -2051,7 +2067,7 @@ test('rebuild stays blocked while a build is queued and blocks overlapping model
   assert.equal(harness.calls.filter(([name])=>name==='rebuild').length,1,'Queued builds keep owning the workspace');
 });
 
-test('cold inspect recovery mismatch stays in the selection panel instead of Action needs attention',async()=>{
+test('cold inspect recovery mismatch appears in the geometry inspector',async()=>{
   const invoke=harness.invoke.bind(harness);
   harness.invoke=async(command,args)=>{
     if(command==='inspect'){
@@ -2063,7 +2079,8 @@ test('cold inspect recovery mismatch stays in the selection panel instead of Act
   await act(async()=>{harness.select({revision:'r1',instance_id:'rail',entity_id:'part:0'});});
   await flush(200);
   assert.equal(document.querySelector('.error-banner'),null,'Restored or automatic inspect must not raise the action banner');
-  assert.match(document.getElementById('panel-model').textContent,/Exact inspection needs a new build revision/);
+  await click(button('Inspect'));
+  assert.match(document.querySelector('.pick-inspector').textContent,/Exact inspection needs a new build revision/);
   assert.ok(button('Rebuild as new revision'));
 });
 
@@ -2291,6 +2308,7 @@ test('empty model composer opens a new chat when one is already going',async()=>
 
 test('sidebar defaults match and legacy default widths migrate without changing custom sizes',async()=>{
   for(const panel of ['model','assistant','motion'])assert.equal(document.querySelector(`[aria-label="Resize ${panel} panel"]`).getAttribute('aria-valuenow'),'320');
+  await act(async()=>root.unmount());
   await act(async()=>root.unmount());
   localStorage.removeItem('cadpad.panel-sizes.v2');
   localStorage.setItem('cadpad.panel-sizes',JSON.stringify({model:230,assistant:360,motion:420}));
@@ -4604,4 +4622,115 @@ test('hidden tabs release the largest mesh once open tabs pass the resident budg
   assert.equal(background.suspended,1,'opening another large mesh offloads a hidden tab');
   assert.equal(harness.viewer.some(([name])=>name==='suspend'),false,'the tab being opened is not offloaded');
   assert.ok(harness.viewer.some(([name])=>name==='load'),'the visible tab still loads');
+});
+
+test('migration assistant switches to native workspace and starts agent turn in Assistant',async()=>{
+  const nativeProject={
+    ...fixture(),
+    workspace_id:'workspace-native',
+    name:'native',
+    files:[],
+    entry_point:'cadpad_view_0.py',
+    model:{parts:[],annotations:[]},
+    external_tracking:true,
+  };
+  const started=[];
+  const originalInvoke=harness.invoke;
+  harness.invoke=async(command,args)=>{
+    if(command==='project_source_index'){
+      return {files:[{path:'part.py',description:'',builders:[],diagnostic:null,legacy:true}],directories:[],fingerprint:'fp-mig'};
+    }
+    if(command==='scan_legacy_project'){
+      return {
+        project_name:'demo',
+        directory:'/tmp/demo',
+        has_legacy_python:true,
+        python_files:[{path:'part.py',kind:'model',imports:[],imported_by:[],matched_reference:null,line_count:10}],
+        native_files:[],
+        step_files:[],
+        stl_files:[],
+        default_target_directory:'/tmp/demo/native',
+      };
+    }
+    if(command==='prepare_migration_project'){
+      return {
+        source_workspace_id:'workspace-1',
+        target_project:nativeProject,
+        scan:{
+          project_name:'demo',
+          directory:'/tmp/demo',
+          has_legacy_python:true,
+          python_files:[{path:'part.py',kind:'model',imports:[],imported_by:[],matched_reference:null,line_count:10}],
+          native_files:[],
+          step_files:[],
+          stl_files:[],
+          default_target_directory:'/tmp/demo/native',
+        },
+      };
+    }
+    if(command==='project'&&args?.workspace==='workspace-native'){
+      return nativeProject;
+    }
+    if(command==='agent_conversation'&&args?.workspace==='workspace-native'){
+      const turn=started[0];
+      return turn
+        ?{messages:[{role:'user',text:turn.prompt,display:turn.display}],turn:{id:'turn-mig',workspace_id:'workspace-native',chat_id:'chat-1',state:'running',prompt:turn.prompt,text:'',activity:'Working…',artifacts:[],steps:[]},active_chat_id:'chat-1',chats:[{id:'chat-1',title:'Migration',preview:'',message_count:1,updated_at:1,created_at:1,running:true}]}
+        :{messages:[],turn:null};
+    }
+    if(command==='agent_start'){
+      const turn={id:'turn-mig',workspace_id:args.workspace,chat_id:'chat-1',state:'running',prompt:args.prompt,display:args.display,text:'',activity:'Working…',artifacts:[],steps:[]};
+      started.push(turn);
+      return turn;
+    }
+    return originalInvoke.call(harness,command,args);
+  };
+  try{
+    docking.resetSourceCatalogCache?.();
+    await mountWorkbench();
+    await flush(40);
+    const analyzeBtn=[...document.querySelectorAll('button')].find(b=>b.textContent?.includes('Analyze project'));
+    if(analyzeBtn){
+      await click(analyzeBtn);
+    }else{
+      const migrateBtn=[...document.querySelectorAll('button')].find(b=>b.textContent?.trim()==='Migrate');
+      assert.ok(migrateBtn,`Expected Migrate button, explorer=${document.querySelector('.project-explorer')?.textContent}`);
+      await click(migrateBtn);
+    }
+    await flush(30);
+    const recreateBtn=[...document.querySelectorAll('button')].find(b=>b.textContent?.includes('Migrate 1 model'));
+    assert.ok(recreateBtn,'Expected Migrate 1 model button');
+    await click(recreateBtn);
+    await flush(120);
+    assert.equal(started.length,1,'Expected agent_start to be called once');
+    assert.equal(started[0].workspace_id,'workspace-native');
+    const chatText=document.querySelector('.assistant-chat-dock')?.textContent||'';
+    assert.match(chatText,/Migrate 1 legacy Python model to native \.cadpad/);
+  }finally{
+    harness.invoke=originalInvoke;
+  }
+});
+
+test('Share project exports a cadpack and shows plain-language reopen help',async()=>{
+  const original=harness.invoke.bind(harness);
+  harness.invoke=async(command,args)=>{
+    if(command==='export_cadpack'){harness.calls.push([command,args]);return {name:'rail-assembly.cadpack',path:'/tmp/rail-assembly.cadpack',entries:[{path:'model.py',role:'entry'}]};}
+    return original(command,args);
+  };
+  try{
+    const share=document.querySelector('[aria-label="Share or export project"]');
+    assert.ok(share,'the header offers a plain-language share action');
+    assert.match(share.getAttribute('title'),/shared file/i);
+    await click(share);
+    await flush(10);
+    const call=harness.calls.findLast(([name])=>name==='export_cadpack');
+    assert.ok(call,'the header action invokes export_cadpack');
+    assert.equal(call[1].workspace,'workspace-1');
+    assert.equal(call[1].entry,'model.py','the project entry is exported');
+    const notice=document.querySelector('.app-toast .notice')?.textContent??'';
+    assert.match(notice,/Shared rail-assembly\.cadpack\./);
+    assert.match(notice,/To reopen it on another computer, choose Open Project and select the shared file or the folder where it was unpacked\./);
+    assert.doesNotMatch(notice,/\.js\b|\/Users\/|cadpack\/1|manifest/i,'the notice never exposes archive internals');
+  }finally{
+    harness.invoke=original;
+  }
 });
