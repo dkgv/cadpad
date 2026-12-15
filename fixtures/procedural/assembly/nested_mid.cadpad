@@ -1,0 +1,50 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "Nested row",
+  "description": "Middle level of the nested assembly: links the whole leaf model and places it twice, 20 mm apart on X",
+  "units": "mm",
+  "parameters": {
+    "pitch": {
+      "value": 20,
+      "unit": "mm",
+      "minimum": 5,
+      "maximum": 200,
+      "description": "Centre distance between the two leaf instances"
+    }
+  },
+  "materials": {
+    "steel": {
+      "density_kg_m3": 7850
+    }
+  },
+  "parts": [
+    {
+      "id": "part:row",
+      "name": "row",
+      "link": {
+        "path": "nested_leaf.cadpad"
+      }
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:first",
+      "name": "first",
+      "part": "part:row"
+    },
+    {
+      "id": "occ:second",
+      "name": "second",
+      "part": "part:row",
+      "position": ["pitch", 0, 0]
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:row",
+      "occurrences": ["occ:first", "occ:second"],
+      "formats": ["step", "stl"]
+    }
+  ]
+}

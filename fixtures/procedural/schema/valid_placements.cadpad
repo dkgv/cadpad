@@ -1,0 +1,49 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "placements",
+  "units": "mm",
+  "parameters": {},
+  "parts": [
+    {
+      "id": "part:assembly",
+      "name": "assembly",
+      "link": {
+        "path": "assemblies/rotor.cadpad",
+        "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:asm",
+      "name": "asm",
+      "part": "part:assembly",
+      "placements": {
+        "occ:a": {
+          "position": [
+            1,
+            2,
+            3
+          ],
+          "rotation": [
+            0,
+            0,
+            90
+          ]
+        }
+      }
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:asm",
+      "occurrences": [
+        "occ:asm"
+      ],
+      "formats": [
+        "stl"
+      ]
+    }
+  ]
+}

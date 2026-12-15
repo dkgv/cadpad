@@ -1,0 +1,118 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "Slider joint",
+  "description": "Prismatic joint with declared limits and a fixed companion: the carriage starts 30 mm along X and rests at the declared 12 mm joint value on the grounded rail",
+  "units": "mm",
+  "parameters": {
+    "rail_length": {
+      "value": 200,
+      "unit": "mm",
+      "minimum": 50,
+      "maximum": 1000,
+      "description": "Rail length along X"
+    },
+    "carriage_start": {
+      "value": 30,
+      "unit": "mm",
+      "minimum": 0,
+      "maximum": 100,
+      "description": "Authored start position of the carriage along X before the joint rest pose applies"
+    }
+  },
+  "materials": {
+    "steel": {
+      "density_kg_m3": 7850
+    },
+    "aluminium": {
+      "density_kg_m3": 2700
+    }
+  },
+  "parts": [
+    {
+      "id": "part:rail",
+      "name": "rail",
+      "material": "steel",
+      "features": [
+        {
+          "id": "feat:rail",
+          "kind": "box",
+          "params": {
+            "size": ["rail_length", 20, 10]
+          }
+        }
+      ]
+    },
+    {
+      "id": "part:carriage",
+      "name": "carriage",
+      "material": "aluminium",
+      "features": [
+        {
+          "id": "feat:carriage",
+          "kind": "box",
+          "params": {
+            "size": [20, 20, 14]
+          }
+        }
+      ]
+    },
+    {
+      "id": "part:stop",
+      "name": "stop",
+      "material": "steel",
+      "features": [
+        {
+          "id": "feat:stop",
+          "kind": "box",
+          "params": {
+            "size": [4, 24, 16]
+          }
+        }
+      ]
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:rail",
+      "name": "rail",
+      "part": "part:rail"
+    },
+    {
+      "id": "occ:carriage",
+      "name": "carriage",
+      "part": "part:carriage",
+      "position": ["carriage_start", 0, 20]
+    },
+    {
+      "id": "occ:stop",
+      "name": "stop",
+      "part": "part:stop",
+      "position": [196, 0, 0]
+    }
+  ],
+  "joints": [
+    {
+      "id": "j:slide",
+      "kind": "prismatic",
+      "parent": "occ:rail",
+      "child": "occ:carriage",
+      "axis": [1, 0, 0],
+      "initial": 12,
+      "limits": [0, 25]
+    },
+    {
+      "id": "j:stop",
+      "kind": "fixed",
+      "parent": "occ:rail",
+      "child": "occ:stop"
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:slider",
+      "occurrences": ["occ:rail", "occ:carriage", "occ:stop"],
+      "formats": ["step", "stl"]
+    }
+  ]
+}

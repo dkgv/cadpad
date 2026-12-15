@@ -1,0 +1,72 @@
+{
+  "schema": "cadpad.research.blade/1",
+  "note": "L03 design parameters and L01 acceptance targets for the twisted blade and the ergonomic shell. The parameters are the constants the prototype evaluates; the test asserts they still agree.",
+  "blade": {
+    "chord_mm": 10.0,
+    "camber_mm": 1.6,
+    "span_mm": 12.0,
+    "twist_deg": 30.0,
+    "camber_rule": "y = camber * sin(pi * v)",
+    "twist_rule": "theta(u) = twist * u about the span axis",
+    "lofts": [
+      {
+        "sections": 2,
+        "degree_u": 1
+      },
+      {
+        "sections": 3,
+        "degree_u": 1
+      },
+      {
+        "sections": 5,
+        "degree_u": 1
+      },
+      {
+        "sections": 3,
+        "degree_u": 2
+      }
+    ]
+  },
+  "shell": {
+    "extent_mm": [
+      4.0,
+      3.0
+    ],
+    "amplitude_mm": 0.6,
+    "thickness_mm": 0.8,
+    "fits_degree": [
+      2,
+      3
+    ],
+    "solid_grid": 24,
+    "reference_grid": 64,
+    "inner_rule": "reference - thickness * normal"
+  },
+  "trim": {
+    "center": [
+      0.5,
+      0.5
+    ],
+    "radius": 0.3,
+    "segments": 128,
+    "rings": [
+      1,
+      8,
+      32,
+      128
+    ],
+    "self_intersecting_loop_segments": 64
+  },
+  "chain": {
+    "max_surfaces": 16,
+    "max_trim_edges": 128
+  },
+  "acceptance": {
+    "blade_deviation_mm": 0.05,
+    "blade_mass_properties_relative": 1e-06,
+    "trimmed_area_relative": 0.0001,
+    "shell_volume_relative": 0.0001,
+    "g1_angle_deg": 0.5,
+    "sew_free_edges": 0
+  }
+}

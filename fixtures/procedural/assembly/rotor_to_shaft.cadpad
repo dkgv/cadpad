@@ -1,0 +1,89 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "Rotor on shaft",
+  "description": "Ground shaft with a linked rotor seated by a concentric and a flush mate; the rotor starts off-axis and the solver places it on the shaft axis at the 10 mm seat offset",
+  "units": "mm",
+  "parameters": {
+    "seat_height": {
+      "value": 10,
+      "unit": "mm",
+      "minimum": 0,
+      "maximum": 200,
+      "description": "Axial seat offset of the rotor above the shaft origin"
+    }
+  },
+  "materials": {
+    "steel": {
+      "density_kg_m3": 7850
+    },
+    "aluminium": {
+      "density_kg_m3": 2700
+    }
+  },
+  "parts": [
+    {
+      "id": "part:shaft",
+      "name": "shaft",
+      "link": {
+        "path": "shaft.cadpad",
+        "part": "part:shaft"
+      }
+    },
+    {
+      "id": "part:rotor",
+      "name": "rotor",
+      "link": {
+        "path": "rotor.cadpad",
+        "part": "part:rotor"
+      }
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:shaft",
+      "name": "shaft",
+      "part": "part:shaft"
+    },
+    {
+      "id": "occ:rotor",
+      "name": "rotor",
+      "part": "part:rotor",
+      "position": [40, 12, 25]
+    }
+  ],
+  "mates": [
+    {
+      "id": "m:concentric",
+      "kind": "concentric",
+      "moving": "occ:rotor",
+      "fixed": "occ:shaft",
+      "offset_mm": 10,
+      "axis": [0, 0, 1]
+    },
+    {
+      "id": "m:flush",
+      "kind": "coincident",
+      "moving": "occ:rotor",
+      "fixed": "occ:shaft",
+      "offset_mm": 10,
+      "axis": [0, 0, 1]
+    }
+  ],
+  "constraints": [
+    {
+      "id": "c:seat",
+      "kind": "distance",
+      "target_a": "occ:rotor",
+      "target_b": "occ:shaft",
+      "value": 10
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:rotor_on_shaft",
+      "occurrences": ["occ:shaft", "occ:rotor"],
+      "formats": ["step", "stl"]
+    }
+  ]
+}

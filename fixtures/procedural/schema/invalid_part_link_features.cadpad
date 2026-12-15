@@ -1,0 +1,50 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "bad part link",
+  "units": "mm",
+  "parameters": {},
+  "parts": [
+    {
+      "id": "part:linked",
+      "name": "linked",
+      "link": {
+        "path": "parts/keyway.cadpad",
+        "part": "part:cutter",
+        "digest": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "revision": "rev-1"
+      },
+      "features": [
+        {
+          "id": "feat:base",
+          "kind": "box",
+          "params": {
+            "size": [
+              10,
+              5,
+              2
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:linked",
+      "name": "linked",
+      "part": "part:linked"
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:linked",
+      "occurrences": [
+        "occ:linked"
+      ],
+      "formats": [
+        "stl"
+      ]
+    }
+  ]
+}

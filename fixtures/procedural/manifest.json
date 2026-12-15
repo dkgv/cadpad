@@ -1,0 +1,332 @@
+{
+  "manifest_version": 1,
+  "frozen_at": "2026-12-14T15:30:00Z",
+  "revision": "94b7c4df20695d5d0c1ea4666f7bc64d26b862e2 with uncommitted working-tree changes",
+  "platform": "macOS 27.0.1 arm64 (Apple Silicon), OCCT 7.8.1",
+  "units": {
+    "length": "mm",
+    "angle": "deg",
+    "density": "kg/m^3",
+    "volume": "mm^3",
+    "mass": "g"
+  },
+  "tolerances": {
+    "analytic_volume": {
+      "relative": 1e-06,
+      "absolute_mm3": 1e-06
+    },
+    "bounds": {
+      "absolute_mm": 1e-06
+    },
+    "mass": {
+      "relative": 1e-06
+    },
+    "occurrence_position": {
+      "absolute_mm": 1e-09
+    },
+    "plan_tolerance_mm": 1e-06,
+    "display_deflection_mm": 0.1,
+    "stl_export_deflection_mm": 0.025,
+    "stl_export_angular_rad": 0.1
+  },
+  "ownership": {
+    "fixtures": "Cadpad core (native geometry and document)",
+    "expected_values": "Cadpad core (analytic); see per-fixture provenance",
+    "acceptance": "Release owner copies these into the A05 pass criteria"
+  },
+  "provenance": {
+    "authored": "Written by hand as part of NATIVE-PROCEDURAL-PLAN A02 on 2026-12-14; not regenerated from Python.",
+    "validation": "Each v1 document was checked against the generated JSON Schema from `cargo run -p cadpad-core --example native_schema` (document version 1, op_version 1, 18 operation kinds, schema id https://cadpad.app/schema/native-document-v1.json). The v0 document was checked after inserting `schema`/`version` the way Document::upgrade does. Schema conformance is not a build: no worker build result is recorded here because crates/core did not compile while this fixture set was frozen (see docs/native-procedural-bench.md).",
+    "expected_values": "Analytic geometry for primitives, boxes, holes and pattern placement. No Python or OCP run was used."
+  },
+  "fixtures": [
+    {
+      "id": "rotor",
+      "file": "rotor.cadpad",
+      "kind": "native document (cadpad.native/1)",
+      "sha256": "ba1282ae89f4d5ae0cd212d9b9c46f01fb0047df32e6414685c79e86a07104ef",
+      "owner": "Cadpad core (D01 rotor fixture)",
+      "purpose": "Seven-blade rotor: bored hub plus one blade definition placed by a circular occurrence pattern. Exercises parameter edits (blade_count 7 to 9, bore), pattern expansion and per-part volumes.",
+      "expected": {
+        "part_instances": [
+          "hub",
+          "blade",
+          "blade#2",
+          "blade#3",
+          "blade#4",
+          "blade#5",
+          "blade#6",
+          "blade#7"
+        ],
+        "hub_volume_mm3": 9650.972632,
+        "blade_volume_mm3": 576.0,
+        "total_volume_mm3": 13682.972632,
+        "hub_bounds_mm": {
+          "min": [
+            -20,
+            -20,
+            0
+          ],
+          "max": [
+            20,
+            20,
+            8
+          ]
+        },
+        "blade_0_bounds_mm": {
+          "min": [
+            20,
+            -2,
+            0
+          ],
+          "max": [
+            38,
+            2,
+            8
+          ]
+        },
+        "hub_mass_g": 75.760135,
+        "blade_angles_deg": [
+          0,
+          51.42857142857143,
+          102.85714285714286,
+          154.28571428571428,
+          205.71428571428572,
+          257.14285714285717,
+          308.57142857142856
+        ],
+        "edit_blade_count_9_total_volume_mm3": 14834.972632,
+        "edit_bore_4_hub_volume_mm3": 9952.565527
+      },
+      "tolerances": "Analytic volume relative 1e-6; bounds absolute 1e-6 mm; blade angle absolute 1e-9 deg (360/blade_count is evaluated as an expression, so angles are exact doubles of the division).",
+      "notes": "Blades are separate occurrences, not fused to the hub: no boolean is performed, so total volume is the sum of the published instance volumes. Face counts are deliberately not frozen: tessellation and seam splitting are kernel-controlled."
+    },
+    {
+      "id": "threaded_shaft",
+      "file": "threaded_shaft.cadpad",
+      "kind": "native document (cadpad.native/1)",
+      "sha256": "86caee1ed7a76116f1400a9563d1ac19936aa7ecdfcf4e981ff2ea9ce712be7f",
+      "owner": "Cadpad core (D04 thread fixture)",
+      "purpose": "Shaft with a reduced neck and a declared M8x1.25 single-start right-hand thread. The thread is recorded as intent (annotation) because modeled external threads need D03 sweep frames and D04.",
+      "expected": {
+        "part_instances": [
+          "shaft"
+        ],
+        "volume_mm3": 1225.221135,
+        "bounds_mm": {
+          "min": [
+            -4,
+            -4,
+            0
+          ],
+          "max": [
+            4,
+            4,
+            30
+          ]
+        },
+        "neck_bounds_mm": {
+          "min": [
+            -3,
+            -3,
+            20
+          ],
+          "max": [
+            3,
+            3,
+            30
+          ]
+        },
+        "mass_g": 9.617986,
+        "thread_intent": {
+          "pitch_mm": 1.25,
+          "starts": 1,
+          "hand": "right",
+          "major_diameter_mm": 8
+        },
+        "modeled_thread_target": {
+          "status": "not implemented (needs D03 sweep frames and D04)",
+          "acceptance_metrics": [
+            "axial section through the axis shows one continuous crest and root per pitch",
+            "measured lead equals starts * pitch within 0.002 mm over five turns",
+            "handedness matches the declared hand (right-hand: crest advances +z as theta increases)",
+            "crest diameter 8.000 mm and root diameter within the chosen tolerance class; both measured from exact BRep, never from tessellation",
+            "solid valid after fuse/cut and after STEP round trip"
+          ]
+        }
+      },
+      "tolerances": "Analytic volume relative 1e-6; bounds absolute 1e-6 mm. Thread metrics are targets, not yet pass criteria: no modeled thread geometry exists.",
+      "notes": "thread_pitch is declared but consumed by no operation. Once D04 lands, the neck becomes a modeled external thread and volume/bounds become a measured, not analytic, expectation with an explicit tolerance."
+    },
+    {
+      "id": "two_instances",
+      "file": "two_instances.cadpad",
+      "kind": "native document (cadpad.native/1)",
+      "sha256": "e943b3ec77f179eaf13cff72e1a2433a450e6433c212e342e91f02106a5b932d",
+      "owner": "Cadpad core (H03/H04 shared definition fixture)",
+      "purpose": "One spacer definition placed twice. Exercises shared geometry, occurrence identity and pose-only edits.",
+      "expected": {
+        "part_instances": [
+          "left",
+          "right"
+        ],
+        "instance_volume_mm3": 508.93801,
+        "total_volume_mm3": 1017.87602,
+        "instance_mass_g": 1.374133,
+        "positions_mm": {
+          "left": [
+            0,
+            0,
+            0
+          ],
+          "right": [
+            30,
+            0,
+            0
+          ]
+        },
+        "bounds_mm": {
+          "min": [
+            -6,
+            -6,
+            0
+          ],
+          "max": [
+            36,
+            6,
+            6
+          ]
+        }
+      },
+      "tolerances": "Analytic volume relative 1e-6; positions absolute 1e-9 mm; mass relative 1e-6.",
+      "notes": "The spacing parameter makes this the pose-only edit fixture: editing spacing must not rebuild either solid (C05 shape keys exclude pose)."
+    },
+    {
+      "id": "legacy_v0_plate",
+      "file": "legacy_v0_plate.cadpad",
+      "kind": "legacy native document (version 0 envelope, no schema marker)",
+      "sha256": "60898c3466e165389af2e55fd1f26c8c828526bdbc0512b7c1d31dde56f24cfe",
+      "owner": "Cadpad core (B02/B09 version negotiation fixture)",
+      "purpose": "Opening a version 0 file must upgrade in memory (Document::upgrade inserts schema cadpad.native/1 and version 1), build normally and leave the on-disk bytes unchanged.",
+      "expected": {
+        "part_instances": [
+          "plate"
+        ],
+        "volume_mm3": 29214.601837,
+        "bounds_mm": {
+          "min": [
+            0,
+            0,
+            0
+          ],
+          "max": [
+            100,
+            60,
+            5
+          ]
+        },
+        "file_bytes_after_open": "unchanged (sha256 equal to frozen digest)",
+        "upgraded_document": {
+          "schema": "cadpad.native/1",
+          "version": 1,
+          "units": "mm"
+        }
+      },
+      "tolerances": "Analytic volume relative 1e-6; bounds absolute 1e-6 mm. Byte identity of the file after open is exact.",
+      "notes": "The digests of the original and the in-memory upgraded document differ by design; no migration writes back on open."
+    },
+    {
+      "id": "step_import",
+      "file": "step_import.cadpad",
+      "kind": "native document (cadpad.native/1) with a generated managed STEP asset",
+      "sha256": "d872ce5d03323f6eef14d0d174266f6c46eca77885ab2509841267811161c857",
+      "owner": "Cadpad core (I02/L02 STEP exchange fixture)",
+      "purpose": "Imports an exact STEP solid from the managed asset store. Exercises asset digests, owner metadata and the failure path for a corrupt asset.",
+      "expected": {
+        "asset_key": "plate.step",
+        "managed_asset_path": "assets/plate.step (project-relative, generated; not committed)",
+        "volume_mm3": 29214.601837,
+        "bounds_mm": {
+          "min": [
+            0,
+            0,
+            0
+          ],
+          "max": [
+            100,
+            60,
+            5
+          ]
+        },
+        "corrupt_asset": {
+          "state": "Failed",
+          "message_contains": "STEP"
+        }
+      },
+      "tolerances": "Volume relative 1e-6 against the exported plate; bounds absolute 1e-6 mm. STEP reimport may reorder topology, so no face-order expectation is frozen.",
+      "notes": "Provenance of the asset bytes: generate them from the native plate fixture with the export method (`export` with format STEP), or copy a STEP exported from the same plate in a project workspace. The fixture directory deliberately ships no STEP bytes: they are a generated artifact, and the same trace is reproduced by crates/core/tests/native_modeling.rs (native_step_import_reads_a_managed_asset_as_exact_solid). A STEP file is ASCII, so it can be committed later if byte-level freeze becomes necessary."
+    },
+    {
+      "id": "closed_cube",
+      "file": "closed_cube.stl",
+      "kind": "ASCII STL, closed manifold",
+      "sha256": "c0f3e2df0fcfc61d20f3225cd301f1624c9bcdda7a8c921730e2c9723df94af2",
+      "owner": "Cadpad QA (I02/I08 closed mesh fixture)",
+      "purpose": "A watertight 20 mm cube: 12 facets, 18 unique edges, outward normals, exact coordinates.",
+      "expected": {
+        "facets": 12,
+        "unique_edges": 18,
+        "boundary_edges": 0,
+        "nonmanifold_edges": 0,
+        "degenerate_triangles": 0,
+        "oriented_volume_mm3": 8000.0,
+        "bounds_mm": {
+          "min": [
+            0,
+            0,
+            0
+          ],
+          "max": [
+            20,
+            20,
+            20
+          ]
+        },
+        "watertight": true
+      },
+      "tolerances": "Coordinates are exact integers as written (absolute 0 mm). Volume is the divergence-theorem sum of the written triangles: absolute 1e-9 mm^3.",
+      "notes": "ASCII written directly for A02; no exporter involved, so there is no binary-provenance question. Normals are unit vectors derived from the winding, not independently authored."
+    },
+    {
+      "id": "damaged_open",
+      "file": "damaged_open.stl",
+      "kind": "ASCII STL, damaged mesh",
+      "sha256": "35317978b2d53a9cb26f00835a4a0f71deedbe803e2cc24006a7c4100b11a5c7",
+      "owner": "Cadpad QA (I02/I03 damaged mesh fixture)",
+      "purpose": "The same cube with one facet removed, one repeated-vertex facet and one non-manifold edge. Exercises validation diagnostics and explicit repair, never silent repair.",
+      "expected": {
+        "facets": 12,
+        "unique_edges": 19,
+        "boundary_edges": 4,
+        "nonmanifold_edges": 1,
+        "degenerate_triangles": 1,
+        "bounds_mm": {
+          "min": [
+            0,
+            0,
+            0
+          ],
+          "max": [
+            20,
+            20,
+            20
+          ]
+        },
+        "watertight": false,
+        "oriented_volume_mm3": "not asserted: an open mesh has no meaningful volume"
+      },
+      "tolerances": "Edge, facet and degeneracy counts are exact counts over the undirected vertex pairs written in the file. No tolerance applies.",
+      "notes": "Edges are counted as undirected vertex pairs, so a self-edge (5,5) from the repeated-vertex facet counts once as a boundary edge. Source bytes must be preserved: repair is explicit, previewable and undoable (I03)."
+    }
+  ]
+}

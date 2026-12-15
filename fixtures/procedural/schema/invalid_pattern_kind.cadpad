@@ -1,0 +1,42 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "bad pattern",
+  "units": "mm",
+  "parameters": {},
+  "parts": [
+    {
+      "id": "part:a",
+      "name": "a",
+      "features": [
+        {
+          "id": "feat:p",
+          "kind": "pattern",
+          "params": {
+            "kind": "spiral",
+            "count": 4
+          }
+        }
+      ],
+      "references": []
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:a",
+      "name": "a",
+      "part": "part:a"
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:a",
+      "occurrences": [
+        "occ:a"
+      ],
+      "formats": [
+        "stl"
+      ]
+    }
+  ]
+}

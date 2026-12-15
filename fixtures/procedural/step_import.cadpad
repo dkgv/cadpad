@@ -1,0 +1,52 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "STEP import plate",
+  "description": "Imports the exported plate as a managed STEP asset. The asset bytes are generated, not committed: see README.md",
+  "units": "mm",
+  "assets": {
+    "plate.step": {
+      "path": "plate.step",
+      "kind": "step"
+    }
+  },
+  "parameters": {
+    "offset_x": {
+      "value": 0,
+      "unit": "mm",
+      "minimum": -200,
+      "maximum": 200,
+      "description": "Imported body offset along x"
+    }
+  },
+  "parts": [
+    {
+      "id": "part:imported",
+      "name": "imported",
+      "features": [
+        {
+          "id": "feat:import",
+          "kind": "step_import",
+          "params": {
+            "asset": "plate.step"
+          }
+        }
+      ]
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:imported",
+      "name": "imported",
+      "part": "part:imported",
+      "position": ["offset_x", 0, 0]
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:imported",
+      "occurrences": ["occ:imported"],
+      "formats": ["step", "stl"]
+    }
+  ]
+}

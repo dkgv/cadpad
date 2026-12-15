@@ -1,0 +1,45 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 2,
+  "name": "future",
+  "units": "mm",
+  "parameters": {},
+  "parts": [
+    {
+      "id": "part:a",
+      "name": "a",
+      "features": [
+        {
+          "id": "feat:base",
+          "kind": "box",
+          "params": {
+            "size": [
+              1,
+              1,
+              1
+            ]
+          }
+        }
+      ],
+      "references": []
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:a",
+      "name": "a",
+      "part": "part:a"
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:a",
+      "occurrences": [
+        "occ:a"
+      ],
+      "formats": [
+        "stl"
+      ]
+    }
+  ]
+}

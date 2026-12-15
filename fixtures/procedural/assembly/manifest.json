@@ -1,0 +1,123 @@
+{
+  "manifest_version": 1,
+  "frozen_at": "2026-12-14T18:00:00Z",
+  "revision": "94b7c4df20695d5d0c1ea4666f7bc64d26b862e2 with uncommitted working-tree changes",
+  "platform": "macOS 27.0.1 arm64 (Apple Silicon)",
+  "units": {
+    "length": "mm",
+    "angle": "deg",
+    "density": "kg/m^3"
+  },
+  "ownership": {
+    "fixtures": "Cadpad core assembly lane (H02-H08)",
+    "expected_values": "Cadpad core, analytic placement arithmetic"
+  },
+  "provenance": {
+    "authored": "Written by hand for NATIVE-PROCEDURAL-PLAN H02-H08 on 2026-12-14; no Python or CadQuery run produced them.",
+    "validated": "Each document parsed with Document::parse, round-tripped through Document::to_bytes and compiled through native::project::build_params (links resolved against the sibling files) on 2026-12-14. Expected occurrence positions come from the placement solver report, not from a kernel build."
+  },
+  "fixtures": [
+    {
+      "id": "nested_leaf",
+      "file": "nested_leaf.cadpad",
+      "sha256": "a0f907ffeb7fa46a49fbf8f0e96d3b2b6fbd4ba32c3af2e19ee6843e794dd3c1",
+      "purpose": "Leaf component of the nested assembly fixtures: one 10 mm cube.",
+      "expected": { "occurrences": { "occ:block": [0, 0, 0] } }
+    },
+    {
+      "id": "nested_mid",
+      "file": "nested_mid.cadpad",
+      "sha256": "c9e9c8c4dd0ee0b8ca676262bb3d2f008ca990fa2ef2ece1536d8dd05fd82aae",
+      "purpose": "Whole-file link to the leaf placed twice 20 mm apart on X; expands to two leaf occurrences.",
+      "expected": {
+        "occurrences": {
+          "occ:first/occ:block": [0, 0, 0],
+          "occ:second/occ:block": [20, 0, 0]
+        },
+        "names": ["first/block", "second/block"],
+        "parts": ["part:row/part:block"]
+      }
+    },
+    {
+      "id": "nested_top",
+      "file": "nested_top.cadpad",
+      "sha256": "2dab787f86bebf1f3f918141c450b7338421fd94fd4dcf3d27ac0cc2c44892fe",
+      "purpose": "Two-level nesting: whole-file link to the row model plus a named part entry from the leaf model.",
+      "expected": {
+        "occurrences": {
+          "occ:bank/occ:first/occ:block": [0, 0, 100],
+          "occ:bank/occ:second/occ:block": [20, 0, 100],
+          "occ:peg": [60, 0, 0]
+        },
+        "names": ["bank/first/block", "bank/second/block", "peg"],
+        "parts": ["part:bank/part:row/part:block", "part:peg"]
+      }
+    },
+    {
+      "id": "pinned_link",
+      "file": "pinned_link.cadpad",
+      "sha256": "fff47ab1653f0b68e1ff18096c63b3778bb9c03e7c5aa38a53a7d3b35ce9e5dd",
+      "purpose": "Named part link pinned by digest and revision to nested_leaf.cadpad bytes; a changed source fails closed.",
+      "expected": {
+        "pinned": {
+          "path": "nested_leaf.cadpad",
+          "digest": "a0f907ffeb7fa46a49fbf8f0e96d3b2b6fbd4ba32c3af2e19ee6843e794dd3c1"
+        },
+        "changed_source_error": "REVISION_CONFLICT"
+      }
+    },
+    {
+      "id": "shaft",
+      "file": "shaft.cadpad",
+      "sha256": "f742462617280a2d8d92d329251d5e8a6fe756ce6fb4b6a3878ddddfe7f2f445",
+      "purpose": "Ground shaft Ø8 × 40 that anchors the rotor placement.",
+      "expected": { "occurrences": { "occ:shaft": [0, 0, 0] } }
+    },
+    {
+      "id": "rotor",
+      "file": "rotor.cadpad",
+      "sha256": "0cf0ba183edb3fc0898f1e0f7f9cb013e42b333920c9626188ecf8901346ffb1",
+      "purpose": "Bored rotor disc Ø30 × 12 with an Ø8 through bore.",
+      "expected": { "occurrences": { "occ:rotor": [0, 0, 0] } }
+    },
+    {
+      "id": "rotor_to_shaft",
+      "file": "rotor_to_shaft.cadpad",
+      "sha256": "6fc51ff73b68e203749e2df74380f86a40b5f219eb955230fb5c00ec36b837d8",
+      "purpose": "Grounded shaft plus a linked rotor seated at Z = 10 by a concentric mate, a flush mate and a compatible distance constraint.",
+      "expected": {
+        "occurrences": { "occ:rotor": [0, 0, 10], "occ:shaft": [0, 0, 0] },
+        "grounded": ["occ:shaft"],
+        "solve_order": ["mate:m:concentric", "mate:m:flush", "constraint:c:seat"],
+        "degrees_of_freedom": 0,
+        "residual_max_mm": 0,
+        "conflicts": []
+      }
+    },
+    {
+      "id": "slider_joint",
+      "file": "slider_joint.cadpad",
+      "sha256": "0a5d5923f651a88823b65c90e1dd515feb52922ddb0bc605d62e197f0b3b6e77",
+      "purpose": "Prismatic joint with limits applied to its declared rest value 12 on X, plus a fixed companion.",
+      "expected": {
+        "occurrences": { "occ:carriage": [12, 0, 0], "occ:rail": [0, 0, 0], "occ:stop": [196, 0, 0] },
+        "grounded": ["occ:rail"],
+        "solve_order": ["joint:j:slide", "joint:j:stop"],
+        "degrees_of_freedom": 1,
+        "conflicts": []
+      }
+    },
+    {
+      "id": "variants",
+      "file": "variants.cadpad",
+      "sha256": "95bd09651c5f56e1ada4bd025ecdcba9ab35ae2495ef0ea3c9d627e2febcffba",
+      "purpose": "One spacer definition shared by two occurrences plus an independent variant copy carrying an explicit height override.",
+      "expected": {
+        "occurrences": { "occ:left": [0, 0, 0], "occ:right": [30, 0, 0], "occ:tall": [60, 0, 0] },
+        "shared_part": "part:spacer",
+        "variant_part": "part:spacer_tall",
+        "variant_override": { "height": 12 }
+      }
+    }
+  ]
+}

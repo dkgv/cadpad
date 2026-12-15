@@ -1,0 +1,58 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "bad placements",
+  "units": "mm",
+  "parameters": {},
+  "parts": [
+    {
+      "id": "part:a",
+      "name": "a",
+      "features": [
+        {
+          "id": "feat:base",
+          "kind": "box",
+          "params": {
+            "size": [
+              10,
+              5,
+              2
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:a",
+      "name": "a",
+      "part": "part:a",
+      "placements": {
+        "occ:a": {
+          "position": [
+            1,
+            2,
+            3
+          ],
+          "rotation": [
+            0,
+            0,
+            90
+          ]
+        }
+      }
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:a",
+      "occurrences": [
+        "occ:a"
+      ],
+      "formats": [
+        "stl"
+      ]
+    }
+  ]
+}

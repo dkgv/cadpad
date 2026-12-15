@@ -1,0 +1,75 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "Rotor disc",
+  "description": "Bored rotor disc that seats on the shaft fixture: Ø30 × 12 with an Ø8 through bore",
+  "units": "mm",
+  "parameters": {
+    "hub_diameter": {
+      "value": 30,
+      "unit": "mm",
+      "minimum": 12,
+      "maximum": 80,
+      "description": "Rotor outer diameter"
+    },
+    "bore": {
+      "value": 8,
+      "unit": "mm",
+      "minimum": 2,
+      "maximum": 20,
+      "description": "Central bore diameter"
+    },
+    "height": {
+      "value": 12,
+      "unit": "mm",
+      "minimum": 2,
+      "maximum": 40,
+      "description": "Axial thickness"
+    }
+  },
+  "materials": {
+    "aluminium": {
+      "density_kg_m3": 2700
+    }
+  },
+  "parts": [
+    {
+      "id": "part:rotor",
+      "name": "rotor",
+      "material": "aluminium",
+      "features": [
+        {
+          "id": "feat:hub",
+          "kind": "cylinder",
+          "params": {
+            "diameter": "hub_diameter",
+            "height": "height"
+          }
+        },
+        {
+          "id": "feat:bore",
+          "kind": "hole",
+          "params": {
+            "diameter": "bore",
+            "at": [0, 0],
+            "through": true
+          }
+        }
+      ]
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:rotor",
+      "name": "rotor",
+      "part": "part:rotor"
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:rotor",
+      "occurrences": ["occ:rotor"],
+      "formats": ["step", "stl"]
+    }
+  ]
+}

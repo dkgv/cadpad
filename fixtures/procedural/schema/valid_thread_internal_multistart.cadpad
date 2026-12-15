@@ -1,0 +1,61 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "thread internal",
+  "units": "mm",
+  "parameters": {},
+  "parts": [
+    {
+      "id": "part:a",
+      "name": "a",
+      "features": [
+        {
+          "id": "feat:nut",
+          "kind": "cylinder",
+          "params": {
+            "diameter": 12,
+            "height": 24
+          }
+        },
+        {
+          "id": "feat:thread",
+          "kind": "thread",
+          "operation": "cut",
+          "params": {
+            "diameter": 12,
+            "pitch": 2,
+            "length": 20,
+            "depth": 1,
+            "starts": 3,
+            "handedness": "left",
+            "internal": true,
+            "at": [
+              0,
+              0,
+              2
+            ],
+            "axis": "z"
+          }
+        }
+      ]
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:a",
+      "name": "a",
+      "part": "part:a"
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:a",
+      "occurrences": [
+        "occ:a"
+      ],
+      "formats": [
+        "stl"
+      ]
+    }
+  ]
+}

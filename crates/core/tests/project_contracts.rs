@@ -112,14 +112,18 @@ async fn listing_and_empty_scratchpad_are_typed_without_inventing_portable_defau
         .await
         .unwrap();
     assert!(schema.is_valid(&empty));
-    assert_eq!(empty["workspace_ids"], json!([]));
+    assert_eq!(empty["workspaces"], json!([]));
     let ws = core.create_workspace("user").await.unwrap();
     let listing = core
         .dispatch(&actor(), "get_project", json!({}))
         .await
         .unwrap();
     assert!(schema.is_valid(&listing));
-    assert_eq!(listing["workspace_ids"], json!([ws]));
+    // Each entry names its workspace, so an agent can pick one without opening every id.
+    assert_eq!(listing["workspaces"].as_array().unwrap().len(), 1);
+    assert_eq!(listing["workspaces"][0]["workspace_id"], json!(ws));
+    assert!(listing["workspaces"][0]["name"].is_string());
+    assert!(listing["workspaces"][0]["focused"].is_boolean());
     // The full tool list, `redraw_canvas` included.
     assert_eq!(
         listing["tools"].as_array().unwrap().len(),
@@ -131,7 +135,7 @@ async fn listing_and_empty_scratchpad_are_typed_without_inventing_portable_defau
     assert_eq!(project["annotations"], json!([]));
     assert_eq!(project["activity"], json!([]));
     let mut broken = listing;
-    broken["workspace_ids"] = json!([42]);
+    broken["workspaces"] = json!([42]);
     assert!(!schema.is_valid(&broken));
     let mut broken = project.clone();
     broken["protocol_version"] = json!("1");

@@ -1,0 +1,59 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "path arc",
+  "units": "mm",
+  "parameters": {},
+  "parts": [
+    {
+      "id": "part:a",
+      "name": "a",
+      "features": [
+        {
+          "id": "feat:sweep",
+          "kind": "sweep",
+          "params": {
+            "profile": {
+              "kind": "rectangle",
+              "size": [
+                4,
+                2
+              ]
+            },
+            "path": {
+              "kind": "arc",
+              "center": [
+                0,
+                0,
+                0
+              ],
+              "radius": 5,
+              "start_angle": 0,
+              "sweep_angle": 90,
+              "axis": "z"
+            }
+          }
+        }
+      ],
+      "references": []
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:a",
+      "name": "a",
+      "part": "part:a"
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:a",
+      "occurrences": [
+        "occ:a"
+      ],
+      "formats": [
+        "stl"
+      ]
+    }
+  ]
+}

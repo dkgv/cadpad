@@ -1,0 +1,95 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "loft sections",
+  "units": "mm",
+  "parameters": {},
+  "parts": [
+    {
+      "id": "part:a",
+      "name": "a",
+      "features": [
+        {
+          "id": "feat:loft",
+          "kind": "loft",
+          "params": {
+            "sections": [
+              {
+                "profile": {
+                  "kind": "rectangle",
+                  "size": [
+                    10,
+                    5
+                  ]
+                },
+                "at": [
+                  0,
+                  0,
+                  0
+                ],
+                "rotation": 0,
+                "scale": 1,
+                "alignment": "center",
+                "center": [
+                  0,
+                  0
+                ]
+              },
+              {
+                "profile": {
+                  "kind": "circle",
+                  "diameter": 5
+                },
+                "at": [
+                  0,
+                  0,
+                  10
+                ],
+                "rotation": 45,
+                "scale": 0.8,
+                "alignment": "raw",
+                "center": [
+                  0,
+                  0
+                ]
+              }
+            ],
+            "ruled": true,
+            "guide": {
+              "kind": "line",
+              "start": [
+                0,
+                0,
+                0
+              ],
+              "end": [
+                0,
+                0,
+                10
+              ]
+            },
+            "guide_steps": 4
+          }
+        }
+      ]
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:a",
+      "name": "a",
+      "part": "part:a"
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:a",
+      "occurrences": [
+        "occ:a"
+      ],
+      "formats": [
+        "stl"
+      ]
+    }
+  ]
+}

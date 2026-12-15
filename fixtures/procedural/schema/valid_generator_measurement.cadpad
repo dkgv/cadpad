@@ -1,0 +1,78 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "generator measurement",
+  "units": "mm",
+  "parameters": {},
+  "parts": [
+    {
+      "id": "part:a",
+      "name": "a",
+      "features": [
+        {
+          "id": "feat:base",
+          "kind": "box",
+          "params": {
+            "size": [
+              10,
+              5,
+              2
+            ]
+          }
+        },
+        {
+          "id": "feat:gen",
+          "kind": "generator",
+          "params": {
+            "generator": "gen:box"
+          }
+        }
+      ]
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:a",
+      "name": "a",
+      "part": "part:a"
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:a",
+      "occurrences": [
+        "occ:a"
+      ],
+      "formats": [
+        "stl"
+      ]
+    }
+  ],
+  "measurements": {
+    "height": {
+      "feature": "feat:base",
+      "role": "top",
+      "unit": "mm",
+      "value": 2
+    }
+  },
+  "generators": {
+    "gen:box": {
+      "api": 1,
+      "source": {
+        "kind": "project",
+        "path": ".cadpad/generators/dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd.js",
+        "digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      "outputs": [
+        "main"
+      ],
+      "inputs": {
+        "h": {
+          "kind": "measurement",
+          "measurement": "height"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,66 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "Nested top assembly",
+  "description": "Nested assembly: a whole-file link to the row model (two files deep) plus a named part entry from the leaf model, placed together at Z = 100",
+  "units": "mm",
+  "parameters": {
+    "bank_height": {
+      "value": 100,
+      "unit": "mm",
+      "minimum": -500,
+      "maximum": 500,
+      "description": "Height of the nested row instance"
+    },
+    "peg_x": {
+      "value": 60,
+      "unit": "mm",
+      "minimum": -500,
+      "maximum": 500,
+      "description": "Position of the named leaf part entry on X"
+    }
+  },
+  "materials": {
+    "steel": {
+      "density_kg_m3": 7850
+    }
+  },
+  "parts": [
+    {
+      "id": "part:bank",
+      "name": "bank",
+      "link": {
+        "path": "nested_mid.cadpad"
+      }
+    },
+    {
+      "id": "part:peg",
+      "name": "peg",
+      "link": {
+        "path": "nested_leaf.cadpad",
+        "part": "part:block"
+      }
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:bank",
+      "name": "bank",
+      "part": "part:bank",
+      "position": [0, 0, "bank_height"]
+    },
+    {
+      "id": "occ:peg",
+      "name": "peg",
+      "part": "part:peg",
+      "position": ["peg_x", 0, 0]
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:assembly",
+      "occurrences": ["occ:bank", "occ:peg"],
+      "formats": ["step", "stl"]
+    }
+  ]
+}

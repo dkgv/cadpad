@@ -1,0 +1,88 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "Two instances",
+  "description": "One spacer definition placed twice: shared geometry with distinct occurrence identity",
+  "units": "mm",
+  "parameters": {
+    "outer_diameter": {
+      "value": 12,
+      "unit": "mm",
+      "minimum": 6,
+      "maximum": 40,
+      "description": "Spacer outer diameter"
+    },
+    "bore": {
+      "value": 6,
+      "unit": "mm",
+      "minimum": 2,
+      "maximum": 10,
+      "description": "Spacer through bore diameter"
+    },
+    "height": {
+      "value": 6,
+      "unit": "mm",
+      "minimum": 1,
+      "maximum": 30,
+      "description": "Spacer height"
+    },
+    "spacing": {
+      "value": 30,
+      "unit": "mm",
+      "minimum": 10,
+      "maximum": 200,
+      "description": "Centre spacing between the two instances"
+    }
+  },
+  "materials": {
+    "aluminium": {
+      "density_kg_m3": 2700
+    }
+  },
+  "parts": [
+    {
+      "id": "part:spacer",
+      "name": "spacer",
+      "material": "aluminium",
+      "features": [
+        {
+          "id": "feat:body",
+          "kind": "cylinder",
+          "params": {
+            "diameter": "outer_diameter",
+            "height": "height"
+          }
+        },
+        {
+          "id": "feat:bore",
+          "kind": "hole",
+          "params": {
+            "diameter": "bore",
+            "at": [0, 0],
+            "through": true
+          }
+        }
+      ]
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:left",
+      "name": "left",
+      "part": "part:spacer"
+    },
+    {
+      "id": "occ:right",
+      "name": "right",
+      "part": "part:spacer",
+      "position": ["spacing", 0, 0]
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:pair",
+      "occurrences": ["occ:left", "occ:right"],
+      "formats": ["step", "stl"]
+    }
+  ]
+}

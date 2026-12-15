@@ -1,0 +1,185 @@
+{
+  "schema": "cadpad.research.field/1",
+  "note": "L04 restricted math representation. A field is data: an expression tree over three variables with a fixed operator set, so no generator code and no per-sample bridge exists. sheet_expression is bit-identical to research::gyroid_sheet(k, threshold).",
+  "design": "gyroid_wall",
+  "operator_set": [
+    "const",
+    "var",
+    "neg",
+    "add",
+    "sub",
+    "mul",
+    "div",
+    "sin",
+    "cos",
+    "abs",
+    "min",
+    "max"
+  ],
+  "bounds": {
+    "max_nodes": 256,
+    "max_depth": 16,
+    "max_grid_cells": 4000000,
+    "max_extent_mm": 200.0
+  },
+  "grid": {
+    "wavelength_mm": 24.0,
+    "threshold": 0.45,
+    "cube_mm": 60.0,
+    "origin_mm": [
+      -3.0,
+      -3.0,
+      -3.0
+    ],
+    "domain_mm": 66.0,
+    "cell_mm": [
+      2.0,
+      1.0,
+      0.5
+    ],
+    "margin_rule": "2 + cell/4",
+    "solid_rule": "max(|sheet(F=0)| - threshold, box(cube shrunk by margin))"
+  },
+  "sheet_expression": {
+    "op": "sub",
+    "args": [
+      {
+        "op": "add",
+        "args": [
+          {
+            "op": "add",
+            "args": [
+              {
+                "op": "mul",
+                "args": [
+                  {
+                    "op": "sin",
+                    "args": [
+                      {
+                        "op": "mul",
+                        "args": [
+                          {
+                            "op": "const",
+                            "value": 0.2617993877991494
+                          },
+                          {
+                            "op": "var",
+                            "axis": 0
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "op": "cos",
+                    "args": [
+                      {
+                        "op": "mul",
+                        "args": [
+                          {
+                            "op": "const",
+                            "value": 0.2617993877991494
+                          },
+                          {
+                            "op": "var",
+                            "axis": 1
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "op": "mul",
+                "args": [
+                  {
+                    "op": "sin",
+                    "args": [
+                      {
+                        "op": "mul",
+                        "args": [
+                          {
+                            "op": "const",
+                            "value": 0.2617993877991494
+                          },
+                          {
+                            "op": "var",
+                            "axis": 1
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "op": "cos",
+                    "args": [
+                      {
+                        "op": "mul",
+                        "args": [
+                          {
+                            "op": "const",
+                            "value": 0.2617993877991494
+                          },
+                          {
+                            "op": "var",
+                            "axis": 2
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "op": "mul",
+            "args": [
+              {
+                "op": "sin",
+                "args": [
+                  {
+                    "op": "mul",
+                    "args": [
+                      {
+                        "op": "const",
+                        "value": 0.2617993877991494
+                      },
+                      {
+                        "op": "var",
+                        "axis": 2
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "op": "cos",
+                "args": [
+                  {
+                    "op": "mul",
+                    "args": [
+                      {
+                        "op": "const",
+                        "value": 0.2617993877991494
+                      },
+                      {
+                        "op": "var",
+                        "axis": 0
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "op": "const",
+        "value": 0.45
+      }
+    ]
+  }
+}

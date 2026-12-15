@@ -1,0 +1,53 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "bad generator inline",
+  "units": "mm",
+  "parameters": {},
+  "parts": [
+    {
+      "id": "part:a",
+      "name": "a",
+      "features": [
+        {
+          "id": "feat:g",
+          "kind": "generator",
+          "params": {
+            "generator": "gen:bad"
+          }
+        }
+      ],
+      "references": []
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:a",
+      "name": "a",
+      "part": "part:a"
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:a",
+      "occurrences": [
+        "occ:a"
+      ],
+      "formats": [
+        "stl"
+      ]
+    }
+  ],
+  "generators": {
+    "gen:bad": {
+      "api": 1,
+      "source": {
+        "kind": "inline",
+        "code": "function generate(){}"
+      },
+      "outputs": [
+        "main"
+      ]
+    }
+  }
+}

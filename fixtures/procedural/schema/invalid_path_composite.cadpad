@@ -1,0 +1,50 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "bad composite",
+  "units": "mm",
+  "parameters": {},
+  "parts": [
+    {
+      "id": "part:a",
+      "name": "a",
+      "features": [
+        {
+          "id": "feat:sweep",
+          "kind": "sweep",
+          "params": {
+            "profile": {
+              "kind": "rectangle",
+              "size": [
+                4,
+                2
+              ]
+            },
+            "path": {
+              "kind": "composite",
+              "segments": []
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:a",
+      "name": "a",
+      "part": "part:a"
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:a",
+      "occurrences": [
+        "occ:a"
+      ],
+      "formats": [
+        "stl"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,59 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "generator value",
+  "units": "mm",
+  "parameters": {},
+  "parts": [
+    {
+      "id": "part:a",
+      "name": "a",
+      "features": [
+        {
+          "id": "feat:gen",
+          "kind": "generator",
+          "params": {
+            "generator": "gen:box"
+          }
+        }
+      ]
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:a",
+      "name": "a",
+      "part": "part:a"
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:a",
+      "occurrences": [
+        "occ:a"
+      ],
+      "formats": [
+        "stl"
+      ]
+    }
+  ],
+  "generators": {
+    "gen:box": {
+      "api": 1,
+      "source": {
+        "kind": "project",
+        "path": ".cadpad/generators/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.js",
+        "digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "outputs": [
+        "main"
+      ],
+      "inputs": {
+        "w": {
+          "kind": "value",
+          "value": 10
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,93 @@
+{
+  "schema": "cadpad-procedural-rollback-drill/1",
+  "plan_item": "M06",
+  "contract": "docs/native-user-guide.md §Permissions and rollback, docs/native-developer-reference.md §Approval, capability staging and logging",
+  "switches": [
+    {
+      "capability": "generated-geometry execution",
+      "rollback": "set CADPAD_DISABLE_GENERATION=1 in the app environment, or call tools::set_generation_enabled(false) / tools::rollback_generation()",
+      "declared_in": "crates/core/src/tools/mod.rs capability_switches()"
+    },
+    {
+      "capability": "agent authoring",
+      "rollback": "set CADPAD_DISABLE_AGENT=1; agent tool calls answer CAPABILITY_DISABLED",
+      "declared_in": "crates/core/src/tools/mod.rs capability_switches(), crates/agent/src/service.rs"
+    },
+    {
+      "capability": "legacy Python source tools",
+      "rollback": "set CADPAD_DISABLE_LEGACY_PYTHON=1; native documents stay readable",
+      "declared_in": "crates/core/src/tools/mod.rs capability_switches()"
+    }
+  ],
+  "note": "Written artifact. The rollback drill has not been executed against a running app or a signed candidate, so every recorded flag stays false and no evidence path is filled. The generator-side mechanics are covered by unit/integration tests listed in docs/native-procedural-release.md §M06; the drill below is the desktop-level run M08 gate 8 requires.",
+  "checks": [
+    {
+      "id": "document-readable",
+      "what": "Open a native project with generation disabled.",
+      "expected": "Parts, steps, parameters and history stay readable and inspectable.",
+      "recorded": false,
+      "evidence": null
+    },
+    {
+      "id": "source-readable",
+      "what": "Inspect a model whose feature carries generator source while generation is disabled.",
+      "expected": "The managed source and its owners are listed; nothing is executed and no source text reaches the UI.",
+      "recorded": false,
+      "evidence": null
+    },
+    {
+      "id": "last-valid-preserved",
+      "what": "Show the last valid revision of a model that needs regeneration.",
+      "expected": "The last valid geometry and revision stay displayed; failed work stays separate as a draft.",
+      "recorded": false,
+      "evidence": null
+    },
+    {
+      "id": "ordinary-edits-work",
+      "what": "Change a typed parameter and rebuild.",
+      "expected": "Ordinary typed edits still commit and build; only generator writes and evaluation are refused.",
+      "recorded": false,
+      "evidence": null
+    },
+    {
+      "id": "generator-edit-refused",
+      "what": "Ask for a generator change while generation is disabled.",
+      "expected": "Refused with a capability-disabled cause and a plain-language next step; no code entry is offered.",
+      "recorded": false,
+      "evidence": null
+    },
+    {
+      "id": "stale-export-blocked",
+      "what": "Export a result that needs regenerated geometry.",
+      "expected": "Export is blocked until regeneration is allowed again; a stale export is never written.",
+      "recorded": false,
+      "evidence": null
+    },
+    {
+      "id": "inspection-continues",
+      "what": "Index, thumbnail and open other models while generation is disabled.",
+      "expected": "Thumbnails, indexing and restore continue to work.",
+      "recorded": false,
+      "evidence": null
+    },
+    {
+      "id": "re-enable-regenerates",
+      "what": "Allow regeneration again.",
+      "expected": "Regeneration runs after local approval; approval is still per generator, per digest, per API version.",
+      "recorded": false,
+      "evidence": null
+    }
+  ],
+  "record": {
+    "status": "not_run",
+    "platform": null,
+    "revision": null,
+    "app_checksum": null,
+    "signed": false,
+    "generation_disabled_readable": false,
+    "source_readable": false,
+    "last_valid_preserved": false,
+    "owner": null,
+    "evidence": null
+  }
+}

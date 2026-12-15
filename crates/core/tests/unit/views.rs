@@ -61,6 +61,10 @@ async fn selection_capture_and_dimension_requests_keep_explicit_revision_scope()
     .unwrap();
     let snapshot = task.await.unwrap().unwrap();
     assert_eq!(snapshot["numeric_context"][0]["volume"], 6000.0);
+    assert_eq!(snapshot["tolerance_mm"], 1.0e-6);
+    assert_eq!(snapshot["units"], "mm");
+    assert_eq!(snapshot["revision"], revision);
+    assert!(snapshot["numeric_context"][0]["features"].is_object());
     assert_eq!(snapshot["highlighted_entities"], targets);
     assert_eq!(
         core.get_selection(&ws).await.unwrap()["entities"],

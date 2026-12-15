@@ -1,0 +1,39 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "Pinned link",
+  "description": "Named part link pinned to the leaf model bytes; editing the leaf without relinking fails closed with REVISION_CONFLICT",
+  "units": "mm",
+  "parameters": {},
+  "materials": {
+    "steel": {
+      "density_kg_m3": 7850
+    }
+  },
+  "parts": [
+    {
+      "id": "part:block",
+      "name": "block",
+      "link": {
+        "path": "nested_leaf.cadpad",
+        "part": "part:block",
+        "digest": "a0f907ffeb7fa46a49fbf8f0e96d3b2b6fbd4ba32c3af2e19ee6843e794dd3c1",
+        "revision": "a0f907ffeb7fa46a49fbf8f0e96d3b2b6fbd4ba32c3af2e19ee6843e794dd3c1"
+      }
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:block",
+      "name": "block",
+      "part": "part:block"
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:block",
+      "occurrences": ["occ:block"],
+      "formats": ["step", "stl"]
+    }
+  ]
+}

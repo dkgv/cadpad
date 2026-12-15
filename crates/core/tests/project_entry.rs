@@ -1378,7 +1378,12 @@ async fn replace_mesh_original_writes_the_source_and_undo_restores_it() {
             .unwrap(),
     )
     .await;
-    assert_eq!(edited.state, JobState::Succeeded, "{:?}", edited.diagnostics);
+    assert_eq!(
+        edited.state,
+        JobState::Succeeded,
+        "{:?}",
+        edited.diagnostics
+    );
     let edited_revision = edited.resulting_revision.unwrap();
     assert_eq!(std::fs::read_to_string(root.join(entry)).unwrap(), stl);
 
@@ -2217,111 +2222,48 @@ async fn dismissing_thumbnail_stops_running_builder() {
 }
 
 #[tokio::test]
-async fn update_source_selects_and_builds_the_requested_python_builder() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("design");
-    std::fs::create_dir(&root).unwrap();
-    let source = "import cadquery as cq\ndef small(): return cq.Workplane().box(1,2,3)\ndef large(): return cq.Workplane().box(4,5,6)\n";
-    std::fs::write(root.join("geometry.py"), source).unwrap();
-    portable::initialize_project_browser(&root).unwrap();
-    let core = Core::open(temp.path().join("app"), config()).await.unwrap();
-    let project = core.open_project(root, "user").await.unwrap();
-    let (model, first_job) = core
-        .open_project_model(
-            &project.workspace_id,
-            &project.base_revision,
-            "geometry.py",
-            "small",
-            "user",
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        done(&core, &model, first_job).await.state,
-        JobState::Succeeded
-    );
-    let base = core.get_project(&model).await.unwrap()["revision"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let edited = "import cadquery as cq\ndef small(): return cq.Workplane().box(1,2,3)\ndef large(): return cq.Workplane().box(9,8,7)\n";
-    let staged = core
-        .dispatch(
-            &cadpad_core::tools::ToolContext {
-                actor: "user".into(),
-            },
-            "update_source",
-            json!({
-                "workspace_id": model,
-                "expected_base_revision": base,
-                "changes": {"geometry.py": edited},
-                "builder_entry": "geometry.py",
-                "builder": "large"
-            }),
-        )
-        .await
-        .unwrap();
-    let draft = staged["id"].as_str().unwrap();
-    let job = core.build(&model, &base, draft, "user").await.unwrap();
-    assert_eq!(done(&core, &model, job).await.state, JobState::Succeeded);
-    let project = core.get_project(&model).await.unwrap();
-    assert_eq!(
-        project["model"]["parts"][0]["bounds"]["size"],
-        json!([9.0, 8.0, 7.0])
-    );
-}
+async fn python_files_never_block_native_or_exchange_catalog() {
+    let Some(native_cfg) = WorkerConfig::native() else {
+        return;
+    };
+    let native_cfg = native_cfg.uncontained_for_trusted_tests();
+    let root = tempfile::tempdir().unwrap();
+    let project_dir = root.path().join("mixed_project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let native_doc = cadpad_core::native::project::starter("bracket");
+    std::fs::write(
+        project_dir.join("bracket.cadpad"),
+        native_doc.to_bytes().unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        project_dir.join("bearing.stl"),
+        extruded_ascii_stl(&[[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]], 0.0, 5.0),
+    )
+    .unwrap();
+    std::fs::write(project_dir.join("legacy.py"), "def broken(:\n  pass\n").unwrap();
+    portable::initialize_project_browser(&project_dir).unwrap();
 
-#[tokio::test]
-async fn failed_builder_selection_restores_an_existing_draft() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("design");
-    std::fs::create_dir(&root).unwrap();
-    let source = "import cadquery as cq\ndef frame(): return cq.Workplane().box(1,2,3)\n";
-    std::fs::write(root.join("geometry.py"), source).unwrap();
-    portable::initialize_project_browser(&root).unwrap();
-    let core = Core::open(temp.path().join("app"), config()).await.unwrap();
-    let project = core.open_project(root, "user").await.unwrap();
-    let (model, first_job) = core
-        .open_project_model(
-            &project.workspace_id,
-            &project.base_revision,
-            "geometry.py",
-            "frame",
-            "user",
-        )
+    let core = Core::open(root.path().join("state"), native_cfg).await.unwrap();
+    let project = core.open_project(project_dir, "user").await.unwrap();
+    let catalog = core
+        .project_source_catalog(&project.workspace_id, &project.base_revision, None)
         .await
         .unwrap();
-    assert_eq!(
-        done(&core, &model, first_job).await.state,
-        JobState::Succeeded
-    );
-    let base = core.get_project(&model).await.unwrap()["revision"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let original = "import cadquery as cq\ndef frame(): return cq.Workplane().box(2,2,2)\ndef spare(): return cq.Workplane().box(3,3,3)\n";
-    let first = core.dispatch(
-        &cadpad_core::tools::ToolContext { actor: "user".into() },
-        "update_source",
-        json!({"workspace_id":model,"expected_base_revision":base,"changes":{"geometry.py":original}}),
-    ).await.unwrap();
-    let draft = first["id"].as_str().unwrap().to_owned();
-    let failed = core.dispatch(
-        &cadpad_core::tools::ToolContext { actor: "user".into() },
-        "update_source",
-        json!({
-            "workspace_id": model,
-            "expected_base_revision": base,
-            "draft_id": draft,
-            "changes": {"geometry.py": "import cadquery as cq\ndef frame(): return cq.Workplane().box(5,5,5)\n"},
-            "builder_entry": "geometry.py",
-            "builder": "missing_builder"
-        }),
-    ).await.unwrap_err();
-    assert_eq!(failed.code(), "INVALID_REQUEST");
-    let restored = core
-        .read_source(&model, &draft, "geometry.py")
-        .await
-        .unwrap();
-    assert_eq!(restored["source"], original);
+    let files = catalog["files"].as_array().unwrap();
+    let paths: Vec<&str> = files
+        .iter()
+        .filter_map(|entry| entry["path"].as_str())
+        .collect();
+    assert!(paths.contains(&"bracket.cadpad"), "missing .cadpad: {paths:?}");
+    assert!(paths.contains(&"bearing.stl"), "missing .stl: {paths:?}");
+    assert!(paths.contains(&"legacy.py"), "missing .py: {paths:?}");
+
+    let native_entry = files.iter().find(|e| e["path"] == "bracket.cadpad").unwrap();
+    assert_eq!(native_entry["builders"][0]["id"], "$native");
+    assert_eq!(native_entry["builders"][0]["available"], true);
+
+    let legacy_entry = files.iter().find(|e| e["path"] == "legacy.py").unwrap();
+    assert_eq!(legacy_entry["legacy"], true);
+    assert!(legacy_entry["builders"].as_array().unwrap().is_empty());
 }

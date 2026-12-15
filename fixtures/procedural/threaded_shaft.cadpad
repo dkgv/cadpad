@@ -1,0 +1,106 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "Threaded shaft",
+  "description": "Shaft with a reduced neck. The M8x1.25 thread is recorded as intent; modeled thread geometry needs D03/D04",
+  "units": "mm",
+  "parameters": {
+    "shaft_diameter": {
+      "value": 8,
+      "unit": "mm",
+      "minimum": 3,
+      "maximum": 30,
+      "description": "Nominal shank diameter"
+    },
+    "shaft_length": {
+      "value": 30,
+      "unit": "mm",
+      "minimum": 10,
+      "maximum": 120,
+      "description": "Overall shaft length"
+    },
+    "neck_diameter": {
+      "value": 6,
+      "unit": "mm",
+      "minimum": 2,
+      "maximum": 8,
+      "description": "Reduced neck diameter at the top end"
+    },
+    "neck_length": {
+      "value": 10,
+      "unit": "mm",
+      "minimum": 2,
+      "maximum": 30,
+      "description": "Length of the reduced neck"
+    },
+    "thread_pitch": {
+      "value": 1.25,
+      "unit": "mm",
+      "minimum": 0.25,
+      "maximum": 4,
+      "description": "Declared thread pitch; not yet consumed by any operation"
+    }
+  },
+  "materials": {
+    "steel": {
+      "density_kg_m3": 7850
+    }
+  },
+  "parts": [
+    {
+      "id": "part:shaft",
+      "name": "shaft",
+      "material": "steel",
+      "features": [
+        {
+          "id": "feat:shank",
+          "kind": "cylinder",
+          "params": {
+            "diameter": "shaft_diameter",
+            "height": "shaft_length"
+          }
+        },
+        {
+          "id": "feat:neck",
+          "kind": "cylinder",
+          "operation": "cut",
+          "params": {
+            "diameter": "neck_diameter",
+            "height": "neck_length",
+            "at": [0, 0, "shaft_length - neck_length"]
+          }
+        }
+      ]
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:shaft",
+      "name": "shaft",
+      "part": "part:shaft"
+    }
+  ],
+  "annotations": [
+    {
+      "id": "ann:thread",
+      "label": "M8x1.25 single start right-hand external thread",
+      "part": "part:shaft",
+      "parameter": "thread_pitch",
+      "kind": "thread",
+      "value": {
+        "pitch_mm": 1.25,
+        "starts": 1,
+        "hand": "right",
+        "major_diameter_mm": 8,
+        "standard": "ISO metric coarse"
+      }
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:shaft",
+      "occurrences": ["occ:shaft"],
+      "formats": ["step", "stl"]
+    }
+  ]
+}

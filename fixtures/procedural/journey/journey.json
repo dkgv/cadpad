@@ -1,0 +1,102 @@
+{
+  "schema": "cadpad-procedural-journey/1",
+  "plan_item": "U12",
+  "harness": "apps/desktop/src/native-journey.ts",
+  "test": "apps/desktop/tests/native-journey.test.mjs",
+  "frozen_at": "2026-12-14",
+  "note": "Written artifact. The journey has not been executed against a running app, so every step below is recorded as not done and no evidence path is filled. A run fills done/evidence from what the user actually saw; a step may only be marked done with a non-empty evidence entry.",
+  "steps": [
+    {
+      "id": "first-launch",
+      "actor": "explorer",
+      "offline": true,
+      "needs_network": false,
+      "blocked": null
+    },
+    {
+      "id": "create-rotor",
+      "actor": "explorer",
+      "offline": true,
+      "needs_network": false,
+      "blocked": null
+    },
+    {
+      "id": "twisted-blades",
+      "actor": "chat",
+      "offline": false,
+      "needs_network": true,
+      "blocked": "review"
+    },
+    {
+      "id": "blades-7-to-9",
+      "actor": "controls",
+      "offline": true,
+      "needs_network": false,
+      "blocked": null
+    },
+    {
+      "id": "edit-bore",
+      "actor": "controls",
+      "offline": true,
+      "needs_network": false,
+      "blocked": null
+    },
+    {
+      "id": "four-instances",
+      "actor": "viewport",
+      "offline": true,
+      "needs_network": false,
+      "blocked": null
+    },
+    {
+      "id": "edit-one-instance",
+      "actor": "controls",
+      "offline": true,
+      "needs_network": false,
+      "blocked": null
+    },
+    {
+      "id": "modify-stl",
+      "actor": "explorer",
+      "offline": true,
+      "needs_network": false,
+      "blocked": "recovery"
+    },
+    {
+      "id": "share-reopen-offline",
+      "actor": "share",
+      "offline": true,
+      "needs_network": false,
+      "blocked": null
+    },
+    {
+      "id": "scripts-blocked",
+      "actor": "explorer",
+      "offline": true,
+      "needs_network": false,
+      "blocked": "unavailable"
+    }
+  ],
+  "record": {
+    "status": "not_run",
+    "platform": null,
+    "revision": null,
+    "app_checksum": null,
+    "signed": false,
+    "network_disconnected": false,
+    "controls_only": true,
+    "ai_available": false,
+    "steps": [
+      {"id": "first-launch", "done": false, "evidence": null},
+      {"id": "create-rotor", "done": false, "evidence": null},
+      {"id": "twisted-blades", "done": false, "evidence": null},
+      {"id": "blades-7-to-9", "done": false, "evidence": null},
+      {"id": "edit-bore", "done": false, "evidence": null},
+      {"id": "four-instances", "done": false, "evidence": null},
+      {"id": "edit-one-instance", "done": false, "evidence": null},
+      {"id": "modify-stl", "done": false, "evidence": null},
+      {"id": "share-reopen-offline", "done": false, "evidence": null},
+      {"id": "scripts-blocked", "done": false, "evidence": null}
+    ]
+  }
+}

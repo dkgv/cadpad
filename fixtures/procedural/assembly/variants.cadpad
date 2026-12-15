@@ -1,0 +1,121 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "Shared and variant spacers",
+  "description": "One spacer definition shared by two occurrences plus an independent variant copy carrying an explicit height override: shared instances reuse one geometry key, the variant gets its own",
+  "units": "mm",
+  "parameters": {
+    "outer_diameter": {
+      "value": 12,
+      "unit": "mm",
+      "minimum": 6,
+      "maximum": 40,
+      "description": "Spacer outer diameter"
+    },
+    "bore": {
+      "value": 6,
+      "unit": "mm",
+      "minimum": 2,
+      "maximum": 10,
+      "description": "Spacer through bore diameter"
+    },
+    "height": {
+      "value": 6,
+      "unit": "mm",
+      "minimum": 1,
+      "maximum": 30,
+      "description": "Spacer height shared by both occurrences of part:spacer"
+    },
+    "spacing": {
+      "value": 30,
+      "unit": "mm",
+      "minimum": 10,
+      "maximum": 200,
+      "description": "Centre spacing between the two shared instances"
+    }
+  },
+  "materials": {
+    "aluminium": {
+      "density_kg_m3": 2700
+    }
+  },
+  "parts": [
+    {
+      "id": "part:spacer",
+      "name": "spacer",
+      "material": "aluminium",
+      "features": [
+        {
+          "id": "feat:body",
+          "kind": "cylinder",
+          "params": {
+            "diameter": "outer_diameter",
+            "height": "height"
+          }
+        },
+        {
+          "id": "feat:bore",
+          "kind": "hole",
+          "params": {
+            "diameter": "bore",
+            "at": [0, 0],
+            "through": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "part:spacer_tall",
+      "name": "spacer_tall",
+      "material": "aluminium",
+      "features": [
+        {
+          "id": "part:spacer_tall:feat:body",
+          "kind": "cylinder",
+          "params": {
+            "diameter": "outer_diameter",
+            "height": "height"
+          }
+        },
+        {
+          "id": "part:spacer_tall:feat:bore",
+          "kind": "hole",
+          "params": {
+            "diameter": "bore",
+            "at": [0, 0],
+            "through": true
+          }
+        }
+      ],
+      "parameter_overrides": {
+        "height": 12
+      }
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:left",
+      "name": "left",
+      "part": "part:spacer"
+    },
+    {
+      "id": "occ:right",
+      "name": "right",
+      "part": "part:spacer",
+      "position": ["spacing", 0, 0]
+    },
+    {
+      "id": "occ:tall",
+      "name": "tall",
+      "part": "part:spacer_tall",
+      "position": [60, 0, 0]
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:set",
+      "occurrences": ["occ:left", "occ:right", "occ:tall"],
+      "formats": ["step", "stl"]
+    }
+  ]
+}

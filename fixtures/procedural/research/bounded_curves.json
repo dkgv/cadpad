@@ -1,0 +1,455 @@
+{
+  "schema": "cadpad.research.curves/1",
+  "note": "L02 design records: the shape a bounded curve/surface record needs, frozen as data so the prototype inputs are inspectable. Research only - no cadpad.native/1 reader accepts this.",
+  "bounds": {
+    "coord_bound_mm": 1000000.0,
+    "max_segments": 64,
+    "max_control_points": 8,
+    "max_curve_samples": 4096,
+    "max_surface_cells": 65536,
+    "max_adaptive_depth": 18,
+    "min_triangle_area_mm2": 1e-09,
+    "seam_profile_min_angle_deg": 15.0,
+    "g1_tolerance_deg": 0.5
+  },
+  "curves": [
+    {
+      "id": "closed_loop_g1",
+      "closed": true,
+      "declared_singularities": [],
+      "approximation": null,
+      "pieces": [
+        {
+          "kind": {
+            "line": {
+              "p0": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "p1": [
+                10.0,
+                0.0,
+                0.0
+              ]
+            }
+          },
+          "continuity": "g1"
+        },
+        {
+          "kind": {
+            "circular_arc": {
+              "center": [
+                10.0,
+                3.0,
+                0.0
+              ],
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "radius": 3.0,
+              "start_angle_rad": 3.141592653589793,
+              "sweep_rad": 3.141592653589793
+            }
+          },
+          "continuity": "g1"
+        },
+        {
+          "kind": {
+            "cubic_bezier": {
+              "points": [
+                [
+                  10.0,
+                  6.0,
+                  0.0
+                ],
+                [
+                  7.0,
+                  6.0,
+                  0.0
+                ],
+                [
+                  -2.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              ]
+            }
+          },
+          "continuity": "g1"
+        }
+      ],
+      "tolerances_mm": [
+        0.05,
+        0.01,
+        0.001
+      ],
+      "unreachable_tolerance_mm": 1e-12,
+      "seam_profile_direction": [
+        1.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "cusp_cubic",
+      "closed": false,
+      "declared_singularities": [],
+      "approximation": null,
+      "pieces": [
+        {
+          "kind": {
+            "cubic_bezier": {
+              "points": [
+                [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  1.0,
+                  1.0,
+                  0.0
+                ],
+                [
+                  2.0,
+                  0.0,
+                  0.0
+                ]
+              ]
+            }
+          },
+          "continuity": "g1"
+        }
+      ],
+      "tolerances_mm": [
+        0.01
+      ]
+    },
+    {
+      "id": "exact_quarter_conic",
+      "closed": false,
+      "declared_singularities": [],
+      "approximation": null,
+      "radius_mm": 50.0,
+      "pieces": [
+        {
+          "kind": {
+            "rational_quadratic": {
+              "points": [
+                [
+                  50.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  50.0,
+                  50.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  50.0,
+                  0.0
+                ]
+              ],
+              "weights": [
+                1.0,
+                0.7071067811865476,
+                1.0
+              ]
+            }
+          },
+          "continuity": "g0"
+        }
+      ],
+      "tolerances_mm": [
+        0.01
+      ]
+    }
+  ],
+  "surfaces": [
+    {
+      "id": "bicubic_exact",
+      "closed_u": false,
+      "poles": [],
+      "approximation": null,
+      "kind": {
+        "bicubic_bezier": {
+          "grid": [
+            [
+              [
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                10.0,
+                0.0,
+                1.0
+              ],
+              [
+                20.0,
+                0.0,
+                -1.0
+              ],
+              [
+                30.0,
+                0.0,
+                0.0
+              ]
+            ],
+            [
+              [
+                0.0,
+                10.0,
+                2.0
+              ],
+              [
+                10.0,
+                10.0,
+                4.0
+              ],
+              [
+                20.0,
+                10.0,
+                1.0
+              ],
+              [
+                30.0,
+                10.0,
+                0.5
+              ]
+            ],
+            [
+              [
+                0.0,
+                20.0,
+                0.0
+              ],
+              [
+                10.0,
+                20.0,
+                3.0
+              ],
+              [
+                20.0,
+                20.0,
+                2.0
+              ],
+              [
+                30.0,
+                20.0,
+                -1.0
+              ]
+            ],
+            [
+              [
+                0.0,
+                30.0,
+                -1.0
+              ],
+              [
+                10.0,
+                30.0,
+                1.0
+              ],
+              [
+                20.0,
+                30.0,
+                3.0
+              ],
+              [
+                30.0,
+                30.0,
+                0.0
+              ]
+            ]
+          ]
+        }
+      },
+      "tolerances_mm": [
+        0.05,
+        0.01
+      ]
+    },
+    {
+      "id": "bicubic_fitted",
+      "closed_u": false,
+      "poles": [],
+      "approximation": {
+        "method": "bezier_fit_through_sections",
+        "tolerance_mm": 0.05
+      },
+      "kind": {
+        "bicubic_bezier": {
+          "grid": [
+            [
+              [
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                10.0,
+                0.0,
+                1.0
+              ],
+              [
+                20.0,
+                0.0,
+                -1.0
+              ],
+              [
+                30.0,
+                0.0,
+                0.0
+              ]
+            ],
+            [
+              [
+                0.0,
+                10.0,
+                2.0
+              ],
+              [
+                10.0,
+                10.0,
+                4.0
+              ],
+              [
+                20.0,
+                10.0,
+                1.0
+              ],
+              [
+                30.0,
+                10.0,
+                0.5
+              ]
+            ],
+            [
+              [
+                0.0,
+                20.0,
+                0.0
+              ],
+              [
+                10.0,
+                20.0,
+                3.0
+              ],
+              [
+                20.0,
+                20.0,
+                2.0
+              ],
+              [
+                30.0,
+                20.0,
+                -1.0
+              ]
+            ],
+            [
+              [
+                0.0,
+                30.0,
+                -1.0
+              ],
+              [
+                10.0,
+                30.0,
+                1.0
+              ],
+              [
+                20.0,
+                30.0,
+                3.0
+              ],
+              [
+                30.0,
+                30.0,
+                0.0
+              ]
+            ]
+          ]
+        }
+      },
+      "tolerances_mm": [
+        0.05,
+        0.01
+      ]
+    },
+    {
+      "id": "ruled_warped",
+      "closed_u": false,
+      "poles": [],
+      "approximation": null,
+      "kind": {
+        "ruled": {
+          "corners": [
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              2.0
+            ],
+            [
+              0.0,
+              10.0,
+              -1.0
+            ],
+            [
+              10.0,
+              10.0,
+              3.0
+            ]
+          ]
+        }
+      },
+      "tolerances_mm": [
+        0.01
+      ]
+    },
+    {
+      "id": "sphere_patch",
+      "closed_u": true,
+      "poles": [
+        [
+          0.0,
+          0.0
+        ]
+      ],
+      "approximation": null,
+      "kind": {
+        "sphere_patch": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "radius": 20.0
+        }
+      },
+      "tolerances_mm": [
+        0.05
+      ]
+    }
+  ]
+}

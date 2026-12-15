@@ -1,0 +1,75 @@
+{
+  "schema": "cadpad.research.mesh/1",
+  "note": "L05 validation order, resource bounds, fixture expectations and exchange limits. The STL expectations match the frozen A02 counts in fixtures/procedural/manifest.json.",
+  "bounds": {
+    "max_vertices": 250000,
+    "max_faces": 500000,
+    "min_triangle_area_mm2": 1e-09,
+    "weld_tolerance_mm": 1e-06,
+    "self_intersection_face_cap": 512,
+    "self_intersection_pair_cap": 20000
+  },
+  "validation_order": [
+    "resource_bounds",
+    "finite_coordinates",
+    "coordinate_bound",
+    "index_range",
+    "degenerate_faces",
+    "duplicate_vertices",
+    "edge_topology",
+    "orientation",
+    "self_intersection"
+  ],
+  "fixtures": {
+    "closed_cube.stl": {
+      "vertices": 36,
+      "unique_vertices": 8,
+      "faces": 12,
+      "edges": 18,
+      "boundary_edges": 0,
+      "non_manifold_edges": 0,
+      "inconsistent_edges": 0,
+      "degenerate_faces": 0,
+      "classification": "closed",
+      "volume_mm3": 8000.0
+    },
+    "damaged_open.stl": {
+      "vertices": 36,
+      "unique_vertices": 8,
+      "faces": 12,
+      "edges": 19,
+      "boundary_edges": 4,
+      "non_manifold_edges": 1,
+      "inconsistent_edges": 0,
+      "degenerate_faces": 1,
+      "classification": "open",
+      "volume_mm3": null
+    }
+  },
+  "exchange": {
+    "stl": {
+      "carries": [
+        "triangles"
+      ],
+      "name": false,
+      "units": "assumed_mm",
+      "topology": false,
+      "significant_digits": 7,
+      "deflection_mm": 0.025,
+      "angular_rad": 0.1
+    },
+    "step": {
+      "from_mesh": "refused",
+      "reason": "triangles_are_not_exact_surfaces"
+    },
+    "threemf": {
+      "objects": "separate",
+      "plate_transform": true,
+      "geometry": "triangles_only"
+    },
+    "mesh_to_brep": {
+      "silent_conversion": false,
+      "open_mesh_reported_as_solid": false
+    }
+  }
+}

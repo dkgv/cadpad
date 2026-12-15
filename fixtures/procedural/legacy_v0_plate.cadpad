@@ -1,0 +1,58 @@
+{
+  "name": "Legacy plate",
+  "description": "Version 0 native envelope: no schema marker and no version field. Opening must upgrade in memory and leave the file untouched on disk",
+  "units": "mm",
+  "parameters": {
+    "hole": {
+      "value": 10,
+      "unit": "mm",
+      "minimum": 2,
+      "maximum": 40,
+      "description": "Through hole diameter"
+    }
+  },
+  "materials": {
+    "steel": {
+      "density_kg_m3": 7850
+    }
+  },
+  "parts": [
+    {
+      "id": "part:plate",
+      "name": "plate",
+      "material": "steel",
+      "features": [
+        {
+          "id": "feat:base",
+          "kind": "box",
+          "params": {
+            "size": [100, 60, 5],
+            "anchor": "corner"
+          }
+        },
+        {
+          "id": "feat:hole",
+          "kind": "hole",
+          "params": {
+            "diameter": "hole",
+            "at": [20, 20]
+          }
+        }
+      ]
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:plate",
+      "name": "plate",
+      "part": "part:plate"
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:plate",
+      "occurrences": ["occ:plate"],
+      "formats": ["step", "stl"]
+    }
+  ]
+}
