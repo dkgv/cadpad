@@ -20,6 +20,11 @@ on:
         description: "Existing vX.Y.Z tag on main to build (artifacts only; no release draft)."
         required: true
         type: string
+      with_python:
+        description: "Also stage the PyInstaller Python sidecar for legacy CadQuery projects."
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -91,11 +96,34 @@ jobs:
       - name: Install Python environment
         run: uv sync --locked --python 3.12
 
+      - name: Check release runtime requirements (M04)
+        run: python3 scripts/check_release_requirements.py
+
+      - name: Install OCCT build tools
+        run: uv pip install --python .venv/bin/python cmake ninja
+
+      - name: Cache pinned OCCT
+        uses: actions/cache@v4
+        with:
+          path: target/occt
+          key: occt-7.8.1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-occt.sh') }}
+
+      - name: Build pinned OCCT
+        run: bash scripts/build-occt.sh
+
       - name: Fetch Cargo dependencies for offline license inventory
         run: cargo fetch --locked --target "$(rustc --print host-tuple)"
 
       - name: Build release candidate
-        run: .venv/bin/python scripts/build_release_candidate.py
+        env:
+          WITH_PYTHON: ${{ github.event_name == 'workflow_dispatch' && inputs.with_python }}
+        run: |
+          set -euo pipefail
+          if [ "$WITH_PYTHON" = "true" ]; then
+            .venv/bin/python scripts/build_release_candidate.py --with-python
+          else
+            .venv/bin/python scripts/build_release_candidate.py
+          fi
 
       - name: Stage release assets
         id: assets
@@ -126,6 +154,14 @@ jobs:
           codesign --verify --deep --strict "$STAGE/mount/Cadpad.app"
           test "$(readlink "$STAGE/mount/Applications")" = /Applications
           cp "$REPORT" "$OUT/release-staging-experiment-$VERSION.json"
+          if [ "${{ inputs.with_python }}" != "true" ]; then
+            python3 scripts/check_release_requirements.py \
+              --resources "$APP/Contents/Resources" --native-only
+          fi
+          # Honest checksum of the bytes that are uploaded. The release review
+          # (scripts/release_review.py) copies this digest; nothing here is signed
+          # with a Developer ID.
+          (cd "$OUT" && shasum -a 256 "Cadpad-$VERSION-macos-arm64.dmg" > SHA256SUMS.txt)
           echo "dir=$OUT" >> "$GITHUB_OUTPUT"
           ls -lh "$OUT"
 

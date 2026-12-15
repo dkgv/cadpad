@@ -1,0 +1,72 @@
+# M02 robustness: malformed project/archive fuzz and stress tests, plus an
+# AddressSanitizer pass over the native document/archive/schema modules.
+# Scheduled and manually run; ordinary pull requests use tests.yml.
+#
+# This workflow builds no OCCT worker: the tool and native geometry tests that
+# need one print "skipping: no OCCT worker on this machine" and return, so the
+# geometry-dependent rows (worker restart, mesh replay) stay on the tests.yml
+# `native` job. No cargo-fuzz target and no TSan/UBSan pass exist yet.
+name: Sanitizers and robustness
+
+on:
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  archive-fuzz-stress:
+    name: Archive/project fuzz and stress
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-sanitizer-fuzz
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # Module filters contain `::`, which YAML reads as a mapping unless quoted.
+      - name: Archive closure, round trip and malformed archive mutations
+        run: "cargo test --locked -p cadpad-core --test integration cadpack:: -- --test-threads=1"
+      # M02: malformed native documents, a long edit/undo session, and malformed
+      # project folders and archives. These need no OCCT worker.
+      - name: Malformed documents, long-session stress and malformed projects
+        run: "cargo test --locked -p cadpad-core --test integration malformed_projects:: -- --test-threads=1"
+      # M01/M02: fixture round trips, migration fixture, registry parity and the
+      # valid/invalid schema variant pairs.
+      - name: Procedural fixture and schema parity gates
+        run: "cargo test --locked -p cadpad-core --test integration procedural_fixtures:: -- --test-threads=1"
+      - name: Native schema, release requirements and log hygiene checks
+        run: |
+          python3 scripts/check_release_requirements.py
+          python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
+      - name: Native tool/agent archive contracts
+        run: "cargo test --locked -p cadpad-core --test integration tools:: -- --test-threads=1"
+
+  rust-address-sanitizer:
+    name: AddressSanitizer (nightly)
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-address-sanitizer
+      - name: Native document and generator unit tests under ASan
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+        run: |
+          target="$(rustc +nightly --print host-tuple)"
+          cargo +nightly test -Zbuild-std --target "$target" -p cadpad-core --lib native:: -- --test-threads=1
+      - name: C++ containment smoke build
+        run: |
+          rustc --version
+          cargo +nightly check --target "$(rustc +nightly --print host-tuple)" -p cadpad-native-kernel
