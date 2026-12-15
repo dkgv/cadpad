@@ -160,6 +160,9 @@ pub struct PartProperties {
     /// Explicit fastener metadata, when supplied to `show()`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fastener: Option<FastenerMetadata>,
+    /// STL validation report carried by a published mesh part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation: Option<serde_json::Value>,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct FeatureKind {

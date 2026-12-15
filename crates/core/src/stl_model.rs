@@ -15,6 +15,402 @@ pub(crate) fn is_mesh(model: &Value) -> bool {
     )
 }
 
+/// Structural validation of one STL asset (plan I02): format, size, finite
+/// coordinates, degenerate facets, open boundaries, non-manifold edges and
+/// regions, and whether the stored facet normals are present and agree with the
+/// winding. It reads the bytes and never changes them.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct StlValidationReport {
+    /// `binary` or `ascii`.
+    pub format: String,
+    pub bytes: usize,
+    pub triangles: usize,
+    /// Undirected vertex pairs over every facet, collapsed ones included.
+    pub unique_edges: usize,
+    pub degenerate_triangles: usize,
+    /// Edges used by one facet: the open boundary of the surface.
+    pub open_boundary_edges: usize,
+    /// Edges used by three or more facets.
+    pub non_manifold_edges: usize,
+    /// Connected surface pieces that meet a non-manifold edge.
+    pub non_manifold_regions: usize,
+    /// Facets that state no normal: the stored normal is zero length.
+    pub missing_normals: usize,
+    /// Facets whose stored normal points against their winding.
+    pub disagreeing_normals: usize,
+    /// Every edge is shared by exactly two facets.
+    pub closed: bool,
+    pub finite_coordinates: bool,
+    pub min_mm: [f64; 3],
+    pub max_mm: [f64; 3],
+}
+
+impl StlValidationReport {
+    /// Extent of the mesh along each axis, in millimetres.
+    pub fn size_mm(&self) -> [f64; 3] {
+        std::array::from_fn(|axis| self.max_mm[axis] - self.min_mm[axis])
+    }
+}
+
+/// Units an STL import says its coordinates are in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StlUnits {
+    #[default]
+    Millimetres,
+    Centimetres,
+    Metres,
+    Inches,
+}
+
+impl StlUnits {
+    /// Millimetres one unit of this kind is worth.
+    pub fn millimetres_per_unit(self) -> f64 {
+        match self {
+            Self::Millimetres => 1.0,
+            Self::Centimetres => 10.0,
+            Self::Metres => 1000.0,
+            Self::Inches => 25.4,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Millimetres => "mm",
+            Self::Centimetres => "cm",
+            Self::Metres => "m",
+            Self::Inches => "in",
+        }
+    }
+
+    /// `mm`, `cm`, `m` or `in`, in any case.
+    pub fn parse(unit: &str) -> Result<Self> {
+        match unit.trim().to_ascii_lowercase().as_str() {
+            "mm" => Ok(Self::Millimetres),
+            "cm" => Ok(Self::Centimetres),
+            "m" => Ok(Self::Metres),
+            "in" | "inch" | "inches" => Ok(Self::Inches),
+            _ => Err(Error::domain(
+                "INVALID_REQUEST",
+                "Choose mm, cm, m or in for the STL's units",
+            )),
+        }
+    }
+}
+
+/// What an import chose about a new STL asset. Nothing here changes the bytes:
+/// the file is stored as it was imported, and these are recorded beside it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct StlImportOptions {
+    pub units: StlUnits,
+    /// Uniform scale applied after the unit factor.
+    pub scale: f64,
+    /// Placement recorded with the asset, in millimetres.
+    pub translate_mm: [f64; 3],
+    /// Rotation axis through the origin; need not be unit length.
+    pub rotate_axis: [f64; 3],
+    /// Rotation angle about `rotate_axis`, in degrees.
+    pub rotate_angle_deg: f64,
+}
+
+impl Default for StlImportOptions {
+    fn default() -> Self {
+        Self {
+            units: StlUnits::Millimetres,
+            scale: 1.0,
+            translate_mm: [0.0; 3],
+            rotate_axis: [0.0, 0.0, 1.0],
+            rotate_angle_deg: 0.0,
+        }
+    }
+}
+
+/// The immutable record of an imported STL asset: the digest of the bytes as
+/// they were imported, what the import chose about units, scale and transform,
+/// and what the bytes validated as.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct StlAssetRecord {
+    /// Digest of the stored bytes, which import never rewrites.
+    pub digest: String,
+    pub bytes: usize,
+    /// `binary` or `ascii`.
+    pub format: String,
+    /// The chosen unit, as `mm`, `cm`, `m` or `in`.
+    pub units: String,
+    /// Millimetres one unit of the file is worth.
+    pub millimetres_per_unit: f64,
+    /// Uniform scale chosen at import, applied after the unit factor.
+    pub scale: f64,
+    pub translate_mm: [f64; 3],
+    pub rotate_axis: [f64; 3],
+    pub rotate_angle_deg: f64,
+    pub validation: StlValidationReport,
+}
+
+impl StlAssetRecord {
+    /// Millimetres one stored coordinate becomes once the unit factor and the
+    /// chosen scale are applied.
+    pub fn millimetres_per_coordinate(&self) -> f64 {
+        self.millimetres_per_unit * self.scale
+    }
+
+    /// The mesh's size in millimetres once the recorded scale is applied.
+    pub fn scaled_size_mm(&self) -> [f64; 3] {
+        let factor = self.millimetres_per_coordinate();
+        self.validation.size_mm().map(|extent| extent * factor)
+    }
+}
+
+/// Validate an STL and record the import choices (plan I02). The asset stays
+/// immutable: its digest is the digest of `bytes` unchanged, the file is not
+/// rewritten, and the recorded scale and transform take effect where the mesh
+/// is placed or exported.
+pub fn import_stl_asset(bytes: &[u8], options: &StlImportOptions) -> Result<StlAssetRecord> {
+    if !options.scale.is_finite() || options.scale <= 0.0 {
+        return Err(Error::domain(
+            "INVALID_REQUEST",
+            "STL import scale must be a positive finite number",
+        ));
+    }
+    if !options.translate_mm.iter().all(|axis| axis.is_finite()) {
+        return Err(Error::domain(
+            "INVALID_REQUEST",
+            "STL import translate_mm must contain only finite millimetres",
+        ));
+    }
+    let axis_length = options.rotate_axis.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if !options.rotate_angle_deg.is_finite()
+        || !axis_length.is_finite()
+        || (options.rotate_angle_deg != 0.0 && axis_length <= f64::EPSILON)
+    {
+        return Err(Error::domain(
+            "INVALID_REQUEST",
+            "STL import rotation needs a finite angle and an axis of non-zero length",
+        ));
+    }
+    let validation = validate_stl(bytes)?;
+    let factor = options.units.millimetres_per_unit() * options.scale;
+    let overflows = validation
+        .min_mm
+        .iter()
+        .chain(&validation.max_mm)
+        .any(|coordinate| !((coordinate * factor) as f32).is_finite());
+    if overflows {
+        return Err(Error::domain(
+            "INVALID_REQUEST",
+            "The unit and scale would push STL coordinates beyond the float32 range",
+        ));
+    }
+    Ok(StlAssetRecord {
+        digest: portable::bytes_hash(bytes),
+        bytes: bytes.len(),
+        format: validation.format.clone(),
+        units: options.units.as_str().to_owned(),
+        millimetres_per_unit: options.units.millimetres_per_unit(),
+        scale: options.scale,
+        translate_mm: options.translate_mm,
+        rotate_axis: options.rotate_axis,
+        rotate_angle_deg: options.rotate_angle_deg,
+        validation,
+    })
+}
+
+/// Stream one STL's facets: the stored normal of each facet (when the file
+/// states one) and its three corners. Returns the format and the facet count.
+fn visit_facets(
+    bytes: &[u8],
+    mut facet: impl FnMut(Option<DVec3>, [[f32; 3]; 3]) -> Result<()>,
+) -> Result<(&'static str, usize)> {
+    if bytes.len() >= 84 {
+        let count = u32::from_le_bytes(bytes[80..84].try_into().unwrap()) as u64;
+        if count > 0 && 84u64.saturating_add(count.saturating_mul(50)) == bytes.len() as u64 {
+            for index in 0..count as usize {
+                let start = 84 + index * 50;
+                let record = &bytes[start..start + 50];
+                let mut values = [0f32; 12];
+                for (slot, value) in values.iter_mut().enumerate() {
+                    let at = slot * 4;
+                    *value = f32::from_le_bytes(record[at..at + 4].try_into().unwrap());
+                }
+                let normal = DVec3::new(
+                    f64::from(values[0]),
+                    f64::from(values[1]),
+                    f64::from(values[2]),
+                );
+                let corners = std::array::from_fn(|corner| {
+                    std::array::from_fn(|axis| values[3 + corner * 3 + axis])
+                });
+                facet(normal.is_finite().then_some(normal), corners)?;
+            }
+            return Ok(("binary", count as usize));
+        }
+    }
+    let text = String::from_utf8_lossy(bytes);
+    if !text.to_ascii_lowercase().contains("facet") {
+        return Err(Error::domain(
+            "INVALID_GEOMETRY",
+            "STL is neither a valid binary nor ASCII mesh",
+        ));
+    }
+    let mut normal = None;
+    let mut corners = [[0f32; 3]; 3];
+    let mut corner = 0usize;
+    let mut facets = 0usize;
+    for line in text.lines() {
+        let line = line.trim();
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("facet normal") {
+            let mut values = line.split_whitespace().skip(2).filter_map(|v| v.parse::<f64>().ok());
+            normal = values.next().zip(values.next()).zip(values.next()).and_then(
+                |((x, y), z)| {
+                    let normal = DVec3::new(x, y, z);
+                    normal.is_finite().then_some(normal)
+                },
+            );
+        } else if lower.starts_with("vertex") {
+            let mut values = line.split_whitespace().skip(1);
+            let point = [
+                values.next().and_then(|v| v.parse::<f64>().ok()),
+                values.next().and_then(|v| v.parse::<f64>().ok()),
+                values.next().and_then(|v| v.parse::<f64>().ok()),
+            ];
+            let Some(point) = point[0].zip(point[1]).zip(point[2]).map(|((x, y), z)| [x, y, z])
+            else {
+                return Err(Error::domain(
+                    "INVALID_GEOMETRY",
+                    "ASCII STL vertex is malformed",
+                ));
+            };
+            corners[corner] = point.map(|value| value as f32);
+            corner += 1;
+            if corner == 3 {
+                facet(normal.take(), corners)?;
+                facets += 1;
+                corner = 0;
+            }
+        }
+    }
+    if facets == 0 || corner != 0 {
+        return Err(Error::domain(
+            "INVALID_GEOMETRY",
+            "ASCII STL has no usable triangles",
+        ));
+    }
+    Ok(("ascii", facets))
+}
+
+/// Validate an STL asset (plan I02). Non-finite coordinates, a size over the
+/// asset limit and bytes that are not an STL are refused; everything else is
+/// reported so the caller can decide: degenerate facets, open boundaries,
+/// non-manifold edges and regions, and facet normals that are absent or point
+/// against the winding. Edges are undirected vertex pairs counted over every
+/// facet as written, collapsed ones included.
+pub fn validate_stl(bytes: &[u8]) -> Result<StlValidationReport> {
+    if bytes.len() > portable::ASSET_LIMIT {
+        return Err(Error::domain(
+            "RESOURCE_LIMIT",
+            "STL exceeds the asset size limit",
+        ));
+    }
+    struct Adjacent {
+        count: u32,
+        first: u32,
+    }
+    let mut parents: Vec<usize> = Vec::new();
+    let mut edges = ahash::AHashMap::<EdgeKey, Adjacent>::new();
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    let mut degenerate = 0usize;
+    let mut missing_normals = 0usize;
+    let mut disagreeing_normals = 0usize;
+    let mut total = 0usize;
+    let (format, triangles) = visit_facets(bytes, |normal, corners| {
+        let index = total;
+        total += 1;
+        parents.push(index);
+        let points = corners.map(|corner| DVec3::from_array(corner.map(f64::from)));
+        for point in points {
+            if !point.is_finite() {
+                return Err(Error::domain(
+                    "INVALID_GEOMETRY",
+                    "STL coordinates are not finite",
+                ));
+            }
+            for axis in 0..3 {
+                min[axis] = min[axis].min(point[axis]);
+                max[axis] = max[axis].max(point[axis]);
+            }
+        }
+        let [a, b, c] = points;
+        let cross = (b - a).cross(c - a);
+        let length = cross.length();
+        match normal {
+            Some(normal) if normal.length_squared() > 0.0 => {
+                if length > 0.0 && normal.normalize().dot(cross / length) < 0.9 {
+                    disagreeing_normals += 1;
+                }
+            }
+            _ => missing_normals += 1,
+        }
+        if length == 0.0 {
+            // A collapsed facet is counted, and its edges are counted as
+            // written: a repeated vertex leaves a self-edge, which reads as a
+            // boundary edge exactly as the fixture manifest states.
+            degenerate += 1;
+        }
+        let keys = corners.map(vertex_key);
+        for (start, end) in [(0, 1), (1, 2), (2, 0)] {
+            let adjacent = edges
+                .entry(edge_key(keys[start], keys[end]))
+                .or_insert(Adjacent {
+                    count: 0,
+                    first: index as u32,
+                });
+            adjacent.count = adjacent.count.saturating_add(1);
+            let other = adjacent.first as usize;
+            if other != index {
+                let (x, y) = (
+                    root(&mut parents, index),
+                    root(&mut parents, other),
+                );
+                parents[x.max(y)] = x.min(y);
+            }
+        }
+        Ok(())
+    })?;
+    let mut open_boundary_edges = 0usize;
+    let mut non_manifold_edges = 0usize;
+    let mut regions = std::collections::BTreeSet::new();
+    for adjacent in edges.values() {
+        match adjacent.count {
+            1 => open_boundary_edges += 1,
+            2 => {}
+            _ => {
+                non_manifold_edges += 1;
+                // Every facet sharing this edge was joined to the first one, so
+                // one root names the piece of surface the edge belongs to.
+                regions.insert(root(&mut parents, adjacent.first as usize));
+            }
+        }
+    }
+    Ok(StlValidationReport {
+        format: format.to_owned(),
+        bytes: bytes.len(),
+        triangles,
+        unique_edges: edges.len(),
+        degenerate_triangles: degenerate,
+        open_boundary_edges,
+        non_manifold_edges,
+        non_manifold_regions: regions.len(),
+        missing_normals,
+        disagreeing_normals,
+        closed: open_boundary_edges == 0 && non_manifold_edges == 0,
+        finite_coordinates: true,
+        min_mm: min,
+        max_mm: max,
+    })
+}
+
 /// Receives little-endian vertex triples for batches of preview triangles.
 pub type StlPreviewSink = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
 
@@ -140,7 +536,10 @@ fn topology(
             if with_edges && lhs.dot(rhs).abs() < CREASE_NORMAL_DOT {
                 adjacent.sharp = true;
             }
-            if lhs.cross(rhs).length_squared() <= 1e-14 {
+            // Rotated float coordinates round independently per triangle, so
+            // coplanar facets can differ by a few ulps. Merge within a small
+            // angular tolerance; curved facets differ far more.
+            if lhs.cross(rhs).length_squared() <= 1e-10 {
                 let a = root(&mut parents, index);
                 let b = root(&mut parents, previous);
                 parents[a.max(b)] = a.min(b);
@@ -357,6 +756,11 @@ fn publish(
             .map(|index| Value::String(format!("edge:{index}")))
             .collect(),
     );
+    // The validation report travels with the published mesh so a reader can
+    // see open boundaries, degenerate facets and non-manifold regions without
+    // re-reading the file. It is a report, not a gate: publication already
+    // refused non-finite and unusable files.
+    mesh["validation"] = json!(validate_stl(bytes)?);
     let records = crate::annotations::decode(&inputs.annotations)?;
     model["annotations"] = crate::annotations::reproject(&records, &model)?.ok_or_else(|| {
         Error::domain(
@@ -594,9 +998,10 @@ fn face_neighbors<'a>(
         for triangle in read_vertices(face) {
             let [a, b, c] = points(triangle);
             let keys = triangle.map(vertex_key);
-            for ((x, y), (p, q)) in [(0, 1), (1, 2), (2, 0)]
-                .into_iter()
-                .zip([(a, b), (b, c), (c, a)])
+            for ((x, y), (p, q)) in
+                [(0, 1), (1, 2), (2, 0)]
+                    .into_iter()
+                    .zip([(a, b), (b, c), (c, a)])
             {
                 for &other in &by_edge[&edge_key(keys[x], keys[y])] {
                     if other != own {
@@ -613,7 +1018,10 @@ fn face_neighbors<'a>(
                 for triangle in read_vertices(triangles) {
                     stats.add(triangle, cross(triangle).length() / 2.);
                 }
-                let first = read_vertices(triangles).next().map(cross).unwrap_or_default();
+                let first = read_vertices(triangles)
+                    .next()
+                    .map(cross)
+                    .unwrap_or_default();
                 json!({"face_id":format!("face:{other}"),
                     "normal":first.normalize_or_zero().to_array(),
                     "bounds":stats.bounds(),"area":stats.area,"shared_border_mm":border})
@@ -623,7 +1031,9 @@ fn face_neighbors<'a>(
         for triangle in read_vertices(face) {
             stats.add(triangle, cross(triangle).length() / 2.);
         }
-        reply.push(json!({"face_id":reference["entity_id"],"bounds":stats.bounds(),"neighbors":neighbors}));
+        reply.push(
+            json!({"face_id":reference["entity_id"],"bounds":stats.bounds(),"neighbors":neighbors}),
+        );
     }
     Ok(json!(reply))
 }
@@ -817,7 +1227,10 @@ fn inspect(
                 }
                 if let (Some(min), Some(max)) = (stats.min, stats.max) {
                     reading.push(' ');
-                    reading.push_str(&crate::geometry::axis_extent(min.to_array(), max.to_array()));
+                    reading.push_str(&crate::geometry::axis_extent(
+                        min.to_array(),
+                        max.to_array(),
+                    ));
                 }
                 let mut item = json!({"kind":"face","bounds":stats.bounds(),"center":center,
                 "surface_type":report.surface_type,"planarity_error_mm":report.planarity_error_mm,
@@ -861,10 +1274,14 @@ fn inspect(
                 "anchor":{"kind":"local_point","instance_id":"model","point":center}})
             }
             Selection::Part => {
+                let validation = part["mesh"]["validation"].clone();
                 let mut item = part.clone();
                 item.as_object_mut().unwrap().remove("mesh");
                 item["kind"] = json!("part");
                 item["center"] = model["stl_center"].clone();
+                if !validation.is_null() {
+                    item["validation"] = validation;
+                }
                 item
             }
         };
