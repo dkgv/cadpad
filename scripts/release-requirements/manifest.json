@@ -1,0 +1,111 @@
+{
+  "build_tools": [
+    {
+      "name": "cargo",
+      "role": "build"
+    },
+    {
+      "name": "rustc",
+      "role": "build"
+    },
+    {
+      "name": "uv",
+      "role": "build"
+    },
+    {
+      "name": "cmake",
+      "role": "build"
+    },
+    {
+      "name": "ninja",
+      "role": "build"
+    },
+    {
+      "name": "clang",
+      "role": "build"
+    },
+    {
+      "name": "python3 (development tools, tests, notices)",
+      "role": "build-and-dev"
+    },
+    {
+      "name": "node/npm (desktop frontend build and UI/viewer tests)",
+      "role": "build-and-dev"
+    }
+  ],
+  "description": "M04 release inventory: distinguish build tools from shipped runtime requirements. Native workflows never require Python or Node at run time.",
+  "native_offline_requirements": {
+    "network": false,
+    "node_runtime": false,
+    "python_runtime": false
+  },
+  "optional_legacy": [
+    {
+      "kind": "pyinstaller-sidecar",
+      "note": "Only staged when build_release_candidate.py runs with --with-python for legacy CadQuery projects.",
+      "path": "worker/cadpad-worker",
+      "requires_node": false,
+      "requires_python": true
+    }
+  ],
+  "probes": [
+    "scripts/check_native_bundle.py",
+    "scripts/check_native_export.py",
+    "scripts/check_native_schema.mjs",
+    "scripts/check_release_requirements.py",
+    "crates/mcp/examples/packaged_runtime_check.rs",
+    "crates/core/examples/packaged_limits_check.rs"
+  ],
+  "schema": "cadpad-release-requirements/1",
+  "shipped_runtime": [
+    {
+      "kind": "macho",
+      "path": "worker/native/cadpad-native-worker",
+      "requires_node": false,
+      "requires_python": false,
+      "source": "crates/native-kernel/native/worker.cpp"
+    },
+    {
+      "kind": "dylibs",
+      "path": "worker/native/occt/",
+      "requires_node": false,
+      "requires_python": false,
+      "source": "scripts/build-occt.sh (OCCT 7.8.1)"
+    },
+    {
+      "kind": "macho",
+      "path": "cadpad-worker-guard",
+      "requires_node": false,
+      "requires_python": false,
+      "source": "crates/core containment supervisor"
+    },
+    {
+      "kind": "macho",
+      "path": "mcp/cadpad-mcp",
+      "requires_node": false,
+      "requires_python": false,
+      "source": "crates/mcp"
+    },
+    {
+      "kind": "notices",
+      "path": "third-party/occt/",
+      "requires_node": false,
+      "requires_python": false,
+      "source": "target/occt/install/share/licenses"
+    },
+    {
+      "kind": "notices",
+      "path": "third-party/rust/",
+      "requires_node": false,
+      "requires_python": false,
+      "source": "scripts/rust_notices.py"
+    },
+    {
+      "kind": "notice",
+      "path": "third-party/occt/nlohmann-json-LICENSE.MIT",
+      "requires_node": false,
+      "requires_python": false,
+      "source": "vendor/nlohmann"
+    }
+  ]
+}
