@@ -22,9 +22,9 @@ use agents::{
 };
 use cadpad_core::{Core, error_value, worker::WorkerConfig};
 use files::{
-    cancel_export, check_external, export, export_files, forget_workspace, forget_workspaces,
-    import_model, import_step, import_stl, new_scratchpad, open_project, reload_project, save_project,
-    switch_project, workspaces,
+    cancel_export, check_external, export, export_cadpack, export_files, forget_workspace,
+    forget_workspaces, import_model, import_step, import_stl, inspect_cadpack, new_scratchpad,
+    open_project, reload_project, save_project, switch_project, unpack_cadpack, workspaces,
 };
 use serde_json::{Value, json};
 use tauri::{AppHandle, Manager, State};
@@ -63,7 +63,10 @@ async fn initialize(app: AppHandle, startup: State<'_, Startup>) -> Result<Value
     let focused = core.focused_workspace().await;
     let mut workspace = match focused.as_ref().or_else(|| workspaces.first()) {
         Some(id) => id.clone(),
-        None => core.create_workspace("local-user").await.map_err(error)?,
+        None => core
+            .create_native_workspace("local-user", "Untitled")
+            .await
+            .map_err(error)?,
     };
     // Model tabs keep their own focused workspace id; boot always remounts the project root
     // so dock restore can reattach modelEntry tabs and Explorer selection.
@@ -194,6 +197,62 @@ async fn undo(core: State<'_, Core>, workspace: String, revision: String) -> Res
         .map_err(error)
 }
 #[tauri::command]
+async fn native_document(
+    core: State<'_, Core>,
+    workspace: String,
+    revision: String,
+) -> Result<Value, Value> {
+    core.native_document(&workspace, &revision)
+        .await
+        .map_err(error)
+}
+#[tauri::command]
+async fn approve_generator(
+    core: State<'_, Core>,
+    workspace: String,
+    generator: String,
+) -> Result<Value, Value> {
+    core.approve_native_generator(&workspace, &generator, "local-user")
+        .await
+        .map_err(error)
+}
+#[tauri::command]
+async fn revoke_generator(
+    core: State<'_, Core>,
+    workspace: String,
+    generator: String,
+) -> Result<Value, Value> {
+    core.revoke_native_generator(&workspace, &generator, "local-user")
+        .await
+        .map_err(error)
+}
+#[tauri::command]
+async fn edit_native(
+    core: State<'_, Core>,
+    workspace: String,
+    revision: String,
+    document_digest: Option<String>,
+    edit: Value,
+    build: Option<bool>,
+) -> Result<Value, Value> {
+    let edit: cadpad_core::native::Edit = serde_json::from_value(edit)
+        .map_err(|error| json!({"code":"INVALID_REQUEST","message":error.to_string()}))?;
+    let (_draft, _preview, job) = core
+        .edit_native(
+            &workspace,
+            &revision,
+            document_digest.as_deref(),
+            edit,
+            build.unwrap_or(true),
+            "local-user",
+        )
+        .await
+        .map_err(error)?;
+    job.map(|job| json!(job)).ok_or_else(
+        || json!({"code":"INVALID_REQUEST","message":"Native edit did not start a build"}),
+    )
+}
+#[tauri::command]
 async fn parameter(
     core: State<'_, Core>,
     workspace: String,
@@ -272,10 +331,10 @@ async fn start_services(app: &AppHandle) -> Result<(), Box<dyn std::error::Error
         let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../..")
             .canonicalize()?;
-        (
-            WorkerConfig::development(&repo),
-            repo.join("target/debug/cadpad-mcp"),
-        )
+        let config = WorkerConfig::native().ok_or(
+            "Native modeling requires the OCCT worker; build it with cargo (`cadpad-native-kernel`)",
+        )?;
+        (config, repo.join("target/debug/cadpad-mcp"))
     } else {
         let runtime = cadpad_core::runtime::PackagedRuntime::open(&app.path().resource_dir()?)?;
         (runtime.worker_config(), runtime.bridge)
@@ -344,6 +403,10 @@ fn main() {
             undo,
             restore_checkpoint,
             model_history,
+            native_document,
+            edit_native,
+            approve_generator,
+            revoke_generator,
             parameter,
             annotation,
             inspect,
@@ -355,6 +418,8 @@ fn main() {
             new_scratchpad,
             open_project,
             files::project_source_index,
+            files::scan_legacy_project,
+            files::prepare_migration_project,
             files::project_git_status,
             files::project_meshes,
             files::inspect_project_mesh,
@@ -370,6 +435,9 @@ fn main() {
             import_model,
             import_step,
             import_stl,
+            export_cadpack,
+            inspect_cadpack,
+            unpack_cadpack,
             workspaces,
             forget_workspace,
             forget_workspaces,

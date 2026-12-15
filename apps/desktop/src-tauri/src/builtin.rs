@@ -197,6 +197,30 @@ pub async fn cloud_generate(
         .map_err(error)
 }
 
+fn native_workspace_project(project: &Value) -> bool {
+    let cadpad = |entry: Option<&str>| {
+        entry.is_some_and(|entry| entry.to_ascii_lowercase().ends_with(".cadpad"))
+    };
+    cadpad(project.get("entry_point").and_then(Value::as_str))
+        || cadpad(
+            project
+                .get("model_entry")
+                .and_then(|entry| entry.get("entry"))
+                .and_then(Value::as_str),
+        )
+}
+
+async fn reject_native_image_generation(core: &Core, workspace: &str) -> Result<(), Value> {
+    let project = core.get_project(workspace).await.map_err(error)?;
+    if native_workspace_project(&project) {
+        return Err(error(Error::domain(
+            "UNSUPPORTED_OPERATION",
+            "Model from Image is not available for native .cadpad models. Open a Python project to use it.",
+        )));
+    }
+    Ok(())
+}
+
 /// Generate CadQuery from an image and stage it into the open workspace as `model.py`, then build.
 #[tauri::command]
 pub async fn cloud_generate_into_workspace(
@@ -208,6 +232,7 @@ pub async fn cloud_generate_into_workspace(
     prompt: Option<String>,
     filename: Option<String>,
 ) -> Result<Value, Value> {
+    reject_native_image_generation(&core, &workspace).await?;
     let image = decode_base64(&image_base64).map_err(error)?;
     let generated = cloud
         .generate_from_image(
@@ -236,6 +261,7 @@ pub async fn cloud_stage_variant(
     workspace: String,
     variant: Value,
 ) -> Result<Value, Value> {
+    reject_native_image_generation(&core, &workspace).await?;
     let staged = stage_generated(&core, &workspace, &variant).await?;
     Ok(json!({
         "variant": variant,

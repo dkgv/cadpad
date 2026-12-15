@@ -16,10 +16,15 @@ pub struct ActiveExportCancel(std::sync::Mutex<Option<watch::Sender<bool>>>);
 struct ExportCancelGuard<'a>(&'a ActiveExportCancel);
 impl Drop for ExportCancelGuard<'_> {
     fn drop(&mut self) {
-        *self.0 .0.lock().unwrap() = None;
+        *self.0.0.lock().unwrap() = None;
     }
 }
-fn export_progress(channel: &Channel<Value>, message: impl Into<String>, done: usize, total: usize) {
+fn export_progress(
+    channel: &Channel<Value>,
+    message: impl Into<String>,
+    done: usize,
+    total: usize,
+) {
     let _ = channel.send(json!({
         "message": message.into(),
         "done": done,
@@ -130,7 +135,7 @@ pub async fn choose_image(app: AppHandle) -> Result<Value, Value> {
 #[tauri::command]
 pub async fn new_scratchpad(core: State<'_, Core>) -> Result<Value, Value> {
     let workspace = core
-        .create_workspace("local-user")
+        .create_native_workspace("local-user", "Untitled")
         .await
         .map_err(error_value_owned)?;
     core.get_project(&workspace)
@@ -165,19 +170,25 @@ pub async fn open_project(
     let config = portable::metadata_directory(&directory).map_err(error_value_owned)?;
     let legacy = config == directory && portable::read_manifest(&directory).is_ok();
     if config == directory && !legacy {
-        if portable::python_entry_points(&directory)
-            .map_err(error_value_owned)?
-            .is_empty()
-        {
+        let candidates = portable::python_entry_points(&directory).map_err(error_value_owned)?;
+        if candidates.is_empty() {
             use std::io::Write;
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(directory.join("model.py"))
+                .open(directory.join("model.cadpad"))
                 .map_err(dialog_error)?;
-            file.write_all(portable::STARTER_SOURCE.as_bytes())
+            let starter = cadpad_core::native::project::starter("Untitled");
+            file.write_all(&starter.to_bytes().map_err(error_value_owned)?)
                 .map_err(dialog_error)?;
-            portable::initialize_folder(&directory, "model.py").map_err(error_value_owned)?;
+            portable::initialize_folder(&directory, "model.cadpad").map_err(error_value_owned)?;
+        } else if candidates.iter().any(|path| path.ends_with(".cadpad")) {
+            let entry = candidates
+                .iter()
+                .find(|path| path.ends_with(".cadpad"))
+                .unwrap()
+                .clone();
+            portable::initialize_folder(&directory, &entry).map_err(error_value_owned)?;
         } else {
             let root = directory.clone();
             tauri::async_runtime::spawn_blocking(move || {
@@ -271,6 +282,27 @@ pub async fn project_source_index(
             .as_deref()
             .ok_or_else(|| dialog_error("Revision is required"))?,
         fingerprint.as_deref(),
+    )
+    .await
+    .map_err(error_value_owned)
+}
+#[tauri::command]
+pub async fn scan_legacy_project(core: State<'_, Core>, workspace: String) -> Result<Value, Value> {
+    core.scan_legacy_project(&workspace)
+        .await
+        .and_then(|scan| serde_json::to_value(scan).map_err(cadpad_core::Error::from))
+        .map_err(error_value_owned)
+}
+#[tauri::command]
+pub async fn prepare_migration_project(
+    core: State<'_, Core>,
+    workspace: String,
+    target_directory: Option<String>,
+) -> Result<Value, Value> {
+    core.prepare_migration_project(
+        &workspace,
+        target_directory.map(std::path::PathBuf::from),
+        "local-user",
     )
     .await
     .map_err(error_value_owned)
@@ -503,6 +535,68 @@ fn import_kind(name: &str) -> Result<ImportKind, Value> {
         _ => Err(dialog_error("Choose a STEP or STL file")),
     }
 }
+fn native_project_entry(project: &Value) -> Option<&str> {
+    let candidate = project
+        .pointer("/model_entry/entry")
+        .and_then(Value::as_str)
+        .filter(|entry| !entry.is_empty())
+        .or_else(|| project.get("entry_point").and_then(Value::as_str))?;
+    candidate
+        .to_ascii_lowercase()
+        .ends_with(".cadpad")
+        .then_some(candidate)
+}
+
+async fn workspace_native_entry(core: &Core, workspace: &str) -> Option<String> {
+    let project = core.get_project(workspace).await.ok()?;
+    native_project_entry(&project).map(str::to_owned)
+}
+
+async fn import_native_file(
+    app: &AppHandle,
+    core: &Core,
+    workspace: &str,
+    revision: &str,
+    title: &str,
+    extensions: &[&str],
+    selected_path: Option<PathBuf>,
+    hint: Option<ImportKind>,
+) -> Result<Value, Value> {
+    let Some(path) = (if selected_path.is_some() {
+        selected_path
+    } else {
+        file_path(app, title, extensions, false, "").await?
+    }) else {
+        return Ok(json!({"cancelled": true}));
+    };
+    let name = path
+        .file_name()
+        .ok_or_else(|| dialog_error("Missing asset name"))?
+        .to_string_lossy()
+        .to_string();
+    portable::relative(&name).map_err(error_value_owned)?;
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        portable::read_bounded(&path, portable::ASSET_LIMIT)
+    })
+    .await
+    .map_err(dialog_error)?
+    .map_err(error_value_owned)?;
+    let kind = match hint {
+        Some(kind) => kind,
+        None => import_kind(&name)?,
+    };
+    match kind {
+        ImportKind::Step => core
+            .import_native_step_bytes(workspace, revision, &name, bytes, "local-user")
+            .await
+            .map_err(error_value_owned),
+        ImportKind::Stl => core
+            .import_native_stl_bytes(workspace, revision, &name, bytes, "local-user")
+            .await
+            .map_err(error_value_owned),
+    }
+}
+
 async fn build_import(
     core: &Core,
     workspace: &str,
@@ -571,6 +665,19 @@ pub async fn import_model(
             return Err(dialog_error("Choose a file inside this project"));
         }
     }
+    if workspace_native_entry(&core, &workspace).await.is_some() {
+        return import_native_file(
+            &app,
+            &*core,
+            &workspace,
+            &revision,
+            "Import a model",
+            &["step", "stp", "stl", "STEP", "STP", "STL"],
+            selected_path,
+            None,
+        )
+        .await;
+    }
     let Some((draft, name)) = stage_imported_asset(
         &app,
         &*core,
@@ -594,6 +701,19 @@ pub async fn import_step(
     workspace: String,
     revision: String,
 ) -> Result<Value, Value> {
+    if workspace_native_entry(&core, &workspace).await.is_some() {
+        return import_native_file(
+            &app,
+            &*core,
+            &workspace,
+            &revision,
+            "Import a STEP part",
+            &["step", "stp", "STEP", "STP"],
+            None,
+            Some(ImportKind::Step),
+        )
+        .await;
+    }
     let Some((draft, name)) = stage_imported_asset(
         &app,
         &*core,
@@ -616,6 +736,19 @@ pub async fn import_stl(
     workspace: String,
     revision: String,
 ) -> Result<Value, Value> {
+    if workspace_native_entry(&core, &workspace).await.is_some() {
+        return import_native_file(
+            &app,
+            &*core,
+            &workspace,
+            &revision,
+            "Import an STL reference for reconstruction",
+            &["stl", "STL"],
+            None,
+            Some(ImportKind::Stl),
+        )
+        .await;
+    }
     let Some((draft, name)) = stage_imported_asset(
         &app,
         &*core,
@@ -769,7 +902,11 @@ fn plate_stem(targets: &[ExportTarget]) -> String {
     }
 }
 
-fn unique_plate_name(preferred: &str, model: &str, used: &mut std::collections::BTreeSet<String>) -> String {
+fn unique_plate_name(
+    preferred: &str,
+    model: &str,
+    used: &mut std::collections::BTreeSet<String>,
+) -> String {
     let base = {
         let trimmed = preferred.trim();
         if trimmed.is_empty() {
@@ -838,9 +975,13 @@ async fn prepare_plate(
                 part.name.as_str()
             };
             export_progress(channel, format!("Preparing {label}…"), done, steps);
-            let pose = motion.evaluation.poses.get(&part.instance_id).ok_or_else(|| {
-                dialog_error(format!("\"{label}\" has no pose to place on the plate"))
-            })?;
+            let pose = motion
+                .evaluation
+                .poses
+                .get(&part.instance_id)
+                .ok_or_else(|| {
+                    dialog_error(format!("\"{label}\" has no pose to place on the plate"))
+                })?;
             let transform = threemf::pose_transform(pose.position, pose.quaternion)
                 .map_err(|message| dialog_error(message))?;
             let exported = core
@@ -962,7 +1103,10 @@ pub async fn export_files(
     }
     let extension = format.to_lowercase();
     let choose_done = if format == "3MF" {
-        targets.iter().map(|target| target.parts.len()).sum::<usize>()
+        targets
+            .iter()
+            .map(|target| target.parts.len())
+            .sum::<usize>()
     } else {
         targets.len()
     };
@@ -998,12 +1142,26 @@ pub async fn export_files(
             .ok_or_else(|| dialog_error("Choose a file name for the export"))?
             .to_string_lossy()
             .into_owned();
-        export_progress(&channel, format!("Saving {name}…"), choose_total, choose_total);
+        export_progress(
+            &channel,
+            format!("Saving {name}…"),
+            choose_total,
+            choose_total,
+        );
         let saved_format = format.clone();
-        tauri::async_runtime::spawn_blocking(move || write_prepared(prepared_file, &saved_format, path))
-            .await
-            .map_err(dialog_error)?
-            .map_err(error_value_owned)?;
+        let saved_path = path.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            write_prepared(prepared_file, &saved_format, path)
+        })
+        .await
+        .map_err(dialog_error)?
+        .map_err(error_value_owned)?;
+        if format == "STL" {
+            if let Some(target) = targets.first() {
+                core.record_project_exports(&target.workspace, &target.revision, vec![saved_path])
+                    .await;
+            }
+        }
         return Ok(json!({"names": [name], "format": format, "units": "mm"}));
     }
     let Some(directory) = folder_path(&app, &format!("Export {format} files")).await? else {
@@ -1021,8 +1179,9 @@ pub async fn export_files(
     );
     let saved_format = format.clone();
     let names = tauri::async_runtime::spawn_blocking(
-        move || -> cadpad_core::Result<Option<Vec<String>>> {
+        move || -> cadpad_core::Result<Option<(Vec<String>, Vec<PathBuf>)>> {
             let mut names = Vec::with_capacity(prepared.len());
+            let mut paths = Vec::with_capacity(prepared.len());
             for (stem, prepared_file) in prepared {
                 if export_was_cancelled(&receive) {
                     return Ok(None);
@@ -1035,17 +1194,27 @@ pub async fn export_files(
                     })?
                     .to_string_lossy()
                     .into_owned();
-                write_prepared(prepared_file, &saved_format, path)?;
+                write_prepared(prepared_file, &saved_format, path.clone())?;
                 names.push(name);
+                paths.push(path);
             }
-            Ok(Some(names))
+            Ok(Some((names, paths)))
         },
     )
     .await
     .map_err(dialog_error)?
     .map_err(error_value_owned)?;
     match names {
-        Some(names) => Ok(json!({"names": names, "format": format, "units": "mm"})),
+        Some((names, paths)) => {
+            // Targets and saved files stay in order for every non-plate format.
+            if format == "STL" {
+                for (target, path) in targets.iter().zip(paths) {
+                    core.record_project_exports(&target.workspace, &target.revision, vec![path])
+                        .await;
+                }
+            }
+            Ok(json!({"names": names, "format": format, "units": "mm"}))
+        }
         None => Ok(json!({"cancelled": true})),
     }
 }
@@ -1095,10 +1264,15 @@ pub async fn export(
         .into_owned();
     let _ = channel.send("saving");
     let saved_format = format.clone();
+    let saved_path = path.clone();
     tauri::async_runtime::spawn_blocking(move || write_frozen(frozen, &saved_format, path))
         .await
         .map_err(dialog_error)?
         .map_err(error_value_owned)?;
+    if format == "STL" {
+        core.record_project_exports(&workspace, &revision, vec![saved_path])
+            .await;
+    }
     Ok(json!({"name":name,"revision":revision,"format":format,"units":"mm"}))
 }
 
@@ -1240,6 +1414,128 @@ pub async fn reveal_in_finder(
     }
 }
 
+#[tauri::command]
+pub async fn export_cadpack(
+    app: AppHandle,
+    core: State<'_, Core>,
+    workspace: String,
+    entry: Option<String>,
+    path: Option<PathBuf>,
+) -> Result<Value, Value> {
+    let project = core
+        .get_project(&workspace)
+        .await
+        .map_err(error_value_owned)?;
+    let directory = core
+        .project_directory(&workspace)
+        .await
+        .map_err(error_value_owned)?;
+    let entry = entry
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| native_project_entry(&project).map(str::to_owned))
+        .or_else(|| {
+            project
+                .pointer("/model_entry/entry")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            project
+                .get("entry_point")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .ok_or_else(|| dialog_error("This project has no model to share"))?;
+    let destination = if let Some(path) = path {
+        path
+    } else {
+        let stem = project
+            .get("name")
+            .and_then(Value::as_str)
+            .map(export_stem)
+            .filter(|stem| !stem.is_empty())
+            .or_else(|| {
+                directory
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(export_stem)
+            })
+            .unwrap_or_else(|| "project".into());
+        let name = format!("{stem}.cadpack");
+        let Some(path) =
+            file_path(&app, "Share or export project", &["cadpack"], true, &name).await?
+        else {
+            return Ok(json!({"cancelled": true}));
+        };
+        path
+    };
+    let destination = if destination.extension().is_some() {
+        destination
+    } else {
+        destination.with_extension("cadpack")
+    };
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        cadpad_core::cadpack::export_folder_archive(&directory, &entry, &destination)
+    })
+    .await
+    .map_err(dialog_error)?
+    .map_err(error_value_owned)?;
+    let mut value = serde_json::to_value(&report).map_err(dialog_error)?;
+    if let Some(name) = report.path.file_name().and_then(|name| name.to_str()) {
+        value["name"] = json!(name);
+    }
+    Ok(value)
+}
+
+#[tauri::command]
+pub async fn inspect_cadpack(path: PathBuf) -> Result<Value, Value> {
+    let inspection = tauri::async_runtime::spawn_blocking(move || {
+        cadpad_core::cadpack::inspect_archive_file(&path)
+    })
+    .await
+    .map_err(dialog_error)?
+    .map_err(error_value_owned)?;
+    serde_json::to_value(&inspection).map_err(dialog_error)
+}
+
+#[tauri::command]
+pub async fn unpack_cadpack(
+    app: AppHandle,
+    path: PathBuf,
+    destination: Option<PathBuf>,
+    replace: Option<bool>,
+) -> Result<Value, Value> {
+    let destination = if let Some(destination) = destination {
+        destination
+    } else {
+        let Some(destination) = folder_path(&app, "Choose a folder for the shared project").await?
+        else {
+            return Ok(json!({"cancelled": true}));
+        };
+        destination
+    };
+    let options = if replace.unwrap_or(false) {
+        cadpad_core::cadpack::UnpackOptions::replace()
+    } else {
+        cadpad_core::cadpack::UnpackOptions::fail()
+    };
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        cadpad_core::cadpack::unpack_archive_file(&path, &destination, options)
+    })
+    .await
+    .map_err(dialog_error)?
+    .map_err(error_value_owned)?;
+    let mut value = serde_json::to_value(&report).map_err(dialog_error)?;
+    if let Some(name) = report
+        .destination
+        .file_name()
+        .and_then(|name| name.to_str())
+    {
+        value["name"] = json!(name);
+    }
+    Ok(value)
+}
+
 #[cfg(test)]
 mod import_tests {
     use super::*;
@@ -1253,6 +1549,15 @@ mod import_tests {
         }
         assert!(import_kind("model.obj").is_err());
         assert!(import_kind("model").is_err());
+    }
+    #[test]
+    fn native_projects_route_imports_to_native_core_methods() {
+        let native = json!({"entry_point":"model.cadpad","model_entry":{"entry":"cad/rotor.cadpad","builder":"$native"}});
+        assert_eq!(native_project_entry(&native), Some("cad/rotor.cadpad"));
+        let root_native = json!({"entry_point":"bracket.cadpad","model_entry":null});
+        assert_eq!(native_project_entry(&root_native), Some("bracket.cadpad"));
+        let legacy = json!({"entry_point":"model.py","model_entry":{"entry":"model.py","builder":"body"}});
+        assert_eq!(native_project_entry(&legacy), None, "legacy Python keeps the CadQuery import path");
     }
     #[test]
     fn export_names_drop_paths_and_format_extensions() {

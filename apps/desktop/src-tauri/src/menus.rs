@@ -337,6 +337,8 @@ pub struct MenuStatus {
     pub has_parts: bool,
     pub working: bool,
     pub busy: bool,
+    #[serde(default)]
+    pub native_model: bool,
     pub can_undo: bool,
     pub editing: bool,
     pub dimensions: bool,
@@ -370,7 +372,8 @@ fn enabled(id: &str, status: &MenuStatus) -> bool {
         "close-tab" | "next-tab" | "previous-tab" => true,
         "split-right" | "split-down" => status.has_project,
         "save" | "save-as" => status.has_project && !status.busy,
-        "import" | "model-from-image" | "rebuild" => status.has_project && !status.working,
+        "import" | "rebuild" => status.has_project && !status.working,
+        "model-from-image" => status.has_project && !status.working && !status.native_model,
         "export-step" | "export-stl" | "export-3mf" | "fit" | "iso" | "front" | "top" | "right" => {
             status.has_parts
         }

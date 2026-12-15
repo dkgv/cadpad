@@ -31,6 +31,15 @@
     }
   },
   "bundle": {
-    "active": false
+    "active": false,
+    "fileAssociations": [
+      {
+        "ext": ["cadpad"],
+        "name": "Cadpad Model",
+        "description": "Cadpad native parametric model",
+        "role": "Editor",
+        "mimeType": "application/vnd.cadpad.model"
+      }
+    ]
   }
 }
