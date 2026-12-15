@@ -1,0 +1,136 @@
+#!/usr/bin/env node
+// Generate the desktop TypeScript contract and lock the tool catalog from
+// Rust. Generated schema, capabilities and tool descriptions all come from the
+// native registry; pass --check in CI to detect drift in either artifact.
+import {spawnSync} from 'node:child_process';
+import {readFile, writeFile} from 'node:fs/promises';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const typesTarget = path.join(root, 'apps/desktop/src/native-document.generated.ts');
+const toolSchemaTarget = path.join(root, 'crates/core/tests/fixtures/tool-schema-v1.json');
+
+function runExample(name) {
+  const output = spawnSync(
+    'cargo',
+    ['run', '--quiet', '--locked', '-p', 'cadpad-core', '--example', name],
+    {cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024},
+  );
+  if (output.status !== 0) throw new Error(output.stderr || `${name} example failed`);
+  return output.stdout;
+}
+
+const {schema, capabilities} = JSON.parse(runExample('native_schema'));
+const toolSchemaText = runExample('tool_schema');
+const defs = schema.$defs ?? {};
+const operationKinds = new Set((capabilities.operations ?? []).map(item => item.kind));
+
+const name = ref => ref.replace('#/$defs/', '').replace(/[^A-Za-z0-9_]/g, '_');
+const union = items => [...new Set(items)].join(' | ') || 'never';
+
+function type(value) {
+  if (!value || typeof value !== 'object') return 'unknown';
+  if (value.$ref) return name(value.$ref);
+  if ('const' in value) return JSON.stringify(value.const);
+  if (Array.isArray(value.enum)) return union(value.enum.map(item => JSON.stringify(item))) || 'never';
+  if (Array.isArray(value.oneOf)) return union(value.oneOf.map(type));
+  if (Array.isArray(value.anyOf)) return union(value.anyOf.map(type));
+  if (value.type === 'array') return `Array<${type(value.items)}>`;
+  if (value.type === 'object' || value.properties) {
+    return objectType(value.properties ?? {}, value.required ?? []);
+  }
+  if (value.type) return value.type === 'integer' ? 'number' : value.type;
+  return 'unknown';
+}
+
+function objectType(properties, required = []) {
+  const keys = Object.keys(properties);
+  if (!keys.length) return 'Record<string, unknown>';
+  return '{' + keys.map(key => `${JSON.stringify(key)}${required.includes(key) ? '' : '?'}: ${type(properties[key])}`).join('; ') + '}';
+}
+
+function emitDef(key, value) {
+  const bare = name(`#/$defs/${key}`);
+  if (value.enum) return `export type ${bare} = ${type(value)};\n`;
+  if (value.type === 'object' || value.properties) {
+    const required = value.required ?? [];
+    const lines = Object.entries(value.properties ?? {}).map(([k, v]) => `  ${JSON.stringify(k)}${required.includes(k) ? '' : '?'}: ${type(v)};`);
+    const extra = value.additionalProperties && typeof value.additionalProperties === 'object'
+      ? `  [key: string]: ${type(value.additionalProperties)};`
+      : null;
+    return `export interface ${bare} {\n${[...lines, extra].filter(Boolean).join('\n')}\n}\n`;
+  }
+  return `export type ${bare} = ${type(value)};\n`;
+}
+
+const token = value => typeof value === 'string' && value.length > 0 && value.length <= 64 && !/\s/.test(value);
+
+// Structural TypeScript for the capabilities JSON. Object arrays with the same
+// keys become one shape; heterogeneous object arrays fall back to a record.
+function shape(values, key = '') {
+  if (!values.length) return 'unknown';
+  if (values.every(value => value === null)) return 'null';
+  if (values.every(value => typeof value === 'boolean')) return 'boolean';
+  if (values.every(value => typeof value === 'number')) return 'number';
+  if (values.every(value => typeof value === 'string')) {
+    const distinct = [...new Set(values)];
+    if (key === 'kind' && distinct.every(value => operationKinds.has(value))) return 'NativeOperationKind';
+    if (distinct.length <= 32 && distinct.every(token)) {
+      return union(distinct.map(value => JSON.stringify(value)));
+    }
+    return 'string';
+  }
+  if (values.every(Array.isArray)) {
+    const items = values.flat();
+    return `Array<${items.length ? shape(items) : 'unknown'}>`;
+  }
+  if (values.every(value => value && typeof value === 'object' && !Array.isArray(value))) {
+    const signatures = new Set(values.map(value => Object.keys(value).sort().join('\u0000')));
+    if (signatures.size > 1) return 'Record<string, unknown>';
+    const keys = Object.keys(values[0]);
+    return '{' + keys.map(k => `${JSON.stringify(k)}: ${shape(values.map(value => value[k]), k)};`).join(' ') + '}';
+  }
+  return union(values.map(value => shape([value], key)));
+}
+
+const operations = [...operationKinds].map(kind => JSON.stringify(kind));
+const defsText = Object.entries(defs).map(([key, value]) => emitDef(key, value)).join('\n');
+const capabilitiesType = shape([capabilities]);
+const json = value => JSON.stringify(value, null, 2);
+const header = '// Generated by scripts/generate_native_types.mjs from the Rust native registry.\n'
+  + '// Do not edit by hand; run npm run native:types.\n\n';
+const typesText = `${header}${defsText}
+export type NativeOperationKind = ${union(operations)};
+
+export type NativeCapabilities = ${capabilitiesType};
+
+export const NATIVE_SCHEMA: Record<string, unknown> = ${json(schema)};
+
+export const NATIVE_CAPABILITIES: NativeCapabilities = ${json(capabilities)};
+
+export interface NativeSchemaDocument {
+  schema: Record<string, unknown>;
+  capabilities: NativeCapabilities;
+}
+`;
+
+const stale = [];
+for (const [target, text, hint] of [
+  [typesTarget, typesText, 'native-document.generated.ts is stale; run npm run native:types'],
+  [toolSchemaTarget, toolSchemaText, 'tool-schema-v1.json is stale; run npm run native:types'],
+]) {
+  const current = await readFile(target, 'utf8').catch(() => null);
+  if (current !== text) stale.push([target, text, hint]);
+}
+
+if (process.argv.includes('--check')) {
+  if (stale.length) {
+    for (const [, , hint] of stale) console.error(hint);
+    process.exit(1);
+  }
+  console.log('native TypeScript types and tool schema are current');
+} else {
+  for (const [target, text] of stale) await writeFile(target, text);
+  console.log(stale.length ? `wrote ${stale.map(([target]) => path.relative(root, target)).join(', ')}` : 'generated artifacts are current');
+}
