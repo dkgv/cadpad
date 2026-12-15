@@ -89,7 +89,6 @@ fn stub(stored: &StoredWorkspace) -> StoredWorkspace {
         native_entry: stored.native_entry.clone(),
         title: stored.title.clone(),
         project: stored.project.clone(),
-        python_origin: stored.python_origin.clone(),
         revisions: crate::snapshots::Snapshots::default(),
         drafts: crate::snapshots::Snapshots::default(),
         jobs: stored.jobs.clone(),

@@ -1,7 +1,7 @@
 (version 1)
 (deny default)
-; Only the selected Python/worker executable may be exec'd. Fork and networking
-; have no grants. The policy remains installed if model code replaces itself.
+; Only the selected worker executable may be exec'd. Fork and networking
+; have no grants. The policy remains installed if the worker replaces itself.
 (allow process-exec (literal (param "EXECUTABLE")))
 (allow sysctl-read)
 (allow file-read-metadata)

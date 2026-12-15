@@ -23,11 +23,7 @@ pub fn metadata_directory(directory: &Path) -> Result<PathBuf> {
         Ok(directory.to_path_buf())
     }
 }
-/// Project-relative source entries: `.cadpad` native models and `.py` files.
-pub fn python_entry_points(directory: &Path) -> Result<Vec<String>> {
-    model_entry_points(directory)
-}
-
+/// Project-relative source entries: `.cadpad` native models and legacy `.py` files.
 pub fn model_entry_points(directory: &Path) -> Result<Vec<String>> {
     let root = directory.canonicalize()?;
     let mut paths = Vec::new();
@@ -38,7 +34,7 @@ pub fn model_entry_points(directory: &Path) -> Result<Vec<String>> {
 /// A generated entry name that collides with no project source file:
 /// `cadpad_entry.py`, `cadpad_entry_1.py`, … or `cadpad_view_0.py`, ….
 pub(crate) fn unused_entry_name(root: &Path, prefix: &str) -> Result<String> {
-    let taken = python_entry_points(root)?;
+    let taken = model_entry_points(root)?;
     let entries = checked_path(root, ".cadpad")?.join(ENTRIES_DIRECTORY);
     let bare = prefix == "cadpad_entry";
     (0..SOURCE_FILE_LIMIT)
@@ -73,7 +69,7 @@ pub(crate) fn initialize_folder_with(
 ) -> Result<()> {
     let root = root.canonicalize()?;
     validate_path(entry)?;
-    let mut paths = python_entry_points(&root)?;
+    let mut paths = model_entry_points(&root)?;
     match generated {
         Some(source) if is_generated_entry(source) && !paths.contains(&entry.to_string()) => {
             paths.push(entry.into());
@@ -833,20 +829,6 @@ pub(super) fn write_inputs(
     Ok(())
 }
 
-/// Project-relative path of a managed asset file that is actually stored.
-/// Generated import copies are not written while the original model exists;
-/// callers should read that model via `original_model_for_import` first.
-pub(crate) fn stored_asset_relative(directory: &Path, name: &str) -> Result<String> {
-    let root = directory.canonicalize()?;
-    if metadata_directory(&root)? != root && is_generated_project_import(name) {
-        let relocated = format!(".cadpad/{name}");
-        if checked_path(&root, &relocated)?.is_file() {
-            return Ok(relocated);
-        }
-    }
-    Ok(format!("assets/{name}"))
-}
-
 pub(super) fn adopt_original_model_files(
     root: &Path,
     inputs: &mut Inputs,
@@ -1247,94 +1229,6 @@ pub(crate) fn read_history(
     Ok(revisions)
 }
 
-pub fn read_python_project(entry: &Path) -> Result<(Inputs, BTreeMap<String, Vec<u8>>)> {
-    read_python_project_excluding(entry, None)
-}
-pub(crate) fn read_python_project_excluding(
-    entry: &Path,
-    excluded: Option<&Path>,
-) -> Result<(Inputs, BTreeMap<String, Vec<u8>>)> {
-    let (root, name) = match entry.canonicalize() {
-        Ok(path) => {
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or_else(|| Error::domain("INVALID_REQUEST", "Entry name must be UTF-8"))?
-                .to_string();
-            (path.parent().unwrap().to_path_buf(), name)
-        }
-        // Deleted in Finder: keep reading the folder so the missing file is a change.
-        Err(error) if file_gone(&error) => {
-            let root = entry
-                .parent()
-                .ok_or_else(|| {
-                    Error::domain("INVALID_REQUEST", "Python origin has no parent directory")
-                })?
-                .canonicalize()?;
-            let name = entry
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or_else(|| Error::domain("INVALID_REQUEST", "Entry name must be UTF-8"))?
-                .to_string();
-            (root, name)
-        }
-        Err(error) => return Err(error.into()),
-    };
-    validate_path(&name)?;
-    let mut inputs = Inputs {
-        entry_point: name,
-        ..Inputs::default()
-    };
-    inputs.files.clear();
-    let mut paths = Vec::new();
-    scan_files(&root, &root, &mut paths, true, excluded)?;
-    for path in paths {
-        let Some(bytes) = read_if_present(&checked_path(&root, &path)?, SOURCE_LIMIT)? else {
-            continue;
-        };
-        inputs.files.insert(
-            path,
-            String::from_utf8(bytes)
-                .map_err(|_| Error::domain("INVALID_REQUEST", "Python source must be UTF-8"))?,
-        );
-    }
-    for (name, target) in [
-        ("parameters.json", &mut inputs.parameters),
-        ("annotations.json", &mut inputs.annotations),
-        ("mechanism.json", &mut inputs.mechanism),
-    ] {
-        let path = checked_path(&root, name)?;
-        if !path.exists() {
-            continue;
-        }
-        let Some(bytes) = read_if_present(&path, SOURCE_LIMIT)? else {
-            continue;
-        };
-        *target = serde_json::from_slice(&bytes)?;
-    }
-    let mut blobs = BTreeMap::new();
-    let assets = checked_path(&root, "assets")?;
-    if assets.exists() {
-        let mut paths = Vec::new();
-        scan_files(&assets, &assets, &mut paths, false, excluded)?;
-        let mut total = 0;
-        for path in paths {
-            let Some(bytes) = read_if_present(&checked_path(&assets, &path)?, ASSET_LIMIT)? else {
-                continue;
-            };
-            total += bytes.len();
-            if total > TOTAL_LIMIT {
-                return Err(Error::domain("INVALID_REQUEST", "Assets exceed 1 GiB"));
-            }
-            let digest = bytes_hash(&bytes);
-            inputs.assets.insert(path, digest.clone());
-            blobs.insert(digest, bytes);
-        }
-    }
-    let require_entry = entry_must_be_present(&root, &inputs.entry_point)?;
-    validate_project_inputs(&inputs, require_entry)?;
-    Ok((inputs, blobs))
-}
 
 
 #[cfg(test)]

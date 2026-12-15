@@ -1383,27 +1383,14 @@ pub fn rollback_generation() {
     set_generation_enabled(false);
 }
 
-/// M06 capability switch: legacy Python execution can be rolled back while
-/// native documents and project source remain readable.
-pub fn legacy_python_enabled() -> bool {
-    std::env::var_os("CADPAD_DISABLE_LEGACY_PYTHON").is_none()
-}
-
 pub fn capability_switches() -> Value {
-    capability_switches_with(legacy_python_enabled())
-}
-
-/// Capability switches with the runtime's Python worker availability folded
-/// into the legacy switch, so native-only runtimes never advertise Python tools.
-pub fn capability_switches_with(python_available: bool) -> Value {
     json!({
         "generation_enabled": generation_enabled(),
         "rollback_env": "CADPAD_DISABLE_GENERATION",
         "native_documents_readable": true,
         "source_readable": true,
         "last_valid_revision_preserved": true,
-        "desktop_agent_enabled": std::env::var_os("CADPAD_DISABLE_AGENT").is_none(),
-        "legacy_python_enabled": legacy_python_enabled() && python_available
+        "desktop_agent_enabled": std::env::var_os("CADPAD_DISABLE_AGENT").is_none()
     })
 }
 

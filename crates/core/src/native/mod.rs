@@ -23,8 +23,8 @@ pub fn worker_executable() -> Option<std::path::PathBuf> {
     cadpad_native_kernel::worker_path()
 }
 
-/// Select the native worker while keeping the same lifecycle, admission,
-/// sandbox and guardian as the Python worker it replaces for native projects.
+/// Select the native worker, keeping the base config's lifecycle, admission,
+/// sandbox and guardian settings.
 fn locate_worker(base: &WorkerConfig) -> Option<std::path::PathBuf> {
     if base.is_native_worker() && base.executable.is_file() {
         return Some(base.executable.clone());
@@ -34,8 +34,8 @@ fn locate_worker(base: &WorkerConfig) -> Option<std::path::PathBuf> {
     {
         return Some(path);
     }
-    // A packaged app keeps the OCCT worker next to the Python worker or in a
-    // sibling `native` directory. Both layouts carry their own `occt` folder.
+    // A packaged app keeps the OCCT worker next to the configured executable or
+    // in a sibling `native` directory. Both layouts carry their own `occt` folder.
     let directory = base.executable.parent()?;
     for candidate in [
         directory.join("cadpad-native-worker"),
@@ -54,11 +54,9 @@ pub fn worker_config(base: &WorkerConfig) -> Option<WorkerConfig> {
     Some(WorkerConfig {
         executable,
         args: vec![],
-        module_path: None,
         containment: base.containment,
         guardian_executable: base.guardian_executable.clone(),
         limits: base.limits,
-        python_sidecar: None,
     })
 }
 
@@ -66,7 +64,7 @@ pub fn build_params(inputs: &crate::Inputs) -> Result<Option<serde_json::Value>>
     project::build_params(inputs)
 }
 
-/// Add the compiled plan to a worker request. Python builds ignore these fields.
+/// Add the compiled plan to a worker request.
 pub fn augment_build_params(params: &mut serde_json::Value, inputs: &crate::Inputs) -> Result<()> {
     if let Some(native) = build_params(inputs)? {
         let object = params.as_object_mut().ok_or_else(|| {

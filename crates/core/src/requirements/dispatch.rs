@@ -1,10 +1,9 @@
 //! Live wiring for the requirements compiler: a workspace snapshot built from
-//! real model views, and raw dispatch of plan chunks to the Python worker.
+//! real model views, and raw dispatch of plan chunks to the native worker.
 //!
 //! Nothing here interprets measurements. [`execute_plan_chunks`] sends
-//! `evaluate_plan_chunk` requests (the evaluator's own JSON, see
-//! `python/cadpad_worker/requirements_eval.py`) to the worker that holds a
-//! built view and returns its replies untouched; the evaluation layer adapts
+//! `evaluate_plan_chunk` requests (the evaluator's own JSON) to the worker
+//! that holds a built view and returns its replies untouched; the evaluation layer adapts
 //! that to its executor trait.
 //!
 //! Resource accounting. The worker's CPU and memory limits are sampled over

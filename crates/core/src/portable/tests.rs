@@ -250,7 +250,7 @@ mod entry_scan_tests {
             listed,
             vec!["legacy.py".to_string(), "model.cadpad".to_string()]
         );
-        assert_eq!(listed, super::python_entry_points(root.path()).unwrap());
+        assert_eq!(listed, super::model_entry_points(root.path()).unwrap());
     }
 }
 

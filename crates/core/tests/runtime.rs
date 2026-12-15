@@ -5,10 +5,10 @@ use std::{
     path::Path,
 };
 fn layout(root: &Path) {
-    std::fs::create_dir_all(root.join("worker/_internal")).unwrap();
+    std::fs::create_dir_all(root.join("worker/native/occt")).unwrap();
     std::fs::create_dir_all(root.join("mcp")).unwrap();
     for entry in [
-        "worker/cadpad-worker",
+        "worker/native/cadpad-native-worker",
         "cadpad-worker-guard",
         "mcp/cadpad-mcp",
     ] {
@@ -27,10 +27,10 @@ fn packaged_paths_are_explicit_and_never_resolve_development_fallbacks() {
         root.path()
             .canonicalize()
             .unwrap()
-            .join("worker/cadpad-worker")
+            .join("worker/native/cadpad-native-worker")
     );
+    assert!(config.is_native_worker());
     assert_eq!(config.guardian_executable, runtime.guardian);
-    assert!(config.module_path.is_none());
     assert!(config.args.is_empty());
     std::fs::remove_file(root.path().join("cadpad-worker-guard")).unwrap();
     assert_eq!(
@@ -38,73 +38,15 @@ fn packaged_paths_are_explicit_and_never_resolve_development_fallbacks() {
         "APP_UNAVAILABLE"
     );
 }
-#[test]
-fn native_only_runtime_does_not_require_python_sidecar() {
-    let root = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(root.path().join("worker/native/occt")).unwrap();
-    std::fs::create_dir_all(root.path().join("mcp")).unwrap();
-    for entry in [
-        "worker/native/cadpad-native-worker",
-        "cadpad-worker-guard",
-        "mcp/cadpad-mcp",
-    ] {
-        std::fs::write(root.path().join(entry), b"fixture executable").unwrap();
-        std::fs::set_permissions(
-            root.path().join(entry),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
-    }
-    let runtime = PackagedRuntime::open(root.path()).unwrap();
-    let config = runtime.worker_config();
-    assert_eq!(
-        config.executable,
-        root.path()
-            .canonicalize()
-            .unwrap()
-            .join("worker/native/cadpad-native-worker")
-    );
-    assert!(config.is_native_worker());
-    assert!(config.module_path.is_none());
-    assert!(config.args.is_empty());
-    assert!(config.python_sidecar().is_none());
-}
 
 #[test]
-fn mixed_packaged_runtime_prefers_native_and_keeps_python_sidecar() {
+fn a_runtime_without_the_native_worker_is_refused() {
     let root = tempfile::tempdir().unwrap();
     layout(root.path());
-    std::fs::create_dir_all(root.path().join("worker/native/occt")).unwrap();
-    std::fs::write(
-        root.path().join("worker/native/cadpad-native-worker"),
-        b"fixture executable",
-    )
-    .unwrap();
-    std::fs::set_permissions(
-        root.path().join("worker/native/cadpad-native-worker"),
-        std::fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
-    let runtime = PackagedRuntime::open(root.path()).unwrap();
-    let config = runtime.worker_config();
-    assert!(config.is_native_worker());
+    std::fs::remove_file(root.path().join("worker/native/cadpad-native-worker")).unwrap();
     assert_eq!(
-        config.executable,
-        root.path()
-            .canonicalize()
-            .unwrap()
-            .join("worker/native/cadpad-native-worker")
-    );
-    assert_eq!(
-        config
-            .python_sidecar()
-            .map(|sidecar| sidecar.executable.clone()),
-        Some(
-            root.path()
-                .canonicalize()
-                .unwrap()
-                .join("worker/cadpad-worker")
-        )
+        PackagedRuntime::open(root.path()).unwrap_err().code(),
+        "APP_UNAVAILABLE"
     );
 }
 
@@ -123,9 +65,9 @@ fn incomplete_nonexecutable_or_external_runtime_entries_fail_before_execution() 
     assert!(PackagedRuntime::open(root.path()).is_err());
     std::fs::remove_file(root.path().join("mcp/cadpad-mcp")).unwrap();
     layout(root.path());
-    std::fs::remove_dir(root.path().join("worker/_internal")).unwrap();
+    std::fs::remove_dir(root.path().join("worker/native/occt")).unwrap();
     assert!(PackagedRuntime::open(root.path()).is_err());
     let external = tempfile::tempdir().unwrap();
-    symlink(external.path(), root.path().join("worker/_internal")).unwrap();
+    symlink(external.path(), root.path().join("worker/native/occt")).unwrap();
     assert!(PackagedRuntime::open(root.path()).is_err());
 }

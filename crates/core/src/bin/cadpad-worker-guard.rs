@@ -1,4 +1,4 @@
-//! Native lifetime owner for one CAD process. No Python, project state or RPC
+//! Native lifetime owner for one CAD process. No project state or RPC
 //! parsing runs here. stdout/stdin connect the app directly to the worker.
 #[cfg(unix)]
 #[path = "support/guardian_anchor.rs"]
@@ -126,7 +126,7 @@ fn run() -> std::io::Result<()> {
                 revents: 0,
             };
             // A closed peer is persistent kernel state, including SIGKILL/app
-            // crash. No polling of a reusable PID or Python thread is involved.
+            // crash. No polling of a reusable PID or worker thread is involved.
             // SAFETY: poll receives one live pollfd for the inherited socket.
             let ready = unsafe { libc::poll(&mut event, 1, 100) };
             if ready < 0 {
@@ -154,7 +154,7 @@ fn run() -> std::io::Result<()> {
     };
     child.wait()?;
     // Kill/reap before reporting: even a slow/closed report reader must not
-    // delay stopping native execution. Python cannot forge this private socket.
+    // delay stopping native execution. The worker cannot forge this private socket.
     if let Some(report) = pending_report
         && let Ok(bytes) = serde_json::to_vec(&report)
     {

@@ -198,18 +198,10 @@ mod tests {
     async fn hidden_workers_retire_after_the_last_busy_lease_without_deleting_projects() {
         use super::*;
         let temp = tempfile::tempdir().unwrap();
-        let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .canonicalize()
-            .unwrap();
+        // A controlled shell proves process reaping without running a CAD build.
         let mut config =
-            crate::worker::WorkerConfig::development(&repo).uncontained_for_trusted_tests();
-        // A controlled interpreter proves process reaping without running a CAD build.
-        config.args = vec![
-            "-c".into(),
-            "import time;data=bytearray(32*1024*1024);time.sleep(30)".into(),
-        ];
-        config.module_path = None;
+            crate::worker::WorkerConfig::bundled("/bin/sh".into()).uncontained_for_trusted_tests();
+        config.args = vec!["-c".into(), "sleep 30".into()];
         let core = crate::Core::open(temp.path().join("app"), config.clone())
             .await
             .unwrap();
@@ -218,10 +210,7 @@ mod tests {
         let mut pids = Vec::new();
         for id in [&visible, &hidden] {
             let marker = temp.path().join(format!("{id}.pid"));
-            let code = format!(
-                "import os,time;from pathlib import Path;data=bytearray(32*1024*1024);Path({}).write_text(str(os.getpid()));time.sleep(30)",
-                serde_json::to_string(&marker).unwrap()
-            );
+            let code = format!("echo $$ > '{}'; exec sleep 30", marker.display());
             config.args = vec!["-c".into(), code];
             let worker = crate::Worker::spawn(&config, temp.path().join(id))
                 .await

@@ -1,6 +1,6 @@
 //! End-to-end native plate: create, build through OCCT, inspect, edit, save,
 //! reopen, export and compare analytic properties. Skips only when this
-//! machine has no OCCT worker; Python is never used.
+//! machine has no OCCT worker.
 use crate::native_document;
 use cadpad_core::worker::WorkerConfig;
 use cadpad_core::{Core, JobState};
@@ -8,20 +8,8 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 async fn core(temp: &std::path::Path) -> Core {
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let config = WorkerConfig::native()
-        .unwrap_or_else(|| WorkerConfig::development(&repo))
-        .uncontained_for_trusted_tests();
-    Core::open(temp.join("app"), config).await.unwrap()
-}
-
-/// Native default plus a Python sidecar for mixed-folder catalog tests.
-async fn core_with_python(temp: &std::path::Path) -> Core {
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let python = WorkerConfig::development(&repo).uncontained_for_trusted_tests();
-    let config = WorkerConfig::native()
-        .unwrap_or_else(|| WorkerConfig::development(&repo))
-        .with_python_sidecar(python)
+        .unwrap_or_else(|| WorkerConfig::bundled("cadpad-native-worker".into()))
         .uncontained_for_trusted_tests();
     Core::open(temp.join("app"), config).await.unwrap()
 }
@@ -2728,7 +2716,7 @@ async fn native_display_repair_restores_buffers_without_advancing_history() {
 }
 
 #[tokio::test]
-async fn native_and_python_entries_share_a_mixed_project_catalog() {
+async fn native_entries_and_legacy_python_files_share_a_mixed_project_catalog() {
     if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
         eprintln!("skipping: no OCCT worker on this machine");
         return;
@@ -2745,7 +2733,7 @@ async fn native_and_python_entries_share_a_mixed_project_catalog() {
     )
     .unwrap();
     cadpad_core::portable::initialize_folder(&directory, "plate.cadpad").unwrap();
-    let core = core_with_python(temp.path()).await;
+    let core = core(temp.path()).await;
     let opened = core.open_project(directory.clone(), "test").await.unwrap();
     let first = build(
         &core,
@@ -2772,20 +2760,21 @@ async fn native_and_python_entries_share_a_mixed_project_catalog() {
     );
     assert!(files.iter().any(|file| {
         file["path"] == "legacy.py"
+            && file["legacy"] == true
             && file["builders"]
                 .as_array()
-                .is_some_and(|items| !items.is_empty())
+                .is_some_and(|items| items.is_empty())
     }));
     let native = core
         .analyze_project_entry(directory.clone(), "plate.cadpad".into())
         .await
         .unwrap();
     assert_eq!(native["recommended"], "$native");
-    let python = core
+    let legacy = core
         .analyze_project_entry(directory, "legacy.py".into())
         .await
-        .unwrap();
-    assert!(python["recommended"].is_string());
+        .unwrap_err();
+    assert_eq!(legacy.code(), "LEGACY_PYTHON_MODEL");
 }
 
 #[tokio::test]
@@ -3347,18 +3336,13 @@ async fn native_only_core_creates_cadpad_workspaces() {
 }
 
 #[tokio::test]
-async fn native_modeling_does_not_require_python_worker() {
+async fn native_modeling_runs_on_the_bare_native_worker() {
     let Some(config) = WorkerConfig::native() else {
         eprintln!("skipping: no OCCT worker on this machine");
         return;
     };
     assert!(config.is_native_worker());
-    assert!(config.module_path.is_none());
     assert!(config.args.is_empty());
-    assert!(config.python_sidecar().is_none());
-    let python = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.venv/bin/python");
-    assert_ne!(config.executable, python);
-    assert!(!config.executable.display().to_string().contains("python"));
     let temp = tempfile::tempdir().unwrap();
     let core = Core::open(
         temp.path().join("app"),
@@ -3998,17 +3982,15 @@ async fn native_multi_workspace_stress_and_cancellation_races() {
 }
 
 #[tokio::test]
-async fn native_only_offline_journey_without_python_on_path() {
+async fn native_only_offline_journey_on_the_bare_worker() {
     if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
         eprintln!("skipping: no OCCT worker on this machine");
         return;
     }
     let temp = tempfile::tempdir().unwrap();
-    // Native-only config: zero Python sidecar.
     let config = WorkerConfig::native()
         .expect("native OCCT worker must exist")
         .uncontained_for_trusted_tests();
-    assert!(config.python_sidecar().is_none());
     let core = Core::open(temp.path().join("app"), config).await.unwrap();
     let doc = cadpad_core::native::Document::from_value(json!({
         "schema":"cadpad.native/1","version":1,"name":"OfflinePlate","units":"mm",

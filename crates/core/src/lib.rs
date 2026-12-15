@@ -171,8 +171,6 @@ pub struct Draft {
     #[serde(default)]
     pub external_fingerprint: Option<String>,
     #[serde(default)]
-    pub python_origin: Option<origins::Origin>,
-    #[serde(default)]
     pub restore_revision: Option<String>,
     #[serde(default)]
     pub fresh_build: bool,
@@ -236,8 +234,6 @@ struct StoredWorkspace {
     #[serde(default)]
     project: Option<portable::Binding>,
     #[serde(default)]
-    python_origin: Option<origins::Origin>,
-    #[serde(default)]
     title: Option<String>,
     #[serde(default)]
     recordings: BTreeMap<String, playback::Metadata>,
@@ -258,7 +254,6 @@ impl StoredWorkspace {
         self.project
             .as_ref()
             .map(|binding| binding.directory.as_path())
-            .or_else(|| self.python_origin.as_ref()?.entry.parent())
     }
 
     fn current_revision(&self) -> &Revision {
@@ -320,7 +315,6 @@ pub struct Core {
     display_publication: Arc<tokio::sync::RwLock<()>>,
     cache_collection: Arc<Mutex<()>>,
     thumbnail_cache: Arc<Mutex<project_entry::ThumbnailCache>>,
-    preview_standby: Arc<std::sync::Mutex<Option<project_entry::PreviewClaim>>>,
     thumbnail_scans: Arc<Mutex<project_entry::ThumbnailScans>>,
     display_use: Arc<cache::DisplayUse>,
     construction_slots: Arc<tokio::sync::Semaphore>,
@@ -339,10 +333,6 @@ pub struct Core {
     requirement_draft_refreshes: Arc<requirements::tool::DraftRefreshes>,
     /// Built model views per project for requirement runs, reused while current.
     requirement_views: Arc<requirements::run::ModelViewCache>,
-    /// `index_sources` replies by the hash of the sources they index. The
-    /// index is a pure function of the source text (AST only), so a repeated
-    /// catalog read does not start a worker.
-    source_indexes: Arc<project_entry::SourceIndexCache>,
     /// Images attached to chat messages, for CLI agents (`view_attachments`).
     attachments: Arc<attachments::AttachmentStore>,
     requirement_contexts: Arc<requirements::draft::DraftContexts>,
@@ -354,6 +344,13 @@ fn id() -> String {
 }
 fn hash(source: &str) -> String {
     format!("{:x}", Sha256::digest(source.as_bytes()))
+}
+/// Legacy Python models can be read and migrated, but never built.
+pub(crate) fn legacy_python_error() -> Error {
+    Error::domain(
+        "LEGACY_PYTHON_MODEL",
+        "This is a legacy Python model. Cadpad no longer runs Python; migrate the project to native .cadpad models with the migration assistant.",
+    )
 }
 fn validate_path(path: &str) -> Result<()> {
     portable::relative(path)?;
@@ -480,7 +477,6 @@ impl Core {
             native_admission_gate: Arc::new(Mutex::new(())),
             recovery_failures: Arc::default(),
             requirement_views: Arc::default(),
-            source_indexes: Arc::default(),
             attachments: Arc::default(),
             requirement_contexts: Arc::default(),
             builder_reconcile: Arc::default(),
@@ -498,7 +494,6 @@ impl Core {
             display_publication: Arc::new(tokio::sync::RwLock::new(())),
             cache_collection: Arc::new(Mutex::new(())),
             thumbnail_cache: Default::default(),
-            preview_standby: Default::default(),
             thumbnail_scans: Default::default(),
             display_use: Arc::new(cache::DisplayUse::default()),
             construction_slots: Arc::new(tokio::sync::Semaphore::new(
@@ -544,11 +539,7 @@ impl Core {
         let title = format!("Untitled {}", workspaces.len() + 1);
         let workspace_id = id();
         let revision_id = id();
-        let inputs = if self.config.is_native_worker() {
-            crate::native::project::starter_inputs(&title)?
-        } else {
-            Inputs::default()
-        };
+        let inputs = crate::native::project::starter_inputs(&title)?;
         let revision = Revision {
             id: revision_id.clone(),
             parent: None,
@@ -574,7 +565,6 @@ impl Core {
             drafts: Snapshots::default(),
             jobs: BTreeMap::new(),
             project: None,
-            python_origin: None,
             title: Some(title),
         };
         self.persist(&stored).await?;
@@ -602,24 +592,6 @@ impl Core {
     /// Admission checks must not hash display buffers or evaluate live motion.
     pub async fn has_workspace(&self, workspace_id: &str) -> bool {
         self.workspaces.lock().await.contains_key(workspace_id)
-    }
-    /// Whether legacy Python source tools and builds can run in this runtime.
-    /// A native-only configuration without a configured, existing Python
-    /// worker keeps Python out of the product even if the rollback switch is on.
-    pub fn legacy_python_available(&self) -> bool {
-        if !crate::tools::legacy_python_enabled() {
-            return false;
-        }
-        if !self.config.is_native_worker() {
-            return true;
-        }
-        self.config.python_worker().is_some_and(|config| {
-            config.executable.is_file()
-                || config
-                    .module_path
-                    .as_ref()
-                    .is_some_and(|path| path.is_dir())
-        })
     }
     pub async fn get_project(&self, workspace_id: &str) -> Result<Value> {
         let _memory = self.pin_workspace(workspace_id).await?;
@@ -678,7 +650,7 @@ impl Core {
                 });
             let mut project = json!({"workspace_id":workspace_id,"revision":revision.id,"display_generation":ws.display_epoch.as_str(),"display_error":display_error,"files":revision.inputs.files.keys().collect::<Vec<_>>(),
             "parameters":revision.inputs.parameters,"entry_point":revision.inputs.entry_point,"model_entry":model_entry,"activity":activity,"total_jobs":ws.stored.jobs.len(),"protocol_version":1,
-            "assets":revision.inputs.assets,"dependencies":revision.inputs.dependencies,"annotations":revision.inputs.annotations,"mechanism":revision.inputs.mechanism,"motion":motion,"external_tracking":ws.stored.project.is_some()||ws.stored.python_origin.is_some(),"recordings":ws.stored.recordings.values().collect::<Vec<_>>(),
+            "assets":revision.inputs.assets,"dependencies":revision.inputs.dependencies,"annotations":revision.inputs.annotations,"mechanism":revision.inputs.mechanism,"motion":motion,"external_tracking":ws.stored.project.is_some(),"recordings":ws.stored.recordings.values().collect::<Vec<_>>(),
             "name":ws.stored.project.as_ref().and_then(|binding|binding.directory.file_name()).map(|name|name.to_string_lossy().to_string()).or_else(||ws.stored.title.clone()),
             "project_directory":ws.stored.project_directory().map(|directory|directory.to_string_lossy()),
             "saved_revision":ws.stored.project.as_ref().map(|binding|&binding.saved_revision),
@@ -798,7 +770,6 @@ impl Core {
                 inputs,
                 actor: actor.into(),
                 external_fingerprint: None,
-                python_origin: None,
                 restore_revision: None,
                 fresh_build: false,
             }
@@ -853,7 +824,6 @@ impl Core {
                 inputs,
                 actor: actor.into(),
                 external_fingerprint: None,
-                python_origin: None,
                 restore_revision: None,
                 fresh_build: true,
             };
@@ -1027,13 +997,12 @@ impl Core {
         portable::validate_inputs(inputs)?;
         self.validate_asset_budget(inputs).await?;
         let root = self.root.join("runs").join(workspace_id).join(build_id);
-        let mut run = {
+        let run = {
             // Do not expose a newly created lease file to collection before
             // its first shared lock is held. The returned Run then pins it.
             let _publication = self.display_publication.read().await;
             cache::Run::new(root)?
         };
-        run.native = crate::native::is_native(inputs);
         self.write_run_sources(&run.source, inputs).await?;
         Ok(run)
     }
@@ -1164,11 +1133,8 @@ impl Core {
                 let motion = motion::State::new(&draft.inputs, &model)?;
                 return Ok((None, json!({"data":model}), motion, Vec::new()));
             }
-            if !crate::native::is_native(&draft.inputs) && !self.legacy_python_available() {
-                return Err(Error::domain(
-                    "PYTHON_WORKER_UNAVAILABLE",
-                    "This runtime has no Python worker. Legacy Python models can be read, migrated or exported, but rebuilding them requires the Python worker.",
-                ));
+            if !crate::native::is_native(&draft.inputs) {
+                return Err(legacy_python_error());
             }
             if !draft.fresh_build
                 && let Some(reused) = self
@@ -1220,24 +1186,21 @@ impl Core {
                 .join(workspace_id)
                 .join(&revision_id);
             let native_cache = cache.clone();
-            let is_native = crate::native::is_native(&draft.inputs);
             let mut worker = self
                 .spawn_managed_worker(cache, run, admission, cancel.clone())
                 .await?;
             let mut build_params = json!({"source_root":source_root,"entry_point":draft.inputs.entry_point,"parameters":draft.inputs.parameters,"annotations":draft.inputs.annotations,"collision":draft.inputs.mechanism.get("collision"),"expected_dependencies":draft.inputs.dependencies,"allow_empty":draft.inputs.files.get(&draft.inputs.entry_point).is_some_and(|source| portable::is_starter_source(source)) && draft.inputs.parameters==json!({}),"input_digest":portable::fingerprint(&draft.inputs)?});
-            if is_native {
-                // Immutable BReps survive worker eviction and unrelated edits,
-                // keyed by the compiled part key. Only exact verified entries
-                // are reused; see the worker's read_solid_cache.
-                let solid_cache = self.root.join("shape-cache").join(workspace_id);
-                if let Err(error) = std::fs::create_dir_all(&solid_cache) {
-                    return Err(Error::domain(
-                        "IO_ERROR",
-                        format!("Could not prepare the native shape cache: {error}"),
-                    ));
-                }
-                build_params["solid_cache"] = json!(solid_cache.to_string_lossy());
+            // Immutable BReps survive worker eviction and unrelated edits,
+            // keyed by the compiled part key. Only exact verified entries
+            // are reused; see the worker's read_solid_cache.
+            let solid_cache = self.root.join("shape-cache").join(workspace_id);
+            if let Err(error) = std::fs::create_dir_all(&solid_cache) {
+                return Err(Error::domain(
+                    "IO_ERROR",
+                    format!("Could not prepare the native shape cache: {error}"),
+                ));
             }
+            build_params["solid_cache"] = json!(solid_cache.to_string_lossy());
             crate::native::augment_build_params(&mut build_params, &draft.inputs)?;
             let result = self
                 .build_display_candidate(
@@ -1251,99 +1214,91 @@ impl Core {
                 .await;
             match result {
                 Ok(mut result) => {
-                    let exact_check = if is_native {
-                        crate::native::publication::validate_exact(&result["data"])
-                    } else {
-                        Ok(())
-                    };
-                    if let Err(error) = exact_check
+                    if let Err(error) = crate::native::publication::validate_exact(&result["data"])
                         .and_then(|()| recovery::validate_publication(&result["data"]))
                         .and_then(|()| project_result::validate_publication(&result["data"]))
                     {
                         let _ = worker.stop().await;
                         return Err(error);
                     }
-                    if is_native {
-                        if let Err(mesh_err) = crate::native::publication::validate_display(
-                            &native_cache,
-                            &result["data"],
-                        ) {
-                            if mesh_err.code() != crate::native::publication::MESH_VALIDATION_FAILED
+                    if let Err(mesh_err) = crate::native::publication::validate_display(
+                        &native_cache,
+                        &result["data"],
+                    ) {
+                        if mesh_err.code() != crate::native::publication::MESH_VALIDATION_FAILED {
+                            let _ = worker.stop().await;
+                            return Err(mesh_err);
+                        }
+                        let mut display_ok = false;
+                        for deflection in [0.01_f64, 0.002] {
+                            let Ok(retried) = worker
+                                .request(
+                                    &revision_id,
+                                    "remesh",
+                                    json!({"deflection": deflection}),
+                                    cancel.clone(),
+                                )
+                                .await
+                            else {
+                                continue;
+                            };
+                            if recovery::contract(&result["data"])
+                                != recovery::contract(&retried["data"])
                             {
                                 let _ = worker.stop().await;
-                                return Err(mesh_err);
+                                return Err(Error::domain(
+                                    "RECOVERY_GEOMETRY_CHANGED",
+                                    "Geometry/publication changed during high-precision remesh",
+                                ));
                             }
-                            let mut display_ok = false;
-                            for deflection in [0.01_f64, 0.002] {
-                                let Ok(retried) = worker
-                                    .request(
-                                        &revision_id,
-                                        "remesh",
-                                        json!({"deflection": deflection}),
-                                        cancel.clone(),
-                                    )
-                                    .await
-                                else {
-                                    continue;
-                                };
-                                if recovery::contract(&result["data"])
-                                    != recovery::contract(&retried["data"])
-                                {
-                                    let _ = worker.stop().await;
-                                    return Err(Error::domain(
-                                        "RECOVERY_GEOMETRY_CHANGED",
-                                        "Geometry/publication changed during high-precision remesh",
-                                    ));
-                                }
-                                result["data"] = retried["data"].clone();
-                                let combined_logs = format!(
-                                    "{}{}",
-                                    result["logs"].as_str().unwrap_or(""),
-                                    retried["logs"].as_str().unwrap_or("")
-                                );
-                                result["logs_truncated"] = json!(
-                                    result["logs_truncated"] == true
-                                        || retried["logs_truncated"] == true
-                                        || combined_logs.chars().count() > 32768
-                                );
-                                result["logs"] =
-                                    json!(combined_logs.chars().take(32768).collect::<String>());
-                                if crate::native::publication::validate_display(
-                                    &native_cache,
-                                    &result["data"],
-                                )
-                                .is_ok()
-                                {
-                                    display_ok = true;
-                                    break;
-                                }
+                            result["data"] = retried["data"].clone();
+                            let combined_logs = format!(
+                                "{}{}",
+                                result["logs"].as_str().unwrap_or(""),
+                                retried["logs"].as_str().unwrap_or("")
+                            );
+                            result["logs_truncated"] = json!(
+                                result["logs_truncated"] == true
+                                    || retried["logs_truncated"] == true
+                                    || combined_logs.chars().count() > 32768
+                            );
+                            result["logs"] =
+                                json!(combined_logs.chars().take(32768).collect::<String>());
+                            if crate::native::publication::validate_display(
+                                &native_cache,
+                                &result["data"],
+                            )
+                            .is_ok()
+                            {
+                                display_ok = true;
+                                break;
                             }
-                            if !display_ok {
-                                let mut warnings = Vec::new();
-                                if let Some(parts) = result["data"]["parts"].as_array_mut() {
-                                    for part in parts {
-                                        if let Err(err) =
-                                            crate::native::publication::validate_part_display(
-                                                &native_cache,
-                                                part,
-                                            )
-                                        {
-                                            let msg = err.to_string();
-                                            warnings.push(json!({
-                                                "instance_id": part["instance_id"],
-                                                "code": err.code(),
-                                                "message": msg,
-                                            }));
-                                            if let Some(obj) = part.as_object_mut() {
-                                                obj.insert("mesh".to_owned(), Value::Null);
-                                                obj.insert("mesh_warning".to_owned(), json!(msg));
-                                            }
+                        }
+                        if !display_ok {
+                            let mut warnings = Vec::new();
+                            if let Some(parts) = result["data"]["parts"].as_array_mut() {
+                                for part in parts {
+                                    if let Err(err) =
+                                        crate::native::publication::validate_part_display(
+                                            &native_cache,
+                                            part,
+                                        )
+                                    {
+                                        let msg = err.to_string();
+                                        warnings.push(json!({
+                                            "instance_id": part["instance_id"],
+                                            "code": err.code(),
+                                            "message": msg,
+                                        }));
+                                        if let Some(obj) = part.as_object_mut() {
+                                            obj.insert("mesh".to_owned(), Value::Null);
+                                            obj.insert("mesh_warning".to_owned(), json!(msg));
                                         }
                                     }
                                 }
-                                if !warnings.is_empty() {
-                                    result["mesh_warnings"] = json!(warnings);
-                                }
+                            }
+                            if !warnings.is_empty() {
+                                result["mesh_warnings"] = json!(warnings);
                             }
                         }
                     }
@@ -1509,12 +1464,6 @@ impl Core {
                     {
                         binding.saved_revision = revision_id.clone();
                     }
-                }
-                if let Some(mut origin) = draft.python_origin {
-                    origin.applied = true;
-                    next.python_origin = Some(origin);
-                } else if let Some(origin) = &mut next.python_origin {
-                    origin.applied = true;
                 }
                 next.current = revision_id.clone();
                 candidate = worker;
@@ -1887,7 +1836,6 @@ impl Core {
                 inputs,
                 actor: actor.into(),
                 external_fingerprint: None,
-                python_origin: None,
                 restore_revision: None,
                 fresh_build: false,
             };
@@ -1986,7 +1934,6 @@ impl Core {
                 inputs,
                 actor: actor.into(),
                 external_fingerprint: None,
-                python_origin: None,
                 restore_revision: Some(restore_revision),
                 fresh_build: false,
             };
@@ -2056,7 +2003,6 @@ impl Core {
                 inputs,
                 actor: actor.into(),
                 external_fingerprint: None,
-                python_origin: None,
                 restore_revision: Some(target.into()),
                 fresh_build: false,
             };

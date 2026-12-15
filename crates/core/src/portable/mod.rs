@@ -26,13 +26,12 @@ pub(crate) use io::{
 };
 pub(crate) use mesh_history::{
     MeshEditRecord, MeshEditStep, TOTAL_LIMIT, edited_mesh_path,
-    is_generated_project_import, mesh_edit_key, original_model_for_import, project_import_key,
+    is_generated_project_import, mesh_edit_key, project_import_key,
     read_edited_project_mesh, restore_mesh_source, retain_mesh_source,
 };
 pub(crate) use project::{
-    atomic_write, atomic_write_display_buffer, initialize_folder_with, read_history,
-    read_project_metadata, read_python_project_excluding, save_project, store_verified_blob,
-    stored_asset_relative, unused_entry_name,
+    atomic_write, atomic_write_display_buffer, read_history, read_project_metadata,
+    save_project, store_verified_blob,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

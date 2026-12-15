@@ -383,14 +383,6 @@ fn capability_rollback_disables_generation_while_ordinary_edits_and_reads_stay_a
         capability_switches()["last_valid_revision_preserved"],
         json!(true)
     );
-    assert_eq!(
-        capability_switches_with(false)["legacy_python_enabled"],
-        json!(false)
-    );
-    assert_eq!(
-        capability_switches_with(true)["legacy_python_enabled"],
-        json!(legacy_python_enabled())
-    );
     rollback_generation();
     assert!(!generation_enabled());
     set_generation_enabled(previous);

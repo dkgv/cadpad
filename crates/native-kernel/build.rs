@@ -1,6 +1,6 @@
 //! Build the OCCT worker when a kernel is available. The source tree is always
 //! checked; machines without OCCT still build the Rust workspace and skip
-//! native geometry tests instead of silently substituting Python.
+//! native geometry tests.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -62,12 +62,6 @@ fn locate(repo: &Path) -> Option<(PathBuf, PathBuf)> {
         .filter(|path| path.join(format!("libTKernel.{VERSION}.dylib")).is_file())
         .or_else(|| {
             let path = repo.join("target/occt/install/lib");
-            path.join(format!("libTKernel.{VERSION}.dylib"))
-                .is_file()
-                .then_some(path)
-        })
-        .or_else(|| {
-            let path = repo.join(".venv/lib/python3.12/site-packages/OCP/.dylibs");
             path.join(format!("libTKernel.{VERSION}.dylib"))
                 .is_file()
                 .then_some(path)

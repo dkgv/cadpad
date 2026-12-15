@@ -1,5 +1,5 @@
 //! Desktop-authorized entry adapters. Analysis parses source without running it.
-use crate::{Core, Error, Result, portable, worker::Worker};
+use crate::{Core, Error, Result, portable};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -14,14 +14,6 @@ pub(crate) type ThumbnailCache = std::collections::VecDeque<(String, ThumbnailCe
 type ScanCell = tokio::sync::OnceCell<portable::Loaded>;
 pub(crate) type ThumbnailScans = std::collections::HashMap<PathBuf, std::sync::Weak<ScanCell>>;
 
-pub(crate) struct PreviewRuntime {
-    worker: Worker,
-    source: PathBuf,
-    _scratch: tempfile::TempDir,
-}
-pub(crate) type PreviewClaim =
-    tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<PreviewRuntime>>;
-
 fn model_file_asset(entry: &str) -> String {
     if let Some(asset) = entry.strip_prefix("assets/") {
         return asset.into();
@@ -32,18 +24,15 @@ fn model_file_asset(entry: &str) -> String {
 }
 
 fn model_file_adapter(entry: &str, asset: &str, format: &str) -> Result<String> {
+    if format != "stl" {
+        return Err(Error::domain(
+            "UNSUPPORTED_FORMAT",
+            "Only STL files open directly; import STEP files into a native model instead",
+        ));
+    }
     let path = serde_json::to_string(entry)?;
     let name = serde_json::to_string(asset)?;
-    let kind = if format == "stl" {
-        ", kind=\"surface\""
-    } else {
-        ""
-    };
-    let show = if format == "step" {
-        format!("show(import_step_named({name}, name=\"model\"), name=\"model\")")
-    } else {
-        format!("show(import_stl({name}), name=\"model\"{kind})")
-    };
+    let show = format!("show(import_stl({name}), name=\"model\", kind=\"surface\")");
     Ok(format!(
         "# Generated Cadpad entry point.\n{MODEL_FILE_COMMENT}{path}\n{show}\n"
     ))
@@ -89,11 +78,11 @@ pub(crate) async fn read_project_model_file(directory: PathBuf, entry: &str) -> 
     read_project_model_bytes(directory, entry, false).await
 }
 
-fn fallback_python_catalog_entries(
-    python: &std::collections::BTreeMap<String, String>,
-    error: &Error,
-) -> Vec<Value> {
-    python
+/// Catalog entries for legacy Python sources: listed and flagged for
+/// migration, never analyzed or built.
+fn legacy_catalog_entries(legacy: &std::collections::BTreeMap<String, String>) -> Vec<Value> {
+    let diagnostic = crate::legacy_python_error().to_string();
+    legacy
         .keys()
         .map(|path| {
             json!({
@@ -101,11 +90,31 @@ fn fallback_python_catalog_entries(
                 "description": "",
                 "builders": [],
                 "recommended": null,
-                "diagnostic": error.to_string(),
+                "diagnostic": diagnostic,
                 "legacy": true,
             })
         })
         .collect()
+}
+/// Native entries are indexed in Rust. Legacy sources are only listed and
+/// flagged for migration.
+fn catalog_files(sources: &std::collections::BTreeMap<String, String>) -> Vec<Value> {
+    let (native, legacy): (
+        std::collections::BTreeMap<_, _>,
+        std::collections::BTreeMap<_, _>,
+    ) = sources
+        .iter()
+        .map(|(path, source)| (path.clone(), source.clone()))
+        .partition(|(path, _)| crate::native::project::is_native_path(path));
+    let mut files = legacy_catalog_entries(&legacy);
+    files.extend(native_catalog_files(&native));
+    files.sort_by(|a, b| {
+        a["path"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["path"].as_str().unwrap_or(""))
+    });
+    files
 }
 fn native_catalog_label(id: &str) -> String {
     let stem = id.rsplit([':', '/']).next().unwrap_or(id);
@@ -600,15 +609,6 @@ impl Core {
             })
     }
     pub async fn analyze_project_entry(&self, directory: PathBuf, entry: String) -> Result<Value> {
-        self.analyze_project_entry_builder(directory, entry, None)
-            .await
-    }
-    pub async fn analyze_project_entry_builder(
-        &self,
-        directory: PathBuf,
-        entry: String,
-        builder: Option<String>,
-    ) -> Result<Value> {
         if crate::native::project::is_native_path(&entry) {
             let relative = entry.clone();
             let root = directory.clone();
@@ -656,28 +656,7 @@ impl Core {
                 }
             }));
         }
-        let text = tokio::task::spawn_blocking(move || -> Result<_> {
-            crate::validate_path(&entry)?;
-            let root = directory.canonicalize()?;
-            let bytes = portable::read_bounded(
-                &portable::checked_path(&root, &entry)?,
-                portable::SOURCE_LIMIT,
-            )?;
-            let digest = portable::bytes_hash(&bytes);
-            let source = String::from_utf8(bytes)
-                .map_err(|_| Error::domain("INVALID_REQUEST", "Python source must be UTF-8"))?;
-            Ok((entry, source, digest))
-        })
-        .await
-        .map_err(|_| Error::domain("IO_ERROR", "Could not read Python source"))??;
-        let mut plan = self
-            .entry_analysis_request(
-                "analyze_entry",
-                json!({"entry":text.0,"source":text.1,"builder":builder}),
-            )
-            .await?;
-        plan["source_hash"] = json!(text.2);
-        Ok(plan)
+        Err(crate::legacy_python_error())
     }
     pub async fn index_project_sources(&self, workspace: &str, revision: &str) -> Result<Value> {
         self.index_project_sources_with_overrides(
@@ -721,7 +700,7 @@ impl Core {
             .filter(|(path, _)| crate::native::project::is_native_path(path))
             .map(|(path, source)| (path.clone(), source.clone()))
             .collect::<Vec<_>>();
-        let python = sources
+        let legacy = sources
             .iter()
             .filter(|(path, _)| !crate::native::project::is_native_path(path))
             .map(|(path, source)| (path.clone(), source.clone()))
@@ -782,20 +761,7 @@ impl Core {
                 }
             }
         }
-        if !python.is_empty() {
-            match self.index_sources(&python).await {
-                Ok(mut indexed) => {
-                    if let Some(entries) = indexed["files"].as_array_mut() {
-                        files.append(entries);
-                    }
-                }
-                Err(error) => {
-                    // Never let Python analysis errors or a missing Python sidecar
-                    // block native (.cadpad) and exchange (.step/.stl) discovery.
-                    files.extend(fallback_python_catalog_entries(&python, &error));
-                }
-            }
-        }
+        files.extend(legacy_catalog_entries(&legacy));
         files.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
         Ok(json!({"files": files}))
     }
@@ -989,45 +955,6 @@ impl Core {
         cell
     }
 
-    async fn preview_runtime(&self, slot: crate::native_admission::Slot) -> Result<PreviewRuntime> {
-        let scratch = tempfile::tempdir_in(&self.root)?;
-        let run = crate::cache::Run::new(scratch.path().join("run"))?;
-        let source = run.source.clone();
-        let mut config = self.config.clone();
-        config.args.push("--preload-thumbnail".into());
-        let worker =
-            Worker::spawn_admitted(&config, scratch.path().join("cache"), Some(run), slot).await?;
-        Ok(PreviewRuntime {
-            worker,
-            source,
-            _scratch: scratch,
-        })
-    }
-
-    /// Hold a clean interpreter for one request. Dropping the editor subscription
-    /// releases the runtime even if no thumbnail was requested.
-    pub async fn prepare_thumbnail_runtime(&self) {
-        let (offer, claim) = tokio::sync::oneshot::channel();
-        {
-            let mut standby = self.preview_standby.lock().unwrap();
-            if standby.as_ref().is_some_and(|s| !s.is_closed()) {
-                return;
-            }
-            *standby = Some(offer);
-        }
-        let Some((slot, permit)) = self.spare_preview_slot().await else {
-            return;
-        };
-        let Ok(runtime) = self.preview_runtime(slot).await else {
-            return;
-        };
-        drop(permit);
-        if let Ok(Ok(reply)) = tokio::time::timeout(std::time::Duration::from_secs(30), claim).await
-        {
-            let _ = reply.send(runtime);
-        }
-    }
-
     async fn build_thumbnail(
         &self,
         workspace: &str,
@@ -1069,8 +996,12 @@ impl Core {
         let meshes = self
             .thumbnail_cell(key)
             .await
-            .get_or_try_init(|| {
-                self.build_thumbnail_meshes(entry, builder, asset, inputs, directory, part)
+            .get_or_try_init(|| async {
+                if !crate::native::project::is_native_path(entry) {
+                    return Err(crate::legacy_python_error());
+                }
+                self.build_native_thumbnail_meshes(entry, inputs, directory, part)
+                    .await
             })
             .await?
             .clone();
@@ -1159,110 +1090,6 @@ impl Core {
         let _ = worker.stop().await;
         drop(slot);
         Ok(result?["data"].clone())
-    }
-
-    /// Build one builder in a clean interpreter and return `{"parts": {name: base64 STL}}`.
-    async fn build_thumbnail_meshes(
-        &self,
-        entry: &str,
-        builder: &str,
-        asset: Option<&str>,
-        inputs: crate::Inputs,
-        directory: PathBuf,
-        part: Option<&str>,
-    ) -> Result<Value> {
-        if crate::native::project::is_native_path(entry) {
-            return self
-                .build_native_thumbnail_meshes(entry, inputs, directory, part)
-                .await;
-        }
-        let (_sender, cancel) = tokio::sync::watch::channel(false);
-        let offer = self.preview_standby.lock().unwrap().take();
-        let (reply, receive) = tokio::sync::oneshot::channel();
-        let prepared = if offer.is_some_and(|offer| offer.send(reply).is_ok()) {
-            receive.await.ok()
-        } else {
-            None
-        };
-        let (mut runtime, _construction) = match prepared {
-            Some(runtime) => (runtime, self.construction_slot(cancel.clone()).await?),
-            None => {
-                let (slot, permit) = self.native_construction(cancel.clone()).await?;
-                (self.preview_runtime(slot).await?, permit)
-            }
-        };
-        let mut inputs = inputs;
-        let publication = self.blob_publication.read().await;
-        let analysis = if builder == MODEL_FILE_BUILDER {
-            let format = portable::model_file_format(entry)
-                .ok_or_else(|| Error::domain("INVALID_REQUEST", "Choose a model file"))?;
-            let name = model_file_asset(entry);
-            if let Some(expected) = asset {
-                let bytes = read_project_model_file(directory.clone(), entry).await?;
-                if portable::bytes_hash(&bytes) != expected {
-                    return Err(Error::domain("REVISION_CONFLICT", "Preview asset changed"));
-                }
-                self.publish_asset_blob(expected.to_string(), bytes).await?;
-                inputs.assets.insert(name.clone(), expected.to_string());
-            }
-            set_builder_entry(&mut inputs, model_file_adapter(entry, &name, format)?);
-            Value::Null
-        } else {
-            if !inputs.files.contains_key(entry) {
-                return Err(Error::domain("NOT_FOUND", "Missing preview source"));
-            }
-            let mut analysis = json!({"entry":entry,"builder":builder});
-            if builder == "$group" {
-                let paths: Vec<_> = inputs
-                    .files
-                    .iter()
-                    .filter(|(_, source)| {
-                        !source.starts_with("# Generated Cadpad entry point.")
-                            && source.as_str() != portable::PROJECT_BROWSER_SOURCE
-                    })
-                    .map(|(path, _)| path)
-                    .collect();
-                analysis["source_paths"] = json!(paths);
-            }
-            set_builder_entry(
-                &mut inputs,
-                "# Generated Cadpad entry point. Thumbnail only.".into(),
-            );
-            analysis
-        };
-        for (name, digest) in &inputs.assets {
-            if !self.root.join("blobs").join(digest).is_file() {
-                let path =
-                    if let Some(entry) = portable::original_model_for_import(&inputs.files, name) {
-                        entry
-                    } else {
-                        portable::stored_asset_relative(&directory, name)?
-                    };
-                let bytes = read_project_model_file(directory.clone(), &path).await?;
-                if portable::bytes_hash(&bytes) != *digest {
-                    return Err(Error::domain("REVISION_CONFLICT", "Preview asset changed"));
-                }
-                self.publish_asset_blob(digest.clone(), bytes).await?;
-            }
-        }
-        let id = crate::id();
-        portable::validate_inputs(&inputs)?;
-        self.validate_asset_budget(&inputs).await?;
-        self.write_run_sources(&runtime.source, &inputs).await?;
-        drop(publication);
-        let source = &runtime.source;
-        let response = runtime.worker.request(&id, "thumbnail", json!({
-            "source_root":source, "entry_point":inputs.entry_point, "parameters":inputs.parameters,
-            "expected_dependencies":inputs.dependencies, "analysis":analysis, "part":Value::Null
-        }), cancel).await;
-        runtime.worker.stop().await?;
-        drop(runtime);
-        let mut response = response?;
-        let meshes = response["data"].take();
-        if !meshes["parts"].is_object() {
-            return Err(Error::domain("INVALID_GEOMETRY", "Missing preview mesh"));
-        }
-        Ok(meshes)
     }
 
     async fn render_project_thumbnail(
@@ -1801,7 +1628,6 @@ impl Core {
                 jobs: Default::default(),
                 job_snapshots: Default::default(),
                 project: source.project.clone(),
-                python_origin: source.python_origin.clone(),
                 title: source.title.clone(),
                 recordings: Default::default(),
                 recording_imports: Default::default(),
@@ -1871,9 +1697,6 @@ impl Core {
                     && binding.fingerprint == summary.input_fingerprint
                 {
                     binding.saved_revision = model_revision.clone();
-                }
-                if let Some(origin) = &mut stored.python_origin {
-                    origin.applied = true;
                 }
                 stored.revisions.insert_with_unchanged_inputs(
                     crate::Revision {
@@ -1997,20 +1820,12 @@ impl Core {
         } else {
             let source = self.read_source(workspace, revision, entry).await?;
             let text = source["source"].as_str().unwrap_or_default().to_string();
-            // Empty Explorer → New Model files are the entry themselves so
-            // allow_empty applies and the assistant edits this path in place.
             // A native document is always its own entry: it compiles against
-            // the project's files without a Python adapter.
-            if portable::is_starter_source(&text) || crate::native::project::is_native_path(entry) {
-                (text, None, true)
-            } else {
-                (
-                    self.project_builder_adapter(workspace, revision, entry, builder)
-                        .await?,
-                    None,
-                    false,
-                )
+            // the project's files.
+            if !crate::native::project::is_native_path(entry) {
+                return Err(crate::legacy_python_error());
             }
+            (text, None, true)
         };
         let draft = {
             let mut all = self.workspace(workspace).await?;
@@ -2054,62 +1869,8 @@ impl Core {
         )
         .await
     }
-    async fn project_builder_adapter(
-        &self,
-        workspace: &str,
-        revision: &str,
-        entry: &str,
-        builder: &str,
-    ) -> Result<String> {
-        let source = self.read_source(workspace, revision, entry).await?;
-        let mut group_builders = Vec::new();
-        if builder == "$group" {
-            let index = self.index_project_sources(workspace, revision).await?;
-            if let Some(file) = index["files"]
-                .as_array()
-                .and_then(|files| files.iter().find(|file| file["path"] == entry))
-            {
-                if let Some(builders) = file["builders"].as_array() {
-                    for candidate in builders {
-                        if candidate["available"] == true
-                            && matches!(
-                                candidate["kind"].as_str(),
-                                Some("geometry_candidate" | "part" | "assembly")
-                            )
-                        {
-                            if let Some(name) = candidate["id"]
-                                .as_str()
-                                .filter(|name| !name.contains(':') && !name.starts_with('$'))
-                            {
-                                group_builders.push(name.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let plan = self
-            .entry_analysis_request(
-                "analyze_entry",
-                json!({"entry":entry,"source":source["source"],"builder":builder,"group_builders":group_builders}),
-            )
-            .await?;
-        let adapter = plan["options"]
-            .as_array()
-            .and_then(|options| {
-                options
-                    .iter()
-                    .find(|option| option["id"] == builder && option["available"] == true)
-            })
-            .and_then(|option| option["source"].as_str())
-            .ok_or_else(|| {
-                Error::domain("INVALID_REQUEST", "Choose an available geometry builder")
-            })?
-            .to_string();
-        Ok(adapter)
-    }
     /// The Explorer catalog describes disk, never the saved revision's layout.
-    /// Fingerprints only avoid repeating Python analysis; every call reads disk.
+    /// Fingerprints only avoid repeating the disk scan's indexing work.
     pub async fn project_source_catalog(
         &self,
         workspace: &str,
@@ -2194,43 +1955,7 @@ impl Core {
             if fingerprint == Some(observed.as_str()) {
                 return Ok(json!({"unchanged":true,"fingerprint":observed}));
             }
-            // Native entries are indexed in Rust without executing Python. A
-            // mixed folder sends only its Python sources to the interpreter;
-            // a native-only project never requires one.
-            let (native_sources, python_sources): (
-                std::collections::BTreeMap<_, _>,
-                std::collections::BTreeMap<_, _>,
-            ) = sources.iter().fold(
-                Default::default(),
-                |(mut native, mut python), (path, source)| {
-                    if crate::native::project::is_native_path(path) {
-                        native.insert(path.clone(), source.clone());
-                    } else {
-                        python.insert(path.clone(), source.clone());
-                    }
-                    (native, python)
-                },
-            );
-            let mut index = if python_sources.is_empty() {
-                json!({"files": []})
-            } else {
-                match self.index_sources(&python_sources).await {
-                    Ok(indexed) => indexed,
-                    Err(error) => json!({
-                        "files": fallback_python_catalog_entries(&python_sources, &error)
-                    }),
-                }
-            };
-            let native_files = native_catalog_files(&native_sources);
-            if let Some(files) = index["files"].as_array_mut() {
-                files.extend(native_files);
-                files.sort_by(|a, b| {
-                    a["path"]
-                        .as_str()
-                        .unwrap_or("")
-                        .cmp(b["path"].as_str().unwrap_or(""))
-                });
-            }
+            let mut index = json!({"files": catalog_files(&sources)});
             // Preview the exact disk text that was indexed, including new files.
             if let Some(files) = index["files"].as_array_mut() {
                 for file in files {
@@ -2266,23 +1991,7 @@ impl Core {
     }
     pub async fn index_project_folder(&self, directory: PathBuf) -> Result<Value> {
         let sources = Self::catalog_sources(directory).await?;
-        self.index_sources(&sources).await
-    }
-    /// The worker's `index_sources` reply for `sources`, cached by their
-    /// content: the index reads the source text only, never disk or imports.
-    async fn index_sources(
-        &self,
-        sources: &std::collections::BTreeMap<String, String>,
-    ) -> Result<Value> {
-        let key = crate::hash(&serde_json::to_string(sources)?);
-        if let Some(index) = self.source_indexes.get(&key) {
-            return Ok(index);
-        }
-        let index = self
-            .entry_analysis_request("index_sources", json!({"sources": sources}))
-            .await?;
-        self.source_indexes.insert(key, index.clone());
-        Ok(index)
+        Ok(json!({"files": catalog_files(&sources)}))
     }
     async fn catalog_sources(
         directory: PathBuf,
@@ -2291,7 +2000,7 @@ impl Core {
             let root = directory.canonicalize()?;
             let mut sources = std::collections::BTreeMap::new();
             let mut total = 0;
-            for path in portable::python_entry_points(&root)? {
+            for path in portable::model_entry_points(&root)? {
                 let Some(bytes) = portable::read_if_present(
                     &portable::checked_path(&root, &path)?,
                     portable::SOURCE_LIMIT,
@@ -2321,133 +2030,6 @@ impl Core {
         .await
         .map_err(|_| Error::domain("IO_ERROR", "Could not index project source"))?
     }
-    async fn entry_analysis_request(&self, method: &str, params: Value) -> Result<Value> {
-        let (_send, cancel) = tokio::sync::watch::channel(false);
-        self.entry_analysis_with_cancel(method, params, cancel)
-            .await
-    }
-
-    pub(crate) async fn entry_analysis_with_cancel(
-        &self,
-        method: &str,
-        params: Value,
-        cancel: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<Value> {
-        // Source indexing and entry analysis are Python AST methods. Never send
-        // them to the OCCT worker, even when native is the default executable.
-        let mut config = self.config.python_worker().ok_or_else(|| {
-            Error::domain(
-                "WORKER_UNAVAILABLE",
-                "Python source analysis requires the Python worker",
-            )
-        })?;
-        let (admission, _construction) = self.native_construction(cancel.clone()).await?;
-        let cache = self.root.join("entry-analysis").join(crate::id());
-        config.limits.operation_timeout_ms = 15000;
-        let result = async {
-            let mut worker =
-                Worker::spawn_admitted(&config, cache.clone(), None, admission).await?;
-            let result = worker
-                .request("entry-analysis", method, params, cancel)
-                .await;
-            let stopped = worker.stop().await;
-            drop(worker);
-            let plan = result?["data"].clone();
-            stopped?;
-            Ok(plan)
-        }
-        .await;
-        let _ = tokio::fs::remove_dir_all(cache).await;
-        result
-    }
-}
-
-pub fn manifest_hash(directory: &Path) -> Result<Option<String>> {
-    let metadata = portable::metadata_directory(directory)?;
-    let path = portable::checked_path(&metadata, "project.json")?;
-    if !path.exists() || portable::read_manifest(directory).is_err() {
-        return Ok(None);
-    }
-    Ok(Some(portable::bytes_hash(&portable::read_bounded(
-        &path,
-        portable::SOURCE_LIMIT,
-    )?)))
-}
-/// Publish a new adapter without overwriting existing source, then select it in
-/// configuration. The manifest and analyzed file must still match the preview.
-pub fn configure_entry(
-    directory: &Path,
-    entry: &str,
-    expected_manifest: Option<&str>,
-    adapter: Option<(&str, &str)>,
-) -> Result<String> {
-    let root = directory.canonicalize()?;
-    if manifest_hash(&root)?.as_deref() != expected_manifest {
-        return Err(Error::domain(
-            "REVISION_CONFLICT",
-            "Project settings changed. Reopen entry setup to review them.",
-        ));
-    }
-    crate::validate_path(entry)?;
-    let mut created: Option<PathBuf> = None;
-    let mut generated: Option<&str> = None;
-    let selected = if let Some((hash, code)) = adapter {
-        let original = portable::read_bounded(
-            &portable::checked_path(&root, entry)?,
-            portable::SOURCE_LIMIT,
-        )?;
-        if portable::bytes_hash(&original) != hash {
-            return Err(Error::domain(
-                "REVISION_CONFLICT",
-                "Python source changed. Select it again to refresh the adapter preview.",
-            ));
-        }
-        if !portable::is_generated_entry(code) {
-            return Err(Error::domain(
-                "INVALID_REQUEST",
-                "The Cadpad entry adapter must be generated by Cadpad",
-            ));
-        }
-        generated = Some(code);
-        // Adapters live in `.cadpad/entries/`, never beside the user's source.
-        portable::unused_entry_name(&root, "cadpad_entry")?
-    } else {
-        entry.into()
-    };
-    let result = (|| -> Result<()> {
-        if expected_manifest.is_none() {
-            return portable::initialize_folder_with(&root, &selected, generated);
-        }
-        let mut manifest = portable::read_manifest(&root)?;
-        let metadata = portable::metadata_directory(&root)?;
-        if let Some(code) = generated {
-            let relative = format!("entries/{selected}");
-            portable::atomic_write(&metadata, &relative, code.as_bytes())?;
-            created = Some(portable::checked_path(&metadata, &relative)?);
-        } else if !portable::python_entry_points(&root)?.contains(&selected) {
-            return Err(Error::domain(
-                "INVALID_REQUEST",
-                "Choose a Python file in this project folder",
-            ));
-        }
-        manifest.entry_point = selected.clone();
-        manifest.saved_revision.clear();
-        if !manifest.source_files.contains(&selected) {
-            manifest.source_files.push(selected.clone());
-        }
-        portable::atomic_write(
-            &metadata,
-            "project.json",
-            &serde_json::to_vec_pretty(&manifest)?,
-        )
-    })();
-    if result.is_err() {
-        if let Some(path) = created {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-    result?;
-    Ok(selected)
 }
 
 #[cfg(test)]
@@ -2455,13 +2037,9 @@ mod missing_entry_tests {
     use super::*;
 
     #[test]
-    fn generated_step_entry_uses_named_import_while_stl_stays_surface_reference() {
-        let step = model_file_adapter("assets/device.step", "device.step", "step").unwrap();
-        assert!(
-            step.contains(
-                "show(import_step_named(\"device.step\", name=\"model\"), name=\"model\")"
-            )
-        );
+    fn generated_stl_entry_stays_surface_reference_and_step_is_refused() {
+        let step = model_file_adapter("assets/device.step", "device.step", "step").unwrap_err();
+        assert_eq!(step.code(), "UNSUPPORTED_FORMAT");
         let stl = model_file_adapter("assets/device.stl", "device.stl", "stl").unwrap();
         assert!(stl.contains("show(import_stl(\"device.stl\"), name=\"model\", kind=\"surface\")"));
     }
@@ -2630,37 +2208,22 @@ mod missing_entry_tests {
     }
 }
 
-/// Recent `index_sources` replies, newest last, keyed by a hash of the
-/// indexed sources. Small: one entry per project state being looked at.
-#[derive(Default)]
-pub(crate) struct SourceIndexCache(std::sync::Mutex<std::collections::VecDeque<(String, Value)>>);
-
-impl SourceIndexCache {
-    const CAPACITY: usize = 16;
-
-    fn get(&self, key: &str) -> Option<Value> {
-        let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let at = entries.iter().position(|(k, _)| k == key)?;
-        let entry = entries.remove(at)?;
-        let value = entry.1.clone();
-        entries.push_back(entry);
-        Some(value)
-    }
-
-    fn insert(&self, key: String, value: Value) {
-        let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        entries.retain(|(k, _)| *k != key);
-        if entries.len() == Self::CAPACITY {
-            entries.pop_front();
-        }
-        entries.push_back((key, value));
-    }
-}
-
 #[cfg(test)]
 mod native_catalog_tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn catalog_lists_python_sources_as_legacy_without_analyzing_them() {
+        let mut sources = BTreeMap::new();
+        sources.insert("old/model.py".to_string(), "import cadquery\n".to_string());
+        let files = catalog_files(&sources);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["path"], "old/model.py");
+        assert_eq!(files[0]["legacy"], true);
+        assert_eq!(files[0]["builders"], json!([]));
+        assert!(files[0]["diagnostic"].as_str().unwrap().contains("migrat"));
+    }
 
     #[test]
     fn native_catalog_publishes_named_outputs_parts_and_legacy_errors_without_executing() {

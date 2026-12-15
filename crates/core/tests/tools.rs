@@ -499,9 +499,8 @@ async fn k01_k02_k03_k04_native_targeted_reads_and_bounded_inspection() {
         return;
     }
     let temp = tempfile::tempdir().unwrap();
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let config = WorkerConfig::native()
-        .unwrap_or_else(|| WorkerConfig::development(&repo))
+        .unwrap_or_else(|| WorkerConfig::bundled("cadpad-native-worker".into()))
         .uncontained_for_trusted_tests();
     let core = Core::open(temp.path().join("app"), config).await.unwrap();
     let document = cadpad_core::native::Document::from_value(crate::native_document::plate()).unwrap();
@@ -1157,7 +1156,6 @@ async fn native_import_tools_validate_assets_and_never_use_python() {
     let temp = tempfile::tempdir().unwrap();
     let config = WorkerConfig::bundled("cadpad-native-worker".into());
     let core = Core::open(temp.path().join("app"), config).await.unwrap();
-    assert!(!core.legacy_python_available());
     let workspace = core.create_workspace("test").await.unwrap();
     let revision = core.get_project(&workspace).await.unwrap()["revision"]
         .as_str()
@@ -1203,7 +1201,6 @@ async fn native_step_import_stages_asset_creates_part_and_builds() {
         .expect("native OCCT worker")
         .uncontained_for_trusted_tests();
     let core = Core::open(temp.path().join("app"), config).await.unwrap();
-    assert!(!core.legacy_python_available());
     let plate =
         cadpad_core::native::Document::from_value(crate::native_document::plate()).unwrap();
     let plate_path = temp.path().join("source.cadpad");
@@ -1376,19 +1373,10 @@ async fn removed_python_only_tools_are_not_advertised_or_dispatchable() {
     let temp = tempfile::tempdir().unwrap();
     let config = WorkerConfig::bundled("cadpad-native-worker".into());
     let core = Core::open(temp.path().join("app"), config).await.unwrap();
-    assert!(!core.legacy_python_available());
     let workspace = core.create_workspace("test").await.unwrap();
     let context = ToolContext {
         actor: "test".into(),
     };
-    let schema = core
-        .dispatch(&context, "native_schema", json!({}))
-        .await
-        .unwrap();
-    assert_eq!(
-        schema["capability_switches"]["legacy_python_enabled"],
-        json!(false)
-    );
     for name in ["update_source", "find_symbol", "apply_python_mesh_step"] {
         let error = core
             .dispatch(

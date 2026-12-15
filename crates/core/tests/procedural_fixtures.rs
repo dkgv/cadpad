@@ -270,9 +270,8 @@ mod threads {
     }
 
     async fn core(temp: &std::path::Path) -> Core {
-        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let config = WorkerConfig::native()
-            .unwrap_or_else(|| WorkerConfig::development(&repo))
+            .unwrap_or_else(|| WorkerConfig::bundled("cadpad-native-worker".into()))
             .uncontained_for_trusted_tests();
         Core::open(temp.join("app"), config).await.unwrap()
     }

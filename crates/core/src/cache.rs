@@ -178,17 +178,13 @@ impl Lease {
 pub(crate) struct Run {
     pub source: PathBuf,
     pub lease: Lease,
-    /// The build's entry point is a native document, so the OCCT worker
-    /// interprets it. Set from the inputs, never from the files on disk: a
-    /// project view's entry may sit in a subfolder next to legacy Python files.
-    pub native: bool,
 }
 impl Run {
     pub fn new(directory: PathBuf) -> Result<Self> {
         let lease = Lease::shared(&directory)?;
         let source = directory.join("source");
         fs::create_dir_all(&source)?;
-        Ok(Self { source, lease, native: false })
+        Ok(Self { source, lease })
     }
 }
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]

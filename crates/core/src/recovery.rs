@@ -729,11 +729,7 @@ mod cancellation_tests {
     #[tokio::test]
     async fn cancelled_queries_waiting_for_a_shared_native_worker_do_not_evict_it() {
         let temp = tempfile::tempdir().unwrap();
-        let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .canonicalize()
-            .unwrap();
-        let config = crate::worker::WorkerConfig::development(&repo);
+        let config = crate::worker::WorkerConfig::bundled("unused".into());
         let core = Core::open(temp.path().join("app"), config.clone())
             .await
             .unwrap();
@@ -745,13 +741,11 @@ mod cancellation_tests {
         // A controlled worker-mutex wait, independent of geometry execution.
         // The real recovery/cancellation integration test verifies native reaping.
         let config = crate::worker::WorkerConfig {
-            executable: config.executable,
+            executable: "/bin/sh".into(),
             guardian_executable: config.guardian_executable,
-            args: vec!["-c".into(), "import time;time.sleep(30)".into()],
-            module_path: None,
+            args: vec!["-c".into(), "sleep 30".into()],
             containment: crate::worker::Containment::UncontainedForTrustedTests,
             limits: Default::default(),
-            python_sidecar: None,
         };
         let worker = Arc::new(Mutex::new(
             Worker::spawn(&config, temp.path().join("controlled-worker"))

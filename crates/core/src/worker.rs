@@ -20,12 +20,9 @@ pub enum Containment {
 pub struct WorkerConfig {
     pub executable: PathBuf,
     pub args: Vec<String>,
-    pub module_path: Option<PathBuf>,
     pub containment: Containment,
     pub guardian_executable: PathBuf,
     pub limits: crate::worker_limits::Limits,
-    /// Python worker used for `.py` projects when `executable` is native OCCT.
-    pub(crate) python_sidecar: Option<Box<WorkerConfig>>,
 }
 impl WorkerConfig {
     fn default_guardian() -> PathBuf {
@@ -47,23 +44,7 @@ impl WorkerConfig {
         self.guardian_executable = executable;
         self
     }
-    /// Development always uses the pinned project virtual environment explicitly.
-    pub fn development(repository: &Path) -> Self {
-        Self {
-            executable: repository.join(if cfg!(windows) {
-                ".venv/Scripts/python.exe"
-            } else {
-                ".venv/bin/python"
-            }),
-            args: vec!["-m".into(), "cadpad_worker".into()],
-            module_path: Some(repository.join("python")),
-            containment: Containment::Required,
-            guardian_executable: Self::default_guardian(),
-            limits: Default::default(),
-            python_sidecar: None,
-        }
-    }
-    /// Trusted fixture scripts may need host-side markers outside their run.
+    /// Trusted fixtures may need host-side markers outside their run.
     /// The desktop and shared tools never expose this test-only bypass.
     pub fn uncontained_for_trusted_tests(mut self) -> Self {
         self.containment = Containment::UncontainedForTrustedTests;
@@ -73,17 +54,15 @@ impl WorkerConfig {
         Self {
             executable,
             args: vec![],
-            module_path: None,
             containment: Containment::Required,
             guardian_executable: Self::default_guardian(),
             limits: Default::default(),
-            python_sidecar: None,
         }
     }
     pub fn is_native_worker(&self) -> bool {
         native_worker_executable(&self.executable)
     }
-    /// Isolated OCCT worker. Does not discover or launch a Python interpreter.
+    /// Isolated OCCT worker.
     pub fn native() -> Option<Self> {
         let executable = std::env::var_os("CADPAD_NATIVE_WORKER")
             .map(PathBuf::from)
@@ -92,32 +71,9 @@ impl WorkerConfig {
         Some(Self {
             executable,
             args: vec![],
-            module_path: None,
             containment: Containment::Required,
             guardian_executable: Self::default_guardian(),
             limits: Default::default(),
-            python_sidecar: None,
-        })
-    }
-    /// Keep a Python worker for legacy `.py` projects when native is the default.
-    pub fn with_python_sidecar(mut self, sidecar: WorkerConfig) -> Self {
-        let mut sidecar = sidecar;
-        sidecar.python_sidecar = None;
-        self.python_sidecar = Some(Box::new(sidecar));
-        self
-    }
-    pub fn python_sidecar(&self) -> Option<&WorkerConfig> {
-        self.python_sidecar.as_deref()
-    }
-    pub(crate) fn python_worker(&self) -> Option<WorkerConfig> {
-        if !self.is_native_worker() {
-            let mut config = self.clone();
-            config.python_sidecar = None;
-            return Some(config);
-        }
-        self.python_sidecar.as_deref().cloned().map(|mut config| {
-            config.python_sidecar = None;
-            config
         })
     }
 }
@@ -339,22 +295,12 @@ impl crate::Core {
             _ = cancel.changed() => return Err(Error::domain("CANCELLED", "Cancelled while waiting for cache initialization")),
             guard = self.display_publication.read() => guard,
         };
-        // A native document must never be interpreted by the Python worker.
-        let config = if run.native {
-            crate::native::worker_config(&self.config).ok_or_else(|| {
-                Error::domain(
-                    "WORKER_UNAVAILABLE",
-                    "Native modeling requires the OCCT worker; build it with `cargo build` or install the native bundle",
-                )
-            })?
-        } else if let Some(python) = self.config.python_worker() {
-            python
-        } else {
-            return Err(Error::domain(
+        let config = crate::native::worker_config(&self.config).ok_or_else(|| {
+            Error::domain(
                 "WORKER_UNAVAILABLE",
-                "Python models require the Python worker; this runtime is native-only",
-            ));
-        };
+                "Native modeling requires the OCCT worker; build it with `cargo build` or install the native bundle",
+            )
+        })?;
         Worker::spawn_admitted(&config, cache, Some(run), admission).await
     }
 }
@@ -406,16 +352,6 @@ impl Worker {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(!cfg!(unix));
-        if !native_worker_executable(&config.executable) {
-            command
-                .env("PYTHONUNBUFFERED", "1")
-                .env("PYTHONNOUSERSITE", "1")
-                .env("PYTHONDONTWRITEBYTECODE", "1")
-                .env("PYTHONSAFEPATH", "1");
-            if let Some(path) = &config.module_path {
-                command.env("PYTHONPATH", path);
-            }
-        }
         #[cfg(unix)]
         let (guardian_liveness, mut liveness) = std::os::unix::net::UnixStream::pair()?;
         #[cfg(unix)]
@@ -894,21 +830,19 @@ fn resource_error(report: crate::worker_limits::Report) -> Error {
 mod framing_tests {
     use super::*;
     use std::time::Duration;
-    fn config(code: &str) -> WorkerConfig {
-        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .canonicalize()
-            .unwrap();
-        let mut config = WorkerConfig::development(&repo);
-        config.args = vec!["-c".into(), code.into()];
+    /// A shell stand-in for the worker, so framing and timeouts are exercised
+    /// without a CAD kernel.
+    fn config(script: &str) -> WorkerConfig {
+        let mut config = WorkerConfig::bundled("/bin/sh".into()).uncontained_for_trusted_tests();
+        config.args = vec!["-c".into(), script.into()];
         config
     }
     #[tokio::test]
     async fn oversized_and_invalid_replies_are_bounded_and_reaped() {
         for code in [
-            "import os,time\nfor _ in range(2049): os.write(1,b'x'*4096)\ntime.sleep(60)",
-            "import os,time\nos.write(1,b'not-json\\n')\ntime.sleep(60)",
-            "import os\nos.write(1,b'partial')",
+            "head -c 9000000 /dev/zero | tr '\\0' x; sleep 60",
+            "printf 'not-json\\n'; sleep 60",
+            "printf partial",
         ] {
             let temp = tempfile::tempdir().unwrap();
             let mut worker = Worker::spawn(&config(code), temp.path().join("cache"))
@@ -929,7 +863,7 @@ mod framing_tests {
     async fn cancellation_interrupts_a_blocked_request_write_and_reaps_the_worker() {
         let temp = tempfile::tempdir().unwrap();
         let mut worker = Worker::spawn(
-            &config("import time\ntime.sleep(60)"),
+            &config("sleep 60"),
             temp.path().join("cache"),
         )
         .await
@@ -977,15 +911,18 @@ mod framing_tests {
     #[tokio::test]
     async fn a_build_timeout_names_the_stage_that_was_running() {
         let temp = tempfile::tempdir().unwrap();
-        let script = format!(
-            "import sys,time\nfor line in {}:\n sys.stderr.write(line+'\\n')\nsys.stderr.flush()\ntime.sleep(60)",
-            json!([
-                progress_line("start", "crank", "feat:fillet", None),
-                progress_line("done", "crank", "feat:fillet", Some(5)),
-                "plain stderr",
-                progress_line("start", "crank", "feat:thread", None),
-            ])
-        );
+        let lines = [
+            progress_line("start", "crank", "feat:fillet", None),
+            progress_line("done", "crank", "feat:fillet", Some(5)),
+            "plain stderr".to_string(),
+            progress_line("start", "crank", "feat:thread", None),
+        ];
+        let quoted = lines
+            .iter()
+            .map(|line| format!("'{line}'"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let script = format!("printf '%s\\n' {quoted} >&2; sleep 60");
         let mut config = config(&script);
         config.limits.build_timeout_ms = 1000;
         let mut worker = Worker::spawn(&config, temp.path().join("cache")).await.unwrap();
@@ -1010,7 +947,7 @@ mod framing_tests {
     #[tokio::test]
     async fn a_build_timeout_without_progress_uses_the_generic_message() {
         let temp = tempfile::tempdir().unwrap();
-        let mut config = config("import time\ntime.sleep(60)");
+        let mut config = config("sleep 60");
         config.limits.build_timeout_ms = 1000;
         let mut worker = Worker::spawn(&config, temp.path().join("cache")).await.unwrap();
         let (_send, cancel) = watch::channel(false);

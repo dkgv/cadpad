@@ -242,7 +242,7 @@ pub fn scan_legacy_project(directory: &Path) -> Result<LegacyProjectScan> {
 
     let mut native_files = Vec::new();
     let mut py_sources = BTreeMap::new();
-    for path in portable::python_entry_points(&root)? {
+    for path in portable::model_entry_points(&root)? {
         if native::project::is_native_path(&path) {
             native_files.push(path);
             continue;

@@ -401,7 +401,7 @@ impl Core {
                     "document_version": crate::native::doc::VERSION,
                     "plan_version": crate::native::doc::PLAN_VERSION,
                     "tool_schema_version": NATIVE_TOOL_SCHEMA_VERSION,
-                    "capability_switches": capability_switches_with(self.legacy_python_available()),
+                    "capability_switches": capability_switches(),
                 });
                 if let Some(operation) = args.operation {
                     reply["capabilities"]["operations"] = reply["capabilities"]["operations"]
@@ -703,11 +703,8 @@ impl Core {
                 let args: ReplaceModel = parse(arguments)?;
                 let wait_ms = job_wait_ms(args.wait_ms)?;
                 let builder = model_builder(&args.entry, args.builder.as_deref())?;
-                if builder != "$file" && builder != "$native" && !self.legacy_python_available() {
-                    return Err(Error::domain(
-                        "PYTHON_WORKER_UNAVAILABLE",
-                        "This runtime has no Python worker. Legacy Python builders cannot run; use a native .cadpad model or an STL or STEP file instead.",
-                    ));
+                if builder != "$file" && builder != "$native" {
+                    return Err(crate::legacy_python_error());
                 }
                 let section =
                     selected_mesh_section(self, &args.workspace_id, &args.expected_base_revision)

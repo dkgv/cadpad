@@ -143,7 +143,6 @@ impl Core {
             inputs,
             actor: actor.into(),
             external_fingerprint: None,
-            python_origin: None,
             restore_revision: None,
             fresh_build: false,
         }
@@ -256,7 +255,6 @@ impl Core {
             title: directory
                 .file_name()
                 .map(|name| name.to_string_lossy().to_string()),
-            python_origin: None,
             project: Some(portable::Binding {
                 directory,
                 fingerprint: disk_baseline,
@@ -390,9 +388,6 @@ impl Core {
                 .map(|binding| binding.fingerprint.clone());
             (ws.stored.clone(), resolved, expected_disk)
         };
-        if let Some(origin) = stored.python_origin.clone() {
-            blocking(move || crate::origins::unchanged(&origin, None)).await?;
-        }
         // A model view writes the project's requirements, checked against the
         // project's record of the catalog on disk. Views keep no record of
         // their own: a copy goes stale as soon as another view or the project
@@ -422,24 +417,12 @@ impl Core {
             )
         })
         .await?;
-        if let Some(origin) = stored.python_origin.clone() {
-            let saved_directory = binding.directory.clone();
-            let exclude = saved_directory.clone();
-            blocking(move||crate::origins::unchanged(&origin,Some(&exclude))).await.map_err(|error|Error::domain("EXTERNAL_CHANGES",format!("Original files changed while saving. The reviewed copy exists at {}. Review the original files before retrying: {error}",saved_directory.display())))?;
-        }
         let mut workspaces = self.workspace(workspace_id).await?;
         let ws = workspaces.get_mut(workspace_id).unwrap();
-        if ws.stored.python_origin != stored.python_origin {
-            return Err(Error::domain(
-                "REVISION_CONFLICT",
-                "Python origin changed while saving; the reviewed copy was written but not bound",
-            ));
-        }
         // New commits may have arrived during I/O. Binding records the revision
         // actually saved, so the current newer revision correctly remains dirty.
         let mut next = ws.stored.clone();
         next.project = Some(binding.clone());
-        next.python_origin = None;
         self.persist(&next).await?;
         ws.stored = next;
         drop(workspaces);
@@ -449,9 +432,6 @@ impl Core {
     }
     pub async fn scan_external_changes(&self, workspace_id: &str) -> Result<Value> {
         let _memory = self.pin_workspace(workspace_id).await?;
-        if let Some(result) = self.scan_python_origin(workspace_id).await? {
-            return Ok(result);
-        }
         let (binding, revision, inputs, model_view, native_entry, saved_inputs) = {
             let workspaces = self.workspace(workspace_id).await?;
             let ws = workspaces
@@ -673,18 +653,6 @@ impl Core {
         let _memory = self.pin_workspace(workspace_id).await?;
         let _publication = self.blob_publication.read().await;
         self.ensure_actor_active(actor)?;
-        if let Some(draft) = self
-            .stage_python_origin(
-                workspace_id,
-                base,
-                observed_fingerprint,
-                actor,
-                &resolutions,
-            )
-            .await?
-        {
-            return Ok(draft);
-        }
         let (directory, model_file, saved_inputs) = {
             let workspaces = self.workspace(workspace_id).await?;
             let ws = workspaces
@@ -2299,40 +2267,6 @@ impl Core {
         let draft = Self::input_draft(inputs, &base_revision, actor);
         let mut next = ws.stored.clone();
         next.title = title;
-        next.drafts.insert(draft.id.clone(), draft.clone());
-        self.persist(&next).await?;
-        ws.stored = next;
-        Ok(OpenedProject {
-            workspace_id,
-            base_revision,
-            draft,
-        })
-    }
-
-    /// Import a plain Python project without requiring an agent or project wizard.
-    /// The user selected the entry file; dependencies remain the pinned worker set.
-    pub async fn open_python(&self, entry: &Path, actor: &str) -> Result<OpenedProject> {
-        let entry = entry.canonicalize()?;
-        let directory = entry.parent().unwrap().to_path_buf();
-        if directory.join("project.json").exists() {
-            return self.open_project(directory, actor).await;
-        }
-        let _publication = self.blob_publication.read().await;
-        let origin_entry = entry.clone();
-        let (inputs, blobs) = blocking(move || portable::read_python_project(&entry)).await?;
-        let origin = crate::origins::Origin::capture(origin_entry, &inputs, false)?;
-        let blob_directory = self.root.join("blobs");
-        blocking(move || portable::store_blobs(&blob_directory, &blobs)).await?;
-        let workspace_id = self.create_workspace(actor).await?;
-        let project = self.get_project(&workspace_id).await?;
-        let base_revision = project["revision"].as_str().unwrap().to_string();
-        let mut workspaces = self.workspace(&workspace_id).await?;
-        let ws = workspaces.get_mut(&workspace_id).unwrap();
-        let mut draft = Self::input_draft(inputs, &base_revision, actor);
-        draft.python_origin = Some(origin.clone());
-        let mut next = ws.stored.clone();
-        next.title = origin.entry_name().map(str::to_string);
-        next.python_origin = Some(origin);
         next.drafts.insert(draft.id.clone(), draft.clone());
         self.persist(&next).await?;
         ws.stored = next;

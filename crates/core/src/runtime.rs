@@ -1,5 +1,5 @@
 //! Resource layout shared by the packaged desktop and headless packaging probe.
-//! Release startup never falls back to a repository interpreter or debug helper.
+//! Release startup never falls back to a repository build or debug helper.
 use crate::{
     Error, Result,
     worker::{Containment, WorkerConfig},
@@ -9,8 +9,6 @@ use std::path::{Path, PathBuf};
 #[derive(Debug)]
 pub struct PackagedRuntime {
     pub worker: PathBuf,
-    pub native_worker: Option<PathBuf>,
-    pub python_worker: Option<PathBuf>,
     pub guardian: PathBuf,
     pub bridge: PathBuf,
 }
@@ -47,91 +45,49 @@ impl PackagedRuntime {
             }
             Ok(path)
         };
-        let native_worker = [
+        let worker = [
             "worker/native/cadpad-native-worker",
             "worker/cadpad-native-worker",
         ]
         .iter()
-        .find_map(|relative| executable(relative).ok());
-        if let Some(native) = &native_worker {
-            let libraries = native
-                .parent()
-                .unwrap()
-                .join("occt")
-                .canonicalize()
-                .map_err(|error| {
-                    Error::domain(
-                        "APP_UNAVAILABLE",
-                        format!("Bundled OCCT libraries are missing: {error}"),
-                    )
-                })?;
-            if !libraries.starts_with(&root) || !libraries.is_dir() {
-                return Err(Error::domain(
+        .find_map(|relative| executable(relative).ok())
+        .ok_or_else(|| {
+            Error::domain(
+                "APP_UNAVAILABLE",
+                "Packaged runtime is missing the native OCCT worker",
+            )
+        })?;
+        let libraries = worker
+            .parent()
+            .unwrap()
+            .join("occt")
+            .canonicalize()
+            .map_err(|error| {
+                Error::domain(
                     "APP_UNAVAILABLE",
-                    "Bundled OCCT libraries must stay within the runtime resources",
-                ));
-            }
-        }
-        let python_worker = executable("worker/cadpad-worker").ok();
-        if python_worker.is_none() && native_worker.is_none() {
+                    format!("Bundled OCCT libraries are missing: {error}"),
+                )
+            })?;
+        if !libraries.starts_with(&root) || !libraries.is_dir() {
             return Err(Error::domain(
                 "APP_UNAVAILABLE",
-                "Packaged runtime is missing both the native OCCT worker and the Python worker",
+                "Bundled OCCT libraries must stay within the runtime resources",
             ));
         }
-        let runtime = Self {
-            worker: native_worker
-                .clone()
-                .or_else(|| python_worker.clone())
-                .expect("a worker executable is present"),
-            native_worker,
-            python_worker: python_worker.clone(),
+        Ok(Self {
+            worker,
             guardian: executable("cadpad-worker-guard")?,
             bridge: executable("mcp/cadpad-mcp")?,
-        };
-        if python_worker.is_some() {
-            let internal = root
-                .join("worker/_internal")
-                .canonicalize()
-                .map_err(|error| {
-                    Error::domain(
-                        "APP_UNAVAILABLE",
-                        format!("Missing bundled Python/native libraries: {error}"),
-                    )
-                })?;
-            if !internal.starts_with(root.join("worker")) || !internal.is_dir() {
-                return Err(Error::domain(
-                    "APP_UNAVAILABLE",
-                    "Bundled Python/native libraries must stay within the worker resource directory",
-                ));
-            }
-        }
-        Ok(runtime)
+        })
     }
     pub fn worker_config(&self) -> WorkerConfig {
-        let mut config = WorkerConfig {
+        WorkerConfig {
             executable: self.worker.clone(),
             args: vec![],
-            module_path: None,
             containment: Containment::Required,
             guardian_executable: self.guardian.clone(),
             limits: Default::default(),
-            python_sidecar: None,
-        };
-        if config.is_native_worker()
-            && let Some(python) = &self.python_worker
-        {
-            config = config.with_python_sidecar(WorkerConfig {
-                executable: python.clone(),
-                args: vec![],
-                module_path: None,
-                containment: Containment::Required,
-                guardian_executable: self.guardian.clone(),
-                limits: Default::default(),
-                python_sidecar: None,
-            });
         }
-        config
     }
 }
 
@@ -160,7 +116,6 @@ mod tests {
             std::fs::set_permissions(&path, permissions).unwrap();
         }
         let runtime = PackagedRuntime::open(&root).unwrap();
-        assert!(runtime.python_worker.is_none());
         assert_eq!(
             runtime.worker,
             root.join("worker/native/cadpad-native-worker")

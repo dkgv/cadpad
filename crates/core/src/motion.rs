@@ -515,7 +515,6 @@ impl Core {
                 inputs,
                 actor: actor.into(),
                 external_fingerprint: None,
-                python_origin: None,
                 restore_revision: None,
                 fresh_build: false,
             }
