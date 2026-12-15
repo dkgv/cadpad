@@ -12,7 +12,12 @@ fn validator(name: &str) -> jsonschema::Validator {
 #[test]
 fn advertised_output_schemas_are_valid_and_accept_both_execution_error_forms() {
     let covered = tools::definitions_ref();
-    assert!(covered.iter().all(|tool| tool.output_schema.is_some()));
+    let missing = covered
+        .iter()
+        .filter(|tool| tool.output_schema.is_none())
+        .map(|tool| tool.name.as_str())
+        .collect::<Vec<_>>();
+    assert!(missing.is_empty(), "missing output schemas: {missing:?}");
     assert_eq!(
         covered
             .iter()
@@ -40,7 +45,11 @@ fn advertised_output_schemas_are_valid_and_accept_both_execution_error_forms() {
                     error_value(&error)
                 );
             }
-            assert!(!validator.is_valid(&json!({"code":42,"message":"wrong code type"})));
+            assert!(
+                !validator.is_valid(&json!({"code":42,"message":"wrong code type"})),
+                "{} accepted a non-string code",
+                tool.name
+            );
             assert!(!validator.is_valid(&json!({"code":"MISSING_MESSAGE"})));
             assert!(!validator.is_valid(&json!({})));
         }
@@ -76,6 +85,7 @@ fn job_schemas_match_serialized_fields_and_reject_invalid_states_and_types() {
     let job = Job {
         kind: JobKind::Build,
         id: "job".into(),
+        correlation_id: "job".into(),
         draft_id: "draft".into(),
         snapshot_id: Some("snapshot".into()),
         actor: "user".into(),
@@ -231,6 +241,7 @@ fn provider_projection_preserves_inputs_without_counting_unused_result_metadata(
 
 #[tokio::test]
 async fn source_contracts_cover_revision_draft_cumulative_edits_and_persistence() {
+    use std::collections::BTreeMap;
     let directory = tempfile::tempdir().unwrap();
     let core = Core::open(
         directory.path().into(),
@@ -246,7 +257,7 @@ async fn source_contracts_cover_revision_draft_cumulative_edits_and_persistence(
         actor: "user".into(),
     };
     let read = validator("read_source");
-    let update = validator("update_source");
+    let search = validator("search_source");
     let original = core
         .dispatch(
             &actor,
@@ -258,77 +269,63 @@ async fn source_contracts_cover_revision_draft_cumulative_edits_and_persistence(
     assert!(read.is_valid(&original));
     let source = "# café ⚙\n";
     let draft = core
-        .dispatch(
-            &actor,
-            "update_source",
-            json!({
-                "workspace_id":ws,"expected_base_revision":revision,"changes":{path:source}
-            }),
+        .update_source(
+            &ws,
+            revision,
+            None,
+            BTreeMap::from([(path.to_string(), source.to_string())]),
+            "user",
         )
         .await
         .unwrap();
-    assert!(update.is_valid(&draft), "{draft}");
-    assert_eq!(draft["actor"], "user");
-    assert_eq!(draft["base_revision"], revision);
-    assert_eq!(draft["source_hashes"][path], original["hash"]);
-    assert_eq!(draft["changed_files"][0]["bytes"], source.len());
     let edited = core
         .dispatch(
             &actor,
             "read_source",
-            json!({
-                "workspace_id":ws,"version":draft["id"],"path":path
-            }),
+            json!({"workspace_id":ws,"version":draft.id,"path":path}),
         )
         .await
         .unwrap();
     assert!(read.is_valid(&edited));
     assert_eq!(edited["source"], source);
-    assert_eq!(edited["hash"], draft["changed_files"][0]["hash"]);
     assert_ne!(edited["hash"], original["hash"]);
+    let hits = core
+        .dispatch(
+            &actor,
+            "search_source",
+            json!({"workspace_id":ws,"version":draft.id,"path":path,"query":"café"}),
+        )
+        .await
+        .unwrap();
+    assert!(search.is_valid(&hits));
+    assert_eq!(hits["matches"][0]["line"], 1);
     let cumulative = core
-        .dispatch(
-            &actor,
-            "update_source",
-            json!({
-                "workspace_id":ws,"expected_base_revision":revision,"draft_id":draft["id"],
-                "changes":{"helper.py":"value = 42\n"}
-            }),
+        .update_source(
+            &ws,
+            revision,
+            Some(&draft.id),
+            BTreeMap::from([("helper.py".to_string(), "value = 42\n".to_string())]),
+            "user",
         )
         .await
         .unwrap();
-    assert!(update.is_valid(&cumulative));
-    assert_eq!(cumulative["changed_files"].as_array().unwrap().len(), 2);
-    assert_eq!(cumulative["source_hashes"], draft["source_hashes"]);
-    assert!(cumulative["source_hashes"].get("helper.py").is_none());
+    assert!(cumulative.inputs.files.contains_key("helper.py"));
+    assert_eq!(cumulative.inputs.files[path], source);
     let reverted = core
-        .dispatch(
-            &actor,
-            "update_source",
-            json!({
-                "workspace_id":ws,"expected_base_revision":revision,"draft_id":draft["id"],
-                "changes":{path:original["source"]}
-            }),
+        .update_source(
+            &ws,
+            revision,
+            Some(&draft.id),
+            BTreeMap::from([(
+                path.to_string(),
+                original["source"].as_str().unwrap().to_string(),
+            )]),
+            "user",
         )
         .await
         .unwrap();
-    assert!(update.is_valid(&reverted));
-    assert_eq!(reverted["changed_files"].as_array().unwrap().len(), 1);
-    assert_eq!(reverted["changed_files"][0]["path"], "helper.py");
-    let foreign = tools::ToolContext {
-        actor: "other".into(),
-    };
-    let error = core.dispatch(&foreign, "update_source", json!({
-        "workspace_id":ws,"expected_base_revision":revision,"draft_id":draft["id"],"changes":{}
-    })).await.unwrap_err();
-    assert_eq!(error.code(), "REVISION_CONFLICT");
-    assert!(update.is_valid(&error_value(&error)));
-    let mut broken = cumulative.clone();
-    broken["changed_files"][0]["bytes"] = json!(-1);
-    assert!(!update.is_valid(&broken));
-    let mut broken = cumulative.clone();
-    broken["source_hashes"][path] = json!(42);
-    assert!(!update.is_valid(&broken));
+    assert_eq!(reverted.inputs.files[path], original["source"]);
+    assert_eq!(reverted.inputs.files["helper.py"], "value = 42\n");
     let mut broken = original.clone();
     broken.as_object_mut().unwrap().remove("source");
     assert!(!read.is_valid(&broken));
@@ -343,9 +340,7 @@ async fn source_contracts_cover_revision_draft_cumulative_edits_and_persistence(
         .dispatch(
             &actor,
             "read_source",
-            json!({
-                "workspace_id":ws,"version":draft["id"],"path":"helper.py"
-            }),
+            json!({"workspace_id":ws,"version":draft.id,"path":"helper.py"}),
         )
         .await
         .unwrap();
