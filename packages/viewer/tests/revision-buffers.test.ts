@@ -83,3 +83,22 @@ test('lack of secure hashing preserves loading while disabling cross-revision re
     assert.equal(calls,2);
   }finally{if(previous)Object.defineProperty(globalThis,'crypto',previous);else Reflect.deleteProperty(globalThis,'crypto');}
 });
+
+test('a cancelled scene load cannot publish late artifact bytes over the newer revision',async()=>{
+  const cache=revisionBuffers(),oldBytes=bytes(1),newBytes=bytes(2);
+  let resolveOld!:(data:ArrayBuffer)=>void;
+  const old=cache.begin('one',()=>new Promise(resolve=>{resolveOld=resolve;}));
+  const late=old.load(descriptor(oldBytes,'old-handle'));
+  await Promise.resolve();
+  old.discard();
+  const current=cache.begin('one',async()=>newBytes);
+  assert.equal(await current.load(descriptor(newBytes,'new-handle')),newBytes);
+  assert.equal(current.commit(),true);
+  resolveOld(oldBytes);
+  assert.equal(await late,oldBytes);
+  assert.equal(old.commit(),false);
+  assert.deepEqual(cache.stats,{entries:1,bytes:4});
+  const retained=cache.begin('one',async()=>{throw new Error('the newer revision remains cached');});
+  assert.equal(await retained.load(descriptor(newBytes,'later-handle')),newBytes);
+  retained.commit();
+});

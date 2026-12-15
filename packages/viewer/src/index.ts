@@ -6,8 +6,11 @@ export {dimensionText} from './dimension-display';
 import {entityDimensions} from './entity-dimensions';
 import {setRenderedVisibility} from './visibility';
 import {useCadpadHover} from './render-policy';
-import {sceneEntity,sameEntity,referenceLetter} from './entities';
-export {sceneEntity,sameEntity,referenceLetter} from './entities';
+import {sameEntity,referenceLetter,retainSceneSelection} from './entities';
+export {sceneEntity,sameEntity,referenceLetter,retainSceneSelection} from './entities';
+import {resolveNativeFeatureTarget,type NativeFeatureTarget} from './feature-identity';
+export {featureIdentitiesForEntity,matchingOccurrences,resolveNativeFeatureTarget} from './feature-identity';
+export type {FeatureIdentity,NativeFeatureResolution,NativeFeatureTarget} from './feature-identity';
 import {revisionBuffers,type BufferDescriptor} from './buffers';
 import {shareRenderBuffers,revisionRenderBuffers} from './render-buffers';
 import {PickGeometry,scenePicking,pickTopology,pickTopologyInRect,pickEdgeSnap,RULER_SNAP_PIXELS,type SelectionMode,type MeshBuffers} from './picking';
@@ -42,7 +45,12 @@ export interface Part {
   accuracy?:string;
   id: string; instance_id: string; name: string; position: Vec3;
   bounds: { min: Vec3; max: Vec3; size: Vec3 }; volume: number | null; area: number;
+  /** Published role map: `<feature-id>/<role>` (plus bare `top`/`bottom`) to exact entity ids. */
   features?:Record<string,string[]>;
+  /** Published reference id (for example `ref:top`) to exact entity ids resolved by the worker. */
+  resolved_references?:Record<string,string[]>;
+  /** Native publication identity: document part id and occurrence id (for example `occ:blade[1]`). */
+  native?:{part?:string;occurrence?:string};
   /** Project-relative component file and line of the show() call that published this part. */
   source?:{file:string;line:number};
   mesh: { buffers: Record<string, BufferDescriptor>; face_ids: (string|null)[]; edge_ids: (string|null)[] };
@@ -417,8 +425,9 @@ export class CadViewport {
     if(preserve&&this.presented)this.rememberCamera();
     else if(!preserve)this.repairCamera=null;
     const selected=preserve?this.selectedEntity:null;
-    const retainedSelection=selected&&!hidden.has(selected.instance_id)?sceneEntity(model,revision,selected):null;
-    const clearSelection=!preserve||!!selected&&!retainedSelection;
+    const retained=retainSceneSelection(model,revision,selected,preserve,hidden);
+    const retainedSelection=retained.selection;
+    const clearSelection=retained.clear;
     this.presented=false;this.cancelCameraFrame();
     this.clearHighlights();this.clearBadges();this.cancelHover();
     // References are revision scoped; the owner re-sends whatever survives.
@@ -680,6 +689,31 @@ export class CadViewport {
     this.referenceLabels=labels?.slice();
     this.drawReferences();
     if(this.presented)this.viewer.update(true);
+  }
+  /** Highlight a native repair candidate or feature role in the real canvas.
+   * Resolves the published role entity for every matching occurrence; unmatched
+   * targets clear the highlight and a stale workspace/revision is ignored. */
+  setCandidateHighlight(target:NativeFeatureTarget|null){
+    if(!this.presented)return;
+    if(target){
+      const resolution=resolveNativeFeatureTarget(this.parts,this.revision,target,this.pickingWorkspace);
+      if(resolution.stale)return;
+      this.clearHighlights('suggest');
+      for(const entity of resolution.entities)if(this.visible.has(entity.instance_id))this.drawEntity(entity,'suggest');
+    }else this.clearHighlights('suggest');
+    this.viewer.update(true);
+  }
+  /** Preview a hovered feature from the native feature tree without mutating selection. */
+  setNativeHover(target:NativeFeatureTarget|null){
+    if(!this.presented)return;
+    if(target){
+      const resolution=resolveNativeFeatureTarget(this.parts,this.revision,target,this.pickingWorkspace);
+      if(resolution.stale)return;
+      this.clearHighlights('hover');
+      const visible=resolution.entities.filter(entity=>!!this.highlightTarget(entity));
+      if(visible.length)this.drawHoverOverlay(visible);
+    }else this.clearHighlights('hover');
+    this.viewer.update(true);
   }
   /** Temporarily route clicks of `mode` and badges to a composer without changing the viewport selection. */
   beginFacePicking(faces:FaceBadge[],pick:(entity:Entity,keepPicking:boolean)=>FaceBadge[],mode:SelectionMode='face'){
