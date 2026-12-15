@@ -78,6 +78,9 @@ pub struct CapturePart {
     pub bounds: crate::geometry::Bounds,
     pub volume: Option<f64>,
     pub coordinate_space: crate::geometry::CoordinateSpace,
+    /// Feature provenance published for the part (feature name to entity labels).
+    #[serde(default)]
+    pub features: std::collections::BTreeMap<String, Vec<String>>,
 }
 /// MCP keeps the PNG in a content block; all numeric metadata stays structured.
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -94,6 +97,10 @@ pub struct CaptureMetadata {
     pub width: u32,
     #[schemars(range(min = 1, max = 1200))]
     pub height: u32,
+    /// Numeric context tolerance in millimetres; rendered pixels are not
+    /// authoritative measurements.
+    #[schemars(range(min = 0.0))]
+    pub tolerance_mm: f64,
     #[schemars(length(max = 128))]
     pub numeric_context: Vec<CapturePart>,
 }
@@ -683,7 +690,8 @@ impl Core {
             .map(|part| {
                 serde_json::from_value::<CapturePart>(json!({
                     "instance_id":part["instance_id"],"bounds":part["bounds"],
-                    "volume":part["volume"],"coordinate_space":"part_local"
+                    "volume":part["volume"],"coordinate_space":"part_local",
+                    "features":part.get("features").cloned().unwrap_or_else(|| json!({}))
                 }))
             })
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -702,6 +710,7 @@ impl Core {
                 visible_part_ids: serde_json::from_value(json!(visible))?,
                 width: actual_width,
                 height: actual_height,
+                tolerance_mm: 1.0e-6,
                 numeric_context,
             },
             image: CaptureImage {

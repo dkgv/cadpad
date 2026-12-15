@@ -89,6 +89,198 @@ pub(crate) async fn read_project_model_file(directory: PathBuf, entry: &str) -> 
     read_project_model_bytes(directory, entry, false).await
 }
 
+fn fallback_python_catalog_entries(
+    python: &std::collections::BTreeMap<String, String>,
+    error: &Error,
+) -> Vec<Value> {
+    python
+        .keys()
+        .map(|path| {
+            json!({
+                "path": path,
+                "description": "",
+                "builders": [],
+                "recommended": null,
+                "diagnostic": error.to_string(),
+                "legacy": true,
+            })
+        })
+        .collect()
+}
+fn native_catalog_label(id: &str) -> String {
+    let stem = id.rsplit([':', '/']).next().unwrap_or(id);
+    let words = stem.replace(['_', '-'], " ");
+    let mut chars = words.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => id.to_owned(),
+    }
+}
+
+fn native_catalog_file_name(path: &str) -> String {
+    path.rsplit('/').next().unwrap_or(path).to_owned()
+}
+
+/// Native metadata shared by the live Explorer catalog and the saved-revision
+/// index. Parsing and local validation only: no worker, Python or generator runs.
+fn native_catalog_metadata(
+    path: &str,
+    document: Option<&crate::native::Document>,
+    available: bool,
+    diagnostic: Option<&str>,
+    legacy: bool,
+    read_only: bool,
+) -> Value {
+    let file_name = native_catalog_file_name(path);
+    let stem = file_name
+        .rsplit_once('.')
+        .map(|(name, _)| name)
+        .unwrap_or(&file_name);
+    let Some(document) = document else {
+        return json!({
+            "title": native_catalog_label(stem),
+            "name": native_catalog_label(stem),
+            "file_name": file_name,
+            "available": false,
+            "diagnostic": diagnostic,
+            "legacy": legacy,
+            "read_only": read_only,
+            "parts": 0,
+            "part_list": [],
+            "outputs": [],
+            "occurrences": [],
+            "generators": [],
+            "features": 0,
+            "parameters": 0,
+        });
+    };
+    let outputs: Vec<Value> = document
+        .outputs
+        .iter()
+        .map(|output| {
+            json!({
+                "id": output.id,
+                "name": native_catalog_label(&output.id),
+                "occurrences": output.occurrences,
+                "formats": output.formats,
+            })
+        })
+        .collect();
+    let part_list: Vec<Value> = document
+        .parts
+        .iter()
+        .map(|part| {
+            json!({
+                "id": part.id,
+                "name": part.name,
+                "features": part.features.len(),
+                "link": part.link.as_ref().map(|link| json!({
+                    "path": link.path,
+                    "part": link.part,
+                })),
+            })
+        })
+        .collect();
+    let occurrences: Vec<Value> = document
+        .occurrences
+        .iter()
+        .map(|occurrence| {
+            json!({
+                "id": occurrence.id,
+                "name": occurrence.name,
+                "part": occurrence.part,
+                "parent": occurrence.parent,
+            })
+        })
+        .collect();
+    let generators: Vec<Value> = document
+        .generators
+        .iter()
+        .map(|(id, generator)| {
+            json!({
+                "id": id,
+                "outputs": generator.outputs,
+                "description": generator.description,
+            })
+        })
+        .collect();
+    json!({
+        "title": document.name,
+        "name": document.name,
+        "file_name": file_name,
+        "available": available,
+        "diagnostic": diagnostic,
+        "legacy": legacy,
+        "read_only": read_only,
+        "parts": document.parts.len(),
+        "part_list": part_list,
+        "outputs": outputs,
+        "occurrences": occurrences,
+        "generators": generators,
+        "features": document.parts.iter().map(|part| part.features.len()).sum::<usize>(),
+        "parameters": document.parameters.len(),
+    })
+}
+
+fn native_catalog_files(sources: &std::collections::BTreeMap<String, String>) -> Vec<Value> {
+    let mut files = Vec::new();
+    for (path, source) in sources {
+        let entry = match crate::native::Document::parse(source.as_bytes()) {
+            Ok(document) => {
+                let compile_error = document.compile().err();
+                let available = compile_error.is_none();
+                let diagnostic = compile_error.as_ref().map(|error| error.to_string());
+                let metadata = native_catalog_metadata(
+                    path,
+                    Some(&document),
+                    available,
+                    diagnostic.as_deref(),
+                    false,
+                    false,
+                );
+                json!({
+                    "path": path,
+                    "description": "Native CAD model",
+                    "diagnostic": diagnostic,
+                    "builders": [{
+                        "id": "$native",
+                        "kind": "model_file",
+                        "label": document.name,
+                        "available": available,
+                        "reason": if available { String::new() } else { "The native model does not compile".into() },
+                        "line": 1
+                    }],
+                    "recommended": "$native",
+                    "native": metadata,
+                })
+            }
+            Err(error) => {
+                let legacy = error.code() == "LEGACY_PYTHON_MODEL";
+                let read_only = error.code() == "UNSUPPORTED_DOCUMENT_VERSION";
+                let diagnostic = error.to_string();
+                let metadata = native_catalog_metadata(
+                    path,
+                    None,
+                    false,
+                    Some(&diagnostic),
+                    legacy,
+                    read_only,
+                );
+                json!({
+                    "path": path,
+                    "description": "Native CAD model",
+                    "diagnostic": diagnostic,
+                    "builders": [],
+                    "legacy": legacy,
+                    "native": metadata,
+                })
+            }
+        };
+        files.push(entry);
+    }
+    files
+}
+
 async fn read_project_model_bytes(
     directory: PathBuf,
     entry: &str,
@@ -198,6 +390,14 @@ pub(crate) fn keep_model_view_entry(current: &crate::Inputs, loaded: &mut crate:
     let Some(source) = current.files.get(&current.entry_point) else {
         return;
     };
+    // A native model view's entry is a real project file: keep pointing at it,
+    // with whatever content the folder now holds.
+    if crate::native::project::is_native_path(&current.entry_point) {
+        if loaded.files.contains_key(&current.entry_point) {
+            loaded.entry_point = current.entry_point.clone();
+        }
+        return;
+    }
     if !portable::is_generated_entry(source) {
         return;
     }
@@ -409,6 +609,53 @@ impl Core {
         entry: String,
         builder: Option<String>,
     ) -> Result<Value> {
+        if crate::native::project::is_native_path(&entry) {
+            let relative = entry.clone();
+            let root = directory.clone();
+            let (document, digest) = tokio::task::spawn_blocking(move || -> Result<_> {
+                crate::validate_path(&relative)?;
+                let root = root.canonicalize()?;
+                let path = portable::checked_path(&root, &relative)?;
+                let metadata = std::fs::symlink_metadata(&path)?;
+                if !metadata.file_type().is_file() || metadata.len() > 8 * 1024 * 1024 {
+                    return Err(Error::domain(
+                        "INVALID_DOCUMENT",
+                        "Native models are regular files under 8 MiB",
+                    ));
+                }
+                let bytes = std::fs::read(&path)?;
+                let digest = portable::bytes_hash(&bytes);
+                Ok((crate::native::Document::parse(&bytes)?, digest))
+            })
+            .await
+            .map_err(|_| Error::domain("IO_ERROR", "Could not read native model"))??;
+            let compiled = document.compile()?;
+            let option = json!({
+                "id": "$native",
+                "label": document.name,
+                "available": true,
+                "reason": "",
+                "line": 1,
+                "kind": "model_file",
+                "inference": "native",
+                "source": null,
+            });
+            return Ok(json!({
+                "options": [option],
+                "recommended": "$native",
+                "has_main": false,
+                "direct": true,
+                "diagnostic": null,
+                "source_hash": digest,
+                "native": {
+                    "title": document.name,
+                    "parts": document.parts.len(),
+                    "features": document.parts.iter().map(|part| part.features.len()).sum::<usize>(),
+                    "parameters": compiled.parameters,
+                    "digest": compiled.digest,
+                }
+            }));
+        }
         let text = tokio::task::spawn_blocking(move || -> Result<_> {
             crate::validate_path(&entry)?;
             let root = directory.canonicalize()?;
@@ -469,7 +716,88 @@ impl Core {
                 .collect::<std::collections::BTreeMap<_, _>>()
         };
         sources.extend(overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
-        self.index_sources(&sources).await
+        let native = sources
+            .iter()
+            .filter(|(path, _)| crate::native::project::is_native_path(path))
+            .map(|(path, source)| (path.clone(), source.clone()))
+            .collect::<Vec<_>>();
+        let python = sources
+            .iter()
+            .filter(|(path, _)| !crate::native::project::is_native_path(path))
+            .map(|(path, source)| (path.clone(), source.clone()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let mut files = Vec::new();
+        for (path, source) in &native {
+            match crate::native::Document::parse(source.as_bytes()) {
+                Ok(document) => {
+                    let compile_error = document.compile().err();
+                    let available = compile_error.is_none();
+                    let diagnostic = compile_error.as_ref().map(|error| error.to_string());
+                    let metadata = native_catalog_metadata(
+                        path,
+                        Some(&document),
+                        available,
+                        diagnostic.as_deref(),
+                        false,
+                        false,
+                    );
+                    files.push(json!({
+                        "path": path,
+                        "description": document.description.chars().take(240).collect::<String>(),
+                        "builders": [{
+                            "id": "$native",
+                            "label": document.name,
+                            "available": available,
+                            "reason": if available { String::new() } else { "The native model does not compile".into() },
+                            "line": 1,
+                            "kind": "model_file",
+                            "inference": "native",
+                        }],
+                        "recommended": "$native",
+                        "diagnostic": diagnostic,
+                        "native": metadata,
+                    }))
+                }
+                Err(error) => {
+                    let legacy = error.code() == "LEGACY_PYTHON_MODEL";
+                    let read_only = error.code() == "UNSUPPORTED_DOCUMENT_VERSION";
+                    let diagnostic = error.to_string();
+                    let metadata = native_catalog_metadata(
+                        path,
+                        None,
+                        false,
+                        Some(&diagnostic),
+                        legacy,
+                        read_only,
+                    );
+                    files.push(json!({
+                        "path": path,
+                        "description": "",
+                        "builders": [],
+                        "recommended": null,
+                        "diagnostic": diagnostic,
+                        "legacy": legacy,
+                        "native": metadata,
+                    }))
+                }
+            }
+        }
+        if !python.is_empty() {
+            match self.index_sources(&python).await {
+                Ok(mut indexed) => {
+                    if let Some(entries) = indexed["files"].as_array_mut() {
+                        files.append(entries);
+                    }
+                }
+                Err(error) => {
+                    // Never let Python analysis errors or a missing Python sidecar
+                    // block native (.cadpad) and exchange (.step/.stl) discovery.
+                    files.extend(fallback_python_catalog_entries(&python, &error));
+                }
+            }
+        }
+        files.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+        Ok(json!({"files": files}))
     }
     /// STL files already stored in the project folder. Scratchpads have none.
     pub async fn project_meshes(&self, workspace: &str) -> Result<Value> {
@@ -742,7 +1070,7 @@ impl Core {
             .thumbnail_cell(key)
             .await
             .get_or_try_init(|| {
-                self.build_thumbnail_meshes(entry, builder, asset, inputs, directory)
+                self.build_thumbnail_meshes(entry, builder, asset, inputs, directory, part)
             })
             .await?
             .clone();
@@ -782,6 +1110,57 @@ impl Core {
         )
     }
 
+    /// Native preview through the OCCT worker. No Python interpretation.
+    async fn build_native_thumbnail_meshes(
+        &self,
+        entry: &str,
+        inputs: crate::Inputs,
+        directory: PathBuf,
+        part: Option<&str>,
+    ) -> Result<Value> {
+        let source = inputs.files.get(entry).ok_or_else(|| {
+            Error::domain(
+                "NOT_FOUND",
+                "The native model is no longer in this revision",
+            )
+        })?;
+        let document = crate::native::Document::parse(source.as_bytes())?;
+        let compiled = crate::native::project::compile_entry(&document, entry, &inputs)?;
+        let config = crate::native::worker_config(&self.config).ok_or_else(|| {
+            Error::domain(
+                "WORKER_UNAVAILABLE",
+                "Native previews require the OCCT worker",
+            )
+        })?;
+        let (_send, cancel) = tokio::sync::watch::channel(false);
+        let (admission, slot) = self.native_construction(cancel.clone()).await?;
+        let scratch = tempfile::tempdir()?;
+        let mut worker =
+            crate::Worker::spawn_admitted(&config, scratch.path().join("cache"), None, admission)
+                .await?;
+        let result = async {
+            worker
+                .request(
+                    "native-thumbnail",
+                    "build",
+                    json!({"plan":compiled.plan,"generate_mesh":false,"source_root":directory}),
+                    cancel.clone(),
+                )
+                .await?;
+            let thumbnail = match part {
+                Some(part) => json!({"instance_id": part}),
+                None => json!({}),
+            };
+            worker
+                .request("native-thumbnail", "thumbnail", thumbnail, cancel)
+                .await
+        }
+        .await;
+        let _ = worker.stop().await;
+        drop(slot);
+        Ok(result?["data"].clone())
+    }
+
     /// Build one builder in a clean interpreter and return `{"parts": {name: base64 STL}}`.
     async fn build_thumbnail_meshes(
         &self,
@@ -790,7 +1169,13 @@ impl Core {
         asset: Option<&str>,
         inputs: crate::Inputs,
         directory: PathBuf,
+        part: Option<&str>,
     ) -> Result<Value> {
+        if crate::native::project::is_native_path(entry) {
+            return self
+                .build_native_thumbnail_meshes(entry, inputs, directory, part)
+                .await;
+        }
         let (_sender, cancel) = tokio::sync::watch::channel(false);
         let offer = self.preview_standby.lock().unwrap().take();
         let (reply, receive) = tokio::sync::oneshot::channel();
@@ -1190,6 +1575,26 @@ impl Core {
         overrides: &std::collections::BTreeMap<String, String>,
     ) -> Result<(String, crate::Job)> {
         let _memory = self.pin_workspace(workspace).await?;
+        // A project `.cadpad` opens as a model view of its project, like a Python
+        // model: it shares the folder binding (so edits are saved back to the file)
+        // and every project file (so `part.link` resolves). One view per file is
+        // reused while it is in step with disk or still holds unsaved edits.
+        let native = crate::native::project::is_native_path(entry);
+        if native {
+            if !matches!(builder, "$native" | "$file" | "") {
+                return Err(Error::domain(
+                    "INVALID_REQUEST",
+                    "Native models do not have Python builders",
+                ));
+            }
+            if check_requirements
+                && overrides.is_empty()
+                && let Some(reused) = self.reusable_native_view(workspace, entry, actor).await?
+            {
+                return Ok(reused);
+            }
+        }
+        let builder = if native { "$native" } else { builder };
         let standalone_stl =
             builder == MODEL_FILE_BUILDER && portable::model_file_format(entry) == Some("stl");
         // Opening a model executes the selected disk sources in a private view.
@@ -1386,6 +1791,8 @@ impl Core {
                         .unwrap_or_else(|| workspace.into()),
                 ),
                 model_source_revision: Some(revision.into()),
+                native_entry: crate::native::project::is_native_path(entry)
+                    .then(|| entry.to_owned()),
                 schema_version: source.schema_version,
                 id: workspace_id.clone(),
                 current: base.clone(),
@@ -1409,6 +1816,21 @@ impl Core {
             inputs
                 .files
                 .extend(overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
+            // A native view is its file from the first revision on, so its
+            // document can be read and edited before the first build finishes.
+            if native && inputs.files.contains_key(entry) {
+                let entry_changed = inputs.entry_point != entry;
+                inputs.entry_point = entry.to_owned();
+                if entry_changed {
+                    inputs.parameters = inputs
+                        .files
+                        .get(entry)
+                        .and_then(|source| crate::native::Document::parse(source.as_bytes()).ok())
+                        .and_then(|document| document.compile().ok())
+                        .and_then(|compiled| serde_json::to_value(compiled.parameters).ok())
+                        .unwrap_or_else(|| json!({}));
+                }
+            }
             let initial = crate::Revision {
                 id: base.clone(),
                 parent: None,
@@ -1577,7 +1999,9 @@ impl Core {
             let text = source["source"].as_str().unwrap_or_default().to_string();
             // Empty Explorer → New Model files are the entry themselves so
             // allow_empty applies and the assistant edits this path in place.
-            if portable::is_starter_source(&text) {
+            // A native document is always its own entry: it compiles against
+            // the project's files without a Python adapter.
+            if portable::is_starter_source(&text) || crate::native::project::is_native_path(entry) {
                 (text, None, true)
             } else {
                 (
@@ -1684,139 +2108,6 @@ impl Core {
             .to_string();
         Ok(adapter)
     }
-    /// Change the target Python builder inside an already staged source draft.
-    /// The analyzer sees the draft's edited files, and the same base/owner checks
-    /// used by source updates prevent applying a builder to a moved revision.
-    pub(crate) async fn select_draft_builder(
-        &self,
-        workspace: &str,
-        base: &str,
-        draft_id: &str,
-        entry: &str,
-        builder: &str,
-        actor: &str,
-    ) -> Result<crate::Draft> {
-        let _memory = self.pin_workspace(workspace).await?;
-        portable::relative(entry)?;
-        if !entry.to_ascii_lowercase().ends_with(".py") {
-            return Err(Error::domain(
-                "INVALID_REQUEST",
-                "Builder selection requires a Python entry file",
-            ));
-        }
-        let snapshot = {
-            let all = self.workspace(workspace).await?;
-            let ws = all
-                .get(workspace)
-                .ok_or_else(|| Error::domain("APP_UNAVAILABLE", "Unknown workspace"))?;
-            if ws.stored.current != base {
-                return Err(Error::domain(
-                    "REVISION_CONFLICT",
-                    "Expected base is no longer current",
-                ));
-            }
-            let draft = ws.stored.drafts.load(draft_id).await?;
-            if draft.actor != actor || draft.base_revision != base {
-                return Err(Error::domain(
-                    "REVISION_CONFLICT",
-                    "Draft ownership or base mismatch",
-                ));
-            }
-            draft.as_ref().clone()
-        };
-        let adapter = self
-            .project_builder_adapter(workspace, draft_id, entry, builder)
-            .await?;
-        let mut all = self.workspace(workspace).await?;
-        self.ensure_actor_active(actor)?;
-        let ws = all
-            .get_mut(workspace)
-            .ok_or_else(|| Error::domain("APP_UNAVAILABLE", "Unknown workspace"))?;
-        if ws.stored.current != base {
-            return Err(Error::domain(
-                "REVISION_CONFLICT",
-                "Expected base is no longer current",
-            ));
-        }
-        let mut draft = ws.stored.drafts.load(draft_id).await?.as_ref().clone();
-        if draft.actor != actor
-            || draft.base_revision != base
-            || draft.inputs.files != snapshot.inputs.files
-        {
-            return Err(Error::domain(
-                "REVISION_CONFLICT",
-                "Draft changed while selecting a builder",
-            ));
-        }
-        set_builder_entry(&mut draft.inputs, adapter);
-        portable::validate_inputs(&draft.inputs)?;
-        let mut next = ws.stored.clone();
-        next.drafts.insert(draft.id.clone(), draft.clone());
-        self.persist(&next).await?;
-        ws.stored = next;
-        Ok(draft)
-    }
-    pub(crate) async fn source_draft_snapshot(
-        &self,
-        workspace: &str,
-        base: &str,
-        draft_id: &str,
-        actor: &str,
-    ) -> Result<crate::Draft> {
-        let all = self.workspace(workspace).await?;
-        let ws = all
-            .get(workspace)
-            .ok_or_else(|| Error::domain("APP_UNAVAILABLE", "Unknown workspace"))?;
-        if ws.stored.current != base {
-            return Err(Error::domain(
-                "REVISION_CONFLICT",
-                "Expected base is no longer current",
-            ));
-        }
-        let draft = ws.stored.drafts.load(draft_id).await?;
-        if draft.actor != actor || draft.base_revision != base {
-            return Err(Error::domain(
-                "REVISION_CONFLICT",
-                "Draft ownership or base mismatch",
-            ));
-        }
-        Ok(draft.as_ref().clone())
-    }
-    pub(crate) async fn rollback_source_draft(
-        &self,
-        workspace: &str,
-        base: &str,
-        draft_id: &str,
-        actor: &str,
-        previous: Option<crate::Draft>,
-    ) -> Result<()> {
-        let mut all = self.workspace(workspace).await?;
-        let ws = all
-            .get_mut(workspace)
-            .ok_or_else(|| Error::domain("APP_UNAVAILABLE", "Unknown workspace"))?;
-        if ws.stored.current != base {
-            return Err(Error::domain(
-                "REVISION_CONFLICT",
-                "Project changed while reverting an invalid builder selection",
-            ));
-        }
-        let current = ws.stored.drafts.load(draft_id).await?;
-        if current.actor != actor || current.base_revision != base {
-            return Err(Error::domain(
-                "REVISION_CONFLICT",
-                "Draft ownership or base mismatch",
-            ));
-        }
-        let mut next = ws.stored.clone();
-        if let Some(previous) = previous {
-            next.drafts.insert(draft_id.to_owned(), previous);
-        } else {
-            next.drafts.remove(draft_id);
-        }
-        self.persist(&next).await?;
-        ws.stored = next;
-        Ok(())
-    }
     /// The Explorer catalog describes disk, never the saved revision's layout.
     /// Fingerprints only avoid repeating Python analysis; every call reads disk.
     pub async fn project_source_catalog(
@@ -1866,6 +2157,7 @@ impl Core {
             }
         };
         if let Some(directory) = directory {
+            let export_root = directory.clone();
             let (mut sources, (models, directories)) =
                 tokio::try_join!(Self::catalog_sources(directory.clone()), async move {
                     tokio::task::spawn_blocking(move || {
@@ -1875,11 +2167,70 @@ impl Core {
                     .map_err(|_| Error::domain("IO_ERROR", "Could not list project models"))?
                 })?;
             sources.extend(overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
-            let observed = crate::hash(&serde_json::to_string(&(&sources, &models, &directories))?);
+            // STLs exported from a listed source nest under it in the Explorer.
+            let export_links = {
+                let (models, sources) = (models.clone(), sources.clone());
+                tokio::task::spawn_blocking(move || {
+                    crate::exports::links(&export_root, &models, &sources)
+                })
+                .await
+                .unwrap_or_default()
+            };
+            let link_key: Vec<_> = export_links
+                .iter()
+                .map(|(path, link)| (path, &link.source, &link.builder, link.stale))
+                .collect();
+            // Without export links the fingerprint keeps its original shape.
+            let observed = if link_key.is_empty() {
+                crate::hash(&serde_json::to_string(&(&sources, &models, &directories))?)
+            } else {
+                crate::hash(&serde_json::to_string(&(
+                    &sources,
+                    &models,
+                    &directories,
+                    link_key,
+                ))?)
+            };
             if fingerprint == Some(observed.as_str()) {
                 return Ok(json!({"unchanged":true,"fingerprint":observed}));
             }
-            let mut index = self.index_sources(&sources).await?;
+            // Native entries are indexed in Rust without executing Python. A
+            // mixed folder sends only its Python sources to the interpreter;
+            // a native-only project never requires one.
+            let (native_sources, python_sources): (
+                std::collections::BTreeMap<_, _>,
+                std::collections::BTreeMap<_, _>,
+            ) = sources.iter().fold(
+                Default::default(),
+                |(mut native, mut python), (path, source)| {
+                    if crate::native::project::is_native_path(path) {
+                        native.insert(path.clone(), source.clone());
+                    } else {
+                        python.insert(path.clone(), source.clone());
+                    }
+                    (native, python)
+                },
+            );
+            let mut index = if python_sources.is_empty() {
+                json!({"files": []})
+            } else {
+                match self.index_sources(&python_sources).await {
+                    Ok(indexed) => indexed,
+                    Err(error) => json!({
+                        "files": fallback_python_catalog_entries(&python_sources, &error)
+                    }),
+                }
+            };
+            let native_files = native_catalog_files(&native_sources);
+            if let Some(files) = index["files"].as_array_mut() {
+                files.extend(native_files);
+                files.sort_by(|a, b| {
+                    a["path"]
+                        .as_str()
+                        .unwrap_or("")
+                        .cmp(b["path"].as_str().unwrap_or(""))
+                });
+            }
             // Preview the exact disk text that was indexed, including new files.
             if let Some(files) = index["files"].as_array_mut() {
                 for file in files {
@@ -1891,13 +2242,19 @@ impl Core {
             if let Some(files) = index["files"].as_array_mut() {
                 files.extend(models.into_iter().map(|path| {
                     let name = path.rsplit('/').next().unwrap();
-                    json!({
+                    let mut file = json!({
                         "path": path, "description": "CAD file", "diagnostic": null,
                         "builders": [{
                             "id": MODEL_FILE_BUILDER, "kind": "model_file", "label": name,
                             "available": true, "reason": "", "line": 0
                         }]
-                    })
+                    });
+                    if let Some(link) = export_links.get(&path) {
+                        file["exported_from"] =
+                            json!({"source": link.source, "builder": link.builder});
+                        file["stale"] = json!(link.stale);
+                    }
+                    file
                 }));
             }
             index["directories"] = json!(directories);
@@ -1951,9 +2308,8 @@ impl Core {
                 }
                 sources.insert(
                     path,
-                    String::from_utf8(bytes).map_err(|_| {
-                        Error::domain("INVALID_REQUEST", "Python source must be UTF-8")
-                    })?,
+                    String::from_utf8(bytes)
+                        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
                 );
             }
             sources.retain(|_, source| {
@@ -1977,9 +2333,16 @@ impl Core {
         params: Value,
         cancel: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Value> {
+        // Source indexing and entry analysis are Python AST methods. Never send
+        // them to the OCCT worker, even when native is the default executable.
+        let mut config = self.config.python_worker().ok_or_else(|| {
+            Error::domain(
+                "WORKER_UNAVAILABLE",
+                "Python source analysis requires the Python worker",
+            )
+        })?;
         let (admission, _construction) = self.native_construction(cancel.clone()).await?;
         let cache = self.root.join("entry-analysis").join(crate::id());
-        let mut config = self.config.clone();
         config.limits.operation_timeout_ms = 15000;
         let result = async {
             let mut worker =
@@ -2291,5 +2654,62 @@ impl SourceIndexCache {
             entries.pop_front();
         }
         entries.push_back((key, value));
+    }
+}
+
+#[cfg(test)]
+mod native_catalog_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn native_catalog_publishes_named_outputs_parts_and_legacy_errors_without_executing() {
+        let document = crate::native::project::starter("bracket");
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            "cad/bracket.cadpad".into(),
+            String::from_utf8(document.to_bytes().unwrap()).unwrap(),
+        );
+        sources.insert(
+            "legacy.cadpad".into(),
+            "import cadquery as cq\ndef build(context):\n    pass\n".into(),
+        );
+        sources.insert("broken.cadpad".into(), "{not json".into());
+        let files = native_catalog_files(&sources);
+        let entry = files
+            .iter()
+            .find(|entry| entry["path"] == "cad/bracket.cadpad")
+            .unwrap();
+        assert_eq!(entry["builders"][0]["id"], "$native");
+        assert_eq!(entry["builders"][0]["kind"], "model_file");
+        assert_eq!(entry["builders"][0]["available"], true);
+        assert_eq!(entry["native"]["file_name"], "bracket.cadpad");
+        assert_eq!(entry["native"]["name"], entry["builders"][0]["label"]);
+        assert_eq!(entry["native"]["available"], true);
+        assert_eq!(entry["native"]["legacy"], false);
+        assert_eq!(entry["native"]["parts"], 1);
+        assert_eq!(entry["native"]["part_list"][0]["name"], "body");
+        assert_eq!(entry["native"]["outputs"][0]["id"], "out:main");
+        assert_eq!(entry["native"]["outputs"][0]["name"], "Main");
+        assert_eq!(entry["native"]["occurrences"][0]["name"], "body");
+
+        let legacy = files
+            .iter()
+            .find(|entry| entry["path"] == "legacy.cadpad")
+            .unwrap();
+        assert_eq!(legacy["legacy"], true);
+        assert!(legacy["builders"].as_array().unwrap().is_empty());
+        assert_eq!(legacy["native"]["legacy"], true);
+        assert_eq!(legacy["native"]["available"], false);
+        assert!(legacy["diagnostic"].as_str().unwrap().contains("Python"));
+
+        let broken = files
+            .iter()
+            .find(|entry| entry["path"] == "broken.cadpad")
+            .unwrap();
+        assert_eq!(broken["native"]["available"], false);
+        assert_eq!(broken["native"]["legacy"], false);
+        assert!(broken["builders"].as_array().unwrap().is_empty());
+        assert!(broken["diagnostic"].as_str().is_some());
     }
 }

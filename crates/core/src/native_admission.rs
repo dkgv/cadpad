@@ -381,6 +381,76 @@ mod tests {
         assert!(!core.root.join("runs").exists());
     }
     #[tokio::test]
+    async fn identical_concurrent_builds_share_one_in_flight_job() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::open(
+            temp.path().join("app"),
+            WorkerConfig::bundled("unused-worker".into()),
+        )
+        .await
+        .unwrap();
+        let _held = fill(&core.root);
+        let ws = core.create_workspace("test").await.unwrap();
+        let project = core.get_project(&ws).await.unwrap();
+        let rev = project["revision"].as_str().unwrap();
+        let before = project["activity"].as_array().map_or(0, Vec::len);
+        let mut jobs = Vec::new();
+        for _ in 0..2 {
+            let draft = core
+                .update_source(&ws, rev, None, std::collections::BTreeMap::new(), "test")
+                .await
+                .unwrap();
+            jobs.push(core.build(&ws, rev, &draft.id, "test").await.unwrap());
+        }
+        waiting(&core).await;
+        // The second request joined the first instead of queueing another worker.
+        assert_eq!(jobs[0].id, jobs[1].id);
+        let all = core.get_project(&ws).await.unwrap();
+        assert_eq!(all["activity"].as_array().unwrap().len(), before + 1);
+        core.cancel_job(&ws, &jobs[0].id).await.unwrap();
+    }
+    #[tokio::test]
+    async fn a_failed_recovery_build_is_not_retried_until_explicit_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::open(
+            temp.path().join("app"),
+            WorkerConfig::bundled("unused-worker".into()),
+        )
+        .await
+        .unwrap();
+        let ws = core.create_workspace("test").await.unwrap();
+        let rev = core.get_project(&ws).await.unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let timeout = crate::Error::Domain {
+            code: "RESOURCE_LIMIT".into(),
+            message: "Building crank \u{2192} thread exceeded 60 seconds.".into(),
+            details: serde_json::json!({"kind":"build_timeout","feature":"thread"}),
+        };
+        core.record_recovery_failure(&ws, &rev, &timeout);
+        for _ in 0..3 {
+            let (_send, cancel) = watch::channel(false);
+            let error = core
+                .verified_worker(&ws, &rev, cancel)
+                .await
+                .err()
+                .expect("A recorded timeout must fail fast");
+            assert_eq!(error.code(), "RESOURCE_LIMIT");
+            assert!(error.to_string().contains("exceeded 60 seconds"));
+        }
+        // Failing fast never starts a run or a worker.
+        assert!(!core.root.join("runs").exists());
+        assert!(!core.root.join("artifacts").exists());
+        // Cancellations are not crashes and are not remembered.
+        core.clear_recovery_failure(&ws);
+        core.record_recovery_failure(&ws, &rev, &crate::Error::domain("CANCELLED", "x"));
+        assert!(core.recorded_recovery_failure(&ws, &rev).is_none());
+        core.record_recovery_failure(&ws, &rev, &timeout);
+        core.clear_recovery_failure(&ws);
+        assert!(core.recorded_recovery_failure(&ws, &rev).is_none());
+    }
+    #[tokio::test]
     async fn recovery_wait_rechecks_revision_and_cancel_before_source_materialization() {
         for stale in [false, true] {
             let temp = tempfile::tempdir().unwrap();

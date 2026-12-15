@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! Shared application domain: immutable drafts, supervised candidate workers, and
 //! serialized revision commits. UI and agent transports call this same core.
 pub mod actors;
@@ -5,6 +6,7 @@ pub mod annotations;
 pub mod artifacts;
 pub mod attachments;
 pub mod cache;
+pub mod cadpack;
 pub mod collision;
 pub mod constraints;
 mod construction;
@@ -13,26 +15,30 @@ mod display_probe;
 mod display_reuse;
 pub mod dynamics;
 pub mod events;
+mod exports;
 pub mod geometry;
 mod geometry_cache;
 pub mod kinematics;
 pub mod mates;
 pub mod mesh_canonical;
 pub mod mesh_delta;
-mod mesh_edit_store;
-pub mod mesh_ops;
-pub mod mesh_reconcile;
-mod mesh_reading;
 mod mesh_edit;
+mod mesh_edit_store;
 mod mesh_extend;
 mod mesh_flush;
 mod mesh_move_edge;
+pub mod mesh_ops;
+mod mesh_reading;
+pub mod mesh_reconcile;
 mod mesh_source;
 mod mesh_step;
 mod mesh_surface;
 pub mod mesh_thumbnail;
+pub mod migration;
 pub mod motion;
+pub mod native;
 pub mod native_admission;
+mod native_views;
 pub mod origins;
 pub mod paths;
 pub mod placements;
@@ -52,7 +58,7 @@ pub mod runtime;
 mod snapshots;
 mod source_files;
 mod source_store;
-mod stl_model;
+pub mod stl_model;
 pub use stl_model::StlPreviewSink;
 pub mod threemf;
 pub mod tools;
@@ -134,11 +140,7 @@ pub struct Inputs {
 impl Default for Inputs {
     fn default() -> Self {
         Self {
-            files: BTreeMap::from([(
-                "model.py".into(),
-                portable::STARTER_SOURCE.into(),
-            )])
-            .into(),
+            files: BTreeMap::from([("model.py".into(), portable::STARTER_SOURCE.into())]).into(),
             parameters: json!({}),
             annotations: json!([]),
             mechanism: json!({}),
@@ -196,6 +198,9 @@ pub struct Job {
     #[serde(default)]
     pub kind: JobKind,
     pub id: String,
+    /// One id from Explorer open through build, publication and first pick.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub correlation_id: String,
     pub draft_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_id: Option<String>,
@@ -216,6 +221,10 @@ struct StoredWorkspace {
     model_parent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model_source_revision: Option<String>,
+    /// Set on a model view of a project `.cadpad` file: its project-relative path.
+    /// Kept in archived stubs so a view can be found again without loading it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_entry: Option<String>,
     schema_version: u32,
     id: String,
     current: String,
@@ -317,6 +326,11 @@ pub struct Core {
     construction_slots: Arc<tokio::sync::Semaphore>,
     worker_cache: Arc<worker_cache::WorkerCache>,
     native_admission_gate: Arc<Mutex<()>>,
+    /// Committed revisions whose last native recovery build timed out or
+    /// crashed the worker, by (workspace, revision). Further recoveries fail
+    /// fast with the same error instead of rebuilding in a loop; cleared by an
+    /// explicit retry (`clear_recovery_failure`, a queued build) or a new revision.
+    recovery_failures: Arc<std::sync::Mutex<HashMap<(String, String), (String, String, Value)>>>,
     requirement_runs: Arc<run_queue::Runs>,
     placement_searches: Arc<run_queue::Runs>,
     requirement_status_refreshes: Arc<requirements::run::StatusRefreshQueue>,
@@ -348,14 +362,14 @@ fn validate_path(path: &str) -> Result<()> {
         || Path::new(path)
             .components()
             .any(|c| !matches!(c, Component::Normal(_)))
-        || !path.ends_with(".py")
+        || !(path.ends_with(".py") || crate::native::project::is_native_path(path))
         || path
             .split('/')
             .any(|s| matches!(s, ".venv" | "revisions" | "assets") || s.starts_with('.'))
     {
         return Err(Error::domain(
             "INVALID_REQUEST",
-            "Source paths must be relative .py files inside the workspace",
+            "Source paths must be relative .py or .cadpad files inside the workspace",
         ));
     }
     Ok(())
@@ -464,6 +478,7 @@ impl Core {
             workspaces,
             worker_cache,
             native_admission_gate: Arc::new(Mutex::new(())),
+            recovery_failures: Arc::default(),
             requirement_views: Arc::default(),
             source_indexes: Arc::default(),
             attachments: Arc::default(),
@@ -529,10 +544,15 @@ impl Core {
         let title = format!("Untitled {}", workspaces.len() + 1);
         let workspace_id = id();
         let revision_id = id();
+        let inputs = if self.config.is_native_worker() {
+            crate::native::project::starter_inputs(&title)?
+        } else {
+            Inputs::default()
+        };
         let revision = Revision {
             id: revision_id.clone(),
             parent: None,
-            inputs: Inputs::default(),
+            inputs,
             model: json!({"parts":[]}),
             actor: actor.into(),
             restored_from: None,
@@ -541,6 +561,7 @@ impl Core {
             ephemeral,
             model_parent: None,
             model_source_revision: None,
+            native_entry: None,
             geometry_cache: Value::Null,
             requirements: BTreeMap::new(),
             job_snapshots: Snapshots::default(),
@@ -578,21 +599,27 @@ impl Core {
     pub async fn list_workspaces(&self) -> Vec<String> {
         self.workspaces.lock().await.keys().cloned().collect()
     }
-    /// Workspace ids that may be exposed by user and agent listings.
-    /// Internal maintenance and forget-all paths use [`Self::list_workspaces`]
-    /// so ephemeral model/replay views still participate in cleanup.
-    pub(crate) async fn list_visible_workspaces(&self) -> Vec<String> {
-        self.workspaces
-            .lock()
-            .await
-            .iter()
-            .filter(|(_, workspace)| !workspace.stored.ephemeral)
-            .map(|(id, _)| id.clone())
-            .collect()
-    }
     /// Admission checks must not hash display buffers or evaluate live motion.
     pub async fn has_workspace(&self, workspace_id: &str) -> bool {
         self.workspaces.lock().await.contains_key(workspace_id)
+    }
+    /// Whether legacy Python source tools and builds can run in this runtime.
+    /// A native-only configuration without a configured, existing Python
+    /// worker keeps Python out of the product even if the rollback switch is on.
+    pub fn legacy_python_available(&self) -> bool {
+        if !crate::tools::legacy_python_enabled() {
+            return false;
+        }
+        if !self.config.is_native_worker() {
+            return true;
+        }
+        self.config.python_worker().is_some_and(|config| {
+            config.executable.is_file()
+                || config
+                    .module_path
+                    .as_ref()
+                    .is_some_and(|path| path.is_dir())
+        })
     }
     pub async fn get_project(&self, workspace_id: &str) -> Result<Value> {
         let _memory = self.pin_workspace(workspace_id).await?;
@@ -643,7 +670,12 @@ impl Core {
                 activity.drain(..activity.len() - 50);
             }
             let model_entry = project_entry::inputs_model_entry(&revision.inputs)
-                .map(|(entry, builder)| json!({"entry": entry, "builder": builder}));
+                .map(|(entry, builder)| json!({"entry": entry, "builder": builder}))
+                .or_else(|| {
+                    crate::native::is_native(&revision.inputs).then(
+                        || json!({"entry": revision.inputs.entry_point, "builder": "$native"}),
+                    )
+                });
             let mut project = json!({"workspace_id":workspace_id,"revision":revision.id,"display_generation":ws.display_epoch.as_str(),"display_error":display_error,"files":revision.inputs.files.keys().collect::<Vec<_>>(),
             "parameters":revision.inputs.parameters,"entry_point":revision.inputs.entry_point,"model_entry":model_entry,"activity":activity,"total_jobs":ws.stored.jobs.len(),"protocol_version":1,
             "assets":revision.inputs.assets,"dependencies":revision.inputs.dependencies,"annotations":revision.inputs.annotations,"mechanism":revision.inputs.mechanism,"motion":motion,"external_tracking":ws.stored.project.is_some()||ws.stored.python_origin.is_some(),"recordings":ws.stored.recordings.values().collect::<Vec<_>>(),
@@ -720,6 +752,12 @@ impl Core {
         let _memory = self.pin_workspace(workspace_id).await?;
         for (path, source) in &changes {
             validate_path(path)?;
+            if path.ends_with(".cadpad") {
+                return Err(Error::domain(
+                    "INVALID_REQUEST",
+                    "Native .cadpad documents must be edited via `edit_native`, not `update_source`",
+                ));
+            }
             if source.len() > 1024 * 1024 {
                 return Err(Error::domain(
                     "INVALID_REQUEST",
@@ -857,7 +895,48 @@ impl Core {
                     "Draft ownership or base mismatch",
                 ));
             }
+            let approval_directory = crate::projects::approval_directory(
+                &self.root,
+                ws.stored.project_directory(),
+                workspace_id,
+            );
+            crate::projects::require_native_generator_approval(
+                &draft.inputs,
+                &approval_directory,
+            )?;
+            // An identical build (same base, inputs and actor) already queued or
+            // running is shared: a second worker would repeat the same work.
+            if kind == JobKind::Build {
+                let fingerprint = portable::fingerprint(&draft.inputs)?;
+                for existing in ws.stored.jobs.values() {
+                    if existing.kind != JobKind::Build
+                        || !matches!(existing.state, JobState::Queued | JobState::Running)
+                        || existing.actor != actor
+                        || !ws.cancellation.contains_key(&existing.id)
+                    {
+                        continue;
+                    }
+                    let Some(snapshot_id) = existing.snapshot_id.as_deref() else {
+                        continue;
+                    };
+                    if ws
+                        .stored
+                        .job_snapshots
+                        .header(snapshot_id)
+                        .is_none_or(|header| header.input_fingerprint != fingerprint)
+                    {
+                        continue;
+                    }
+                    let snapshot = ws.stored.job_snapshots.load(snapshot_id).await?;
+                    if snapshot.base_revision == base && snapshot.fresh_build == draft.fresh_build
+                    {
+                        return Ok(existing.clone());
+                    }
+                }
+            }
             construction::check_job_capacity(&workspaces, workspace_id, actor)?;
+            // An explicit new build is the user's retry of a failed recovery.
+            self.clear_recovery_failure(workspace_id);
             let ws = workspaces.get_mut(workspace_id).unwrap();
             let mut next = ws.stored.clone();
             let (job, snapshot) = Self::register_job(&mut next, &draft, actor, kind);
@@ -892,10 +971,12 @@ impl Core {
     }
 
     fn job_for_snapshot(draft: &Draft, actor: &str, kind: JobKind, snapshot_id: String) -> Job {
+        let id = id();
         Job {
             kind,
             snapshot_id: Some(snapshot_id),
-            id: id(),
+            id: id.clone(),
+            correlation_id: id,
             draft_id: draft.id.clone(),
             actor: actor.into(),
             state: JobState::Queued,
@@ -946,19 +1027,22 @@ impl Core {
         portable::validate_inputs(inputs)?;
         self.validate_asset_budget(inputs).await?;
         let root = self.root.join("runs").join(workspace_id).join(build_id);
-        let run = {
+        let mut run = {
             // Do not expose a newly created lease file to collection before
             // its first shared lock is held. The returned Run then pins it.
             let _publication = self.display_publication.read().await;
             cache::Run::new(root)?
         };
+        run.native = crate::native::is_native(inputs);
         self.write_run_sources(&run.source, inputs).await?;
         Ok(run)
     }
 
     async fn write_run_sources(&self, root: &std::path::Path, inputs: &Inputs) -> Result<()> {
         for path in inputs.files.keys() {
-            validate_path(path)?;
+            if !crate::cadpack::is_managed_generator_path(path) {
+                validate_path(path)?;
+            }
         }
         // One blocking pass: per-file async writes cost two thread hops each,
         // which dominates for projects with hundreds of modules.
@@ -1029,6 +1113,15 @@ impl Core {
                         "Revision changed while waiting for geometry capacity",
                     ));
                 }
+                let approval_directory = crate::projects::approval_directory(
+                    &self.root,
+                    ws.stored.project_directory(),
+                    workspace_id,
+                );
+                crate::projects::require_native_generator_approval(
+                    &draft.inputs,
+                    &approval_directory,
+                )?;
             }
             let _ = self.collect_cache().await;
             self.ensure_disk_quota().await?;
@@ -1070,6 +1163,12 @@ impl Core {
                 project_result::validate_publication(&model)?;
                 let motion = motion::State::new(&draft.inputs, &model)?;
                 return Ok((None, json!({"data":model}), motion, Vec::new()));
+            }
+            if !crate::native::is_native(&draft.inputs) && !self.legacy_python_available() {
+                return Err(Error::domain(
+                    "PYTHON_WORKER_UNAVAILABLE",
+                    "This runtime has no Python worker. Legacy Python models can be read, migrated or exported, but rebuilding them requires the Python worker.",
+                ));
             }
             if !draft.fresh_build
                 && let Some(reused) = self
@@ -1120,25 +1219,135 @@ impl Core {
                 .join("artifacts")
                 .join(workspace_id)
                 .join(&revision_id);
+            let native_cache = cache.clone();
+            let is_native = crate::native::is_native(&draft.inputs);
             let mut worker = self
                 .spawn_managed_worker(cache, run, admission, cancel.clone())
                 .await?;
+            let mut build_params = json!({"source_root":source_root,"entry_point":draft.inputs.entry_point,"parameters":draft.inputs.parameters,"annotations":draft.inputs.annotations,"collision":draft.inputs.mechanism.get("collision"),"expected_dependencies":draft.inputs.dependencies,"allow_empty":draft.inputs.files.get(&draft.inputs.entry_point).is_some_and(|source| portable::is_starter_source(source)) && draft.inputs.parameters==json!({}),"input_digest":portable::fingerprint(&draft.inputs)?});
+            if is_native {
+                // Immutable BReps survive worker eviction and unrelated edits,
+                // keyed by the compiled part key. Only exact verified entries
+                // are reused; see the worker's read_solid_cache.
+                let solid_cache = self.root.join("shape-cache").join(workspace_id);
+                if let Err(error) = std::fs::create_dir_all(&solid_cache) {
+                    return Err(Error::domain(
+                        "IO_ERROR",
+                        format!("Could not prepare the native shape cache: {error}"),
+                    ));
+                }
+                build_params["solid_cache"] = json!(solid_cache.to_string_lossy());
+            }
+            crate::native::augment_build_params(&mut build_params, &draft.inputs)?;
             let result = self
                 .build_display_candidate(
                     &mut worker,
                     workspace_id,
                     &draft.base_revision,
                     &revision_id,
-                    json!({"source_root":source_root,"entry_point":draft.inputs.entry_point,"parameters":draft.inputs.parameters,"annotations":draft.inputs.annotations,"collision":draft.inputs.mechanism.get("collision"),"expected_dependencies":draft.inputs.dependencies,"allow_empty":draft.inputs.files.get(&draft.inputs.entry_point).is_some_and(|source| portable::is_starter_source(source)) && draft.inputs.parameters==json!({}),"input_digest":portable::fingerprint(&draft.inputs)?}),
+                    build_params,
                     cancel.clone(),
                 )
                 .await;
             match result {
-                Ok(result) => {
-                    if let Err(error) = recovery::validate_publication(&result["data"])
-                        .and_then(|()| recovery::validate_display_publication(&result["data"]))
+                Ok(mut result) => {
+                    let exact_check = if is_native {
+                        crate::native::publication::validate_exact(&result["data"])
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(error) = exact_check
+                        .and_then(|()| recovery::validate_publication(&result["data"]))
                         .and_then(|()| project_result::validate_publication(&result["data"]))
                     {
+                        let _ = worker.stop().await;
+                        return Err(error);
+                    }
+                    if is_native {
+                        if let Err(mesh_err) = crate::native::publication::validate_display(
+                            &native_cache,
+                            &result["data"],
+                        ) {
+                            if mesh_err.code() != crate::native::publication::MESH_VALIDATION_FAILED
+                            {
+                                let _ = worker.stop().await;
+                                return Err(mesh_err);
+                            }
+                            let mut display_ok = false;
+                            for deflection in [0.01_f64, 0.002] {
+                                let Ok(retried) = worker
+                                    .request(
+                                        &revision_id,
+                                        "remesh",
+                                        json!({"deflection": deflection}),
+                                        cancel.clone(),
+                                    )
+                                    .await
+                                else {
+                                    continue;
+                                };
+                                if recovery::contract(&result["data"])
+                                    != recovery::contract(&retried["data"])
+                                {
+                                    let _ = worker.stop().await;
+                                    return Err(Error::domain(
+                                        "RECOVERY_GEOMETRY_CHANGED",
+                                        "Geometry/publication changed during high-precision remesh",
+                                    ));
+                                }
+                                result["data"] = retried["data"].clone();
+                                let combined_logs = format!(
+                                    "{}{}",
+                                    result["logs"].as_str().unwrap_or(""),
+                                    retried["logs"].as_str().unwrap_or("")
+                                );
+                                result["logs_truncated"] = json!(
+                                    result["logs_truncated"] == true
+                                        || retried["logs_truncated"] == true
+                                        || combined_logs.chars().count() > 32768
+                                );
+                                result["logs"] =
+                                    json!(combined_logs.chars().take(32768).collect::<String>());
+                                if crate::native::publication::validate_display(
+                                    &native_cache,
+                                    &result["data"],
+                                )
+                                .is_ok()
+                                {
+                                    display_ok = true;
+                                    break;
+                                }
+                            }
+                            if !display_ok {
+                                let mut warnings = Vec::new();
+                                if let Some(parts) = result["data"]["parts"].as_array_mut() {
+                                    for part in parts {
+                                        if let Err(err) =
+                                            crate::native::publication::validate_part_display(
+                                                &native_cache,
+                                                part,
+                                            )
+                                        {
+                                            let msg = err.to_string();
+                                            warnings.push(json!({
+                                                "instance_id": part["instance_id"],
+                                                "code": err.code(),
+                                                "message": msg,
+                                            }));
+                                            if let Some(obj) = part.as_object_mut() {
+                                                obj.insert("mesh".to_owned(), Value::Null);
+                                                obj.insert("mesh_warning".to_owned(), json!(msg));
+                                            }
+                                        }
+                                    }
+                                }
+                                if !warnings.is_empty() {
+                                    result["mesh_warnings"] = json!(warnings);
+                                }
+                            }
+                        }
+                    }
+                    if let Err(error) = recovery::validate_display_publication(&result["data"]) {
                         let _ = worker.stop().await;
                         return Err(error);
                     }
@@ -1346,9 +1555,15 @@ impl Core {
                     )
                     .value()
                 });
-                job.diagnostics = json!({"logs":result["logs"],
-                    "logs_truncated":result["logs_truncated"],
-                    "auto_edit":auto_edit});
+                let mut diagnostics = json!({
+                    "logs": result["logs"],
+                    "logs_truncated": result["logs_truncated"],
+                    "auto_edit": auto_edit,
+                });
+                if let Some(warnings) = result.get("mesh_warnings").filter(|w| !w.is_null()) {
+                    diagnostics["mesh_warnings"] = warnings.clone();
+                }
+                job.diagnostics = diagnostics;
             }
             // Another build of the same inputs committed first (two builds of
             // one model started together, as on a reload): the model it asked
@@ -1415,6 +1630,11 @@ impl Core {
         // queued constructor can inspect the newly committed base revision.
         drop(slot);
         self.worker_cache.schedule();
+        if committed {
+            // A native model view saves its own file on every committed build,
+            // whether or not a canvas is showing it.
+            self.save_native_view_after_build(workspace_id, job_id).await;
+        }
         if let Some(revision) = built_revision {
             self.schedule_requirement_status_refresh(
                 owner.as_deref().unwrap_or(workspace_id),
@@ -1513,6 +1733,7 @@ impl Core {
             "inspect"
                 | "resolve_features"
                 | "export"
+                | "evaluate_plan_chunk"
                 | "trace_mesh_edges"
                 | "mesh_edge_segments"
                 | "mesh_face_neighbors"
@@ -1776,6 +1997,75 @@ impl Core {
             draft
         };
         // Undo is another candidate build. The visible model survives failed recovery.
+        self.build(workspace_id, expected, &draft.id, actor).await
+    }
+
+    /// Re-apply the revision that the latest undo replaced. The visible model
+    /// survives failed recovery; this is deliberately one level so a stale
+    /// history cannot silently jump across unrelated branches.
+    pub async fn redo(&self, workspace_id: &str, expected: &str, actor: &str) -> Result<Job> {
+        let _memory = self.pin_workspace(workspace_id).await?;
+        let draft = {
+            let mut workspaces = self.workspace(workspace_id).await?;
+            let ws = workspaces
+                .get_mut(workspace_id)
+                .ok_or_else(|| Error::domain("APP_UNAVAILABLE", "Unknown workspace"))?;
+            if ws.stored.current != expected {
+                return Err(Error::domain(
+                    "REVISION_CONFLICT",
+                    "Expected revision no longer current",
+                ));
+            }
+            let header = ws
+                .stored
+                .revisions
+                .header(expected)
+                .ok_or_else(|| Error::domain("INVALID_REQUEST", "Missing redo history"))?;
+            if header.restored_from.is_none() {
+                return Err(Error::domain(
+                    "UNSUPPORTED_OPERATION",
+                    "No undone revision to redo",
+                ));
+            }
+            let target = header.parent.as_deref().ok_or_else(|| {
+                Error::domain("UNSUPPORTED_OPERATION", "No undone revision to redo")
+            })?;
+            let target_header = ws
+                .stored
+                .revisions
+                .header(target)
+                .ok_or_else(|| Error::domain("INVALID_REQUEST", "Missing redo history"))?;
+            if target_header.restored_from.is_some() {
+                return Err(Error::domain(
+                    "UNSUPPORTED_OPERATION",
+                    "No undone revision to redo",
+                ));
+            }
+            let prior = ws.stored.revisions.load(target).await?;
+            let inputs = prior.inputs.clone();
+            let current = ws.stored.current_revision();
+            let draft = Draft {
+                id: id(),
+                base_revision: expected.into(),
+                source_hashes: current
+                    .inputs
+                    .files
+                    .iter()
+                    .map(|(path, source)| (path.clone(), hash(source)))
+                    .collect(),
+                inputs,
+                actor: actor.into(),
+                external_fingerprint: None,
+                python_origin: None,
+                restore_revision: Some(target.into()),
+                fresh_build: false,
+            };
+            let mut next = ws.stored.clone();
+            next.drafts.insert(draft.id.clone(), draft.clone());
+            self.persist(&next).await?;
+            ws.stored = next;
+            draft
+        };
         self.build(workspace_id, expected, &draft.id, actor).await
     }
 }

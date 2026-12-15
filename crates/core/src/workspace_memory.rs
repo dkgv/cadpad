@@ -86,6 +86,7 @@ fn stub(stored: &StoredWorkspace) -> StoredWorkspace {
         current: stored.current.clone(),
         model_parent: stored.model_parent.clone(),
         model_source_revision: stored.model_source_revision.clone(),
+        native_entry: stored.native_entry.clone(),
         title: stored.title.clone(),
         project: stored.project.clone(),
         python_origin: stored.python_origin.clone(),
@@ -436,8 +437,9 @@ mod tests {
         wait_archived(&core, id).await;
 
         let sources = BTreeMap::from([("model.py", "# source\n")]);
-        let fingerprint =
-            crate::hash(&serde_json::to_string(&(sources, Vec::<String>::new())).unwrap());
+        let fingerprint = crate::hash(
+            &serde_json::to_string(&(sources, Vec::<String>::new(), Vec::<String>::new())).unwrap(),
+        );
         let result = core
             .project_source_catalog(id, &project.base_revision, Some(&fingerprint))
             .await

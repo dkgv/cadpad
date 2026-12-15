@@ -3,9 +3,10 @@
 use crate::{Core, Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 /// Collection-time target for referenced current display/native buffers, not an
@@ -15,6 +16,10 @@ pub const DEFAULT_DISPLAY_TARGET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// `runs`). Source workspaces, journals and portable projects are outside this
 /// quota. Collection runs before rejecting a job that would start over budget.
 pub const DEFAULT_DISK_QUOTA_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+/// Collection-time target for the content-addressed native BRep shape cache.
+/// Entries remain valid across worker restarts and project reopens; oldest
+/// pairs are reclaimed first when this target or the disk quota binds.
+pub const DEFAULT_SHAPE_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 /// Hard admission limit for Core-owned native interpreter families. Each admitted
 /// family reserves its per-worker memory budget until the capacity lease drops.
 /// The default matches six families at the default 8 GiB per-worker budget so the
@@ -29,6 +34,7 @@ pub struct DiskUsage {
     pub artifacts_bytes: u64,
     pub blobs_bytes: u64,
     pub runs_bytes: u64,
+    pub shape_cache_bytes: u64,
     pub within_quota: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -92,15 +98,18 @@ pub fn managed_disk_usage(root: &Path, quota_bytes: u64) -> Result<DiskUsage> {
     let artifacts_bytes = directory_bytes(&root.join("artifacts"))?;
     let blobs_bytes = directory_bytes(&root.join("blobs"))?;
     let runs_bytes = directory_bytes(&root.join("runs"))?;
+    let shape_cache_bytes = directory_bytes(&root.join("shape-cache"))?;
     let managed_bytes = artifacts_bytes
         .saturating_add(blobs_bytes)
-        .saturating_add(runs_bytes);
+        .saturating_add(runs_bytes)
+        .saturating_add(shape_cache_bytes);
     Ok(DiskUsage {
         quota_bytes,
         managed_bytes,
         artifacts_bytes,
         blobs_bytes,
         runs_bytes,
+        shape_cache_bytes,
         within_quota: managed_bytes < quota_bytes,
     })
 }
@@ -169,13 +178,17 @@ impl Lease {
 pub(crate) struct Run {
     pub source: PathBuf,
     pub lease: Lease,
+    /// The build's entry point is a native document, so the OCCT worker
+    /// interprets it. Set from the inputs, never from the files on disk: a
+    /// project view's entry may sit in a subfolder next to legacy Python files.
+    pub native: bool,
 }
 impl Run {
     pub fn new(directory: PathBuf) -> Result<Self> {
         let lease = Lease::shared(&directory)?;
         let source = directory.join("source");
         fs::create_dir_all(&source)?;
-        Ok(Self { source, lease })
+        Ok(Self { source, lease, native: false })
     }
 }
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
@@ -190,6 +203,8 @@ pub struct Report {
     pub removed_artifact_revisions: u64,
     pub removed_mesh_buffers: u64,
     pub retained_mesh_buffers: u64,
+    pub removed_shape_entries: u64,
+    pub retained_shape_entries: u64,
     pub removed_blobs: u64,
     pub removed_temporary_files: u64,
     pub retained_leased: u64,
@@ -717,6 +732,138 @@ fn budget_meshes(
     Ok(())
 }
 
+#[derive(Default)]
+struct ShapeEntry {
+    brep: Option<(PathBuf, u64)>,
+    json: Option<(PathBuf, u64)>,
+    modified: Option<SystemTime>,
+}
+
+fn collect_shape_cache(root: &Path, target: u64, report: &mut Report) -> Result<()> {
+    let directory = root.join("shape-cache");
+    let metadata = match fs::symlink_metadata(&directory) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(Error::domain(
+            "INVALID_REQUEST",
+            "Shape cache cannot be a symlink",
+        ));
+    }
+    if !metadata.is_dir() {
+        return Ok(());
+    }
+    let mut entries = BTreeMap::<String, ShapeEntry>::new();
+    for entry in fs::read_dir(&directory)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            return Err(Error::domain(
+                "INVALID_REQUEST",
+                "Shape cache cannot contain symlinks",
+            ));
+        }
+        if file_type.is_dir() {
+            if uuid(&name) {
+                // Older per-workspace layout cannot be reached by the shared
+                // worker cache; reclaim it rather than orphaning it.
+                let mut count = 0_u64;
+                for child in fs::read_dir(&path)? {
+                    let child = child?;
+                    if child.file_type()?.is_file() {
+                        count += 1;
+                    }
+                }
+                remove(&path, report)?;
+                report.removed_shape_entries += count;
+            } else {
+                report.retained_unmanaged += 1;
+            }
+            continue;
+        }
+        if !file_type.is_file() {
+            report.retained_unmanaged += 1;
+            continue;
+        }
+        if name.contains(".tmp") {
+            remove(&path, report)?;
+            report.removed_temporary_files += 1;
+            continue;
+        }
+        let (stem, kind) = if let Some(stem) = name.strip_suffix(".brep") {
+            (stem, 0)
+        } else if let Some(stem) = name.strip_suffix(".json") {
+            (stem, 1)
+        } else {
+            report.retained_unmanaged += 1;
+            continue;
+        };
+        if !crate::portable::valid_hash(stem) {
+            report.retained_unmanaged += 1;
+            continue;
+        }
+        let metadata = entry.metadata()?;
+        let modified = metadata.modified().ok();
+        let entry = entries.entry(stem.to_owned()).or_default();
+        if kind == 0 {
+            entry.brep = Some((path, metadata.len()));
+        } else {
+            entry.json = Some((path, metadata.len()));
+        }
+        if entry.modified.is_none() {
+            entry.modified = modified;
+        }
+    }
+    let mut paired = Vec::new();
+    for (_, entry) in entries {
+        match (entry.brep, entry.json) {
+            (Some(brep), Some(json)) => {
+                let bytes = brep.1.saturating_add(json.1);
+                paired.push((entry.modified, brep, json, bytes));
+            }
+            (brep, json) => {
+                let mut bundled = 0_u64;
+                for item in [brep, json].into_iter().flatten() {
+                    if item.0.exists() {
+                        remove(&item.0, report)?;
+                        bundled += item.1;
+                    }
+                }
+                let _ = bundled;
+                report.removed_shape_entries += 1;
+            }
+        }
+    }
+    paired.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut total = paired.iter().map(|(_, _, _, bytes)| *bytes).sum::<u64>();
+    let mut retained = paired.len() as u64;
+    for (_, brep, json, bytes) in paired {
+        if !(target == 0 || total >= target) {
+            break;
+        }
+        let mut removed = false;
+        if json.0.exists() {
+            remove(&json.0, report)?;
+            removed = true;
+        }
+        if brep.0.exists() {
+            remove(&brep.0, report)?;
+            removed = true;
+        }
+        if removed {
+            total = total.saturating_sub(bytes);
+            retained = retained.saturating_sub(1);
+            report.removed_shape_entries += 1;
+        }
+    }
+    report.retained_shape_entries += retained;
+    Ok(())
+}
+
 fn candidates(
     root: &Path,
     current: &HashSet<(String, String)>,
@@ -795,6 +942,9 @@ impl Core {
         let workspaces = self.workspaces.clone();
         let activity = self.activity.clone();
         let process_lock = self._process_lock.clone();
+        let shape_target = self
+            .disk_quota_bytes
+            .min(DEFAULT_SHAPE_CACHE_BYTES);
         let (mut report, candidates, temporaries, _scan_guards) =
             tokio::task::spawn_blocking(move || -> Result<_> {
                 let guards = (collector, publication, display, process_lock);
@@ -804,6 +954,7 @@ impl Core {
                 };
                 let candidates = candidates(&root, &current, &mut report)?;
                 prune_meshes(&root, &meshes, &mut report)?;
+                collect_shape_cache(&root, shape_target, &mut report)?;
                 let blobs = root.join("blobs");
                 if blobs.exists() {
                     if fs::symlink_metadata(&blobs)?.file_type().is_symlink() {
@@ -949,6 +1100,50 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shape_cache_collection_is_bounded_and_counts_toward_managed_usage() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let directory = root.join("shape-cache");
+        fs::create_dir_all(&directory).unwrap();
+        for index in 0..3 {
+            let digest = format!("{index:064x}");
+            fs::write(directory.join(format!("{digest}.brep")), [b'x'; 100]).unwrap();
+            fs::write(directory.join(format!("{digest}.json")), [b'y'; 100]).unwrap();
+        }
+        let orphan = format!("{}.brep", "a".repeat(64));
+        fs::write(directory.join(&orphan), [b'o'; 30]).unwrap();
+        fs::write(directory.join("stale.tmp"), [b't'; 10]).unwrap();
+        let legacy = directory.join(crate::id());
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join(format!("{}.brep", "b".repeat(64))), [b'l'; 40]).unwrap();
+        let before = managed_disk_usage(root, 680).unwrap();
+        assert_eq!(before.shape_cache_bytes, 680);
+        assert_eq!(before.managed_bytes, 680);
+        assert!(!before.within_quota);
+
+        let mut report = Report::default();
+        collect_shape_cache(root, 250, &mut report).unwrap();
+        assert_eq!(report.retained_shape_entries, 1);
+        assert_eq!(report.removed_shape_entries, 4);
+        assert_eq!(report.removed_temporary_files, 1);
+        assert_eq!(report.bytes_removed, 480);
+        assert!(!directory.join(&orphan).exists());
+        assert!(!legacy.exists());
+        assert!(!directory.join("stale.tmp").exists());
+        let remaining = fs::read_dir(&directory).unwrap().count();
+        assert_eq!(remaining, 2, "only one oldest pair survives the budget");
+        let after = managed_disk_usage(root, 1024).unwrap();
+        assert_eq!(after.shape_cache_bytes, 200);
+        assert!(after.within_quota);
+
+        let mut report = Report::default();
+        collect_shape_cache(root, 0, &mut report).unwrap();
+        assert_eq!(report.removed_shape_entries, 1);
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+        assert_eq!(managed_disk_usage(root, 1024).unwrap().managed_bytes, 0);
+    }
+
     #[test]
     fn display_budget_uses_access_order_and_reserves_whole_publications_for_readers() {
         let temp = tempfile::tempdir().unwrap();

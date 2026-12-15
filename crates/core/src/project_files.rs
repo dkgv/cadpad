@@ -25,9 +25,9 @@ pub(crate) struct MoveFile {
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateDirectory {
-    workspace_id: String,
+    pub(crate) workspace_id: String,
     /// Path of the new directory, relative to the project folder.
-    path: String,
+    pub(crate) path: String,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
@@ -61,6 +61,11 @@ struct StlOutput {
     path: String,
     /// Published instance_id from get_project. Omit for the entire posed assembly.
     instance_id: Option<String>,
+    /// Uniform scale applied to every coordinate before the file is written.
+    /// Omit to write the mesh at its stored size. Must be a positive finite
+    /// number; a scale that would push a coordinate out of float32 is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scale: Option<f64>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -82,6 +87,39 @@ struct StlFile {
 enum StlFileResult {
     Saved { bytes: u64, sha256: String },
     Failed { code: String, message: String },
+}
+
+/// Scale every coordinate of an STL by `scale` for an export copy (plan I08).
+/// The mesh is read as a triangle soup, scaled and written back as a binary STL
+/// in canonical order with normals recomputed from the scaled vertices. Nothing
+/// is written and no source byte is touched; a scale that would push a
+/// coordinate out of float32 is refused.
+fn scale_stl_bytes(bytes: &[u8], scale: f64) -> Result<Vec<u8>> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(Error::domain(
+            "INVALID_REQUEST",
+            "STL export scale must be a positive finite number",
+        ));
+    }
+    let triangles = crate::mesh_ops::read_triangles(bytes)?;
+    let scaled: Vec<[[f64; 3]; 3]> = triangles
+        .into_iter()
+        .map(|triangle| {
+            triangle.map(|point| point.map(|coordinate| coordinate * scale))
+        })
+        .collect();
+    let overflows = scaled
+        .iter()
+        .flatten()
+        .flatten()
+        .any(|coordinate| !(*coordinate as f32).is_finite());
+    if overflows {
+        return Err(Error::domain(
+            "INVALID_GEOMETRY",
+            "The export scale pushes STL coordinates beyond the float32 range",
+        ));
+    }
+    crate::mesh_ops::write_stl_binary(&scaled)
 }
 
 fn validate_project_path(path: &str) -> Result<()> {
@@ -140,6 +178,15 @@ impl Core {
             }
             validate_project_path(&output.path)?;
             portable::mesh_path(&output.path)?;
+            if output
+                .scale
+                .is_some_and(|scale| !scale.is_finite() || scale <= 0.0)
+            {
+                return Err(Error::domain(
+                    "INVALID_REQUEST",
+                    "STL export scale must be a positive finite number",
+                ));
+            }
             if !destinations.insert(output.path.to_lowercase()) {
                 return Err(Error::domain(
                     "INVALID_REQUEST",
@@ -150,7 +197,8 @@ impl Core {
 
         let _memory = self.pin_workspace(&workspace_id).await?;
         let directory = self.saved_project_directory(&workspace_id).await?;
-        let mut pose = json!({"pose_version":pose_version});
+        let project_root = directory.clone();
+        let mut pose =json!({"pose_version":pose_version});
         let pose_version = self
             .query_pose(&workspace_id, &revision, &mut pose)
             .await?
@@ -180,7 +228,8 @@ impl Core {
                         })
                     })
                     .collect::<Vec<_>>();
-                let texts = crate::mesh_source::dependency_texts(&current.inputs.files, &current.model);
+                let texts =
+                    crate::mesh_source::dependency_texts(&current.inputs.files, &current.model);
                 (producers, texts)
             } else {
                 (vec![None; outputs.len()], Default::default())
@@ -200,7 +249,7 @@ impl Core {
                 .await?;
             exports.push((output, frozen, reply.sha256, producer));
         }
-        self.edit_project_folder(&workspace_id, actor, move |root| {
+        let reply = self.edit_project_folder(&workspace_id, actor, move |root| {
             if root != directory {
                 return Err(Error::domain(
                     "INVALID_REQUEST",
@@ -210,7 +259,34 @@ impl Core {
             let files = exports
                 .into_iter()
                 .map(|(output, mut frozen, sha256, producer)| {
-                    let result = match native::save_stl(root, &output.path, &mut frozen) {
+                    // An explicit scale rewrites the coordinates of the copy
+                    // being written; the exported artifact and the source mesh
+                    // stay as they were.
+                    let scaled = match output.scale {
+                        Some(scale) => match frozen
+                            .read_bytes()
+                            .and_then(|bytes| scale_stl_bytes(&bytes, scale))
+                        {
+                            Ok(bytes) => Some(bytes),
+                            Err(error) => {
+                                return StlFile {
+                                    output,
+                                    result: StlFileResult::Failed {
+                                        code: error.code().to_owned(),
+                                        message: error.to_string(),
+                                    },
+                                };
+                            }
+                        },
+                        None => None,
+                    };
+                    let written = scaled
+                        .as_ref()
+                        .map_or(frozen.bytes(), |bytes| bytes.len() as u64);
+                    let digest = scaled
+                        .as_ref()
+                        .map_or(sha256, |bytes| portable::bytes_hash(bytes));
+                    let result = match native::save_stl(root, &output.path, &mut frozen, scaled.as_deref()) {
                         Ok(()) => {
                             if let Some(producer) = &producer {
                                 // Best effort: a failed record never fails the export.
@@ -222,8 +298,8 @@ impl Core {
                                 );
                             }
                             StlFileResult::Saved {
-                                bytes: frozen.bytes(),
-                                sha256,
+                                bytes: written,
+                                sha256: digest,
                             }
                         }
                         Err(error) => StlFileResult::Failed {
@@ -240,7 +316,17 @@ impl Core {
                 files,
             })
         })
-        .await
+        .await?;
+        // Best effort: remember which model source each saved STL came from.
+        let saved = reply
+            .files
+            .iter()
+            .filter(|file| matches!(file.result, StlFileResult::Saved { .. }))
+            .map(|file| project_root.join(&file.output.path))
+            .collect();
+        self.record_project_exports(&workspace_id, &reply.revision, saved)
+            .await;
+        Ok(reply)
     }
 
     pub(crate) async fn move_project_file(&self, args: MoveFile, actor: &str) -> Result<MoveFile> {
@@ -434,16 +520,53 @@ impl Core {
         actor: &str,
     ) -> Result<CreateModel> {
         validate_project_path(&args.path)?;
-        if !args.path.ends_with(".py") {
+        if !(args.path.ends_with(".py") || crate::native::project::is_native_path(&args.path)) {
             return Err(Error::domain(
                 "INVALID_REQUEST",
-                "New models must be Python files ending in .py",
+                "New models must end in .py or .cadpad",
             ));
+        }
+        if crate::native::project::is_native_path(&args.path) {
+            self.create_native_file(&args.workspace_id, &args.path, None, None, actor)
+                .await?;
+            return Ok(args);
         }
         let workspace = args.workspace_id.clone();
         self.edit_project_folder(&workspace, actor, move |root| {
             native::create_file(root, &args.path, portable::STARTER_SOURCE.as_bytes())?;
             Ok(args)
+        })
+        .await
+    }
+
+    /// Write a starter `.cadpad` with its title and description already set, so callers
+    /// never have to rewrite a native document as raw source after creating it.
+    pub(crate) async fn create_native_file(
+        &self,
+        workspace: &str,
+        path: &str,
+        name: Option<String>,
+        description: Option<String>,
+        actor: &str,
+    ) -> Result<()> {
+        validate_project_path(path)?;
+        let stem = path
+            .rsplit('/')
+            .next()
+            .unwrap_or("model.cadpad")
+            .trim_end_matches(".cadpad");
+        let mut document = crate::native::project::starter(stem);
+        if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
+            document.name = name;
+        }
+        if let Some(description) = description {
+            document.description = description;
+        }
+        let bytes = document.to_bytes()?;
+        let path = path.to_owned();
+        self.edit_project_folder(workspace, actor, move |root| {
+            native::create_file(root, &path, &bytes)?;
+            Ok(())
         })
         .await
     }
@@ -529,7 +652,14 @@ mod native {
         CString::new(path).map_err(|_| Error::domain("INVALID_REQUEST", "Invalid project path"))
     }
 
-    pub(super) fn save_stl(root: &Path, path: &str, export: &mut FrozenExport) -> Result<()> {
+    /// Write the frozen export to `path`. `scaled` replaces its bytes when the
+    /// export asked for a scale: the artifact itself is left untouched.
+    pub(super) fn save_stl(
+        root: &Path,
+        path: &str,
+        export: &mut FrozenExport,
+        scaled: Option<&[u8]>,
+    ) -> Result<()> {
         let root = open_root(root)?;
         let destination = path_string(path)?;
         let temporary = path_string(&format!(".cadpad-export-{}.tmp", crate::id()))?;
@@ -547,10 +677,17 @@ mod native {
         }
         // SAFETY: openat returned a new descriptor owned by this file.
         let mut file = unsafe { File::from_raw_fd(fd) };
-        let result = export.copy_to(&mut file).and_then(|()| {
+        let result: Result<()> = (|| {
+            match scaled {
+                Some(bytes) => {
+                    file.write_all(bytes)?;
+                    file.sync_all()?;
+                }
+                None => export.copy_to(&mut file)?,
+            }
             rename_exclusive(&root, &temporary, &destination)
                 .map_err(|error| path_error(error, "Destination directory must already exist"))
-        });
+        })();
         if result.is_err() {
             // SAFETY: the descriptor and C string stay live during unlinkat.
             unsafe { libc::unlinkat(root.as_raw_fd(), temporary.as_ptr(), 0) };
@@ -702,7 +839,12 @@ mod native {
         Err(unsupported())
     }
 
-    pub(super) fn save_stl(_root: &Path, _path: &str, _export: &mut FrozenExport) -> Result<()> {
+    pub(super) fn save_stl(
+        _root: &Path,
+        _path: &str,
+        _export: &mut FrozenExport,
+        _scaled: Option<&[u8]>,
+    ) -> Result<()> {
         Err(unsupported())
     }
 }

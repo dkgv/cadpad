@@ -18,6 +18,7 @@ pub(crate) fn contract(model: &Value) -> Value {
         for part in parts {
             if let Some(part) = part.as_object_mut() {
                 part.remove("mesh");
+                part.remove("mesh_warning");
                 part.remove("revision");
             }
         }
@@ -33,6 +34,9 @@ pub(crate) fn validate_publication(model: &Value) -> Result<()> {
             || !part["geometry_fingerprint"]["sha256"]
                 .as_str()
                 .is_some_and(crate::portable::valid_hash)
+            || part["geometry_fingerprint"]
+                .get("producer")
+                .is_some_and(|producer| producer != crate::native::doc::KERNEL_ID)
     }) {
         return Err(Error::domain(
             "WORKER_UNAVAILABLE",
@@ -43,9 +47,10 @@ pub(crate) fn validate_publication(model: &Value) -> Result<()> {
 }
 pub(crate) fn validate_display_publication(model: &Value) -> Result<()> {
     if !model["parts"].as_array().is_some_and(|parts| {
-        parts
-            .iter()
-            .all(|part| part["mesh"]["format"] == crate::artifacts::MESH_FORMAT)
+        parts.iter().all(|part| {
+            part["mesh"]["format"] == crate::artifacts::MESH_FORMAT
+                || (part["mesh"].is_null() && part["mesh_warning"].is_string())
+        })
     }) {
         return Err(Error::domain(
             "WORKER_UNAVAILABLE",
@@ -157,6 +162,40 @@ enum WorkerPurpose {
 }
 
 impl Core {
+    /// Remember a recovery build that timed out or lost its worker. Cancellation
+    /// and verification mismatches are not transient crashes and are not kept.
+    pub(crate) fn record_recovery_failure(&self, workspace: &str, revision: &str, error: &Error) {
+        if !matches!(error.code(), "RESOURCE_LIMIT" | "WORKER_UNAVAILABLE") {
+            return;
+        }
+        let (code, message, details) = match error {
+            Error::Domain {
+                code,
+                message,
+                details,
+            } => (code.clone(), message.clone(), details.clone()),
+            other => (other.code().to_owned(), other.to_string(), Value::Null),
+        };
+        if let Ok(mut failures) = self.recovery_failures.lock() {
+            failures.insert((workspace.to_owned(), revision.to_owned()), (code, message, details));
+        }
+    }
+    pub(crate) fn recorded_recovery_failure(&self, workspace: &str, revision: &str) -> Option<Error> {
+        let failures = self.recovery_failures.lock().ok()?;
+        let (code, message, details) =
+            failures.get(&(workspace.to_owned(), revision.to_owned()))?.clone();
+        Some(Error::Domain {
+            code,
+            message,
+            details,
+        })
+    }
+    /// Explicit user retry: allow the next request to rebuild this workspace.
+    pub fn clear_recovery_failure(&self, workspace: &str) {
+        if let Ok(mut failures) = self.recovery_failures.lock() {
+            failures.retain(|(id, _), _| id != workspace);
+        }
+    }
     pub(crate) async fn verified_worker(
         &self,
         workspace: &str,
@@ -237,6 +276,12 @@ impl Core {
                 )
             })?;
         }
+        // A build that timed out or crashed its worker is not retried by
+        // background callers (queries, display repair, requirement checks);
+        // only an explicit retry or a new revision clears this.
+        if let Some(error) = self.recorded_recovery_failure(workspace, revision) {
+            return Err(error);
+        }
         let (admission, _slot) = self.native_construction(cancel.clone()).await?;
         {
             let mut workspaces = self.workspace(workspace).await?;
@@ -278,7 +323,9 @@ impl Core {
                 return Err(error);
             }
         };
-        let built=worker.request(revision,"build",json!({"source_root":source,"entry_point":inputs.entry_point,"parameters":inputs.parameters,"annotations":inputs.annotations,"collision":inputs.mechanism.get("collision"),"expected_dependencies":inputs.dependencies,"allow_empty":inputs.files.get(&inputs.entry_point).is_some_and(|source| crate::portable::is_starter_source(source))&&inputs.parameters==json!({}),"generate_mesh":false,"input_digest":input_digest,"geometry_cache":offered}),cancel).await;
+        let mut params = json!({"source_root":source,"entry_point":inputs.entry_point,"parameters":inputs.parameters,"annotations":inputs.annotations,"collision":inputs.mechanism.get("collision"),"expected_dependencies":inputs.dependencies,"allow_empty":inputs.files.get(&inputs.entry_point).is_some_and(|source| crate::portable::is_starter_source(source))&&inputs.parameters==json!({}),"generate_mesh":false,"input_digest":input_digest,"geometry_cache":offered});
+        crate::native::augment_build_params(&mut params, &inputs)?;
+        let built = worker.request(revision, "build", params, cancel).await;
         let share_worker = match built.and_then(|result| {
             let model = &result["data"];
             if is_mesh {
@@ -297,6 +344,7 @@ impl Core {
             Ok(share) => share,
             Err(error) => {
                 let _ = worker.stop().await;
+                self.record_recovery_failure(workspace, revision, &error);
                 if matches!(
                     error.code(),
                     "RECOVERY_GEOMETRY_CHANGED" | "RECOVERY_VERIFICATION_REQUIRED"
@@ -328,24 +376,42 @@ impl Core {
     /// actor-owned cancellable job, including when native recovery is required.
     pub(crate) async fn ensure_display_cache(&self, workspace: &str) -> Result<DisplayCheck> {
         let _memory = self.pin_workspace(workspace).await?;
-        let (revision, expected, epoch) = {
+        let (revision, expected, mesh_warning, epoch) = {
             let workspaces = self.workspace(workspace).await?;
             let ws = workspaces
                 .get(workspace)
                 .ok_or_else(|| Error::domain("APP_UNAVAILABLE", "Unknown workspace"))?;
+            let current = ws.stored.current_revision();
+            let warning = current.model["parts"]
+                .as_array()
+                .and_then(|parts| {
+                    parts.iter().find_map(|part| {
+                        part["mesh"]
+                            .is_null()
+                            .then(|| part["mesh_warning"].as_str().map(str::to_owned))
+                            .flatten()
+                    })
+                });
             (
                 ws.stored.current.clone(),
-                crate::artifacts::mesh_buffer_manifest(&ws.stored.current_revision().model),
+                crate::artifacts::mesh_buffer_manifest(&current.model),
+                warning,
                 ws.display_epoch.clone(),
             )
         };
-        let result = self
-            .verify_mesh_buffer_manifest(workspace, &revision, expected)
-            .await
-            .and_then(|valid| if valid { Ok(()) } else { Err(Error::domain(
-                "DISPLAY_CACHE_MISSING",
-                "Display data is missing, corrupt or outdated. Restore display to regenerate it without changing the design revision",
-            )) });
+        let result = if let Some(warning) = mesh_warning {
+            Err(Error::domain(
+                crate::native::publication::MESH_VALIDATION_FAILED,
+                warning,
+            ))
+        } else {
+            self.verify_mesh_buffer_manifest(workspace, &revision, expected)
+                .await
+                .and_then(|valid| if valid { Ok(()) } else { Err(Error::domain(
+                    "DISPLAY_CACHE_MISSING",
+                    "Display data is missing, corrupt or outdated. Restore display to regenerate it without changing the design revision",
+                )) })
+        };
         Ok(DisplayCheck {
             revision,
             epoch,
@@ -361,13 +427,14 @@ impl Core {
         attempted: &mut bool,
     ) -> Result<()> {
         let _memory = self.pin_workspace(workspace).await?;
-        let expected = {
+        let (expected, is_native) = {
             let workspaces = self.workspace(workspace).await?;
             let ws = &workspaces[workspace];
             if ws.stored.current != revision {
                 return Err(Error::domain("STALE_ENTITY", "Display revision changed"));
             }
-            ws.stored.current_revision().model.clone()
+            let current = ws.stored.current_revision();
+            (current.model.clone(), crate::native::is_native(&current.inputs))
         };
         if *cancel.borrow() {
             return Err(Error::domain("CANCELLED", "Display repair cancelled"));
@@ -390,9 +457,44 @@ impl Core {
             return Ok(());
         }
         *attempted = true;
-        let repaired = native
+        let mut repaired = native
             .request(revision, "remesh", json!({}), cancel.clone())
             .await?;
+        if is_native {
+            let cache = self.root.join("artifacts").join(workspace).join(revision);
+            if let Err(err) = crate::native::publication::validate_display(&cache, &repaired["data"])
+            {
+                if err.code() != crate::native::publication::MESH_VALIDATION_FAILED {
+                    return Err(err);
+                }
+                let mut last_err = err;
+                let mut ok = false;
+                for deflection in [0.01_f64, 0.002] {
+                    let Ok(retried) = native
+                        .request(
+                            revision,
+                            "remesh",
+                            json!({"deflection": deflection}),
+                            cancel.clone(),
+                        )
+                        .await
+                    else {
+                        continue;
+                    };
+                    repaired = retried;
+                    match crate::native::publication::validate_display(&cache, &repaired["data"]) {
+                        Ok(()) => {
+                            ok = true;
+                            break;
+                        }
+                        Err(e) => last_err = e,
+                    }
+                }
+                if !ok {
+                    return Err(last_err);
+                }
+            }
+        }
         verify(&expected, &repaired["data"])?;
         validate_display_publication(&repaired["data"])?;
         if *cancel.borrow() {
@@ -417,6 +519,9 @@ impl Core {
                     .zip(repaired["data"]["parts"].as_array().unwrap())
                 {
                     part["mesh"] = rebuilt["mesh"].clone();
+                    if let Some(obj) = part.as_object_mut() {
+                        obj.remove("mesh_warning");
+                    }
                 }
             }
         }
@@ -646,6 +751,7 @@ mod cancellation_tests {
             module_path: None,
             containment: crate::worker::Containment::UncontainedForTrustedTests,
             limits: Default::default(),
+            python_sidecar: None,
         };
         let worker = Arc::new(Mutex::new(
             Worker::spawn(&config, temp.path().join("controlled-worker"))
@@ -729,5 +835,33 @@ mod cancellation_tests {
             verify(&stored, &drifted).unwrap_err().code(),
             "RECOVERY_GEOMETRY_CHANGED"
         );
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn an_incompatible_kernel_producer_is_never_accepted_as_current_geometry() {
+        let part = json!({
+            "instance_id":"plate",
+            "geometry_fingerprint":{
+                "format":FORMAT,
+                "sha256":"a".repeat(64),
+                "producer":"occt-7.7.0"
+            },
+            "mesh":{"format":crate::artifacts::MESH_FORMAT}
+        });
+        let model = json!({"parts":[part]});
+        assert_eq!(
+            validate_publication(&model).unwrap_err().code(),
+            "WORKER_UNAVAILABLE"
+        );
+        let mut current = model;
+        current["parts"][0]["geometry_fingerprint"]["producer"] =
+            json!(crate::native::doc::KERNEL_ID);
+        validate_publication(&current).unwrap();
+        validate_display_publication(&current).unwrap();
     }
 }

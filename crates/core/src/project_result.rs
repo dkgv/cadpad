@@ -119,9 +119,28 @@ fn rewrite_refs(value: &mut Value, rename: &BTreeMap<String, String>) {
 
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct WorkspaceListing {
-    pub workspace_ids: Vec<String>,
+    /// Open workspaces, the one focused in Cadpad first, then by project name.
+    pub workspaces: Vec<WorkspaceSummary>,
     pub protocol_version: u32,
     pub tools: Vec<String>,
+}
+/// One listed workspace: enough to pick the right one without opening each.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceSummary {
+    pub workspace_id: String,
+    /// Project folder name, or the workspace title when it has no folder.
+    pub name: String,
+    /// Absolute project folder, when the workspace is bound to one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_directory: Option<String>,
+    /// Set on a model view: the project workspace this single model file belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_parent: Option<String>,
+    /// Set on a model view: the project-relative model file it shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_point: Option<String>,
+    /// True for the workspace currently focused in Cadpad.
+    pub focused: bool,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
@@ -248,6 +267,9 @@ pub struct Diagnostics {
 pub struct Activity {
     pub kind: JobKind,
     pub id: String,
+    /// One id from Explorer open through build, publication and first pick.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub correlation_id: String,
     pub draft_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_id: Option<String>,
