@@ -39,6 +39,76 @@ fn packaged_paths_are_explicit_and_never_resolve_development_fallbacks() {
     );
 }
 #[test]
+fn native_only_runtime_does_not_require_python_sidecar() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("worker/native/occt")).unwrap();
+    std::fs::create_dir_all(root.path().join("mcp")).unwrap();
+    for entry in [
+        "worker/native/cadpad-native-worker",
+        "cadpad-worker-guard",
+        "mcp/cadpad-mcp",
+    ] {
+        std::fs::write(root.path().join(entry), b"fixture executable").unwrap();
+        std::fs::set_permissions(
+            root.path().join(entry),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    let runtime = PackagedRuntime::open(root.path()).unwrap();
+    let config = runtime.worker_config();
+    assert_eq!(
+        config.executable,
+        root.path()
+            .canonicalize()
+            .unwrap()
+            .join("worker/native/cadpad-native-worker")
+    );
+    assert!(config.is_native_worker());
+    assert!(config.module_path.is_none());
+    assert!(config.args.is_empty());
+    assert!(config.python_sidecar().is_none());
+}
+
+#[test]
+fn mixed_packaged_runtime_prefers_native_and_keeps_python_sidecar() {
+    let root = tempfile::tempdir().unwrap();
+    layout(root.path());
+    std::fs::create_dir_all(root.path().join("worker/native/occt")).unwrap();
+    std::fs::write(
+        root.path().join("worker/native/cadpad-native-worker"),
+        b"fixture executable",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        root.path().join("worker/native/cadpad-native-worker"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let runtime = PackagedRuntime::open(root.path()).unwrap();
+    let config = runtime.worker_config();
+    assert!(config.is_native_worker());
+    assert_eq!(
+        config.executable,
+        root.path()
+            .canonicalize()
+            .unwrap()
+            .join("worker/native/cadpad-native-worker")
+    );
+    assert_eq!(
+        config
+            .python_sidecar()
+            .map(|sidecar| sidecar.executable.clone()),
+        Some(
+            root.path()
+                .canonicalize()
+                .unwrap()
+                .join("worker/cadpad-worker")
+        )
+    );
+}
+
+#[test]
 fn incomplete_nonexecutable_or_external_runtime_entries_fail_before_execution() {
     let root = tempfile::tempdir().unwrap();
     layout(root.path());

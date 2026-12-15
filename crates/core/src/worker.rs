@@ -24,6 +24,8 @@ pub struct WorkerConfig {
     pub containment: Containment,
     pub guardian_executable: PathBuf,
     pub limits: crate::worker_limits::Limits,
+    /// Python worker used for `.py` projects when `executable` is native OCCT.
+    pub(crate) python_sidecar: Option<Box<WorkerConfig>>,
 }
 impl WorkerConfig {
     fn default_guardian() -> PathBuf {
@@ -58,6 +60,7 @@ impl WorkerConfig {
             containment: Containment::Required,
             guardian_executable: Self::default_guardian(),
             limits: Default::default(),
+            python_sidecar: None,
         }
     }
     /// Trusted fixture scripts may need host-side markers outside their run.
@@ -74,12 +77,53 @@ impl WorkerConfig {
             containment: Containment::Required,
             guardian_executable: Self::default_guardian(),
             limits: Default::default(),
+            python_sidecar: None,
         }
+    }
+    pub fn is_native_worker(&self) -> bool {
+        native_worker_executable(&self.executable)
+    }
+    /// Isolated OCCT worker. Does not discover or launch a Python interpreter.
+    pub fn native() -> Option<Self> {
+        let executable = std::env::var_os("CADPAD_NATIVE_WORKER")
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+            .or_else(|| cadpad_native_kernel::worker_path().filter(|path| path.is_file()))?;
+        Some(Self {
+            executable,
+            args: vec![],
+            module_path: None,
+            containment: Containment::Required,
+            guardian_executable: Self::default_guardian(),
+            limits: Default::default(),
+            python_sidecar: None,
+        })
+    }
+    /// Keep a Python worker for legacy `.py` projects when native is the default.
+    pub fn with_python_sidecar(mut self, sidecar: WorkerConfig) -> Self {
+        let mut sidecar = sidecar;
+        sidecar.python_sidecar = None;
+        self.python_sidecar = Some(Box::new(sidecar));
+        self
+    }
+    pub fn python_sidecar(&self) -> Option<&WorkerConfig> {
+        self.python_sidecar.as_deref()
+    }
+    pub(crate) fn python_worker(&self) -> Option<WorkerConfig> {
+        if !self.is_native_worker() {
+            let mut config = self.clone();
+            config.python_sidecar = None;
+            return Some(config);
+        }
+        self.python_sidecar.as_deref().cloned().map(|mut config| {
+            config.python_sidecar = None;
+            config
+        })
     }
 }
 
 // Large arrays use artifact transport. JSON metadata has a separate hard bound.
-const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_METADATA_BYTES: usize = 64 * 1024 * 1024;
 async fn read_response(output: &mut BufReader<ChildStdout>) -> Result<String> {
     let mut bytes = Vec::new();
     loop {
@@ -94,10 +138,13 @@ async fn read_response(output: &mut BufReader<ChildStdout>) -> Result<String> {
             .iter()
             .position(|byte| *byte == b'\n')
             .map_or(available.len(), |index| index + 1);
-        if bytes.len() + count > MAX_RESPONSE_BYTES {
+        if bytes.len() + count > MAX_METADATA_BYTES {
             return Err(Error::domain(
                 "WORKER_UNAVAILABLE",
-                "Geometry worker reply exceeds the 8 MiB metadata capacity",
+                format!(
+                    "Geometry worker reply exceeds the {} MiB metadata capacity",
+                    MAX_METADATA_BYTES / (1024 * 1024)
+                ),
             ));
         }
         let complete = available[count - 1] == b'\n';
@@ -111,25 +158,145 @@ async fn read_response(output: &mut BufReader<ChildStdout>) -> Result<String> {
     }
 }
 
-fn drain_stderr(mut pipe: tokio::process::ChildStderr) -> tokio::task::JoinHandle<Vec<u8>> {
+const PROGRESS_PREFIX: &[u8] = b"CADPAD_PROGRESS ";
+const STDERR_TAIL_BYTES: usize = 4096;
+const MAX_STDERR_LINE: usize = 64 * 1024;
+const MAX_OPEN_STAGES: usize = 64;
+const MAX_FINISHED_STAGES: usize = 512;
+
+/// One kernel stage that has started and not yet reported done.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ActiveStage {
+    pub part: String,
+    pub part_id: String,
+    pub feature: String,
+    pub kind: String,
+    pub started: std::time::Instant,
+}
+/// Stages announced by the worker through `CADPAD_PROGRESS` stderr lines.
+#[derive(Default)]
+pub(crate) struct Progress {
+    open: Vec<ActiveStage>,
+    /// Finished stages with the worker-reported duration, in completion order.
+    finished: Vec<(ActiveStage, u64)>,
+}
+impl Progress {
+    /// Most recent stage that has started without a matching `done`.
+    pub(crate) fn current(&self) -> Option<&ActiveStage> {
+        self.open.last()
+    }
+    /// Drain finished stages as readable timing lines.
+    pub(crate) fn take_timings(&mut self) -> String {
+        self.finished
+            .drain(..)
+            .map(|(stage, ms)| {
+                let feature = stage.feature.strip_prefix("feat:").unwrap_or(&stage.feature);
+                format!("[timing] {} \u{2192} {} ({}): {} ms\n", stage.part, feature, stage.kind, ms)
+            })
+            .collect()
+    }
+    /// Apply one stderr line; returns true when it was a progress line.
+    pub(crate) fn apply_line(&mut self, line: &[u8]) -> bool {
+        let Some(rest) = line.strip_prefix(PROGRESS_PREFIX) else {
+            return false;
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(rest.trim_ascii()) else {
+            // Malformed progress is never user-facing stderr either.
+            return true;
+        };
+        let text = |key: &str| value[key].as_str().unwrap_or_default().to_owned();
+        let part_id = text("part_id");
+        let feature = text("feature");
+        match value["stage"].as_str() {
+            Some("start") => {
+                if self.open.len() >= MAX_OPEN_STAGES {
+                    self.open.remove(0);
+                }
+                self.open.push(ActiveStage {
+                    part: text("part"),
+                    part_id,
+                    feature,
+                    kind: text("kind"),
+                    started: std::time::Instant::now(),
+                });
+            }
+            Some("done") => {
+                if let Some(index) = self
+                    .open
+                    .iter()
+                    .rposition(|stage| stage.part_id == part_id && stage.feature == feature)
+                {
+                    let stage = self.open.remove(index);
+                    if self.finished.len() < MAX_FINISHED_STAGES {
+                        let ms = value["ms"]
+                            .as_u64()
+                            .unwrap_or_else(|| stage.started.elapsed().as_millis() as u64);
+                        self.finished.push((stage, ms));
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+}
+pub(crate) type SharedProgress = std::sync::Arc<std::sync::Mutex<Progress>>;
+
+fn push_stderr_line(kept: &mut Vec<u8>, progress: &SharedProgress, line: &[u8]) {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let is_progress = progress
+        .lock()
+        .map(|mut progress| progress.apply_line(line))
+        .unwrap_or(false);
+    if is_progress {
+        return;
+    }
+    kept.extend_from_slice(line);
+    kept.push(b'\n');
+    if kept.len() > STDERR_TAIL_BYTES {
+        let extra = kept.len() - STDERR_TAIL_BYTES;
+        kept.drain(..extra);
+    }
+}
+
+/// Reads stderr line by line: progress lines update `progress`, everything
+/// else is kept as a bounded tail for `explain_exit`.
+fn drain_stderr(
+    mut pipe: tokio::process::ChildStderr,
+    progress: SharedProgress,
+) -> tokio::task::JoinHandle<Vec<u8>> {
     tokio::spawn(async move {
         use tokio::io::AsyncReadExt;
         let mut kept = Vec::new();
-        let mut buf = [0u8; 1024];
+        let mut line = Vec::new();
+        let mut buf = [0u8; 4096];
         loop {
             match pipe.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(count) => {
-                    kept.extend_from_slice(&buf[..count]);
-                    if kept.len() > 4096 {
-                        let extra = kept.len() - 4096;
-                        kept.drain(..extra);
+                    for &byte in &buf[..count] {
+                        if byte == b'\n' {
+                            push_stderr_line(&mut kept, &progress, &line);
+                            line.clear();
+                        } else if line.len() < MAX_STDERR_LINE {
+                            line.push(byte);
+                        }
                     }
                 }
             }
         }
+        if !line.is_empty() {
+            push_stderr_line(&mut kept, &progress, &line);
+        }
         kept
     })
+}
+
+fn native_worker_executable(executable: &Path) -> bool {
+    executable
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.contains("cadpad-native-worker"))
 }
 
 pub struct Worker {
@@ -138,6 +305,7 @@ pub struct Worker {
     output: BufReader<ChildStdout>,
     generation: String,
     sequence: u64,
+    native: bool,
     pub cache: PathBuf,
     _leases: Vec<crate::cache::Lease>,
     _admission: Option<crate::native_admission::Slot>,
@@ -149,6 +317,7 @@ pub struct Worker {
     #[cfg(unix)]
     interpreter_pid: Option<i32>,
     stderr: Option<tokio::task::JoinHandle<Vec<u8>>>,
+    progress: SharedProgress,
 }
 impl crate::Core {
     pub(crate) async fn spawn_managed_worker(
@@ -170,7 +339,23 @@ impl crate::Core {
             _ = cancel.changed() => return Err(Error::domain("CANCELLED", "Cancelled while waiting for cache initialization")),
             guard = self.display_publication.read() => guard,
         };
-        Worker::spawn_admitted(&self.config, cache, Some(run), admission).await
+        // A native document must never be interpreted by the Python worker.
+        let config = if run.native {
+            crate::native::worker_config(&self.config).ok_or_else(|| {
+                Error::domain(
+                    "WORKER_UNAVAILABLE",
+                    "Native modeling requires the OCCT worker; build it with `cargo build` or install the native bundle",
+                )
+            })?
+        } else if let Some(python) = self.config.python_worker() {
+            python
+        } else {
+            return Err(Error::domain(
+                "WORKER_UNAVAILABLE",
+                "Python models require the Python worker; this runtime is native-only",
+            ));
+        };
+        Worker::spawn_admitted(&config, cache, Some(run), admission).await
     }
 }
 
@@ -217,16 +402,19 @@ impl Worker {
             .arg(&cache)
             .arg("--generation")
             .arg(&generation)
-            .env("PYTHONUNBUFFERED", "1")
-            .env("PYTHONNOUSERSITE", "1")
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("PYTHONSAFEPATH", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(!cfg!(unix));
-        if let Some(path) = &config.module_path {
-            command.env("PYTHONPATH", path);
+        if !native_worker_executable(&config.executable) {
+            command
+                .env("PYTHONUNBUFFERED", "1")
+                .env("PYTHONNOUSERSITE", "1")
+                .env("PYTHONDONTWRITEBYTECODE", "1")
+                .env("PYTHONSAFEPATH", "1");
+            if let Some(path) = &config.module_path {
+                command.env("PYTHONPATH", path);
+            }
         }
         #[cfg(unix)]
         let (guardian_liveness, mut liveness) = std::os::unix::net::UnixStream::pair()?;
@@ -329,7 +517,11 @@ impl Worker {
         })?;
         let input = child.stdin.take().unwrap();
         let output = BufReader::new(child.stdout.take().unwrap());
-        let stderr = child.stderr.take().map(drain_stderr);
+        let progress = SharedProgress::default();
+        let stderr = child
+            .stderr
+            .take()
+            .map(|pipe| drain_stderr(pipe, progress.clone()));
         #[cfg(unix)]
         let interpreter_pid = {
             use std::io::Read;
@@ -370,6 +562,7 @@ impl Worker {
             output,
             generation,
             sequence: 0,
+            native: native_worker_executable(&config.executable),
             cache,
             _leases: leases,
             _admission: admission,
@@ -379,7 +572,56 @@ impl Worker {
             #[cfg(unix)]
             interpreter_pid,
             stderr,
+            progress,
         })
+    }
+    /// Structured timeout error naming the kernel stage that was running.
+    fn timeout_error(&self, method: &str, limit_ms: u64, started: std::time::Instant) -> Error {
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let stage = self
+            .progress
+            .lock()
+            .ok()
+            .and_then(|progress| progress.current().cloned());
+        if method != "build" {
+            return Error::Domain {
+                code: "RESOURCE_LIMIT".into(),
+                message: "CAD operation exceeded its time budget; simplify the model or retry"
+                    .into(),
+                details: json!({"resource":"operation_time_ms","limit":limit_ms,"limit_ms":limit_ms,"elapsed_ms":elapsed_ms,"method":method}),
+            };
+        }
+        let seconds = limit_ms.div_ceil(1000);
+        let message = match &stage {
+            Some(stage) => {
+                let feature = stage.feature.strip_prefix("feat:").unwrap_or(&stage.feature);
+                let part = if stage.part.is_empty() {
+                    &stage.part_id
+                } else {
+                    &stage.part
+                };
+                match (part.is_empty(), feature.is_empty()) {
+                    (false, false) => {
+                        format!("Building {part} \u{2192} {feature} exceeded {seconds} seconds.")
+                    }
+                    (false, true) => format!("Building {part} exceeded {seconds} seconds."),
+                    (true, false) => format!("Building {feature} exceeded {seconds} seconds."),
+                    (true, true) => format!("Building the model exceeded {seconds} seconds."),
+                }
+            }
+            None => format!("Building the model exceeded {seconds} seconds."),
+        };
+        let details = match &stage {
+            Some(stage) => json!({"resource":"operation_time_ms","kind":"build_timeout","limit":limit_ms,"limit_ms":limit_ms,"elapsed_ms":elapsed_ms,
+                "part":stage.part,"part_id":stage.part_id,"feature":stage.feature.strip_prefix("feat:").unwrap_or(&stage.feature),
+                "feature_id":stage.feature,"feature_kind":stage.kind,"stage_elapsed_ms":stage.started.elapsed().as_millis() as u64}),
+            None => json!({"resource":"operation_time_ms","kind":"build_timeout","limit":limit_ms,"limit_ms":limit_ms,"elapsed_ms":elapsed_ms}),
+        };
+        Error::Domain {
+            code: "RESOURCE_LIMIT".into(),
+            message,
+            details,
+        }
     }
     #[cfg(unix)]
     fn reap_interpreter_group(pid: i32) {
@@ -401,9 +643,25 @@ impl Worker {
             return Err(Error::domain("CANCELLED", "Operation cancelled"));
         }
         self.sequence += 1;
-        let request = json!({"jsonrpc":"2.0", "id":self.sequence,"protocol_version":1,
-            "worker_generation":self.generation,"revision":revision,"method":method,"params":params});
+        let mut request = json!({"jsonrpc":"2.0", "id":self.sequence,"protocol_version":1,
+            "worker_generation":self.generation,"revision":revision,"method":method,"params":params,
+            "workspace": self.cache.file_name().and_then(|name| name.to_str()).unwrap_or_default()});
+        if self.native {
+            request["producer"] = json!(crate::native::doc::KERNEL_ID);
+            request["producer_protocol"] = json!(crate::native::PROTOCOL);
+        }
         let bytes = serde_json::to_vec(&request)?;
+        if bytes.len() > MAX_METADATA_BYTES {
+            return Err(Error::domain(
+                "INVALID_REQUEST",
+                format!(
+                    "Geometry worker request exceeds the {} MiB metadata capacity",
+                    MAX_METADATA_BYTES / (1024 * 1024)
+                ),
+            ));
+        }
+        let budget_ms = self.limits.budget_ms(method);
+        let started = std::time::Instant::now();
         let input = &mut self.input;
         let output = &mut self.output;
         let operation = async {
@@ -415,9 +673,12 @@ impl Worker {
         let received = tokio::select! {
             result = operation => Some(result),
             _ = async { loop { if *cancel.borrow_and_update() { break; } else if cancel.changed().await.is_err() { std::future::pending::<()>().await; } } } => None,
-            _ = tokio::time::sleep(std::time::Duration::from_millis(self.limits.operation_timeout_ms)) => {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(budget_ms)) => {
+                // Read the active stage before stopping: stop drops nothing,
+                // but the pipe closes and the stage is no longer meaningful.
+                let error = self.timeout_error(method, budget_ms, started);
                 self.stop().await?;
-                return Err(Error::Domain { code: "RESOURCE_LIMIT".into(), message: "CAD operation exceeded its time budget; simplify the model or retry".into(), details: json!({"resource":"operation_time_ms","limit":self.limits.operation_timeout_ms}) });
+                return Err(error);
             },
         };
         let line = match received {
@@ -449,6 +710,9 @@ impl Worker {
             || response["worker_generation"] != self.generation
             || response["revision"] != revision
             || response["protocol_version"] != 1
+            || (self.native
+                && (response["producer"] != crate::native::doc::KERNEL_ID
+                    || response["producer_protocol"] != crate::native::PROTOCOL))
         {
             self.stop().await?;
             return Err(Error::domain(
@@ -468,6 +732,20 @@ impl Worker {
                     .into(),
                 details: error["data"].clone(),
             });
+        }
+        let mut response = response;
+        if method == "build" {
+            // Let the stderr reader finish lines written just before the reply.
+            tokio::task::yield_now().await;
+            let timings = self
+                .progress
+                .lock()
+                .map(|mut progress| progress.take_timings())
+                .unwrap_or_default();
+            if !timings.is_empty() {
+                let logs = response["logs"].as_str().unwrap_or_default();
+                response["logs"] = json!(format!("{logs}{}{timings}", if logs.is_empty() || logs.ends_with('\n') { "" } else { "\n" }));
+            }
         }
         let mut result = json!({"data":response["result"],"logs":response["logs"],"logs_truncated":response["logs_truncated"],"display_cache_policy":response["display_cache_policy"]});
         if method == "build" {
@@ -675,5 +953,74 @@ mod framing_tests {
         assert!(matches!(result,Err(error) if error.code()=="CANCELLED"));
         assert!(worker.child.try_wait().unwrap().is_some());
         cancel_task.await.unwrap();
+    }
+    fn progress_line(stage: &str, part: &str, feature: &str, ms: Option<u64>) -> String {
+        let mut value = json!({"part":part,"part_id":format!("id-{part}"),"feature":feature,"kind":"thread","stage":stage});
+        if let Some(ms) = ms {
+            value["ms"] = json!(ms);
+        }
+        format!("CADPAD_PROGRESS {value}")
+    }
+    #[test]
+    fn progress_tracks_the_latest_unfinished_stage_and_hides_progress_lines() {
+        let mut progress = Progress::default();
+        assert!(progress.apply_line(progress_line("start", "crank", "feat:fillet", None).as_bytes()));
+        assert!(progress.apply_line(progress_line("done", "crank", "feat:fillet", Some(12)).as_bytes()));
+        assert!(progress.apply_line(progress_line("start", "crank", "feat:thread", None).as_bytes()));
+        assert!(!progress.apply_line(b"ordinary diagnostic"));
+        let current = progress.current().unwrap();
+        assert_eq!((current.part.as_str(), current.feature.as_str()), ("crank", "feat:thread"));
+        assert!(progress.take_timings().contains("crank \u{2192} fillet (thread): 12 ms"));
+        // Malformed progress is swallowed, not shown as stderr.
+        assert!(progress.apply_line(b"CADPAD_PROGRESS {not json"));
+    }
+    #[tokio::test]
+    async fn a_build_timeout_names_the_stage_that_was_running() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = format!(
+            "import sys,time\nfor line in {}:\n sys.stderr.write(line+'\\n')\nsys.stderr.flush()\ntime.sleep(60)",
+            json!([
+                progress_line("start", "crank", "feat:fillet", None),
+                progress_line("done", "crank", "feat:fillet", Some(5)),
+                "plain stderr",
+                progress_line("start", "crank", "feat:thread", None),
+            ])
+        );
+        let mut config = config(&script);
+        config.limits.build_timeout_ms = 1000;
+        let mut worker = Worker::spawn(&config, temp.path().join("cache")).await.unwrap();
+        let (_send, cancel) = watch::channel(false);
+        let error = tokio::time::timeout(
+            Duration::from_secs(15),
+            worker.request("r1", "build", json!({}), cancel),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(error.code(), "RESOURCE_LIMIT");
+        let value = crate::error_value(&error);
+        assert_eq!(value["message"], "Building crank \u{2192} thread exceeded 1 seconds.");
+        assert_eq!(value["details"]["kind"], "build_timeout");
+        assert_eq!(value["details"]["part"], "crank");
+        assert_eq!(value["details"]["feature"], "thread");
+        assert_eq!(value["details"]["limit_ms"], 1000);
+        assert!(value["details"]["elapsed_ms"].as_u64().unwrap() >= 1000);
+        assert!(worker.child.try_wait().unwrap().is_some());
+    }
+    #[tokio::test]
+    async fn a_build_timeout_without_progress_uses_the_generic_message() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = config("import time\ntime.sleep(60)");
+        config.limits.build_timeout_ms = 1000;
+        let mut worker = Worker::spawn(&config, temp.path().join("cache")).await.unwrap();
+        let (_send, cancel) = watch::channel(false);
+        let error = worker
+            .request("r1", "build", json!({}), cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            crate::error_value(&error)["message"],
+            "Building the model exceeded 1 seconds."
+        );
     }
 }

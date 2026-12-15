@@ -310,7 +310,10 @@ version = "0.1.0"
 dependencies = [
  "ahash",
  "base64 0.22.1",
+ "cadpad-native-kernel",
+ "crc32fast",
  "diffy",
+ "flate2",
  "glam 0.33.12",
  "jsonschema",
  "libc",
@@ -363,6 +366,10 @@ dependencies = [
  "tokio",
  "uuid",
 ]
+
+[[package]]
+name = "cadpad-native-kernel"
+version = "0.1.0"
 
 [[package]]
 name = "cairo-rs"

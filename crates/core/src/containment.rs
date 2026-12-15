@@ -134,7 +134,11 @@ fn macos(config: &WorkerConfig, cache: &Path, source: Option<&Path>) -> Result<C
         std::env::current_dir()?.join(&config.executable)
     };
     let executable = invoked.canonicalize()?;
-    let (exec_targets, venv_runtime) = interpreter_grants(&invoked);
+    let (exec_targets, venv_runtime) = if config.is_native_worker() {
+        (vec![invoked.clone()], Vec::new())
+    } else {
+        interpreter_grants(&invoked)
+    };
     let cache = cache.canonicalize()?;
     let mut runtime = venv_runtime;
     if let Some(module) = &config.module_path {

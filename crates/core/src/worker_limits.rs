@@ -4,24 +4,49 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub operation_timeout_ms: u64,
+    /// Budget of one `build` request. The effective build budget is the
+    /// smaller of this and `operation_timeout_ms`.
+    pub build_timeout_ms: u64,
     /// Lifetime CPU time of one worker, across all requests and idle threads.
     pub cpu_time_ms: u64,
     /// Sampled max(resident size, physical footprint), not virtual address space.
     pub memory_bytes: u64,
 }
+/// Environment override for [`Limits::build_timeout_ms`], in milliseconds.
+pub const BUILD_TIMEOUT_ENV: &str = "CADPAD_BUILD_TIMEOUT_MS";
+pub const DEFAULT_BUILD_TIMEOUT_MS: u64 = 60_000;
+fn configured_build_timeout_ms() -> u64 {
+    std::env::var(BUILD_TIMEOUT_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0 && *value <= u64::from(u32::MAX))
+        .unwrap_or(DEFAULT_BUILD_TIMEOUT_MS)
+}
 impl Default for Limits {
     fn default() -> Self {
         Self {
             operation_timeout_ms: 300_000,
+            build_timeout_ms: configured_build_timeout_ms(),
             cpu_time_ms: 900_000,
             memory_bytes: 8 * 1024 * 1024 * 1024,
         }
     }
 }
 impl Limits {
+    /// Time budget for one request of `method`.
+    #[allow(dead_code)] // the guardian binary shares this file but never schedules requests
+    pub fn budget_ms(&self, method: &str) -> u64 {
+        if method == "build" {
+            self.build_timeout_ms.min(self.operation_timeout_ms)
+        } else {
+            self.operation_timeout_ms
+        }
+    }
     pub fn validate(&self) -> std::io::Result<()> {
         if self.operation_timeout_ms == 0
             || self.operation_timeout_ms > u32::MAX.into()
+            || self.build_timeout_ms == 0
+            || self.build_timeout_ms > u32::MAX.into()
             || self.cpu_time_ms == 0
             || self.cpu_time_ms > u32::MAX.into()
             || self.memory_bytes == 0
@@ -277,6 +302,7 @@ mod tests {
                 operation_timeout_ms: 60_000,
                 cpu_time_ms,
                 memory_bytes,
+                ..Default::default()
             }
         }
         fn kill_tree(root: &mut std::process::Child) {

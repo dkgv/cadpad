@@ -78,6 +78,7 @@ async fn native_guard_limits_cpu_and_touched_memory_and_reaps_the_owned_process(
             operation_timeout_ms: 8000,
             cpu_time_ms: 5000,
             memory_bytes: 256 * 1024 * 1024,
+            ..Default::default()
         };
         if resource == "cpu_time_ms" {
             limits.cpu_time_ms = limit;
@@ -160,6 +161,65 @@ async fn operation_timeout_includes_pipe_wait_and_closes_without_a_python_reply(
             json!({"probe":"operation_timeout","blocked_write":blocked_write,"elapsed_ms":start.elapsed().as_millis(),"limit_ms":750,"reaped":true})
         );
     }
+}
+#[tokio::test]
+async fn metadata_capacity_accepts_a_nine_mib_reply_and_rejects_above_64_mib() {
+    let temp = tempfile::tempdir().unwrap();
+    let code = r#"import json,sys
+for line in sys.stdin:
+    request=json.loads(line)
+    padding=request["params"]["padding"]
+    response={
+        "jsonrpc":"2.0",
+        "id":request["id"],
+        "protocol_version":1,
+        "worker_generation":request["worker_generation"],
+        "revision":request["revision"],
+        "result":{"padding":"x"*padding},
+        "logs":"",
+        "logs_truncated":False,
+        "display_cache_policy":None,
+        "geometry_cache":None
+    }
+    sys.stdout.write(json.dumps(response)+"\n")
+    sys.stdout.flush()
+"#;
+    let mut worker = Worker::spawn(
+        &scripted(code, Limits::default()),
+        temp.path().join("cache"),
+    )
+    .await
+    .unwrap();
+    let (_send, cancel) = watch::channel(false);
+    let reply = worker
+        .request(
+            "revision",
+            "build",
+            json!({"padding": 9 * 1024 * 1024}),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reply["data"]["padding"].as_str().unwrap().len(),
+        9 * 1024 * 1024
+    );
+    let error = worker
+        .request(
+            "revision",
+            "build",
+            json!({"padding": 65 * 1024 * 1024}),
+            cancel,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "WORKER_UNAVAILABLE");
+    assert!(
+        error
+            .to_string()
+            .contains("Geometry worker reply exceeds the 64 MiB metadata capacity"),
+        "{error}"
+    );
 }
 #[tokio::test]
 async fn idle_cpu_is_still_guarded_and_the_private_report_socket_is_not_inherited() {
