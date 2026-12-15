@@ -11,19 +11,13 @@ on:
       - 'packages/**'
       - 'package.json'
       - 'package-lock.json'
-      - 'python/**'
-      - 'vendor/cadquery/**'
       - 'vendor/nlohmann/**'
       - 'scripts/build-occt.sh'
-      - 'scripts/check_native_bundle.py'
-      - 'scripts/check_native_export.py'
       - 'fixtures/**'
       - 'docs/**'
       - 'scripts/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
-      - 'pyproject.toml'
-      - 'uv.lock'
       - '.github/workflows/tests.yml'
       - '.config/nextest.toml'
   pull_request:
@@ -34,19 +28,13 @@ on:
       - 'packages/**'
       - 'package.json'
       - 'package-lock.json'
-      - 'python/**'
-      - 'vendor/cadquery/**'
       - 'vendor/nlohmann/**'
       - 'scripts/build-occt.sh'
-      - 'scripts/check_native_bundle.py'
-      - 'scripts/check_native_export.py'
       - 'fixtures/**'
       - 'docs/**'
       - 'scripts/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
-      - 'pyproject.toml'
-      - 'uv.lock'
       - '.github/workflows/tests.yml'
       - '.config/nextest.toml'
 
@@ -106,16 +94,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: rust-native-occt
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-      - run: uv sync --locked --python 3.12
-      - run: uv pip install --python .venv/bin/python cmake ninja
       - uses: actions/cache@v4
+        id: occt
         with:
           path: target/occt
           key: occt-7.8.1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-occt.sh') }}
-      - run: bash scripts/build-occt.sh
+      # OCCT, and the tools to build it, are only needed on a cache miss.
+      - if: steps.occt.outputs.cache-hit != 'true'
+        run: |
+          command -v cmake >/dev/null && command -v ninja >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install cmake ninja
+          bash scripts/build-occt.sh
       - run: npm run native:types:check
       - run: node scripts/check_native_schema.mjs
       - run: cargo build --locked -p cadpad-core --bins -p cadpad-native-kernel
@@ -129,8 +117,6 @@ jobs:
       - run: cargo test --locked -p cadpad-core --test integration mesh_ -- --test-threads=1
       - run: "cargo test --locked -p cadpad-core --test integration cadpack:: -- --test-threads=1"
       - run: "cargo test --locked -p cadpad-core --test integration tools:: -- --test-threads=1"
-      - run: python3 scripts/check_native_bundle.py target/debug
-      - run: .venv/bin/python scripts/check_native_export.py
 
   rust:
     name: Rust tests (${{ matrix.shard }}/4)
@@ -140,8 +126,7 @@ jobs:
       # One flaky shard should not hide the results of the others.
       fail-fast: false
       matrix:
-        # Test time is spent inside CAD interpreters, and the 7 GB runner only
-        # fits two at once, so the suite is split across runners.
+        # The suite is split across runners.
         # Keep the count in sync with the name above and --partition below.
         shard: [1, 2, 3, 4]
     steps:
@@ -152,12 +137,6 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: nextest-archive
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-      # Workers read bytecode but deliberately never write it. Compile once here
-      # so every fresh interpreter does not reparse the installed dependencies.
-      - run: uv sync --locked --python 3.12 --compile-bytecode
       # Extract into ./target so binaries sit where the build put them: tests
       # find cadpad-worker-guard and cadpad-mcp under <repo>/target/debug.
       # Two test slots across binaries; heavy suites reserve both (nextest.toml).
@@ -181,28 +160,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: nextest-archive
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-      - run: uv sync --locked --python 3.12 --compile-bytecode
       - run: >-
           cargo nextest run --profile ci
           --archive-file nextest-archive.tar.zst
           --extract-to . --workspace-remap .
           -E 'test(=requirements_runs::results_are_identical_across_pool_sizes_and_caches)'
-
-  python:
-    name: Python tests
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-      - run: uv sync --locked --python 3.12
-      - run: .venv/bin/python -m pytest -q
-      - run: python3 scripts/check_release_requirements.py
-      - run: python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
 
   ui:
     name: Desktop UI tests

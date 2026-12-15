@@ -27,9 +27,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: rust-sanitizer-fuzz
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
       # Module filters contain `::`, which YAML reads as a mapping unless quoted.
       - name: Archive closure, round trip and malformed archive mutations
         run: "cargo test --locked -p cadpad-core --test integration cadpack:: -- --test-threads=1"
@@ -41,10 +38,6 @@ jobs:
       # valid/invalid schema variant pairs.
       - name: Procedural fixture and schema parity gates
         run: "cargo test --locked -p cadpad-core --test integration procedural_fixtures:: -- --test-threads=1"
-      - name: Native schema, release requirements and log hygiene checks
-        run: |
-          python3 scripts/check_release_requirements.py
-          python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
       - name: Native tool/agent archive contracts
         run: "cargo test --locked -p cadpad-core --test integration tools:: -- --test-threads=1"
 

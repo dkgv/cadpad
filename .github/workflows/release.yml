@@ -2,10 +2,10 @@
 #
 # Usage:
 #   1. Bump versions in Cargo.toml, package.json, apps/desktop/package.json,
-#      apps/desktop/src-tauri/tauri.conf.json, and pyproject.toml together.
+#      and apps/desktop/src-tauri/tauri.conf.json together.
 #   2. Merge the version bump to main, then tag that commit: git tag v0.2.0 && git push origin v0.2.0
 #
-# Current builds are ad-hoc signed (same as scripts/build_release_candidate.py).
+# Current builds are ad-hoc signed.
 # Developer ID signing, notarization, and Tauri updater manifests are follow-ups
 # once APPLE_* secrets and a distribution identity exist.
 name: Draft release
@@ -20,11 +20,6 @@ on:
         description: "Existing vX.Y.Z tag on main to build (artifacts only; no release draft)."
         required: true
         type: string
-      with_python:
-        description: "Also stage the PyInstaller Python sidecar for legacy CadQuery projects."
-        required: false
-        type: boolean
-        default: false
 
 permissions:
   contents: write
@@ -69,7 +64,26 @@ jobs:
           fi
 
       - name: Check package versions match tag
-        run: python3 scripts/check_release_version.py "${{ steps.tag.outputs.tag }}"
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const expected = process.env.VERSION;
+            const json = (path) => JSON.parse(fs.readFileSync(path, "utf8")).version;
+            const versions = {
+              "Cargo.toml": fs.readFileSync("Cargo.toml", "utf8").match(/^version\s*=\s*"([^"]+)"\s*$/m)?.[1],
+              "package.json": json("package.json"),
+              "apps/desktop/package.json": json("apps/desktop/package.json"),
+              "apps/desktop/src-tauri/tauri.conf.json": json("apps/desktop/src-tauri/tauri.conf.json"),
+            };
+            const mismatched = Object.entries(versions).filter(([, version]) => version !== expected);
+            if (mismatched.length) {
+              console.error(`version mismatch: expected ${expected}; ` + mismatched.map(([p, v]) => `${p}=${v}`).join(", "));
+              process.exit(1);
+            }
+            console.log(`release version ${expected} matches package manifests`);
+          '
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -85,45 +99,57 @@ jobs:
           node-version: "22"
           cache: npm
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-
       - name: Install JavaScript dependencies
         run: npm ci
 
-      - name: Install Python environment
-        run: uv sync --locked --python 3.12
-
-      - name: Check release runtime requirements (M04)
-        run: python3 scripts/check_release_requirements.py
-
-      - name: Install OCCT build tools
-        run: uv pip install --python .venv/bin/python cmake ninja
-
       - name: Cache pinned OCCT
+        id: occt
         uses: actions/cache@v4
         with:
           path: target/occt
           key: occt-7.8.1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-occt.sh') }}
 
       - name: Build pinned OCCT
-        run: bash scripts/build-occt.sh
+        if: steps.occt.outputs.cache-hit != 'true'
+        run: |
+          command -v cmake >/dev/null && command -v ninja >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install cmake ninja
+          bash scripts/build-occt.sh
 
-      - name: Fetch Cargo dependencies for offline license inventory
-        run: cargo fetch --locked --target "$(rustc --print host-tuple)"
-
-      - name: Build release candidate
-        env:
-          WITH_PYTHON: ${{ github.event_name == 'workflow_dispatch' && inputs.with_python }}
+      - name: Build release app
+        id: build
         run: |
           set -euo pipefail
-          if [ "$WITH_PYTHON" = "true" ]; then
-            .venv/bin/python scripts/build_release_candidate.py --with-python
-          else
-            .venv/bin/python scripts/build_release_candidate.py
+          cargo build --locked --release -p cadpad-core -p cadpad-mcp -p cadpad-native-kernel --bins
+          WORKER="$(cargo run --quiet --locked --release -p cadpad-native-kernel --bin cadpad-native-worker-path | tail -n 1)"
+          if [ ! -f "$WORKER" ] || [ ! -d "$(dirname "$WORKER")/occt" ]; then
+            echo "OCCT worker or its relocatable library directory is missing" >&2
+            exit 1
           fi
+
+          # Runtime resources, laid out as crates/core/src/runtime.rs expects.
+          STAGE="$(mktemp -d "$RUNNER_TEMP/cadpad-stage.XXXXXX")"
+          RES="$STAGE/resources"
+          mkdir -p "$RES/worker/native" "$RES/mcp" "$RES/third-party/occt"
+          cp -R "$(dirname "$WORKER")/occt" "$RES/worker/native/occt"
+          cp "$WORKER" "$RES/worker/native/cadpad-native-worker"
+          cp target/release/cadpad-mcp "$RES/mcp/cadpad-mcp"
+          cp target/release/cadpad-worker-guard "$RES/cadpad-worker-guard"
+          cp target/occt/install/share/licenses/* "$RES/third-party/occt/"
+          cp vendor/nlohmann/LICENSE.MIT "$RES/third-party/occt/nlohmann-json-LICENSE.MIT"
+
+          cat > "$STAGE/tauri-release.json" <<EOF
+          {"bundle": {"active": true, "targets": ["app"], "resources": {"$RES/": ""},
+                      "macOS": {"signingIdentity": null}}}
+          EOF
+          npm run tauri -w @cadpad/desktop -- build --ci --bundles app --config "$STAGE/tauri-release.json"
+
+          APP=target/release/bundle/macos/Cadpad.app
+          # Ad-hoc sign nested native code before the app itself.
+          find "$APP/Contents/Resources" -type f \( -name '*.dylib' -o -perm -u+x \) -print0 |
+            xargs -0 -n 1 /usr/bin/codesign --force --sign - --timestamp=none
+          /usr/bin/codesign --force --sign - --timestamp=none "$APP"
+          /usr/bin/codesign --verify --deep --strict "$APP"
+          echo "app=$PWD/$APP" >> "$GITHUB_OUTPUT"
 
       - name: Stage release assets
         id: assets
@@ -131,12 +157,7 @@ jobs:
           set -euo pipefail
           VERSION='${{ steps.tag.outputs.version }}'
           OUT="$(mktemp -d "$RUNNER_TEMP/cadpad-release.XXXXXX")"
-          REPORT=docs/release-staging-experiment.json
-          if [ ! -f "$REPORT" ]; then
-            echo "Missing $REPORT from the release candidate build" >&2
-            exit 1
-          fi
-          APP="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["app"])' "$REPORT")"
+          APP='${{ steps.build.outputs.app }}'
           if [ ! -d "$APP" ]; then
             echo "Cadpad.app missing at $APP" >&2
             exit 1
@@ -153,14 +174,7 @@ jobs:
           trap 'hdiutil detach "$STAGE/mount"' EXIT
           codesign --verify --deep --strict "$STAGE/mount/Cadpad.app"
           test "$(readlink "$STAGE/mount/Applications")" = /Applications
-          cp "$REPORT" "$OUT/release-staging-experiment-$VERSION.json"
-          if [ "${{ inputs.with_python }}" != "true" ]; then
-            python3 scripts/check_release_requirements.py \
-              --resources "$APP/Contents/Resources" --native-only
-          fi
-          # Honest checksum of the bytes that are uploaded. The release review
-          # (scripts/release_review.py) copies this digest; nothing here is signed
-          # with a Developer ID.
+          # Checksum of the uploaded bytes; nothing here is signed with a Developer ID.
           (cd "$OUT" && shasum -a 256 "Cadpad-$VERSION-macos-arm64.dmg" > SHA256SUMS.txt)
           echo "dir=$OUT" >> "$GITHUB_OUTPUT"
           ls -lh "$OUT"
