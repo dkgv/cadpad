@@ -65,22 +65,37 @@ pub fn compile(
     diagnostics.extend(typecheck(&requirement, &bindings, snap, settings));
     diagnostics.extend(check_vague(&requirement));
     diagnostics.extend(check_coverage(&requirement, &bindings));
-    diagnostics.extend(requirement.unsupported.iter().enumerate().map(|(index, item)| {
-        let mut reason = item.reason.clone();
-        if let Some(super::ir::UnverifiedRelationship::ThreadEngagement { screw, threaded_part, .. }) =
-            &item.relationship
-            && let Some(world) = snap.placements.as_deref()
-            && super::placed::assembly_pose::has_thread_evidence(world, screw, threaded_part)
-        {
-            reason.push_str(" A fitted thread mate was found at the assembly's stored reference pose.");
-        }
-        Diagnostic::new(
-            DiagnosticCode::WRequirementUnverified,
-            format!("unsupported[{index}]"),
-            reason,
-        )
-        .with_span(Some(item.span))
-    }));
+    diagnostics.extend(
+        requirement
+            .unsupported
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let mut reason = item.reason.clone();
+                if let Some(super::ir::UnverifiedRelationship::ThreadEngagement {
+                    screw,
+                    threaded_part,
+                    ..
+                }) = &item.relationship
+                    && let Some(world) = snap.placements.as_deref()
+                    && super::placed::assembly_pose::has_thread_evidence(
+                        world,
+                        screw,
+                        threaded_part,
+                    )
+                {
+                    reason.push_str(
+                        " A fitted thread mate was found at the assembly's stored reference pose.",
+                    );
+                }
+                Diagnostic::new(
+                    DiagnosticCode::WRequirementUnverified,
+                    format!("unsupported[{index}]"),
+                    reason,
+                )
+                .with_span(Some(item.span))
+            }),
+    );
     // Assemblies (spec §3.2): chip mappings are verified against the build,
     // and placements the claims rely on are re-checked as inferred seating.
     diagnostics.extend(verify_covers(&requirement, &bindings, snap));

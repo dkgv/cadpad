@@ -318,28 +318,33 @@ pub fn parse_chips(text: &str) -> Vec<Chip> {
                 // also carries the engine's face id:
                 // `face:A=plane_3@entry#builder/part`. An edge or object is
                 // not a face, so it does not become a face letter.
-                let (target, face, face_letter, picked_fingerprint) = if let Some(rest) = raw.strip_prefix("face:") {
-                    let (head, target) = rest.split_once('@').unwrap_or((rest, ""));
-                    let (head, fingerprint) = match head.rsplit_once('~') {
-                        Some((head, digest)) if digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()) =>
-                            (head, Some(digest.to_string())),
-                        _ => (head, None),
+                let (target, face, face_letter, picked_fingerprint) =
+                    if let Some(rest) = raw.strip_prefix("face:") {
+                        let (head, target) = rest.split_once('@').unwrap_or((rest, ""));
+                        let (head, fingerprint) = match head.rsplit_once('~') {
+                            Some((head, digest))
+                                if digest.len() == 64
+                                    && digest.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                            {
+                                (head, Some(digest.to_string()))
+                            }
+                            _ => (head, None),
+                        };
+                        let (letter, id) = match head.split_once('=') {
+                            Some((letter, id)) => (letter, Some(unescape_target(id))),
+                            None => (head, None),
+                        };
+                        let id = id.filter(|id| !id.is_empty());
+                        (target, id, Some(letter.to_string()), fingerprint)
+                    } else if let Some(rest) = raw
+                        .strip_prefix("edge:")
+                        .or_else(|| raw.strip_prefix("object:"))
+                    {
+                        let (_head, target) = rest.split_once('@').unwrap_or((rest, ""));
+                        (target, None, None, None)
+                    } else {
+                        (raw.as_str(), None, None, None)
                     };
-                    let (letter, id) = match head.split_once('=') {
-                        Some((letter, id)) => (letter, Some(unescape_target(id))),
-                        None => (head, None),
-                    };
-                    let id = id.filter(|id| !id.is_empty());
-                    (target, id, Some(letter.to_string()), fingerprint)
-                } else if let Some(rest) = raw
-                    .strip_prefix("edge:")
-                    .or_else(|| raw.strip_prefix("object:"))
-                {
-                    let (_head, target) = rest.split_once('@').unwrap_or((rest, ""));
-                    (target, None, None, None)
-                } else {
-                    (raw.as_str(), None, None, None)
-                };
                 if let Some((entry, rest)) = target.split_once('#') {
                     let (entry, rest) = (unescape_target(entry), unescape_target(rest));
                     let (entry, rest) = (entry.as_str(), rest.as_str());

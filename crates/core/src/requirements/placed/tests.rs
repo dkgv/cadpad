@@ -1688,26 +1688,44 @@ fn exact_slot_picks_keep_their_ids_and_legacy_walls_keep_their_set() {
     }
     let dir = project(&[
         ("block.stl", slot),
-        ("nut.stl", crate::mates::test_meshes::cuboid(10.0, 10.0, 6.0)),
+        (
+            "nut.stl",
+            crate::mates::test_meshes::cuboid(10.0, 10.0, 6.0),
+        ),
     ]);
     let snap = snapshot(dir.path(), &["block.stl", "nut.stl"]);
     let world = snap.placements.as_deref().unwrap();
     let block = model("block.stl");
-    let mut picks: Vec<_> = super::faces::model_faces(world, &block).unwrap().faces.into_iter()
-        .filter(|f| f.normal.is_some_and(|n| n[0].abs() > 0.99)
-            && f.center[0].abs() < 7.0 && f.center[2] > 0.0)
+    let mut picks: Vec<_> = super::faces::model_faces(world, &block)
+        .unwrap()
+        .faces
+        .into_iter()
+        .filter(|f| {
+            f.normal.is_some_and(|n| n[0].abs() > 0.99)
+                && f.center[0].abs() < 7.0
+                && f.center[2] > 0.0
+        })
         .map(|f| FaceRef::new(block.clone(), f.face))
         .collect();
     assert_eq!(picks.len(), 2);
     picks.reverse();
-    let mut req = requirement("no_overlap", part("nut.stl", None), part("block.stl", None), json!({}));
+    let mut req = requirement(
+        "no_overlap",
+        part("nut.stl", None),
+        part("block.stl", None),
+        json!({}),
+    );
     req.claims[0].placement_faces = picks.clone();
     let first = compiled(&req, &snap);
     assert!(face_errors(&first).is_empty());
     let saved = stored(&first);
     let next = compiled(&saved, &snap);
     assert!(face_errors(&next).is_empty());
-    for (resolved, pick) in next.requirement.claims[0].placement_faces.iter().zip(&picks) {
+    for (resolved, pick) in next.requirement.claims[0]
+        .placement_faces
+        .iter()
+        .zip(&picks)
+    {
         assert_eq!(resolved.resolved.as_deref(), Some(pick.face.as_str()));
         assert!(resolved.picked_fingerprint.is_some());
     }
@@ -1718,8 +1736,11 @@ fn exact_slot_picks_keep_their_ids_and_legacy_walls_keep_their_set() {
     }
     let next = compiled(&legacy, &snap);
     assert!(face_errors(&next).is_empty(), "{:?}", next.diagnostics);
-    let mut actual: Vec<_> = next.requirement.claims[0].placement_faces.iter()
-        .map(|f| f.resolved.as_deref().unwrap()).collect();
+    let mut actual: Vec<_> = next.requirement.claims[0]
+        .placement_faces
+        .iter()
+        .map(|f| f.resolved.as_deref().unwrap())
+        .collect();
     let mut expected: Vec<_> = picks.iter().map(|f| f.face.as_str()).collect();
     actual.sort_unstable();
     expected.sort_unstable();
@@ -1727,7 +1748,11 @@ fn exact_slot_picks_keep_their_ids_and_legacy_walls_keep_their_set() {
 
     req.claims[0].placement_faces[0].picked_fingerprint = Some("0".repeat(64));
     let stale = compiled(&req, &snap);
-    assert!(face_errors(&stale).iter().any(|e| e.message.contains("earlier geometry")));
+    assert!(
+        face_errors(&stale)
+            .iter()
+            .any(|e| e.message.contains("earlier geometry"))
+    );
 }
 
 #[test]

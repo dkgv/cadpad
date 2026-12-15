@@ -440,7 +440,10 @@ pub fn faces_at(g: &PartGeometry, probe: &FaceProbe) -> (Vec<usize>, bool) {
 pub(super) fn feature_center(geometry: &PartGeometry, index: usize) -> DVec3 {
     crate::placements::signature::centroid_of(
         &geometry.mesh,
-        geometry.features[index].triangles.iter().map(|&triangle| triangle as usize),
+        geometry.features[index]
+            .triangles
+            .iter()
+            .map(|&triangle| triangle as usize),
     )
 }
 
@@ -497,7 +500,8 @@ pub fn placement_misses_faces(
                 hi = hi.max(*c);
             }
             let pad = DVec3::splat(super::candidates::REGION_TOLERANCE_MM);
-            let moving_feature = faces.iter()
+            let moving_feature = faces
+                .iter()
                 .find(|f| super::placement_key(&f.model) == other.part.last_path)
                 .and_then(|f| other_geometry.index_of(&f.face));
             let anchor = moving_feature.map_or_else(

@@ -78,8 +78,12 @@ pub(crate) fn carry_face_identities(ir: &Requirement, catalog: &Catalog) -> Requ
                 .flat_map(|r| r.claims.iter().filter(|c| c.id == claim.id))
                 .flat_map(|c| c.placement_faces.iter())
                 .find(|f| {
-                    f.model == face.model && f.face == face.face && f.identity.is_some()
-                        && face.picked_fingerprint.as_ref().is_none_or(|fingerprint| f.picked_fingerprint.as_ref() == Some(fingerprint))
+                    f.model == face.model
+                        && f.face == face.face
+                        && f.identity.is_some()
+                        && face.picked_fingerprint.as_ref().is_none_or(|fingerprint| {
+                            f.picked_fingerprint.as_ref() == Some(fingerprint)
+                        })
                 })
             {
                 face.identity = previous.identity.clone();
@@ -420,14 +424,23 @@ impl RequirementInfo {
             rendered: entry.draft_print.as_ref().map(Print::render),
             diagnostics: entry.draft_diagnostics.clone(),
             draft_claims: if entry.draft_print.is_none() {
-                entry.draft.claims.iter().enumerate().filter_map(|(index, claim)| {
-                    let path = format!("claims[{index}]");
-                    Some(DraftClaimInfo {
-                        id: claim.id.clone(),
-                        span: claim.span?,
-                        blocked: entry.draft_diagnostics.iter().any(|d| d.is_error() && d.at.starts_with(&path)),
+                entry
+                    .draft
+                    .claims
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, claim)| {
+                        let path = format!("claims[{index}]");
+                        Some(DraftClaimInfo {
+                            id: claim.id.clone(),
+                            span: claim.span?,
+                            blocked: entry
+                                .draft_diagnostics
+                                .iter()
+                                .any(|d| d.is_error() && d.at.starts_with(&path)),
+                        })
                     })
-                }).collect()
+                    .collect()
             } else {
                 Vec::new()
             },

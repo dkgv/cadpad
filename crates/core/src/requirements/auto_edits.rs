@@ -165,21 +165,64 @@ pub fn fastener_literal(metadata: &FastenerMetadata) -> String {
 /// verbatim. `metadata` is what the requirement/binding already knows
 /// (kind, size); it is metadata the author supplies, never inferred from
 /// geometry.
+enum SourceKind<'a> {
+    Native(&'a SourceInfo),
+    Python(&'a SourceInfo),
+    Unknown(Option<&'a SourceInfo>),
+}
+
+fn classify_source(source: Option<&SourceInfo>) -> SourceKind<'_> {
+    match source {
+        Some(info) if crate::native::project::is_native_path(&info.file) => {
+            SourceKind::Native(info)
+        }
+        Some(info) if info.file.ends_with(".py") => SourceKind::Python(info),
+        other => SourceKind::Unknown(other),
+    }
+}
+
+fn format_location(source: Option<&SourceInfo>, fallback: &str) -> String {
+    source
+        .map(|s| format!("{}:{}", s.file, s.line))
+        .unwrap_or_else(|| fallback.to_string())
+}
+
 pub fn fastener_metadata_fix(
     source: Option<&SourceInfo>,
     part: &str,
     metadata: &FastenerMetadata,
 ) -> Fix {
-    let location = source
-        .map(|s| format!("{}:{}", s.file, s.line))
-        .unwrap_or_else(|| part.to_string());
-    Fix::EditSource {
-        description: format!(
-            "Publish explicit fastener metadata for {part} at {location}: add {} to its show() call. Cadpad will not infer fastener metadata from geometry or labels.",
-            fastener_literal(metadata)
-        ),
-        path: source.map(|s| s.file.clone()),
-        proposed: Some(fastener_literal(metadata)),
+    let location = format_location(source, part);
+    match classify_source(source) {
+        SourceKind::Native(info) => {
+            let proposed = serde_json::json!({
+                "kind": "update_occurrence",
+                "occurrence": { "id": part, "fastener": metadata }
+            })
+            .to_string();
+            Fix::EditSource {
+                description: format!(
+                    "Set explicit fastener metadata on occurrence {part} via edit_native (`update_occurrence`). Cadpad will not infer fastener metadata from geometry or labels."
+                ),
+                path: Some(info.file.clone()),
+                proposed: Some(proposed),
+            }
+        }
+        SourceKind::Python(info) => Fix::EditSource {
+            description: format!(
+                "Publish explicit fastener metadata for {part} at {location}: add {} to its show() call. Cadpad will not infer fastener metadata from geometry or labels.",
+                fastener_literal(metadata)
+            ),
+            path: Some(info.file.clone()),
+            proposed: Some(fastener_literal(metadata)),
+        },
+        SourceKind::Unknown(info) => Fix::EditSource {
+            description: format!(
+                "Publish explicit fastener metadata for {part} at {location}; provide its kind and size. Cadpad will not infer fastener metadata from geometry or labels."
+            ),
+            path: info.map(|s| s.file.clone()),
+            proposed: None,
+        },
     }
 }
 
@@ -194,15 +237,37 @@ pub fn feature_naming_fix(
     feature: &str,
     entity: &str,
 ) -> Fix {
-    let location = source
-        .map(|s| format!("{}:{}", s.file, s.line))
-        .unwrap_or_else(|| part.to_string());
-    Fix::EditSource {
-        description: format!(
-            "Name the {entity} feature {feature:?} of {part} explicitly at {location}: add it to the part's show() features map, e.g. features={{\"{feature}\": <selector>}}, so references survive edits that shift history positions."
-        ),
-        path: source.map(|s| s.file.clone()),
-        proposed: None,
+    let location = format_location(source, part);
+    match classify_source(source) {
+        SourceKind::Native(info) => {
+            let proposed = serde_json::json!({
+                "kind": "set_reference",
+                "part": part,
+                "reference": { "id": format!("ref:{feature}"), "feature": feature, "role": "", "expected": "one" }
+            })
+            .to_string();
+            Fix::EditSource {
+                description: format!(
+                    "Bind the {entity} feature {feature:?} of {part} via edit_native (`set_reference`), so references survive edits."
+                ),
+                path: Some(info.file.clone()),
+                proposed: Some(proposed),
+            }
+        }
+        SourceKind::Python(info) => Fix::EditSource {
+            description: format!(
+                "Name the {entity} feature {feature:?} of {part} explicitly at {location}: add it to the part's show() features map, e.g. features={{\"{feature}\": <selector>}}, so references survive edits that shift history positions."
+            ),
+            path: Some(info.file.clone()),
+            proposed: None,
+        },
+        SourceKind::Unknown(info) => Fix::EditSource {
+            description: format!(
+                "Name the {entity} feature {feature:?} of {part} explicitly at {location} so references survive edits that shift history positions."
+            ),
+            path: info.map(|s| s.file.clone()),
+            proposed: None,
+        },
     }
 }
 
@@ -381,10 +446,96 @@ mod tests {
             }
             other => panic!("expected edit_source, got {other:?}"),
         }
-        // No source location: description still names the part.
+        // No source location: description still names the part and never proposes edit_native.
         match feature_naming_fix(None, "door", "hinge", "edge") {
-            Fix::EditSource { path, .. } => assert_eq!(path, None),
+            Fix::EditSource {
+                description,
+                path,
+                proposed,
+            } => {
+                assert_eq!(path, None);
+                assert_eq!(proposed, None);
+                assert!(!description.contains("edit_native"));
+                assert!(!description.contains("show()"));
+            }
             _ => unreachable!(),
+        }
+        // Confirmed native source: proposes edit_native (`set_reference`).
+        let native_source = SourceInfo {
+            file: "door.cadpad".into(),
+            line: 1,
+            function: None,
+        };
+        match feature_naming_fix(Some(&native_source), "door", "hinge", "face") {
+            Fix::EditSource {
+                description,
+                path,
+                proposed,
+            } => {
+                assert_eq!(path.as_deref(), Some("door.cadpad"));
+                assert!(description.contains("edit_native"));
+                assert!(proposed.as_deref().is_some_and(|p| p.contains("set_reference")));
+            }
+            other => panic!("expected edit_source, got {other:?}"),
+        }
+        // Unknown non-native/non-Python source (e.g. imported mesh): no speculative native edit.
+        let stl_source = SourceInfo {
+            file: "door.stl".into(),
+            line: 1,
+            function: None,
+        };
+        match feature_naming_fix(Some(&stl_source), "door", "hinge", "face") {
+            Fix::EditSource {
+                description,
+                path,
+                proposed,
+            } => {
+                assert_eq!(path.as_deref(), Some("door.stl"));
+                assert_eq!(proposed, None);
+                assert!(!description.contains("edit_native"));
+                assert!(!description.contains("show()"));
+            }
+            other => panic!("expected edit_source, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fastener_metadata_fix_distinguishes_unknown_and_native_sources() {
+        let metadata = FastenerMetadata {
+            kind: "bolt".into(),
+            size: "M8".into(),
+            length: None,
+            mates: None,
+        };
+        match fastener_metadata_fix(None, "bolt_1", &metadata) {
+            Fix::EditSource {
+                description,
+                path,
+                proposed,
+            } => {
+                assert_eq!(path, None);
+                assert_eq!(proposed, None);
+                assert!(!description.contains("edit_native"));
+                assert!(!description.contains("show()"));
+            }
+            other => panic!("expected edit_source, got {other:?}"),
+        }
+        let native_source = SourceInfo {
+            file: "assembly.cadpad".into(),
+            line: 1,
+            function: None,
+        };
+        match fastener_metadata_fix(Some(&native_source), "bolt_1", &metadata) {
+            Fix::EditSource {
+                description,
+                path,
+                proposed,
+            } => {
+                assert_eq!(path.as_deref(), Some("assembly.cadpad"));
+                assert!(description.contains("edit_native"));
+                assert!(proposed.as_deref().is_some_and(|p| p.contains("update_occurrence")));
+            }
+            other => panic!("expected edit_source, got {other:?}"),
         }
     }
 }

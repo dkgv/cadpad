@@ -113,13 +113,26 @@ pub fn check_coverage(req: &Requirement, b: &Bindings) -> Vec<Diagnostic> {
                 let owners = super::placed::chip_face_claims(req, chip);
                 if owners.len() > 1 {
                     diagnostic = diagnostic.with_fix(Fix::AskUser {
-                        question: Some(format!("Which relationship uses face {letter} on {}?", chip.model.entry)),
-                        options: owners.into_iter().map(|index| {
-                            let claim = &req.claims[index];
-                            claim.span
-                                .map(|[start, end]| req.text.chars().skip(start).take(end.saturating_sub(start)).collect())
-                                .unwrap_or_else(|| claim.id.clone())
-                        }).collect(),
+                        question: Some(format!(
+                            "Which relationship uses face {letter} on {}?",
+                            chip.model.entry
+                        )),
+                        options: owners
+                            .into_iter()
+                            .map(|index| {
+                                let claim = &req.claims[index];
+                                claim
+                                    .span
+                                    .map(|[start, end]| {
+                                        req.text
+                                            .chars()
+                                            .skip(start)
+                                            .take(end.saturating_sub(start))
+                                            .collect()
+                                    })
+                                    .unwrap_or_else(|| claim.id.clone())
+                            })
+                            .collect(),
                     });
                 }
             }

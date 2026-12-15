@@ -147,9 +147,9 @@ pub fn is_placed_claim(claim: &Claim) -> bool {
 
 pub(super) fn side_owns_chip(side: &PartRef, chip: &super::bind::Chip) -> bool {
     side.model == chip.model
-        && chip.part.as_ref().is_none_or(|part| {
-            matches!(&side.part, super::ir::PartName::Name(name) if name == part)
-        })
+        && chip.part.as_ref().is_none_or(
+            |part| matches!(&side.part, super::ir::PartName::Name(name) if name == part),
+        )
 }
 
 fn span_contains_pick(span: Option<super::ir::Span>, chip: &super::bind::Chip) -> bool {
@@ -163,9 +163,8 @@ pub(super) fn chip_face_claims(req: &Requirement, chip: &super::bind::Chip) -> V
     let mut scoped = Vec::new();
     for (index, claim) in req.claims.iter().enumerate() {
         if !is_placed_claim(claim)
-            || !sides_of(claim).is_some_and(|sides| {
-                sides.iter().any(|side| side_owns_chip(side, chip))
-            })
+            || !sides_of(claim)
+                .is_some_and(|sides| sides.iter().any(|side| side_owns_chip(side, chip)))
         {
             continue;
         }
@@ -184,11 +183,17 @@ fn take_chip_faces(req: &mut Requirement) {
     let mut assignments = Vec::new();
     for chip in super::bind::parse_chips(&req.text) {
         let Some(id) = &chip.face else { continue };
-        if req.unsupported.iter().any(|u| {
-            u.span[0] <= chip.span[0] && chip.span[1] <= u.span[1]
-        }) || req.claims.iter().any(|claim| {
-            claim.placement_faces.iter().any(|face| face.model == chip.model && face.face == *id)
-        }) {
+        if req
+            .unsupported
+            .iter()
+            .any(|u| u.span[0] <= chip.span[0] && chip.span[1] <= u.span[1])
+            || req.claims.iter().any(|claim| {
+                claim
+                    .placement_faces
+                    .iter()
+                    .any(|face| face.model == chip.model && face.face == *id)
+            })
+        {
             continue;
         }
         if let [index] = chip_face_claims(req, &chip).as_slice()
@@ -303,7 +308,9 @@ mod chip_face_tests {
         req.claims[0].span = Some([0, slide.len()]);
         let mut screw = req.claims[0].clone();
         screw.id = "screw_seat".into();
-        let Arg::Part(moving) = screw.args.get_mut("a").unwrap() else { panic!("part") };
+        let Arg::Part(moving) = screw.args.get_mut("a").unwrap() else {
+            panic!("part")
+        };
         moving.model.entry = "screw.stl".into();
         screw.span = Some([slide.len() + 5, text.len()]);
         req.claims.push(screw);
@@ -311,7 +318,11 @@ mod chip_face_tests {
         let out = normalize_fits(&req);
         assert_eq!(out.claims[0], req.claims[0]);
         assert_eq!(
-            out.claims[1].placement_faces.iter().map(|face| face.face.as_str()).collect::<Vec<_>>(),
+            out.claims[1]
+                .placement_faces
+                .iter()
+                .map(|face| face.face.as_str())
+                .collect::<Vec<_>>(),
             ["plane_18", "plane_17"],
         );
         assert_eq!(normalize_fits(&out), out);

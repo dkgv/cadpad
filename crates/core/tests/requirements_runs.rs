@@ -1191,7 +1191,12 @@ async fn rebuilt_private_views_are_replaced_without_appearing_in_recents() {
         .dispatch(&agent(), "get_project", json!({"workspace_id": null}))
         .await
         .unwrap();
-    let visible = listing["workspace_ids"].as_array().unwrap();
+    let visible = listing["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|listed| listed["workspace_id"].clone())
+        .collect::<Vec<_>>();
     assert!(visible.contains(&json!(p.workspace)));
     assert!(!visible.contains(&json!(original)));
     assert_eq!(

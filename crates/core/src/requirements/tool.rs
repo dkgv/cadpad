@@ -795,10 +795,19 @@ impl Core {
         let _memory = self.pin_workspace(&workspace_id).await?;
         let (_, catalog) = self.requirement_catalog(actor, &workspace_id).await?;
         let expected = super::catalog::fingerprint(&catalog)?;
-        if draft.expected_catalog.as_ref().is_some_and(|hash| hash != &expected) {
-            return Err(Error::domain("REVISION_CONFLICT", "The requirement catalog changed"));
+        if draft
+            .expected_catalog
+            .as_ref()
+            .is_some_and(|hash| hash != &expected)
+        {
+            return Err(Error::domain(
+                "REVISION_CONFLICT",
+                "The requirement catalog changed",
+            ));
         }
-        let context = draft.context_id.as_deref()
+        let context = draft
+            .context_id
+            .as_deref()
             .map(|id| self.requirement_context(&workspace_id, id))
             .transpose()?;
         let new_id = if let Some(context) = context {
@@ -818,7 +827,9 @@ impl Core {
         let snapshot = snapshot_for(self, &workspace_id, actor, &ir).await?;
         let settings = super::storage::settings_in(&catalog);
         let compiled = super::draft::compile_draft(&ir, &snapshot, &settings);
-        let stored = self.store_requirement_draft(actor, &workspace_id, Some(&expected), &compiled).await?;
+        let stored = self
+            .store_requirement_draft(actor, &workspace_id, Some(&expected), &compiled)
+            .await?;
         Ok(super::draft::DraftReport {
             id,
             catalog: stored.catalog,
