@@ -280,7 +280,6 @@ test('source candidates use generic labels and shared Explorer sections',async()
   assert.equal(document.querySelectorAll('.quick-model-row .mention-thumb').length,4);
   assert.deepEqual(calls.filter(([command])=>command==='connect_mesh_thumbnail').map(([,args])=>args.path).sort(),['cad/axle.py#axle','cad/brake.py#brake_body','cad/brake.py#pin','zoo/nested/yoke.py#yoke']);
   assert.ok(calls.some(([command,args])=>command==='connect_mesh_thumbnail'&&args.workspace==='ws'&&args.size===80));
-  assert.ok(calls.some(([command])=>command==='prepare_thumbnail_runtime'));
   assert.equal(document.querySelector('.quick-model-current').textContent,'Open');
   const modelSearch=document.querySelector('[aria-label="Search models"]');
   const searchModels=value=>act(async()=>{

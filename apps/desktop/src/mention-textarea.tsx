@@ -431,11 +431,6 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
   const slashIndex=clampIndex(slash.active,commandChoices.length);
   const popupOpen=open||slashOpen;
 
-  const hasPythonThumb=!!workspace&&items.some(item=>item.thumbnail?.includes('.py#'));
-  useEffect(()=>{
-    if(hasPythonThumb)return connectNativeStream('prepare_thumbnail_runtime',new Channel(),()=>{});
-  },[workspace,hasPythonThumb]);
-
   const preview=useChipPreview(workspace);
   function hoverChip(event:React.MouseEvent){
     const target=event.target as HTMLElement|null;

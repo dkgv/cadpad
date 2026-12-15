@@ -65,7 +65,6 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
     let save = action("save", "Save", Some("CmdOrCtrl+S"))?;
     let save_as = action("save-as", "Save As…", Some("CmdOrCtrl+Shift+S"))?;
     let import = action("import", "Import Model…", Some("CmdOrCtrl+Shift+I"))?;
-    let model_from_image = action("model-from-image", "Model from Image…", None)?;
     let export_step = action("export-step", "STEP…", None)?;
     let export_stl = action("export-stl", "STL…", None)?;
     let export_3mf = action("export-3mf", "3MF…", None)?;
@@ -90,7 +89,6 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
             &save_as,
             &PredefinedMenuItem::separator(app)?,
             &import,
-            &model_from_image,
             &export,
             &PredefinedMenuItem::separator(app)?,
             &close_tab,
@@ -337,8 +335,6 @@ pub struct MenuStatus {
     pub has_parts: bool,
     pub working: bool,
     pub busy: bool,
-    #[serde(default)]
-    pub native_model: bool,
     pub can_undo: bool,
     pub editing: bool,
     pub dimensions: bool,
@@ -373,7 +369,6 @@ fn enabled(id: &str, status: &MenuStatus) -> bool {
         "split-right" | "split-down" => status.has_project,
         "save" | "save-as" => status.has_project && !status.busy,
         "import" | "rebuild" => status.has_project && !status.working,
-        "model-from-image" => status.has_project && !status.working && !status.native_model,
         "export-step" | "export-stl" | "export-3mf" | "fit" | "iso" | "front" | "top" | "right" => {
             status.has_parts
         }
@@ -605,7 +600,7 @@ mod tests {
         ] {
             assert!(enabled(id, &status), "{id}");
         }
-        for id in ["import", "model-from-image", "rebuild", "undo"] {
+        for id in ["import", "rebuild", "undo"] {
             assert!(!enabled(id, &status), "{id}");
         }
         assert!(enabled("next-tab", &status));

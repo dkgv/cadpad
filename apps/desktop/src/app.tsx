@@ -48,7 +48,6 @@ import {LiveReply,FinishedReply,Markdown,ChatLinks,type AgentStep} from './agent
 import {useDockDrag} from './dock-drag';
 import {ViewCube,type ViewCubeDirection} from './view-cube';
 import {AccountBadge,type CloudAccount} from './account-badge';
-import {ImageToModel,readModelImage,type CloudHistoryItem,type ModelImage} from './image-to-model';
 import {SettingsDialog,providerDefaultLabel,type AgentSettings,type CloudSettings,type McpSettings,type ModelChoice} from './settings-dialog';
 import {SearchableModelSelect,type ModelOption} from './model-select';
 
@@ -140,9 +139,6 @@ function rewrap(wrapped:string|undefined,display:string|undefined,next:string):{
 }
 const MAX_FOLDERS=8;
 const entityKey=(entity:Entity)=>`${entity.revision}|${entity.instance_id}|${entity.entity_id}`;
-/** A cloud image→CAD result (the winner or an `alternates[]` entry) in the shape `cloud_stage_variant` stages. */
-type CloudVersion={member?:string;model?:string|null;format:string;entry_point:string;source:string;assets?:unknown[]};
-type CloudGeneration=CloudVersion&{job_id:string;alternates?:CloudVersion[]};
 type ViewStatus={workspace:string;revision:string;generation?:string;phase:'loading'|'ready'|'missing'|'failed';message?:string};
 type CameraAction=ViewCubeDirection|'fit';
 /** This chat's changes overlap later edits, so they cannot be undone on their own. */
@@ -204,13 +200,6 @@ export function App({host}:{host?:SessionHost}={}) {
   const [omitted,setOmitted]=useState<Set<string>>(new Set());
   const [attachedImage,setAttachedImage]=useState<AttachedImage|null>(null);
   const [imageDropDepth,setImageDropDepth]=useState(0);
-  // Versions from the last image→CAD generation; `staged` indexes the one in the model.
-  const [cloudVersions,setCloudVersions]=useState<{workspace:string;versions:CloudVersion[];staged:number}|null>(null);
-  const [cloudGenerating,setCloudGenerating]=useState(false);
-  // Cadpad Cloud panel: the image to send and optional guidance text.
-  const [cloudImage,setCloudImage]=useState<ModelImage|null>(null),[cloudGuidance,setCloudGuidance]=useState('');
-  // Past Cadpad Cloud generations; will be pulled from the backend.
-  const [cloudHistory]=useState<CloudHistoryItem[]>([]);
   // Explorer folders attached to the next message, as project-relative paths.
   const [folderReferences,setFolderReferences]=useState<string[]>([]);
   function referenceFolder(path:string){
@@ -406,8 +395,6 @@ export function App({host}:{host?:SessionHost}={}) {
     isNativeModelEntry(explorer.entry_point)||isNativeModelEntry(explorer.model_entry?.entry)
     ||isNativeModelEntry(host?.focusModelEntry?.entry)||isNativeModelEntry(host?.modelEntry?.entry)
   );
-  const imageProject=host?.chrome&&host.focusWorkspace&&focusProject?.workspace_id===host.focusWorkspace?focusProject:project;
-  const nativeImageProject=!!imageProject&&(isNativeModelEntry(imageProject.entry_point)||isNativeModelEntry(imageProject.model_entry?.entry)||isNativeModelEntry(host?.focusModelEntry?.entry));
   const explorerSelection=host?.chrome&&!host.active
     ?(host.focusSelection&&explorer&&host.focusSelection.workspace===explorer.workspace_id&&host.focusSelection.revision===explorer.revision?host.focusSelection.entities.at(-1)??null:null)
     :selection;
@@ -1196,8 +1183,7 @@ export function App({host}:{host?:SessionHost}={}) {
     }).catch(e=>{if(active&&providerOpen)setError(message(e));});
     return()=>{active=false;};
   },[providerOpen,assistantVisible]);
-  const imageToolShown=!!host?.chrome&&host.visibleTools.includes('image');
-  useEffect(()=>{if(!host||imageToolShown)invoke<CloudSettings>('cloud_settings').then(setCloudSettings).catch(()=>{});},[imageToolShown]);
+  useEffect(()=>{invoke<CloudSettings>('cloud_settings').then(setCloudSettings).catch(()=>{});},[]);
   const ownsRail=!host||host.chrome;
   function refreshCloudAccount(){
     if(!ownsRail)return;
@@ -1218,13 +1204,6 @@ export function App({host}:{host?:SessionHost}={}) {
     try{await invoke('forget_cloud_key');setCloudSettings(current=>current?{...current,configured:false}:current);setCloudAccount(null);window.dispatchEvent(new CustomEvent('cadpad-cloud-auth'));}
     catch(e){setError(message(e));}
   }
-  const imageRequest=useRef<()=>void>(()=>{});imageRequest.current=()=>void pickImageForCad(true);
-  useEffect(()=>{
-    if(!host?.chrome)return;
-    const listener=()=>imageRequest.current();
-    window.addEventListener('cadpad-image-to-model',listener);
-    return()=>window.removeEventListener('cadpad-image-to-model',listener);
-  },[host?.chrome]);
   useEffect(()=>{
     if(!providerOpen)return;
     let active=true;
@@ -1617,87 +1596,6 @@ export function App({host}:{host?:SessionHost}={}) {
         if(focus&&workspace===focus.workspace_id)invoke<Project>('project',{workspace}).then(setFocusProject).catch(()=>{});
       }
     } catch(e){setError(message(e));}finally{mutationBusy.current=false;setBusy(false);}
-  }
-  /** Shared guard + job hand-off for cloud commands that stage a draft and start a build. */
-  async function cloudMutation<T extends {job:Job}>(start:(workspace:string)=>Promise<T>):Promise<{workspace:string;result:T}|null>{
-    const focus=hostRef.current?.chrome?focusProject:null;
-    const target=focus&&hostRef.current?.focusWorkspace===focus.workspace_id?focus:currentProject.current;
-    const workspace=target?.workspace_id;
-    if(!workspace||mutationBusy.current)return null;
-    if(liveJob.current&&['queued','running'].includes(liveJob.current.state)){
-      setError('Wait for the current build to finish before changing the model.');
-      return null;
-    }
-    mutationBusy.current=true;
-    setBusy(true);setError('');setNotice('');
-    try{
-      const result=await start(workspace);
-      liveJob.current=result.job;setJob(result.job);
-      if(focus&&workspace===focus.workspace_id)invoke<Project>('project',{workspace}).then(setFocusProject).catch(()=>{});
-      return {workspace,result};
-    }catch(e){
-      if((e as {code?:string})?.code==='LLM_NOT_CONFIGURED'){setProviderOpen(true);setError('Sign in to Cadpad Cloud to turn images into models.');}
-      else setError(message(e));
-      return null;
-    }finally{mutationBusy.current=false;setBusy(false);}
-  }
-  const signInPrompt='Sign in to Cadpad Cloud to turn images into models.';
-  /** Re-read the keychain: another canvas session may have signed in or out since this one loaded. */
-  async function cloudSignedIn(){
-    const settings=await invoke<CloudSettings>('cloud_settings').catch(()=>null);
-    if(settings)setCloudSettings(settings);
-    return settings?.configured??true;
-  }
-  function openImageTool(){hostRef.current?.showTool('image');}
-  /** Send an image to Cadpad Cloud and stage the generated CadQuery into the open model. */
-  async function generateFromImage(image:ModelImage,prompt?:string):Promise<boolean>{
-    if(cloudGenerating)return false;
-    if(nativeImageProject){setError('Turning an image into a model is not available for native .cadpad models. Open a Python project to use Model from Image.');return false;}
-    setCloudImage(image);if(prompt!==undefined)setCloudGuidance(prompt);openImageTool();
-    if(!await cloudSignedIn()){setError(signInPrompt);return false;}
-    setCloudGenerating(true);
-    try{
-      const done=await cloudMutation(workspace=>invoke<{generation:CloudGeneration;job:Job}>('cloud_generate_into_workspace',{workspace,imageBase64:image.data,mimeType:image.mime,prompt:prompt?.trim()||null,filename:image.name}));
-      if(!done)return false;
-      const {alternates=[],job_id:_,...winner}=done.result.generation;
-      setCloudVersions(alternates.length?{workspace:done.workspace,versions:[winner,...alternates],staged:0}:null);
-      refreshCloudAccount();
-      setNotice(`Generated a model from ${image.name}.${alternates.length?' Pick another version in Cadpad Cloud if this one is off.':''}`);
-      return true;
-    }finally{setCloudGenerating(false);}
-  }
-  async function chooseCloudVersion(index:number){
-    const current=cloudVersions;const version=current?.versions[index];
-    if(!current||!version||index===current.staged)return;
-    const done=await cloudMutation(workspace=>{
-      if(workspace!==current.workspace)throw new Error('These versions belong to another model.');
-      return invoke<{job:Job}>('cloud_stage_variant',{workspace,variant:version});
-    });
-    if(done)setCloudVersions(latest=>latest===current?{...current,staged:index}:latest);
-  }
-  /** Native picker. `generate` starts right away (menu, empty state); otherwise it only fills the panel. */
-  async function pickImageForCad(generate:boolean){
-    openImageTool();
-    try{
-      const picked=await invoke<{cancelled?:boolean;name:string;mime_type:string;image_base64:string}>('choose_image');
-      if(picked.cancelled)return;
-      const image={data:picked.image_base64,mime:picked.mime_type,name:picked.name};
-      if(generate&&currentProject.current&&!working)await generateFromImage(image,cloudGuidance);
-      else setCloudImage(image);
-    }catch(e){setError(message(e));}
-  }
-  /** Menu and empty-state entry. Generation state lives in the chrome session that owns the panel. */
-  function requestImageToModel(){
-    if(nativeImageProject){setError('Turning an image into a model is not available for native .cadpad models. Open a Python project to use Model from Image.');return;}
-    if(hostRef.current&&!hostRef.current.chrome){window.dispatchEvent(new CustomEvent('cadpad-image-to-model'));return;}
-    void pickImageForCad(true);
-  }
-  /** Composer: turn the attached image (with the draft as guidance) into a model. */
-  async function attachedImageToCad(chatId:string){
-    const image=attachedImage;if(!image)return;
-    if(await generateFromImage({data:image.data,mime:'image/png',name:image.name},draftFor(chatId))){
-      setAttachedImage(current=>current===image?null:current);setDraft(chatId,'');
-    }
   }
   async function openModelEntry(entry:string,builder:string){
     const resolved=builder&&entry.toLocaleLowerCase().endsWith('.cadpad')&&!['$native','$file',''].includes(builder)?'$native':builder;
@@ -2110,7 +2008,6 @@ export function App({host}:{host?:SessionHost}={}) {
       case 'save':if(!busy)void save();break;
       case 'save-as':if(!busy)void save(true);break;
       case 'import':if(!working)void run('import_model');break;
-      case 'model-from-image':if(!nativeImageProject)requestImageToModel();break;
       case 'rebuild':if(!working)void run('rebuild');break;
       case 'export-step':void download('STEP');break;
       case 'export-stl':void download('STL');break;
@@ -2137,7 +2034,7 @@ export function App({host}:{host?:SessionHost}={}) {
     const refresh=()=>setEditing(!!document.activeElement?.matches('input:not([type=range]):not([type=checkbox]),textarea,[contenteditable=true]'));
     document.addEventListener('focusin',refresh);document.addEventListener('focusout',refresh);return()=>{document.removeEventListener('focusin',refresh);document.removeEventListener('focusout',refresh);};
   },[]);
-  useEffect(()=>{if(host&&!host.active)return;void invoke('update_native_menu',{status:{has_project:!!project,has_parts:!!project?.model.parts.length,working,busy,native_model:!!nativeImageProject,can_undo:!!project?.activity.some(job=>job.state==='succeeded'),editing,dimensions,grid:gridVisible,advanced:advancedView,document_name:project?.name||'Untitled',inspector:panel,model_browser_open:modelOpen,motion_panel_open:motionOpen,has_selection:!!selection,has_hidden_parts:!!hidden.size,selection_mode:selectionMode,fill_selection:fillSelection,dimension_scope:scope,workspaces:workspaces.filter(ws=>!ws.model_parent).map(ws=>({id:ws.workspace_id,name:ws.name,selected:ws.workspace_id===(project?.model_parent||project?.workspace_id),running:!!ws.running}))}}).catch(e=>setError(message(e)));},[project?.workspace_id,project?.name,project?.revision,project?.model.parts.length,working,busy,editing,dimensions,gridVisible,advancedView,panel,modelOpen,motionOpen,selection,hidden,selectionMode,fillSelection,scope,workspaces,host?.active]);
+  useEffect(()=>{if(host&&!host.active)return;void invoke('update_native_menu',{status:{has_project:!!project,has_parts:!!project?.model.parts.length,working,busy,can_undo:!!project?.activity.some(job=>job.state==='succeeded'),editing,dimensions,grid:gridVisible,advanced:advancedView,document_name:project?.name||'Untitled',inspector:panel,model_browser_open:modelOpen,motion_panel_open:motionOpen,has_selection:!!selection,has_hidden_parts:!!hidden.size,selection_mode:selectionMode,fill_selection:fillSelection,dimension_scope:scope,workspaces:workspaces.filter(ws=>!ws.model_parent).map(ws=>({id:ws.workspace_id,name:ws.name,selected:ws.workspace_id===(project?.model_parent||project?.workspace_id),running:!!ws.running}))}}).catch(e=>setError(message(e)));},[project?.workspace_id,project?.name,project?.revision,project?.model.parts.length,working,busy,editing,dimensions,gridVisible,advancedView,panel,modelOpen,motionOpen,selection,hidden,selectionMode,fillSelection,scope,workspaces,host?.active]);
   useEffect(()=>{
     const dialog=settingsDialog.current;if(!dialog)return;
     if(providerOpen&&!dialog.open)dialog.showModal();else if(!providerOpen&&dialog.open)dialog.close();
@@ -2209,7 +2106,6 @@ export function App({host}:{host?:SessionHost}={}) {
   const exportMessage=exportStatus?.workspace===project?.workspace_id?exportStatus?.message:undefined;
   const resolveStatusSignal=(targetProject:Project|null,targetJob:Job|null|undefined,targetExport:string|undefined,includeView:boolean):{tone:'working'|'error'|'warn'|'ready';label:string;detail?:string}|null=>{
     if(targetExport)return {tone:'working',label:targetExport};
-    if(cloudGenerating)return {tone:'working',label:'Generating model…'};
     if(targetJob&&['queued','running'].includes(targetJob.state))return {tone:'working',label:targetJob.kind==='repair_display'?'Restoring display…':'Building model…'};
     if(agentWorking||agentSending)return {tone:'working',label:agentActivity||'Assistant working…'};
     if(busy)return {tone:'working',label:'Working…'};
@@ -2250,7 +2146,6 @@ export function App({host}:{host?:SessionHost}={}) {
   const activityRail=(      <nav className="activity-rail" aria-label="Workspace panels">
         <button id="tab-model" {...railEvents('model','Explorer')} aria-label="Toggle Explorer panel" data-sidebar-tooltip="Explorer" aria-controls="panel-model" aria-expanded={host?host.visibleTools.includes('model'):modelOpen} onClick={()=>{if(host)host.showTool('model',true);else if(modelOpen)setModelOpen(false);else setPanel('model');}}><Icon name="folder" size={21}/></button>
         {motionTools.map(tool=><button key={tool.id} id={tool.button} {...railEvents(tool.id,tool.title)} aria-label={`Toggle ${tool.title} panel`} data-sidebar-tooltip={tool.title} aria-controls={host?`panel-${tool.id}`:"panel-motion"} aria-expanded={host?host.visibleTools.includes(tool.id):motionOpen&&motionTask===tool.id} onClick={()=>openMotionTool(tool.id,true)}><Icon name={tool.icon} size={21}/></button>)}
-        {host&&<button id="tab-image" {...railEvents('image','Cadpad Cloud')} aria-label="Toggle Cadpad Cloud panel" data-sidebar-tooltip="Cadpad Cloud" aria-controls="panel-image" aria-expanded={host.visibleTools.includes('image')} onClick={()=>host.showTool('image',true)}><Icon name="image" size={21}/></button>}
         {cloudSettings?.configured&&<AccountBadge account={cloudAccount} onSettings={()=>setProviderOpen(true)} onSignOut={()=>void signOutCloud()}/>}
 
       </nav>);
@@ -2260,17 +2155,6 @@ export function App({host}:{host?:SessionHost}={}) {
 
 
 </div>);
-  const imagePanel=(<ImageToModel signedIn={cloudSettings?cloudSettings.configured:null} signingIn={signingInCloud}
-    unavailableReason={nativeImageProject?'Model from Image is available for Python projects. Native models are edited with native tools.':undefined}
-    image={cloudImage} guidance={cloudGuidance} generating={cloudGenerating}
-    versions={cloudVersions&&cloudVersions.workspace===(focusProject??project)?.workspace_id?cloudVersions.versions.map((version,index)=>({label:index===0?'Best match':`Option ${index+1}`,title:version.model||version.member||undefined})):[]}
-    staged={cloudVersions?.staged??0} disabled={!project||working}
-    history={cloudHistory}
-    onSignIn={()=>void signInCloud()} onChoose={()=>void pickImageForCad(false)}
-    onFile={file=>void readModelImage(file).then(image=>{setCloudImage(image);setError('');}).catch(e=>setError(message(e)))}
-    onClear={()=>setCloudImage(null)} onGuidance={setCloudGuidance}
-    onGenerate={()=>{if(cloudImage)void generateFromImage(cloudImage,cloudGuidance);}}
-    onVersion={index=>void chooseCloudVersion(index)} onDismissVersions={()=>setCloudVersions(null)}/>);
   // Requirements belong to the project: the shared sidebar shows them for every model.
   const requirementModels=useProjectModels(host?.chrome||!host?project?.workspace_id:undefined,host?.chrome||!host?project?.revision:undefined);
   function resolveModelForFile(path:string){
@@ -2416,7 +2300,7 @@ export function App({host}:{host?:SessionHost}={}) {
       {!!project&&!(host?.modelEntry&&(modelBuildPending||localModelOpening||managedOpening&&!viewProblem))&&(generatedProjectView||!project.model.parts.length)&&job?.state!=='failed'&&(project?.external_tracking&&(project.files?.length??0)>1&&!host?.modelEntry?<div className="empty">
         <h1>No model open</h1>
         {job&&['queued','running'].includes(job.state)?<p role="status">Building selected model…</p>:<p>Choose a model in Explorer to open it here.</p>}
-      </div>:<div className="empty"><h1>Start a model</h1><p>Describe what you want to make.</p><form className="prompt-form start-composer" onSubmit={event=>{event.preventDefault();void startModelFromPrompt(startDraft);}}><div className="composer"><MentionTextarea id="start-model-prompt" aria-label="Describe a new model" placeholder="Describe the model you want…  Type @ to add files or folders" autoFocus value={startDraft} items={mentionItems} workspace={mentionWorkspace} openModels={openMentionModels} onValueChange={setStartDraft} onKeyDown={event=>{if(event.key==='Enter'&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();void startModelFromPrompt(startDraft);}}}/><div className="composer-actions"><button className="send-prompt" title="Send message" aria-label="Send message" disabled={!project||!startDraft.trim()||chatBusy||savingProvider} type="submit"><Icon name="arrowUp" size={18}/></button></div></div></form><div className="start-or"><span>or</span></div><div className="start-file-actions"><button className="primary-button" disabled={working||!project} aria-label="Import model" onClick={()=>void run('import_model')}><Icon name="import" size={15}/>Import model…</button>{!nativeImageProject&&<button disabled={working||!project} onClick={requestImageToModel}><Icon name="sparkles" size={15}/>Model from image…</button>}</div></div>)}
+      </div>:<div className="empty"><h1>Start a model</h1><p>Describe what you want to make.</p><form className="prompt-form start-composer" onSubmit={event=>{event.preventDefault();void startModelFromPrompt(startDraft);}}><div className="composer"><MentionTextarea id="start-model-prompt" aria-label="Describe a new model" placeholder="Describe the model you want…  Type @ to add files or folders" autoFocus value={startDraft} items={mentionItems} workspace={mentionWorkspace} openModels={openMentionModels} onValueChange={setStartDraft} onKeyDown={event=>{if(event.key==='Enter'&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();void startModelFromPrompt(startDraft);}}}/><div className="composer-actions"><button className="send-prompt" title="Send message" aria-label="Send message" disabled={!project||!startDraft.trim()||chatBusy||savingProvider} type="submit"><Icon name="arrowUp" size={18}/></button></div></div></form><div className="start-or"><span>or</span></div><div className="start-file-actions"><button className="primary-button" disabled={working||!project} aria-label="Import model" onClick={()=>void run('import_model')}><Icon name="import" size={15}/>Import model…</button></div></div>)}
       {!advancedView&&modelInCanvas&&<nav className="camera-controls" aria-label="Camera views">
         <ViewCube getQuaternion={()=>viewer.current?.cameraQuaternion()??null} onView={chooseCamera}/>
         <button className="camera-fit" aria-label="Fit model in view" title="Fit model" onClick={()=>chooseCamera('fit')}><Icon name="fit" size={18}/><small>Fit</small></button>
@@ -2512,7 +2396,7 @@ export function App({host}:{host?:SessionHost}={}) {
                   {showQuestion&&askingRequirement&&<QuestionFlow info={askingRequirement} questions={questionsOf(askingRequirement)} agentBusy={agentWorking||agentSending} mentionItems={mentionItems} mentionWorkspace={mentionWorkspace} openModels={openMentionModels} onSend={(prompt,display)=>{if(questionClosed&&chatId!=='new')setQuestionChatId(chatId);return askAboutRequirement(prompt,mentionedModels(askingRequirement.text),display);}}/>}
                 </div>
               </ConversationScroll></ChatLinks.Provider>
-              <form className="prompt-form" onSubmit={event=>{event.preventDefault();setPanel('assistant');void sendPrompt(undefined,chatId==='new'?undefined:chatId);}}><div className="composer">{activePane&&selectionNotice&&<div className="composer-notice" role="status">{selectionNotice}<button type="button" className="icon-button" aria-label="Dismiss selection notice" onClick={()=>setSelectionNotice('')}><Icon name="close" size={12}/></button></div>}{activePane&&!!composerReferences.length&&<ul className="composer-references" aria-label="Selected geometry sent with your message">{referenceChips().map(chip=><li key={`${chip.workspace}:${entityKey(chip.entity)}`} className={`reference-chip${chip.omitted?' is-omitted':''}`} title={`${chip.part} · ${chip.entity_id}${chip.file?` · ${chip.file}:${chip.line}`:chip.modelLabel?` · ${chip.modelLabel}`:''}${chip.omitted?' — left out of the next message':''}`}>{chip.letter&&<b className="reference-letter">{chip.letter}</b>}<span className="reference-part">{chip.part}</span><span className="reference-detail">{chip.label}{chip.file?<> · <code>{chip.file}</code></>:chip.modelLabel&&<> · <code>{chip.modelLabel}</code></>}</span><button type="button" className="reference-remove" aria-label={chip.omitted?`Include ${chip.part} ${chip.label}`:`Leave ${chip.part} ${chip.label} out of the message`} onClick={chip.toggleOmitted}>{chip.omitted?'↺':<Icon name="close" size={11}/>}</button></li>)}</ul>}{activePane&&!!visibleFolders.length&&<ul className="composer-references composer-folder-references" aria-label="Folders sent with your message">{visibleFolders.map(path=><li key={path} className="reference-chip folder-chip" title={path}><Icon name="folder" size={12}/><span className="reference-part">{path}</span><button type="button" className="reference-remove" aria-label={`Remove folder ${path}`} onClick={()=>removeFolderReference(path)}><Icon name="close" size={11}/></button></li>)}</ul>}{activePane&&attachedImage&&<div className="composer-image" aria-label="Attached reference image"><img src={attachedImage.preview} alt=""/><span title={attachedImage.name}>{attachedImage.name}</span><button type="button" className="composer-image-action" title="Generate an editable model from this image with Cadpad Cloud. Your message is sent as guidance." disabled={!project||working} onClick={()=>void attachedImageToCad(chatId)}><Icon name="sparkles" size={12}/>{cloudGenerating?'Generating…':'Turn into model'}</button><button type="button" className="reference-remove" aria-label="Remove attached image" onClick={()=>setAttachedImage(null)}><Icon name="close" size={11}/></button></div>}<MentionTextarea id={activePane?'model-prompt':undefined} aria-label="Describe your model" placeholder={activePane&&composerReferences.length?(composerReferences.length>1?'Ask about A, B…  Type @ to add files or folders':'Ask about this selection…  Type @ to add files or folders'):activePane&&attachedImage?'Ask about this image…  Type @ to add files or folders':activePane&&visibleFolders.length?(visibleFolders.length>1?'Ask about these folders…  Type @ to add more':'Ask about this folder…  Type @ to add more'):'Ask for a part or a change…  Type @ to add files or folders'} value={draft} items={mentionItems} commands={chatCommands} workspace={mentionWorkspace} openModels={openMentionModels} onValueChange={value=>setDraft(chatId,value)} onPaste={event=>{
+              <form className="prompt-form" onSubmit={event=>{event.preventDefault();setPanel('assistant');void sendPrompt(undefined,chatId==='new'?undefined:chatId);}}><div className="composer">{activePane&&selectionNotice&&<div className="composer-notice" role="status">{selectionNotice}<button type="button" className="icon-button" aria-label="Dismiss selection notice" onClick={()=>setSelectionNotice('')}><Icon name="close" size={12}/></button></div>}{activePane&&!!composerReferences.length&&<ul className="composer-references" aria-label="Selected geometry sent with your message">{referenceChips().map(chip=><li key={`${chip.workspace}:${entityKey(chip.entity)}`} className={`reference-chip${chip.omitted?' is-omitted':''}`} title={`${chip.part} · ${chip.entity_id}${chip.file?` · ${chip.file}:${chip.line}`:chip.modelLabel?` · ${chip.modelLabel}`:''}${chip.omitted?' — left out of the next message':''}`}>{chip.letter&&<b className="reference-letter">{chip.letter}</b>}<span className="reference-part">{chip.part}</span><span className="reference-detail">{chip.label}{chip.file?<> · <code>{chip.file}</code></>:chip.modelLabel&&<> · <code>{chip.modelLabel}</code></>}</span><button type="button" className="reference-remove" aria-label={chip.omitted?`Include ${chip.part} ${chip.label}`:`Leave ${chip.part} ${chip.label} out of the message`} onClick={chip.toggleOmitted}>{chip.omitted?'↺':<Icon name="close" size={11}/>}</button></li>)}</ul>}{activePane&&!!visibleFolders.length&&<ul className="composer-references composer-folder-references" aria-label="Folders sent with your message">{visibleFolders.map(path=><li key={path} className="reference-chip folder-chip" title={path}><Icon name="folder" size={12}/><span className="reference-part">{path}</span><button type="button" className="reference-remove" aria-label={`Remove folder ${path}`} onClick={()=>removeFolderReference(path)}><Icon name="close" size={11}/></button></li>)}</ul>}{activePane&&attachedImage&&<div className="composer-image" aria-label="Attached reference image"><img src={attachedImage.preview} alt=""/><span title={attachedImage.name}>{attachedImage.name}</span><button type="button" className="reference-remove" aria-label="Remove attached image" onClick={()=>setAttachedImage(null)}><Icon name="close" size={11}/></button></div>}<MentionTextarea id={activePane?'model-prompt':undefined} aria-label="Describe your model" placeholder={activePane&&composerReferences.length?(composerReferences.length>1?'Ask about A, B…  Type @ to add files or folders':'Ask about this selection…  Type @ to add files or folders'):activePane&&attachedImage?'Ask about this image…  Type @ to add files or folders':activePane&&visibleFolders.length?(visibleFolders.length>1?'Ask about these folders…  Type @ to add more':'Ask about this folder…  Type @ to add more'):'Ask for a part or a change…  Type @ to add files or folders'} value={draft} items={mentionItems} commands={chatCommands} workspace={mentionWorkspace} openModels={openMentionModels} onValueChange={value=>setDraft(chatId,value)} onPaste={event=>{
                 const text=event.clipboardData.getData('text/plain');
                 const pasted=[...event.clipboardData.files].find(item=>item.type.startsWith('image/'));
                 if(!text&&pasted){event.preventDefault();void encodeReferenceImage(pasted).then(image=>{setAttachedImage(image);setError('');}).catch(error=>setError(message(error)));}
@@ -2683,7 +2567,6 @@ export function App({host}:{host?:SessionHost}={}) {
     {host.chrome&&createPortal(noticesPanel,host.notices)}
     {host.chrome&&createPortal(modelPanel,host.tools.model)}
     {host.chrome&&createPortal(requirementsPanel,host.tools.test,'test')}
-    {host.chrome&&createPortal(imagePanel,host.tools.image,'image')}
     {host.chrome&&createPortal(assistantPanel,host.tools.assistant)}
     {host.chrome&&exportDialog}
     {host.chrome&&exportNote&&createPortal(<Toast message={exportNote} onDismiss={()=>setExportNote('')}/>,document.body)}

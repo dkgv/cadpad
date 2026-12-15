@@ -46,11 +46,6 @@ export function QuickModelSelector({open,workspace,revision,historyWorkspace=wor
   const choose=useRef(onChoose);choose.current=onChoose;
   const id=useId();
   const catalogEpoch=useSourceCatalogEpoch();
-  const hasPython=open&&!nativeCatalog&&models.some(({file})=>file.path.endsWith('.py'));
-  useEffect(()=>{
-    if(!hasPython)return;
-    return connectNativeStream('prepare_thumbnail_runtime',new Channel(),()=>{});
-  },[hasPython]);
   const search=normalizeFuzzy(query);
   const recentRanks=useMemo(()=>new Map((open?recentModels(historyWorkspace):[]).map((key,index)=>[key,index])),[open,historyWorkspace]);
   const matches=useMemo(()=>{

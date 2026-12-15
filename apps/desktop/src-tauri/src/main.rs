@@ -6,9 +6,8 @@ mod frontend_assets;
 mod menus;
 use builtin::{
     agent_chat, agent_conversation, agent_models, agent_revert_chat, agent_settings, agent_start,
-    agent_stop, agent_turn, cloud_account, cloud_generate, cloud_generate_into_workspace,
-    cloud_settings, cloud_sign_in, cloud_stage_variant, configure_agent, connect_agent,
-    forget_agent_key, forget_cloud_key, set_agent_turn_timeout,
+    agent_stop, agent_turn, cloud_account, cloud_settings, cloud_sign_in, configure_agent,
+    connect_agent, forget_agent_key, forget_cloud_key, set_agent_turn_timeout,
 };
 mod files;
 mod git_status;
@@ -106,58 +105,6 @@ async fn add_joint(
         .await
         .map(|job| json!(job))
         .map_err(error)
-}
-#[tauri::command]
-async fn example(
-    core: State<'_, Core>,
-    workspace: String,
-    revision: String,
-    channel: Option<bool>,
-    curved: Option<bool>,
-    linkage: Option<bool>,
-) -> Result<Value, Value> {
-    let changes = std::collections::BTreeMap::from([(
-        "model.py".into(),
-        if linkage.unwrap_or(false) {
-            include_str!("../../../../fixtures/four_bar.py")
-        } else if curved.unwrap_or(false) {
-            include_str!("../../../../fixtures/curved_carriage.py")
-        } else if channel.unwrap_or(false) {
-            include_str!("../../../../fixtures/channel_carriage.py")
-        } else {
-            include_str!("../../../../fixtures/rail_carriage.py")
-        }
-        .into(),
-    )]);
-    let draft = core
-        .update_source(&workspace, &revision, None, changes, "local-user")
-        .await
-        .map_err(error)?;
-    let definition = serde_json::from_str(if linkage.unwrap_or(false) {
-        include_str!("../../../../fixtures/four_bar.mechanism.json")
-    } else if curved.unwrap_or(false) {
-        include_str!("../../../../fixtures/curved_carriage.mechanism.json")
-    } else if channel.unwrap_or(false) {
-        include_str!("../../../../fixtures/channel_carriage.mechanism.json")
-    } else {
-        include_str!("../../../../fixtures/rail_carriage.mechanism.json")
-    })
-    .map_err(|failure| json!({"code":"INVALID_MECHANISM","message":failure.to_string()}))?;
-    let draft = core
-        .stage_mechanism(
-            &workspace,
-            &revision,
-            Some(&draft.id),
-            definition,
-            "local-user",
-        )
-        .await
-        .map_err(error)?;
-    let job = core
-        .build(&workspace, &revision, &draft.id, "local-user")
-        .await
-        .map_err(error)?;
-    Ok(json!(job))
 }
 #[tauri::command]
 async fn job(core: State<'_, Core>, workspace: String, job_id: String) -> Result<Value, Value> {
@@ -393,7 +340,6 @@ fn main() {
             project_watch::connect_project_files,
             project,
             read_source,
-            example,
             add_joint,
             job,
             stop,
@@ -425,10 +371,8 @@ fn main() {
             files::inspect_project_mesh,
             files::project_mesh_thumbnail,
             files::connect_mesh_thumbnail,
-            files::prepare_thumbnail_runtime,
             files::work_on_project_builder,
             files::open_project_model,
-            files::choose_image,
             save_project,
             check_external,
             reload_project,
@@ -490,10 +434,7 @@ fn main() {
             cloud_settings,
             cloud_account,
             forget_cloud_key,
-            cloud_sign_in,
-            cloud_generate,
-            cloud_generate_into_workspace,
-            cloud_stage_variant
+            cloud_sign_in
         ])
         .run(tauri::generate_context!())
         .expect("Cadpad failed to launch");

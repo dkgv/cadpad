@@ -116,11 +116,6 @@ export function ExportDialog({open,workspace,revision,currentEntry,currentBuilde
   const titleId=useId();
   const catalogEpoch=useSourceCatalogEpoch();
   const close=useRef(onClose);close.current=onClose;
-  const hasPython=open&&models.some(model=>model.entry.endsWith('.py'));
-  useEffect(()=>{
-    if(!hasPython)return;
-    return connectNativeStream('prepare_thumbnail_runtime',new Channel(),()=>{});
-  },[hasPython]);
   useEffect(()=>{
     if(open)return;
     seeded.current=false;

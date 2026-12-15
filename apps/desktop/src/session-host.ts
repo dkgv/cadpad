@@ -14,7 +14,7 @@ export type FacePickCanvas={
   begin:(faces:RequirementFace[],pick:(entity:Entity,part:string,keepPicking:boolean)=>RequirementFace[],mode:SelectionMode)=>void|(()=>void);
 };
 export type SelectionContext={workspace:string;revision:string;entities:AttachedEntity[];omitted:Set<string>;parts?:Project['model']['parts'];modelLabel?:string;capture:()=>string|null;toggleOmitted:(entity:Entity)=>void;clear:()=>void;faceCanvas?:FacePickCanvas;/** Visible canvas whose model is not ready to pick yet. */canvasLoading?:boolean};
-export type ToolTab='model'|'test'|'image'|'assistant';
+export type ToolTab='model'|'test'|'assistant';
 export type SessionHost={
   workspaceId:string;modelEntry?:{entry:string;builder:string};onOpenModel?:(entry:string,builder:string,sourceReload?:Promise<void>)=>Promise<void>;
   /** Focused canvas session — owns menus, save, motion panels, and dialogs. */

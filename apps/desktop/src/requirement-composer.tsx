@@ -212,10 +212,6 @@ export function partThumbnail(source:{item:PickItem},workspace?:string){
 }
 
 export function RequirementComposer({workspace,id,value,onChange,models,parts=[],openModels=[],label,placeholder,autoFocus,onSubmit,handle,pickedFaces={}}:Props){
-  const hasPython=models.some(item=>item.model.entry.endsWith('.py'));
-  useEffect(()=>{
-    if(workspace&&hasPython)return connectNativeStream('prepare_thumbnail_runtime',new Channel(),()=>{});
-  },[workspace,hasPython]);
   const base=useId().replace(/:/g,'');
   const inputId=id??`composer-${base}`,listId=`${inputId}-list`,hintId=`${inputId}-hint`;
   const editor=useRef<HTMLDivElement>(null);

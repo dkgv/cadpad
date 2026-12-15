@@ -2253,8 +2253,7 @@ test('empty model offers one combined import action and project opening',async()
   const call=harness.calls.findLast(([name])=>name==='import_model');assert.ok(call);
   assert.deepEqual(call[1],{workspace:'workspace-1',revision:'r1'});
   assert.equal(button('Describe a part'),undefined);
-  assert.ok(button('Model from image…'));
-  assert.equal(document.querySelectorAll('.empty .start-file-actions button').length,2);
+  assert.equal(document.querySelectorAll('.empty .start-file-actions button').length,1);
   assert.ok(document.getElementById('start-model-prompt'));
   assert.equal(document.querySelector('.start-composer [aria-label="Send message"]').disabled,true);
   assert.equal(document.querySelector('.empty .start-or').textContent,'or');

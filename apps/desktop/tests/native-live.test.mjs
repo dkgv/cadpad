@@ -11,7 +11,7 @@ import React,{act} from 'react';
 
 const directory=await mkdtemp(path.join(process.cwd(),'target/native-live-'));
 const result=await build({
-  stdin:{contents:"export {ProjectExplorer} from './explorer';export {QuickModelSelector} from './quick-model';export {NativeAuthoring,readPendingApprovals,nativeStepPlan} from './native-authoring';export {resetSourceCatalogCache} from './source-catalog';export {resetProjectFileWatches} from './project-files';export {ImageToModel} from './image-to-model';",
+  stdin:{contents:"export {ProjectExplorer} from './explorer';export {QuickModelSelector} from './quick-model';export {NativeAuthoring,readPendingApprovals,nativeStepPlan} from './native-authoring';export {resetSourceCatalogCache} from './source-catalog';export {resetProjectFileWatches} from './project-files';",
     resolveDir:new URL('../src/',import.meta.url).pathname,loader:'tsx'},
   bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom'],
   plugins:[{name:'native-live-fixture',setup(builder){
@@ -30,7 +30,7 @@ dom.window.HTMLDialogElement.prototype.showModal=function(){this.open=true;};
 dom.window.HTMLDialogElement.prototype.close=function(){this.open=false;};
 globalThis.IS_REACT_ACT_ENVIRONMENT=true;
 const {createRoot}=await import('react-dom/client');
-const {ProjectExplorer,QuickModelSelector,NativeAuthoring,resetSourceCatalogCache,resetProjectFileWatches,ImageToModel}=await import(pathToFileURL(file));
+const {ProjectExplorer,QuickModelSelector,NativeAuthoring,resetSourceCatalogCache,resetProjectFileWatches}=await import(pathToFileURL(file));
 
 const nativeFiles=[
   {path:'cad/rotor.cadpad',description:'Native CAD model',diagnostic:null,recommended:'$native',
@@ -412,19 +412,4 @@ test('a native model lists its parts under its own row in Models and its feature
   }
 });
 
-test('Model from Image is hidden for native projects',async()=>{
-  const root=createRoot(document.getElementById('root'));
-  try{
-    await act(async()=>root.render(React.createElement(ImageToModel,{
-      signedIn:true,signingIn:false,image:null,guidance:'',generating:false,versions:[],staged:0,disabled:false,
-      unavailableReason:'Model from Image is available for Python projects. Native models are edited with native tools.',
-      onSignIn:()=>{},onChoose:()=>{},onFile:()=>{},onClear:()=>{},onGuidance:()=>{},onGenerate:()=>{},onVersion:()=>{},onDismissVersions:()=>{},
-    })));
-    assert.match(document.querySelector('.image-model-unavailable').textContent,/available for Python projects/);
-    assert.equal(document.querySelector('.image-model-generate'),null,'the Generate action is hidden for native projects');
-    assert.equal(document.querySelector('.image-model-drop'),null);
-  }finally{
-    await act(async()=>root.unmount());
-    await rm(directory,{recursive:true,force:true});
-  }
-});
+test.after(async()=>{await rm(directory,{recursive:true,force:true});});

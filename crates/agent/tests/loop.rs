@@ -8,7 +8,6 @@ use cadpad_agent::{
 use cadpad_core::{Core, Result, worker::WorkerConfig};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -50,12 +49,9 @@ fn config() -> WorkerConfig {
             .unwrap()
             .worker_config();
     }
-    WorkerConfig::development(
-        &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .canonicalize()
-            .unwrap(),
-    )
+    WorkerConfig::native()
+        .unwrap_or_else(|| WorkerConfig::bundled("cadpad-native-worker".into()))
+        .uncontained_for_trusted_tests()
 }
 
 fn native_config() -> Option<WorkerConfig> {
@@ -1033,57 +1029,12 @@ impl Provider for RecordPrompt {
     }
 }
 #[tokio::test]
-async fn viewport_references_reach_the_model_with_component_source_exact_properties_and_view() {
+async fn chat_attachments_reject_a_foreign_model_tab_and_folders_outside_the_project() {
     let temp = tempfile::tempdir().unwrap();
     let core = Core::open(temp.path().join("core"), config())
         .await
         .unwrap();
     let ws = core.create_workspace("user").await.unwrap();
-    let base = core.get_project(&ws).await.unwrap()["revision"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let draft = core
-        .update_source(
-            &ws,
-            &base,
-            None,
-            BTreeMap::from([
-                (
-                    "model.py".into(),
-                    "from parts import plate\n\ndef build(context):\n    plate.build(context)\n".into(),
-                ),
-                (
-                    "parts/plate.py".into(),
-                    "import cadquery as cq\n\ndef build(context):\n    body = cq.Workplane().box(40, 20, 6)\n    context.show(body, name='plate', features={'top': body.faces('>Z')})\n".into(),
-                ),
-            ]),
-            "user",
-        )
-        .await
-        .unwrap();
-    let job = core.build(&ws, &base, &draft.id, "user").await.unwrap();
-    let revision = tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            let job = core.get_job(&ws, &job.id).await.unwrap();
-            if let Some(revision) = job.resulting_revision {
-                break revision;
-            }
-            assert_ne!(
-                job.state,
-                cadpad_core::JobState::Failed,
-                "{:?}",
-                job.diagnostics
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
-    let project = core.get_project(&ws).await.unwrap();
-    let part = &project["model"]["parts"][0];
-    assert_eq!(part["source"], json!({"file":"parts/plate.py","line":5}));
-    let top = part["features"]["top"][0].as_str().unwrap().to_string();
     let provider = Arc::new(RecordPrompt(Mutex::new(None)));
     let service = AgentService::open(
         core.clone(),
@@ -1102,145 +1053,6 @@ async fn viewport_references_reach_the_model_with_component_source_exact_propert
         )
         .await
         .unwrap();
-    let entity = |id: &str| cadpad_core::tools::Entity {
-        revision: revision.clone(),
-        instance_id: "plate".into(),
-        entity_id: id.into(),
-    };
-    let stale = cadpad_core::tools::Entity {
-        revision: base.clone(),
-        ..entity("part:0")
-    };
-    let attachments =
-        |references: Vec<cadpad_core::tools::Entity>| cadpad_agent::references::Attachments {
-            references: references.into_iter().map(Into::into).collect(),
-            image: Some("iVBORw0KGgo=".into()),
-            images: vec![],
-            folders: vec![],
-            display: None,
-            origin: Default::default(),
-            requirement_edit_id: None,
-        };
-    assert_eq!(
-        service
-            .start_with(ws.clone(), "Thicker".into(), attachments(vec![stale]))
-            .await
-            .unwrap_err()
-            .code(),
-        "STALE_ENTITY",
-        "A selection from an earlier revision is never relocated"
-    );
-    let turn = service
-        .start_with(
-            ws.clone(),
-            "Make A 2 mm thicker than B".into(),
-            attachments(vec![entity(&top), entity("part:0")]),
-        )
-        .await
-        .unwrap();
-    assert_eq!(terminal(&service, &turn).await.state, TurnState::Succeeded);
-    let message = provider.0.lock().unwrap().clone().unwrap();
-    let [
-        Block::Text { text: context },
-        Block::Native { value: image },
-        Block::Text { text: prompt },
-    ] = message.content.as_slice()
-    else {
-        panic!("unexpected prompt blocks: {:?}", message.content)
-    };
-    assert_eq!(prompt, "Make A 2 mm thicker than B");
-    assert_eq!(image["source"]["data"], "iVBORw0KGgo=");
-    assert!(context.contains("\"letter\": \"A\"") && context.contains("\"letter\": \"B\""));
-    assert!(context.contains("\"label\": \"top\""));
-    assert!(context.contains("<source path=\"parts/plate.py\""));
-    assert!(context.contains("cq.Workplane().box(40, 20, 6)"));
-    // Exact inspection succeeded and was traced: the selected face names the
-    // CadQuery call that created it, restated without raw history hashes.
-    let references = exact_inspection(&context);
-    let created = &references["references"][0]["created_by"]["calls"][0];
-    assert_eq!(created["file"], "parts/plate.py");
-    assert!(created["line"].as_u64().is_some());
-    assert!(references["exact_properties"]["history_names"].is_null());
-    assert!(!context.contains("history_references"));
-    let history = service.conversation(&ws, None).unwrap();
-    assert_eq!(
-        history["messages"][0]["references"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|chip| (
-                chip["letter"].as_str().unwrap(),
-                chip["file"].as_str().unwrap()
-            ))
-            .collect::<Vec<_>>(),
-        [("A", "parts/plate.py"), ("B", "parts/plate.py")]
-    );
-    // The shared chat belongs to the project, while references belong to a model tab.
-    let (model_workspace, job) = core
-        .open_project_model(&ws, &revision, "parts/plate.py", "build", "user")
-        .await
-        .unwrap();
-    let model_revision = tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            let job = core.get_job(&model_workspace, &job.id).await.unwrap();
-            if let Some(revision) = job.resulting_revision {
-                break revision;
-            }
-            assert_ne!(
-                job.state,
-                cadpad_core::JobState::Failed,
-                "{:?}",
-                job.diagnostics
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
-    let model_entity = cadpad_core::tools::Entity {
-        revision: model_revision.clone(),
-        ..entity("part:0")
-    };
-    let turn = service
-        .start_in_chat_for_model(
-            ws.clone(),
-            "Adjust this model".into(),
-            attachments(vec![model_entity]),
-            None,
-            Some(model_workspace.clone()),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        turn.workspace_id, ws,
-        "the conversation remains on the project"
-    );
-    let completed = terminal(&service, &turn).await;
-    assert_eq!(
-        completed.state,
-        TurnState::Succeeded,
-        "{:?}",
-        completed.error
-    );
-    let message = provider.0.lock().unwrap().clone().unwrap();
-    let context = match &message.content[0] {
-        Block::Text { text } => text,
-        other => panic!("expected reference context, got {other:?}"),
-    };
-    assert!(context.contains("parts/plate.py"));
-    let references = exact_inspection(&context);
-    assert!(
-        references["exact_properties"]["entities"]
-            .as_array()
-            .is_some_and(|entities| !entities.is_empty()),
-        "model references resolve in their own workspace: {references}"
-    );
-    let history = service.conversation(&ws, None).unwrap();
-    let prompt = &history["messages"][2];
-    assert_eq!(prompt["references"][0]["part"], "plate");
-    assert_eq!(prompt["checkpoint_revision"], revision);
-    assert_eq!(prompt["model_workspace"], model_workspace);
-    assert_eq!(prompt["model_checkpoint_revision"], model_revision);
     let unrelated = core.create_workspace("user").await.unwrap();
     assert_eq!(
         service
@@ -1256,7 +1068,6 @@ async fn viewport_references_reach_the_model_with_component_source_exact_propert
             .code(),
         "INVALID_REQUEST"
     );
-    // Explorer folders reach the model as a listing of the project files under them.
     assert_eq!(
         service
             .start_with(
@@ -1272,41 +1083,6 @@ async fn viewport_references_reach_the_model_with_component_source_exact_propert
             .code(),
         "INVALID_REQUEST"
     );
-    let turn = service
-        .start_with(
-            ws.clone(),
-            "Tidy up this folder".into(),
-            cadpad_agent::references::Attachments {
-                folders: vec!["parts/".into()],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let completed = terminal(&service, &turn).await;
-    assert_eq!(
-        completed.state,
-        TurnState::Succeeded,
-        "{:?}",
-        completed.error
-    );
-    let message = provider.0.lock().unwrap().clone().unwrap();
-    let [Block::Text { text: context }, Block::Text { text: prompt }] = message.content.as_slice()
-    else {
-        panic!("unexpected prompt blocks: {:?}", message.content)
-    };
-    assert_eq!(prompt, "Tidy up this folder");
-    assert!(
-        context.contains("<folder path=\"parts\" files=\"1\">"),
-        "{context}"
-    );
-    assert!(context.contains("- parts/plate.py"), "{context}");
-    assert!(
-        !context.contains("model.py\n"),
-        "files outside the folder stay out: {context}"
-    );
-    let history = service.conversation(&ws, None).unwrap();
-    assert_eq!(history["messages"][4]["folders"], json!(["parts"]));
 }
 
 struct ChatHistoryProvider(Mutex<Vec<String>>, Option<Arc<tokio::sync::Semaphore>>);
@@ -1697,29 +1473,6 @@ printf '%s\n' '{"type":"tool_call","subtype":"started","call_id":"inspect","tool
         assert_eq!(stored["chats"][0]["messages"].as_array().unwrap().len(), 4);
         assert_eq!(stored["chats"][0]["last_turn"]["state"], "succeeded");
     });
-}
-
-/// Parse the `<references>` block and assert the exact inspection succeeded.
-/// History names are opt-in, so their own `unavailable` status is not a
-/// failure.
-fn exact_inspection(context: &str) -> serde_json::Value {
-    let block = context
-        .split_once("<references>\n")
-        .and_then(|(_, rest)| rest.split_once("\n</references>"))
-        .map(|(json, _)| json)
-        .expect("reference block");
-    let references: serde_json::Value = serde_json::from_str(block).unwrap();
-    assert!(
-        references["exact_properties"]["entities"]
-            .as_array()
-            .is_some_and(|entities| !entities.is_empty()),
-        "exact inspection should succeed: {references}"
-    );
-    assert!(
-        references["exact_properties"]["unavailable"].is_null(),
-        "{references}"
-    );
-    references
 }
 
 struct PartialTextThenFail {

@@ -1,8 +1,7 @@
-//! Cadpad cloud API client — image → CadQuery generation via cadpad-backend.
+//! Cadpad cloud API client: account, browser sign-in and the assistant endpoint.
 use crate::credentials::{Credentials, Secret};
 use cadpad_core::{Error, Result};
-use reqwest::multipart::{Form, Part};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 
@@ -56,48 +55,6 @@ struct DevicePollResponse {
     api_key: Option<String>,
     #[serde(default)]
     account_id: Option<String>,
-}
-
-#[derive(Clone, Serialize, Deserialize, Debug)]
-pub struct GenerationAsset {
-    pub path: String,
-    pub content_type: String,
-    pub content_base64: String,
-}
-
-/// Runner-up ensemble result offered as a generation variant.
-/// Same wrapped shape as the winning result (CadQuery source + assets).
-#[derive(Clone, Serialize, Deserialize, Debug)]
-pub struct GenerationAlternate {
-    pub member: String,
-    pub format: String,
-    pub entry_point: String,
-    pub source: String,
-    #[serde(default)]
-    pub assets: Vec<GenerationAsset>,
-    #[serde(default)]
-    pub model: Option<String>,
-}
-
-#[derive(Clone, Deserialize, Debug)]
-pub struct GenerationResult {
-    pub format: String,
-    pub entry_point: String,
-    pub source: String,
-    #[serde(default)]
-    pub assets: Vec<GenerationAsset>,
-    #[serde(default)]
-    pub alternates: Vec<GenerationAlternate>,
-}
-
-#[derive(Clone, Deserialize, Debug)]
-struct JobResponse {
-    id: String,
-    status: String,
-    #[serde(default)]
-    result: Option<GenerationResult>,
-    #[serde(default)]
-    error: Option<String>,
 }
 
 pub struct CloudService {
@@ -293,132 +250,6 @@ impl CloudService {
                 format!("Invalid account response: {error}"),
             )
         })
-    }
-
-    /// Upload an image, poll until the job finishes, return CadQuery source.
-    pub async fn generate_from_image(
-        &self,
-        image: Vec<u8>,
-        mime_type: String,
-        prompt: Option<String>,
-        filename: Option<String>,
-    ) -> Result<Value> {
-        if image.is_empty() {
-            return Err(Error::domain("INVALID_PARAMETER", "Image is empty"));
-        }
-        if image.len() > 15 << 20 {
-            return Err(Error::domain(
-                "INVALID_PARAMETER",
-                "Image exceeds the 15 MiB upload limit",
-            ));
-        }
-        let api_key = self.api_key().await?;
-        let base_url = self.endpoints.base_url.clone();
-        let mime = if mime_type.trim().is_empty() {
-            "image/png".into()
-        } else {
-            mime_type
-        };
-        let name = filename.unwrap_or_else(|| "image.png".into());
-        let part = Part::bytes(image)
-            .file_name(name)
-            .mime_str(&mime)
-            .map_err(|error| Error::domain("INVALID_PARAMETER", error.to_string()))?;
-        let mut form = Form::new().part("image", part);
-        if let Some(prompt) = prompt
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-        {
-            form = form.text("prompt", prompt);
-        }
-        let response = self
-            .http
-            .post(format!("{base_url}/v1/generate"))
-            .header("Authorization", format!("Bearer {}", api_key.expose()))
-            .multipart(form)
-            .send()
-            .await
-            .map_err(network)?;
-        let status = response.status();
-        let body = response.bytes().await.map_err(network)?;
-        if !status.is_success() {
-            return Err(api_error(status.as_u16(), &body));
-        }
-        let created: Value = serde_json::from_slice(&body).map_err(|error| {
-            Error::domain(
-                "NETWORK_ERROR",
-                format!("Invalid generate response: {error}"),
-            )
-        })?;
-        let job_id = created
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| Error::domain("NETWORK_ERROR", "Generate response missing job id"))?
-            .to_string();
-
-        let poll = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|error| Error::domain("NETWORK_ERROR", error.to_string()))?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(200);
-        loop {
-            if tokio::time::Instant::now() > deadline {
-                return Err(Error::domain(
-                    "TIMEOUT",
-                    "Timed out waiting for image→CAD generation",
-                ));
-            }
-            let response = poll
-                .get(format!("{base_url}/v1/jobs/{job_id}"))
-                .header("Authorization", format!("Bearer {}", api_key.expose()))
-                .send()
-                .await
-                .map_err(network)?;
-            let status = response.status();
-            let body = response.bytes().await.map_err(network)?;
-            if !status.is_success() {
-                return Err(api_error(status.as_u16(), &body));
-            }
-            let job: JobResponse = serde_json::from_slice(&body).map_err(|error| {
-                Error::domain("NETWORK_ERROR", format!("Invalid job response: {error}"))
-            })?;
-            match job.status.as_str() {
-                "succeeded" => {
-                    let result = job.result.ok_or_else(|| {
-                        Error::domain("NETWORK_ERROR", "Succeeded job missing result")
-                    })?;
-                    if result.source.trim().is_empty() {
-                        return Err(Error::domain(
-                            "NETWORK_ERROR",
-                            "Generation returned empty CadQuery source",
-                        ));
-                    }
-                    return Ok(json!({
-                        "job_id": job.id,
-                        "format": result.format,
-                        "entry_point": result.entry_point,
-                        "source": result.source,
-                        "assets": result.assets,
-                        "alternates": result.alternates,
-                    }));
-                }
-                "failed" => {
-                    return Err(Error::domain(
-                        "GENERATION_FAILED",
-                        job.error.unwrap_or_else(|| "Generation failed".into()),
-                    ));
-                }
-                "queued" | "running" => {
-                    tokio::time::sleep(Duration::from_millis(400)).await;
-                }
-                other => {
-                    return Err(Error::domain(
-                        "NETWORK_ERROR",
-                        format!("Unexpected job status: {other}"),
-                    ));
-                }
-            }
-        }
     }
 
     async fn api_key(&self) -> Result<Secret> {
