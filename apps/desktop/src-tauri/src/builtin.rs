@@ -1,6 +1,7 @@
 use cadpad_agent::cloud::CloudService;
 use cadpad_agent::service::AgentService;
-use cadpad_core::{Error, error_value};
+use crate::files::{decode_base64, import_generated};
+use cadpad_core::{Core, Error, error_value};
 use serde_json::{Value, json};
 use tauri::{State, ipc::Channel};
 fn error(error: Error) -> Value {
@@ -173,4 +174,80 @@ pub async fn forget_cloud_key(cloud: State<'_, CloudService>) -> Result<(), Valu
 #[tauri::command]
 pub async fn cloud_sign_in(cloud: State<'_, CloudService>) -> Result<Value, Value> {
     cloud.sign_in_with_browser().await.map_err(error)
+}
+
+/// Run image→CAD against the backend and return the raw generation (does not mutate the project).
+#[tauri::command]
+pub async fn cloud_generate(
+    cloud: State<'_, CloudService>,
+    image_base64: String,
+    mime_type: Option<String>,
+    prompt: Option<String>,
+    filename: Option<String>,
+) -> Result<Value, Value> {
+    let image = decode_base64(&image_base64).map_err(error)?;
+    cloud
+        .generate_from_image(
+            image,
+            mime_type.unwrap_or_else(|| "image/png".into()),
+            prompt,
+            filename,
+        )
+        .await
+        .map_err(error)
+}
+
+/// `{job, import}` for the frontend: the build job lives either at `job` or is the value itself.
+fn staged_response(imported: Value) -> (Value, Value) {
+    let job = imported.get("job").cloned().unwrap_or_else(|| imported.clone());
+    (job, imported)
+}
+
+/// Generate geometry from an image and import its STEP/STL into the open workspace.
+#[tauri::command]
+pub async fn cloud_generate_into_workspace(
+    cloud: State<'_, CloudService>,
+    core: State<'_, Core>,
+    workspace: String,
+    image_base64: String,
+    mime_type: Option<String>,
+    prompt: Option<String>,
+    filename: Option<String>,
+) -> Result<Value, Value> {
+    let image = decode_base64(&image_base64).map_err(error)?;
+    let generated = cloud
+        .generate_from_image(
+            image,
+            mime_type.unwrap_or_else(|| "image/png".into()),
+            prompt,
+            filename,
+        )
+        .await
+        .map_err(error)?;
+    let label = generated
+        .get("job_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .chars()
+        .take(8)
+        .collect::<String>();
+    let (job, imported) = staged_response(import_generated(&core, &workspace, &generated, &label).await?);
+    Ok(json!({"generation": generated, "job": job, "import": imported}))
+}
+
+/// Import a cloud generation variant (an `alternates[]` entry from a previous
+/// generation response) into the workspace, then build.
+#[tauri::command]
+pub async fn cloud_stage_variant(
+    core: State<'_, Core>,
+    workspace: String,
+    variant: Value,
+) -> Result<Value, Value> {
+    let label = variant
+        .get("member")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let (job, imported) = staged_response(import_generated(&core, &workspace, &variant, &label).await?);
+    Ok(json!({"variant": variant, "job": job, "import": imported}))
 }

@@ -6,8 +6,9 @@ mod frontend_assets;
 mod menus;
 use builtin::{
     agent_chat, agent_conversation, agent_models, agent_revert_chat, agent_settings, agent_start,
-    agent_stop, agent_turn, cloud_account, cloud_settings, cloud_sign_in, configure_agent,
-    connect_agent, forget_agent_key, forget_cloud_key, set_agent_turn_timeout,
+    agent_stop, agent_turn, cloud_account, cloud_generate, cloud_generate_into_workspace,
+    cloud_settings, cloud_sign_in, cloud_stage_variant, configure_agent, connect_agent,
+    forget_agent_key, forget_cloud_key, set_agent_turn_timeout,
 };
 mod files;
 mod git_status;
@@ -373,6 +374,7 @@ fn main() {
             files::connect_mesh_thumbnail,
             files::work_on_project_builder,
             files::open_project_model,
+            files::choose_image,
             save_project,
             check_external,
             reload_project,
@@ -434,7 +436,10 @@ fn main() {
             cloud_settings,
             cloud_account,
             forget_cloud_key,
-            cloud_sign_in
+            cloud_sign_in,
+            cloud_generate,
+            cloud_generate_into_workspace,
+            cloud_stage_variant
         ])
         .run(tauri::generate_context!())
         .expect("Cadpad failed to launch");

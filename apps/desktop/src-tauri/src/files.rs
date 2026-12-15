@@ -75,6 +75,63 @@ async fn file_path(
         .map(|path| path.into_path().map_err(dialog_error))
         .transpose()
 }
+/// Largest image the Cadpad cloud accepts for image→CAD generation.
+const CLOUD_IMAGE_LIMIT: usize = 15 << 20;
+const IMAGE_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "gif", "heic", "PNG", "JPG", "JPEG", "WEBP", "GIF", "HEIC",
+];
+fn image_mime(name: &str) -> &'static str {
+    match Path::new(name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("heic") => "image/heic",
+        _ => "image/png",
+    }
+}
+/// Pick an image with the native dialog and return it base64-encoded for
+/// `cloud_generate_into_workspace`. Nothing is written to the project.
+#[tauri::command]
+pub async fn choose_image(app: AppHandle) -> Result<Value, Value> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Choose an image to turn into CAD")
+        .add_filter("Image", IMAGE_EXTENSIONS)
+        .pick_file(move |path| {
+            let _ = send.send(path);
+        });
+    let Some(path) = receive
+        .await
+        .map_err(dialog_error)?
+        .map(|path| path.into_path().map_err(dialog_error))
+        .transpose()?
+    else {
+        return Ok(json!({"cancelled": true}));
+    };
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "image.png".into());
+    let bytes = tauri::async_runtime::spawn_blocking(move || std::fs::read(&path))
+        .await
+        .map_err(dialog_error)?
+        .map_err(dialog_error)?;
+    if bytes.len() > CLOUD_IMAGE_LIMIT {
+        return Err(dialog_error("Choose an image smaller than 15 MiB"));
+    }
+    use base64::Engine;
+    Ok(json!({
+        "name": name,
+        "mime_type": image_mime(&name),
+        "image_base64": base64::engine::general_purpose::STANDARD.encode(bytes),
+    }))
+}
 #[tauri::command]
 pub async fn new_scratchpad(core: State<'_, Core>) -> Result<Value, Value> {
     let workspace = core
@@ -690,6 +747,111 @@ pub async fn import_stl(
         return Ok(json!({"cancelled": true}));
     };
     build_import(&core, &workspace, &revision, draft, name, ImportKind::Stl).await
+}
+pub(crate) fn decode_base64(value: &str) -> Result<Vec<u8>, cadpad_core::Error> {
+    use base64::Engine;
+    let trimmed = value
+        .trim()
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(',').map(|(_, data)| data))
+        .unwrap_or(value.trim());
+    base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .map_err(|_| cadpad_core::Error::domain("INVALID_PARAMETER", "Image must be valid base64"))
+}
+/// The first STEP/STL asset of a cloud generation result (winner or variant),
+/// as a unique file name (`generated-<label>.<ext>`), its kind and its bytes.
+/// The CadQuery `source` wrapper in the result is ignored.
+fn pick_generated_geometry(
+    generated: &Value,
+    label: &str,
+) -> Result<(String, ImportKind, Vec<u8>), Value> {
+    let none = || {
+        error_value_owned(cadpad_core::Error::domain(
+            "NO_GEOMETRY",
+            "This generation returned no STEP or STL geometry. Try again or pick another variant.",
+        ))
+    };
+    let assets = generated
+        .get("assets")
+        .and_then(Value::as_array)
+        .ok_or_else(none)?;
+    for asset in assets {
+        let Some(path) = asset.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let (kind, extension) = match path
+            .rsplit_once('.')
+            .map(|(_, extension)| extension.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("step" | "stp") => (ImportKind::Step, "step"),
+            Some("stl") => (ImportKind::Stl, "stl"),
+            _ => continue,
+        };
+        let content = asset
+            .get("content_base64")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                error_value_owned(cadpad_core::Error::domain(
+                    "NETWORK_ERROR",
+                    "Generated asset is missing its content",
+                ))
+            })?;
+        let bytes = decode_base64(content).map_err(error_value_owned)?;
+        let label: String = label
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+            .take(24)
+            .collect();
+        let label = if label.is_empty() {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis().to_string())
+                .unwrap_or_else(|_| "0".into())
+        } else {
+            label
+        };
+        return Ok((format!("generated-{label}.{extension}"), kind, bytes));
+    }
+    Err(none())
+}
+/// Import the geometry of a cloud generation (winner or variant) into the
+/// workspace exactly like `import_model` does for a picked STEP/STL file.
+/// `label` (short job id, member name) keeps the asset name unique.
+pub(crate) async fn import_generated(
+    core: &Core,
+    workspace: &str,
+    generated: &Value,
+    label: &str,
+) -> Result<Value, Value> {
+    let (name, kind, bytes) = pick_generated_geometry(generated, label)?;
+    let project = core.get_project(workspace).await.map_err(error_value_owned)?;
+    let revision = project
+        .get("revision")
+        .and_then(Value::as_str)
+        .ok_or_else(|| dialog_error("Project revision missing"))?
+        .to_string();
+    if native_project_entry(&project).is_some() {
+        return match kind {
+            ImportKind::Step => {
+                core.import_native_step_bytes(workspace, &revision, &name, bytes, "cloud-generate")
+                    .await
+            }
+            ImportKind::Stl => {
+                core.import_native_stl_bytes(workspace, &revision, &name, bytes, "cloud-generate")
+                    .await
+            }
+        }
+        .map_err(error_value_owned);
+    }
+    let digest = portable::bytes_hash(&bytes);
+    let asset = format!("imports/{}/{}", &digest[..12], name);
+    let draft = core
+        .stage_asset(workspace, &revision, None, &asset, bytes, "cloud-generate")
+        .await
+        .map_err(error_value_owned)?;
+    build_import(core, workspace, &revision, draft, asset, kind).await
 }
 fn export_format(format: &str) -> Result<&str, Value> {
     match format {
@@ -1485,6 +1647,40 @@ mod import_tests {
         assert_eq!(native_project_entry(&root_native), Some("bracket.cadpad"));
         let legacy = json!({"entry_point":"model.py","model_entry":{"entry":"model.py","builder":"body"}});
         assert_eq!(native_project_entry(&legacy), None, "legacy Python keeps the CadQuery import path");
+    }
+    #[test]
+    fn generated_geometry_picks_first_step_or_stl_asset() {
+        use base64::Engine;
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let generation = json!({
+            "source": "show(import_step(\"assets/generated.step\"))",
+            "assets": [
+                {"path": "assets/readme.txt", "content_base64": encode(b"text")},
+                {"path": "assets/Generated.STL", "content_base64": encode(b"solid")},
+                {"path": "assets/generated.step", "content_base64": encode(b"ISO")},
+            ],
+        });
+        let (name, kind, bytes) = pick_generated_geometry(&generation, "job-1234/../x").unwrap();
+        assert_eq!(name, "generated-job-1234x.stl");
+        assert_eq!(kind, ImportKind::Stl);
+        assert_eq!(bytes, b"solid");
+        let step = json!({"assets": [{"path": "a/b.STP", "content_base64": encode(b"ISO")}]});
+        let (name, kind, _) = pick_generated_geometry(&step, "").unwrap();
+        assert!(name.starts_with("generated-") && name.ends_with(".step"), "{name}");
+        assert_eq!(kind, ImportKind::Step);
+        let (other, _, _) = pick_generated_geometry(&step, "member-b").unwrap();
+        assert_eq!(other, "generated-member-b.step");
+    }
+    #[test]
+    fn generation_without_step_or_stl_is_a_domain_error() {
+        for generation in [
+            json!({"source": "show(box())"}),
+            json!({"source": "x", "assets": []}),
+            json!({"assets": [{"path": "assets/preview.png", "content_base64": ""}]}),
+        ] {
+            let error = pick_generated_geometry(&generation, "job").unwrap_err();
+            assert_eq!(error["code"], "NO_GEOMETRY");
+        }
     }
     #[test]
     fn export_names_drop_paths_and_format_extensions() {
