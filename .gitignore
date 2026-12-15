@@ -38,28 +38,6 @@ dist/
 .eslintcache
 .cache/
 
-# --- Python / uv / pytest ---
-.venv/
-venv/
-__pycache__/
-*.py[cod]
-*$py.class
-*.egg-info/
-.eggs/
-*.egg
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.tox/
-.coverage
-.coverage.*
-htmlcov/
-
-# --- PyInstaller (packaging/worker.spec) ---
-build/
-*.manifest
-*.spec.bak
-
 # --- Tauri ---
 apps/desktop/src-tauri/gen/
 apps/desktop/src-tauri/target/

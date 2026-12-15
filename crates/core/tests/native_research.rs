@@ -26,7 +26,7 @@
 //! `pub mod research;` lands there, replace the `#[path]` include with
 //! `use cadpad_core::native::research as research;`.
 
-#[allow(dead_code)] // the report renderers and reference integrals are exercised by scripts/native-research; the allow goes away with the `#[path]` include
+#[allow(dead_code)] // the report renderers are not exercised by these tests; the allow goes away with the `#[path]` include
 #[path = "../src/native/research.rs"]
 mod research;
 

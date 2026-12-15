@@ -3,8 +3,8 @@
 //! Research track only. This module defines no document record, no plan field, no
 //! worker operation and no export path; nothing here is reachable from a `.cadpad`
 //! file. It exists so the bounded prototypes and their measured numbers have a home
-//! inside the crate: the tests in `crates/core/tests/native_research.rs` and the
-//! report runner in `scripts/native-research/report.rs` both drive exactly this code.
+//! inside the crate: the tests in `crates/core/tests/native_research.rs` drive exactly
+//! this code.
 //!
 //! The module is self-contained: `std` only, no `cadpad-core` types, no dependency on
 //! OCCT and no script bridge. It is deliberately not declared in
@@ -2921,8 +2921,7 @@ pub const RESEARCH_FIXTURE_DIRECTORY: &str = "fixtures/procedural/research";
 /// Resolve a repository-relative fixture directory.
 ///
 /// The repository root is taken from `CARGO_MANIFEST_DIR` when the module is compiled
-/// inside `cadpad-core`, and from the working directory otherwise, so the same code
-/// serves the crate tests and the standalone `scripts/native-research` runner. `None`
+/// inside `cadpad-core`, and from the working directory otherwise. `None`
 /// means the directory is absent, and callers fall back to the inline meshes.
 pub fn repository_root() -> Option<std::path::PathBuf> {
     let mut roots = Vec::new();
