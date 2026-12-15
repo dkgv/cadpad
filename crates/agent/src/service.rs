@@ -968,6 +968,12 @@ impl AgentService {
         expected_chat: Option<String>,
         model_workspace: Option<String>,
     ) -> Result<Turn> {
+        if std::env::var_os("CADPAD_DISABLE_AGENT").is_some() {
+            return Err(Error::domain(
+                "CAPABILITY_DISABLED",
+                "The agent is disabled by configuration. Native documents, source and the last valid revision remain readable.",
+            ));
+        }
         valid_workspace(&workspace)?;
         let model_workspace = model_workspace.unwrap_or_else(|| workspace.clone());
         valid_workspace(&model_workspace)?;
@@ -2125,10 +2131,8 @@ fn activity(tool: &str) -> String {
         "trace_cad_edge" => "Tracing native CAD edges",
         "trace_mesh_edges" => "Tracing mesh edges",
         "trace_part_source" => "Tracing the part to its source",
-        "find_symbol" => "Finding Python symbols",
         "search_source" => "Searching the source",
         "read_source_lines" | "read_source" => "Reading the source",
-        "update_source" => "Updating the design",
         "move_file" => "Moving a project file",
         "create_directory" => "Creating a project folder",
         "build" => "Building geometry",
@@ -2143,6 +2147,7 @@ fn activity(tool: &str) -> String {
         "export" => "Preparing an export",
         "export_stl" => "Saving STL files",
         "undo" => "Restoring the model",
+        "redo" => "Reapplying the model",
         "set_dimensions" => "Showing dimensions",
         "set_annotation" => "Saving a dimension",
         "delete_annotation" => "Removing a dimension",

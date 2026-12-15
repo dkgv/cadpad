@@ -25,7 +25,93 @@ pub fn tool_error_message(value: &Value) -> Option<String> {
         .or_else(|| value["diagnostics"]["message"].as_str())
         .or_else(|| value["content"].as_str())
         .filter(|text| !text.trim().is_empty())?;
-    Some(bound_error_message(raw))
+    let raw = hygiene_error_message(raw);
+    let details = value
+        .get("details")
+        .or_else(|| value.pointer("/error/details"))
+        .or_else(|| value.pointer("/diagnostics/details"));
+    let subjects = ["part", "feature", "parameter"]
+        .iter()
+        .filter_map(|key| details?.get(*key)?.as_str())
+        .collect::<Vec<_>>();
+    if subjects.is_empty() {
+        return Some(bound_error_message(&raw));
+    }
+    Some(bound_error_message(&format!(
+        "{raw} ({})",
+        subjects.join(", ")
+    )))
+}
+
+/// M07 log hygiene: a chat/activity error never shows stack traces, source
+/// snippets or geometry vertex literals. Pick the human-readable diagnostic
+/// line and reject anything that looks like code or coordinate data.
+pub fn hygiene_error_message(raw: &str) -> String {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let is_frame = |line: &str| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("traceback (most recent call last)")
+            || lower.starts_with("file \"")
+            || lower.starts_with("at ")
+            || lower.starts_with("error[e")
+            || lower.starts_with("thread '")
+            || line.contains("panicked at")
+            || line.starts_with("-->")
+            || line.starts_with('^')
+            || line.starts_with('|')
+    };
+    let chosen = if lines.iter().any(|line| is_frame(line)) {
+        lines
+            .iter()
+            .rev()
+            .copied()
+            .find(|line| !is_frame(line))
+            .unwrap_or("")
+    } else {
+        lines[0]
+    };
+    if looks_like_source(chosen) || looks_like_geometry_vertices(chosen) {
+        return "Model or tool error details withheld".into();
+    }
+    chosen.to_owned()
+}
+
+fn looks_like_source(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    [
+        "def ", "class ", "function ", "const ", "let ", "var ", "import ", "from ", "return ",
+        "if ", "for (", "while ", "cad.", "<script", "{\"",
+    ]
+    .iter()
+    .any(|prefix| trimmed.starts_with(prefix))
+}
+
+fn looks_like_geometry_vertices(line: &str) -> bool {
+    if !line.contains('[') || !line.contains(',') {
+        return false;
+    }
+    let mut numbers = 0usize;
+    let mut in_number = false;
+    for ch in line.chars() {
+        if ch.is_ascii_digit() {
+            if !in_number {
+                numbers += 1;
+                in_number = true;
+            }
+        } else if ch == '.' && in_number {
+            continue;
+        } else {
+            in_number = false;
+        }
+    }
+    numbers >= 6
 }
 
 fn bound_error_message(raw: &str) -> String {
@@ -64,9 +150,57 @@ pub fn describe(tool: &str, input: Option<&Value>) -> Described {
         | "find_model_face"
         | "list_checks_between_models" => requirement(tool, input),
         "read_source" => read_source(input),
-        "update_source" => update_source(input),
+        "native_schema" => Described {
+            label: Some("Reading the native operation schema".into()),
+            detail: None,
+        },
+        "get_native_document" => Described {
+            label: Some("Reading the native model".into()),
+            detail: None,
+        },
+        "native_graph" => Described {
+            label: Some("Reading the native dependency graph".into()),
+            detail: None,
+        },
+        "edit_native" => edit_native(input),
         "inspect" => inspect(input),
         _ => Described::default(),
+    }
+}
+
+fn edit_native(input: Option<&Value>) -> Described {
+    let edit = input.and_then(|input| input.get("edit"));
+    let kind = edit
+        .and_then(|edit| edit.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("edit");
+    let label = match kind {
+        "set_parameter" => "Updating a native parameter",
+        "add_feature" => "Adding a native feature",
+        "update_feature" => "Updating a native feature",
+        "remove_feature" => "Removing a native feature",
+        "suppress_feature" => "Suppressing a native feature",
+        "reorder_feature" => "Reordering native features",
+        "rename_part" => "Renaming a native part",
+        "set_reference" => "Repairing a native reference",
+        "add_occurrence" | "update_occurrence" | "remove_occurrence" | "duplicate_occurrence" => {
+            "Editing a native occurrence"
+        }
+        "add_part" | "remove_part" | "duplicate_part" => "Editing a native part",
+        "set_annotations" => "Updating native annotations",
+        "set_mates" => "Updating native mates",
+        _ => "Editing the native model",
+    };
+    let detail = edit.and_then(|edit| {
+        edit.get("feature")
+            .and_then(|feature| feature.as_str().or_else(|| feature.get("id")?.as_str()))
+            .or_else(|| edit.get("name").and_then(Value::as_str))
+            .or_else(|| edit.get("part").and_then(Value::as_str))
+            .map(str::to_owned)
+    });
+    Described {
+        label: Some(label.into()),
+        detail,
     }
 }
 
@@ -94,7 +228,10 @@ fn requirement(tool: &str, input: Option<&Value>) -> Described {
         _ => "Cancelling a requirement run",
     };
     let detail = match tool {
-        "draft_requirement" => input.and_then(|input| input.get("name")).and_then(Value::as_str).map(str::to_owned),
+        "draft_requirement" => input
+            .and_then(|input| input.get("name"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         "compile_requirement" | "save_requirement_draft" => input
             .and_then(|input| input.get("ir"))
             .and_then(requirement_summary),
@@ -148,24 +285,6 @@ fn read_source(input: Option<&Value>) -> Described {
     Described {
         label: None,
         detail: Some(detail),
-    }
-}
-
-fn update_source(input: Option<&Value>) -> Described {
-    let count = input
-        .and_then(|input| input.get("changes"))
-        .and_then(Value::as_object)
-        .map(|changes| changes.len())
-        .unwrap_or(0);
-    if count == 0 {
-        return Described::default();
-    }
-    Described {
-        label: None,
-        detail: Some(match count {
-            1 => "1 file".into(),
-            count => format!("{count} files"),
-        }),
     }
 }
 
@@ -252,8 +371,61 @@ mod tests {
             .as_deref(),
             Some("Syntax error in model.py")
         );
+        assert_eq!(
+            tool_error_message(&json!({
+                "message": "Unknown feature `feat:hole`",
+                "details": {"part": "part:plate", "feature": "feat:hole", "repair": ["native_graph"]}
+            }))
+            .as_deref(),
+            Some("Unknown feature `feat:hole` (part:plate, feat:hole)")
+        );
         let long = "x".repeat(260);
-        assert_eq!(tool_error_message(&json!({"message": long})).unwrap().chars().count(), 201);
+        assert_eq!(
+            tool_error_message(&json!({"message": long}))
+                .unwrap()
+                .chars()
+                .count(),
+            201
+        );
+    }
+
+    #[test]
+    fn native_edits_name_the_feature_in_activity() {
+        let described = describe(
+            "edit_native",
+            Some(&json!({
+                "edit": {"kind": "update_feature", "part": "part:plate", "feature": "feat:hole"}
+            })),
+        );
+        assert_eq!(
+            described.label.as_deref(),
+            Some("Updating a native feature")
+        );
+        assert_eq!(described.detail.as_deref(), Some("feat:hole"));
+    }
+
+    #[test]
+    fn log_hygiene_drops_stack_traces_source_and_geometry_vertices() {
+        let traceback = "Traceback (most recent call last):\n  File \"model.py\", line 3, in build\n    return cad.emit(...)\nRuntimeError: Unknown feature `feat:hole`";
+        assert_eq!(
+            tool_error_message(&json!({"message": traceback})).as_deref(),
+            Some("RuntimeError: Unknown feature `feat:hole`")
+        );
+        assert_eq!(
+            tool_error_message(&json!({"message": "def build(context):\n    return 1"}))
+                .as_deref(),
+            Some("Model or tool error details withheld")
+        );
+        let vertices = "vertices: [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]]";
+        assert_eq!(
+            tool_error_message(&json!({"message": vertices})).as_deref(),
+            Some("Model or tool error details withheld")
+        );
+        // A normal measured failure keeps its message.
+        assert_eq!(
+            tool_error_message(&json!({"message": "Radius 2.5 mm is too small"})).as_deref(),
+            Some("Radius 2.5 mm is too small")
+        );
     }
 
     #[test]

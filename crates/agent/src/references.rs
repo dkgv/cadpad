@@ -385,7 +385,7 @@ pub fn folder_note(folders: &[String]) -> String {
 pub fn folder_context(folders: &[String], catalog: Result<Value>) -> String {
     let mut text = String::from(
         "The user referenced these project folders in the Explorer and attached them to the message below. \
-Paths are relative to the project root; use read_source, search_source and find_symbol on the listed files. \
+Paths are relative to the project root; use read_source and search_source on the listed files. \
 \"this folder\" means the folder below when only one is listed.\n<folders>\n",
     );
     let files = match catalog {
@@ -929,11 +929,18 @@ fn aggregate_fill_properties(
         }
         // Members agree on what the selection is; the extent clause differs
         // by member, so the group's own is measured from its united bounds.
-        let what = |reading: &str| reading.split(" Spans ").next().unwrap_or(reading).to_owned();
+        let what = |reading: &str| {
+            reading
+                .split(" Spans ")
+                .next()
+                .unwrap_or(reading)
+                .to_owned()
+        };
         let united_extent = {
             let point = |key: &str| -> Option<[f64; 3]> {
                 let items = agg["bounds"][key].as_array()?;
-                (items.len() == 3).then(|| std::array::from_fn(|axis| items[axis].as_f64().unwrap_or(0.0)))
+                (items.len() == 3)
+                    .then(|| std::array::from_fn(|axis| items[axis].as_f64().unwrap_or(0.0)))
             };
             point("min")
                 .zip(point("max"))
@@ -948,7 +955,12 @@ fn aggregate_fill_properties(
             if !agree {
                 object.remove("reading");
                 object.remove("section");
-            } else if let (Some(reading), true) = (reading, first["reading"].as_str().is_some_and(|r| r.contains(" Spans "))) {
+            } else if let (Some(reading), true) = (
+                reading,
+                first["reading"]
+                    .as_str()
+                    .is_some_and(|r| r.contains(" Spans ")),
+            ) {
                 if let Some(extent) = united_extent {
                     object.insert("reading".into(), json!(format!("{reading} {extent}")));
                 }
@@ -1293,14 +1305,24 @@ mod tests {
             calls: Default::default(),
         };
         let resolved = resolve(&unrecorded, open()).await.unwrap();
-        assert!(resolved.text.starts_with("Measured reading of the selection."));
-        assert!(resolved
-            .text
-            .contains("A: Planar cut along a round section, not a local flat on the crest."));
-        assert!(resolved
-            .text
-            .contains("No builder was recorded for this mesh. Do not infer one from the file name."));
-        assert!(resolved.text.contains("A reading above is that measurement."));
+        assert!(
+            resolved
+                .text
+                .starts_with("Measured reading of the selection.")
+        );
+        assert!(
+            resolved
+                .text
+                .contains("A: Planar cut along a round section, not a local flat on the crest.")
+        );
+        assert!(resolved.text.contains(
+            "No builder was recorded for this mesh. Do not infer one from the file name."
+        ));
+        assert!(
+            resolved
+                .text
+                .contains("A reading above is that measurement.")
+        );
         assert_eq!(
             unrecorded
                 .calls
@@ -1317,9 +1339,11 @@ mod tests {
             calls: Default::default(),
         };
         let resolved = resolve(&recorded, open()).await.unwrap();
-        assert!(resolved
-            .text
-            .contains("This mesh was written by parts/knobs.py:40, part knob."));
+        assert!(
+            resolved
+                .text
+                .contains("This mesh was written by parts/knobs.py:40, part knob.")
+        );
     }
 
     #[test]

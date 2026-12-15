@@ -37,11 +37,15 @@ impl ProviderFactory for Factory {
 }
 fn config() -> WorkerConfig {
     if let Some(resources) = std::env::var_os("CADPAD_TEST_PACKAGED_RESOURCES") {
-        assert_eq!(
-            std::env::var("PATH").unwrap_or_default(),
-            "",
-            "Packaged agent QA requires empty PATH"
-        );
+        // The CLI-completion child deliberately supplies a fake CLI on PATH;
+        // its parent still runs with an empty PATH.
+        if std::env::var_os("CADPAD_CLI_COMPLETION_CHILD").is_none() {
+            assert_eq!(
+                std::env::var("PATH").unwrap_or_default(),
+                "",
+                "Packaged agent QA requires empty PATH"
+            );
+        }
         return cadpad_core::runtime::PackagedRuntime::open(&PathBuf::from(resources))
             .unwrap()
             .worker_config();
@@ -53,14 +57,19 @@ fn config() -> WorkerConfig {
             .unwrap(),
     )
 }
+
+fn native_config() -> Option<WorkerConfig> {
+    WorkerConfig::native().map(|config| config.uncontained_for_trusted_tests())
+}
 struct Script {
-    state: Mutex<(u32, String, String, String, String)>,
+    state: Mutex<(u32, String, String, String, String, String)>,
 }
 impl Script {
     fn new() -> Self {
         Self {
             state: Mutex::new((
                 0,
+                String::new(),
                 String::new(),
                 String::new(),
                 String::new(),
@@ -85,7 +94,7 @@ impl Provider for Script {
         _activity: OutputClock,
     ) -> Result<ProviderReply> {
         let mut state = self.state.lock().unwrap();
-        let (step, ws, base, draft, revision) = &mut *state;
+        let (step, ws, base, draft, revision, digest) = &mut *state;
         let result = last_result(&request);
         if *step == 0 {
             let Block::Text { text } = &request.messages[0].content[0] else {
@@ -103,11 +112,16 @@ impl Provider for Script {
         }
         let call = match *step {
             0 => (
-                "update_source",
-                json!({"workspace_id":ws,"expected_base_revision":base,"changes":{"model.py":"raise ValueError('intentional repair exercise')"}}),
+                "edit_native",
+                json!({"workspace_id":ws,"revision":base,"edit":{"kind":"batch","edits":[
+                    {"kind":"add_parameter","name":"width","parameter":{"value":50,"unit":"mm"}},
+                    {"kind":"update_feature","part":"part:body","feature":"feat:base","params":{"size":["width",20,6]}},
+                    {"kind":"add_feature","part":"part:body","feature":{"id":"feat:round","kind":"fillet","params":{"radius":500,"edges":"vertical"}}}
+                ]}}),
             ),
             1 => {
-                *draft = result["id"].as_str().unwrap().into();
+                *draft = result["draft_id"].as_str().unwrap().into();
+                *digest = result["document_digest"].as_str().unwrap().into();
                 (
                     "build",
                     json!({"workspace_id":ws,"expected_base_revision":base,"draft_id":draft}),
@@ -116,20 +130,28 @@ impl Provider for Script {
             2 => {
                 assert_eq!(result["observed_job"]["state"], "failed");
                 (
-                    "update_source",
-                    json!({"workspace_id":ws,"expected_base_revision":base,"draft_id":draft,"changes":{"model.py":"import cadquery as cq\nw=parameter('width',50,minimum=1,maximum=100)\nshow(cq.Workplane().box(w,20,6),name='plate')"}}),
+                    "edit_native",
+                    json!({"workspace_id":ws,"revision":base,"draft_id":draft,"document_digest":digest,
+                        "edit":{"kind":"remove_feature","part":"part:body","feature":"feat:round"}}),
                 )
             }
-            3 => (
-                "build",
-                json!({"workspace_id":ws,"expected_base_revision":base,"draft_id":draft}),
-            ),
+            3 => {
+                *draft = result["draft_id"].as_str().unwrap().into();
+                *digest = result["document_digest"].as_str().unwrap().into();
+                (
+                    "build",
+                    json!({"workspace_id":ws,"expected_base_revision":base,"draft_id":draft}),
+                )
+            }
             4 => {
                 *revision = result["observed_job"]["resulting_revision"]
                     .as_str()
                     .unwrap()
                     .into();
-                assert_eq!(result["verification"]["entities"][0]["volume"], 6000.0);
+                let volume = result["verification"]["entities"][0]["volume"]
+                    .as_f64()
+                    .unwrap();
+                assert!((volume - 6000.0).abs() < 1e-6, "{volume}");
                 (
                     "capture_views",
                     json!({"workspace_id":ws,"revision":revision,"pose_version":0,"dimensions":true,"single":true}),
@@ -147,10 +169,10 @@ impl Provider for Script {
                     .as_str()
                     .unwrap()
                     .into();
-                assert_eq!(
-                    result["verification"]["entities"][0]["bounds"]["size"][0],
-                    75.0
-                );
+                let size = result["verification"]["entities"][0]["bounds"]["size"][0]
+                    .as_f64()
+                    .unwrap();
+                assert!((size - 75.0).abs() < 1e-6, "{size}");
                 (
                     "export",
                     json!({"workspace_id":ws,"revision":revision,"format":"STEP"}),
@@ -194,8 +216,11 @@ async fn terminal(service: &AgentService, turn: &Turn) -> Turn {
 }
 #[tokio::test]
 async fn builtin_loop_repairs_inspects_captures_refines_exports_and_keeps_credentials_private() {
+    let Some(native) = native_config() else {
+        return;
+    };
     let temp = tempfile::tempdir().unwrap();
-    let core = Core::open(temp.path().join("core"), config())
+    let core = Core::open(temp.path().join("core"), native)
         .await
         .unwrap();
     let ws = core.create_workspace("user").await.unwrap();
@@ -244,7 +269,7 @@ async fn builtin_loop_repairs_inspects_captures_refines_exports_and_keeps_creden
     let view_core = core.clone();
     let renderer = tokio::spawn(async move {
         let request = views.recv().await.unwrap();
-        view_core.complete_view(&token,&request.id,cadpad_core::views::ViewReply{data:Some(json!({"image":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jA98AAAAASUVORK5CYII=","camera":{"position":[100,100,100],"quaternion":[0,0,0,1],"target":[0,0,0],"zoom":1,"orthographic":true},"revision":request.revision,"pose_version":0,"visible_part_ids":["plate"]})),error:None}).unwrap();
+        view_core.complete_view(&token,&request.id,cadpad_core::views::ViewReply{data:Some(json!({"image":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jA98AAAAASUVORK5CYII=","camera":{"position":[100,100,100],"quaternion":[0,0,0,1],"target":[0,0,0],"zoom":1,"orthographic":true},"revision":request.revision,"pose_version":0,"visible_part_ids":["body"]})),error:None}).unwrap();
     });
     let turn = service
         .start(
@@ -343,11 +368,14 @@ impl Provider for SlowNative {
             *ws = context["workspace_id"].as_str().unwrap().into();
             *base = context["revision"].as_str().unwrap().into();
             (
-                "update_source",
-                json!({"workspace_id":ws,"expected_base_revision":base,"changes":{"model.py":"from pathlib import Path\nimport sys,time\ncache=Path(sys.argv[sys.argv.index('--cache')+1])\n(cache/'agent-entered').write_text('running')\ntime.sleep(120)"}}),
+                "edit_native",
+                json!({"workspace_id":ws,"revision":base,"edit":{"kind":"add_feature","part":"part:body",
+                    "feature":{"id":"feat:many","kind":"hole_pattern","params":{
+                        "diameter":0.4,"at":[1,1],"columns":64,"rows":64,"spacing_x":1.5,"spacing_y":1.5
+                    }}}}),
             )
         } else {
-            *draft = last_result(&request)["id"].as_str().unwrap().into();
+            *draft = last_result(&request)["draft_id"].as_str().unwrap().into();
             (
                 "build",
                 json!({"workspace_id":ws,"expected_base_revision":base,"draft_id":draft}),
@@ -367,34 +395,25 @@ impl Provider for SlowNative {
 }
 #[tokio::test]
 async fn stop_waits_for_native_termination_and_preserves_the_committed_model() {
+    let Some(native) = native_config() else {
+        return;
+    };
     let temp = tempfile::tempdir().unwrap();
     let core_root = temp.path().join("core");
-    let core = Core::open(core_root.clone(), config()).await.unwrap();
+    let core = Core::open(core_root.clone(), native).await.unwrap();
     let ws = core.create_workspace("user").await.unwrap();
-    let base = core.get_project(&ws).await.unwrap()["revision"]
+    let initial = core.get_project(&ws).await.unwrap()["revision"]
         .as_str()
         .unwrap()
         .to_string();
-    let draft = core
-        .update_source(
-            &ws,
-            &base,
-            None,
-            BTreeMap::from([(
-                "model.py".into(),
-                "import cadquery as cq\nshow(cq.Workplane().box(10,10,10),name='box')".into(),
-            )]),
-            "user",
-        )
-        .await
-        .unwrap();
-    let job = core.build(&ws, &base, &draft.id, "user").await.unwrap();
-    let base = tokio::time::timeout(Duration::from_secs(30), async {
+    let job = core.rebuild(&ws, &initial, "user").await.unwrap();
+    let base = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let job = core.get_job(&ws, &job.id).await.unwrap();
             if let Some(revision) = job.resulting_revision {
                 break revision;
             }
+            assert_ne!(job.state, cadpad_core::JobState::Failed, "{:?}", job.diagnostics);
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -432,14 +451,9 @@ async fn stop_waits_for_native_termination_and_preserves_the_committed_model() {
                     .any(|(_, job)| job.state == cadpad_core::JobState::Failed),
                 "Native cancellation setup failed: {jobs:?}"
             );
-            let entered = std::fs::read_dir(core_root.join("artifacts").join(&ws))
-                .unwrap()
-                .flatten()
-                .any(|entry| entry.path().join("agent-entered").is_file());
-            if entered
-                && jobs
-                    .iter()
-                    .any(|(_, job)| job.state == cadpad_core::JobState::Running)
+            if jobs
+                .iter()
+                .any(|(_, job)| job.state == cadpad_core::JobState::Running)
             {
                 break;
             }
@@ -463,21 +477,12 @@ async fn stop_waits_for_native_termination_and_preserves_the_committed_model() {
                 cadpad_core::JobState::Running | cadpad_core::JobState::Queued
             ))
     );
-    assert_eq!(core.get_project(&ws).await.unwrap()["revision"], base);
-    let inspected = core
-        .query(
-            &ws,
-            &base,
-            "inspect",
-            json!({"entities":[{"revision":base,"instance_id":"box","entity_id":"part:0"}]}),
-        )
-        .await
-        .unwrap();
-    assert!((inspected["entities"][0]["volume"].as_f64().unwrap() - 1000.0).abs() < 1e-9);
+    let project = core.get_project(&ws).await.unwrap();
+    assert_eq!(project["revision"], base);
+    let volume = project["model"]["parts"][0]["volume"].as_f64().unwrap();
+    assert!((volume - 30000.0).abs() < 1e-6, "{volume}");
 }
 
-// Exercise the production HTTP/SSE adapter and the real core together. This
-// deterministic loopback service replaces only the remote model, not CAD tools.
 async fn policy_server(policy: Arc<dyn Provider>) -> (String, tokio::task::JoinHandle<()>) {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -586,14 +591,16 @@ impl Provider for RepeatedFailure {
         )
         .unwrap();
         let input = if *step == 0 {
-            json!({"workspace_id":context["workspace_id"],"expected_base_revision":context["revision"],"changes":{"model.py":"raise ValueError('retry bound')"}})
+            json!({"workspace_id":context["workspace_id"],"revision":context["revision"],
+                "edit":{"kind":"add_feature","part":"part:body",
+                    "feature":{"id":"feat:round","kind":"fillet","params":{"radius":500,"edges":"vertical"}}}})
         } else {
             if *step == 1 {
-                *self.draft.lock().unwrap() = last_result(&request)["id"].as_str().unwrap().into();
+                *self.draft.lock().unwrap() = last_result(&request)["draft_id"].as_str().unwrap().into();
             }
             json!({"workspace_id":context["workspace_id"],"expected_base_revision":context["revision"],"draft_id":*self.draft.lock().unwrap()})
         };
-        let name = if *step == 0 { "update_source" } else { "build" };
+        let name = if *step == 0 { "edit_native" } else { "build" };
         *step += 1;
         Ok(ProviderReply {
             content: vec![Block::ToolUse {
@@ -608,8 +615,11 @@ impl Provider for RepeatedFailure {
 }
 #[tokio::test]
 async fn repeated_build_failures_stop_at_the_budget_and_history_recovers_without_secrets() {
+    let Some(native) = native_config() else {
+        return;
+    };
     let temp = tempfile::tempdir().unwrap();
-    let core = Core::open(temp.path().join("core"), config())
+    let core = Core::open(temp.path().join("core"), native)
         .await
         .unwrap();
     let ws = core.create_workspace("user").await.unwrap();
@@ -1481,9 +1491,11 @@ async fn saved_chats_isolate_context_resume_and_survive_restart() {
     );
     let removed_summaries = removed["chats"].as_array().unwrap();
     assert_eq!(removed_summaries.len(), 2);
-    assert!(removed_summaries.iter().any(|chat| {
-        chat["id"] == first_id && chat["archived"].as_bool() == Some(true)
-    }));
+    assert!(
+        removed_summaries
+            .iter()
+            .any(|chat| { chat["id"] == first_id && chat["archived"].as_bool() == Some(true) })
+    );
     assert!(removed_summaries.iter().any(|chat| {
         chat["id"] == second_id && chat["archived"].as_bool().unwrap_or(false) == false
     }));
@@ -1531,9 +1543,13 @@ async fn saved_chats_isolate_context_resume_and_survive_restart() {
     assert!(restored["chats"].as_array().unwrap().iter().any(|chat| {
         chat["id"] == first_id && chat["archived"].as_bool().unwrap_or(false) == false
     }));
-    assert!(restored["chats"].as_array().unwrap().iter().any(|chat| {
-        chat["id"] == second_id && chat["archived"].as_bool() == Some(true)
-    }));
+    assert!(
+        restored["chats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|chat| { chat["id"] == second_id && chat["archived"].as_bool() == Some(true) })
+    );
     assert_eq!(
         reloaded
             .change_chat(&ws, "select", Some(&first_id))
@@ -1784,4 +1800,237 @@ async fn failed_turn_after_partial_text_preserves_text_state_and_error_in_histor
     assert_eq!(assistant["state"], "failed");
     assert_eq!(assistant["error"]["code"], "LLM_UNAVAILABLE");
     assert_eq!(assistant["error"]["message"], "Upstream stream stalled");
+}
+
+struct MalformedToolThenFinish {
+    calls: Mutex<usize>,
+}
+#[async_trait]
+impl Provider for MalformedToolThenFinish {
+    async fn respond(
+        &self,
+        request: ProviderRequest,
+        _cancelled: tokio::sync::watch::Receiver<bool>,
+        stream: EmitText,
+        _activity: OutputClock,
+    ) -> Result<ProviderReply> {
+        let mut calls = self.calls.lock().unwrap();
+        *calls += 1;
+        if *calls == 1 {
+            assert!(request.tools.iter().any(|t| t.name == "edit_native"));
+            assert!(request.tools.iter().any(|t| t.name == "native_schema"));
+            assert!(!request.tools.iter().any(|t| t.name == "update_source"));
+            assert!(!request.system.contains("cached_shape"));
+            assert!(request.tools.iter().any(|t| t.name == "load_tools"));
+            return Ok(ProviderReply {
+                content: vec![Block::ToolUse {
+                    id: "load-1".into(),
+                    name: "load_tools".into(),
+                    input: json!({"names":["search_source"]}),
+                }],
+                stop: StopReason::ToolUse,
+                usage: None,
+            });
+        }
+        if *calls == 2 {
+            assert_eq!(last_result(&request)["enabled"], json!(["search_source"]));
+            assert!(request.tools.iter().any(|t| t.name == "search_source"));
+            assert!(
+                !request
+                    .tools
+                    .iter()
+                    .any(|t| t.name == "compile_requirement")
+            );
+            stream("Checking native tools...".into());
+            Ok(ProviderReply {
+                content: vec![Block::ToolUse {
+                    id: "bad-1".into(),
+                    name: "edit_native".into(),
+                    input: json!({"unexpected_field": 123}),
+                }],
+                stop: StopReason::ToolUse,
+                usage: None,
+            })
+        } else {
+            let result = last_result(&request);
+            assert!(
+                result.get("error").is_some() || result.get("code").is_some(),
+                "expected structured tool error, got {result}"
+            );
+            stream("Recovered from malformed tool call.".into());
+            Ok(ProviderReply {
+                content: vec![Block::Text {
+                    text: "Recovered from malformed tool call.".into(),
+                }],
+                stop: StopReason::EndTurn,
+                usage: None,
+            })
+        }
+    }
+}
+
+#[tokio::test]
+async fn malformed_tool_calls_and_native_discovery_work_in_the_agent_loop() {
+    let temp = tempfile::tempdir().unwrap();
+    let core = Core::open(temp.path().join("core"), config())
+        .await
+        .unwrap();
+    let ws = core.create_workspace("user").await.unwrap();
+    let credentials = Arc::new(MemoryCredentials::default());
+    let factory = Arc::new(Factory(Arc::new(MalformedToolThenFinish {
+        calls: Mutex::new(0),
+    })));
+    let service = AgentService::open(
+        core,
+        temp.path().join("agent"),
+        credentials,
+        factory,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    service
+        .configure(
+            "anthropic_api".into(),
+            "test-model".into(),
+            Some("private-api-key".into()),
+        )
+        .await
+        .unwrap();
+    let turn = service
+        .start(ws.clone(), "Check native tools".into())
+        .await
+        .unwrap();
+    let finished = terminal(&service, &turn).await;
+    assert_eq!(finished.state, TurnState::Succeeded);
+    let conversation = service.conversation(&ws, None).unwrap();
+    assert_eq!(
+        conversation["messages"][1]["text"],
+        "Recovered from malformed tool call."
+    );
+}
+
+struct HugeUsage;
+#[async_trait]
+impl Provider for HugeUsage {
+    async fn respond(
+        &self,
+        _request: ProviderRequest,
+        _: watch::Receiver<bool>,
+        _: EmitText,
+        _activity: OutputClock,
+    ) -> Result<ProviderReply> {
+        Ok(ProviderReply {
+            content: vec![Block::Text {
+                text: "Done.".into(),
+            }],
+            stop: StopReason::EndTurn,
+            usage: Some(TokenUsage {
+                input_tokens: 500_000,
+                output_tokens: 1_000,
+                ..TokenUsage::default()
+            }),
+        })
+    }
+}
+
+#[tokio::test]
+async fn k05_token_budget_stops_a_turn_and_preserves_the_last_valid_model() {
+    let temp = tempfile::tempdir().unwrap();
+    let core = Core::open(temp.path().join("core"), config())
+        .await
+        .unwrap();
+    let ws = core.create_workspace("user").await.unwrap();
+    let service = AgentService::open(
+        core,
+        temp.path().join("agent"),
+        Arc::new(MemoryCredentials::default()),
+        Arc::new(Factory(Arc::new(HugeUsage))),
+        Limits {
+            token_budget: 10_000,
+            ..Limits::default()
+        },
+    )
+    .await
+    .unwrap();
+    service
+        .configure(
+            "anthropic_api".into(),
+            "test-model".into(),
+            Some("private-api-key".into()),
+        )
+        .await
+        .unwrap();
+    let turn = service.start(ws, "Tight budget".into()).await.unwrap();
+    let finished = terminal(&service, &turn).await;
+    assert_eq!(finished.state, TurnState::Failed);
+    let error = finished.error.unwrap();
+    assert_eq!(error["code"], "AGENT_LIMIT");
+    assert!(error["message"].as_str().unwrap().contains("token budget"), "{error}");
+}
+
+struct RepeatedToolError;
+#[async_trait]
+impl Provider for RepeatedToolError {
+    async fn respond(
+        &self,
+        _request: ProviderRequest,
+        _: watch::Receiver<bool>,
+        _: EmitText,
+        _: OutputClock,
+    ) -> Result<ProviderReply> {
+        static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        Ok(ProviderReply {
+            content: vec![Block::ToolUse {
+                id: format!("repair-{call}"),
+                name: "get_project".into(),
+                // CoreTools rejects a workspace other than the turn's target.
+                input: json!({"workspace_id": "other-workspace", "sections": []}),
+            }],
+            stop: StopReason::ToolUse,
+            usage: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn k05_repair_attempt_limit_stops_a_failing_repair_loop() {
+    let temp = tempfile::tempdir().unwrap();
+    let core = Core::open(temp.path().join("core"), config())
+        .await
+        .unwrap();
+    let ws = core.create_workspace("user").await.unwrap();
+    let service = AgentService::open(
+        core,
+        temp.path().join("agent"),
+        Arc::new(MemoryCredentials::default()),
+        Arc::new(Factory(Arc::new(RepeatedToolError))),
+        Limits {
+            repair_attempts: 2,
+            ..Limits::default()
+        },
+    )
+    .await
+    .unwrap();
+    service
+        .configure(
+            "anthropic_api".into(),
+            "test-model".into(),
+            Some("private-api-key".into()),
+        )
+        .await
+        .unwrap();
+    let turn = service.start(ws, "Repair loop".into()).await.unwrap();
+    let finished = terminal(&service, &turn).await;
+    assert_eq!(finished.state, TurnState::Failed);
+    let error = finished.error.unwrap();
+    assert_eq!(error["code"], "AGENT_LIMIT");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("repair-attempt limit"),
+        "{error}"
+    );
 }
