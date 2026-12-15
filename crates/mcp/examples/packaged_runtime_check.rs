@@ -6,7 +6,7 @@ use rmcp::{
     model::{CallToolRequestParams, ReadResourceRequestParams},
 };
 use serde_json::{Value, json};
-use std::{path::PathBuf, process::Stdio, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, process::Stdio, time::Duration};
 
 async fn call(peer: &rmcp::service::Peer<rmcp::RoleClient>, name: &str, args: Value) -> Value {
     let result = tokio::time::timeout(
@@ -45,18 +45,48 @@ async fn terminal(peer: &rmcp::service::Peer<rmcp::RoleClient>, ws: &str, job: &
     .await
     .unwrap()
 }
+async fn session_actor(server: &AppServer) -> String {
+    loop {
+        if let Some(session) = server
+            .sessions()
+            .await
+            .into_iter()
+            .find(|session| session.connected)
+        {
+            return session.actor;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+async fn source_draft(
+    core: &Core,
+    actor: &str,
+    ws: &str,
+    revision: &str,
+    source: &str,
+) -> Value {
+    let draft = core
+        .update_source(
+            ws,
+            revision,
+            None,
+            BTreeMap::from([("model.py".to_string(), source.to_string())]),
+            actor,
+        )
+        .await
+        .unwrap();
+    json!({"id": draft.id})
+}
 async fn candidate(
+    core: &Core,
+    server: &AppServer,
     peer: &rmcp::service::Peer<rmcp::RoleClient>,
     ws: &str,
     revision: &str,
     source: &str,
 ) -> Value {
-    let draft = call(
-        peer,
-        "update_source",
-        json!({"workspace_id":ws,"expected_base_revision":revision,"changes":{"model.py":source}}),
-    )
-    .await;
+    let actor = session_actor(server).await;
+    let draft = source_draft(core, &actor, ws, revision, source).await;
     call(
         peer,
         "build",
@@ -158,6 +188,192 @@ async fn connect(
     let client = tokio::time::timeout(Duration::from_secs(10), ().serve((output, input))).await??;
     Ok((child, client))
 }
+async fn native_packaged(
+    core: &Core,
+    ws: &str,
+    runtime: &PackagedRuntime,
+    resources: &std::path::Path,
+    child: &mut tokio::process::Child,
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    server: &cadpad_mcp::AppServer,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let peer = client.peer();
+    let _core = core;
+    assert!(
+        peer.list_tools(None)
+            .await?
+            .tools
+            .iter()
+            .any(|tool| tool.name == "edit_native")
+    );
+    let project = call(peer, "get_project", json!({"workspace_id":ws})).await;
+    assert_eq!(project["entry_point"], "model.cadpad");
+    let base = project["revision"].as_str().unwrap().to_string();
+    let document = call(
+        peer,
+        "get_native_document",
+        json!({"workspace_id":ws,"revision":base}),
+    )
+    .await;
+    let digest = document["document_digest"].as_str().unwrap();
+    let first = call(
+        peer,
+        "edit_native",
+        json!({
+            "workspace_id":ws,
+            "revision":base,
+            "document_digest":digest,
+            "build":true,
+            "edit":{"kind":"update_feature","part":"part:body","feature":"feat:base","params":{"size":[80.0,40.0,5.0]}}
+        }),
+    )
+    .await;
+    let job = completed(peer, ws, &first["job"]).await;
+    let revision = job["resulting_revision"].as_str().unwrap().to_string();
+    let project = call(peer, "get_project", json!({"workspace_id":ws})).await;
+    let volume = project["model"]["parts"][0]["volume"].as_f64().unwrap();
+    assert!(
+        (volume - 16000.0).abs() < 1e-3,
+        "native starter volume {volume}"
+    );
+    let document = call(
+        peer,
+        "get_native_document",
+        json!({"workspace_id":ws,"revision":revision}),
+    )
+    .await;
+    let second = call(
+        peer,
+        "edit_native",
+        json!({
+            "workspace_id":ws,
+            "revision":revision,
+            "document_digest":document["document_digest"],
+            "build":true,
+            "edit":{"kind":"update_feature","part":"part:body","feature":"feat:base","params":{"size":[100.0,40.0,5.0]}}
+        }),
+    )
+    .await;
+    let job = completed(peer, ws, &second["job"]).await;
+    let revision = job["resulting_revision"].as_str().unwrap().to_string();
+    let project = call(peer, "get_project", json!({"workspace_id":ws})).await;
+    let volume = project["model"]["parts"][0]["volume"].as_f64().unwrap();
+    assert!((volume - 20000.0).abs() < 1e-3, "refined volume {volume}");
+    let exported = call(
+        peer,
+        "export",
+        json!({"workspace_id":ws,"revision":revision,"format":"STEP"}),
+    )
+    .await;
+    let resource = peer
+        .read_resource(ReadResourceRequestParams::new(
+            exported["resource_uri"].as_str().unwrap(),
+        ))
+        .await?;
+    use base64::Engine;
+    let bytes = match &resource.contents[0] {
+        rmcp::model::ResourceContents::BlobResourceContents { blob, .. } => {
+            base64::engine::general_purpose::STANDARD.decode(blob)?
+        }
+        _ => panic!("Expected STEP resource"),
+    };
+    assert!(bytes.starts_with(b"ISO-10303-21;"));
+    let document = call(
+        peer,
+        "get_native_document",
+        json!({"workspace_id":ws,"revision":revision}),
+    )
+    .await;
+    let rejected = peer
+        .call_tool(
+            CallToolRequestParams::new("edit_native".to_owned()).with_arguments(
+                json!({
+                    "workspace_id":ws,
+                    "revision":revision,
+                    "document_digest":document["document_digest"],
+                    "build":false,
+                    "edit":{"kind":"update_feature","part":"part:missing","feature":"feat:base","params":{"size":[1,1,1]}}
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+        )
+        .await?;
+    assert_eq!(rejected.is_error, Some(true), "{rejected:?}");
+    let details = rejected.structured_content.unwrap();
+    assert_eq!(details["code"], "UNKNOWN_REFERENCE");
+    assert_eq!(details["details"]["part"], "part:missing");
+    let project = call(peer, "get_project", json!({"workspace_id":ws})).await;
+    assert_eq!(project["revision"], revision);
+    let document = call(
+        peer,
+        "get_native_document",
+        json!({"workspace_id":ws,"revision":revision}),
+    )
+    .await;
+    let heavy = call(
+        peer,
+        "edit_native",
+        json!({
+            "workspace_id":ws,
+            "revision":revision,
+            "document_digest":document["document_digest"],
+            "build":false,
+            "edit":{
+                "kind":"add_feature",
+                "part":"part:body",
+                "feature":{
+                    "id":"feat:many",
+                    "kind":"hole_pattern",
+                    "params":{"diameter":0.4,"at":[1,1],"columns":64,"rows":64,"spacing_x":1.5,"spacing_y":1.5}
+                }
+            }
+        }),
+    )
+    .await;
+    let job = call(
+        peer,
+        "build",
+        json!({"workspace_id":ws,"expected_base_revision":revision,"draft_id":heavy["draft_id"],"wait_ms":0}),
+    )
+    .await;
+    call(
+        peer,
+        "cancel_job",
+        json!({"workspace_id":ws,"job_id":job["id"]}),
+    )
+    .await;
+    let cancelled = terminal(peer, ws, &job).await;
+    assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
+    let project = call(peer, "get_project", json!({"workspace_id":ws})).await;
+    assert_eq!(project["revision"], revision);
+    child.kill().await?;
+    tokio::time::timeout(Duration::from_secs(10), child.wait()).await??;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "status":"passed",
+            "engine":"native",
+            "resources":resources.canonicalize()?,
+            "worker":runtime.worker,
+            "guardian":runtime.guardian,
+            "bridge":runtime.bridge,
+            "entry_point":"model.cadpad",
+            "initial_volume_mm3":16000.0,
+            "refined_volume_mm3":20000.0,
+            "step_export_bytes":bytes.len(),
+            "failed_edit_preserves_revision":true,
+            "cancelled_heavy_rebuild":true,
+            "empty_path":true,
+            "python_runtime":false,
+            "ui_launched":false
+        }))?
+    );
+    server.shutdown().await;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(
@@ -178,9 +394,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut child, client) = connect(&runtime, server.connection_file(), temporary.path()).await?;
     let tools = client.peer().list_tools(None).await?;
     assert!(tools.tools.iter().any(|tool| tool.name == "build"));
+    if runtime.worker_config().is_native_worker() {
+        native_packaged(
+            &core, &ws, &runtime, &resources, &mut child, &client, &server,
+        )
+        .await?;
+        return Ok(());
+    }
     let project = call(client.peer(), "get_project", json!({"workspace_id":ws})).await;
     let base = project["revision"].as_str().unwrap();
-    let draft=call(client.peer(),"update_source",json!({"workspace_id":ws,"expected_base_revision":base,"changes":{"model.py":include_str!("../../../fixtures/rail_carriage.py")}})).await;
+    let actor = session_actor(&server).await;
+    let draft = source_draft(
+        &core,
+        &actor,
+        &ws,
+        base,
+        include_str!("../../../fixtures/rail_carriage.py"),
+    )
+    .await;
     let job = call(
         client.peer(),
         "build",
@@ -243,7 +474,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "import os\nos._exit(23)",
         ),
     ] {
-        let job = candidate(client.peer(), &ws, revision, source).await;
+        let job = candidate(&core, &server, client.peer(), &ws, revision, source).await;
         let failed = terminal(client.peer(), &ws, &job).await;
         assert_eq!(failed["state"], "failed", "{failed}");
         assert_eq!(failed["diagnostics"]["code"], expected_code, "{failed}");
@@ -251,7 +482,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         preserved(client.peer(), &ws, revision).await;
         failures.push(json!({"case":name,"state":failed["state"],"diagnostics":failed["diagnostics"],"committed_revision_preserved":true,"exact_rail_length_mm":240}));
     }
-    let stuck = candidate(client.peer(), &ws, revision, r#"
+    let stuck = candidate(&core, &server, client.peer(), &ws, revision, r#"
 import json, os, sys
 from pathlib import Path
 cache = Path(sys.argv[sys.argv.index('--cache') + 1])
@@ -271,6 +502,8 @@ while True: pass
     preserved(client.peer(), &ws, revision).await;
     failures.push(json!({"case":"cancel_entered_native_loop","state":"cancelled","native_execution_entered":true,"worker_and_guardian_gone":true,"committed_revision_preserved":true,"exact_rail_length_mm":240}));
     let recovery = candidate(
+        &core,
+        &server,
         client.peer(),
         &ws,
         revision,
@@ -290,7 +523,7 @@ while True: pass
             .as_str()
             .unwrap()
             .to_owned();
-        let job = candidate(client.peer(), &workspace, &base, source).await;
+        let job = candidate(&core, &server, client.peer(), &workspace, &base, source).await;
         if index < 2 {
             active_pids
                 .push(entered(&temporary.path().join("app/artifacts").join(&workspace)).await);
@@ -317,7 +550,8 @@ while True: pass
         .as_str()
         .unwrap()
         .to_owned();
-    let rejected_draft = call(client.peer(),"update_source",json!({"workspace_id":rejected_ws,"expected_base_revision":rejected_base,"changes":{"model.py":source}})).await;
+    let actor = session_actor(&server).await;
+    let rejected_draft = source_draft(&core, &actor, &rejected_ws, &rejected_base, source).await;
     let persisted = temporary
         .path()
         .join("app/workspaces")
@@ -378,6 +612,8 @@ while True: pass
     let (mut child, client) = connect(&runtime, server.connection_file(), temporary.path()).await?;
     preserved(client.peer(), &ws, recovered_revision).await;
     let after_disconnect = candidate(
+        &core,
+        &server,
         client.peer(),
         &ws,
         recovered_revision,

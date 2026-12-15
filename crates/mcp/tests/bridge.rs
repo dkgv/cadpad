@@ -3,7 +3,7 @@ use cadpad_core::{Core, worker::WorkerConfig};
 use cadpad_mcp::{AppServer, Client, Connection};
 use rmcp::{ServiceExt, model::CallToolRequestParams};
 use serde_json::{Value, json};
-use std::{os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
 
 fn config() -> WorkerConfig {
     WorkerConfig::development(
@@ -29,6 +29,24 @@ async fn terminal(client: &Client, ws: &str, job: &Value) -> Value {
     })
     .await
     .unwrap()
+}
+
+async fn session_actor(server: &AppServer) -> String {
+    loop {
+        if let Some(session) = server
+            .sessions()
+            .await
+            .into_iter()
+            .find(|session| session.connected)
+        {
+            return session.actor;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn changes(path: &str, source: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([(path.to_string(), source.to_string())])
 }
 
 #[cfg(target_os = "macos")]
@@ -116,7 +134,6 @@ async fn project_file_tools_stay_inside_the_named_project() {
         "dangling.step/escape",
         ".cadpad/nested",
         "parameterſ.json",
-        "parts",
         "occupied.step",
         "missing/nested",
     ] {
@@ -131,20 +148,20 @@ async fn project_file_tools_stay_inside_the_named_project() {
     assert!(!project.join("parts/via-link").exists());
     assert!(!project.join("missing").exists());
     assert!(!project.join(".cadpad/nested").exists());
+    // Agents treat create_directory as an ensure operation: an existing
+    // directory stays a success, matching the core tool contract.
+    assert_eq!(create_directory(ws, "parts").await.is_error, Some(false));
 
     let (first, second) = tokio::join!(
         create_directory(ws, "parts/new"),
         create_directory(ws, "parts/new"),
     );
-    let (success, failure) = if first.is_error == Some(true) {
-        (second, first)
-    } else {
-        (first, second)
-    };
-    assert_ne!(success.is_error, Some(true), "{success:?}");
-    assert_eq!(failure.is_error, Some(true));
-    let created = success.structured_content.unwrap();
+    // Ensuring a directory is idempotent: both concurrent calls succeed.
+    assert_ne!(first.is_error, Some(true), "{first:?}");
+    assert_ne!(second.is_error, Some(true), "{second:?}");
+    let created = first.structured_content.unwrap();
     assert_eq!(created, json!({"workspace_id":ws,"path":"parts/new"}));
+    assert_eq!(second.structured_content.unwrap(), created);
     let create_tool = catalog
         .tools
         .iter()
@@ -374,11 +391,21 @@ async fn authenticated_connections_share_real_projects_and_revoke_pending_work()
         .await
         .unwrap();
     let base = project["revision"].as_str().unwrap();
-    let draft=client.call("update_source",json!({"workspace_id":ws,"expected_base_revision":base,"changes":{"model.py":"raise ValueError('repair me')"}})).await.unwrap();
+    let draft = core
+        .update_source(
+            &ws,
+            base,
+            None,
+            changes("model.py", "raise ValueError('repair me')"),
+            &client.actor,
+        )
+        .await
+        .unwrap();
+    let draft_id = draft.id;
     let job = client
         .call(
             "build",
-            json!({"workspace_id":ws,"expected_base_revision":base,"draft_id":draft["id"]}),
+            json!({"workspace_id":ws,"expected_base_revision":base,"draft_id":draft_id}),
         )
         .await
         .unwrap();
@@ -386,11 +413,19 @@ async fn authenticated_connections_share_real_projects_and_revoke_pending_work()
     assert_eq!(failure["state"], "failed");
     assert_eq!(core.get_project(&ws).await.unwrap()["revision"], base);
     let source = "import cadquery as cq\nw=parameter('width',50,minimum=1,maximum=100)\nshow(cq.Workplane().box(w,20,6),name='plate')";
-    client.call("update_source",json!({"workspace_id":ws,"expected_base_revision":base,"draft_id":draft["id"],"changes":{"model.py":source}})).await.unwrap();
+    core.update_source(
+        &ws,
+        base,
+        Some(&draft_id),
+        changes("model.py", source),
+        &client.actor,
+    )
+    .await
+    .unwrap();
     let job = client
         .call(
             "build",
-            json!({"workspace_id":ws,"expected_base_revision":base,"draft_id":draft["id"]}),
+            json!({"workspace_id":ws,"expected_base_revision":base,"draft_id":draft_id}),
         )
         .await
         .unwrap();
@@ -413,9 +448,26 @@ async fn authenticated_connections_share_real_projects_and_revoke_pending_work()
             .await
             .unwrap_err()
             .code(),
+        "UNSUPPORTED_OPERATION"
+    );
+    assert_eq!(
+        core.update_source(&ws, base, None, BTreeMap::new(), &client.actor)
+            .await
+            .unwrap_err()
+            .code(),
         "REVISION_CONFLICT"
     );
-    let slow=client.call("update_source",json!({"workspace_id":ws,"expected_base_revision":revision,"changes":{"model.py":"import time\ntime.sleep(120)"}})).await.unwrap();
+    let slow = core
+        .update_source(
+            &ws,
+            revision,
+            None,
+            changes("model.py", "import time\ntime.sleep(120)"),
+            &client.actor,
+        )
+        .await
+        .unwrap();
+    let slow = json!({"id": slow.id});
     let job = client
         .call(
             "build",
@@ -476,6 +528,77 @@ async fn invalid_tokens_and_public_credentials_are_rejected() {
 }
 
 #[tokio::test]
+async fn tool_catalog_publishes_execution_policy_limits_and_examples() {
+    let root = tempfile::tempdir().unwrap();
+    let missing = root.path().join("absent-app/connection.json");
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_cadpad-mcp"))
+        .arg("--connection")
+        .arg(&missing)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let input = child.stdin.take().unwrap();
+    let output = child.stdout.take().unwrap();
+    let mcp = ().serve((output, input)).await.unwrap();
+    let catalog = mcp.peer().list_tools(None).await.unwrap();
+    let tool = |name: &str| {
+        catalog
+            .tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .unwrap_or_else(|| panic!("missing tool {name}"))
+    };
+
+    let edit = tool("edit_native");
+    let meta = &edit.meta.as_ref().expect("edit_native metadata").0;
+    let policy = &meta["execution_policy"];
+    assert_eq!(
+        policy["version"],
+        json!(cadpad_core::tools::NATIVE_TOOL_SCHEMA_VERSION)
+    );
+    assert_eq!(policy["kind"], json!("revision_checked_draft"));
+    assert_eq!(policy["mutates_document"], json!(true));
+    assert_eq!(policy["revision_checked"], json!(true));
+    assert_eq!(
+        policy["routing_order"],
+        json!([
+            "parameter_patch",
+            "ordinary_typed_operations",
+            "internal_generator"
+        ])
+    );
+    assert!(meta["limits"]["revision_check"].is_string());
+    assert!(
+        meta["examples"]
+            .as_array()
+            .is_some_and(|examples| !examples.is_empty())
+    );
+    let annotations = edit.annotations.as_ref().expect("edit_native annotations");
+    assert_eq!(annotations.read_only_hint, Some(false));
+    assert_eq!(annotations.destructive_hint, Some(true));
+
+    let graph = tool("native_graph");
+    let meta = &graph.meta.as_ref().expect("native_graph metadata").0;
+    assert_eq!(meta["execution_policy"]["kind"], json!("read_only"));
+    assert_eq!(
+        meta["limits"]["page_max"],
+        json!(500),
+        "native_graph publishes its page bounds"
+    );
+    let annotations = graph.annotations.as_ref().expect("native_graph annotations");
+    assert_eq!(annotations.read_only_hint, Some(true));
+    assert_eq!(annotations.destructive_hint, Some(false));
+
+    // Non-native tools keep the legacy catalog shape for older clients.
+    let build = tool("build");
+    assert!(build.meta.is_none());
+    assert!(build.annotations.is_none());
+}
+
+#[tokio::test]
 async fn real_stdio_mcp_negotiates_schemas_and_returns_actionable_tool_errors() {
     let root = tempfile::tempdir().unwrap();
     let missing = root.path().join("absent-app/connection.json");
@@ -492,7 +615,9 @@ async fn real_stdio_mcp_negotiates_schemas_and_returns_actionable_tool_errors() 
     let output = child.stdout.take().unwrap();
     let mcp = ().serve((output, input)).await.unwrap();
     let tools = mcp.peer().list_tools(None).await.unwrap();
-    assert!(tools.tools.iter().any(|tool| tool.name == "update_source"));
+    assert!(tools.tools.iter().any(|tool| tool.name == "search_source"));
+    let removed_names = ["update_source", "find_symbol", "apply_python_mesh_step"];
+    assert!(tools.tools.iter().all(|tool| !removed_names.iter().any(|name| tool.name == *name)));
     assert!(
         tools.tools.iter().all(|tool| tool.output_schema.is_none()),
         "Offline discovery cannot promise an unavailable app's output version"
@@ -544,10 +669,11 @@ async fn real_stdio_mcp_negotiates_schemas_and_returns_actionable_tool_errors() 
     let listing = sdk(mcp.peer(), "get_project", json!({})).await;
     assert!(project_validator.is_valid(&listing));
     assert!(
-        listing["workspace_ids"]
+        listing["workspaces"]
             .as_array()
             .unwrap()
-            .contains(&json!(ws))
+            .iter()
+            .any(|listed| listed["workspace_id"] == json!(ws))
     );
     let job_schema = serde_json::to_value(
         live_tools
@@ -591,7 +717,27 @@ async fn real_stdio_mcp_negotiates_schemas_and_returns_actionable_tool_errors() 
             .all(|tool| { tool.name != "read_source_lines" && tool.name != "capture_view" })
     );
     let base = project["revision"].as_str().unwrap();
-    let draft=sdk(mcp.peer(),"update_source",json!({"workspace_id":ws,"expected_base_revision":base,"changes":{"model.py":"import cadquery as cq\nwidth=parameter('width',50,minimum=1,maximum=100)\nshow(cq.Workplane().box(width,20,6),name='plate')","z_helpers.py":"from cadquery import Workplane as show\ndef show(): pass\nraise RuntimeError('symbol search must not execute Python source')"}})).await;
+    let actor = session_actor(&server).await;
+    let draft = core
+        .update_source(
+            &ws,
+            base,
+            None,
+            BTreeMap::from([
+                (
+                    "model.py".to_string(),
+                    "import cadquery as cq\nwidth=parameter('width',50,minimum=1,maximum=100)\nshow(cq.Workplane().box(width,20,6),name='plate')".to_string(),
+                ),
+                (
+                    "z_helpers.py".to_string(),
+                    "from cadquery import Workplane as show\ndef show(): pass\nraise RuntimeError('symbol search must not execute Python source')".to_string(),
+                ),
+            ]),
+            &actor,
+        )
+        .await
+        .unwrap();
+    let draft = json!({"id": draft.id});
     let source = sdk(
         mcp.peer(),
         "read_source",
@@ -625,29 +771,22 @@ async fn real_stdio_mcp_negotiates_schemas_and_returns_actionable_tool_errors() 
     )
     .await;
     assert_eq!(legacy_page, page);
-    let mut symbol_args = json!({
-        "workspace_id": ws, "version": draft["id"], "symbol": "show", "max_matches": 1
-    });
-    let symbols = sdk(mcp.peer(), "find_symbol", symbol_args.clone()).await;
-    assert_eq!(
-        symbols["matches"][0],
-        json!({
-            "path": "model.py", "line": 3, "byte_column": 0, "kind": "call"
-        })
+    let removed = mcp
+        .peer()
+        .call_tool(
+            CallToolRequestParams::new("find_symbol")
+                .with_arguments(json!({"workspace_id":ws,"version":draft["id"],"symbol":"show"}).as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{removed:?}").contains("UNSUPPORTED_OPERATION"),
+        "{removed:?}"
     );
-    symbol_args["cursor"] = symbols["next_cursor"].clone();
-    symbol_args["max_matches"] = json!(2);
-    let more = sdk(mcp.peer(), "find_symbol", symbol_args).await;
-    assert_eq!(more["matches"][0]["path"], "z_helpers.py");
-    assert_eq!(more["matches"][0]["kind"], "import");
-    assert_eq!(more["matches"][1]["kind"], "definition");
-    assert!(more["next_cursor"].is_null());
     for (name, result) in [
-        ("update_source", &draft),
         ("read_source", &source),
         ("search_source", &hits),
         ("read_source", &page),
-        ("find_symbol", &symbols),
     ] {
         let schema = serde_json::to_value(
             live_tools
@@ -673,7 +812,12 @@ async fn real_stdio_mcp_negotiates_schemas_and_returns_actionable_tool_errors() 
             "{name}: {result}"
         );
     }
-    assert_eq!(source["hash"], draft["changed_files"][0]["hash"]);
+    assert_eq!(
+        source["hash"],
+        cadpad_core::portable::bytes_hash(
+            b"import cadquery as cq\nwidth=parameter('width',50,minimum=1,maximum=100)\nshow(cq.Workplane().box(width,20,6),name='plate')"
+        )
+    );
     let job = sdk(
         mcp.peer(),
         "build",
@@ -1044,11 +1188,21 @@ async fn real_stdio_mcp_negotiates_schemas_and_returns_actionable_tool_errors() 
             .await
             .is_err()
     );
-    let slow=sdk(mcp.peer(),"update_source",json!({"workspace_id":ws,"expected_base_revision":revision,"changes":{"model.py":"import time\ntime.sleep(120)"}})).await;
+    let actor = session_actor(&server).await;
+    let slow = core
+        .update_source(
+            &ws,
+            revision,
+            None,
+            changes("model.py", "import time\ntime.sleep(120)"),
+            &actor,
+        )
+        .await
+        .unwrap();
     let pending = sdk(
         mcp.peer(),
         "build",
-        json!({"workspace_id":ws,"expected_base_revision":revision,"draft_id":slow["id"],"wait_ms":0}),
+        json!({"workspace_id":ws,"expected_base_revision":revision,"draft_id":slow.id,"wait_ms":0}),
     )
     .await;
     child.kill().await.unwrap();
@@ -1094,6 +1248,8 @@ async fn stdio_job_capacity_errors_are_structured_retryable_and_do_not_disable_c
     let output = child.stdout.take().unwrap();
     let mcp = ().serve((output, input)).await.unwrap();
     let mut pending = Vec::new();
+    mcp.peer().list_tools(None).await.unwrap();
+    let actor = session_actor(&server).await;
     let source = "import sys,time\nfrom pathlib import Path\ncache=Path(sys.argv[sys.argv.index('--cache')+1])\n(cache/'entered').write_text('entered')\ntime.sleep(60)";
     let mut rejected = None;
     for index in 0..9 {
@@ -1102,7 +1258,11 @@ async fn stdio_job_capacity_errors_are_structured_retryable_and_do_not_disable_c
             .as_str()
             .unwrap()
             .to_owned();
-        let draft = sdk(mcp.peer(),"update_source",json!({"workspace_id":ws,"expected_base_revision":revision,"changes":{"model.py":source}})).await;
+        let draft = core
+            .update_source(&ws, &revision, None, changes("model.py", source), &actor)
+            .await
+            .unwrap();
+        let draft = json!({"id": draft.id});
         if index == 8 {
             rejected = Some((ws, revision, draft));
             break;
@@ -1288,14 +1448,28 @@ async fn multi_view_capture_and_comparison_deliver_labeled_mcp_images() {
         }
     });
     let mut baseline_id = Value::Null;
+    mcp.peer().list_tools(None).await.unwrap();
+    let actor = session_actor(&server).await;
     for (name, expected_images) in [("capture_views", 4), ("compare_views", 8)] {
         // Build different geometry on each side of the comparison through the same MCP session.
         let thickness = if name == "capture_views" { 1 } else { 2 };
-        let draft = sdk(mcp.peer(), "update_source", json!({"workspace_id":ws,"expected_base_revision":revision,"changes":{"model.py":format!("import cadquery as cq\nshow(cq.Workplane().box(10,10,{thickness}), name='plate')\n")}})).await;
+        let draft = core
+            .update_source(
+                &ws,
+                revision.as_str().unwrap(),
+                None,
+                changes(
+                    "model.py",
+                    &format!("import cadquery as cq\nshow(cq.Workplane().box(10,10,{thickness}), name='plate')\n"),
+                ),
+                &actor,
+            )
+            .await
+            .unwrap();
         let job = sdk(
             mcp.peer(),
             "build",
-            json!({"workspace_id":ws,"expected_base_revision":revision,"draft_id":draft["id"],"wait_ms":0}),
+            json!({"workspace_id":ws,"expected_base_revision":revision,"draft_id":draft.id,"wait_ms":0}),
         )
         .await;
         revision = tokio::time::timeout(Duration::from_secs(60), async {
