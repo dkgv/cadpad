@@ -1013,7 +1013,32 @@ fn build_compound_with_cuts(compound: &crate::compound::CompoundShape, feature_i
     let mut roots = Vec::new();
     let mut roles = BTreeMap::new();
     for child in &compound.shapes {
-        let converted = to_brep(child)?;
+        let mut current = Shape::Brep(Box::new(to_brep(child)?));
+        let child_bounds = child.bounds();
+        for cut in &compound.cuts {
+            // A cut whose interior does not overlap this additive child cannot
+            // alter it; skipping it avoids boundary-touch boolean failures.
+            let cut_bounds = cut.bounds();
+            let overlaps = (0..3).all(|axis| {
+                let lo = child_bounds.min[axis].max(cut_bounds.min[axis]);
+                let hi = child_bounds.max[axis].min(cut_bounds.max[axis]);
+                hi - lo > MATCH_TOLERANCE
+            });
+            if !overlaps {
+                continue;
+            }
+            current = crate::brep::brep_boolean(
+                &current,
+                cut,
+                cadpad_kernel::boolean::BooleanOp::Cut,
+                cut.feature_id(),
+            )
+            .ok()?;
+        }
+        let converted = match &current {
+            Shape::Brep(brep) => (**brep).clone(),
+            other => to_brep(other)?,
+        };
         let appended = topology.append(&converted.topology, converted.root);
         for (id, role_list) in face_role_map(&converted) {
             roles.insert(
@@ -1028,19 +1053,7 @@ fn build_compound_with_cuts(compound: &crate::compound::CompoundShape, feature_i
     } else {
         topology.add_compound(&roots).ok()?
     };
-    let mut current = Shape::Brep(Box::new(
-        BrepShape::new(feature_id, topology, root, roles).ok()?,
-    ));
-    for cut in &compound.cuts {
-        current = crate::brep::brep_boolean(
-            &current,
-            cut,
-            cadpad_kernel::boolean::BooleanOp::Cut,
-            cut.feature_id(),
-        )
-        .ok()?;
-    }
-    to_brep(&current)
+    BrepShape::new(feature_id, topology, root, roles).ok()
 }
 
 fn build_holed_box(holed: &crate::primitives::HoledBoxShape) -> Option<BrepShape> {

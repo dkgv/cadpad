@@ -871,3 +871,43 @@ fn general_brep_booleans_and_chaining_via_kernel() {
 
     let _ = std::fs::remove_dir_all(cache);
 }
+
+#[test]
+fn box_cut_on_accumulated_extrude_compound_trims_each_component() {
+    let cache = temp_cache("compound-box-cut");
+    let mut worker = Worker::new(cache.clone(), "gen-booleans".into());
+    let features = vec![
+        json!({
+            "id": "feat:a",
+            "kind": "extrude",
+            "operation": "add",
+            "params": {
+                "profile": {"kind": "polygon", "points": [[0, 0], [10, 0], [10, 10], [0, 10]]},
+                "height": 10.0,
+            },
+        }),
+        json!({
+            "id": "feat:b",
+            "kind": "extrude",
+            "operation": "add",
+            "params": {
+                "profile": {"kind": "polygon", "points": [[10, 0], [20, 0], [20, 10], [10, 10]]},
+                "height": 10.0,
+            },
+        }),
+        json!({
+            "id": "feat:slot",
+            "kind": "box",
+            "operation": "cut",
+            "params": {"size": [5.0, 4.0, 20.0], "at": [7.0, 3.0, -5.0], "anchor": "corner"},
+        }),
+    ];
+    let part = build(&mut worker, plan(features));
+    assert_close(part["volume"].as_f64().unwrap(), 1800.0, "compound box cut volume");
+    assert_eq!(part["solids"], 2);
+    assert_eq!(part["shells"], 2);
+    assert_eq!(part["face_count"], 20);
+    let exported = request(&mut worker, "export", json!({"format": "STL", "pose_version": 0}));
+    assert!(exported.get("error").is_none(), "{exported}");
+    let _ = std::fs::remove_dir_all(cache);
+}

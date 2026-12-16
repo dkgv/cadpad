@@ -2515,7 +2515,11 @@ fn process_feature(
             existing_bounds.min[axis] < added_bounds.max[axis] - 1.0e-9
                 && added_bounds.min[axis] < existing_bounds.max[axis] - 1.0e-9
         });
-        if matches!(existing, Shape::Brep(_)) || operation == "fuse" || overlaps {
+        let existing_is_accumulated_compound = matches!(existing, Shape::Compound(_));
+        if matches!(existing, Shape::Brep(_))
+            || operation == "fuse"
+            || (overlaps && !existing_is_accumulated_compound)
+        {
             match crate::brep::brep_boolean(
                 existing,
                 &added,

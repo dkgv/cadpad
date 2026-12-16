@@ -1939,10 +1939,12 @@ impl ExtrudeShape {
                 let center_uv = if full {
                     *center
                 } else {
-                    let avg_sin = (start_angle + sweep).sin() - start_angle.sin();
-                    let avg_cos = -(start_angle + sweep).cos() + start_angle.cos();
-                    let avg_sin = avg_sin / sweep;
-                    let avg_cos = avg_cos / sweep;
+                    // Centroid of a circular arc: average of (cos, sin) over
+                    // [start_angle, start_angle + sweep].
+                    let avg_cos =
+                        ((start_angle + sweep).sin() - start_angle.sin()) / sweep;
+                    let avg_sin =
+                        (start_angle.cos() - (start_angle + sweep).cos()) / sweep;
                     [center[0] + radius * avg_cos, center[1] + radius * avg_sin]
                 };
                 let _ = d;
