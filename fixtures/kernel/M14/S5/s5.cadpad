@@ -1,0 +1,19 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "S5 shell small fillet box top opening",
+  "units": "mm",
+  "parts": [
+    {
+      "id": "part:box",
+      "name": "box",
+      "features": [
+        {"id": "feat:base", "kind": "box", "params": {"size": [100, 60, 40], "anchor": "corner"}},
+        {"id": "feat:round", "kind": "fillet", "params": {"radius": 1, "edges": "vertical"}},
+        {"id": "feat:shell", "kind": "shell", "params": {"thickness": 2, "faces": "top"}}
+      ]
+    }
+  ],
+  "occurrences": [{"id": "occ:box", "name": "box", "part": "part:box"}],
+  "outputs": [{"id": "out:box", "occurrences": ["occ:box"]}]
+}

@@ -1,0 +1,7 @@
+{
+  "error": {
+    "code": "EDGE_QUERY_MISSING",
+    "feature": "feat:round",
+    "param": "edges"
+  }
+}

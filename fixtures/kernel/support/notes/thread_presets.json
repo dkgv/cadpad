@@ -1,0 +1,7 @@
+{
+  "kind": "support-note",
+  "summary": "Thread presets, tolerance/fit classes, standards tables and relief are absent from the registry schema and worker.",
+  "open_question": "Require an approved reference table before any preset or fit class may be labeled compliant; keep explicit diameter/pitch/depth/starts/handedness.",
+  "disposition": "unsupported",
+  "status": "explicit_unsupported_gap"
+}

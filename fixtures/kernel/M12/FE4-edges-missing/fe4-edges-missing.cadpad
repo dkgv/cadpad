@@ -1,0 +1,18 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "FE4 selector matches no edges",
+  "units": "mm",
+  "parts": [
+    {
+      "id": "part:sphere",
+      "name": "sphere",
+      "features": [
+        {"id": "feat:base", "kind": "sphere", "params": {"diameter": 20, "at": [0, 0, 0]}},
+        {"id": "feat:round", "kind": "fillet", "params": {"radius": 2, "edges": "vertical"}}
+      ]
+    }
+  ],
+  "occurrences": [{"id": "occ:sphere", "name": "sphere", "part": "part:sphere"}],
+  "outputs": [{"id": "out:sphere", "occurrences": ["occ:sphere"]}]
+}

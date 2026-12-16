@@ -1,0 +1,8 @@
+{
+  "volume": "30000 - 125*pi",
+  "bounds": [[0, 0, 0], [100, 60, 5]],
+  "faces": {"plane": 6, "cylinder": 1},
+  "solids": 1,
+  "shells": 1,
+  "roles": {"feat:base/top": 1, "feat:hole/wall": 1}
+}

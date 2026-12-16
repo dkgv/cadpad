@@ -1,0 +1,9 @@
+{
+  "volume": {"helper": "b10_volume"},
+  "solids": 1,
+  "shells": 1,
+  "reference_discrepancy": {
+    "keys": ["volume"],
+    "reason": "OCCT Common volume 1191.838446897 differs from the analytic quadrature 1191.836766867 by 1.41e-6 relative; expectation stays analytic per D4 freeze rule (docs/kernel-decisions/freeze-notes.md, B10)."
+  }
+}

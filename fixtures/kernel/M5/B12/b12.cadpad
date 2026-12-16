@@ -1,0 +1,18 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "B12 tube with coplanar caps",
+  "units": "mm",
+  "parts": [
+    {
+      "id": "part:b12",
+      "name": "b12",
+      "features": [
+        {"id": "feat:outer", "kind": "cylinder", "params": {"diameter": 20, "height": 20, "at": [0, 0, 0], "axis": "z"}},
+        {"id": "feat:inner", "kind": "cylinder", "operation": "cut", "params": {"diameter": 12, "height": 20, "at": [0, 0, 0], "axis": "z"}}
+      ]
+    }
+  ],
+  "occurrences": [{"id": "occ:b12", "name": "b12", "part": "part:b12"}],
+  "outputs": [{"id": "out:b12", "occurrences": ["occ:b12"]}]
+}

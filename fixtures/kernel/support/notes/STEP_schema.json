@@ -1,0 +1,8 @@
+{
+  "kind": "support-note",
+  "question_id": "STEP_SCHEMA",
+  "summary": "X2 STEP export: STEPCAF writer writes one named free shape per occurrence with name mode, part surface colours, and a FILE_SCHEMA.",
+  "open_question": "Freeze the reference FILE_SCHEMA and keep it unless D2 chooses AP242. Record the schema string for deterministic exports.",
+  "disposition": "required",
+  "status": "open_reference_freeze_pending"
+}

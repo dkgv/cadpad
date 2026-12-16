@@ -1,0 +1,15 @@
+[
+  {
+    "id": "ann:bracket-width",
+    "label": "Bracket width",
+    "definition": {
+      "kind": "overall",
+      "instance_id": "bracket",
+      "axis": "x"
+    },
+    "format": {
+      "unit": "mm",
+      "precision": 1
+    }
+  }
+]

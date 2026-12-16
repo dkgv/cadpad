@@ -1,0 +1,18 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "O4 outward offset cylinder",
+  "units": "mm",
+  "parts": [
+    {
+      "id": "part:cyl",
+      "name": "cyl",
+      "features": [
+        {"id": "feat:base", "kind": "cylinder", "params": {"diameter": 20, "height": 20, "at": [0, 0, 0], "axis": "z"}},
+        {"id": "feat:offset", "kind": "offset", "params": {"distance": 2}}
+      ]
+    }
+  ],
+  "occurrences": [{"id": "occ:cyl", "name": "cyl", "part": "part:cyl"}],
+  "outputs": [{"id": "out:cyl", "occurrences": ["occ:cyl"]}]
+}

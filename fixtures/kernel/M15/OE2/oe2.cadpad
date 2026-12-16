@@ -1,0 +1,28 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "OE2 outward offset collides slot walls",
+  "units": "mm",
+  "parts": [
+    {
+      "id": "part:box",
+      "name": "box",
+      "features": [
+        {
+          "id": "feat:base",
+          "kind": "extrude",
+          "params": {
+            "profile": {
+              "kind": "polygon",
+              "points": [[0, 0], [40, 0], [40, 13], [20, 13], [20, 17], [40, 17], [40, 30], [0, 30]]
+            },
+            "height": 20
+          }
+        },
+        {"id": "feat:offset", "kind": "offset", "params": {"distance": 2.5}}
+      ]
+    }
+  ],
+  "occurrences": [{"id": "occ:box", "name": "box", "part": "part:box"}],
+  "outputs": [{"id": "out:box", "occurrences": ["occ:box"]}]
+}

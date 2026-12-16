@@ -1,0 +1,17 @@
+{
+  "schema_version": 2,
+  "units": "mm",
+  "entry_point": "plate.cadpad",
+  "dependencies": {
+    "cadpad-native": "1",
+    "occt": "7.8.1"
+  },
+  "source_files": [
+    "plate.cadpad"
+  ],
+  "assets": [],
+  "saved_revision": "",
+  "retained_sources": {},
+  "retained_assets": {},
+  "requirements": "0000000000000000000000000000000000000000000000000000000000000000"
+}

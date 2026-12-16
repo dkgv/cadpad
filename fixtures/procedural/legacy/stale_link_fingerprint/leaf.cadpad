@@ -1,0 +1,45 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "Stale link leaf",
+  "units": "mm",
+  "parameters": {},
+  "parts": [
+    {
+      "id": "part:block",
+      "name": "block",
+      "features": [
+        {
+          "id": "feat:block",
+          "kind": "box",
+          "params": {
+            "size": [
+              12,
+              12,
+              12
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:block",
+      "name": "block",
+      "part": "part:block"
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:block",
+      "occurrences": [
+        "occ:block"
+      ],
+      "formats": [
+        "step",
+        "stl"
+      ]
+    }
+  ]
+}

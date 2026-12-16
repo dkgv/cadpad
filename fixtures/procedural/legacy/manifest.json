@@ -1,0 +1,87 @@
+{
+  "manifest_version": 1,
+  "plan_item": "V5",
+  "frozen_at": "2026-12-15T00:00:00Z",
+  "purpose": "Frozen legacy project fixtures covering annotations, requirements, nested and mirrored instances, linked documents, managed STEP, approved generators, stale fingerprints, missing caches and corrupt caches. Project caches live in app data in the current format, so the fixtures freeze the source projects and the tests create missing/corrupt display and shape cache states from copies.",
+  "ownership": {
+    "fixtures": "Cadpad core V5 legacy fixtures",
+    "expectations": "Cadpad core tests/legacy_fixtures.rs"
+  },
+  "projects": [
+    {
+      "directory": "python_migration",
+      "kind": "legacy Python project with a schema-2 root manifest and retired motion-tests catalog",
+      "purpose": "Non-destructive migration assistant flow: scan, migrate twice, preserve source bytes and metadata"
+    },
+    {
+      "directory": "native_legacy_project",
+      "kind": "folder project with schema-1 manifest, version-0 entry and leaf documents, version-1 nested row",
+      "purpose": "Annotations, requirements catalog, nested and mirrored instances, pinned linked documents, managed STEP, approved generator and stale/corrupt cache recovery"
+    },
+    {
+      "directory": "stale_requirements_fingerprint",
+      "kind": "legacy folder project whose manifest records a stale requirements catalog digest",
+      "purpose": "Fail closed without rewriting bytes when a stored fingerprint no longer matches"
+    },
+    {
+      "directory": "stale_link_fingerprint",
+      "kind": "legacy folder project whose pinned linked document digest no longer matches",
+      "purpose": "Fail closed with relink guidance instead of silently rebinding a reference"
+    }
+  ],
+  "fixtures": [
+    {
+      "directory": "python_migration",
+      "files": {
+        "annotations.json": "805aa9fdb19ebab350a538f2f6ad31eee9a30596473b1c2e45f7e76bb53966d7",
+        "bracket.step": "11fe52beecff6e6ba60d54cfa7936cda49a32e00ee28c2fd6af77a4245d3a7b6",
+        "bracket.stl": "0970bf20f3f2f23972d179df971a4962e09ac25bf45648c6a2c5d4d24956f42b",
+        "dimensions.py": "54e2e3e3d9942900e2d5c933fc2db4087d41208971f91aaa829e0600dcc62af5",
+        "main.py": "07a0f05ddd73fd1cb9f20b6019ef4d7fecc3a0eaaae5ee3a643506f4830be786",
+        "mechanism.json": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
+        "motion-tests/c944cb2ef60e5156aae4006b72a42b7f8c93edb867ca4e24f83856bf1cba5f58.json": "c944cb2ef60e5156aae4006b72a42b7f8c93edb867ca4e24f83856bf1cba5f58",
+        "parameters.json": "56fa4da97c8578b6272992bb023ef04c8b1ad2e9e0146f65ad560c0d460d4dc2",
+        "parts/bracket.py": "04d698a163fdc5f73efc3feb59ae05a22b73be0d88fbe90e7523d573de63f77b",
+        "project.json": "56a84861a105523ec826c23e87bf830fd7ecaf1114a30aa9496d0ea88a0117b6"
+      }
+    },
+    {
+      "directory": "native_legacy_project",
+      "files": {
+        ".cadpad/annotations.json": "ee13155f8284d69327ab2ca2144951af58c9b9365858c8e6ff14a84d091696d9",
+        ".cadpad/generator-approvals.json": "9336a5ea9f91c5a696db043c73d9fb43a5c011a40ea7bd5533289fbef4fa80d2",
+        ".cadpad/generators/1c947d0735b7f80a1025e313a480b3bdee559a1f028f5a483d96921766df2065.js": "1c947d0735b7f80a1025e313a480b3bdee559a1f028f5a483d96921766df2065",
+        ".cadpad/mechanism.json": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
+        ".cadpad/parameters.json": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
+        ".cadpad/project.json": "04530e5fb58bbecb1263ce6f687ee89dbe11e418d4121e9f1246f9a0dd4d3c03",
+        ".cadpad/requirements.json": "b667f3e596d3500b55fdfcc9721c13931f72086608dab62f834075e980f7e77a",
+        "assets/clamp.step": "11fe52beecff6e6ba60d54cfa7936cda49a32e00ee28c2fd6af77a4245d3a7b6",
+        "legacy_assembly.cadpad": "25c0e55cffe581e64308c1df7da44bbfb5e2b9f14998273df7bcf147a326dff3",
+        "sub/leaf.cadpad": "25478577f4c68efb3e1a8d306de0dae781d0cfbf8998cb12bfa8faf52a6a5fbb",
+        "sub/row.cadpad": "a07287af9e7f850f278463e703cc05800711ff4845a7e81d44fdfa3757fc7f3c"
+      }
+    },
+    {
+      "directory": "stale_requirements_fingerprint",
+      "files": {
+        ".cadpad/annotations.json": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+        ".cadpad/mechanism.json": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
+        ".cadpad/parameters.json": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
+        ".cadpad/project.json": "c9e2b11690cf76f25785e08b8e4b14a4c484e155c09548e33bd0683f901b91d7",
+        ".cadpad/requirements.json": "962ffe47b32d23a22587ba5b8094d236844340aa9e3bc118b4a37d64aad6feb4",
+        "plate.cadpad": "494b6589cb750b3c152428e4a57d975606ff0267394d34fbb145745ac966082a"
+      }
+    },
+    {
+      "directory": "stale_link_fingerprint",
+      "files": {
+        ".cadpad/annotations.json": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+        ".cadpad/mechanism.json": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
+        ".cadpad/parameters.json": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
+        ".cadpad/project.json": "9476fe8c216a2d1d97cb5170b76b6cdff08a44c398108da32a007c87eb264601",
+        "leaf.cadpad": "b70485ff7a06da61fa1d421e85225f8a56a928d326288b4bef9a2c664b3a6d5b",
+        "stale_link.cadpad": "803edf7095406a28286481099612f04f4a8da0f8175e5c4ff73a6d090cd335ef"
+      }
+    }
+  ]
+}

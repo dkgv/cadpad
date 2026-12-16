@@ -1,0 +1,18 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "O3 outward offset sphere",
+  "units": "mm",
+  "parts": [
+    {
+      "id": "part:sphere",
+      "name": "sphere",
+      "features": [
+        {"id": "feat:base", "kind": "sphere", "params": {"diameter": 20, "at": [0, 0, 0]}},
+        {"id": "feat:offset", "kind": "offset", "params": {"distance": 2}}
+      ]
+    }
+  ],
+  "occurrences": [{"id": "occ:sphere", "name": "sphere", "part": "part:sphere"}],
+  "outputs": [{"id": "out:sphere", "occurrences": ["occ:sphere"]}]
+}

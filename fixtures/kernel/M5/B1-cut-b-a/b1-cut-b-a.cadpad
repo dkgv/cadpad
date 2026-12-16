@@ -1,0 +1,18 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "B1 B minus A overlapping boxes",
+  "units": "mm",
+  "parts": [
+    {
+      "id": "part:b1",
+      "name": "b1",
+      "features": [
+        {"id": "feat:b", "kind": "box", "params": {"size": [10, 10, 10], "at": [5, 5, 5], "anchor": "corner"}},
+        {"id": "feat:a", "kind": "box", "operation": "cut", "params": {"size": [10, 10, 10], "anchor": "corner"}}
+      ]
+    }
+  ],
+  "occurrences": [{"id": "occ:b1", "name": "b1", "part": "part:b1"}],
+  "outputs": [{"id": "out:b1", "occurrences": ["occ:b1"]}]
+}

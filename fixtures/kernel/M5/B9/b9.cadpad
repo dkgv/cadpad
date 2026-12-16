@@ -1,0 +1,18 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "B9 cube and sphere intersection",
+  "units": "mm",
+  "parts": [
+    {
+      "id": "part:b9",
+      "name": "b9",
+      "features": [
+        {"id": "feat:cube", "kind": "box", "params": {"size": [20, 20, 20], "at": [-10, -10, -10], "anchor": "corner"}},
+        {"id": "feat:sphere", "kind": "sphere", "operation": "intersect", "params": {"diameter": 24, "at": [0, 0, 0]}}
+      ]
+    }
+  ],
+  "occurrences": [{"id": "occ:b9", "name": "b9", "part": "part:b9"}],
+  "outputs": [{"id": "out:b9", "occurrences": ["occ:b9"]}]
+}

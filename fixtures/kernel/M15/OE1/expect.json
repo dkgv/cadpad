@@ -1,0 +1,7 @@
+{
+  "error": {
+    "code": "OFFSET_COLLAPSES",
+    "feature": "feat:offset",
+    "param": "distance"
+  }
+}

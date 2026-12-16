@@ -5,7 +5,7 @@ use std::{
     path::Path,
 };
 fn layout(root: &Path) {
-    std::fs::create_dir_all(root.join("worker/native/occt")).unwrap();
+    std::fs::create_dir_all(root.join("worker/native")).unwrap();
     std::fs::create_dir_all(root.join("mcp")).unwrap();
     for entry in [
         "worker/native/cadpad-native-worker",
@@ -65,9 +65,12 @@ fn incomplete_nonexecutable_or_external_runtime_entries_fail_before_execution() 
     assert!(PackagedRuntime::open(root.path()).is_err());
     std::fs::remove_file(root.path().join("mcp/cadpad-mcp")).unwrap();
     layout(root.path());
-    std::fs::remove_dir(root.path().join("worker/native/occt")).unwrap();
-    assert!(PackagedRuntime::open(root.path()).is_err());
     let external = tempfile::tempdir().unwrap();
-    symlink(external.path(), root.path().join("worker/native/occt")).unwrap();
+    let external_worker = external.path().join("cadpad-native-worker");
+    std::fs::write(&external_worker, b"fixture executable").unwrap();
+    std::fs::set_permissions(&external_worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::remove_file(root.path().join("worker/native/cadpad-native-worker")).unwrap();
+    symlink(&external_worker, root.path().join("worker/native/cadpad-native-worker")).unwrap();
     assert!(PackagedRuntime::open(root.path()).is_err());
+
 }

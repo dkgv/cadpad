@@ -1,0 +1,7 @@
+{
+  "error": {
+    "code": "SHELL_THICKNESS_COLLAPSES",
+    "feature": "feat:shell",
+    "param": "thickness"
+  }
+}

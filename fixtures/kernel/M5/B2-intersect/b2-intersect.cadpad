@@ -1,0 +1,18 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "B2 disjoint intersection boxes",
+  "units": "mm",
+  "parts": [
+    {
+      "id": "part:b2",
+      "name": "b2",
+      "features": [
+        {"id": "feat:a", "kind": "box", "params": {"size": [10, 10, 10], "anchor": "corner"}},
+        {"id": "feat:b", "kind": "box", "operation": "intersect", "params": {"size": [10, 10, 10], "at": [20, 0, 0], "anchor": "corner"}}
+      ]
+    }
+  ],
+  "occurrences": [{"id": "occ:b2", "name": "b2", "part": "part:b2"}],
+  "outputs": [{"id": "out:b2", "occurrences": ["occ:b2"]}]
+}

@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "units": "mm",
+  "entry_point": "legacy_assembly.cadpad",
+  "dependencies": {
+    "cadpad-native": "1",
+    "occt": "7.8.1"
+  },
+  "source_files": [
+    ".cadpad/generators/1c947d0735b7f80a1025e313a480b3bdee559a1f028f5a483d96921766df2065.js",
+    "legacy_assembly.cadpad",
+    "sub/leaf.cadpad",
+    "sub/row.cadpad"
+  ],
+  "assets": [
+    "clamp.step"
+  ],
+  "saved_revision": "",
+  "retained_sources": {},
+  "retained_assets": {},
+  "requirements": "b667f3e596d3500b55fdfcc9721c13931f72086608dab62f834075e980f7e77a"
+}

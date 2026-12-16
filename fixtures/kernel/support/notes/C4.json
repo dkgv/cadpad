@@ -1,0 +1,8 @@
+{
+  "kind": "support-note",
+  "question_id": "C4",
+  "summary": "M13 C4: Cube 20, chamfer all edges d=2.",
+  "open_question": "Compare the candidate result with the reference at relative 1e-6 and freeze reference face counts (including corner faces where three or more chamfers meet).",
+  "disposition": "required",
+  "status": "open_reference_freeze_pending"
+}

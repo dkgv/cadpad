@@ -1,0 +1,49 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "cylinder options",
+  "units": "mm",
+  "parameters": {},
+  "parts": [
+    {
+      "id": "part:a",
+      "name": "a",
+      "features": [
+        {
+          "id": "feat:cylinder",
+          "kind": "cylinder",
+          "params": {
+            "diameter": 10,
+            "height": 20,
+            "at": [
+              0,
+              0,
+              0
+            ],
+            "axis": "z"
+          },
+          "operation": "add"
+        }
+      ],
+      "references": []
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:a",
+      "name": "a",
+      "part": "part:a"
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:a",
+      "occurrences": [
+        "occ:a"
+      ],
+      "formats": [
+        "stl"
+      ]
+    }
+  ]
+}

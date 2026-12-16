@@ -1,0 +1,18 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "B14 cylinder tangent to box face",
+  "units": "mm",
+  "parts": [
+    {
+      "id": "part:b14",
+      "name": "b14",
+      "features": [
+        {"id": "feat:box", "kind": "box", "params": {"size": [10, 10, 10], "anchor": "corner"}},
+        {"id": "feat:cyl", "kind": "cylinder", "operation": "add", "params": {"diameter": 10, "height": 10, "at": [15, 5, 0], "axis": "z"}}
+      ]
+    }
+  ],
+  "occurrences": [{"id": "occ:b14", "name": "b14", "part": "part:b14"}],
+  "outputs": [{"id": "out:b14", "occurrences": ["occ:b14"]}]
+}

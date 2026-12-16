@@ -1,0 +1,8 @@
+{
+  "kind": "support-note",
+  "question_id": "S4",
+  "summary": "M14 S4: Box 100x60x40, vertical fillet r=5, then shell faces=top t=2.",
+  "open_question": "Freeze reference result: expected volume 33080 + 658*pi, plane 11, cylinder 8. Depends on S3 keyword edge selection before S4 can be authored as a document.",
+  "disposition": "required",
+  "status": "open_reference_freeze_pending"
+}

@@ -1,0 +1,18 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "B4 coincident intersection boxes",
+  "units": "mm",
+  "parts": [
+    {
+      "id": "part:b4",
+      "name": "b4",
+      "features": [
+        {"id": "feat:a", "kind": "box", "params": {"size": [10, 10, 10], "anchor": "corner"}},
+        {"id": "feat:b", "kind": "box", "operation": "intersect", "params": {"size": [10, 10, 10], "anchor": "corner"}}
+      ]
+    }
+  ],
+  "occurrences": [{"id": "occ:b4", "name": "b4", "part": "part:b4"}],
+  "outputs": [{"id": "out:b4", "occurrences": ["occ:b4"]}]
+}

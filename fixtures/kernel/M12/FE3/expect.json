@@ -1,0 +1,7 @@
+{
+  "error": {
+    "code": "FILLET_EDGE_SMOOTH",
+    "feature": "feat:seam",
+    "param": "edges"
+  }
+}

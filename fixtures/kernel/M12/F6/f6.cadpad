@@ -1,0 +1,19 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "F6 plate hole rim fillet",
+  "units": "mm",
+  "parts": [
+    {
+      "id": "part:plate",
+      "name": "plate",
+      "features": [
+        {"id": "feat:base", "kind": "box", "params": {"size": [100, 60, 5], "anchor": "corner"}},
+        {"id": "feat:hole", "kind": "hole", "params": {"diameter": 10, "at": [20, 20], "through": true}},
+        {"id": "feat:round", "kind": "fillet", "params": {"radius": 1, "edges": [{"between": ["feat:base/top", "feat:hole/wall"], "count": 1}]}}
+      ]
+    }
+  ],
+  "occurrences": [{"id": "occ:plate", "name": "plate", "part": "part:plate"}],
+  "outputs": [{"id": "out:plate", "occurrences": ["occ:plate"]}]
+}

@@ -1,0 +1,64 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "split box",
+  "units": "mm",
+  "parameters": {},
+  "parts": [
+    {
+      "id": "part:a",
+      "name": "a",
+      "features": [
+        {
+          "id": "feat:base",
+          "kind": "box",
+          "params": {
+            "size": [
+              10,
+              10,
+              10
+            ]
+          },
+          "operation": "add"
+        },
+        {
+          "id": "feat:split",
+          "kind": "box",
+          "params": {
+            "size": [
+              20,
+              4,
+              4
+            ],
+            "at": [
+              -5,
+              3,
+              3
+            ],
+            "anchor": "corner"
+          },
+          "operation": "split"
+        }
+      ],
+      "references": []
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:a",
+      "name": "a",
+      "part": "part:a"
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:a",
+      "occurrences": [
+        "occ:a"
+      ],
+      "formats": [
+        "stl"
+      ]
+    }
+  ]
+}

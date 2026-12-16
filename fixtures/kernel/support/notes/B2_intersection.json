@@ -1,0 +1,10 @@
+{
+  "kind": "support-note",
+  "question_id": "B2",
+  "summary": "B2: B = A shifted by (20,0,0); union is two solids with volume 2000; A-B = A.",
+  "open_question": "Frozen 2026-12-15 (M5.1): disjoint intersection A ∩ B fails the build with BUILD_FAILED because OCCT Common returns an empty shape and validate_solid rejects it (`Part b2 has no solid bodies`); no empty solid is published.",
+  "frozen_reference": "build failure: BUILD_FAILED, feature=null, param=null",
+  "fixture": "fixtures/kernel/M5/B2-intersect",
+  "disposition": "required",
+  "status": "frozen_reference_outcome"
+}

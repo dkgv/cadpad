@@ -1,0 +1,7 @@
+{
+  "error": {
+    "code": "FILLET_OVERLAP",
+    "feature": "feat:round",
+    "param": "radius"
+  }
+}

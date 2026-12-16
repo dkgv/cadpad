@@ -1,0 +1,22 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "F8 unequal corner edge fillets",
+  "units": "mm",
+  "parts": [
+    {
+      "id": "part:box",
+      "name": "box",
+      "features": [
+        {"id": "feat:base", "kind": "box", "params": {"size": [20, 20, 20], "anchor": "corner"}},
+        {"id": "feat:round", "kind": "fillet", "params": {"radius": 1, "edges": [
+          {"between": ["feat:base/x_max", "feat:base/y_max"], "radius": 1, "count": 1},
+          {"between": ["feat:base/x_max", "feat:base/top"], "radius": 2, "count": 1},
+          {"between": ["feat:base/y_max", "feat:base/top"], "radius": 3, "count": 1}
+        ]}}
+      ]
+    }
+  ],
+  "occurrences": [{"id": "occ:box", "name": "box", "part": "part:box"}],
+  "outputs": [{"id": "out:box", "occurrences": ["occ:box"]}]
+}

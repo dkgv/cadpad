@@ -1,0 +1,18 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "B11 Steinmetz solid",
+  "units": "mm",
+  "parts": [
+    {
+      "id": "part:b11",
+      "name": "b11",
+      "features": [
+        {"id": "feat:x", "kind": "cylinder", "params": {"diameter": 10, "height": 40, "at": [-20, 0, 0], "axis": "x"}},
+        {"id": "feat:z", "kind": "cylinder", "operation": "intersect", "params": {"diameter": 10, "height": 40, "at": [0, 0, -20], "axis": "z"}}
+      ]
+    }
+  ],
+  "occurrences": [{"id": "occ:b11", "name": "b11", "part": "part:b11"}],
+  "outputs": [{"id": "out:b11", "occurrences": ["occ:b11"]}]
+}

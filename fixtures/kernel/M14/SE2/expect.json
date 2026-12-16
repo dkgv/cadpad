@@ -1,0 +1,7 @@
+{
+  "error": {
+    "code": "SHELL_FAILED",
+    "feature": "feat:shell",
+    "param": "thickness"
+  }
+}

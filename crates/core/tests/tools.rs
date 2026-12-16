@@ -15,6 +15,44 @@ fn versioned_schema_matches_rust_contract() {
     }
 }
 #[test]
+fn s5_tool_schema_documents_edge_query_grammar_and_face_roles() {
+    let locked: Value = serde_json::from_str(include_str!("fixtures/tool-schema-v1.json")).unwrap();
+    let description = |name: &str| -> String {
+        locked["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .and_then(|tool| tool["description"].as_str())
+            .unwrap_or_else(|| panic!("missing tool {name}"))
+            .to_owned()
+    };
+    for name in ["edit_native", "native_schema"] {
+        let text = description(name);
+        for needle in [
+            "between",
+            "of",
+            "count",
+            "feat:<id>/<role>",
+            "EDGE_QUERY_MISSING",
+            "EDGE_QUERY_AMBIGUOUS",
+            "feat:base/top",
+            "feat:hole/wall",
+            "feat:extrude/inner",
+        ] {
+            assert!(
+                text.contains(needle),
+                "{name} description missing `{needle}`"
+            );
+        }
+    }
+    assert!(
+        description("native_graph").contains("face_roles"),
+        "native_graph description must mention face_roles"
+    );
+}
+
+#[test]
 #[ignore = "writes the locked tool schema"]
 fn regenerate_schema_snapshot() {
     let locked = json!({"protocol_version":1,"tools":definitions()});
@@ -494,10 +532,10 @@ async fn k03_stale_digest_on_a_staged_draft_rejects_obsolete_edit() {
 
 #[tokio::test]
 async fn k01_k02_k03_k04_native_targeted_reads_and_bounded_inspection() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let config = WorkerConfig::native()
         .unwrap_or_else(|| WorkerConfig::bundled("cadpad-native-worker".into()))
@@ -551,6 +589,22 @@ async fn k01_k02_k03_k04_native_targeted_reads_and_bounded_inspection() {
         .unwrap();
     let full_total = graph["total"].as_u64().unwrap();
     assert!(full_total > 0);
+    let plate_roles = graph["face_roles"]["part:plate"]
+        .as_object()
+        .unwrap_or_else(|| panic!("native_graph missing plate face_roles: {graph}"));
+    for role in ["feat:base/top", "feat:hole/wall"] {
+        let faces = plate_roles
+            .get(role)
+            .and_then(Value::as_array)
+            .unwrap_or_else(|| panic!("native_graph missing plate role `{role}`: {graph}"));
+        assert!(!faces.is_empty(), "plate role `{role}` has no faces");
+        assert!(
+            faces
+                .iter()
+                .all(|face| face.as_str().is_some_and(|id| id.starts_with("face:"))),
+            "plate role `{role}` must list only face ids: {faces:?}"
+        );
+    }
     let targeted = core
         .dispatch(
             &context,
@@ -927,13 +981,13 @@ fn k07_followup_edits_touch_only_allowed_fixture_owners() {
 
 #[tokio::test]
 async fn author_generator_requires_approval_and_builds_after_allow() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let config = WorkerConfig::native()
-        .expect("native OCCT worker")
+        .expect("native worker")
         .uncontained_for_trusted_tests();
     let core = Core::open(temp.path().join("app"), config).await.unwrap();
     let document =
@@ -1192,13 +1246,13 @@ async fn native_import_tools_validate_assets_and_never_use_python() {
 
 #[tokio::test]
 async fn native_step_import_stages_asset_creates_part_and_builds() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let config = WorkerConfig::native()
-        .expect("native OCCT worker")
+        .expect("native worker")
         .uncontained_for_trusted_tests();
     let core = Core::open(temp.path().join("app"), config).await.unwrap();
     let plate =

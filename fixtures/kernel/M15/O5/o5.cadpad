@@ -1,0 +1,18 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "O5 outward offset L-profile extrude",
+  "units": "mm",
+  "parts": [
+    {
+      "id": "part:l",
+      "name": "l",
+      "features": [
+        {"id": "feat:extrude", "kind": "extrude", "params": {"profile": {"kind": "polygon", "points": [[0, 0], [40, 0], [40, 5], [5, 5], [5, 40], [0, 40]]}, "height": 30}},
+        {"id": "feat:offset", "kind": "offset", "params": {"distance": 1}}
+      ]
+    }
+  ],
+  "occurrences": [{"id": "occ:l", "name": "l", "part": "part:l"}],
+  "outputs": [{"id": "out:l", "occurrences": ["occ:l"]}]
+}

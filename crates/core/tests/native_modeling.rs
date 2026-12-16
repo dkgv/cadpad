@@ -38,10 +38,10 @@ fn f64s(bytes: &[u8]) -> Vec<f64> {
 
 #[tokio::test]
 async fn native_plate_create_edit_save_reopen_export() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = cadpad_core::native::Document::from_value(native_document::plate()).unwrap();
     document.compile().unwrap();
@@ -312,10 +312,10 @@ async fn native_plate_create_edit_save_reopen_export() {
 
 #[tokio::test]
 async fn a_failed_native_edit_preserves_the_committed_revision() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = cadpad_core::native::Document::from_value(native_document::plate()).unwrap();
     let path = temp.path().join("guard.cadpad");
@@ -357,10 +357,10 @@ fn _unused(_: Value) {}
 
 #[tokio::test]
 async fn native_entries_are_indexed_analyzed_and_opened_as_model_views() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = cadpad_core::native::Document::from_value(native_document::plate()).unwrap();
     let path = temp.path().join("plate.cadpad");
@@ -435,10 +435,10 @@ async fn native_entries_are_indexed_analyzed_and_opened_as_model_views() {
 
 #[tokio::test]
 async fn native_faces_and_edges_inspect_exactly() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = cadpad_core::native::Document::from_value(native_document::plate()).unwrap();
     let path = temp.path().join("inspect.cadpad");
@@ -513,10 +513,10 @@ async fn native_faces_and_edges_inspect_exactly() {
 
 #[tokio::test]
 async fn native_inspect_distance_is_exact_between_parts() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = json!({
         "schema":"cadpad.native/1","version":1,"name":"Distance","units":"mm",
@@ -644,10 +644,10 @@ async fn native_inspect_distance_is_exact_between_parts() {
 
 #[tokio::test]
 async fn native_operations_assemblies_and_finishes_build_exactly() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = json!({
         "schema": "cadpad.native/1", "version": 1, "name": "Bracket assembly", "units": "mm",
@@ -740,10 +740,10 @@ async fn native_operations_assemblies_and_finishes_build_exactly() {
 
 #[tokio::test]
 async fn typed_native_edits_and_schema_are_served_to_agents() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = cadpad_core::native::Document::from_value(native_document::plate()).unwrap();
     let path = temp.path().join("agent.cadpad");
@@ -922,10 +922,10 @@ async fn typed_native_edits_and_schema_are_served_to_agents() {
 
 #[tokio::test]
 async fn native_scratchpad_and_explorer_creation_write_reopenable_models() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let core = core(temp.path()).await;
     let workspace = core
@@ -1031,10 +1031,10 @@ async fn settle(core: &Core, workspace: &str, job: &str) -> cadpad_core::Job {
 
 #[tokio::test]
 async fn native_project_files_open_as_project_views_and_save_back() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let core = core(temp.path()).await;
     // A migration target: native files only in subfolders, no native file
@@ -1228,10 +1228,10 @@ async fn native_project_files_open_as_project_views_and_save_back() {
 
 #[tokio::test]
 async fn native_shell_and_chamfer_finishes_validate_and_report_failures() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = json!({
         "schema": "cadpad.native/1", "version": 1, "name": "Shell box", "units": "mm",
@@ -1309,10 +1309,10 @@ async fn native_shell_and_chamfer_finishes_validate_and_report_failures() {
 
 #[tokio::test]
 async fn native_project_thumbnails_render_without_python() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let mut value = native_document::plate();
     value["parts"].as_array_mut().unwrap().push(json!({
@@ -1367,10 +1367,10 @@ async fn native_project_thumbnails_render_without_python() {
 
 #[tokio::test]
 async fn native_primitives_cover_box_cylinder_sphere_and_cone() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = json!({
         "schema": "cadpad.native/1", "version": 1, "name": "Primitives", "units": "mm",
@@ -1450,10 +1450,10 @@ async fn native_primitives_cover_box_cylinder_sphere_and_cone() {
 
 #[tokio::test]
 async fn native_worker_runs_inside_the_guardian_containment() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let config = WorkerConfig::native().unwrap();
     let core = Core::open(temp.path().join("app"), config).await.unwrap();
@@ -1484,10 +1484,10 @@ async fn native_worker_runs_inside_the_guardian_containment() {
 
 #[tokio::test]
 async fn native_rebuild_is_deterministic_and_recovers_after_worker_eviction() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = cadpad_core::native::Document::from_value(native_document::plate()).unwrap();
     let path = temp.path().join("stable.cadpad");
@@ -1547,10 +1547,10 @@ async fn native_rebuild_is_deterministic_and_recovers_after_worker_eviction() {
 
 #[tokio::test]
 async fn native_incremental_and_clean_builds_agree_after_randomized_edits() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let mut value = native_document::plate();
     value["parts"].as_array_mut().unwrap().push(json!({
@@ -1748,10 +1748,10 @@ async fn native_incremental_and_clean_builds_agree_after_randomized_edits() {
 
 #[tokio::test]
 async fn native_named_frames_rotate_and_translate_occurrences_exactly() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = json!({
         "schema": "cadpad.native/1", "version": 1, "name": "Framed", "units": "mm",
@@ -1818,10 +1818,10 @@ async fn native_named_frames_rotate_and_translate_occurrences_exactly() {
 
 #[tokio::test]
 async fn native_nested_occurrences_compose_parent_pose() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = json!({
         "schema": "cadpad.native/1", "version": 1, "name": "Nested", "units": "mm",
@@ -1885,10 +1885,10 @@ async fn native_nested_occurrences_compose_parent_pose() {
 
 #[tokio::test]
 async fn native_pose_only_edits_reuse_solid_fingerprints() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = cadpad_core::native::Document::from_value(native_document::plate()).unwrap();
     let path = temp.path().join("pose.cadpad");
@@ -1947,10 +1947,10 @@ async fn native_pose_only_edits_reuse_solid_fingerprints() {
 
 #[tokio::test]
 async fn native_step_import_reads_a_managed_asset_as_exact_solid() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let core = core(temp.path()).await;
     let plate = cadpad_core::native::Document::from_value(native_document::plate()).unwrap();
@@ -2088,10 +2088,10 @@ async fn native_step_import_reads_a_managed_asset_as_exact_solid() {
 
 #[tokio::test]
 async fn native_step_import_preserves_named_assembly_hierarchy() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = json!({
         "schema":"cadpad.native/1","version":1,"name":"Two body","units":"mm",
@@ -2244,10 +2244,10 @@ async fn native_step_import_preserves_named_assembly_hierarchy() {
 
 #[tokio::test]
 async fn native_profiles_extrude_and_revolve_closed_shapes() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = json!({
         "schema":"cadpad.native/1","version":1,"name":"Profiles","units":"mm",
@@ -2336,10 +2336,10 @@ async fn native_profiles_extrude_and_revolve_closed_shapes() {
 
 #[tokio::test]
 async fn native_sweep_follows_a_polyline_path() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = json!({
         "schema":"cadpad.native/1","version":1,"name":"Sweep","units":"mm",
@@ -2406,10 +2406,10 @@ async fn native_sweep_follows_a_polyline_path() {
 
 #[tokio::test]
 async fn native_nested_profile_loops_and_arcs_extrude_exactly() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = json!({
         "schema":"cadpad.native/1","version":1,"name":"Loops","units":"mm",
@@ -2491,10 +2491,10 @@ async fn native_nested_profile_loops_and_arcs_extrude_exactly() {
 
 #[tokio::test]
 async fn native_loft_and_symmetric_extrusion_build_exact_solids() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = json!({
         "schema":"cadpad.native/1","version":1,"name":"Loft","units":"mm",
@@ -2570,10 +2570,10 @@ async fn native_loft_and_symmetric_extrusion_build_exact_solids() {
 
 #[tokio::test]
 async fn native_through_extrude_cut_clears_the_solid() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = json!({
         "schema":"cadpad.native/1","version":1,"name":"ThroughCut","units":"mm",
@@ -2613,10 +2613,10 @@ async fn native_through_extrude_cut_clears_the_solid() {
 
 #[tokio::test]
 async fn native_until_extrude_stops_at_existing_plane() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     // Cut from the top face down until the bottom plane (exact depth, no margin).
     let document = json!({
@@ -2658,10 +2658,10 @@ async fn native_until_extrude_stops_at_existing_plane() {
 
 #[tokio::test]
 async fn native_display_repair_restores_buffers_without_advancing_history() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = cadpad_core::native::Document::from_value(native_document::plate()).unwrap();
     let path = temp.path().join("repair.cadpad");
@@ -2717,10 +2717,10 @@ async fn native_display_repair_restores_buffers_without_advancing_history() {
 
 #[tokio::test]
 async fn native_entries_and_legacy_python_files_share_a_mixed_project_catalog() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let directory = temp.path().join("mixed");
     std::fs::create_dir_all(&directory).unwrap();
@@ -2779,10 +2779,10 @@ async fn native_entries_and_legacy_python_files_share_a_mixed_project_catalog() 
 
 #[tokio::test]
 async fn native_split_produces_two_valid_solids_and_empty_results_fail() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = json!({
         "schema":"cadpad.native/1","version":1,"name":"Split","units":"mm",
@@ -2851,10 +2851,10 @@ async fn native_split_produces_two_valid_solids_and_empty_results_fail() {
 
 #[tokio::test]
 async fn native_boolean_edge_cases_are_explicit() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = json!({
         "schema":"cadpad.native/1","version":1,"name":"Booleans","units":"mm",
@@ -2925,10 +2925,10 @@ async fn native_boolean_edge_cases_are_explicit() {
 
 #[tokio::test]
 async fn native_hole_families_pockets_and_offsets_build() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = json!({
         "schema":"cadpad.native/1","version":1,"name":"Features","units":"mm",
@@ -3011,10 +3011,10 @@ async fn native_hole_families_pockets_and_offsets_build() {
 
 #[tokio::test]
 async fn native_occurrence_patterns_and_mirrors_keep_stable_keys() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = json!({
         "schema":"cadpad.native/1","version":1,"name":"Patterns","units":"mm",
@@ -3074,10 +3074,10 @@ async fn native_occurrence_patterns_and_mirrors_keep_stable_keys() {
 
 #[tokio::test]
 async fn native_revisions_undo_and_redo_inside_a_project() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = cadpad_core::native::Document::from_value(native_document::plate()).unwrap();
     let path = temp.path().join("history.cadpad");
@@ -3170,10 +3170,10 @@ async fn native_revisions_undo_and_redo_inside_a_project() {
 
 #[tokio::test]
 async fn native_project_detects_and_reloads_external_document_edits() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = cadpad_core::native::Document::from_value(native_document::plate()).unwrap();
     let path = temp.path().join("external.cadpad");
@@ -3229,10 +3229,10 @@ async fn native_project_detects_and_reloads_external_document_edits() {
 
 #[tokio::test]
 async fn native_build_cancellation_leaves_the_committed_revision_untouched() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let core = core(temp.path()).await;
     let workspace = core.create_native_workspace("test", "Slow").await.unwrap();
@@ -3337,10 +3337,9 @@ async fn native_only_core_creates_cadpad_workspaces() {
 
 #[tokio::test]
 async fn native_modeling_runs_on_the_bare_native_worker() {
-    let Some(config) = WorkerConfig::native() else {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    };
+    let config = WorkerConfig::native().unwrap_or_else(|| {
+        panic!("missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first")
+    });
     assert!(config.is_native_worker());
     assert!(config.args.is_empty());
     let temp = tempfile::tempdir().unwrap();
@@ -3377,10 +3376,10 @@ async fn native_modeling_runs_on_the_bare_native_worker() {
 
 #[tokio::test]
 async fn native_plan_executor_supports_exact_feature_measures_and_clearance() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = json!({
         "schema":"cadpad.native/1","version":1,"name":"Plan","units":"mm",
@@ -3551,10 +3550,10 @@ async fn native_plan_executor_supports_exact_feature_measures_and_clearance() {
 
 #[tokio::test]
 async fn native_requirements_bind_features_and_run_through_the_executor() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = json!({
         "schema":"cadpad.native/1","version":1,"name":"Requirements","units":"mm",
@@ -3731,10 +3730,10 @@ async fn native_requirements_bind_features_and_run_through_the_executor() {
 
 #[tokio::test]
 async fn native_evaluate_plan_chunk_measures_rest_state_distance_and_interference() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = json!({
         "schema":"cadpad.native/1","version":1,"name":"Plan","units":"mm",
@@ -3818,10 +3817,10 @@ async fn native_evaluate_plan_chunk_measures_rest_state_distance_and_interferenc
 
 #[tokio::test]
 async fn native_reference_mesh_fit_and_mechanism_pose_validation() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = json!({
         "schema":"cadpad.native/1","version":1,"name":"FitAndMech","units":"mm",
@@ -3909,10 +3908,10 @@ async fn native_reference_mesh_fit_and_mechanism_pose_validation() {
 
 #[tokio::test]
 async fn native_multi_workspace_stress_and_cancellation_races() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let core = core(temp.path()).await;
     let mut handles = Vec::new();
@@ -3983,13 +3982,13 @@ async fn native_multi_workspace_stress_and_cancellation_races() {
 
 #[tokio::test]
 async fn native_only_offline_journey_on_the_bare_worker() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let config = WorkerConfig::native()
-        .expect("native OCCT worker must exist")
+        .expect("native worker must exist")
         .uncontained_for_trusted_tests();
     let core = Core::open(temp.path().join("app"), config).await.unwrap();
     let doc = cadpad_core::native::Document::from_value(json!({
@@ -4096,10 +4095,10 @@ fn native_linked_parts_are_revision_scoped() {
 #[tokio::test]
 async fn native_linked_parts_build_from_separate_files() {
     use cadpad_core::native::project::*;
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     for (name, width) in [("left", 10), ("right", 15)] {
         let mut source = starter(name);
@@ -4163,10 +4162,10 @@ async fn native_linked_parts_build_from_separate_files() {
 
 #[tokio::test]
 async fn native_tagged_paths_and_sweep_frames_build_exactly() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = json!({
         "schema":"cadpad.native/1","version":1,"name":"TaggedPaths","units":"mm",
@@ -4320,10 +4319,10 @@ async fn native_tagged_paths_and_sweep_frames_build_exactly() {
 
 #[tokio::test]
 async fn native_rotor_seven_blades_pattern_union_and_bore() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let rotor = json!({
         "schema":"cadpad.native/1","version":1,"name":"Rotor","units":"mm",
@@ -4463,10 +4462,10 @@ async fn native_rotor_seven_blades_pattern_union_and_bore() {
 
 #[tokio::test]
 async fn native_transforms_and_reusable_definitions_build_exactly() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = json!({
         "schema":"cadpad.native/1","version":1,"name":"Transforms","units":"mm",
@@ -4537,10 +4536,10 @@ async fn native_transforms_and_reusable_definitions_build_exactly() {
 
 #[tokio::test]
 async fn native_tagged_path_degenerate_validation_and_helix_lead() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let doc_with_path = |path: Value| {
         json!({
             "schema":"cadpad.native/1","version":1,"name":"Path validation","units":"mm",
@@ -4648,10 +4647,10 @@ async fn native_tagged_path_degenerate_validation_and_helix_lead() {
 
 #[tokio::test]
 async fn native_sweep_self_intersection_and_endpoint_trimming() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let doc_with_params = |params: Value| {
         json!({
             "schema":"cadpad.native/1","version":1,"name":"Sweep validation","units":"mm",
@@ -4731,10 +4730,10 @@ async fn native_sweep_self_intersection_and_endpoint_trimming() {
 
 #[tokio::test]
 async fn native_modeled_thread_pipeline_and_step_reopen() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = json!({
         "schema":"cadpad.native/1","version":1,"name":"Modeled thread","units":"mm",
@@ -4877,10 +4876,10 @@ async fn native_modeled_thread_pipeline_and_step_reopen() {
 
 #[tokio::test]
 async fn native_internal_multistart_and_custom_threads_with_annotations() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let threads = json!({
         "schema":"cadpad.native/1","version":1,"name":"Thread cases","units":"mm",
@@ -5020,10 +5019,10 @@ async fn native_internal_multistart_and_custom_threads_with_annotations() {
 
 #[tokio::test]
 async fn native_bezier_bspline_profiles_local_planes_and_nested_loops() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = json!({
         "schema":"cadpad.native/1","version":1,"name":"Sketch curves","units":"mm",
@@ -5116,10 +5115,10 @@ async fn native_bezier_bspline_profiles_local_planes_and_nested_loops() {
 
 #[tokio::test]
 async fn native_lofts_correspondence_alignment_guide_taper_and_patterns() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = json!({
         "schema":"cadpad.native/1","version":1,"name":"Loft and patterns","units":"mm",
@@ -5244,10 +5243,10 @@ async fn native_lofts_correspondence_alignment_guide_taper_and_patterns() {
 
 #[tokio::test]
 async fn native_feature_failures_report_measured_evidence_and_export_checks() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = json!({
         "schema":"cadpad.native/1","version":1,"name":"Rounded block","units":"mm",
@@ -5427,10 +5426,10 @@ async fn native_feature_failures_report_measured_evidence_and_export_checks() {
 
 #[tokio::test]
 async fn native_pose_only_rotation_and_mirror_reuse_display_meshes() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = cadpad_core::native::Document::from_value(native_document::plate()).unwrap();
     let path = temp.path().join("pose-reuse.cadpad");
@@ -5610,10 +5609,10 @@ async fn native_pose_only_rotation_and_mirror_reuse_display_meshes() {
 
 #[tokio::test]
 async fn native_shape_cache_is_shared_across_project_reopen() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = cadpad_core::native::Document::from_value(native_document::plate()).unwrap();
     let path = temp.path().join("shape-cache.cadpad");
@@ -5666,10 +5665,10 @@ async fn native_shape_cache_is_shared_across_project_reopen() {
 
 #[tokio::test]
 async fn native_step_import_asset_digest_rejects_changed_bytes_and_rebuilds_shape_cache() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let core = core(temp.path()).await;
 
@@ -5816,10 +5815,10 @@ async fn native_step_import_asset_digest_rejects_changed_bytes_and_rebuilds_shap
 
 #[tokio::test]
 async fn native_microscopic_planar_face_and_curved_boundary_build_and_publish_perimeters() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     // Base 10x10x2 mm box with a microscopic 0.01x0.01 mm pad (0.0001 mm^2)
     // and a 4 mm cylinder so both microscopic planar faces and curved
@@ -5888,10 +5887,10 @@ async fn native_microscopic_planar_face_and_curved_boundary_build_and_publish_pe
 
 #[tokio::test]
 async fn native_mesh_validation_failure_preserves_exact_solid_and_step_export() {
-    if !cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()) {
-        eprintln!("skipping: no OCCT worker on this machine");
-        return;
-    }
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
     let temp = tempfile::tempdir().unwrap();
     let document = json!({
         "schema": "cadpad.native/1",
@@ -5971,4 +5970,593 @@ async fn native_mesh_validation_failure_preserves_exact_solid_and_step_export() 
         .await
         .unwrap();
     assert!(exported["handle"].as_str().is_some_and(|h| h.ends_with(".step")));
+}
+
+#[tokio::test]
+async fn native_edge_queries_resolve_persistent_roles() {
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let plate = json!({
+        "schema":"cadpad.native/1","version":1,"name":"Edge query plate","units":"mm",
+        "parameters":{"width":{"value":100,"unit":"mm"},"depth":{"value":60,"unit":"mm"},
+                      "thickness":{"value":5,"unit":"mm"},"hole":{"value":10,"unit":"mm"}},
+        "parts":[{"id":"part:plate","name":"plate","features":[
+            {"id":"feat:base","kind":"box","params":{"size":["width","depth","thickness"]}},
+            {"id":"feat:hole","kind":"hole","params":{"diameter":"hole","at":[20,20]}},
+            {"id":"feat:bevel","kind":"chamfer","params":{
+                "distance":1,
+                "edges":[{"between":["feat:base/top","feat:hole/wall"],"count":1}]
+            }}
+        ]}],
+        "occurrences":[{"id":"occ:plate","name":"plate","part":"part:plate"}],
+        "outputs":[{"id":"out:plate","occurrences":["occ:plate"]}]
+    });
+    let plate_doc = cadpad_core::native::Document::from_value(plate).unwrap();
+    plate_doc.compile().unwrap();
+    let plate_path = temp.path().join("query-plate.cadpad");
+    cadpad_core::native::project::save(&plate_path, &plate_doc).unwrap();
+    let core = core(temp.path()).await;
+    let opened = core.open_native(&plate_path, "test").await.unwrap();
+    let workspace = opened.workspace_id;
+    let first = build(&core, &workspace, &opened.base_revision, &opened.draft.id).await;
+    let mut revision = first.resulting_revision.clone().unwrap();
+    let expected = |radius: f64| {
+        30000.0 - std::f64::consts::PI * radius * radius * 5.0
+            - std::f64::consts::PI * (radius + 1.0 / 3.0)
+    };
+    let project = core.get_project(&workspace).await.unwrap();
+    let volume = project["model"]["parts"][0]["volume"].as_f64().unwrap();
+    let target = expected(5.0);
+    assert!((volume - target).abs() < 1e-6 * target, "volume {volume} != {target}");
+    assert!(
+        project["model"]["parts"][0]["features"]["feat:bevel/surface"]
+            .as_array()
+            .is_some_and(|ids| !ids.is_empty()),
+        "chamfer query did not resolve the plate rim"
+    );
+    for (diameter, radius) in [(6.0, 3.0), (8.0, 4.0)] {
+        let edit = core
+            .set_parameter(&workspace, &revision, "hole", diameter, "mm", "test")
+            .await
+            .unwrap();
+        let edit = core
+            .wait_job(&workspace, &edit.id, Duration::from_secs(120), "test")
+            .await
+            .unwrap();
+        assert_eq!(edit.state, JobState::Succeeded, "{:?}", edit.diagnostics);
+        revision = edit.resulting_revision.unwrap();
+        let project = core.get_project(&workspace).await.unwrap();
+        let volume = project["model"]["parts"][0]["volume"].as_f64().unwrap();
+        let target = expected(radius);
+        assert!((volume - target).abs() < 1e-6 * target, "d={diameter}: volume {volume} != {target}");
+    }
+
+    // Box edge selected by two named faces.
+    let box_doc = json!({
+        "schema":"cadpad.native/1","version":1,"name":"Edge query box","units":"mm",
+        "parts":[{"id":"part:box","name":"box","features":[
+            {"id":"feat:base","kind":"box","params":{"size":[20,20,20],"anchor":"corner"}},
+            {"id":"feat:bevel","kind":"chamfer","params":{
+                "distance":2,
+                "edges":[{"between":["feat:base/top","feat:base/x_max"],"count":1}]
+            }}
+        ]}],
+        "occurrences":[{"id":"occ:box","name":"box","part":"part:box"}],
+        "outputs":[{"id":"out:box","occurrences":["occ:box"]}]
+    });
+    let box_doc = cadpad_core::native::Document::from_value(box_doc).unwrap();
+    box_doc.compile().unwrap();
+    let box_path = temp.path().join("query-box.cadpad");
+    cadpad_core::native::project::save(&box_path, &box_doc).unwrap();
+    let box_opened = core.open_native(&box_path, "test").await.unwrap();
+    let box_job = build(
+        &core,
+        &box_opened.workspace_id,
+        &box_opened.base_revision,
+        &box_opened.draft.id,
+    )
+    .await;
+    let box_revision = box_job.resulting_revision.unwrap();
+    let project = core.get_project(&box_opened.workspace_id).await.unwrap();
+    let part = &project["model"]["parts"][0];
+    assert!((part["volume"].as_f64().unwrap() - 7960.0).abs() < 1e-6, "{part}");
+    assert_eq!(part["face_count"], 7, "{part}");
+
+    // L profile inner concave edge: both interior side faces share one edge.
+    let l_doc = json!({
+        "schema":"cadpad.native/1","version":1,"name":"Edge query L","units":"mm",
+        "parts":[{"id":"part:l","name":"l","features":[
+            {"id":"feat:extrude","kind":"extrude","params":{
+                "profile":{"kind":"polygon","points":[[0,0],[40,0],[40,5],[5,5],[5,40],[0,40]]},
+                "height":30
+            }},
+            {"id":"feat:round","kind":"fillet","params":{
+                "radius":4,
+                "edges":[{"between":["feat:extrude/inner","feat:extrude/inner"],"count":1}]
+            }}
+        ]}],
+        "occurrences":[{"id":"occ:l","name":"l","part":"part:l"}],
+        "outputs":[{"id":"out:l","occurrences":["occ:l"]}]
+    });
+    let l_doc = cadpad_core::native::Document::from_value(l_doc).unwrap();
+    l_doc.compile().unwrap();
+    let l_path = temp.path().join("query-l.cadpad");
+    cadpad_core::native::project::save(&l_path, &l_doc).unwrap();
+    let opened = core.open_native(&l_path, "test").await.unwrap();
+    let _job = build(&core, &opened.workspace_id, &opened.base_revision, &opened.draft.id).await;
+    let project = core.get_project(&opened.workspace_id).await.unwrap();
+    let volume = project["model"]["parts"][0]["volume"].as_f64().unwrap();
+    let target = 11730.0 - 120.0 * std::f64::consts::PI;
+    assert!((volume - target).abs() < 1e-6 * target, "L volume {volume} != {target}");
+
+    // Missing and ambiguous queries fail with codes and leave the good revision.
+    let good_revision = box_revision;
+    for (query, expected_code) in [
+        (
+            json!([{"between":["feat:base/top","feat:base/missing"]}]),
+            "EDGE_QUERY_MISSING",
+        ),
+        (
+            json!([{"between":["feat:base/top","feat:base/y_max"],"count":2}]),
+            "EDGE_QUERY_AMBIGUOUS",
+        ),
+    ] {
+        let edit = core
+            .edit_native(
+                &box_opened.workspace_id,
+                &good_revision,
+                None,
+                cadpad_core::native::Edit::AddFeature {
+                    part: "part:box".into(),
+                    feature: cadpad_core::native::doc::Feature {
+                        id: "feat:bad".into(),
+                        kind: "chamfer".into(),
+                        operation: None,
+                        suppressed: false,
+                        params: std::collections::BTreeMap::from([
+                            ("distance".into(), json!(1)),
+                            ("edges".into(), query),
+                        ]),
+                    },
+                    index: None,
+                },
+                true,
+                "test",
+            )
+            .await
+            .unwrap();
+        let job = core
+            .wait_job(
+                &box_opened.workspace_id,
+                &edit.2.unwrap().id,
+                Duration::from_secs(120),
+                "test",
+            )
+            .await
+            .unwrap();
+        assert_eq!(job.state, JobState::Failed, "{:?}", job.diagnostics);
+        assert_eq!(job.diagnostics["code"], expected_code, "{:?}", job.diagnostics);
+        assert_eq!(job.diagnostics["details"]["feature"], "feat:bad");
+        assert_eq!(job.diagnostics["details"]["param"], "edges");
+        let project = core.get_project(&box_opened.workspace_id).await.unwrap();
+        assert_eq!(project["revision"], good_revision);
+    }
+}
+
+#[tokio::test]
+async fn native_naming_examples_resolve_plate_split_and_instance_paths() {
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let core = core(temp.path()).await;
+
+    // D3 plate example: persistent roles across diameter edits.
+    let plate_value = native_document::plate();
+    let plate_doc = cadpad_core::native::Document::from_value(plate_value).unwrap();
+    plate_doc.compile().unwrap();
+    let plate_path = temp.path().join("d3-plate.cadpad");
+    cadpad_core::native::project::save(&plate_path, &plate_doc).unwrap();
+    let opened = core.open_native(&plate_path, "test").await.unwrap();
+    let first = build(&core, &opened.workspace_id, &opened.base_revision, &opened.draft.id).await;
+    let mut revision = first.resulting_revision.unwrap();
+    let project = core.get_project(&opened.workspace_id).await.unwrap();
+    let features = &project["model"]["parts"][0]["features"];
+    assert_eq!(features["feat:base/top"].as_array().unwrap().len(), 1);
+    assert_eq!(features["feat:hole/wall"].as_array().unwrap().len(), 1);
+    assert_eq!(features["top"].as_array().unwrap().len(), 1);
+    for diameter in [6.0, 8.0, 10.0] {
+        let edit = core
+            .set_parameter(&opened.workspace_id, &revision, "hole", diameter, "mm", "test")
+            .await
+            .unwrap();
+        let edit = core
+            .wait_job(&opened.workspace_id, &edit.id, Duration::from_secs(120), "test")
+            .await
+            .unwrap();
+        assert_eq!(edit.state, JobState::Succeeded, "{:?}", edit.diagnostics);
+        revision = edit.resulting_revision.unwrap();
+        let project = core.get_project(&opened.workspace_id).await.unwrap();
+        let features = &project["model"]["parts"][0]["features"];
+        assert_eq!(features["feat:base/top"].as_array().unwrap().len(), 1);
+        assert_eq!(features["feat:hole/wall"].as_array().unwrap().len(), 1);
+    }
+
+    // D3 split top face example: both halves inherit the role.
+    let split = json!({
+        "schema":"cadpad.native/1","version":1,"name":"D3 split top","units":"mm",
+        "parts":[{"id":"part:split","name":"split","features":[
+            {"id":"feat:base","kind":"box","params":{"size":[20,10,5],"anchor":"corner"}},
+            {"id":"feat:cut","kind":"box","operation":"split","params":{"size":[10,10,5],"at":[10,0,0],"anchor":"corner"}}
+        ]}],
+        "occurrences":[{"id":"occ:split","name":"split","part":"part:split"}],
+        "outputs":[{"id":"out:split","occurrences":["occ:split"]}]
+    });
+    let split_doc = cadpad_core::native::Document::from_value(split).unwrap();
+    split_doc.compile().unwrap();
+    let split_path = temp.path().join("d3-split.cadpad");
+    cadpad_core::native::project::save(&split_path, &split_doc).unwrap();
+    let opened = core.open_native(&split_path, "test").await.unwrap();
+    let _ = build(&core, &opened.workspace_id, &opened.base_revision, &opened.draft.id).await;
+    let project = core.get_project(&opened.workspace_id).await.unwrap();
+    let features = &project["model"]["parts"][0]["features"];
+    assert_eq!(features["feat:base/top"].as_array().unwrap().len(), 2);
+    assert_eq!(features["feat:base/bottom"].as_array().unwrap().len(), 2);
+    assert_eq!(features["feat:base/y_min"].as_array().unwrap().len(), 2);
+    assert_eq!(features["feat:base/x_min"].as_array().unwrap().len(), 1);
+    assert_eq!(features["feat:base/x_max"].as_array().unwrap().len(), 1);
+
+    // D3 six-hole circular occurrence pattern: instance paths keep copies apart.
+    let lug = json!({
+        "schema":"cadpad.native/1","version":1,"name":"D3 circular pattern","units":"mm",
+        "parts":[{"id":"part:lug","name":"lug","features":[
+            {"id":"feat:body","kind":"cylinder","params":{"diameter":12,"height":5,"at":[0,0,0]}},
+            {"id":"feat:hole","kind":"hole","params":{"diameter":3,"at":[4,0,0],"through":true}}
+        ]}],
+        "occurrences":[{"id":"occ:lug","name":"lug","part":"part:lug",
+            "pattern":{"kind":"circular","count":6,"angle":60,"center":[0,0,0],"axis":"z"}}],
+        "outputs":[{"id":"out:lug","occurrences":["occ:lug"]}]
+    });
+    let lug_doc = cadpad_core::native::Document::from_value(lug).unwrap();
+    lug_doc.compile().unwrap();
+    let lug_path = temp.path().join("d3-lug.cadpad");
+    cadpad_core::native::project::save(&lug_path, &lug_doc).unwrap();
+    let opened = core.open_native(&lug_path, "test").await.unwrap();
+    let _ = build(&core, &opened.workspace_id, &opened.base_revision, &opened.draft.id).await;
+    let project = core.get_project(&opened.workspace_id).await.unwrap();
+    let parts = project["model"]["parts"].as_array().unwrap();
+    let mut occurrence_ids = std::collections::BTreeSet::new();
+    for part in parts {
+        let occurrence = part["native"]["occurrence"].as_str().unwrap().to_string();
+        assert_eq!(part["features"]["feat:hole/wall"].as_array().unwrap().len(), 1);
+        occurrence_ids.insert(occurrence);
+    }
+    for expected in [
+        "occ:lug",
+        "occ:lug[1]",
+        "occ:lug[2]",
+        "occ:lug[3]",
+        "occ:lug[4]",
+        "occ:lug[5]",
+    ] {
+        assert!(occurrence_ids.contains(expected), "missing {expected}: {occurrence_ids:?}");
+    }
+}
+
+#[tokio::test]
+async fn native_naming_persists_across_inserted_features_and_reports_split_ambiguity() {
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let doc = json!({
+        "schema":"cadpad.native/1","version":1,"name":"N1 naming","units":"mm",
+        "parts":[{"id":"part:plate","name":"plate","features":[
+            {"id":"feat:base","kind":"box","params":{"size":[100,60,5],"anchor":"corner"}},
+            {"id":"feat:hole","kind":"hole","params":{"diameter":10,"at":[20,20]}},
+            {"id":"feat:hole2","kind":"hole","params":{"diameter":6,"at":[60,20]}}
+        ]}],
+        "occurrences":[{"id":"occ:plate","name":"plate","part":"part:plate"}],
+        "outputs":[{"id":"out:plate","occurrences":["occ:plate"]}]
+    });
+    let document = cadpad_core::native::Document::from_value(doc).unwrap();
+    document.compile().unwrap();
+    let path = temp.path().join("n1-plate.cadpad");
+    cadpad_core::native::project::save(&path, &document).unwrap();
+    let core = core(temp.path()).await;
+    let opened = core.open_native(&path, "test").await.unwrap();
+    let workspace = opened.workspace_id.clone();
+    let first = build(&core, &workspace, &opened.base_revision, &opened.draft.id).await;
+    let mut revision = first.resulting_revision.unwrap();
+    let project = core.get_project(&workspace).await.unwrap();
+    let features = &project["model"]["parts"][0]["features"];
+    assert_eq!(features["feat:hole/wall"].as_array().unwrap().len(), 1);
+    assert_eq!(features["feat:hole2/wall"].as_array().unwrap().len(), 1);
+    assert_ne!(features["feat:hole/wall"], features["feat:hole2/wall"]);
+
+    // Insert a third hole before the existing first hole; feature IDs keep
+    // their own walls regardless of creation order.
+    let edit = core
+        .edit_native(
+            &workspace,
+            &revision,
+            None,
+            cadpad_core::native::Edit::AddFeature {
+                part: "part:plate".into(),
+                feature: cadpad_core::native::doc::Feature {
+                    id: "feat:hole3".into(),
+                    kind: "hole".into(),
+                    operation: Some("cut".into()),
+                    suppressed: false,
+                    params: std::collections::BTreeMap::from([
+                        ("diameter".into(), json!(4)),
+                        ("at".into(), json!([40, 20])),
+                    ]),
+                },
+                index: Some(1),
+            },
+            true,
+            "test",
+        )
+        .await
+        .unwrap();
+    let edit = core
+        .wait_job(&workspace, &edit.2.unwrap().id, Duration::from_secs(120), "test")
+        .await
+        .unwrap();
+    assert_eq!(edit.state, JobState::Succeeded, "{:?}", edit.diagnostics);
+    revision = edit.resulting_revision.unwrap();
+    let project = core.get_project(&workspace).await.unwrap();
+    let part = &project["model"]["parts"][0];
+    for (role, radius) in [
+        ("feat:hole/wall", 5.0),
+        ("feat:hole2/wall", 3.0),
+        ("feat:hole3/wall", 2.0),
+    ] {
+        let id = part["features"][role][0].as_str().unwrap().to_string();
+        let inspected = core
+            .query_as_actor(
+                "test",
+                &workspace,
+                &revision,
+                "inspect",
+                json!({"entities":[{"revision":revision,"instance_id":"plate","entity_id":id}],"pose_version":0}),
+            )
+            .await
+            .unwrap();
+        let entity = &inspected["entities"][0];
+        assert_eq!(entity["surface_type"], "CYLINDER", "{entity}");
+        assert!((entity["radius"].as_f64().unwrap() - radius).abs() < 1e-9, "{entity}");
+        assert!(
+            entity["semantic_labels"]
+                .as_array()
+                .is_some_and(|labels| labels.iter().any(|label| label == role)),
+            "viewport pick lost role {role}: {entity}"
+        );
+    }
+
+    // A split top face makes an expected-one reference ambiguous.
+    let split = json!({
+        "schema":"cadpad.native/1","version":1,"name":"N1 split","units":"mm",
+        "parts":[{"id":"part:split","name":"split","features":[
+            {"id":"feat:base","kind":"box","params":{"size":[20,10,5],"anchor":"corner"}},
+            {"id":"feat:cut","kind":"box","operation":"split","params":{"size":[10,10,5],"at":[10,0,0],"anchor":"corner"}}
+        ],"references":[
+            {"id":"ref:top","feature":"feat:base","role":"top","expected":"one"}
+        ]}],
+        "occurrences":[{"id":"occ:split","name":"split","part":"part:split"}],
+        "outputs":[{"id":"out:split","occurrences":["occ:split"]}]
+    });
+    let split_doc = cadpad_core::native::Document::from_value(split).unwrap();
+    split_doc.compile().unwrap();
+    let split_path = temp.path().join("n1-split.cadpad");
+    cadpad_core::native::project::save(&split_path, &split_doc).unwrap();
+    let opened = core.open_native(&split_path, "test").await.unwrap();
+    let job = core
+        .build(&opened.workspace_id, &opened.base_revision, &opened.draft.id, "test")
+        .await
+        .unwrap();
+    let job = core
+        .wait_job(&opened.workspace_id, &job.id, Duration::from_secs(120), "test")
+        .await
+        .unwrap();
+    assert_eq!(job.state, JobState::Failed, "{:?}", job.diagnostics);
+    let message = job.diagnostics["message"].as_str().unwrap_or_default();
+    assert!(message.contains("expected one entity, found 2"), "{message}");
+}
+
+#[tokio::test]
+async fn native_cut_removing_referenced_wall_reports_missing_never_rebinds() {
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let doc = json!({
+        "schema":"cadpad.native/1","version":1,"name":"N1 removed wall","units":"mm",
+        "parts":[{"id":"part:plate","name":"plate","features":[
+            {"id":"feat:base","kind":"box","params":{"size":[20,20,5],"anchor":"corner"}},
+            {"id":"feat:hole","kind":"hole","params":{"diameter":4,"at":[10,10]}},
+            {"id":"feat:clear","kind":"box","operation":"cut","params":{"size":[4,4,5],"at":[8,8,0],"anchor":"corner"}}
+        ],"references":[
+            {"id":"ref:wall","feature":"feat:hole","role":"wall","expected":"one"}
+        ]}],
+        "occurrences":[{"id":"occ:plate","name":"plate","part":"part:plate"}],
+        "outputs":[{"id":"out:plate","occurrences":["occ:plate"]}]
+    });
+    let document = cadpad_core::native::Document::from_value(doc).unwrap();
+    document.compile().unwrap();
+    let path = temp.path().join("n1-removed-wall.cadpad");
+    cadpad_core::native::project::save(&path, &document).unwrap();
+    let core = core(temp.path()).await;
+    let opened = core.open_native(&path, "test").await.unwrap();
+    let job = core
+        .build(&opened.workspace_id, &opened.base_revision, &opened.draft.id, "test")
+        .await
+        .unwrap();
+    let job = core
+        .wait_job(&opened.workspace_id, &job.id, Duration::from_secs(120), "test")
+        .await
+        .unwrap();
+    assert_eq!(job.state, JobState::Failed, "{:?}", job.diagnostics);
+    assert_eq!(job.diagnostics["code"], "REFERENCE_UNRESOLVED", "{:?}", job.diagnostics);
+    let message = job.diagnostics["message"].as_str().unwrap_or_default();
+    assert!(message.contains("ref:wall"), "{message}");
+}
+
+#[tokio::test]
+async fn native_naming_part_local_hole_pattern_and_lineage() {
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let core = core(temp.path()).await;
+
+    fn assert_lineage_fields(entry: &serde_json::Value, expected_op: &str) {
+        let obj = entry.as_object().expect("lineage entry must be an object");
+        assert_eq!(obj.get("operation").and_then(|v| v.as_str()), Some(expected_op), "{entry}");
+        for field in ["inputs", "generated", "retained", "modified", "deleted"] {
+            assert!(
+                obj.get(field).is_some_and(|v| v.is_array()),
+                "missing or non-array lineage field `{field}`: {entry}"
+            );
+        }
+    }
+
+    // Part-local six-hole pattern (3x2 hole_pattern on a box).
+    let hole_pattern_doc = json!({
+        "schema": "cadpad.native/1",
+        "version": 1,
+        "name": "D3 part-local six-hole pattern",
+        "units": "mm",
+        "parts": [{
+            "id": "part:plate",
+            "name": "plate",
+            "features": [
+                {"id": "feat:base", "kind": "box", "params": {"size": [100, 60, 5], "anchor": "corner"}},
+                {"id": "feat:holes", "kind": "hole_pattern", "operation": "cut",
+                 "params": {"diameter": 8, "at": [20, 20], "columns": 3, "rows": 2, "spacing_x": 30, "spacing_y": 20}}
+            ],
+            "references": [
+                {"id": "ref:top", "feature": "feat:base", "role": "top", "expected": "one"},
+                {"id": "ref:walls", "feature": "feat:holes", "role": "wall", "expected": "many"}
+            ]
+        }],
+        "occurrences": [{"id": "occ:plate", "name": "plate", "part": "part:plate"}],
+        "outputs": [{"id": "out:plate", "occurrences": ["occ:plate"]}]
+    });
+    let document = cadpad_core::native::Document::from_value(hole_pattern_doc).unwrap();
+    document.compile().unwrap();
+    let path = temp.path().join("d3-hole-pattern.cadpad");
+    cadpad_core::native::project::save(&path, &document).unwrap();
+    let opened = core.open_native(&path, "test").await.unwrap();
+    let built = build(&core, &opened.workspace_id, &opened.base_revision, &opened.draft.id).await;
+    let revision = built.resulting_revision.unwrap();
+    let project = core.get_project(&opened.workspace_id).await.unwrap();
+    let part = &project["model"]["parts"][0];
+
+    // Candidate worker publishes all 6 hole walls under the aggregate `feat:holes/wall` key.
+    let walls = part["features"]["feat:holes/wall"].as_array().unwrap();
+    assert_eq!(walls.len(), 6, "{part}");
+    let unique_walls: std::collections::BTreeSet<&str> =
+        walls.iter().map(|v| v.as_str().unwrap()).collect();
+    assert_eq!(unique_walls.len(), 6, "{walls:?}");
+
+    let resolved = core
+        .query_as_actor(
+            "test",
+            &opened.workspace_id,
+            &revision,
+            "resolve_features",
+            json!({"references": [
+                {"kind": "role", "part": "plate", "feature": "feat:holes", "role": "wall", "expected": "many"},
+                {"kind": "role", "part": "plate", "feature": "feat:holes", "role": "wall", "expected": "one"},
+                {"kind": "role", "part": "plate", "feature": "feat:holes[1]", "role": "wall", "expected": "one"}
+            ]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolved["references"][0]["status"], "resolved", "{resolved}");
+    assert_eq!(
+        resolved["references"][0]["entities"].as_array().unwrap().len(),
+        6,
+        "{resolved}"
+    );
+    assert_eq!(resolved["references"][1]["status"], "ambiguous", "{resolved}");
+    assert_eq!(resolved["references"][1]["count"], 6, "{resolved}");
+    // Candidate worker does not publish per-ordinal `feat:holes[k]/wall` keys yet.
+    assert_eq!(resolved["references"][2]["status"], "missing", "{resolved}");
+
+    let lineage = &part["lineage"];
+    assert_lineage_fields(&lineage["feat:base"], "add");
+    assert_lineage_fields(&lineage["feat:holes"], "cut");
+    assert_eq!(lineage["feat:holes"]["inputs"], json!(["feat:base"]));
+    assert_eq!(lineage["feat:holes"]["generated"].as_array().unwrap().len(), 6);
+    assert_eq!(lineage["feat:holes"]["modified"].as_array().unwrap().len(), 2);
+    assert_eq!(lineage["feat:holes"]["deleted"], json!([]));
+
+    // Split top face lineage and role resolution.
+    let split_doc = json!({
+        "schema": "cadpad.native/1",
+        "version": 1,
+        "name": "D3 split lineage",
+        "units": "mm",
+        "parts": [{
+            "id": "part:split",
+            "name": "split",
+            "features": [
+                {"id": "feat:base", "kind": "box", "params": {"size": [20, 10, 5], "anchor": "corner"}},
+                {"id": "feat:cut", "kind": "box", "operation": "split", "params": {"size": [10, 10, 5], "at": [10, 0, 0], "anchor": "corner"}}
+            ]
+        }],
+        "occurrences": [{"id": "occ:split", "name": "split", "part": "part:split"}],
+        "outputs": [{"id": "out:split", "occurrences": ["occ:split"]}]
+    });
+    let document = cadpad_core::native::Document::from_value(split_doc).unwrap();
+    document.compile().unwrap();
+    let split_path = temp.path().join("d3-split-lineage.cadpad");
+    cadpad_core::native::project::save(&split_path, &document).unwrap();
+    let opened = core.open_native(&split_path, "test").await.unwrap();
+    let built = build(&core, &opened.workspace_id, &opened.base_revision, &opened.draft.id).await;
+    let split_revision = built.resulting_revision.unwrap();
+    let project = core.get_project(&opened.workspace_id).await.unwrap();
+    let split_part = &project["model"]["parts"][0];
+    assert_eq!(split_part["features"]["feat:base/top"].as_array().unwrap().len(), 2);
+
+    let split_resolved = core
+        .query_as_actor(
+            "test",
+            &opened.workspace_id,
+            &split_revision,
+            "resolve_features",
+            json!({"references": [
+                {"kind": "role", "part": "split", "feature": "feat:base", "role": "top", "expected": "many"},
+                {"kind": "role", "part": "split", "feature": "feat:base", "role": "top", "expected": "one"}
+            ]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(split_resolved["references"][0]["status"], "resolved", "{split_resolved}");
+    assert_eq!(
+        split_resolved["references"][0]["entities"].as_array().unwrap().len(),
+        2,
+        "{split_resolved}"
+    );
+    assert_eq!(split_resolved["references"][1]["status"], "ambiguous", "{split_resolved}");
+    assert_eq!(split_resolved["references"][1]["count"], 2, "{split_resolved}");
+
+    let split_lineage = &split_part["lineage"];
+    assert_lineage_fields(&split_lineage["feat:base"], "add");
+    assert_lineage_fields(&split_lineage["feat:cut"], "split");
+    assert_eq!(split_lineage["feat:cut"]["inputs"], json!(["feat:base"]));
+    assert!(
+        !split_lineage["feat:cut"]["generated"].as_array().unwrap().is_empty(),
+        "{split_lineage}"
+    );
 }

@@ -1,0 +1,7 @@
+{
+  "kind": "support-note",
+  "summary": "The registry schema types shell.faces as EdgeSelector (all/vertical/outer_vertical/horizontal/top/bottom/x/y/z), but worker.cpp finish_shape only opens planar z-extreme top/bottom faces or all faces. Other selector values select an empty opening set.",
+  "open_question": "Freeze/reconcile shell faces selectors: either tighten the schema to top/bottom/all or define the non-z opening semantics. Until then non top/bottom/all selectors are explicit unsupported gaps.",
+  "disposition": "unsupported",
+  "status": "explicit_unsupported_gap"
+}

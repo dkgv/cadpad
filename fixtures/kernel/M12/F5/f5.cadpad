@@ -1,0 +1,18 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "F5 L profile concave edge fillet",
+  "units": "mm",
+  "parts": [
+    {
+      "id": "part:l",
+      "name": "l",
+      "features": [
+        {"id": "feat:extrude", "kind": "extrude", "params": {"profile": {"kind": "polygon", "points": [[0, 0], [40, 0], [40, 5], [5, 5], [5, 40], [0, 40]]}, "height": 30}},
+        {"id": "feat:round", "kind": "fillet", "params": {"radius": 4, "edges": [{"between": ["feat:extrude/inner", "feat:extrude/inner"], "count": 1}]}}
+      ]
+    }
+  ],
+  "occurrences": [{"id": "occ:l", "name": "l", "part": "part:l"}],
+  "outputs": [{"id": "out:l", "occurrences": ["occ:l"]}]
+}

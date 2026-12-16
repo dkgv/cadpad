@@ -1,0 +1,18 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "B13 plate with 10x5 hole grid",
+  "units": "mm",
+  "parts": [
+    {
+      "id": "part:b13",
+      "name": "b13",
+      "features": [
+        {"id": "feat:base", "kind": "box", "params": {"size": [100, 60, 5], "anchor": "corner"}},
+        {"id": "feat:holes", "kind": "hole_pattern", "operation": "cut", "params": {"diameter": 4, "at": [5, 10, 5], "columns": 10, "rows": 5, "spacing_x": 10, "spacing_y": 10, "through": true, "axis": "z"}}
+      ]
+    }
+  ],
+  "occurrences": [{"id": "occ:b13", "name": "b13", "part": "part:b13"}],
+  "outputs": [{"id": "out:b13", "occurrences": ["occ:b13"]}]
+}

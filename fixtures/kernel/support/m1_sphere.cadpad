@@ -1,0 +1,47 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "sphere options",
+  "units": "mm",
+  "parameters": {},
+  "parts": [
+    {
+      "id": "part:a",
+      "name": "a",
+      "features": [
+        {
+          "id": "feat:sphere",
+          "kind": "sphere",
+          "params": {
+            "diameter": 10,
+            "at": [
+              0,
+              0,
+              0
+            ]
+          },
+          "operation": "add"
+        }
+      ],
+      "references": []
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:a",
+      "name": "a",
+      "part": "part:a"
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:a",
+      "occurrences": [
+        "occ:a"
+      ],
+      "formats": [
+        "stl"
+      ]
+    }
+  ]
+}

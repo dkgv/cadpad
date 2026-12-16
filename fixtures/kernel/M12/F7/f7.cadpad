@@ -1,0 +1,19 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "F7 vertical then top fillet chains",
+  "units": "mm",
+  "parts": [
+    {
+      "id": "part:box",
+      "name": "box",
+      "features": [
+        {"id": "feat:base", "kind": "box", "params": {"size": [40, 30, 20], "anchor": "corner"}},
+        {"id": "feat:vertical", "kind": "fillet", "params": {"radius": 3, "edges": "vertical"}},
+        {"id": "feat:top", "kind": "fillet", "params": {"radius": 1, "edges": "top"}}
+      ]
+    }
+  ],
+  "occurrences": [{"id": "occ:box", "name": "box", "part": "part:box"}],
+  "outputs": [{"id": "out:box", "occurrences": ["occ:box"]}]
+}

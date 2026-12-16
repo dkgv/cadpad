@@ -1,0 +1,7 @@
+{
+  "error": {
+    "code": "OFFSET_SELF_INTERSECTION",
+    "feature": "feat:offset",
+    "param": "distance"
+  }
+}

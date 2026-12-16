@@ -206,7 +206,14 @@ fn valid_and_invalid_schema_fixture_pairs_agree_with_document_validation() {
         let schema_ok = validator.is_valid(&value);
         let document_ok = Document::from_value(value.clone()).is_ok();
         if name.starts_with("valid_") {
-            assert!(schema_ok, "{name} rejected by generated schema");
+            assert!(
+                schema_ok,
+                "{name} rejected by generated schema: {:?}",
+                validator
+                    .iter_errors(&value)
+                    .map(|error| format!("{} at {}", error, error.instance_path))
+                    .collect::<Vec<_>>()
+            );
             assert!(
                 document_ok,
                 "{name} rejected by document validation: {:?}",
@@ -262,11 +269,11 @@ mod threads {
     const FIXTURE_BUDGET: Duration = Duration::from_secs(5);
 
     fn worker_available() -> bool {
-        let present = cadpad_core::native::worker_executable().is_some_and(|path| path.is_file());
-        if !present {
-            eprintln!("skipping: no OCCT worker on this machine");
-        }
-        present
+        assert!(
+            cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+            "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+        );
+        true
     }
 
     async fn core(temp: &std::path::Path) -> Core {
@@ -557,4 +564,280 @@ mod threads {
         let built = build_value(temp.path(), value).await;
         assert_closed_solid(built.part("bolt"));
     }
+}
+
+#[test]
+fn support_matrix_covers_registry_operations_options_and_fixture_paths() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let matrix_path = repo_root.join("fixtures/kernel/support-matrix.json");
+    let matrix: Value = serde_json::from_slice(
+        &std::fs::read(&matrix_path).expect("fixtures/kernel/support-matrix.json must exist"),
+    )
+    .expect("support matrix must be valid JSON");
+    let rows = matrix["rows"]
+        .as_array()
+        .expect("support matrix must have a `rows` array");
+    assert!(!rows.is_empty(), "support matrix must not be empty");
+
+    let dispositions = ["required", "extension", "unsupported"];
+    let mut fixture_paths = BTreeSet::new();
+    for (index, row) in rows.iter().enumerate() {
+        let label = format!("support-matrix row {index}");
+        for field in [
+            "operation",
+            "option",
+            "input_kind",
+            "expected",
+            "fixture",
+            "task_id",
+            "reference_status",
+            "candidate_status",
+            "disposition",
+        ] {
+            let text = row
+                .get(field)
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("{label} missing string field `{field}`"));
+            assert!(!text.trim().is_empty(), "{label} has empty `{field}`");
+        }
+        assert!(
+            row.get("option_value").is_some(),
+            "{label} must carry `option_value` (null for whole-param rows)"
+        );
+        let disposition = row["disposition"].as_str().unwrap();
+        assert!(
+            dispositions.contains(&disposition),
+            "{label} has unknown disposition `{disposition}`"
+        );
+        let fixture = row["fixture"].as_str().unwrap();
+        let path = repo_root.join(fixture);
+        assert!(
+            path.is_file(),
+            "{label} fixture `{fixture}` does not exist at {}",
+            path.display()
+        );
+        fixture_paths.insert(fixture.to_owned());
+    }
+
+    // Every newly authored native support fixture must be a valid document.
+    for fixture in &fixture_paths {
+        if fixture.starts_with("fixtures/kernel/support/") && fixture.ends_with(".cadpad") {
+            let bytes = std::fs::read(repo_root.join(fixture)).unwrap();
+            Document::parse(&bytes)
+                .unwrap_or_else(|error| panic!("support fixture `{fixture}` failed to parse: {error:?}"));
+        }
+    }
+
+    let mut by_operation: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
+    for row in rows {
+        by_operation
+            .entry(row["operation"].as_str().unwrap())
+            .or_default()
+            .push(row);
+    }
+
+    let schema = cadpad_core::native::registry::document_schema();
+    let operation_schemas = schema["$defs"]["part"]["properties"]["features"]["items"]["oneOf"]
+        .as_array()
+        .expect("generated schema must list operation feature variants");
+    let mut operation_schema_by_kind = BTreeMap::new();
+    for operation in operation_schemas {
+        let kind = operation["properties"]["kind"]["const"]
+            .as_str()
+            .expect("operation variant has a kind const");
+        operation_schema_by_kind.insert(kind, operation);
+    }
+
+    let capabilities = capabilities();
+    let operations = capabilities["operations"]
+        .as_array()
+        .expect("capabilities list operations");
+    for operation in operations {
+        let kind = operation["kind"].as_str().unwrap();
+        let operation_rows = by_operation
+            .get(kind)
+            .unwrap_or_else(|| panic!("support matrix has no rows for operation `{kind}`"));
+
+        let combos = operation["operations"]
+            .as_array()
+            .expect("operation lists supported boolean operations");
+        if combos.is_empty() {
+            assert!(
+                operation_rows.iter().any(|row| {
+                    row["option"].as_str() == Some("operation")
+                        && row["option_value"].as_str() == Some("none")
+                }),
+                "finish operation `{kind}` needs an explicit `operation: none` row"
+            );
+        } else {
+            for combo in combos {
+                let combo = combo.as_str().unwrap();
+                assert!(
+                    operation_rows.iter().any(|row| {
+                        row["option"].as_str() == Some("operation")
+                            && row["option_value"].as_str() == Some(combo)
+                    }),
+                    "operation `{kind}` needs a row for operation `{combo}`"
+                );
+            }
+        }
+
+        let operation_schema = operation_schema_by_kind
+            .get(kind)
+            .unwrap_or_else(|| panic!("generated schema missing operation `{kind}`"));
+        let param_schemas = operation_schema["properties"]["params"]["properties"]
+            .as_object()
+            .expect("operation schema has params properties");
+        for param in operation["params"]
+            .as_array()
+            .expect("operation lists params")
+        {
+            let name = param["name"].as_str().unwrap();
+            let param_rows: Vec<&&Value> = operation_rows
+                .iter()
+                .filter(|row| row["option"].as_str() == Some(name))
+                .collect();
+            assert!(
+                !param_rows.is_empty(),
+                "operation `{kind}` needs a support-matrix row for param `{name}`"
+            );
+            let param_schema = param_schemas
+                .get(name)
+                .unwrap_or_else(|| panic!("schema missing param `{kind}.{name}`"));
+            if let Some(values) = param_schema["enum"].as_array() {
+                for value in values {
+                    let value = value.as_str().unwrap();
+                    assert!(
+                        param_rows
+                            .iter()
+                            .any(|row| row["option_value"].as_str() == Some(value)),
+                        "operation `{kind}` param `{name}` needs a row for option value `{value}`"
+                    );
+                }
+            } else if param_schema["x-cadpad-type"].as_str() == Some("Bool") {
+                for value in [true, false] {
+                    assert!(
+                        param_rows
+                            .iter()
+                            .any(|row| row["option_value"].as_bool() == Some(value)),
+                        "operation `{kind}` bool param `{name}` needs rows for true and false"
+                    );
+                }
+            }
+        }
+    }
+
+    // Nested schema variants: profiles, paths and loft section options.
+    let profile_kinds: BTreeSet<&str> = schema["$defs"]["profile"]["oneOf"]
+        .as_array()
+        .expect("schema defines profile variants")
+        .iter()
+        .filter_map(|variant| variant["properties"]["kind"]["const"].as_str())
+        .collect();
+    assert!(!profile_kinds.is_empty());
+    for kind in profile_kinds {
+        assert!(
+            rows.iter().any(|row| {
+                row["option"].as_str() == Some("profile_kind")
+                    && row["option_value"].as_str() == Some(kind)
+            }),
+            "support matrix needs a row for profile kind `{kind}`"
+        );
+    }
+
+    let mut path_kinds = BTreeSet::new();
+    for variant in schema["$defs"]["path"]["oneOf"]
+        .as_array()
+        .expect("schema defines path variants")
+    {
+        if let Some(kind) = variant["properties"]["kind"]["const"].as_str() {
+            path_kinds.insert(kind.to_owned());
+        } else if variant["type"].as_str() == Some("array") {
+            path_kinds.insert("legacy".to_owned());
+        }
+    }
+    assert!(!path_kinds.is_empty());
+    for kind in &path_kinds {
+        assert!(
+            rows.iter().any(|row| {
+                row["option"].as_str() == Some("path_kind")
+                    && row["option_value"].as_str() == Some(kind.as_str())
+            }),
+            "support matrix needs a row for path kind `{kind}`"
+        );
+    }
+
+    let section_properties =
+        operation_schema_by_kind["loft"]["properties"]["params"]["properties"]["sections"]["items"]
+            ["properties"]
+            .as_object()
+            .expect("loft sections schema has item properties");
+    for key in section_properties.keys() {
+        let option = format!("sections.{key}");
+        assert!(
+            rows.iter()
+                .any(|row| row["operation"].as_str() == Some("loft")
+                    && row["option"].as_str() == Some(option.as_str())),
+            "support matrix needs a loft row for nested option `{option}`"
+        );
+    }
+    for alignment in section_properties["alignment"]["enum"]
+        .as_array()
+        .expect("loft section alignment enum")
+    {
+        let alignment = alignment.as_str().unwrap();
+        assert!(
+            rows.iter().any(|row| {
+                row["operation"].as_str() == Some("loft")
+                    && row["option"].as_str() == Some("sections.alignment")
+                    && row["option_value"].as_str() == Some(alignment)
+            }),
+            "support matrix needs a loft row for section alignment `{alignment}`"
+        );
+    }
+
+    // Generated and imported inputs are explicit.
+    assert!(
+        rows.iter()
+            .any(|row| row["input_kind"].as_str() == Some("generated")),
+        "support matrix must include a generated input row"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row["input_kind"].as_str() == Some("imported")),
+        "support matrix must include an imported input row"
+    );
+
+    // Open questions named by D4/cards are rows, and extension dispositions stay explicit.
+    let question_ids: BTreeSet<&str> = rows
+        .iter()
+        .filter_map(|row| row["question_id"].as_str())
+        .collect();
+    for required in [
+        "B2",
+        "A-A",
+        "SE2",
+        "SE3",
+        "OE2",
+        "C4",
+        "STEP_SCHEMA",
+        "MIRRORS",
+        "S4",
+        "VARIABLE_RADIUS",
+    ] {
+        assert!(
+            question_ids.contains(required),
+            "support matrix missing open-question row `{required}`"
+        );
+    }
+    let variable_radius = rows
+        .iter()
+        .find(|row| row["question_id"].as_str() == Some("VARIABLE_RADIUS"))
+        .unwrap();
+    assert_eq!(variable_radius["disposition"].as_str(), Some("extension"));
+    assert!(
+        rows.iter()
+            .any(|row| row["disposition"].as_str() == Some("extension")),
+        "support matrix must mark extension rows explicitly"
+    );
 }

@@ -1,0 +1,66 @@
+{
+  "name": "Legacy leaf block",
+  "description": "Version 0 native envelope leaf (no schema/version markers) linked by the legacy nested assembly fixture",
+  "units": "mm",
+  "parameters": {
+    "edge": {
+      "value": 10,
+      "unit": "mm",
+      "minimum": 1,
+      "maximum": 100,
+      "description": "Cube edge length"
+    }
+  },
+  "materials": {
+    "steel": {
+      "density_kg_m3": 7850
+    }
+  },
+  "parts": [
+    {
+      "id": "part:block",
+      "name": "block",
+      "material": "steel",
+      "features": [
+        {
+          "id": "feat:block",
+          "kind": "box",
+          "params": {
+            "size": [
+              "edge",
+              "edge",
+              "edge"
+            ]
+          }
+        }
+      ],
+      "references": [
+        {
+          "id": "ref:block_top",
+          "feature": "feat:block",
+          "role": "top",
+          "expected": "one"
+        }
+      ]
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:block",
+      "name": "block",
+      "part": "part:block"
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:block",
+      "occurrences": [
+        "occ:block"
+      ],
+      "formats": [
+        "step",
+        "stl"
+      ]
+    }
+  ]
+}

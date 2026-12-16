@@ -1,0 +1,10 @@
+{
+  "kind": "support-note",
+  "question_id": "SE3",
+  "summary": "M14 SE3: Sphere R 10 with shell faces=top.",
+  "open_question": "Frozen 2026-12-15 (M14.1): with an empty opening list OCCT MakeThickSolidByJoin returns a solid sphere of radius 8, not a hollow two-shell solid: volume 4*pi*512/3 = 2144.6605848506324, area 804.2477193189873, bounds [-8,8]^3, faces sphere=1, solids=1, shells=1.",
+  "frozen_reference": "valid solid R=8 sphere: volume 4*pi*512/3, shells=1",
+  "fixture": "fixtures/kernel/M14/SE3",
+  "disposition": "required",
+  "status": "frozen_reference_outcome"
+}

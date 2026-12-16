@@ -1,0 +1,66 @@
+[
+  {
+    "id": "ann:flange-holes",
+    "label": "Flange hole diameter",
+    "definition": {
+      "kind": "diameter",
+      "instance_id": "flange",
+      "feature": "feat:hole"
+    },
+    "format": {
+      "unit": "mm",
+      "precision": 2
+    },
+    "label_offset": [
+      4.0,
+      3.0
+    ]
+  },
+  {
+    "id": "ann:flange-width",
+    "label": "Flange width",
+    "definition": {
+      "kind": "distance",
+      "start": {
+        "kind": "bounds",
+        "instance_id": "flange",
+        "fraction": [
+          0.0,
+          0.5,
+          0.5
+        ]
+      },
+      "end": {
+        "kind": "bounds",
+        "instance_id": "flange",
+        "fraction": [
+          1.0,
+          0.5,
+          0.5
+        ]
+      }
+    },
+    "format": {
+      "unit": "mm",
+      "precision": 1
+    }
+  },
+  {
+    "id": "ann:flange-face",
+    "label": "Flange top face",
+    "definition": {
+      "kind": "geometry_circle",
+      "instance_id": "flange",
+      "entity": {
+        "entity_kind": "face",
+        "format": "occt-brep-v3-no-display-v1",
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "measure": "diameter"
+    },
+    "format": {
+      "unit": "mm",
+      "precision": 2
+    }
+  }
+]

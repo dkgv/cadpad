@@ -1,0 +1,52 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "Stale fingerprint plate",
+  "description": "Minimal regular model beside a legacy project whose recorded requirements fingerprint is stale",
+  "units": "mm",
+  "parameters": {},
+  "materials": {
+    "steel": {
+      "density_kg_m3": 7850
+    }
+  },
+  "parts": [
+    {
+      "id": "part:plate",
+      "name": "plate",
+      "material": "steel",
+      "features": [
+        {
+          "id": "feat:plate",
+          "kind": "box",
+          "params": {
+            "size": [
+              40,
+              20,
+              5
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:plate",
+      "name": "plate",
+      "part": "part:plate"
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:plate",
+      "occurrences": [
+        "occ:plate"
+      ],
+      "formats": [
+        "step",
+        "stl"
+      ]
+    }
+  ]
+}

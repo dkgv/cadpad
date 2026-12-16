@@ -1,0 +1,1 @@
+{"id":126,"jsonrpc":"2.0","method":"evaluate_plan_chunk","params":{"states":[]},"producer":"occt-7.8.1","producer_protocol":"cadpad-native-1","protocol_version":1,"revision":"rev-stale-0","worker_generation":"fixture-generation-1"}

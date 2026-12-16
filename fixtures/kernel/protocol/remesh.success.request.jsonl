@@ -1,0 +1,1 @@
+{"id":10,"jsonrpc":"2.0","method":"remesh","params":{"deflection":0.1},"producer":"occt-7.8.1","producer_protocol":"cadpad-native-1","protocol_version":1,"revision":"rev-fixture-1","worker_generation":"fixture-generation-1"}

@@ -1,0 +1,18 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "FE2 overlapping fillets on narrow faces",
+  "units": "mm",
+  "parts": [
+    {
+      "id": "part:box",
+      "name": "box",
+      "features": [
+        {"id": "feat:base", "kind": "box", "params": {"size": [40, 6, 20], "anchor": "corner"}},
+        {"id": "feat:round", "kind": "fillet", "params": {"radius": 4, "edges": "x"}}
+      ]
+    }
+  ],
+  "occurrences": [{"id": "occ:box", "name": "box", "part": "part:box"}],
+  "outputs": [{"id": "out:box", "occurrences": ["occ:box"]}]
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "support-note",
+  "question_id": "OE2",
+  "summary": "M15 OE2: Box 40x30x20 with a 4 mm through slot, offset d=+2.5.",
+  "open_question": "Freeze whether the reference resolves colliding slot walls or fails with OFFSET_SELF_INTERSECTION; the reference uses PerformByJoin without intersection mode.",
+  "disposition": "required",
+  "status": "open_reference_freeze_pending"
+}

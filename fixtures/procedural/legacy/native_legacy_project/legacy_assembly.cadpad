@@ -1,0 +1,300 @@
+{
+  "name": "Legacy assembly",
+  "description": "Version 0 native assembly with annotations, nested links, a mirrored linked instance, a managed STEP asset and an approved generator",
+  "units": "mm",
+  "parameters": {
+    "width": {
+      "value": 60,
+      "unit": "mm",
+      "minimum": 10,
+      "maximum": 500,
+      "description": "Flange width"
+    },
+    "depth": {
+      "value": 40,
+      "unit": "mm",
+      "minimum": 10,
+      "maximum": 500,
+      "description": "Flange depth"
+    },
+    "thickness": {
+      "value": 5,
+      "unit": "mm",
+      "minimum": 1,
+      "maximum": 100,
+      "description": "Flange thickness"
+    },
+    "hole_diameter": {
+      "value": 8,
+      "unit": "mm",
+      "minimum": 1,
+      "maximum": 50,
+      "description": "Flange through hole diameter"
+    },
+    "row_height": {
+      "value": 40,
+      "unit": "mm",
+      "minimum": -500,
+      "maximum": 500,
+      "description": "Nested row elevation"
+    },
+    "peg_x": {
+      "value": 100,
+      "unit": "mm",
+      "minimum": -500,
+      "maximum": 500,
+      "description": "Mirrored peg position along X"
+    },
+    "rib_length": {
+      "value": 24,
+      "unit": "mm",
+      "minimum": 4,
+      "maximum": 200,
+      "description": "Generator-created rib length"
+    }
+  },
+  "materials": {
+    "steel": {
+      "density_kg_m3": 7850
+    },
+    "aluminium": {
+      "density_kg_m3": 2700
+    }
+  },
+  "assets": {
+    "clamp.step": {
+      "path": "clamp.step",
+      "kind": "step",
+      "sha256": "11fe52beecff6e6ba60d54cfa7936cda49a32e00ee28c2fd6af77a4245d3a7b6"
+    }
+  },
+  "generators": {
+    "gen:rib": {
+      "api": 1,
+      "source": {
+        "kind": "project",
+        "path": ".cadpad/generators/1c947d0735b7f80a1025e313a480b3bdee559a1f028f5a483d96921766df2065.js",
+        "digest": "1c947d0735b7f80a1025e313a480b3bdee559a1f028f5a483d96921766df2065"
+      },
+      "inputs": {
+        "length": {
+          "kind": "parameter",
+          "parameter": "rib_length"
+        }
+      },
+      "outputs": [
+        "top"
+      ],
+      "description": "Rectangular rib driven by the legacy rib_length parameter"
+    }
+  },
+  "parts": [
+    {
+      "id": "part:row",
+      "name": "row",
+      "link": {
+        "path": "sub/row.cadpad",
+        "digest": "a07287af9e7f850f278463e703cc05800711ff4845a7e81d44fdfa3757fc7f3c",
+        "revision": "a07287af9e7f850f278463e703cc05800711ff4845a7e81d44fdfa3757fc7f3c"
+      }
+    },
+    {
+      "id": "part:peg",
+      "name": "peg",
+      "link": {
+        "path": "sub/leaf.cadpad",
+        "part": "part:block",
+        "digest": "25478577f4c68efb3e1a8d306de0dae781d0cfbf8998cb12bfa8faf52a6a5fbb",
+        "revision": "25478577f4c68efb3e1a8d306de0dae781d0cfbf8998cb12bfa8faf52a6a5fbb"
+      }
+    },
+    {
+      "id": "part:flange",
+      "name": "flange",
+      "material": "aluminium",
+      "features": [
+        {
+          "id": "feat:base",
+          "kind": "box",
+          "params": {
+            "size": [
+              "width",
+              "depth",
+              "thickness"
+            ]
+          }
+        },
+        {
+          "id": "feat:hole",
+          "kind": "hole",
+          "params": {
+            "diameter": "hole_diameter",
+            "at": [
+              20,
+              20
+            ],
+            "through": true
+          }
+        }
+      ],
+      "references": [
+        {
+          "id": "ref:flange_top",
+          "feature": "feat:base",
+          "role": "top",
+          "expected": "one"
+        },
+        {
+          "id": "ref:flange_wall",
+          "feature": "feat:hole",
+          "role": "wall",
+          "expected": "one"
+        }
+      ]
+    },
+    {
+      "id": "part:imported",
+      "name": "imported",
+      "material": "steel",
+      "features": [
+        {
+          "id": "feat:import",
+          "kind": "step_import",
+          "params": {
+            "asset": "clamp.step"
+          }
+        }
+      ],
+      "references": [
+        {
+          "id": "ref:import_body",
+          "feature": "feat:import",
+          "role": "body",
+          "expected": "many"
+        }
+      ]
+    },
+    {
+      "id": "part:rib",
+      "name": "rib",
+      "material": "steel",
+      "features": [
+        {
+          "id": "feat:rib",
+          "kind": "generator",
+          "params": {
+            "generator": "gen:rib"
+          }
+        }
+      ],
+      "references": [
+        {
+          "id": "ref:rib_body",
+          "feature": "feat:rib",
+          "role": "top",
+          "expected": "one"
+        }
+      ]
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:row",
+      "name": "row",
+      "part": "part:row",
+      "position": [
+        0,
+        0,
+        "row_height"
+      ]
+    },
+    {
+      "id": "occ:peg",
+      "name": "peg",
+      "part": "part:peg",
+      "mirror": {
+        "plane": "x",
+        "offset": 0
+      },
+      "position": [
+        "peg_x",
+        0,
+        0
+      ]
+    },
+    {
+      "id": "occ:flange",
+      "name": "flange",
+      "part": "part:flange"
+    },
+    {
+      "id": "occ:flange_mirror",
+      "name": "flange_mirror",
+      "part": "part:flange",
+      "mirror": {
+        "plane": "x",
+        "offset": 0
+      },
+      "position": [
+        80,
+        0,
+        0
+      ]
+    },
+    {
+      "id": "occ:imported",
+      "name": "imported",
+      "part": "part:imported",
+      "position": [
+        0,
+        0,
+        60
+      ]
+    },
+    {
+      "id": "occ:rib",
+      "name": "rib",
+      "part": "part:rib",
+      "position": [
+        0,
+        80,
+        0
+      ]
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:legacy_assembly",
+      "occurrences": [
+        "occ:row",
+        "occ:peg",
+        "occ:flange",
+        "occ:flange_mirror",
+        "occ:imported",
+        "occ:rib"
+      ],
+      "formats": [
+        "step",
+        "stl"
+      ]
+    }
+  ],
+  "annotations": [
+    {
+      "id": "ann:thickness",
+      "label": "Flange thickness",
+      "part": "part:flange",
+      "parameter": "thickness",
+      "kind": "note",
+      "value": 5
+    },
+    {
+      "id": "ann:rib_length",
+      "label": "Rib length",
+      "part": "part:rib",
+      "parameter": "rib_length",
+      "kind": "note",
+      "value": 24
+    }
+  ]
+}

@@ -1,0 +1,64 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "boolean cut box",
+  "units": "mm",
+  "parameters": {},
+  "parts": [
+    {
+      "id": "part:a",
+      "name": "a",
+      "features": [
+        {
+          "id": "feat:base",
+          "kind": "box",
+          "params": {
+            "size": [
+              10,
+              10,
+              10
+            ]
+          },
+          "operation": "add"
+        },
+        {
+          "id": "feat:cut",
+          "kind": "box",
+          "params": {
+            "size": [
+              4,
+              4,
+              4
+            ],
+            "at": [
+              3,
+              3,
+              3
+            ],
+            "anchor": "corner"
+          },
+          "operation": "cut"
+        }
+      ],
+      "references": []
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:a",
+      "name": "a",
+      "part": "part:a"
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:a",
+      "occurrences": [
+        "occ:a"
+      ],
+      "formats": [
+        "stl"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "volume": "30000 - 125*pi - 2*pi*(5 + (10 - 3*pi)/(12 - 3*pi))*(1 - pi/4)",
+  "faces": {"plane": 6, "cylinder": 1, "torus": 1},
+  "solids": 1,
+  "shells": 1
+}

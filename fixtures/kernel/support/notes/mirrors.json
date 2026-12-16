@@ -1,0 +1,8 @@
+{
+  "kind": "support-note",
+  "question_id": "MIRRORS",
+  "summary": "X2.3 mirrored occurrences and transform mirrors.",
+  "open_question": "STEP transforms cannot mirror, so a mirrored occurrence needs its own mirrored geometry. Freeze how the reference writes mirrors and match it; also reconcile transform mirror semantics (transform mirror axis plane through about) against occurrence mirror plane/offset.",
+  "disposition": "required",
+  "status": "open_reference_freeze_pending"
+}

@@ -1,0 +1,10 @@
+{
+  "kind": "support-note",
+  "question_id": "A-A",
+  "summary": "B4: B = A; union and intersection equal A with 6 faces.",
+  "open_question": "Frozen 2026-12-15 (M5.1): A−A fails the build with BUILD_FAILED because OCCT Cut returns an empty shape and validate_solid rejects it (`Part b4 has no solid bodies`).",
+  "frozen_reference": "build failure: BUILD_FAILED, feature=null, param=null",
+  "fixture": "fixtures/kernel/M5/B4-cut-a-a",
+  "disposition": "required",
+  "status": "frozen_reference_outcome"
+}

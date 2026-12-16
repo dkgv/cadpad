@@ -1,0 +1,19 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "FE3 fillet on tangent seam edge",
+  "units": "mm",
+  "parts": [
+    {
+      "id": "part:box",
+      "name": "box",
+      "features": [
+        {"id": "feat:base", "kind": "box", "params": {"size": [20, 20, 20], "anchor": "corner"}},
+        {"id": "feat:round", "kind": "fillet", "params": {"radius": 2, "edges": [{"between": ["feat:base/top", "feat:base/y_min"], "count": 1}]}},
+        {"id": "feat:seam", "kind": "fillet", "params": {"radius": 1, "edges": [{"between": ["feat:base/top", "feat:round/surface"], "count": 1}]}}
+      ]
+    }
+  ],
+  "occurrences": [{"id": "occ:box", "name": "box", "part": "part:box"}],
+  "outputs": [{"id": "out:box", "occurrences": ["occ:box"]}]
+}

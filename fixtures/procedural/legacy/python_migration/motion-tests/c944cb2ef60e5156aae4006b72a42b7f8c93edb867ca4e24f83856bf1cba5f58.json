@@ -1,0 +1,29 @@
+{
+  "req:legacy-python": {
+    "kind": "requirement",
+    "draft": {
+      "ir_version": 1,
+      "id": "req:legacy-python",
+      "name": "Legacy Python intent",
+      "text": "The legacy Python bracket keeps its requirement entry during migration.",
+      "claims": []
+    },
+    "draft_diagnostics": [],
+    "draft_print": null,
+    "draft_hashes": null,
+    "approved": null,
+    "last_result": null,
+    "rerun_required": false
+  },
+  "__cadpad_project_settings_v1__": {
+    "project_settings": {
+      "max_states": 256
+    }
+  },
+  "retired-motion": {
+    "definition": {
+      "name": "Retired slider motion test"
+    },
+    "last_run": null
+  }
+}

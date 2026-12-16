@@ -1,0 +1,7 @@
+{
+  "volume": "2032*pi",
+  "bounds": [[-10, -10, -10], [10, 10, 10]],
+  "faces": {"plane": 6, "sphere": 1},
+  "solids": 1,
+  "shells": 1
+}

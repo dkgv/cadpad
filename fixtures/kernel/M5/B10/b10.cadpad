@@ -1,0 +1,18 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "B10 perpendicular cylinder intersection",
+  "units": "mm",
+  "parts": [
+    {
+      "id": "part:b10",
+      "name": "b10",
+      "features": [
+        {"id": "feat:x", "kind": "cylinder", "params": {"diameter": 10, "height": 40, "at": [-20, 0, 0], "axis": "x"}},
+        {"id": "feat:z", "kind": "cylinder", "operation": "intersect", "params": {"diameter": 16, "height": 40, "at": [0, 0, -20], "axis": "z"}}
+      ]
+    }
+  ],
+  "occurrences": [{"id": "occ:b10", "name": "b10", "part": "part:b10"}],
+  "outputs": [{"id": "out:b10", "occurrences": ["occ:b10"]}]
+}

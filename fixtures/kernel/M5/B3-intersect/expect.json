@@ -1,0 +1,7 @@
+{
+  "volume": "216",
+  "bounds": [[2, 2, 2], [8, 8, 8]],
+  "faces": {"plane": 6},
+  "solids": 1,
+  "shells": 1
+}

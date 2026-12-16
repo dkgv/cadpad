@@ -1,0 +1,18 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "B7 vertex-contact union boxes",
+  "units": "mm",
+  "parts": [
+    {
+      "id": "part:b7",
+      "name": "b7",
+      "features": [
+        {"id": "feat:a", "kind": "box", "params": {"size": [10, 10, 10], "anchor": "corner"}},
+        {"id": "feat:b", "kind": "box", "operation": "add", "params": {"size": [10, 10, 10], "at": [10, 10, 10], "anchor": "corner"}}
+      ]
+    }
+  ],
+  "occurrences": [{"id": "occ:b7", "name": "b7", "part": "part:b7"}],
+  "outputs": [{"id": "out:b7", "occurrences": ["occ:b7"]}]
+}

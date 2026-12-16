@@ -1,0 +1,8 @@
+{
+  "kind": "support-note",
+  "question_id": "VARIABLE_RADIUS",
+  "summary": "M12.9 variable-radius blends are not in the registry schema and finish_shape only accepts one constant radius.",
+  "open_question": "Treat variable-radius blends as an extension unless an approved workflow demonstrates them; current contract is constant positive radius per feature.",
+  "disposition": "extension",
+  "status": "extension_pending_owner_approval"
+}

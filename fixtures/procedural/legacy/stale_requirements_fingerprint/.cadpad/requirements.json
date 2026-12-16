@@ -1,0 +1,18 @@
+{
+  "req:stale": {
+    "kind": "requirement",
+    "draft": {
+      "ir_version": 1,
+      "id": "req:stale",
+      "name": "Stale catalog entry",
+      "text": "This catalog was edited after the manifest recorded its digest.",
+      "claims": []
+    },
+    "draft_diagnostics": [],
+    "draft_print": null,
+    "draft_hashes": null,
+    "approved": null,
+    "last_result": null,
+    "rerun_required": false
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "B3 contained intersection boxes",
+  "units": "mm",
+  "parts": [
+    {
+      "id": "part:b3",
+      "name": "b3",
+      "features": [
+        {"id": "feat:a", "kind": "box", "params": {"size": [10, 10, 10], "anchor": "corner"}},
+        {"id": "feat:b", "kind": "box", "operation": "intersect", "params": {"size": [6, 6, 6], "at": [2, 2, 2], "anchor": "corner"}}
+      ]
+    }
+  ],
+  "occurrences": [{"id": "occ:b3", "name": "b3", "part": "part:b3"}],
+  "outputs": [{"id": "out:b3", "occurrences": ["occ:b3"]}]
+}

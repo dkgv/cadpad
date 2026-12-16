@@ -1,0 +1,7 @@
+{
+  "kind": "support-note",
+  "summary": "M6 split: worker uses BRepAlgoAPI_Splitter with target as argument and tool as tool, returning the splitter shape.",
+  "open_question": "Freeze the result type (compound, multiple solids, separate instances/parts) and empty/coincident outcomes per M16 and D3.",
+  "disposition": "required",
+  "status": "open_reference_freeze_pending"
+}

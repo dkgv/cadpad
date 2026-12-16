@@ -1,0 +1,5 @@
+{
+  "volume": "1000 + 250*pi",
+  "solids": 2,
+  "shells": 2
+}

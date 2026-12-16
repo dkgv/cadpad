@@ -1,0 +1,64 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "hole pattern options",
+  "units": "mm",
+  "parameters": {},
+  "parts": [
+    {
+      "id": "part:a",
+      "name": "a",
+      "features": [
+        {
+          "id": "feat:base",
+          "kind": "box",
+          "params": {
+            "size": [
+              40,
+              30,
+              10
+            ]
+          }
+        },
+        {
+          "id": "feat:holes",
+          "kind": "hole_pattern",
+          "params": {
+            "diameter": 4,
+            "at": [
+              5,
+              5,
+              10
+            ],
+            "columns": 3,
+            "rows": 2,
+            "spacing_x": 10,
+            "spacing_y": 10,
+            "through": true,
+            "axis": "z"
+          },
+          "operation": "cut"
+        }
+      ],
+      "references": []
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:a",
+      "name": "a",
+      "part": "part:a"
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:a",
+      "occurrences": [
+        "occ:a"
+      ],
+      "formats": [
+        "stl"
+      ]
+    }
+  ]
+}

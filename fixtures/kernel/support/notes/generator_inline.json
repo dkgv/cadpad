@@ -1,0 +1,7 @@
+{
+  "kind": "support-note",
+  "summary": "B06 managed source contract requires source only in the managed digest-pinned store and rejects inline code; current GeneratorSource still carries Inline { code } as a documented divergence.",
+  "open_question": "Reconcile the inline generator variant before S01-S07 lands; generated features are validated against the registry before reaching the worker.",
+  "disposition": "unsupported",
+  "status": "open_reconciliation_pending"
+}

@@ -1,0 +1,7 @@
+{
+  "error": {
+    "code": "INVALID_EXPRESSION",
+    "feature": "feat:shell",
+    "param": "thickness"
+  }
+}

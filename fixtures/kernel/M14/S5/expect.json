@@ -1,0 +1,10 @@
+{
+  "volume": "35552 + 40*pi",
+  "faces": {"plane": 11, "cylinder": 4},
+  "solids": 1,
+  "shells": 1,
+  "reference_discrepancy": {
+    "build_failed": true,
+    "reason": "OCCT MakeThickSolidByJoin fails for shell top thickness 2 after r1 vertical fillet; analytic expectation kept per freeze rule (docs/kernel-decisions/freeze-notes.md, S5)."
+  }
+}

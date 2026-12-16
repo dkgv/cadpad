@@ -1,0 +1,61 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "mirrored occurrence",
+  "units": "mm",
+  "parameters": {},
+  "parts": [
+    {
+      "id": "part:a",
+      "name": "a",
+      "features": [
+        {
+          "id": "feat:base",
+          "kind": "box",
+          "params": {
+            "size": [
+              10,
+              10,
+              10
+            ]
+          }
+        }
+      ],
+      "references": []
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:a",
+      "name": "a",
+      "part": "part:a"
+    },
+    {
+      "id": "occ:mirror",
+      "name": "mirror",
+      "part": "part:a",
+      "mirror": {
+        "plane": "x",
+        "offset": 0
+      },
+      "position": [
+        20,
+        0,
+        0
+      ]
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:a",
+      "occurrences": [
+        "occ:a",
+        "occ:mirror"
+      ],
+      "formats": [
+        "step",
+        "stl"
+      ]
+    }
+  ]
+}

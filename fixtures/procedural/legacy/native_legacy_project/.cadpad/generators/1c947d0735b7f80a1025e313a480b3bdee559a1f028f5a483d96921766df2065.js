@@ -1,0 +1,1 @@
+function generate(inputs) { const b = cad.box("body", { size: [inputs.length, 4, 2] }); return { outputs: { top: b } }; }

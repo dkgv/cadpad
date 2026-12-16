@@ -1,0 +1,8 @@
+[
+  {
+    "generator": "gen:rib",
+    "api": 1,
+    "source_digest": "1c947d0735b7f80a1025e313a480b3bdee559a1f028f5a483d96921766df2065",
+    "runtime": "cadpad-bounded-js/1"
+  }
+]

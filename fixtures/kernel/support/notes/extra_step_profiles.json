@@ -1,0 +1,8 @@
+{
+  "kind": "support-note",
+  "question_id": "STEP_PROFILES",
+  "summary": "X1 requires STEP import for AP203/AP214/AP242; any additional application protocols or PMI profiles are extra capabilities.",
+  "open_question": "Treat additional STEP profiles beyond the required AP203/AP214/AP242 import scope as extensions until demonstrated by a supported workflow. Export schema is a separate open question.",
+  "disposition": "extension",
+  "status": "extension_pending_owner_approval"
+}

@@ -1,0 +1,10 @@
+{
+  "kind": "support-note",
+  "question_id": "SE2",
+  "summary": "M14 SE2: Box with shell faces=all.",
+  "open_question": "Frozen 2026-12-15 (M14.1): MakeThickSolidByJoin removes no material for faces=all; the worker reports SHELL_FAILED, feature=feat:shell, param=thickness (`inward offset removed no material ... no thinner wall was substituted`).",
+  "frozen_reference": "error: SHELL_FAILED, feature=feat:shell, param=thickness",
+  "fixture": "fixtures/kernel/M14/SE2",
+  "disposition": "required",
+  "status": "frozen_reference_outcome"
+}

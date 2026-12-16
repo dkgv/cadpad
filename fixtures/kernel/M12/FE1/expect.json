@@ -1,0 +1,7 @@
+{
+  "error": {
+    "code": "FILLET_RADIUS_TOO_LARGE",
+    "feature": "feat:round",
+    "param": "radius"
+  }
+}

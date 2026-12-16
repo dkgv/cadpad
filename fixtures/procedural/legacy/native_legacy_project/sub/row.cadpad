@@ -1,0 +1,62 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "Legacy nested row",
+  "description": "Middle level of the legacy nested assembly: pinned link to the version 0 leaf placed twice 20 mm apart on X",
+  "units": "mm",
+  "parameters": {
+    "pitch": {
+      "value": 20,
+      "unit": "mm",
+      "minimum": 5,
+      "maximum": 200,
+      "description": "Centre distance between the two leaf instances"
+    }
+  },
+  "materials": {
+    "steel": {
+      "density_kg_m3": 7850
+    }
+  },
+  "parts": [
+    {
+      "id": "part:row",
+      "name": "row",
+      "link": {
+        "path": "sub/leaf.cadpad",
+        "digest": "25478577f4c68efb3e1a8d306de0dae781d0cfbf8998cb12bfa8faf52a6a5fbb",
+        "revision": "25478577f4c68efb3e1a8d306de0dae781d0cfbf8998cb12bfa8faf52a6a5fbb"
+      }
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:first",
+      "name": "first",
+      "part": "part:row"
+    },
+    {
+      "id": "occ:second",
+      "name": "second",
+      "part": "part:row",
+      "position": [
+        "pitch",
+        0,
+        0
+      ]
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:row",
+      "occurrences": [
+        "occ:first",
+        "occ:second"
+      ],
+      "formats": [
+        "step",
+        "stl"
+      ]
+    }
+  ]
+}

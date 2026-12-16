@@ -1,0 +1,21 @@
+{
+  "req:legacy-assembly": {
+    "kind": "requirement",
+    "draft": {
+      "ir_version": 1,
+      "id": "req:legacy-assembly",
+      "name": "Legacy assembly intent",
+      "text": "The legacy assembly keeps its recorded intent when migrated.",
+      "claims": []
+    },
+    "draft_diagnostics": [],
+    "draft_print": null,
+    "draft_hashes": null,
+    "approved": null,
+    "last_result": null,
+    "rerun_required": false
+  },
+  "__cadpad_project_settings_v1__": {
+    "project_settings": {}
+  }
+}

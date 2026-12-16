@@ -1,0 +1,5 @@
+{
+  "kind": "support-note",
+  "summary": "Operation combinations not listed in registry OperationSpec.operations are rejected by the generated JSON Schema and check_operation with UNSUPPORTED_OPERATION.",
+  "status": "explicit_unsupported"
+}

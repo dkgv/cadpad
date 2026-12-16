@@ -1,0 +1,6 @@
+{
+  "volume": "33080 + 658*pi",
+  "faces": {"plane": 11, "cylinder": 8},
+  "solids": 1,
+  "shells": 1
+}

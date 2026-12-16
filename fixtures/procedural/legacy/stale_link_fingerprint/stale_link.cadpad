@@ -1,0 +1,39 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "Stale linked model",
+  "description": "The leaf bytes changed after this link was pinned; compiling must fail closed instead of rebinding",
+  "units": "mm",
+  "parameters": {},
+  "parts": [
+    {
+      "id": "part:block",
+      "name": "block",
+      "link": {
+        "path": "leaf.cadpad",
+        "part": "part:block",
+        "digest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "revision": "1111111111111111111111111111111111111111111111111111111111111111"
+      }
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:block",
+      "name": "block",
+      "part": "part:block"
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:block",
+      "occurrences": [
+        "occ:block"
+      ],
+      "formats": [
+        "step",
+        "stl"
+      ]
+    }
+  ]
+}
