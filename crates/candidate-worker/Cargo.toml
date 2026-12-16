@@ -1,0 +1,25 @@
+[package]
+name = "cadpad-candidate-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust candidate geometry worker implementing the Cadpad native JSON-RPC v1 box vertical slice"
+
+[lib]
+name = "cadpad_candidate_worker"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cadpad-native-worker"
+path = "src/main.rs"
+
+[[bin]]
+name = "cadpad-native-worker-candidate"
+path = "src/main.rs"
+
+
+[dependencies]
+cadpad-core = { path = "../core" }
+cadpad-kernel = { path = "../cadpad-kernel" }
+serde_json.workspace = true
+sha2.workspace = true

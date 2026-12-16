@@ -1,0 +1,1285 @@
+//! Exact kernel-topology builders for the candidate worker's analytic shapes.
+//!
+//! [`to_brep`] turns a supported legacy [`Shape`] into a [`BrepShape`] with
+//! typed surfaces and curves, pcurves on every edge use whose pcurve is exactly
+//! representable (lines in parameter space), and seam edges carrying two
+//! opposite-orientation pcurves. Persistent roles are carried over generically:
+//! the source shape's `feature_roles()` are attached to the kernel face whose
+//! `FaceInfo` (surface type, center, normal, radius, area) matches exactly one
+//! source face. Anything that cannot be converted or matched returns `None`
+//! and the caller keeps the legacy path.
+//!
+//! Conventions (OCC style, matching the kernel validity checker): a face's
+//! loops run counter-clockwise about the surface's natural normal; the face
+//! occurrence is `Reversed` when that normal points into the material.
+
+use crate::brep::{BrepShape, MATCH_TOLERANCE, dr};
+use crate::geometry::Mat3;
+use crate::primitives::{ConeShape, CylinderShape, FaceInfo, Shape, SphereShape};
+use crate::profile::{ExtrudeShape, ProfileSegment};
+use cadpad_kernel::curves::{Arc as KArc, Circle};
+use cadpad_kernel::geom::{CurveGeom, SurfaceGeom, curve_handle, surface_handle};
+use cadpad_kernel::math::{Direction3, Point2, Point3, Quaternion, Transform3, Vector3};
+use cadpad_kernel::surfaces::{Cone, Cylinder, ParameterCurve, Plane, Sphere};
+use cadpad_kernel::topology::{Orientation, Shape as KShape, ShapeId, Topology};
+use std::collections::BTreeMap;
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+/// Vertex merge distance. Must stay below the topology confusion tolerance so
+/// a merged vertex still lies on every curve end that produced it.
+const VERTEX_TOLERANCE: f64 = 5.0e-8;
+/// Relative area agreement required between a source face and a kernel face.
+const AREA_RELATIVE: f64 = 1.0e-6;
+
+fn p3(a: [f64; 3]) -> Point3 {
+    Point3::new(a[0], a[1], a[2])
+}
+
+fn v3(a: [f64; 3]) -> Vector3 {
+    Vector3::new(a[0], a[1], a[2])
+}
+
+fn d3(a: [f64; 3]) -> Option<Direction3> {
+    Direction3::new(v3(a))
+}
+
+fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn scale3(a: [f64; 3], f: f64) -> [f64; 3] {
+    [a[0] * f, a[1] * f, a[2] * f]
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn neg3(a: [f64; 3]) -> [f64; 3] {
+    [-a[0], -a[1], -a[2]]
+}
+
+// ---------------------------------------------------------------------------
+// Topology builder
+// ---------------------------------------------------------------------------
+
+struct EdgeRecord {
+    shape: KShape,
+    curve: CurveGeom,
+    start: Point3,
+    end: Point3,
+}
+
+/// One edge use in a loop. `pcurve` runs along the forward direction of the
+/// edge curve.
+#[derive(Clone)]
+struct Use {
+    edge: usize,
+    forward: bool,
+    pcurve: Option<ParameterCurve>,
+}
+
+impl Use {
+    fn plain(edge: usize, forward: bool) -> Self {
+        Self {
+            edge,
+            forward,
+            pcurve: None,
+        }
+    }
+
+    fn with(edge: usize, forward: bool, start: [f64; 2], end: [f64; 2]) -> Self {
+        Self {
+            edge,
+            forward,
+            pcurve: Some(ParameterCurve::line(
+                Point2::new(start[0], start[1]),
+                Point2::new(end[0], end[1]),
+            )),
+        }
+    }
+}
+
+struct Builder {
+    topology: Topology,
+    vertices: Vec<(Point3, KShape)>,
+    edges: Vec<EdgeRecord>,
+}
+
+impl Builder {
+    fn new() -> Self {
+        Self {
+            topology: Topology::new(),
+            vertices: Vec::new(),
+            edges: Vec::new(),
+        }
+    }
+
+    fn vertex(&mut self, point: Point3) -> KShape {
+        for (existing, shape) in &self.vertices {
+            if existing.distance(point) <= VERTEX_TOLERANCE {
+                return *shape;
+            }
+        }
+        let shape = self.topology.add_vertex(point);
+        self.vertices.push((point, shape));
+        shape
+    }
+
+    /// Add an edge along `curve` over `range`; vertices come from the curve.
+    fn edge(&mut self, curve: CurveGeom, range: (f64, f64)) -> Option<usize> {
+        let start = curve.eval(range.0);
+        let end = curve.eval(range.1);
+        let start_vertex = self.vertex(start);
+        let end_vertex = self.vertex(end);
+        let shape = self
+            .topology
+            .add_edge(curve_handle(curve.clone()), range, start_vertex, end_vertex)
+            .ok()?;
+        self.edges.push(EdgeRecord {
+            shape,
+            curve,
+            start,
+            end,
+        });
+        Some(self.edges.len() - 1)
+    }
+
+    fn segment(&mut self, start: [f64; 3], end: [f64; 3]) -> Option<usize> {
+        self.edge(
+            CurveGeom::Segment {
+                start: p3(start),
+                end: p3(end),
+            },
+            (0.0, 1.0),
+        )
+    }
+
+    /// Find the line edge between two points (either direction) or create it.
+    /// Returns the edge and whether travelling `a -> b` follows the edge.
+    fn line_between(&mut self, a: [f64; 3], b: [f64; 3]) -> Option<(usize, bool)> {
+        let (pa, pb) = (p3(a), p3(b));
+        for (index, record) in self.edges.iter().enumerate() {
+            if !matches!(record.curve, CurveGeom::Segment { .. }) {
+                continue;
+            }
+            if record.start.distance(pa) <= VERTEX_TOLERANCE
+                && record.end.distance(pb) <= VERTEX_TOLERANCE
+            {
+                return Some((index, true));
+            }
+            if record.start.distance(pb) <= VERTEX_TOLERANCE
+                && record.end.distance(pa) <= VERTEX_TOLERANCE
+            {
+                return Some((index, false));
+            }
+        }
+        self.segment(a, b).map(|index| (index, true))
+    }
+
+    /// Edge use on a planar face; line edges get an exact pcurve.
+    fn plane_use(&self, edge: usize, forward: bool, plane: &Plane) -> Use {
+        let record = &self.edges[edge];
+        let pcurve = match record.curve {
+            CurveGeom::Segment { .. } | CurveGeom::Line(_) => {
+                let uv = |point: Point3| {
+                    let d = point - plane.origin;
+                    Point2::new(d.dot(plane.x_axis.as_vector()), d.dot(plane.y_axis()))
+                };
+                Some(ParameterCurve::line(uv(record.start), uv(record.end)))
+            }
+            _ => None,
+        };
+        Use {
+            edge,
+            forward,
+            pcurve,
+        }
+    }
+
+    fn face(
+        &mut self,
+        surface: SurfaceGeom,
+        reversed: bool,
+        loops: &[Vec<Use>],
+    ) -> Option<KShape> {
+        let mut wires = Vec::with_capacity(loops.len());
+        for uses in loops {
+            let edges: Vec<KShape> = uses
+                .iter()
+                .map(|u| self.edges[u.edge].shape.with_orientation(orientation(u.forward)))
+                .collect();
+            wires.push(self.topology.add_wire(&edges).ok()?);
+        }
+        let (outer, inner) = wires.split_first()?;
+        let face = self
+            .topology
+            .add_face(Some(surface_handle(surface)), *outer, inner)
+            .ok()?;
+        for uses in loops {
+            for u in uses {
+                if let Some(pcurve) = &u.pcurve {
+                    self.topology
+                        .attach_oriented_pcurve(
+                            face.id(),
+                            self.edges[u.edge].shape.id(),
+                            orientation(u.forward),
+                            pcurve.clone(),
+                        )
+                        .ok()?;
+                }
+            }
+        }
+        Some(if reversed {
+            face.with_orientation(Orientation::Reversed)
+        } else {
+            face
+        })
+    }
+
+    fn finish(mut self, faces: &[KShape]) -> Option<(Topology, KShape)> {
+        let shell = self.topology.add_shell(faces).ok()?;
+        let solid = self.topology.add_solid(&[shell]).ok()?;
+        Some((self.topology, solid))
+    }
+}
+
+fn orientation(forward: bool) -> Orientation {
+    if forward {
+        Orientation::Forward
+    } else {
+        Orientation::Reversed
+    }
+}
+
+fn plane_surface(origin: [f64; 3], normal: [f64; 3], x_hint: [f64; 3]) -> Option<Plane> {
+    Plane::with_x_axis(p3(origin), d3(normal)?, d3(x_hint)?)
+}
+
+// ---------------------------------------------------------------------------
+// Primitive recipes
+// ---------------------------------------------------------------------------
+
+fn build_box(shape: &crate::geometry::BoxShape) -> Option<(Topology, KShape)> {
+    let mut builder = Builder::new();
+    let mut faces = Vec::with_capacity(6);
+    for index in 0..6 {
+        let corners = shape.face_corners(index);
+        let normal = crate::geometry::BoxShape::face_normals()[index];
+        let x_hint = [
+            corners[1][0] - corners[0][0],
+            corners[1][1] - corners[0][1],
+            corners[1][2] - corners[0][2],
+        ];
+        let plane = plane_surface(corners[0], normal, x_hint)?;
+        let mut uses = Vec::with_capacity(4);
+        for slot in 0..4 {
+            let (edge, forward) =
+                builder.line_between(corners[slot], corners[(slot + 1) % 4])?;
+            uses.push(builder.plane_use(edge, forward, &plane));
+        }
+        faces.push(builder.face(SurfaceGeom::Plane(plane), false, &[uses])?);
+    }
+    builder.finish(&faces)
+}
+
+fn circle_edge(
+    builder: &mut Builder,
+    center: [f64; 3],
+    normal: [f64; 3],
+    x_axis: [f64; 3],
+    radius: f64,
+) -> Option<usize> {
+    let circle = Circle::with_x_axis(p3(center), d3(normal)?, d3(x_axis)?, radius)?;
+    builder.edge(CurveGeom::Circle(circle), (0.0, TAU))
+}
+
+fn build_cylinder(shape: &CylinderShape) -> Option<(Topology, KShape)> {
+    let (u, _v, d) = shape.axis.basis();
+    let r = shape.radius;
+    let h = shape.height;
+    let top = add3(shape.base, scale3(d, h));
+    let mut builder = Builder::new();
+    let bottom_circle = circle_edge(&mut builder, shape.base, d, u, r)?;
+    let top_circle = circle_edge(&mut builder, top, d, u, r)?;
+    let seam = builder.segment(
+        add3(shape.base, scale3(u, r)),
+        add3(top, scale3(u, r)),
+    )?;
+    let lateral = Cylinder::with_x_axis(p3(shape.base), d3(d)?, d3(u)?, r)?;
+    let lateral_face = builder.face(
+        SurfaceGeom::Cylinder(lateral),
+        false,
+        &[vec![
+            Use::with(bottom_circle, true, [0.0, 0.0], [TAU, 0.0]),
+            Use::with(seam, true, [TAU, 0.0], [TAU, h]),
+            Use::with(top_circle, false, [0.0, h], [TAU, h]),
+            Use::with(seam, false, [0.0, 0.0], [0.0, h]),
+        ]],
+    )?;
+    let top_plane = plane_surface(top, d, u)?;
+    let top_face = builder.face(
+        SurfaceGeom::Plane(top_plane),
+        false,
+        &[vec![Use::plain(top_circle, true)]],
+    )?;
+    let bottom_plane = plane_surface(shape.base, neg3(d), u)?;
+    let bottom_face = builder.face(
+        SurfaceGeom::Plane(bottom_plane),
+        false,
+        &[vec![Use::plain(bottom_circle, false)]],
+    )?;
+    builder.finish(&[lateral_face, top_face, bottom_face])
+}
+
+fn build_cone(shape: &ConeShape) -> Option<(Topology, KShape)> {
+    let (r0, r1) = (shape.bottom_radius, shape.top_radius);
+    if !(r0 >= 0.0 && r1 >= 0.0) || (r0 - r1).abs() <= 1.0e-9 || r0.max(r1) <= 0.0 {
+        return None;
+    }
+    let (u, _v, d) = shape.axis.basis();
+    let h = shape.height;
+    let top = add3(shape.base, scale3(d, h));
+    let widening = r1 > r0;
+    let axis = if widening { d } else { neg3(d) };
+    let (small_center, small_radius, big_center, big_radius) = if widening {
+        (shape.base, r0, top, r1)
+    } else {
+        (top, r1, shape.base, r0)
+    };
+    let tangent = (big_radius - small_radius) / h;
+    let half_angle = tangent.atan();
+    let v_small = small_radius / tangent;
+    let v_big = big_radius / tangent;
+    let apex = add3(small_center, scale3(axis, -v_small));
+    let cone = Cone::with_x_axis(p3(apex), d3(axis)?, d3(u)?, half_angle)?;
+    let x = dr(cone.x_axis);
+
+    let mut builder = Builder::new();
+    let small_circle = if small_radius > 0.0 {
+        Some(circle_edge(&mut builder, small_center, axis, x, small_radius)?)
+    } else {
+        None
+    };
+    let big_circle = circle_edge(&mut builder, big_center, axis, x, big_radius)?;
+    let seam_start = if small_radius > 0.0 {
+        add3(small_center, scale3(x, small_radius))
+    } else {
+        apex
+    };
+    let seam = builder.segment(seam_start, add3(big_center, scale3(x, big_radius)))?;
+
+    let mut lateral_loop = Vec::new();
+    if let Some(small) = small_circle {
+        lateral_loop.push(Use::with(small, true, [0.0, v_small], [TAU, v_small]));
+        lateral_loop.push(Use::with(seam, true, [TAU, v_small], [TAU, v_big]));
+        lateral_loop.push(Use::with(big_circle, false, [0.0, v_big], [TAU, v_big]));
+        lateral_loop.push(Use::with(seam, false, [0.0, v_small], [0.0, v_big]));
+    } else {
+        lateral_loop.push(Use::with(seam, true, [TAU, 0.0], [TAU, v_big]));
+        lateral_loop.push(Use::with(big_circle, false, [0.0, v_big], [TAU, v_big]));
+        lateral_loop.push(Use::with(seam, false, [0.0, 0.0], [0.0, v_big]));
+    }
+    let lateral = builder.face(SurfaceGeom::Cone(cone), false, &[lateral_loop])?;
+
+    // Source face order: side, top cap (if any), bottom cap (if any).
+    let mut faces = vec![lateral];
+    let top_is_big = widening;
+    for at_top in [true, false] {
+        let (circle, center, radius, outward) = if at_top == top_is_big {
+            (Some(big_circle), big_center, big_radius, axis)
+        } else {
+            (small_circle, small_center, small_radius, neg3(axis))
+        };
+        let Some(circle) = circle else { continue };
+        if radius <= 0.0 {
+            continue;
+        }
+        let plane = plane_surface(center, outward, x)?;
+        // The circle is oriented about +axis; a cap facing -axis walks it
+        // backwards.
+        let forward = dot3(outward, axis) > 0.0;
+        faces.push(builder.face(
+            SurfaceGeom::Plane(plane),
+            false,
+            &[vec![Use::plain(circle, forward)]],
+        )?);
+    }
+    builder.finish(&faces)
+}
+
+fn build_sphere(shape: &SphereShape) -> Option<(Topology, KShape)> {
+    let center = p3(shape.center);
+    let sphere = Sphere::with_x_axis(center, Direction3::Z, Direction3::X, shape.radius)?;
+    // Meridian at longitude 0 from the south to the north pole, parameterized
+    // by latitude.
+    let meridian = Circle::with_x_axis(
+        center,
+        d3([0.0, -1.0, 0.0])?,
+        Direction3::X,
+        shape.radius,
+    )?;
+    let mut builder = Builder::new();
+    let south_pt = add3(shape.center, [0.0, 0.0, -shape.radius]);
+    let north_pt = add3(shape.center, [0.0, 0.0, shape.radius]);
+    let south_pole = builder.segment(south_pt, south_pt)?;
+    let north_pole = builder.segment(north_pt, north_pt)?;
+    let seam = builder.edge(
+        CurveGeom::Arc(KArc::new(meridian, -FRAC_PI_2, PI)),
+        (-FRAC_PI_2, FRAC_PI_2),
+    )?;
+    let face = builder.face(
+        SurfaceGeom::Sphere(sphere),
+        false,
+        &[vec![
+            Use::with(south_pole, true, [0.0, -FRAC_PI_2], [TAU, -FRAC_PI_2]),
+            Use::with(seam, true, [TAU, -FRAC_PI_2], [TAU, FRAC_PI_2]),
+            Use::with(north_pole, false, [0.0, FRAC_PI_2], [TAU, FRAC_PI_2]),
+            Use::with(seam, false, [0.0, -FRAC_PI_2], [0.0, FRAC_PI_2]),
+        ]],
+    )?;
+    builder.finish(&[face])
+}
+
+fn build_extrude(shape: &ExtrudeShape) -> Option<(Topology, KShape)> {
+    if shape.profile.loops().any(|(l, _)| l.curve().is_some()) {
+        return None;
+    }
+    let (u, v, d) = shape.frame();
+    let (s0, s1) = shape.s_range();
+    let height = shape.height;
+    if !(height > 0.0) {
+        return None;
+    }
+    let a = cross3(u, v);
+    // +1 when the profile frame is right-handed with the extrusion direction.
+    let handed: f64 = if dot3(a, d) > 0.0 { 1.0 } else { -1.0 };
+    let up = handed > 0.0;
+    let at = |uv: [f64; 2], s: f64| shape.map_point(uv, s);
+
+    struct SegmentEdges {
+        bottom: usize,
+        top: usize,
+        /// Whether travelling the profile segment follows the edge direction.
+        follows: bool,
+        /// Vertical edge at the segment's start and end vertex.
+        vertical_start: usize,
+        vertical_end: usize,
+        lower_angle: f64,
+        upper_angle: f64,
+        /// True if the vertical at `lower_angle` is the segment's start.
+        lower_is_start: bool,
+    }
+
+    let mut builder = Builder::new();
+    let mut loops_edges: Vec<(Vec<SegmentEdges>, bool)> = Vec::new();
+    // Bottom/top edges first (bottom ring then top ring), then verticals.
+    let mut bottoms: Vec<Vec<(usize, bool, f64, f64)>> = Vec::new();
+    let mut tops: Vec<Vec<usize>> = Vec::new();
+    for (profile_loop, _) in shape.profile.loops() {
+        let mut loop_bottoms = Vec::new();
+        for segment in &profile_loop.segments {
+            let entry = match segment {
+                ProfileSegment::Line { start, end } => {
+                    let edge = builder.segment(at(*start, s0), at(*end, s0))?;
+                    (edge, true, 0.0, 0.0)
+                }
+                ProfileSegment::Arc {
+                    center,
+                    radius,
+                    start_angle,
+                    sweep,
+                    ..
+                } => {
+                    let circle =
+                        Circle::with_x_axis(p3(at(*center, s0)), d3(a)?, d3(u)?, *radius)?;
+                    let (lo, hi) = if *sweep > 0.0 {
+                        (*start_angle, *start_angle + *sweep)
+                    } else {
+                        (*start_angle + *sweep, *start_angle)
+                    };
+                    let edge = builder.edge(CurveGeom::Circle(circle), (lo, hi))?;
+                    (edge, *sweep > 0.0, lo, hi)
+                }
+            };
+            loop_bottoms.push(entry);
+        }
+        bottoms.push(loop_bottoms);
+    }
+    for (index, (profile_loop, _)) in shape.profile.loops().enumerate() {
+        let mut loop_tops = Vec::new();
+        for (k, segment) in profile_loop.segments.iter().enumerate() {
+            let edge = match segment {
+                ProfileSegment::Line { start, end } => {
+                    builder.segment(at(*start, s1), at(*end, s1))?
+                }
+                ProfileSegment::Arc { center, radius, .. } => {
+                    let circle =
+                        Circle::with_x_axis(p3(at(*center, s1)), d3(a)?, d3(u)?, *radius)?;
+                    let (_, _, lo, hi) = bottoms[index][k];
+                    builder.edge(CurveGeom::Circle(circle), (lo, hi))?
+                }
+            };
+            loop_tops.push(edge);
+        }
+        tops.push(loop_tops);
+    }
+    let mut verticals: Vec<Vec<usize>> = Vec::new();
+    for (profile_loop, _) in shape.profile.loops() {
+        let mut loop_verticals = Vec::new();
+        for segment in &profile_loop.segments {
+            let start = segment.start();
+            loop_verticals.push(builder.segment(at(start, s0), at(start, s1))?);
+        }
+        verticals.push(loop_verticals);
+    }
+    for (index, (profile_loop, is_hole)) in shape.profile.loops().enumerate() {
+        let count = profile_loop.segments.len();
+        let mut segments = Vec::with_capacity(count);
+        for (k, segment) in profile_loop.segments.iter().enumerate() {
+            let (bottom, follows, lo, hi) = bottoms[index][k];
+            let lower_is_start = match segment {
+                ProfileSegment::Arc { sweep, .. } => *sweep > 0.0,
+                ProfileSegment::Line { .. } => true,
+            };
+            segments.push(SegmentEdges {
+                bottom,
+                top: tops[index][k],
+                follows,
+                vertical_start: verticals[index][k],
+                vertical_end: verticals[index][(k + 1) % count],
+                lower_angle: lo,
+                upper_angle: hi,
+                lower_is_start,
+            });
+        }
+        loops_edges.push((segments, is_hole));
+    }
+
+    // Caps. Index 0 faces -d at s0, index 1 faces +d at s1.
+    let mut faces = Vec::new();
+    for (cap_top, s) in [(false, s0), (true, s1)] {
+        let outward = if cap_top { d } else { neg3(d) };
+        let plane = plane_surface(at([0.0, 0.0], s), outward, u)?;
+        let along_profile = dot3(outward, a) > 0.0;
+        let mut loops = Vec::new();
+        for (segments, _) in &loops_edges {
+            let mut uses = Vec::with_capacity(segments.len());
+            let ordered: Vec<&SegmentEdges> = if along_profile {
+                segments.iter().collect()
+            } else {
+                segments.iter().rev().collect()
+            };
+            for segment in ordered {
+                let edge = if cap_top { segment.top } else { segment.bottom };
+                let forward = if along_profile {
+                    segment.follows
+                } else {
+                    !segment.follows
+                };
+                uses.push(builder.plane_use(edge, forward, &plane));
+            }
+            loops.push(uses);
+        }
+        faces.push(builder.face(SurfaceGeom::Plane(plane), false, &loops)?);
+    }
+
+    // Side faces: outer loop segments then hole segments.
+    for (index, (profile_loop, _)) in shape.profile.loops().enumerate() {
+        let segments = &loops_edges[index].0;
+        for (k, segment) in profile_loop.segments.iter().enumerate() {
+            let edges = &segments[k];
+            match segment {
+                ProfileSegment::Line { start, end } => {
+                    let dx = end[0] - start[0];
+                    let dy = end[1] - start[1];
+                    let outward = add3(scale3(u, dy), scale3(v, -dx));
+                    let tangent = add3(scale3(u, dx), scale3(v, dy));
+                    let plane = plane_surface(at(*start, s0), outward, tangent)?;
+                    let uses = if up {
+                        vec![
+                            builder.plane_use(edges.bottom, true, &plane),
+                            builder.plane_use(edges.vertical_end, true, &plane),
+                            builder.plane_use(edges.top, false, &plane),
+                            builder.plane_use(edges.vertical_start, false, &plane),
+                        ]
+                    } else {
+                        vec![
+                            builder.plane_use(edges.vertical_start, true, &plane),
+                            builder.plane_use(edges.top, true, &plane),
+                            builder.plane_use(edges.vertical_end, false, &plane),
+                            builder.plane_use(edges.bottom, false, &plane),
+                        ]
+                    };
+                    faces.push(builder.face(SurfaceGeom::Plane(plane), false, &[uses])?);
+                }
+                ProfileSegment::Arc {
+                    center,
+                    radius,
+                    sweep,
+                    ..
+                } => {
+                    let s_low = if up { s0 } else { s1 };
+                    let origin = at(*center, s_low);
+                    let radial = add3(
+                        scale3(u, edges.lower_angle.cos()),
+                        scale3(v, edges.lower_angle.sin()),
+                    );
+                    let cylinder =
+                        Cylinder::with_x_axis(p3(origin), d3(a)?, d3(radial)?, *radius)?;
+                    let span = edges.upper_angle - edges.lower_angle;
+                    let (low_edge, high_edge) = if up {
+                        (edges.bottom, edges.top)
+                    } else {
+                        (edges.top, edges.bottom)
+                    };
+                    let (left, right) = if edges.lower_is_start {
+                        (edges.vertical_start, edges.vertical_end)
+                    } else {
+                        (edges.vertical_end, edges.vertical_start)
+                    };
+                    // Verticals run s0 -> s1; they go "up" in the surface's
+                    // axial coordinate exactly when the frame is right-handed.
+                    let vertical_pcurve = |at_u: f64| {
+                        if up {
+                            ([at_u, 0.0], [at_u, height])
+                        } else {
+                            ([at_u, height], [at_u, 0.0])
+                        }
+                    };
+                    let (right_start, right_end) = vertical_pcurve(span);
+                    let (left_start, left_end) = vertical_pcurve(0.0);
+                    let reversed = *sweep < 0.0;
+                    let mut uses = vec![
+                        Use::with(low_edge, true, [0.0, 0.0], [span, 0.0]),
+                        Use::with(right, up, right_start, right_end),
+                        Use::with(high_edge, false, [0.0, height], [span, height]),
+                        Use::with(left, !up, left_start, left_end),
+                    ];
+                    if reversed {
+                        uses.reverse();
+                        for u in &mut uses {
+                            u.forward = !u.forward;
+                        }
+                    }
+                    // The cylinder's natural normal points away from its
+                    // axis; the material lies inside only for CCW arcs.
+                    faces.push(builder.face(
+                        SurfaceGeom::Cylinder(cylinder),
+                        reversed,
+                        &[uses],
+                    )?);
+                }
+            }
+        }
+    }
+    builder.finish(&faces)
+}
+
+// ---------------------------------------------------------------------------
+// Face matching and role transfer
+// ---------------------------------------------------------------------------
+
+fn close(a: f64, b: f64, tolerance: f64) -> bool {
+    (a - b).abs() <= tolerance
+}
+
+fn faces_match(source: &FaceInfo, kernel: &FaceInfo) -> bool {
+    if source.type_code != kernel.type_code {
+        return false;
+    }
+    let scale = source.area.abs().max(kernel.area.abs()).max(1.0);
+    if !close(source.area, kernel.area, AREA_RELATIVE * scale) {
+        return false;
+    }
+    let center_tolerance = MATCH_TOLERANCE * 10.0
+        + 1.0e-9 * source.center.iter().map(|c| c.abs()).fold(0.0, f64::max);
+    if (0..3).any(|axis| !close(source.center[axis], kernel.center[axis], center_tolerance)) {
+        return false;
+    }
+    match (source.normal, kernel.normal) {
+        (Some(a), Some(b)) => {
+            if (0..3).any(|axis| !close(a[axis], b[axis], 1.0e-6)) {
+                return false;
+            }
+        }
+        (None, None) => {}
+        _ => return false,
+    }
+    let optional = |a: Option<f64>, b: Option<f64>| match (a, b) {
+        (Some(a), Some(b)) => close(a, b, MATCH_TOLERANCE * 10.0),
+        (None, None) => true,
+        _ => false,
+    };
+    if !optional(source.radius, kernel.radius) {
+        return false;
+    }
+    match (
+        source.bottom_radius,
+        source.top_radius,
+        kernel.bottom_radius,
+        kernel.top_radius,
+    ) {
+        (Some(sb), Some(st), Some(kb), Some(kt)) => {
+            let direct = close(sb, kb, MATCH_TOLERANCE * 10.0) && close(st, kt, MATCH_TOLERANCE * 10.0);
+            let swapped = close(sb, kt, MATCH_TOLERANCE * 10.0) && close(st, kb, MATCH_TOLERANCE * 10.0);
+            direct || swapped
+        }
+        (None, None, None, None) => true,
+        _ => false,
+    }
+}
+
+/// Map every source face index to its unique matching kernel face index.
+fn match_faces(source: &Shape, brep: &BrepShape) -> Option<Vec<usize>> {
+    let count = source.face_count();
+    if count != brep.face_count() {
+        return None;
+    }
+    let kernel: Vec<FaceInfo> = (0..count).map(|index| brep.face_info(index)).collect();
+    let mut mapping = Vec::with_capacity(count);
+    let mut used = vec![false; count];
+    for index in 0..count {
+        let info = source.face_info(index);
+        let mut candidates = (0..count).filter(|j| faces_match(&info, &kernel[*j]));
+        let found = candidates.next()?;
+        if candidates.next().is_some() || used[found] {
+            return None;
+        }
+        used[found] = true;
+        mapping.push(found);
+    }
+    Some(mapping)
+}
+
+fn assign_roles(source: &Shape, mut brep: BrepShape, mapping: &[usize]) -> Option<BrepShape> {
+    let mut roles: Vec<Vec<String>> = vec![Vec::new(); brep.face_count()];
+    for (role, index) in source.feature_roles() {
+        let target = *mapping.get(index)?;
+        roles[target].push(role);
+    }
+    brep = brep.with_roles(roles);
+    Some(brep)
+}
+
+// ---------------------------------------------------------------------------
+// Conversion
+// ---------------------------------------------------------------------------
+
+fn quaternion_from_matrix(matrix: &Mat3) -> Option<Quaternion> {
+    let m = matrix.0;
+    let trace = m[0][0] + m[1][1] + m[2][2];
+    let (w, x, y, z) = if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0;
+        (0.25 * s, (m[2][1] - m[1][2]) / s, (m[0][2] - m[2][0]) / s, (m[1][0] - m[0][1]) / s)
+    } else if m[0][0] > m[1][1] && m[0][0] > m[2][2] {
+        let s = (1.0 + m[0][0] - m[1][1] - m[2][2]).sqrt() * 2.0;
+        ((m[2][1] - m[1][2]) / s, 0.25 * s, (m[0][1] + m[1][0]) / s, (m[0][2] + m[2][0]) / s)
+    } else if m[1][1] > m[2][2] {
+        let s = (1.0 + m[1][1] - m[0][0] - m[2][2]).sqrt() * 2.0;
+        ((m[0][2] - m[2][0]) / s, (m[0][1] + m[1][0]) / s, 0.25 * s, (m[1][2] + m[2][1]) / s)
+    } else {
+        let s = (1.0 + m[2][2] - m[0][0] - m[1][1]).sqrt() * 2.0;
+        ((m[1][0] - m[0][1]) / s, (m[0][2] + m[2][0]) / s, (m[1][2] + m[2][1]) / s, 0.25 * s)
+    };
+    Quaternion::new(w, x, y, z)
+}
+
+fn build_geometry(shape: &Shape) -> Option<(Topology, KShape)> {
+    match shape {
+        Shape::Box(s) => build_box(s),
+        Shape::Cylinder(s) => build_cylinder(s),
+        Shape::Cone(s) => build_cone(s),
+        Shape::Sphere(s) => build_sphere(s),
+        Shape::Extrude(s) => build_extrude(s),
+        Shape::CylinderWithHole(s) => build_extrude(&s.extrude_shape()),
+        Shape::ChamferedBox(s) => build_extrude(&s.extrude),
+        Shape::ProfiledBox(s) => build_extrude(&s.extrude),
+        Shape::FilletedExtrude(s) => build_extrude(&s.extrude),
+        _ => None,
+    }
+}
+
+fn replay_boolean_operands(boolean: &crate::booleans::BooleanBoxShape) -> Option<BrepShape> {
+    let first = boolean.operands.first()?;
+    if !matches!(first.operation.as_str(), "add" | "fuse") {
+        return None;
+    }
+    if !boolean.operands[1..]
+        .iter()
+        .all(|op| matches!(op.operation.as_str(), "add" | "fuse" | "cut" | "intersect"))
+    {
+        return None;
+    }
+    let mut current = Shape::Box(crate::geometry::BoxShape {
+        min: first.min,
+        max: first.max,
+        feature_id: first.feature_id.clone(),
+    });
+    for op in &boolean.operands[1..] {
+        let tool = Shape::Box(crate::geometry::BoxShape {
+            min: op.min,
+            max: op.max,
+            feature_id: op.feature_id.clone(),
+        });
+        let bop = match op.operation.as_str() {
+            "add" | "fuse" => cadpad_kernel::boolean::BooleanOp::Fuse,
+            "cut" => cadpad_kernel::boolean::BooleanOp::Cut,
+            "intersect" => cadpad_kernel::boolean::BooleanOp::Common,
+            _ => return None,
+        };
+        current = crate::brep::brep_boolean(&current, &tool, bop, &op.feature_id).ok()?;
+    }
+    let target_volume = boolean.volume();
+    if (current.volume() - target_volume).abs() > 1.0e-5 * target_volume.max(1.0) {
+        return None;
+    }
+    to_brep(&current)
+}
+
+fn assign_boolean_box_roles(
+    boolean: &crate::booleans::BooleanBoxShape,
+    brep: BrepShape,
+) -> BrepShape {
+    let mut source_roles: Vec<Vec<String>> = vec![Vec::new(); boolean.faces.len()];
+    for (role, index) in boolean.feature_roles() {
+        if let Some(slot) = source_roles.get_mut(index) {
+            slot.push(role);
+        }
+    }
+    let tol = MATCH_TOLERANCE * 10.0;
+    let mut roles: Vec<Vec<String>> = vec![Vec::new(); brep.face_count()];
+    for (k_idx, role_slot) in roles.iter_mut().enumerate() {
+        let info = brep.face_info(k_idx);
+        let Some(kn) = info.normal else { continue };
+        for (f_idx, face) in boolean.faces.iter().enumerate() {
+            let fn_vec = face.normal();
+            if (0..3).any(|a| !close(fn_vec[a], kn[a], 1.0e-5)) {
+                continue;
+            }
+            if !close(face.plane, info.center[face.axis], tol) {
+                continue;
+            }
+            let inside = (0..3).all(|a| {
+                a == face.axis
+                    || (info.center[a] >= face.min[a] - tol && info.center[a] <= face.max[a] + tol)
+            });
+            if inside {
+                *role_slot = source_roles[f_idx].clone();
+                break;
+            }
+        }
+    }
+    brep.with_roles(roles)
+}
+
+fn build_boolean_box(boolean: &crate::booleans::BooleanBoxShape) -> Option<BrepShape> {
+    if let Some(brep) = replay_boolean_operands(boolean) {
+        return Some(brep);
+    }
+    if boolean.solids.is_empty() {
+        return None;
+    }
+    let feature_id = boolean.feature_id();
+    let mut solid_breps = Vec::new();
+    for solid in &boolean.solids {
+        if solid.is_empty() {
+            continue;
+        }
+        let mut current = Shape::Box(crate::geometry::BoxShape {
+            min: solid[0].min,
+            max: solid[0].max,
+            feature_id: feature_id.to_owned(),
+        });
+        for cell in &solid[1..] {
+            let tool = Shape::Box(crate::geometry::BoxShape {
+                min: cell.min,
+                max: cell.max,
+                feature_id: feature_id.to_owned(),
+            });
+            current = crate::brep::brep_boolean(
+                &current,
+                &tool,
+                cadpad_kernel::boolean::BooleanOp::Fuse,
+                feature_id,
+            )
+            .ok()?;
+        }
+        solid_breps.push(to_brep(&current)?);
+    }
+    if solid_breps.is_empty() {
+        return None;
+    }
+    let brep = if solid_breps.len() == 1 {
+        solid_breps.into_iter().next()?
+    } else {
+        let mut topology = Topology::new();
+        let mut roots = Vec::with_capacity(solid_breps.len());
+        for part in &solid_breps {
+            roots.push(topology.append(&part.topology, part.root));
+        }
+        let root = topology.add_compound(&roots).ok()?;
+        BrepShape::new(feature_id, topology, root, BTreeMap::new()).ok()?
+    };
+    Some(assign_boolean_box_roles(boolean, brep))
+}
+
+/// Convert `shape` to exact kernel geometry without roles; returns the brep
+/// and the map from source face index to brep face index.
+fn convert_geometry(shape: &Shape) -> Option<(BrepShape, Vec<usize>)> {
+    match shape {
+        Shape::Transformed(transformed) => {
+            if transformed.rotation.det() <= 0.0 {
+                return None;
+            }
+            let (inner, mapping) = convert_geometry(&transformed.inner)?;
+            let placement = Transform3::from_translation_rotation(
+                v3(transformed.translation),
+                quaternion_from_matrix(&transformed.rotation)?,
+            );
+            let roles = face_role_map(&inner);
+            let brep = BrepShape::new(
+                shape.feature_id(),
+                inner.topology.clone(),
+                inner.root.transformed(placement),
+                roles,
+            )
+            .ok()?;
+            Some((brep, mapping))
+        }
+        Shape::Compound(compound) => {
+            if !compound.cuts.is_empty() || compound.shapes.is_empty() {
+                return None;
+            }
+            let mut topology = Topology::new();
+            let mut roots = Vec::new();
+            let mut mapping = Vec::new();
+            let mut base = 0usize;
+            for child in &compound.shapes {
+                let (converted, child_mapping) = convert_geometry(child)?;
+                roots.push(topology.append(&converted.topology, converted.root));
+                mapping.extend(child_mapping.into_iter().map(|index| base + index));
+                base += converted.face_count();
+            }
+            let root = if roots.len() == 1 {
+                roots[0]
+            } else {
+                topology.add_compound(&roots).ok()?
+            };
+            let brep =
+                BrepShape::new(shape.feature_id(), topology, root, BTreeMap::new()).ok()?;
+            Some((brep, mapping))
+        }
+        Shape::Brep(brep) => {
+            let mapping = (0..brep.face_count()).collect();
+            Some(((**brep).clone(), mapping))
+        }
+        Shape::BooleanBox(boolean) => {
+            let brep = build_boolean_box(boolean)?;
+            let mapping = match_faces(shape, &brep).unwrap_or_default();
+            Some((brep, mapping))
+        }
+        leaf => {
+            let (topology, root) = build_geometry(leaf)?;
+            let brep =
+                BrepShape::new(leaf.feature_id(), topology, root, BTreeMap::new()).ok()?;
+            let mapping = match_faces(leaf, &brep)?;
+            Some((brep, mapping))
+        }
+    }
+}
+
+fn face_role_map(brep: &BrepShape) -> BTreeMap<ShapeId, Vec<String>> {
+    brep.faces
+        .iter()
+        .zip(brep.face_roles.iter())
+        .map(|(id, roles)| (*id, roles.clone()))
+        .collect()
+}
+
+fn build_compound_with_cuts(compound: &crate::compound::CompoundShape, feature_id: &str) -> Option<BrepShape> {
+    if compound.shapes.is_empty() {
+        eprintln!("DIAG empty compound");
+        return None;
+    }
+    let mut topology = Topology::new();
+    let mut roots = Vec::new();
+    let mut roles = BTreeMap::new();
+    for child in &compound.shapes {
+        let Some(converted) = to_brep(child) else {
+            eprintln!("DIAG child conversion failed: kind={} feature={}", child.kind(), child.feature_id());
+            return None;
+        };
+        let appended = topology.append(&converted.topology, converted.root);
+        for (id, role_list) in face_role_map(&converted) {
+            roles.insert(
+                Topology::append_offset(converted.root.id(), appended.id(), id),
+                role_list,
+            );
+        }
+        roots.push(appended);
+    }
+    let root = if roots.len() == 1 {
+        roots[0]
+    } else {
+        topology.add_compound(&roots).ok()?
+    };
+    let built = BrepShape::new(feature_id, topology, root, roles);
+    let Ok(built) = built else {
+        eprintln!("DIAG base BrepShape failed for feature {}", feature_id);
+        return None;
+    };
+    let mut current = Shape::Brep(Box::new(built));
+    for (i, cut) in compound.cuts.iter().enumerate() {
+        match crate::brep::brep_boolean(
+            &current,
+            cut,
+            cadpad_kernel::boolean::BooleanOp::Cut,
+            cut.feature_id(),
+        ) {
+            Ok(next) => current = next,
+            Err(err) => {
+                eprintln!("DIAG cut {i} ({} kind={}) failed on compound {}: code={} msg={}", cut.feature_id(), cut.kind(), feature_id, err.code, err.message);
+                return None;
+            }
+        }
+    }
+    to_brep(&current)
+}
+
+fn build_holed_box(holed: &crate::primitives::HoledBoxShape) -> Option<BrepShape> {
+    let axis_idx = holed.hole.axis.index();
+    let (base_pt, height, axis) = if holed.hole.through {
+        let span = (holed.base.max[axis_idx] - holed.base.min[axis_idx]).abs().max(1.0) + 2.0;
+        let mut start = holed.hole.at;
+        start[axis_idx] = holed.base.min[axis_idx] - 1.0;
+        (start, span, holed.hole.positive_axis())
+    } else {
+        let depth = holed.hole.depth?;
+        (holed.hole.at, depth, holed.hole.axis)
+    };
+    let tool = CylinderShape::new(base_pt, holed.hole.radius, height, axis, &holed.hole.feature_id);
+    let result = crate::brep::brep_boolean(
+        &Shape::Box(holed.base.clone()),
+        &Shape::Cylinder(tool),
+        cadpad_kernel::boolean::BooleanOp::Cut,
+        &holed.hole.feature_id,
+    )
+    .ok()?;
+    to_brep(&result)
+}
+
+/// Convert a legacy shape to an exact kernel B-rep carrying the same face
+/// roles, or `None` when any part is unsupported or its faces cannot be
+/// matched uniquely to the kernel faces.
+pub fn to_brep(shape: &Shape) -> Option<BrepShape> {
+    if let Shape::Brep(brep) = shape {
+        return Some((**brep).clone());
+    }
+    if let Shape::BooleanBox(boolean) = shape {
+        return build_boolean_box(boolean);
+    }
+    if let Shape::BoxWithHoles(holed) = shape {
+        return build_holed_box(holed);
+    }
+    if let Shape::Compound(compound) = shape {
+        if !compound.cuts.is_empty() {
+            return build_compound_with_cuts(compound, shape.feature_id());
+        }
+        if let Some((brep, mapping)) = convert_geometry(shape)
+            && mapping.len() == shape.face_count()
+        {
+            return assign_roles(shape, brep, &mapping);
+        }
+        return build_compound_with_cuts(compound, shape.feature_id());
+    }
+    let (brep, mapping) = convert_geometry(shape)?;
+    if mapping.len() != shape.face_count() {
+        return None;
+    }
+    assign_roles(shape, brep, &mapping)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::BoxShape;
+    use crate::primitives::Axis;
+    use crate::profile::Profile;
+    use cadpad_kernel::validity::{signed_shell_volume, validate_topology_with_pcurves};
+    use serde_json::json;
+
+    fn assert_equivalent(source: &Shape, brep: &BrepShape) {
+        assert_eq!(brep.face_count(), source.face_count(), "face count");
+        for (role, index) in source.feature_roles() {
+            let source_info = source.face_info(index);
+            let matching = brep
+                .feature_roles()
+                .into_iter()
+                .filter(|(name, _)| *name == role)
+                .map(|(_, i)| brep.face_info(i))
+                .collect::<Vec<_>>();
+            assert!(!matching.is_empty(), "role {role} missing from brep");
+            assert!(
+                matching.iter().any(|kernel_info| {
+                    kernel_info.type_code == source_info.type_code
+                        && (kernel_info.area - source_info.area).abs()
+                            <= 1.0e-6 * source_info.area.max(1.0)
+                }),
+                "no {role} face in brep matches area {}",
+                source_info.area
+            );
+        }
+        let mut source_types = source.face_types();
+        let mut kernel_types = (0..brep.face_count())
+            .map(|i| brep.face_info(i).type_code)
+            .collect::<Vec<_>>();
+        source_types.sort_unstable();
+        kernel_types.sort_unstable();
+        assert_eq!(source_types, kernel_types, "face types");
+        assert!(
+            (brep.volume() - source.volume()).abs() <= 1.0e-6 * source.volume().max(1.0),
+            "volume {} vs {}",
+            brep.volume(),
+            source.volume()
+        );
+    }
+
+    fn assert_valid(brep: &BrepShape) {
+        validate_topology_with_pcurves(&brep.topology, &brep.topology.validity_pcurves())
+            .expect("kernel topology must validate");
+        let shells = brep
+            .topology
+            .ids_with_kind(cadpad_kernel::topology::ShapeKind::Shell);
+        for shell in shells {
+            let shape = KShape::new(shell, Orientation::Forward, Transform3::IDENTITY);
+            assert!(signed_shell_volume(&brep.topology, shape) > 0.0);
+        }
+    }
+
+    #[test]
+    fn box_converts_with_roles() {
+        let shape = Shape::Box(BoxShape {
+            min: [0.0, 0.0, 0.0],
+            max: [10.0, 20.0, 30.0],
+            feature_id: "b1".to_owned(),
+        });
+        let brep = to_brep(&shape).expect("box converts");
+        assert_valid(&brep);
+        assert_equivalent(&shape, &brep);
+    }
+
+    #[test]
+    fn cylinder_converts_with_roles() {
+        let shape = Shape::Cylinder(CylinderShape::new(
+            [1.0, 2.0, 3.0],
+            4.0,
+            9.0,
+            Axis::Y,
+            "c1",
+        ));
+        let brep = to_brep(&shape).expect("cylinder converts");
+        assert_valid(&brep);
+        assert_equivalent(&shape, &brep);
+    }
+
+    #[test]
+    fn extrude_with_circular_hole_converts() {
+        let profile = Profile::parse(
+            &json!({
+                "kind": "rectangle",
+                "size": [20.0, 10.0],
+                "holes": [{"kind": "circle", "diameter": 4.0, "center": [3.0, 0.0]}],
+            }),
+            "e1",
+        )
+        .expect("profile");
+        for axis in [Axis::Z, Axis::NegZ, Axis::X, Axis::Y] {
+            let shape = Shape::Extrude(ExtrudeShape::new(
+                profile.clone(),
+                [0.0, 0.0, 0.0],
+                axis,
+                6.0,
+                false,
+                "e1",
+            ));
+            let brep = to_brep(&shape).expect("extrude converts");
+            assert_valid(&brep);
+            assert_equivalent(&shape, &brep);
+        }
+    }
+
+    #[test]
+    fn sphere_and_truncated_cone_convert() {
+        let sphere = Shape::Sphere(SphereShape::new([1.0, 2.0, 3.0], 5.0, "s1"));
+        let brep = to_brep(&sphere).expect("sphere converts");
+        assert_equivalent(&sphere, &brep);
+        for (r0, r1) in [(2.0, 4.0), (4.0, 2.0), (3.0, 0.0), (0.0, 3.0)] {
+            let cone = Shape::Cone(ConeShape::new([0.0; 3], r0, r1, 8.0, Axis::Z, "k1"));
+            let brep = to_brep(&cone).expect("cone converts");
+            assert_equivalent(&cone, &brep);
+        }
+    }
+
+    #[test]
+    fn transformed_and_compound_follow_their_parts() {
+        let a = Shape::Box(BoxShape {
+            min: [0.0; 3],
+            max: [2.0, 3.0, 4.0],
+            feature_id: "a".to_owned(),
+        });
+        let b = Shape::Cylinder(CylinderShape::new([10.0, 0.0, 0.0], 1.0, 5.0, Axis::Z, "b"));
+        let compound = Shape::Compound(crate::compound::CompoundShape::new(vec![a, b]));
+        let brep = to_brep(&compound).expect("compound converts");
+        assert_eq!(brep.face_count(), compound.face_count());
+        let moved = Shape::Transformed(Box::new(crate::transform::TransformedShape::wrap(
+            compound,
+            Mat3::from_euler_degrees([0.0, 0.0, 90.0]),
+            [1.0, 2.0, 3.0],
+        )));
+        let brep = to_brep(&moved).expect("transformed compound converts");
+        assert_eq!(brep.face_count(), moved.face_count());
+        assert!((brep.volume() - moved.volume()).abs() < 1.0e-6 * moved.volume());
+    }
+
+    #[test]
+    fn unsupported_shapes_return_none() {
+        // A cone with equal radii is a cylinder; the cone recipe refuses it.
+        let degenerate = Shape::Cone(ConeShape::new([0.0; 3], 2.0, 2.0, 5.0, Axis::Z, "k"));
+        assert!(to_brep(&degenerate).is_none());
+    }
+
+    #[test]
+    fn boolean_box_converts_to_brep() {
+        let base = BoxShape {
+            min: [0.0, 0.0, 0.0],
+            max: [10.0, 10.0, 10.0],
+            feature_id: "base".to_owned(),
+        };
+        let tool = BoxShape {
+            min: [5.0, 5.0, 0.0],
+            max: [12.0, 12.0, 10.0],
+            feature_id: "cut".to_owned(),
+        };
+        let bool_box = crate::booleans::BooleanBoxShape::from_box(&base)
+            .apply(&tool, "cut", "cut")
+            .expect("boolean box cut");
+        let shape = Shape::BooleanBox(bool_box);
+        let brep = to_brep(&shape).expect("boolean box converts to brep");
+        assert_valid(&brep);
+        assert!(
+            (brep.volume() - shape.volume()).abs() <= 1.0e-5 * shape.volume(),
+            "volume {} vs {}",
+            brep.volume(),
+            shape.volume()
+        );
+    }
+}

@@ -1,0 +1,8 @@
+[package]
+name = "cadpad-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cadpad pure-Rust kernel foundation: math types, tolerance policy, robust predicates"
+
+[dependencies]

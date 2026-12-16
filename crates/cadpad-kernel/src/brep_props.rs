@@ -1,0 +1,1173 @@
+//! Exact mass and face properties of arbitrary B-rep topology (Q1 general).
+//!
+//! Volume, area, centroid and inertia are surface integrals over trimmed
+//! faces. Each face integral over its trimmed parameter domain D is reduced
+//! by Green's theorem to boundary integrals along the face's trimming loops
+//! (pcurves, or edge samples inverted with
+//! [`crate::geom::SurfaceGeom::inverse`]), evaluated with adaptive
+//! Gauss–Legendre quadrature, so results for analytic solids match closed
+//! forms to relative `1e-9` rather than tessellation accuracy.
+//!
+//! # Method
+//!
+//! * Volume moments use the divergence theorem with the field `m(p) p`,
+//!   `div(m p) = (3 + deg m) m`, so `∫ m dV = 1/(3 + deg m) ∮ m (p·N) dA` for
+//!   the monomials up to degree two. Positions are taken relative to a
+//!   reference point near the shape to keep translated solids well
+//!   conditioned.
+//! * A face integral `∬_D g du dv` becomes `∮ G dv` with
+//!   `G(u, v) = ∫_{u_ref}^{u} g(s, v) ds` (or, for loops that wind around a
+//!   periodic `u`, `-∮ H du` with `H(u, v) = ∫_{v_ref}^{v} g(u, s) ds`). The
+//!   inner integral is a composite Gauss–Legendre rule, the loop integral is
+//!   adaptive Gauss–Legendre per edge use.
+//! * Loops are traced edge use by edge use; periodic parameters are unwrapped
+//!   continuously (seam edges are traversed as two separate uses) and loop
+//!   orientation is decided from the signed parameter-space area, not from
+//!   the input direction.
+//!
+//! # Limits
+//!
+//! * Degenerate (zero length) edges on non-planar surfaces need a pcurve.
+//! * Loops that wind a periodic parameter are supported when the other
+//!   parameter is not periodic (cylinder/cone/sphere bands and caps); bands
+//!   on a torus must use the seam representation.
+//! * NURBS faces use closest-point inversion when no pcurve is attached, so
+//!   their accuracy is that of the inversion.
+
+use std::f64::consts::{PI, TAU};
+use std::sync::OnceLock;
+
+use crate::analysis::MassProperties;
+use crate::curves::Curve as GeomCurve;
+use crate::geom::{CurveGeom, SurfaceGeom, edge_curve_geom, face_surface_geom};
+use crate::math::{Point3, Transform3, Vector3};
+use crate::surfaces::{ParameterCurve, Plane, Surface as GeomSurface};
+use crate::tolerance::{CONFUSION_TOLERANCE_MM, MAX_ENTITY_TOLERANCE_MM};
+use crate::topology::{CurveHandle, Orientation, Shape, ShapeId, ShapeKind, Topology};
+
+/// Exact properties of one face occurrence, in the root frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FaceProperties {
+    pub face: ShapeId,
+    /// Trimmed surface area (mm²).
+    pub area: f64,
+    /// Area centroid (mm).
+    pub centroid: Point3,
+    /// Total length of all boundary edges (mm).
+    pub perimeter: f64,
+    /// Outward unit normal for planar faces, `None` otherwise.
+    pub plane_normal: Option<Vector3>,
+}
+
+/// Failure to integrate.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BrepPropsError {
+    MissingSurface(ShapeId),
+    BadTrim { face: ShapeId, reason: String },
+    Empty,
+}
+
+impl std::fmt::Display for BrepPropsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingSurface(id) => write!(f, "PROPS_MISSING_SURFACE: face {id:?}"),
+            Self::BadTrim { face, reason } => write!(f, "PROPS_BAD_TRIM: face {face:?}: {reason}"),
+            Self::Empty => write!(f, "PROPS_EMPTY: no faces"),
+        }
+    }
+}
+
+impl std::error::Error for BrepPropsError {}
+
+// ---------------------------------------------------------------------------
+// Quadrature
+// ---------------------------------------------------------------------------
+
+/// Gauss–Legendre order used for every panel.
+const GAUSS_ORDER: usize = 16;
+/// Newton iteration cap when generating Gauss–Legendre nodes.
+const NEWTON_ITERATIONS: usize = 64;
+/// Equal sub-intervals every adaptive integral starts from.
+const INITIAL_SPLITS: usize = 4;
+/// Maximum bisection depth of the adaptive integrator.
+const MAX_DEPTH: u32 = 14;
+/// Relative agreement required between successive estimates.
+const REL_TOL: f64 = 1024.0 * f64::EPSILON;
+/// Components whose scale is below this fraction of the largest component's
+/// are converged against that floor instead of their own scale. Integrands
+/// that cancel by symmetry (e.g. a first moment over a full circle) leave
+/// rounding noise of order `ε · max scale`, which a per-component relative
+/// test never accepts, so every such edge bisected to `MAX_DEPTH`. With the
+/// floor, a component at `1e-6` of the largest still converges to relative
+/// `REL_TOL / (SCALE_FLOOR · 1e-6)` ≈ `1.5e-8` per edge, and far better in
+/// practice because Gauss–Legendre converges geometrically.
+const SCALE_FLOOR: f64 = 1.0 / 64.0;
+/// Cap on composite panels of the inner (Green's theorem) integral.
+const MAX_PANELS: usize = 4096;
+/// Samples used to unwrap an inverted edge.
+const TABLE_SEGMENTS: usize = 64;
+/// Samples per edge use for the loop orientation test.
+const POLYLINE_SAMPLES: usize = 32;
+/// Number of integrands evaluated per face point.
+const K: usize = 14;
+
+struct Rule {
+    nodes: Vec<f64>,
+    weights: Vec<f64>,
+}
+
+fn legendre(n: usize, x: f64) -> (f64, f64) {
+    let mut p0 = 1.0;
+    let mut p1 = x;
+    for k in 2..=n {
+        let kf = k as f64;
+        let p2 = ((2.0 * kf - 1.0) * x * p1 - (kf - 1.0) * p0) / kf;
+        p0 = p1;
+        p1 = p2;
+    }
+    let dp = n as f64 * (x * p1 - p0) / (x * x - 1.0);
+    (p1, dp)
+}
+
+fn build_rule(n: usize) -> Rule {
+    let mut nodes = Vec::with_capacity(n);
+    let mut weights = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut z = (PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();
+        for _ in 0..NEWTON_ITERATIONS {
+            let (p, dp) = legendre(n, z);
+            let dz = p / dp;
+            z -= dz;
+            if dz.abs() <= 4.0 * f64::EPSILON {
+                break;
+            }
+        }
+        let (_, dp) = legendre(n, z);
+        nodes.push(z);
+        weights.push(2.0 / ((1.0 - z * z) * dp * dp));
+    }
+    Rule { nodes, weights }
+}
+
+fn rule() -> &'static Rule {
+    static RULE: OnceLock<Rule> = OnceLock::new();
+    RULE.get_or_init(|| build_rule(GAUSS_ORDER))
+}
+
+type Panel<const N: usize> = ([f64; N], [f64; N]);
+
+fn gl_panel<const N: usize>(
+    rule: &Rule,
+    a: f64,
+    b: f64,
+    f: &mut dyn FnMut(f64) -> Option<[f64; N]>,
+) -> Option<Panel<N>> {
+    let mid = 0.5 * (a + b);
+    let half = 0.5 * (b - a);
+    let mut value = [0.0; N];
+    let mut l1 = [0.0; N];
+    for (x, w) in rule.nodes.iter().zip(&rule.weights) {
+        let y = f(mid + half * x)?;
+        for k in 0..N {
+            let term = w * half * y[k];
+            value[k] += term;
+            l1[k] += term.abs();
+        }
+    }
+    Some((value, l1))
+}
+
+/// Adaptive Gauss–Legendre integral of a vector integrand over `[a, b]`
+/// (`a > b` gives the negated integral). `None` when the integrand fails.
+fn adaptive<const N: usize>(
+    rule: &Rule,
+    a: f64,
+    b: f64,
+    f: &mut dyn FnMut(f64) -> Option<[f64; N]>,
+) -> Option<[f64; N]> {
+    let mut total = [0.0; N];
+    if a == b {
+        return Some(total);
+    }
+    let mut scale = [0.0; N];
+    let mut stack: Vec<(f64, f64, [f64; N], u32)> = Vec::new();
+    for i in 0..INITIAL_SPLITS {
+        let lo = a + (b - a) * (i as f64 / INITIAL_SPLITS as f64);
+        let hi = a + (b - a) * ((i + 1) as f64 / INITIAL_SPLITS as f64);
+        let (value, l1) = gl_panel(rule, lo, hi, f)?;
+        for k in 0..N {
+            scale[k] += l1[k];
+        }
+        stack.push((lo, hi, value, 0));
+    }
+    let floor = scale.iter().fold(0.0_f64, |m, s| m.max(*s)) * SCALE_FLOOR;
+    for s in &mut scale {
+        *s = s.max(floor);
+    }
+    while let Some((lo, hi, coarse, depth)) = stack.pop() {
+        let mid = 0.5 * (lo + hi);
+        let (left, _) = gl_panel(rule, lo, mid, f)?;
+        let (right, _) = gl_panel(rule, mid, hi, f)?;
+        let mut sum = [0.0; N];
+        let mut converged = true;
+        for k in 0..N {
+            sum[k] = left[k] + right[k];
+            if (sum[k] - coarse[k]).abs() > REL_TOL * scale[k] {
+                converged = false;
+            }
+        }
+        if converged || depth >= MAX_DEPTH {
+            for k in 0..N {
+                total[k] += sum[k];
+            }
+        } else {
+            stack.push((lo, mid, left, depth + 1));
+            stack.push((mid, hi, right, depth + 1));
+        }
+    }
+    Some(total)
+}
+
+// ---------------------------------------------------------------------------
+// Geometry dispatch
+// ---------------------------------------------------------------------------
+
+fn surface_d1(surface: &SurfaceGeom, u: f64, v: f64) -> (Vector3, Vector3) {
+    match surface {
+        SurfaceGeom::Plane(s) => GeomSurface::first_derivatives(s, u, v),
+        SurfaceGeom::Cylinder(s) => GeomSurface::first_derivatives(s, u, v),
+        SurfaceGeom::Cone(s) => GeomSurface::first_derivatives(s, u, v),
+        SurfaceGeom::Sphere(s) => GeomSurface::first_derivatives(s, u, v),
+        SurfaceGeom::Torus(s) => GeomSurface::first_derivatives(s, u, v),
+        SurfaceGeom::Nurbs(s) => GeomSurface::first_derivatives(s, u, v),
+    }
+}
+
+/// Typed surface of a face; planar topology surfaces without typed geometry
+/// are recognised by sampling their affine frame.
+fn resolve_surface(topology: &Topology, face: Shape) -> Option<SurfaceGeom> {
+    if let Some(geom) = face_surface_geom(topology, face) {
+        return Some(geom);
+    }
+    let handle = topology.face_surface(face)?;
+    let normal = handle.normal_at(0.0, 0.0)?.normalize()?;
+    let origin = handle.point_at(0.0, 0.0);
+    let x = handle.point_at(1.0, 0.0) - origin;
+    let y = handle.point_at(0.0, 1.0) - origin;
+    let corner = handle.point_at(1.0, 1.0) - origin;
+    let probe = handle.point_at(2.0, -3.0) - origin;
+    let tol = CONFUSION_TOLERANCE_MM;
+    if (x.length() - 1.0).abs() > tol
+        || (y.length() - 1.0).abs() > tol
+        || x.dot(y).abs() > tol
+        || (corner - (x + y)).length() > tol
+        || (probe - (x * 2.0 - y * 3.0)).length() > tol
+        || (normal.as_vector() - x.cross(y)).length() > tol
+    {
+        return None;
+    }
+    let plane = Plane::with_x_axis(origin, normal, x.normalize()?)?;
+    Some(SurfaceGeom::Plane(plane))
+}
+
+enum EdgeCurve {
+    Geom(CurveGeom),
+    Handle(CurveHandle),
+}
+
+impl EdgeCurve {
+    fn of(topology: &Topology, edge: Shape) -> Option<Self> {
+        if let Some(geom) = edge_curve_geom(topology, edge) {
+            return Some(Self::Geom(geom));
+        }
+        topology.edge_curve(edge).cloned().map(Self::Handle)
+    }
+
+    fn eval(&self, t: f64) -> Point3 {
+        match self {
+            Self::Geom(g) => g.eval(t),
+            Self::Handle(h) => h.point_at(t),
+        }
+    }
+
+    fn d1(&self, t: f64, range: (f64, f64)) -> Vector3 {
+        match self {
+            Self::Geom(g) => match g {
+                CurveGeom::Segment { start, end } => *end - *start,
+                CurveGeom::Line(c) => GeomCurve::first_derivative(c, t),
+                CurveGeom::Circle(c) => GeomCurve::first_derivative(c, t),
+                CurveGeom::Arc(c) => GeomCurve::first_derivative(c, t),
+                CurveGeom::Ellipse(c) => GeomCurve::first_derivative(c, t),
+                CurveGeom::Bezier(c) => GeomCurve::first_derivative(c, t),
+                CurveGeom::BSpline(c) => GeomCurve::first_derivative(c, t),
+                CurveGeom::Helix(c) => GeomCurve::first_derivative(c, t),
+            },
+            Self::Handle(h) => {
+                let lo_bound = range.0.min(range.1);
+                let hi_bound = range.0.max(range.1);
+                let span = hi_bound - lo_bound;
+                let step = f64::EPSILON.cbrt() * if span > 0.0 { span } else { 1.0 };
+                let lo = (t - step).max(lo_bound);
+                let hi = (t + step).min(hi_bound);
+                if hi > lo {
+                    (h.point_at(hi) - h.point_at(lo)) / (hi - lo)
+                } else {
+                    Vector3::ZERO
+                }
+            }
+        }
+    }
+}
+
+fn edge_length_checked(topology: &Topology, edge: Shape) -> Option<f64> {
+    let range = topology.edge_parameter_range(edge)?;
+    let span = (range.1 - range.0).abs();
+    let curve = EdgeCurve::of(topology, edge)?;
+    let length = match &curve {
+        EdgeCurve::Geom(CurveGeom::Segment { start, end }) => (*end - *start).length() * span,
+        EdgeCurve::Geom(CurveGeom::Line(_)) => span,
+        EdgeCurve::Geom(CurveGeom::Circle(c)) => c.radius * span,
+        EdgeCurve::Geom(CurveGeom::Arc(a)) => a.circle.radius * span,
+        _ => {
+            let mut speed = |t: f64| Some([curve.d1(t, range).length()]);
+            adaptive::<1>(rule(), range.0, range.1, &mut speed)?[0].abs()
+        }
+    };
+    length.is_finite().then_some(length)
+}
+
+/// Exact arc length of an edge occurrence over its parameter range.
+///
+/// Closed forms for segments, lines, circles and arcs; adaptive
+/// Gauss–Legendre of `|C'(t)|` otherwise. Returns `0.0` for edges without a
+/// usable curve.
+pub fn edge_length(topology: &Topology, edge: Shape) -> f64 {
+    edge_length_checked(topology, edge).unwrap_or(0.0)
+}
+
+// ---------------------------------------------------------------------------
+// Parameter-space curves
+// ---------------------------------------------------------------------------
+
+fn de_casteljau(points: &[(f64, f64)], t: f64) -> (f64, f64) {
+    let mut work = points.to_vec();
+    let count = work.len();
+    for level in 1..count {
+        for i in 0..(count - level) {
+            work[i] = (
+                work[i].0 * (1.0 - t) + work[i + 1].0 * t,
+                work[i].1 * (1.0 - t) + work[i + 1].1 * t,
+            );
+        }
+    }
+    work.first().copied().unwrap_or((0.0, 0.0))
+}
+
+fn de_boor(q: usize, knots: &[f64], ctrl: &[(f64, f64)], t: f64) -> (f64, f64) {
+    let n = ctrl.len();
+    if n == 0 || knots.len() < n + q + 1 || n < q + 1 {
+        return (0.0, 0.0);
+    }
+    let mut k = q;
+    while k + 1 < n && t >= knots[k + 1] {
+        k += 1;
+    }
+    let mut d: Vec<(f64, f64)> = (0..=q).map(|j| ctrl[j + k - q]).collect();
+    for r in 1..=q {
+        for j in (r..=q).rev() {
+            let i = j + k - q;
+            let denom = knots[i + q + 1 - r] - knots[i];
+            let alpha = if denom > 0.0 { (t - knots[i]) / denom } else { 0.0 };
+            d[j] = (
+                (1.0 - alpha) * d[j - 1].0 + alpha * d[j].0,
+                (1.0 - alpha) * d[j - 1].1 + alpha * d[j].1,
+            );
+        }
+    }
+    d[q]
+}
+
+/// Point and first derivative of a parameter-space curve.
+fn pcurve_d(pc: &ParameterCurve, s: f64) -> ([f64; 2], [f64; 2]) {
+    let point = pc.eval(s);
+    let d = match pc {
+        ParameterCurve::Line { start, end } => (end.x - start.x, end.y - start.y),
+        ParameterCurve::Bezier { control_points } => {
+            let n = control_points.len();
+            if n < 2 {
+                (0.0, 0.0)
+            } else {
+                let degree = (n - 1) as f64;
+                let diffs: Vec<(f64, f64)> = control_points
+                    .windows(2)
+                    .map(|w| ((w[1].x - w[0].x) * degree, (w[1].y - w[0].y) * degree))
+                    .collect();
+                de_casteljau(&diffs, s)
+            }
+        }
+        ParameterCurve::BSpline {
+            degree,
+            knots,
+            control_points,
+        } => {
+            let p = *degree;
+            let (d0, d1) = pc.domain();
+            let t = s.clamp(d0, d1);
+            let mut hodograph = Vec::with_capacity(control_points.len().saturating_sub(1));
+            for i in 0..control_points.len().saturating_sub(1) {
+                let denom = knots[i + p + 1] - knots[i + 1];
+                let factor = if denom > 0.0 { p as f64 / denom } else { 0.0 };
+                hodograph.push((
+                    (control_points[i + 1].x - control_points[i].x) * factor,
+                    (control_points[i + 1].y - control_points[i].y) * factor,
+                ));
+            }
+            de_boor(p - 1, &knots[1..knots.len() - 1], &hodograph, t)
+        }
+    };
+    ([point.x, point.y], [d.0, d.1])
+}
+
+fn wrap_diff(x: f64) -> f64 {
+    x - TAU * (x / TAU).round()
+}
+
+fn snap_period(delta: f64, periodic: bool) -> f64 {
+    if periodic {
+        TAU * (delta / TAU).round()
+    } else {
+        0.0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Edge uses in parameter space
+// ---------------------------------------------------------------------------
+
+/// Edge curve inverted onto the surface with continuous periodic unwrapping.
+struct InvSource<'a> {
+    surface: &'a SurfaceGeom,
+    curve: EdgeCurve,
+    to_face: Transform3,
+    range: (f64, f64),
+    periodic: (bool, bool),
+    table: Vec<(f64, f64)>,
+}
+
+fn fill_singular(values: &mut [f64], singular: &[bool]) {
+    let source = values.to_vec();
+    let n = source.len();
+    for i in 0..n {
+        if !singular[i] {
+            continue;
+        }
+        for d in 1..n {
+            if i + d < n && !singular[i + d] {
+                values[i] = source[i + d];
+                break;
+            }
+            if i >= d && !singular[i - d] {
+                values[i] = source[i - d];
+                break;
+            }
+        }
+    }
+}
+
+impl<'a> InvSource<'a> {
+    fn new(
+        surface: &'a SurfaceGeom,
+        curve: EdgeCurve,
+        to_face: Transform3,
+        range: (f64, f64),
+    ) -> Option<Self> {
+        let periodic = surface.periodic();
+        let mut us = Vec::with_capacity(TABLE_SEGMENTS + 1);
+        let mut vs = Vec::with_capacity(TABLE_SEGMENTS + 1);
+        let mut singular = Vec::with_capacity(TABLE_SEGMENTS + 1);
+        for i in 0..=TABLE_SEGMENTS {
+            let t = range.0 + (range.1 - range.0) * (i as f64 / TABLE_SEGMENTS as f64);
+            let p = to_face.transform_point(curve.eval(t));
+            let (u, v) = surface.inverse(p)?;
+            if !(u.is_finite() && v.is_finite()) {
+                return None;
+            }
+            singular.push(
+                periodic.0 && surface_d1(surface, u, v).0.length() <= CONFUSION_TOLERANCE_MM,
+            );
+            us.push(u);
+            vs.push(v);
+        }
+        fill_singular(&mut us, &singular);
+        let mut table: Vec<(f64, f64)> = Vec::with_capacity(us.len());
+        for i in 0..us.len() {
+            let (mut u, mut v) = (us[i], vs[i]);
+            if let Some(&(pu, pv)) = table.last() {
+                if periodic.0 {
+                    u = pu + wrap_diff(u - pu);
+                }
+                if periodic.1 {
+                    v = pv + wrap_diff(v - pv);
+                }
+            }
+            table.push((u, v));
+        }
+        Some(Self {
+            surface,
+            curve,
+            to_face,
+            range,
+            periodic,
+            table,
+        })
+    }
+
+    fn uv_at(&self, t: f64) -> Option<(f64, f64)> {
+        let span = self.range.1 - self.range.0;
+        let frac = if span != 0.0 {
+            ((t - self.range.0) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let index = ((frac * TABLE_SEGMENTS as f64).round() as usize).min(TABLE_SEGMENTS);
+        let (ref_u, ref_v) = self.table[index];
+        let p = self.to_face.transform_point(self.curve.eval(t));
+        let (iu, iv) = self.surface.inverse(p)?;
+        if !(iu.is_finite() && iv.is_finite()) {
+            return None;
+        }
+        let u = if self.periodic.0 {
+            if surface_d1(self.surface, iu, iv).0.length() <= CONFUSION_TOLERANCE_MM {
+                ref_u
+            } else {
+                ref_u + wrap_diff(iu - ref_u)
+            }
+        } else {
+            iu
+        };
+        let v = if self.periodic.1 {
+            ref_v + wrap_diff(iv - ref_v)
+        } else {
+            iv
+        };
+        Some((u, v))
+    }
+
+    fn raw_at(&self, t: f64) -> Option<[f64; 4]> {
+        let (u, v) = self.uv_at(t)?;
+        let (su, sv) = surface_d1(self.surface, u, v);
+        let c1 = self.to_face.transform_vector(self.curve.d1(t, self.range));
+        let e = su.dot(su);
+        let f = su.dot(sv);
+        let g = sv.dot(sv);
+        let det = e * g - f * f;
+        if !(det > 0.0) || !det.is_finite() {
+            return None;
+        }
+        let a = c1.dot(su);
+        let b = c1.dot(sv);
+        Some([u, v, (g * a - f * b) / det, (e * b - f * a) / det])
+    }
+}
+
+enum Source<'a> {
+    Pcurve(&'a ParameterCurve),
+    Inverse(InvSource<'a>),
+}
+
+struct EdgeUse<'a> {
+    source: Source<'a>,
+    /// Parameter at the forward start of the underlying edge/pcurve.
+    a: f64,
+    /// Parameter at the forward end.
+    b: f64,
+    reversed: bool,
+    /// Periodic lift applied to keep the loop continuous.
+    shift: (f64, f64),
+}
+
+impl EdgeUse<'_> {
+    /// `[u, v, du/dp, dv/dp]` before the loop shift.
+    fn raw_at(&self, p: f64) -> Option<[f64; 4]> {
+        match &self.source {
+            Source::Pcurve(pc) => {
+                let (pt, d) = pcurve_d(pc, p);
+                Some([pt[0], pt[1], d[0], d[1]])
+            }
+            Source::Inverse(src) => src.raw_at(p),
+        }
+    }
+
+    /// Raw `(u, v)` at the traversal start or end of this use.
+    fn endpoint(&self, traversal_start: bool) -> Option<(f64, f64)> {
+        let at_forward_end = traversal_start == self.reversed;
+        match &self.source {
+            Source::Pcurve(pc) => {
+                let p = if at_forward_end { self.b } else { self.a };
+                let pt = pc.eval(p);
+                Some((pt.x, pt.y))
+            }
+            Source::Inverse(src) => {
+                let index = if at_forward_end { TABLE_SEGMENTS } else { 0 };
+                src.table.get(index).copied()
+            }
+        }
+    }
+}
+
+struct Loop<'a> {
+    uses: Vec<EdgeUse<'a>>,
+    outer: bool,
+    winding: (i64, i64),
+    area: f64,
+}
+
+// ---------------------------------------------------------------------------
+// Face integrals
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum Form {
+    /// `∮ G dv`, inner integral along `u`.
+    Dv,
+    /// `-∮ H du`, inner integral along `v`.
+    Du,
+}
+
+struct FaceCtx<'a> {
+    surface: &'a SurfaceGeom,
+    placement: Transform3,
+    shift: Vector3,
+    sign: f64,
+    width_u: f64,
+    width_v: f64,
+}
+
+fn panel_width(surface: &SurfaceGeom, periodic: bool, domain: (f64, f64)) -> f64 {
+    if periodic {
+        return TAU / 8.0;
+    }
+    let span = domain.1 - domain.0;
+    if !span.is_finite() || span <= 0.0 {
+        return f64::INFINITY;
+    }
+    match surface {
+        SurfaceGeom::Nurbs(_) => span / 16.0,
+        _ => span / 4.0,
+    }
+}
+
+impl FaceCtx<'_> {
+    /// Area, area moments, volume and volume moments integrands at `(u, v)`.
+    fn integrand(&self, u: f64, v: f64) -> [f64; K] {
+        let (su, sv) = surface_d1(self.surface, u, v);
+        let local = su.cross(sv);
+        let area = local.length();
+        let n = self.placement.transform_vector(local) * self.sign;
+        let p = self
+            .placement
+            .transform_vector(self.surface.eval(u, v).to_vector())
+            + self.shift;
+        let pn = p.dot(n);
+        let c = [p.x, p.y, p.z];
+        let mut g = [0.0; K];
+        g[0] = area;
+        for i in 0..3 {
+            g[1 + i] = c[i] * area;
+            g[5 + i] = c[i] * pn / 4.0;
+        }
+        g[4] = pn / 3.0;
+        g[8] = c[0] * c[0] * pn / 5.0;
+        g[9] = c[1] * c[1] * pn / 5.0;
+        g[10] = c[2] * c[2] * pn / 5.0;
+        g[11] = c[0] * c[1] * pn / 5.0;
+        g[12] = c[1] * c[2] * pn / 5.0;
+        g[13] = c[2] * c[0] * pn / 5.0;
+        g
+    }
+
+    /// `∫_{from}^{to}` of the integrand along `u` (at `v = fixed`) or along
+    /// `v` (at `u = fixed`) by composite Gauss–Legendre.
+    fn inner(&self, along_u: bool, fixed: f64, from: f64, to: f64) -> [f64; K] {
+        let delta = to - from;
+        let mut acc = [0.0; K];
+        if delta == 0.0 || !delta.is_finite() {
+            return acc;
+        }
+        let width = if along_u { self.width_u } else { self.width_v };
+        let panels = if width.is_finite() {
+            ((delta.abs() / width).ceil() as usize).clamp(1, MAX_PANELS)
+        } else {
+            1
+        };
+        let h = delta / panels as f64;
+        let rule = rule();
+        for i in 0..panels {
+            let a = from + h * i as f64;
+            let mid = a + 0.5 * h;
+            let half = 0.5 * h;
+            for (x, w) in rule.nodes.iter().zip(&rule.weights) {
+                let s = mid + half * x;
+                let g = if along_u {
+                    self.integrand(s, fixed)
+                } else {
+                    self.integrand(fixed, s)
+                };
+                for k in 0..K {
+                    acc[k] += w * half * g[k];
+                }
+            }
+        }
+        acc
+    }
+}
+
+fn bad(face: ShapeId, reason: &str) -> BrepPropsError {
+    BrepPropsError::BadTrim {
+        face,
+        reason: reason.to_string(),
+    }
+}
+
+/// Trace one wire of `face` into edge uses in the face's local frame.
+fn build_uses<'a>(
+    topology: &'a Topology,
+    face: Shape,
+    surface: &'a SurfaceGeom,
+    wire: Shape,
+) -> Result<Vec<EdgeUse<'a>>, BrepPropsError> {
+    let id = face.id();
+    let edges = topology
+        .wire_edges(wire)
+        .ok_or_else(|| bad(id, "wire record missing"))?;
+    let wire_reversed = wire.orientation().is_reversed();
+    let ordered: Vec<(Shape, bool)> = if wire_reversed {
+        edges
+            .iter()
+            .rev()
+            .map(|e| (*e, !e.orientation().is_reversed()))
+            .collect()
+    } else {
+        edges
+            .iter()
+            .map(|e| (*e, e.orientation().is_reversed()))
+            .collect()
+    };
+    let is_plane = matches!(surface, SurfaceGeom::Plane(_));
+    let mut uses = Vec::with_capacity(ordered.len());
+    for (edge, reversed) in ordered {
+        let range = topology
+            .edge_parameter_range(edge)
+            .ok_or_else(|| bad(id, "edge record missing"))?;
+        let orientation = if reversed {
+            Orientation::Reversed
+        } else {
+            Orientation::Forward
+        };
+        let pcurve = topology.pcurve(id, edge.id(), orientation).or_else(|| {
+            topology
+                .edge_pcurves(id, edge.id())
+                .into_iter()
+                .next()
+                .map(|binding| &binding.pcurve)
+        });
+        if let Some(pc) = pcurve {
+            let (a, b) = pc.domain();
+            uses.push(EdgeUse {
+                source: Source::Pcurve(pc),
+                a,
+                b,
+                reversed,
+                shift: (0.0, 0.0),
+            });
+            continue;
+        }
+        let curve = EdgeCurve::of(topology, edge).ok_or_else(|| bad(id, "edge has no curve"))?;
+        let degenerate = {
+            let p0 = curve.eval(range.0);
+            let pm = curve.eval(0.5 * (range.0 + range.1));
+            let p1 = curve.eval(range.1);
+            p0.distance(pm) <= CONFUSION_TOLERANCE_MM && p0.distance(p1) <= CONFUSION_TOLERANCE_MM
+        };
+        if degenerate {
+            if is_plane {
+                continue;
+            }
+            return Err(bad(id, "degenerate edge on a curved face needs a pcurve"));
+        }
+        let to_face = wire.placement().compose(edge.placement());
+        let source = InvSource::new(surface, curve, to_face, range)
+            .ok_or_else(|| bad(id, "edge could not be inverted onto the surface"))?;
+        uses.push(EdgeUse {
+            source: Source::Inverse(source),
+            a: range.0,
+            b: range.1,
+            reversed,
+            shift: (0.0, 0.0),
+        });
+    }
+    Ok(uses)
+}
+
+/// Make consecutive uses continuous; returns the net winding of the loop.
+fn assemble_loop(
+    id: ShapeId,
+    uses: &mut [EdgeUse<'_>],
+    periodic: (bool, bool),
+    singular_v: (Option<f64>, Option<f64>),
+) -> Result<(i64, i64), BrepPropsError> {
+    let mut previous: Option<(f64, f64)> = None;
+    let mut first: Option<(f64, f64)> = None;
+    for edge_use in uses.iter_mut() {
+        let start = edge_use
+            .endpoint(true)
+            .ok_or_else(|| bad(id, "edge endpoints unavailable"))?;
+        let end = edge_use
+            .endpoint(false)
+            .ok_or_else(|| bad(id, "edge endpoints unavailable"))?;
+        let shift = match previous {
+            Some(p) => (
+                snap_period(p.0 - start.0, periodic.0),
+                snap_period(p.1 - start.1, periodic.1),
+            ),
+            None => (0.0, 0.0),
+        };
+        edge_use.shift = shift;
+        if first.is_none() {
+            first = Some((start.0 + shift.0, start.1 + shift.1));
+        }
+        previous = Some((end.0 + shift.0, end.1 + shift.1));
+    }
+    let (Some(first), Some(last)) = (first, previous) else {
+        return Ok((0, 0));
+    };
+    let tolerance = 100.0 * MAX_ENTITY_TOLERANCE_MM;
+    let on_same_pole = [singular_v.0, singular_v.1]
+        .into_iter()
+        .flatten()
+        .any(|vp| (first.1 - vp).abs() <= tolerance && (last.1 - vp).abs() <= tolerance);
+    let mut winding = [0i64; 2];
+    for (axis, (delta, is_periodic)) in [
+        (last.0 - first.0, periodic.0),
+        (last.1 - first.1, periodic.1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if axis == 0 && on_same_pole {
+            winding[0] = 0;
+            continue;
+        }
+        let turns = if is_periodic { (delta / TAU).round() } else { 0.0 };
+        if (delta - turns * TAU).abs() > tolerance {
+            return Err(bad(id, "trimming loop does not close in parameter space"));
+        }
+        winding[axis] = turns as i64;
+    }
+    Ok((winding[0], winding[1]))
+}
+
+fn polyline_area(uses: &[EdgeUse<'_>]) -> f64 {
+    let mut points: Vec<(f64, f64)> = Vec::new();
+    for edge_use in uses {
+        let (start, end) = if edge_use.reversed {
+            (edge_use.b, edge_use.a)
+        } else {
+            (edge_use.a, edge_use.b)
+        };
+        for i in 0..=POLYLINE_SAMPLES {
+            let p = start + (end - start) * (i as f64 / POLYLINE_SAMPLES as f64);
+            if let Some(r) = edge_use.raw_at(p) {
+                points.push((r[0] + edge_use.shift.0, r[1] + edge_use.shift.1));
+            }
+        }
+    }
+    let mut twice = 0.0;
+    for i in 0..points.len() {
+        let (x0, y0) = points[i];
+        let (x1, y1) = points[(i + 1) % points.len()];
+        twice += x0 * y1 - x1 * y0;
+    }
+    0.5 * twice
+}
+
+/// Integrals `[area, ∫p dA (3), V, ∫p dV (3), ∫ppᵀ dV (6)]` of a face in the
+/// root frame relative to `origin`.
+fn face_integrals(
+    topology: &Topology,
+    face: Shape,
+    origin: Point3,
+) -> Result<[f64; K], BrepPropsError> {
+    let id = face.id();
+    if topology.kind(id) != Some(ShapeKind::Face) {
+        return Err(bad(id, "shape is not a face"));
+    }
+    let surface = resolve_surface(topology, face).ok_or(BrepPropsError::MissingSurface(id))?;
+    let periodic = surface.periodic();
+    let domain = surface.domain();
+    let outer_wire = topology
+        .face_outer_wire(face)
+        .ok_or_else(|| bad(id, "face has no outer wire"))?;
+    let mut wires = vec![(outer_wire, true)];
+    for wire in topology.face_inner_wires(face).unwrap_or(&[]) {
+        wires.push((*wire, false));
+    }
+
+    let singular_v = match &surface {
+        SurfaceGeom::Sphere(_) => (Some(-std::f64::consts::FRAC_PI_2), Some(std::f64::consts::FRAC_PI_2)),
+        SurfaceGeom::Cone(_) => (Some(0.0), None),
+        _ => (None, None),
+    };
+    let mut loops: Vec<Loop<'_>> = Vec::with_capacity(wires.len());
+    for (wire, outer) in wires {
+        let mut uses = build_uses(topology, face, &surface, wire)?;
+        if uses.is_empty() {
+            continue;
+        }
+        let winding = assemble_loop(id, &mut uses, periodic, singular_v)?;
+        let area = if winding == (0, 0) {
+            polyline_area(&uses)
+        } else {
+            0.0
+        };
+        loops.push(Loop {
+            uses,
+            outer,
+            winding,
+            area,
+        });
+    }
+    if loops.is_empty() {
+        return Err(bad(id, "face has no usable trimming loop"));
+    }
+
+    let sum_a: i64 = loops.iter().map(|l| l.winding.0).sum();
+    if loops.iter().any(|l| l.winding.1 != 0) {
+        return Err(bad(id, "loop winds the second periodic parameter"));
+    }
+    let any_a = loops.iter().any(|l| l.winding.0 != 0);
+    if any_a && periodic.1 {
+        return Err(bad(id, "winding loops on a doubly periodic surface need seams"));
+    }
+    let form = if any_a { Form::Du } else { Form::Dv };
+
+    let first_start = loops[0].uses[0]
+        .endpoint(true)
+        .ok_or_else(|| bad(id, "edge endpoints unavailable"))?;
+    let u_ref = first_start.0 + loops[0].uses[0].shift.0;
+    let v_ref = if form == Form::Du {
+        match sum_a {
+            0 => first_start.1 + loops[0].uses[0].shift.1,
+            1 | -1 => {
+                let bound = if sum_a > 0 { domain.1.1 } else { domain.1.0 };
+                if !bound.is_finite() {
+                    return Err(bad(id, "winding loop bounds an unbounded face"));
+                }
+                bound
+            }
+            _ => return Err(bad(id, "unbalanced winding of trimming loops")),
+        }
+    } else {
+        0.0
+    };
+
+    let placement = face.placement();
+    let ctx = FaceCtx {
+        surface: &surface,
+        placement,
+        shift: placement.translation() - origin.to_vector(),
+        sign: if face.orientation().is_reversed() { -1.0 } else { 1.0 },
+        width_u: panel_width(&surface, periodic.0, domain.0),
+        width_v: panel_width(&surface, periodic.1, domain.1),
+    };
+
+    let rule = rule();
+    let mut total = [0.0; K];
+    for l in &loops {
+        let sigma = if l.winding != (0, 0) {
+            1.0
+        } else {
+            let s = if l.area >= 0.0 { 1.0 } else { -1.0 };
+            if l.outer { s } else { -s }
+        };
+        for edge_use in &l.uses {
+            let shift = edge_use.shift;
+            let mut f = |p: f64| -> Option<[f64; K]> {
+                let [u0, v0, du, dv] = edge_use.raw_at(p)?;
+                let (u, v) = (u0 + shift.0, v0 + shift.1);
+                let (inner, weight) = match form {
+                    Form::Dv => (ctx.inner(true, v, u_ref, u), dv),
+                    Form::Du => (ctx.inner(false, u, v_ref, v), -du),
+                };
+                let mut out = [0.0; K];
+                for k in 0..K {
+                    out[k] = inner[k] * weight;
+                }
+                Some(out)
+            };
+            let part = adaptive::<K>(rule, edge_use.a, edge_use.b, &mut f)
+                .ok_or_else(|| bad(id, "edge could not be mapped into the face parameter space"))?;
+            let direction = if edge_use.reversed { -sigma } else { sigma };
+            for k in 0..K {
+                total[k] += direction * part[k];
+            }
+        }
+    }
+    Ok(total)
+}
+
+// ---------------------------------------------------------------------------
+// Occurrence traversal
+// ---------------------------------------------------------------------------
+
+fn child_occurrence(parent: Shape, child: Shape) -> Shape {
+    Shape::new(
+        child.id(),
+        parent.orientation().compose(child.orientation()),
+        parent.placement().compose(child.placement()),
+    )
+}
+
+fn collect_faces(topology: &Topology, shape: Shape, out: &mut Vec<Shape>) {
+    let children: Vec<Shape> = match topology.kind(shape.id()) {
+        Some(ShapeKind::Face) => {
+            out.push(shape);
+            return;
+        }
+        Some(ShapeKind::Shell) => topology.shell_faces(shape).unwrap_or(&[]).to_vec(),
+        Some(ShapeKind::Solid) => topology.solid_shells(shape).unwrap_or(&[]).to_vec(),
+        Some(ShapeKind::Compound) => topology.compound_children(shape).unwrap_or(&[]).to_vec(),
+        _ => return,
+    };
+    for child in children {
+        collect_faces(topology, child_occurrence(shape, child), out);
+    }
+}
+
+/// A root-frame point on the boundary of `face`, used to condition integrals.
+fn reference_point(topology: &Topology, face: Shape) -> Option<Point3> {
+    let wire = topology.face_outer_wire(face)?;
+    let edge = *topology.wire_edges(wire)?.first()?;
+    let range = topology.edge_parameter_range(edge)?;
+    let curve = EdgeCurve::of(topology, edge)?;
+    let local = wire
+        .placement()
+        .compose(edge.placement())
+        .transform_point(curve.eval(range.0));
+    let point = face.placement().transform_point(local);
+    point.is_finite().then_some(point)
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// Volume, area, centroid and inertia of the closed solid(s) under `root`.
+/// Voids (inner shells) subtract. Coordinates are the root's frame.
+pub fn topology_mass_properties(
+    topology: &Topology,
+    root: Shape,
+) -> Result<MassProperties, BrepPropsError> {
+    let mut faces = Vec::new();
+    collect_faces(topology, root, &mut faces);
+    if faces.is_empty() {
+        return Err(BrepPropsError::Empty);
+    }
+
+    let mut sum = Vector3::ZERO;
+    let mut count = 0usize;
+    for face in &faces {
+        if let Some(p) = reference_point(topology, *face) {
+            sum += p.to_vector();
+            count += 1;
+        }
+    }
+    let origin = if count > 0 {
+        (sum / count as f64).to_point()
+    } else {
+        Point3::ORIGIN
+    };
+
+    let mut total = [0.0; K];
+    for face in &faces {
+        let part = face_integrals(topology, *face, origin)?;
+        for k in 0..K {
+            total[k] += part[k];
+        }
+    }
+
+    let area = total[0];
+    let volume = total[4];
+    let rel = if volume != 0.0 {
+        Vector3::new(total[5], total[6], total[7]) / volume
+    } else if area != 0.0 {
+        Vector3::new(total[1], total[2], total[3]) / area
+    } else {
+        Vector3::ZERO
+    };
+    let (xx, yy, zz, xy, yz, zx) = (total[8], total[9], total[10], total[11], total[12], total[13]);
+    let d = [rel.x, rel.y, rel.z];
+    let about_origin = [
+        [yy + zz, -xy, -zx],
+        [-xy, xx + zz, -yz],
+        [-zx, -yz, xx + yy],
+    ];
+    let d2 = rel.length_squared();
+    let mut inertia = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            let kronecker = if i == j { d2 } else { 0.0 };
+            inertia[i][j] = about_origin[i][j] - volume * (kronecker - d[i] * d[j]);
+        }
+    }
+    Ok(MassProperties::new(
+        volume,
+        area,
+        origin + rel,
+        inertia,
+    ))
+}
+
+/// Exact properties of one face occurrence (placement/orientation applied).
+pub fn face_properties(topology: &Topology, face: Shape) -> Result<FaceProperties, BrepPropsError> {
+    let id = face.id();
+    if topology.kind(id) != Some(ShapeKind::Face) {
+        return Err(bad(id, "shape is not a face"));
+    }
+    let origin = reference_point(topology, face).unwrap_or(Point3::ORIGIN);
+    let integrals = face_integrals(topology, face, origin)?;
+    let area = integrals[0];
+    let centroid = if area != 0.0 {
+        origin + Vector3::new(integrals[1], integrals[2], integrals[3]) / area
+    } else {
+        origin
+    };
+
+    let mut perimeter = 0.0;
+    let mut wires = Vec::new();
+    if let Some(outer) = topology.face_outer_wire(face) {
+        wires.push(outer);
+    }
+    wires.extend(topology.face_inner_wires(face).unwrap_or(&[]).iter().copied());
+    for wire in wires {
+        for edge in topology.wire_edges(wire).unwrap_or(&[]) {
+            perimeter += edge_length(topology, *edge);
+        }
+    }
+
+    let plane_normal = match resolve_surface(topology, face) {
+        Some(SurfaceGeom::Plane(plane)) => {
+            let n = face.placement().transform_vector(plane.normal.as_vector());
+            Some(if face.orientation().is_reversed() { -n } else { n })
+        }
+        _ => None,
+    };
+
+    Ok(FaceProperties {
+        face: id,
+        area,
+        centroid,
+        perimeter,
+        plane_normal,
+    })
+}

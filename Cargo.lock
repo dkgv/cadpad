@@ -305,12 +305,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "cadpad-candidate-worker"
+version = "0.1.0"
+dependencies = [
+ "cadpad-core",
+ "cadpad-kernel",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "cadpad-core"
 version = "0.1.0"
 dependencies = [
  "ahash",
  "base64 0.22.1",
- "cadpad-native-kernel",
  "crc32fast",
  "diffy",
  "flate2",
@@ -350,6 +359,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cadpad-kernel"
+version = "0.1.0"
+
+[[package]]
 name = "cadpad-mcp"
 version = "0.1.0"
 dependencies = [
@@ -366,10 +379,6 @@ dependencies = [
  "tokio",
  "uuid",
 ]
-
-[[package]]
-name = "cadpad-native-kernel"
-version = "0.1.0"
 
 [[package]]
 name = "cairo-rs"

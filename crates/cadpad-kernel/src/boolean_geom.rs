@@ -1,0 +1,1133 @@
+//! World-space typed geometry helpers for the general (curved) boolean path.
+//!
+//! The general boolean works on the exact typed geometry behind topology
+//! handles ([`SurfaceGeom`], [`CurveGeom`]) after applying occurrence
+//! placements. This module provides the numeric kernels the pipeline needs
+//! on top of that geometry: signed distances and gradients for every surface
+//! family, curve–surface root finding, curve–curve crossing refinement,
+//! projection of points onto two-surface intersections, iso-parameter seam
+//! curves, and G7 pcurve construction (exact lines where the parameter-space
+//! image is linear, cubic Hermite B-splines otherwise, refined until the
+//! 32-sample consistency check holds).
+
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+use crate::curves::{BSplineCurve, Circle, Curve as GeomCurve, Line};
+use crate::geom::{CurveGeom, SurfaceGeom};
+use crate::math::{Aabb3, Direction3, Point2, Point3, Transform3, Vector3};
+use crate::surfaces::{ParameterCurve, Surface as GeomSurface};
+use crate::tolerance::{ANGULAR_TOLERANCE_RAD, CONFUSION_TOLERANCE_MM};
+
+/// Linear coincidence tolerance of the general path.
+pub(crate) const TOL: f64 = CONFUSION_TOLERANCE_MM;
+
+/// Coincidence tolerance for parameter-space node positions.
+pub(crate) fn uv_tol() -> f64 {
+    CONFUSION_TOLERANCE_MM * 100.0
+}
+
+/// Ill-conditioning threshold for 2x2 normal equations.
+fn det_floor() -> f64 {
+    ANGULAR_TOLERANCE_RAD * 1.0e6
+}
+
+// ---------------------------------------------------------------------------
+// Surfaces
+// ---------------------------------------------------------------------------
+
+/// Typed surface in world coordinates.
+#[derive(Clone, Debug)]
+pub(crate) struct WSurf {
+    pub geom: SurfaceGeom,
+}
+
+impl WSurf {
+    pub fn new(geom: SurfaceGeom) -> Self {
+        Self { geom }
+    }
+
+    fn dyn_surface(&self) -> &dyn GeomSurface {
+        match &self.geom {
+            SurfaceGeom::Plane(s) => s,
+            SurfaceGeom::Cylinder(s) => s,
+            SurfaceGeom::Cone(s) => s,
+            SurfaceGeom::Sphere(s) => s,
+            SurfaceGeom::Torus(s) => s,
+            SurfaceGeom::Nurbs(s) => s,
+        }
+    }
+
+    pub fn is_plane(&self) -> bool {
+        matches!(self.geom, SurfaceGeom::Plane(_))
+    }
+
+    pub fn period_u(&self) -> Option<f64> {
+        match self.geom {
+            SurfaceGeom::Cylinder(_)
+            | SurfaceGeom::Cone(_)
+            | SurfaceGeom::Sphere(_)
+            | SurfaceGeom::Torus(_) => Some(TAU),
+            _ => None,
+        }
+    }
+
+    pub fn period_v(&self) -> Option<f64> {
+        match self.geom {
+            SurfaceGeom::Torus(_) => Some(TAU),
+            _ => None,
+        }
+    }
+
+    /// Parameter lines that collapse to a single 3D point (sphere poles,
+    /// cone apex): `(low v, high v)`.
+    pub fn singular_v(&self) -> (Option<f64>, Option<f64>) {
+        match self.geom {
+            SurfaceGeom::Sphere(_) => (Some(-FRAC_PI_2), Some(FRAC_PI_2)),
+            SurfaceGeom::Cone(_) => (Some(0.0), None),
+            _ => (None, None),
+        }
+    }
+
+    pub fn eval(&self, uv: Point2) -> Point3 {
+        self.geom.eval(uv.x, uv.y)
+    }
+
+    pub fn derivs(&self, uv: Point2) -> (Vector3, Vector3) {
+        self.dyn_surface().first_derivatives(uv.x, uv.y)
+    }
+
+    pub fn second_derivs(&self, uv: Point2) -> (Vector3, Vector3, Vector3) {
+        self.dyn_surface().second_derivatives(uv.x, uv.y)
+    }
+
+    /// Natural unit normal.
+    pub fn normal(&self, uv: Point2) -> Option<Vector3> {
+        self.geom.normal(uv.x, uv.y)
+    }
+
+    pub fn inverse(&self, p: Point3) -> Option<Point2> {
+        self.geom.inverse(p).map(|(u, v)| Point2::new(u, v))
+    }
+
+    /// Signed distance, positive on the side the natural normal points to.
+    pub fn signed_distance(&self, p: Point3) -> f64 {
+        match &self.geom {
+            SurfaceGeom::Plane(s) => (p - s.origin).dot(s.normal.as_vector()),
+            SurfaceGeom::Cylinder(s) => {
+                let d = p - s.origin;
+                let a = s.axis.as_vector();
+                (d - a * d.dot(a)).length() - s.radius
+            }
+            SurfaceGeom::Cone(s) => {
+                let d = p - s.apex;
+                let a = s.axis.as_vector();
+                let h = d.dot(a);
+                let rho = (d - a * h).length();
+                let (sin_a, cos_a) = s.half_angle.sin_cos();
+                rho * cos_a - h * sin_a
+            }
+            SurfaceGeom::Sphere(s) => (p - s.center).length() - s.radius,
+            SurfaceGeom::Torus(s) => {
+                let d = p - s.center;
+                let a = s.axis.as_vector();
+                let h = d.dot(a);
+                let rho = (d - a * h).length();
+                let dr = rho - s.major_radius;
+                (dr * dr + h * h).sqrt() - s.minor_radius
+            }
+            SurfaceGeom::Nurbs(s) => {
+                match crate::closest::closest_point_on_surface(s, p) {
+                    Some(c) => {
+                        let n = GeomSurface::normal(s, c.u, c.v)
+                            .map(|d| d.as_vector())
+                            .unwrap_or(Vector3::ZERO);
+                        (p - c.point).dot(n)
+                    }
+                    None => f64::INFINITY,
+                }
+            }
+        }
+    }
+
+    /// Unit gradient of [`WSurf::signed_distance`].
+    pub fn gradient(&self, p: Point3) -> Option<Vector3> {
+        match &self.geom {
+            SurfaceGeom::Plane(s) => Some(s.normal.as_vector()),
+            SurfaceGeom::Cylinder(s) => {
+                let d = p - s.origin;
+                let a = s.axis.as_vector();
+                (d - a * d.dot(a)).normalize().map(|x| x.as_vector())
+            }
+            SurfaceGeom::Cone(s) => {
+                let d = p - s.apex;
+                let a = s.axis.as_vector();
+                let radial = (d - a * d.dot(a)).normalize()?.as_vector();
+                let (sin_a, cos_a) = s.half_angle.sin_cos();
+                Some(radial * cos_a - a * sin_a)
+            }
+            SurfaceGeom::Sphere(s) => (p - s.center).normalize().map(|x| x.as_vector()),
+            SurfaceGeom::Torus(s) => {
+                let d = p - s.center;
+                let a = s.axis.as_vector();
+                let radial = (d - a * d.dot(a)).normalize()?.as_vector();
+                let tube = s.center + radial * s.major_radius;
+                (p - tube).normalize().map(|x| x.as_vector())
+            }
+            SurfaceGeom::Nurbs(s) => {
+                let c = crate::closest::closest_point_on_surface(s, p)?;
+                GeomSurface::normal(s, c.u, c.v).map(|d| d.as_vector())
+            }
+        }
+    }
+
+    /// Exact curve of the iso-line `u = const` between `v0` and `v1`,
+    /// parameterized so that the parameter is affine in `v`.
+    pub fn iso_u(&self, u: f64, v0: f64, v1: f64) -> Option<(CurveGeom, f64, f64)> {
+        match &self.geom {
+            SurfaceGeom::Cylinder(s) => {
+                let radial = radial_dir(s.x_axis.as_vector(), s.y_axis(), u);
+                let line = Line::new(s.origin + radial * s.radius, s.axis);
+                Some((CurveGeom::Line(line), v0, v1))
+            }
+            SurfaceGeom::Cone(s) => {
+                let radial = radial_dir(s.x_axis.as_vector(), s.y_axis(), u);
+                let dir = radial * s.half_angle.tan() + s.axis.as_vector();
+                let len = dir.length();
+                let line = Line::new(s.apex, dir.normalize()?);
+                Some((CurveGeom::Line(line), v0 * len, v1 * len))
+            }
+            SurfaceGeom::Sphere(s) => {
+                let radial = radial_dir(s.x_axis.as_vector(), s.y_axis(), u);
+                let normal = Direction3::new(radial.cross(s.axis.as_vector()))?;
+                let circle =
+                    Circle::with_x_axis(s.center, normal, Direction3::new(radial)?, s.radius)?;
+                Some((CurveGeom::Circle(circle), v0, v1))
+            }
+            SurfaceGeom::Torus(s) => {
+                let radial = radial_dir(s.x_axis.as_vector(), s.y_axis(), u);
+                let normal = Direction3::new(radial.cross(s.axis.as_vector()))?;
+                let circle = Circle::with_x_axis(
+                    s.center + radial * s.major_radius,
+                    normal,
+                    Direction3::new(radial)?,
+                    s.minor_radius,
+                )?;
+                Some((CurveGeom::Circle(circle), v0, v1))
+            }
+            _ => None,
+        }
+    }
+
+    /// Exact curve of the iso-line `v = const` between `u0` and `u1`.
+    pub fn iso_v(&self, v: f64, u0: f64, u1: f64) -> Option<(CurveGeom, f64, f64)> {
+        match &self.geom {
+            SurfaceGeom::Cylinder(s) => {
+                let c = Circle::with_x_axis(
+                    s.origin + s.axis.as_vector() * v,
+                    s.axis,
+                    s.x_axis,
+                    s.radius,
+                )?;
+                Some((CurveGeom::Circle(c), u0, u1))
+            }
+            SurfaceGeom::Cone(s) => {
+                let c = Circle::with_x_axis(
+                    s.apex + s.axis.as_vector() * v,
+                    s.axis,
+                    s.x_axis,
+                    v * s.half_angle.tan(),
+                )?;
+                Some((CurveGeom::Circle(c), u0, u1))
+            }
+            SurfaceGeom::Sphere(s) => {
+                let c = Circle::with_x_axis(
+                    s.center + s.axis.as_vector() * (s.radius * v.sin()),
+                    s.axis,
+                    s.x_axis,
+                    s.radius * v.cos(),
+                )?;
+                Some((CurveGeom::Circle(c), u0, u1))
+            }
+            SurfaceGeom::Torus(s) => {
+                let c = Circle::with_x_axis(
+                    s.center + s.axis.as_vector() * (s.minor_radius * v.sin()),
+                    s.axis,
+                    s.x_axis,
+                    s.major_radius + s.minor_radius * v.cos(),
+                )?;
+                Some((CurveGeom::Circle(c), u0, u1))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn transformed(&self, t: &Transform3) -> Self {
+        let geom = match &self.geom {
+            SurfaceGeom::Plane(s) => SurfaceGeom::Plane(s.transformed(t)),
+            SurfaceGeom::Cylinder(s) => SurfaceGeom::Cylinder(s.transformed(t)),
+            SurfaceGeom::Cone(s) => SurfaceGeom::Cone(s.transformed(t)),
+            SurfaceGeom::Sphere(s) => SurfaceGeom::Sphere(s.transformed(t)),
+            SurfaceGeom::Torus(s) => SurfaceGeom::Torus(s.transformed(t)),
+            SurfaceGeom::Nurbs(s) => SurfaceGeom::Nurbs(s.transformed(t)),
+        };
+        Self { geom }
+    }
+
+    /// The same plane with the opposite normal and swapped parameter axes
+    /// (`(u, v) -> (v, u)`), or `None` for non-planar surfaces.
+    pub fn flipped_plane(&self) -> Option<Self> {
+        match &self.geom {
+            SurfaceGeom::Plane(p) => {
+                let y = Direction3::new(p.y_axis())?;
+                let flipped = crate::surfaces::Plane::with_x_axis(p.origin, -p.normal, y)?;
+                Some(Self::new(SurfaceGeom::Plane(flipped)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether straight 3D segments lying on this surface map to straight
+    /// parameter-space segments (planes, cylinder and cone generators).
+    pub fn lines_are_straight_in_uv(&self) -> bool {
+        matches!(
+            self.geom,
+            SurfaceGeom::Plane(_) | SurfaceGeom::Cylinder(_) | SurfaceGeom::Cone(_)
+        )
+    }
+
+    /// Wrap `uv` so it is the periodic copy nearest `reference`.
+    pub fn unwrap_near(&self, uv: Point2, reference: Point2) -> Point2 {
+        let mut out = uv;
+        if let Some(p) = self.period_u() {
+            out.x = unwrap_value(out.x, reference.x, p);
+        }
+        if let Some(p) = self.period_v() {
+            out.y = unwrap_value(out.y, reference.y, p);
+        }
+        out
+    }
+
+    /// Whether `v` lies on a singular parameter line.
+    pub fn is_singular_v(&self, v: f64) -> bool {
+        let (lo, hi) = self.singular_v();
+        let eps = uv_tol();
+        lo.is_some_and(|x| (v - x).abs() <= eps) || hi.is_some_and(|x| (v - x).abs() <= eps)
+    }
+}
+
+fn radial_dir(x: Vector3, y: Vector3, u: f64) -> Vector3 {
+    let (s, c) = u.sin_cos();
+    x * c + y * s
+}
+
+/// Shift `value` by multiples of `period` to the copy nearest `reference`.
+pub(crate) fn unwrap_value(value: f64, reference: f64, period: f64) -> f64 {
+    let k = ((reference - value) / period).round();
+    value + k * period
+}
+
+// ---------------------------------------------------------------------------
+// Curves
+// ---------------------------------------------------------------------------
+
+/// Typed curve in world coordinates.
+#[derive(Clone, Debug)]
+pub(crate) struct WCurve {
+    pub geom: CurveGeom,
+}
+
+impl WCurve {
+    pub fn new(geom: CurveGeom) -> Self {
+        Self { geom }
+    }
+
+    fn dyn_curve(&self) -> Option<&dyn GeomCurve> {
+        match &self.geom {
+            CurveGeom::Segment { .. } => None,
+            CurveGeom::Line(c) => Some(c),
+            CurveGeom::Circle(c) => Some(c),
+            CurveGeom::Arc(c) => Some(c),
+            CurveGeom::Ellipse(c) => Some(c),
+            CurveGeom::Bezier(c) => Some(c),
+            CurveGeom::BSpline(c) => Some(c),
+            CurveGeom::Helix(c) => Some(c),
+        }
+    }
+
+    pub fn eval(&self, t: f64) -> Point3 {
+        self.geom.eval(t)
+    }
+
+    pub fn d1(&self, t: f64) -> Vector3 {
+        match &self.geom {
+            CurveGeom::Segment { start, end } => *end - *start,
+            _ => self.dyn_curve().map_or(Vector3::ZERO, |c| c.first_derivative(t)),
+        }
+    }
+
+    pub fn d2(&self, t: f64) -> Vector3 {
+        match &self.geom {
+            CurveGeom::Segment { .. } => Vector3::ZERO,
+            _ => self.dyn_curve().map_or(Vector3::ZERO, |c| c.second_derivative(t)),
+        }
+    }
+
+    pub fn is_straight(&self) -> bool {
+        matches!(self.geom, CurveGeom::Segment { .. } | CurveGeom::Line(_))
+    }
+
+    /// Natural period of closed analytic curves.
+    pub fn period(&self) -> Option<f64> {
+        match self.geom {
+            CurveGeom::Circle(_) | CurveGeom::Arc(_) | CurveGeom::Ellipse(_) => Some(TAU),
+            _ => None,
+        }
+    }
+
+    pub fn transformed(&self, t: &Transform3) -> Self {
+        let geom = match &self.geom {
+            CurveGeom::Segment { start, end } => CurveGeom::Segment {
+                start: t.transform_point(*start),
+                end: t.transform_point(*end),
+            },
+            CurveGeom::Line(c) => CurveGeom::Line(c.transformed(t)),
+            CurveGeom::Circle(c) => CurveGeom::Circle(c.transformed(t)),
+            CurveGeom::Arc(c) => CurveGeom::Arc(c.transformed(t)),
+            CurveGeom::Ellipse(c) => CurveGeom::Ellipse(c.transformed(t)),
+            CurveGeom::Bezier(c) => CurveGeom::Bezier(c.transformed(t)),
+            CurveGeom::BSpline(c) => CurveGeom::BSpline(c.transformed(t)),
+            CurveGeom::Helix(c) => CurveGeom::Helix(c.transformed(t)),
+        };
+        Self { geom }
+    }
+
+    /// Number of polyline segments used for topology decisions over
+    /// `[t0, t1]`.
+    pub fn sample_count(&self, t0: f64, t1: f64) -> usize {
+        let span = (t1 - t0).abs();
+        match &self.geom {
+            CurveGeom::Segment { .. } | CurveGeom::Line(_) => 1,
+            CurveGeom::Circle(_) | CurveGeom::Arc(_) | CurveGeom::Ellipse(_) | CurveGeom::Helix(_) => {
+                ((span / (PI / 64.0)).ceil() as usize).clamp(4, 4096)
+            }
+            CurveGeom::Bezier(c) => (c.control_points().len() * 16).clamp(16, 512),
+            CurveGeom::BSpline(c) => (c.control_points().len() * 4).clamp(32, 2048),
+        }
+    }
+
+    /// Closest parameter in `[t0, t1]` (with `t0 <= t1`) to `p` and the
+    /// distance to it.
+    pub fn closest_param(&self, p: Point3, t0: f64, t1: f64) -> (f64, f64) {
+        let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+        match &self.geom {
+            CurveGeom::Segment { start, end } => {
+                let d = *end - *start;
+                let len2 = d.length_squared();
+                let t = if len2 > 0.0 {
+                    ((p - *start).dot(d) / len2).clamp(lo, hi)
+                } else {
+                    lo
+                };
+                (t, self.eval(t).distance(p))
+            }
+            CurveGeom::Line(l) => {
+                let t = (p - l.origin).dot(l.direction.as_vector()).clamp(lo, hi);
+                (t, self.eval(t).distance(p))
+            }
+            CurveGeom::Circle(c) => {
+                let t = closest_circle_angle(c, p, lo, hi, |t| self.eval(t));
+                (t, self.eval(t).distance(p))
+            }
+            CurveGeom::Arc(a) => {
+                let t = closest_circle_angle(&a.circle, p, lo, hi, |t| self.eval(t));
+                (t, self.eval(t).distance(p))
+            }
+            _ => self.closest_param_numeric(p, lo, hi),
+        }
+    }
+
+    fn closest_param_numeric(&self, p: Point3, lo: f64, hi: f64) -> (f64, f64) {
+        let n = self.sample_count(lo, hi).max(16) * 2;
+        let mut best_t = lo;
+        let mut best_d = f64::INFINITY;
+        for i in 0..=n {
+            let t = lo + (hi - lo) * (i as f64) / (n as f64);
+            let d = self.eval(t).distance(p);
+            if d < best_d {
+                best_d = d;
+                best_t = t;
+            }
+        }
+        let mut t = best_t;
+        for _ in 0..40 {
+            let c = self.eval(t);
+            let d1 = self.d1(t);
+            let d2 = self.d2(t);
+            let f = (c - p).dot(d1);
+            let fp = d1.dot(d1) + (c - p).dot(d2);
+            if fp.abs() <= f64::MIN_POSITIVE {
+                break;
+            }
+            let next = (t - f / fp).clamp(lo, hi);
+            if (next - t).abs() <= f64::EPSILON * (1.0 + t.abs()) {
+                t = next;
+                break;
+            }
+            t = next;
+        }
+        let d = self.eval(t).distance(p);
+        if d <= best_d {
+            (t, d)
+        } else {
+            (best_t, best_d)
+        }
+    }
+
+    /// Axis-aligned box of `[t0, t1]` from a polyline, expanded by the
+    /// maximal chord sagitta estimate.
+    pub fn aabb(&self, t0: f64, t1: f64) -> Aabb3 {
+        let n = self.sample_count(t0, t1).max(1) * 2;
+        let mut aabb = Aabb3::empty();
+        let mut max_step = 0.0f64;
+        let mut prev = self.eval(t0);
+        aabb.include_point(prev);
+        for i in 1..=n {
+            let p = self.eval(t0 + (t1 - t0) * (i as f64) / (n as f64));
+            max_step = max_step.max(p.distance(prev));
+            aabb.include_point(p);
+            prev = p;
+        }
+        if self.is_straight() {
+            crate::spatial::expand_aabb(aabb, TOL)
+        } else {
+            crate::spatial::expand_aabb(aabb, max_step * 0.25 + TOL)
+        }
+    }
+}
+
+fn closest_circle_angle(
+    c: &Circle,
+    p: Point3,
+    lo: f64,
+    hi: f64,
+    eval: impl Fn(f64) -> Point3,
+) -> f64 {
+    let d = p - c.center;
+    let x = d.dot(c.x_axis.as_vector());
+    let y = d.dot(c.y_axis());
+    let theta = y.atan2(x);
+    let k = ((lo - theta) / TAU).ceil();
+    let cand = theta + k * TAU;
+    if cand <= hi {
+        return cand;
+    }
+    // Outside the arc: nearer endpoint.
+    if eval(lo).distance(p) <= eval(hi).distance(p) {
+        lo
+    } else {
+        hi
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Root finding
+// ---------------------------------------------------------------------------
+
+fn bisect_root(f: &dyn Fn(f64) -> f64, mut a: f64, mut b: f64, mut fa: f64) -> f64 {
+    for _ in 0..200 {
+        let m = 0.5 * (a + b);
+        if m <= a || m >= b {
+            break;
+        }
+        let fm = f(m);
+        if fm == 0.0 {
+            return m;
+        }
+        if (fa < 0.0) == (fm < 0.0) {
+            a = m;
+            fa = fm;
+        } else {
+            b = m;
+        }
+    }
+    0.5 * (a + b)
+}
+
+fn golden_min(f: &dyn Fn(f64) -> f64, mut a: f64, mut b: f64) -> f64 {
+    let g = 0.5 * (5.0f64.sqrt() - 1.0);
+    let mut c = b - g * (b - a);
+    let mut d = a + g * (b - a);
+    let mut fc = f(c);
+    let mut fd = f(d);
+    for _ in 0..120 {
+        if (b - a).abs() <= f64::EPSILON * (1.0 + a.abs() + b.abs()) {
+            break;
+        }
+        if fc < fd {
+            b = d;
+            d = c;
+            fd = fc;
+            c = b - g * (b - a);
+            fc = f(c);
+        } else {
+            a = c;
+            c = d;
+            fc = fd;
+            d = a + g * (b - a);
+            fd = f(d);
+        }
+    }
+    0.5 * (a + b)
+}
+
+/// Parameters in `[t0, t1]` where `c` meets surface `s` (transversal
+/// crossings and tangential touches). Returns an empty list when the curve
+/// lies on the surface over the whole interval (overlap).
+pub(crate) fn curve_surface_roots(c: &WCurve, t0: f64, t1: f64, s: &WSurf) -> Vec<f64> {
+    let g = |t: f64| s.signed_distance(c.eval(t));
+    let mut roots = Vec::new();
+    if c.is_straight() && s.is_plane() {
+        let g0 = g(t0);
+        let g1 = g(t1);
+        if g0.abs() <= TOL && g1.abs() <= TOL {
+            return roots;
+        }
+        if g0.abs() <= TOL {
+            roots.push(t0);
+        } else if g1.abs() <= TOL {
+            roots.push(t1);
+        } else if (g0 < 0.0) != (g1 < 0.0) {
+            roots.push(t0 + (t1 - t0) * g0 / (g0 - g1));
+        }
+        return roots;
+    }
+    let n = (c.sample_count(t0, t1) * 2).max(96);
+    let ts: Vec<f64> = (0..=n)
+        .map(|i| t0 + (t1 - t0) * (i as f64) / (n as f64))
+        .collect();
+    let gs: Vec<f64> = ts.iter().map(|&t| g(t)).collect();
+    if gs.iter().all(|v| v.abs() <= TOL * 4.0) {
+        return roots;
+    }
+    if gs[0].abs() <= TOL {
+        roots.push(t0);
+    }
+    for i in 0..n {
+        let (a, b) = (ts[i], ts[i + 1]);
+        let (fa, fb) = (gs[i], gs[i + 1]);
+        if fb.abs() <= TOL {
+            roots.push(b);
+            continue;
+        }
+        if fa.abs() <= TOL {
+            continue;
+        }
+        if (fa < 0.0) != (fb < 0.0) {
+            roots.push(bisect_root(&g, a, b, fa));
+        }
+    }
+    // Tangential touches: local minima of |g| without a sign change.
+    let abs_g = |t: f64| g(t).abs();
+    for i in 1..n {
+        let (fm, f0, fp) = (gs[i - 1], gs[i], gs[i + 1]);
+        if (fm < 0.0) != (f0 < 0.0) || (f0 < 0.0) != (fp < 0.0) {
+            continue;
+        }
+        if f0.abs() <= fm.abs() && f0.abs() <= fp.abs() && f0.abs() > TOL {
+            let t = golden_min(&abs_g, ts[i - 1], ts[i + 1]);
+            if abs_g(t) <= TOL {
+                roots.push(t);
+            }
+        }
+    }
+    roots.retain(|&t| g(t).abs() <= TOL * 4.0);
+    roots.sort_by(|a, b| a.total_cmp(b));
+    let mut out: Vec<f64> = Vec::with_capacity(roots.len());
+    for t in roots {
+        if let Some(&last) = out.last() {
+            if c.eval(t).distance(c.eval(last)) <= TOL {
+                continue;
+            }
+        }
+        out.push(t);
+    }
+    out
+}
+
+/// Parameter pairs where two curves cross (or touch) within tolerance.
+/// Pairs where the curves run parallel (overlap) are skipped: overlap end
+/// points are existing vertices.
+pub(crate) fn curve_curve_points(
+    a: &WCurve,
+    a0: f64,
+    a1: f64,
+    b: &WCurve,
+    b0: f64,
+    b1: f64,
+) -> Vec<(f64, f64)> {
+    let na = (a.sample_count(a0, a1) * 2).max(16);
+    let nb = (b.sample_count(b0, b1) * 2).max(16);
+    let pa: Vec<(f64, Point3)> = (0..=na)
+        .map(|i| {
+            let t = a0 + (a1 - a0) * (i as f64) / (na as f64);
+            (t, a.eval(t))
+        })
+        .collect();
+    let pb: Vec<(f64, Point3)> = (0..=nb)
+        .map(|i| {
+            let t = b0 + (b1 - b0) * (i as f64) / (nb as f64);
+            (t, b.eval(t))
+        })
+        .collect();
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for i in 0..na {
+        let (ta0, p0) = pa[i];
+        let (ta1, p1) = pa[i + 1];
+        let la = p0.distance(p1);
+        for j in 0..nb {
+            let (tb0, q0) = pb[j];
+            let (tb1, q1) = pb[j + 1];
+            let lb = q0.distance(q1);
+            let (sa, sb, dist) = segment_segment_closest(p0, p1, q0, q1);
+            if dist > (la + lb) * 0.25 + TOL * 4.0 {
+                continue;
+            }
+            let ta = ta0 + (ta1 - ta0) * sa;
+            let tb = tb0 + (tb1 - tb0) * sb;
+            if let Some((ra, rb)) = refine_curve_curve(a, ta, a0, a1, b, tb, b0, b1) {
+                let pt = a.eval(ra);
+                if out.iter().any(|&(xa, _)| a.eval(xa).distance(pt) <= TOL * 4.0) {
+                    continue;
+                }
+                out.push((ra, rb));
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refine_curve_curve(
+    a: &WCurve,
+    mut ta: f64,
+    a0: f64,
+    a1: f64,
+    b: &WCurve,
+    mut tb: f64,
+    b0: f64,
+    b1: f64,
+) -> Option<(f64, f64)> {
+    let (alo, ahi) = (a0.min(a1), a0.max(a1));
+    let (blo, bhi) = (b0.min(b1), b0.max(b1));
+    for _ in 0..60 {
+        let r = a.eval(ta) - b.eval(tb);
+        if r.length() <= TOL * 0.01 {
+            break;
+        }
+        let da = a.d1(ta);
+        let db = -b.d1(tb);
+        let m00 = da.dot(da);
+        let m01 = da.dot(db);
+        let m11 = db.dot(db);
+        let det = m00 * m11 - m01 * m01;
+        if det <= det_floor() * m00 * m11 {
+            // Parallel tangents: overlap or tangency; accept only an exact touch.
+            break;
+        }
+        let r0 = -da.dot(r);
+        let r1 = -db.dot(r);
+        let dx = (r0 * m11 - r1 * m01) / det;
+        let dy = (m00 * r1 - m01 * r0) / det;
+        ta = (ta + dx).clamp(alo, ahi);
+        tb = (tb + dy).clamp(blo, bhi);
+    }
+    let da = a.d1(ta);
+    let db = b.d1(tb);
+    let cross = da.cross(db).length();
+    if cross <= det_floor().sqrt() * da.length() * db.length() {
+        return None;
+    }
+    if a.eval(ta).distance(b.eval(tb)) <= TOL * 4.0 {
+        Some((ta, tb))
+    } else {
+        None
+    }
+}
+
+/// Closest points between segments `p0p1` and `q0q1`: `(s, t, distance)`.
+pub(crate) fn segment_segment_closest(
+    p0: Point3,
+    p1: Point3,
+    q0: Point3,
+    q1: Point3,
+) -> (f64, f64, f64) {
+    let d1 = p1 - p0;
+    let d2 = q1 - q0;
+    let r = p0 - q0;
+    let a = d1.dot(d1);
+    let e = d2.dot(d2);
+    let f = d2.dot(r);
+    let (s, t);
+    if a <= f64::MIN_POSITIVE && e <= f64::MIN_POSITIVE {
+        return (0.0, 0.0, p0.distance(q0));
+    }
+    if a <= f64::MIN_POSITIVE {
+        s = 0.0;
+        t = (f / e).clamp(0.0, 1.0);
+    } else {
+        let c = d1.dot(r);
+        if e <= f64::MIN_POSITIVE {
+            t = 0.0;
+            s = (-c / a).clamp(0.0, 1.0);
+        } else {
+            let b = d1.dot(d2);
+            let denom = a * e - b * b;
+            let mut s0 = if denom > f64::MIN_POSITIVE {
+                ((b * f - c * e) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mut t0 = (b * s0 + f) / e;
+            if t0 < 0.0 {
+                t0 = 0.0;
+                s0 = (-c / a).clamp(0.0, 1.0);
+            } else if t0 > 1.0 {
+                t0 = 1.0;
+                s0 = ((b - c) / a).clamp(0.0, 1.0);
+            }
+            s = s0;
+            t = t0;
+        }
+    }
+    let pa = p0 + d1 * s;
+    let pb = q0 + d2 * t;
+    (s, t, pa.distance(pb))
+}
+
+/// Project `p` onto the intersection of two surfaces (minimum-norm Newton).
+pub(crate) fn refine_on_two_surfaces(mut p: Point3, s1: &WSurf, s2: &WSurf) -> Option<Point3> {
+    for _ in 0..40 {
+        let g1 = s1.signed_distance(p);
+        let g2 = s2.signed_distance(p);
+        if g1.abs() <= TOL * 0.01 && g2.abs() <= TOL * 0.01 {
+            return Some(p);
+        }
+        let n1 = s1.gradient(p)?;
+        let n2 = s2.gradient(p)?;
+        let c = n1.dot(n2);
+        let det = 1.0 - c * c;
+        if det <= det_floor() {
+            break;
+        }
+        let alpha = (g1 - c * g2) / det;
+        let beta = (g2 - c * g1) / det;
+        p = p - n1 * alpha - n2 * beta;
+    }
+    if s1.signed_distance(p).abs() <= TOL && s2.signed_distance(p).abs() <= TOL {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hermite B-splines (exact-node cubic fits)
+// ---------------------------------------------------------------------------
+
+fn hermite_knots(n: usize) -> Vec<f64> {
+    let mut knots = vec![0.0; 4];
+    for i in 1..(n - 1) {
+        let s = i as f64 / (n - 1) as f64;
+        knots.extend_from_slice(&[s, s, s]);
+    }
+    knots.extend_from_slice(&[1.0; 4]);
+    knots
+}
+
+/// Cubic C1 B-spline through `points` (uniform parameters on `[0, 1]`) with
+/// derivatives `tangents` (with respect to that parameter).
+pub(crate) fn hermite_bspline_3d(points: &[Point3], tangents: &[Vector3]) -> Option<BSplineCurve> {
+    let n = points.len();
+    if n < 2 || tangents.len() != n {
+        return None;
+    }
+    let h = 1.0 / (n - 1) as f64;
+    let mut cps = Vec::with_capacity(3 * (n - 1) + 1);
+    cps.push(points[0]);
+    for i in 0..(n - 1) {
+        cps.push(points[i] + tangents[i] * (h / 3.0));
+        cps.push(points[i + 1] - tangents[i + 1] * (h / 3.0));
+        cps.push(points[i + 1]);
+    }
+    BSplineCurve::new(3, hermite_knots(n), cps)
+}
+
+fn hermite_pcurve(points: &[Point2], tangents: &[(f64, f64)]) -> Option<ParameterCurve> {
+    let n = points.len();
+    if n < 2 || tangents.len() != n {
+        return None;
+    }
+    let h = 1.0 / (n - 1) as f64;
+    let mut cps = Vec::with_capacity(3 * (n - 1) + 1);
+    cps.push(points[0]);
+    for i in 0..(n - 1) {
+        let (a, b) = (points[i], points[i + 1]);
+        let (ta, tb) = (tangents[i], tangents[i + 1]);
+        cps.push(Point2::new(a.x + ta.0 * h / 3.0, a.y + ta.1 * h / 3.0));
+        cps.push(Point2::new(b.x - tb.0 * h / 3.0, b.y - tb.1 * h / 3.0));
+        cps.push(b);
+    }
+    ParameterCurve::bspline(3, hermite_knots(n), cps)
+}
+
+/// Parameter-space image of `c(t)` for `t` in `[t0, t1]`, continuous and
+/// positioned so the first point is the periodic copy nearest `start_hint`.
+pub(crate) fn uv_samples(
+    s: &WSurf,
+    c: &WCurve,
+    t0: f64,
+    t1: f64,
+    n: usize,
+    start_hint: Option<Point2>,
+) -> Option<Vec<Point2>> {
+    let n = n.max(1);
+    let mut raw: Vec<Option<Point2>> = Vec::with_capacity(n + 1);
+    for i in 0..=n {
+        let t = t0 + (t1 - t0) * (i as f64) / (n as f64);
+        raw.push(s.inverse(c.eval(t)));
+    }
+    let mut out: Vec<Point2> = Vec::with_capacity(n + 1);
+    // Find the first non-singular sample to anchor `u` at singular points.
+    let anchor = raw
+        .iter()
+        .flatten()
+        .find(|uv| !s.is_singular_v(uv.y))
+        .copied()
+        .or_else(|| raw.iter().flatten().next().copied())?;
+    let mut prev = match start_hint {
+        Some(h) => s.unwrap_near(anchor, h),
+        None => anchor,
+    };
+    for uv in raw {
+        let mut uv = uv?;
+        if s.is_singular_v(uv.y) {
+            uv.x = prev.x;
+        }
+        let uv = s.unwrap_near(uv, prev);
+        out.push(uv);
+        prev = uv;
+    }
+    // Re-anchor so the first point is nearest the hint.
+    if let Some(h) = start_hint {
+        let first = out[0];
+        let shifted = s.unwrap_near(first, h);
+        let (du, dv) = (shifted.x - first.x, shifted.y - first.y);
+        if du != 0.0 || dv != 0.0 {
+            for p in &mut out {
+                p.x += du;
+                p.y += dv;
+            }
+        }
+        // A start on a singular line takes its `u` from the hint.
+        if s.is_singular_v(out[0].y) {
+            out[0].x = h.x;
+        }
+    }
+    // A singular end point takes its `u` from its neighbour.
+    let len = out.len();
+    if len >= 2 && s.is_singular_v(out[len - 1].y) {
+        out[len - 1].x = out[len - 2].x;
+    }
+    Some(out)
+}
+
+/// Build a G7 pcurve for `c` over `[t0, t1]` on `s`, parameterized along the
+/// curve's forward direction and positioned at the copy nearest
+/// `start_hint`.
+pub(crate) fn fit_pcurve(
+    s: &WSurf,
+    c: &WCurve,
+    t0: f64,
+    t1: f64,
+    start_hint: Option<Point2>,
+) -> Option<ParameterCurve> {
+    let target = TOL * 0.5;
+    let base = uv_samples(s, c, t0, t1, 64, start_hint)?;
+    let uv0 = base[0];
+    let uv1 = *base.last()?;
+    // Exact line pcurve when the image is affine in the curve parameter.
+    let mut linear = true;
+    for k in 0..=64 {
+        let f = k as f64 / 64.0;
+        let uv = Point2::new(uv0.x + (uv1.x - uv0.x) * f, uv0.y + (uv1.y - uv0.y) * f);
+        let t = t0 + (t1 - t0) * f;
+        if s.eval(uv).distance(c.eval(t)) > target {
+            linear = false;
+            break;
+        }
+    }
+    if linear {
+        return Some(ParameterCurve::line(uv0, uv1));
+    }
+    let mut best: Option<ParameterCurve> = None;
+    let mut n = 16usize;
+    while n <= 256 {
+        let pts = uv_samples(s, c, t0, t1, n, Some(uv0))?;
+        let mut tangents = Vec::with_capacity(pts.len());
+        for (i, uv) in pts.iter().enumerate() {
+            let t = t0 + (t1 - t0) * (i as f64) / (n as f64);
+            let dc = c.d1(t) * (t1 - t0);
+            let (su, sv) = s.derivs(*uv);
+            let m00 = su.dot(su);
+            let m01 = su.dot(sv);
+            let m11 = sv.dot(sv);
+            let det = m00 * m11 - m01 * m01;
+            let tan = if det > det_floor() * (m00 * m11).max(f64::MIN_POSITIVE) {
+                let r0 = su.dot(dc);
+                let r1 = sv.dot(dc);
+                ((r0 * m11 - r1 * m01) / det, (m00 * r1 - m01 * r0) / det)
+            } else {
+                // Singular parameterization: finite differences.
+                let h = 1.0 / n as f64;
+                let (a, b) = if i == 0 {
+                    (pts[0], pts[1])
+                } else if i + 1 == pts.len() {
+                    (pts[i - 1], pts[i])
+                } else {
+                    (pts[i - 1], pts[i + 1])
+                };
+                let span = if i == 0 || i + 1 == pts.len() { h } else { 2.0 * h };
+                ((b.x - a.x) / span, (b.y - a.y) / span)
+            };
+            tangents.push(tan);
+        }
+        let pc = hermite_pcurve(&pts, &tangents)?;
+        let mut ok = true;
+        for i in 0..n {
+            for frac in [0.25, 0.5, 0.75] {
+                let sp = (i as f64 + frac) / n as f64;
+                let uv = pc.eval_normalized(sp);
+                let t = t0 + (t1 - t0) * sp;
+                if s.eval(uv).distance(c.eval(t)) > target {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        best = Some(pc);
+        if ok {
+            break;
+        }
+        n *= 2;
+    }
+    best
+}
+
+/// Refit a marched intersection branch into a cubic B-spline whose points
+/// lie on both surfaces within the F2 tolerance.
+pub(crate) fn refit_intersection_curve(
+    guess: &dyn Fn(f64) -> Point3,
+    s1: &WSurf,
+    s2: &WSurf,
+    closed: bool,
+) -> Option<BSplineCurve> {
+    let target = TOL * 0.5;
+    let mut n = 32usize;
+    let mut best = None;
+    while n <= 256 {
+        let mut pts = Vec::with_capacity(n + 1);
+        for i in 0..=n {
+            let s = i as f64 / n as f64;
+            let g = guess(s);
+            pts.push(refine_on_two_surfaces(g, s1, s2).unwrap_or(g));
+        }
+        if closed {
+            pts[n] = pts[0];
+        }
+        let mut tangents = Vec::with_capacity(n + 1);
+        let h = 1.0 / n as f64;
+        for i in 0..=n {
+            let prev = if i > 0 {
+                pts[i - 1]
+            } else if closed {
+                pts[n - 1]
+            } else {
+                pts[0]
+            };
+            let next = if i < n {
+                pts[i + 1]
+            } else if closed {
+                pts[1]
+            } else {
+                pts[n]
+            };
+            let chord = next - prev;
+            let steps = if (i == 0 || i == n) && !closed { 1.0 } else { 2.0 };
+            let speed = chord.length() / (steps * h);
+            let dir = match (s1.gradient(pts[i]), s2.gradient(pts[i])) {
+                (Some(a), Some(b)) => a.cross(b).normalize().map(|d| d.as_vector()),
+                _ => None,
+            };
+            let dir = match dir {
+                Some(d) if d.dot(chord) >= 0.0 => d,
+                Some(d) => -d,
+                None => chord.normalize().map_or(Vector3::ZERO, |d| d.as_vector()),
+            };
+            tangents.push(dir * speed);
+        }
+        let curve = hermite_bspline_3d(&pts, &tangents)?;
+        let mut ok = true;
+        for i in 0..n {
+            let sp = (i as f64 + 0.5) / n as f64;
+            let p = GeomCurve::eval(&curve, sp);
+            if s1.signed_distance(p).abs() > target || s2.signed_distance(p).abs() > target {
+                ok = false;
+                break;
+            }
+        }
+        best = Some(curve);
+        if ok {
+            break;
+        }
+        n *= 2;
+    }
+    best
+}
+
+/// Surface view restricted to a parameter box (for the general marcher).
+pub(crate) struct BoundedSurf<'a> {
+    pub surf: &'a WSurf,
+    pub domain: ((f64, f64), (f64, f64)),
+}
+
+impl GeomSurface for BoundedSurf<'_> {
+    fn domain(&self) -> ((f64, f64), (f64, f64)) {
+        self.domain
+    }
+
+    fn eval(&self, u: f64, v: f64) -> Point3 {
+        self.surf.eval(Point2::new(u, v))
+    }
+
+    fn first_derivatives(&self, u: f64, v: f64) -> (Vector3, Vector3) {
+        self.surf.derivs(Point2::new(u, v))
+    }
+
+    fn second_derivatives(&self, u: f64, v: f64) -> (Vector3, Vector3, Vector3) {
+        self.surf.second_derivs(Point2::new(u, v))
+    }
+
+    fn normal(&self, u: f64, v: f64) -> Option<Direction3> {
+        self.surf.normal(Point2::new(u, v)).and_then(Direction3::new)
+    }
+
+    fn transformed(&self, _transform: &Transform3) -> Self {
+        Self {
+            surf: self.surf,
+            domain: self.domain,
+        }
+    }
+}
