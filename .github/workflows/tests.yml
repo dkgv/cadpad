@@ -11,8 +11,6 @@ on:
       - 'packages/**'
       - 'package.json'
       - 'package-lock.json'
-      - 'vendor/nlohmann/**'
-      - 'scripts/build-occt.sh'
       - 'fixtures/**'
       - 'docs/**'
       - 'scripts/**'
@@ -28,8 +26,6 @@ on:
       - 'packages/**'
       - 'package.json'
       - 'package-lock.json'
-      - 'vendor/nlohmann/**'
-      - 'scripts/build-occt.sh'
       - 'fixtures/**'
       - 'docs/**'
       - 'scripts/**'
@@ -85,7 +81,7 @@ jobs:
           cargo test --locked --config 'profile.test.package."*".opt-level=3' -p cadpad-core -p cadpad-agent -p cadpad-mcp --examples --no-run
 
   native:
-    name: Native OCCT worker
+    name: Native worker
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -93,20 +89,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: rust-native-occt
-      - uses: actions/cache@v4
-        id: occt
-        with:
-          path: target/occt
-          key: occt-7.8.1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-occt.sh') }}
-      # OCCT, and the tools to build it, are only needed on a cache miss.
-      - if: steps.occt.outputs.cache-hit != 'true'
-        run: |
-          command -v cmake >/dev/null && command -v ninja >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install cmake ninja
-          bash scripts/build-occt.sh
+          shared-key: rust-native-worker
       - run: npm run native:types:check
       - run: node scripts/check_native_schema.mjs
-      - run: cargo build --locked -p cadpad-core --bins -p cadpad-native-kernel
+      - run: cargo build --locked -p cadpad-core --bins -p cadpad-candidate-worker --bins
       - run: cargo test --locked -p cadpad-core --test integration native_modeling -- --test-threads=1
       # M01: fixture round trips, migration fixture, registry parity and schema
       # variant pairs read fixtures/procedural/** directly.
@@ -117,6 +103,18 @@ jobs:
       - run: cargo test --locked -p cadpad-core --test integration mesh_ -- --test-threads=1
       - run: "cargo test --locked -p cadpad-core --test integration cadpack:: -- --test-threads=1"
       - run: "cargo test --locked -p cadpad-core --test integration tools:: -- --test-threads=1"
+
+  candidate-no-occt:
+    name: Candidate kernel (no OCCT)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # C1/C4: fresh target directory, OCCT env unset, any local target/occt
+      # hidden, candidate crates built/tested, candidate_slice forced through
+      # the candidate worker, and built binaries/dylibs scanned for OCCT/TK.
+      - run: bash scripts/check_no_occt.sh
 
   rust:
     name: Rust tests (${{ matrix.shard }}/4)

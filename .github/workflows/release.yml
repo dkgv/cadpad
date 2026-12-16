@@ -102,40 +102,24 @@ jobs:
       - name: Install JavaScript dependencies
         run: npm ci
 
-      - name: Cache pinned OCCT
-        id: occt
-        uses: actions/cache@v4
-        with:
-          path: target/occt
-          key: occt-7.8.1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-occt.sh') }}
-
-      - name: Build pinned OCCT
-        if: steps.occt.outputs.cache-hit != 'true'
-        run: |
-          command -v cmake >/dev/null && command -v ninja >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install cmake ninja
-          bash scripts/build-occt.sh
-
       - name: Build release app
         id: build
         run: |
           set -euo pipefail
-          cargo build --locked --release -p cadpad-core -p cadpad-mcp -p cadpad-native-kernel --bins
-          WORKER="$(cargo run --quiet --locked --release -p cadpad-native-kernel --bin cadpad-native-worker-path | tail -n 1)"
-          if [ ! -f "$WORKER" ] || [ ! -d "$(dirname "$WORKER")/occt" ]; then
-            echo "OCCT worker or its relocatable library directory is missing" >&2
+          cargo build --locked --release -p cadpad-core -p cadpad-mcp -p cadpad-candidate-worker --bins
+          WORKER="target/release/cadpad-native-worker"
+          if [ ! -f "$WORKER" ]; then
+            echo "Pure-Rust native worker is missing at $WORKER" >&2
             exit 1
           fi
 
           # Runtime resources, laid out as crates/core/src/runtime.rs expects.
           STAGE="$(mktemp -d "$RUNNER_TEMP/cadpad-stage.XXXXXX")"
           RES="$STAGE/resources"
-          mkdir -p "$RES/worker/native" "$RES/mcp" "$RES/third-party/occt"
-          cp -R "$(dirname "$WORKER")/occt" "$RES/worker/native/occt"
+          mkdir -p "$RES/worker/native" "$RES/mcp"
           cp "$WORKER" "$RES/worker/native/cadpad-native-worker"
           cp target/release/cadpad-mcp "$RES/mcp/cadpad-mcp"
           cp target/release/cadpad-worker-guard "$RES/cadpad-worker-guard"
-          cp target/occt/install/share/licenses/* "$RES/third-party/occt/"
-          cp vendor/nlohmann/LICENSE.MIT "$RES/third-party/occt/nlohmann-json-LICENSE.MIT"
 
           cat > "$STAGE/tauri-release.json" <<EOF
           {"bundle": {"active": true, "targets": ["app"], "resources": {"$RES/": ""},

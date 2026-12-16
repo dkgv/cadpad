@@ -2,10 +2,10 @@
 # AddressSanitizer pass over the native document/archive/schema modules.
 # Scheduled and manually run; ordinary pull requests use tests.yml.
 #
-# This workflow builds no OCCT worker: the tool and native geometry tests that
-# need one print "skipping: no OCCT worker on this machine" and return, so the
-# geometry-dependent rows (worker restart, mesh replay) stay on the tests.yml
-# `native` job. No cargo-fuzz target and no TSan/UBSan pass exist yet.
+# This workflow builds no native worker: the tool and native geometry tests
+# that need one print "skipping: no native worker on this machine" and return,
+# so the geometry-dependent rows (worker restart, mesh replay) stay on the
+# tests.yml `native` job. No cargo-fuzz target and no TSan/UBSan pass exist yet.
 name: Sanitizers and robustness
 
 on:
@@ -31,7 +31,7 @@ jobs:
       - name: Archive closure, round trip and malformed archive mutations
         run: "cargo test --locked -p cadpad-core --test integration cadpack:: -- --test-threads=1"
       # M02: malformed native documents, a long edit/undo session, and malformed
-      # project folders and archives. These need no OCCT worker.
+      # project folders and archives. These need no native worker.
       - name: Malformed documents, long-session stress and malformed projects
         run: "cargo test --locked -p cadpad-core --test integration malformed_projects:: -- --test-threads=1"
       # M01/M02: fixture round trips, migration fixture, registry parity and the
@@ -59,7 +59,3 @@ jobs:
         run: |
           target="$(rustc +nightly --print host-tuple)"
           cargo +nightly test -Zbuild-std --target "$target" -p cadpad-core --lib native:: -- --test-threads=1
-      - name: C++ containment smoke build
-        run: |
-          rustc --version
-          cargo +nightly check --target "$(rustc +nightly --print host-tuple)" -p cadpad-native-kernel
