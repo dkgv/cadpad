@@ -174,15 +174,15 @@ impl AppServer {
             .collect()
     }
     pub async fn disconnect(&self, session_id: &str) -> Result<usize> {
-        let actor = {
+        let (actor, disconnected) = {
             let mut sessions = self.control.shared.sessions.lock().await;
             let session = sessions
                 .get_mut(session_id)
                 .ok_or_else(|| Error::domain("INVALID_REQUEST", "Unknown external session"))?;
-            session.disconnect.send_replace(true);
-            session.info.actor.clone()
+            let was_disconnected = session.disconnect.send_replace(true);
+            (session.info.actor.clone(), usize::from(!was_disconnected))
         };
-        Ok(self.control.shared.core.revoke_actor(&actor).await)
+        Ok(disconnected.max(1) + self.control.shared.core.revoke_actor(&actor).await)
     }
     pub async fn shutdown(&self) {
         self.control.stop.send_replace(true);
