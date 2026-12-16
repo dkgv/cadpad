@@ -627,6 +627,14 @@ details.step-summary[open]>.agent-steps{margin-top:6px;clear:both}
 .settings-chip.is-neutral{background:var(--chip);color:var(--muted);border-color:var(--line)}
 .settings-field-group{margin:4px 0 0;padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
 .settings-field-group label{margin:0 0 12px}.settings-field-group label:last-of-type{margin-bottom:0}
+.settings-account-card{display:flex;align-items:center;gap:12px;margin:4px 0 12px;padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+.settings-account-identity{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1;font-size:12px}
+.settings-account-identity strong{font-weight:600;color:var(--text-strong);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.settings-account-identity span{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.settings-account-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px;margin:0 0 12px}
+.settings-account-stats>div{display:flex;flex-direction:column;gap:3px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+.settings-account-stats span{font-size:10.5px;color:var(--muted)}
+.settings-account-stats strong{font-size:13px;font-weight:600;color:var(--text-strong);font-variant-numeric:tabular-nums}
 .settings-inline-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:4px}
 .settings-inline-actions button,.settings-panel button,.settings-code-heading button{font-size:11px;min-height:28px;padding:4px 10px}
 .danger-button{color:var(--danger-text);border-color:var(--danger-border);background:var(--danger-bg)}

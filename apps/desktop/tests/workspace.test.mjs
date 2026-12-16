@@ -831,13 +831,44 @@ test('model search filters OpenRouter catalogs and selects by label or id',async
   assert.equal(document.querySelector('.searchable-select-panel'),null);
 });
 
+test('settings Account tab consolidates Cadpad Cloud with signed-in account details',async()=>{
+  const original=harness.invoke.bind(harness);
+  let signedIn=true;
+  harness.invoke=async(command,args)=>{
+    if(command==='cloud_settings')return {base_url:'https://api.cadpad.app',configured:signedIn,credential_storage:'system_keychain'};
+    if(command==='cloud_account')return signedIn?{email:'ada@example.com',name:'Ada Lovelace',plan:'pro',remaining:42,generation_cost:2}:Promise.reject(new Error('Signed out'));
+    if(command==='forget_cloud_key'){signedIn=false;return null;}
+    return original(command,args);
+  };
+  await act(async()=>harness.menu.onmessage('settings'));await flush(30);
+  const tabs=[...document.querySelectorAll('.settings-tabs [role="tab"]')];
+  assert.deepEqual(tabs.map(tab=>tab.textContent),['Agent','Units','Account','Storage']);
+  assert.equal(document.querySelector('#settings-tab-agent svg path').getAttribute('d'),'m12 3 2.3 6.7L21 12l-6.7 2.3L12 21l-2.3-6.7L3 12l6.7-2.3Z');
+  assert.equal(document.querySelector('#settings-tab-account svg path').getAttribute('d'),'M12 4a4 4 0 1 0 0 8 4 4 0 0 0 0-8');
+  await click(document.querySelector('[data-settings-tab="account"]'));
+  const panel=document.getElementById('settings-panel-account');
+  assert.equal(panel.hidden,false);
+  assert.equal(document.getElementById('settings-panel-cloud'),null,'The old Cloud tab is consolidated into Account');
+  assert.equal(panel.querySelector('.account-avatar-large').textContent,'AL');
+  assert.match(panel.textContent,/Ada Lovelace/);
+  assert.match(panel.textContent,/ada@example\.com/);
+  assert.match(panel.textContent,/PlanPro/);
+  assert.match(panel.textContent,/Credits remaining42/);
+  assert.match(panel.textContent,/Credits per generation2/);
+  assert.match(panel.textContent,/Cadpad Cloud access/);
+  await click(panel.querySelector('.danger-button'));
+  assert.equal(signedIn,false);
+  assert.match(panel.textContent,/Sign in with browser/);
+  assert.equal(panel.querySelector('.settings-account-card'),null);
+});
+
 test('settings consolidate provider and MCP settings in the Agent tab',async()=>{
   const mcpCalls=()=>harness.calls.filter(([name])=>name==='mcp_settings').length;
   const beforeOpen=mcpCalls();
   await act(async()=>harness.menu.onmessage('settings'));await flush(30);
   const tabs=()=>[...document.querySelectorAll('.settings-tabs [role="tab"]')];
   const panel=id=>document.getElementById(`settings-panel-${id}`);
-  assert.deepEqual(tabs().map(tab=>tab.textContent),['Agent','Units','Cloud','Storage']);
+  assert.deepEqual(tabs().map(tab=>tab.textContent),['Agent','Units','Account','Storage']);
   assert.equal(tabs()[0].getAttribute('aria-selected'),'true');
   assert.equal(panel('agent').hidden,false);assert.equal(panel('storage').hidden,true);
   assert.ok(mcpCalls()>beforeOpen,'Opening Agent starts the live MCP feed');
@@ -1849,6 +1880,50 @@ test('dropping an image onto the assistant pane attaches it to the next prompt',
     assert.equal(start.image,'iVBORw0KGgo=');
     assert.deepEqual(start.references,[]);
     assert.equal(document.querySelector('.composer-image'),null,'Sending clears the attached image');
+  }finally{
+    if(originalCreate)globalThis.createImageBitmap=originalCreate;else delete globalThis.createImageBitmap;
+    dom.window.HTMLCanvasElement.prototype.getContext=originalGetContext;
+    dom.window.HTMLCanvasElement.prototype.toDataURL=originalToDataURL;
+  }
+});
+
+test('an expired Cadpad Cloud key clears the session and prompts a fresh sign-in',async()=>{
+  const originalInvoke=harness.invoke.bind(harness);
+  let signedIn=true;
+  harness.invoke=async(command,args)=>{
+    if(command==='cloud_settings')return {base_url:'https://api.cadpad.app',configured:signedIn,credential_storage:'system_keychain'};
+    if(command==='cloud_account')return signedIn?{email:'ada@example.com'}:Promise.reject({code:'LLM_NOT_CONFIGURED',message:'Your Cadpad Cloud session expired. Sign in again.'});
+    if(command==='cloud_generate_into_workspace'){
+      harness.calls.push([command,args]);
+      signedIn=false;
+      throw {code:'LLM_NOT_CONFIGURED',message:'Your Cadpad Cloud session expired. Sign in again.'};
+    }
+    return originalInvoke(command,args);
+  };
+  const originalCreate=globalThis.createImageBitmap;
+  const originalGetContext=dom.window.HTMLCanvasElement.prototype.getContext;
+  const originalToDataURL=dom.window.HTMLCanvasElement.prototype.toDataURL;
+  globalThis.createImageBitmap=async()=>({width:8,height:8,close(){}});
+  dom.window.HTMLCanvasElement.prototype.getContext=()=>({clearRect(){},drawImage(){}});
+  dom.window.HTMLCanvasElement.prototype.toDataURL=()=>'data:image/png;base64,iVBORw0KGgo=';
+  try{
+    const pane=document.getElementById('panel-assistant-dock');
+    const file=new dom.window.File([Uint8Array.of(1,2,3)],'bracket.png',{type:'image/png'});
+    const transfer={types:['Files'],files:[file],items:[{kind:'file',type:'image/png',getAsFile:()=>file}],dropEffect:'none'};
+    const fire=(type)=>{const event=new dom.window.Event(type,{bubbles:true,cancelable:true});Object.defineProperty(event,'dataTransfer',{value:transfer});pane.dispatchEvent(event);};
+    await act(async()=>{fire('dragenter');fire('dragover');fire('drop');await new Promise(resolve=>setTimeout(resolve,30));});
+    assert.ok(document.querySelector('.composer-image'));
+    await click(document.querySelector('.composer-image-action'));
+    await flush(30);
+    const call=harness.calls.findLast(([name])=>name==='cloud_generate_into_workspace');
+    assert.ok(call,'the image is sent to Cadpad Cloud');
+    assert.match(document.querySelector('.app-alert-toast')?.textContent??'',/session expired/i);
+    assert.ok(document.querySelector('.composer-image'),'the attached image stays available for retry after signing in');
+    const settings=document.querySelector('dialog.settings-dialog');
+    assert.ok(settings?.open,'Settings opens on the session error');
+    await click(settings.querySelector('[data-settings-tab="account"]'));
+    assert.match(document.getElementById('settings-panel-account')?.textContent??'',/Sign in with browser/);
+    assert.equal(document.getElementById('settings-panel-account')?.querySelector('.settings-account-card'),null,'the account is shown as signed out');
   }finally{
     if(originalCreate)globalThis.createImageBitmap=originalCreate;else delete globalThis.createImageBitmap;
     dom.window.HTMLCanvasElement.prototype.getContext=originalGetContext;

@@ -1211,10 +1211,14 @@ export function App({host}:{host?:SessionHost}={}) {
   useEffect(()=>{if(!host||imageToolShown)invoke<CloudSettings>('cloud_settings').then(setCloudSettings).catch(()=>{});},[imageToolShown]);
   const ownsRail=!host||host.chrome;
   function refreshCloudAccount(){
-    if(!ownsRail)return;
-    invoke<CloudAccount>('cloud_account').then(setCloudAccount).catch(()=>{});
+    invoke<CloudAccount>('cloud_account').then(setCloudAccount).catch(e=>{
+      if((e as {code?:string})?.code==='LLM_NOT_CONFIGURED')cloudSignedOut();
+    });
   }
-  useEffect(()=>{if(cloudSettings?.configured)refreshCloudAccount();else setCloudAccount(null);},[cloudSettings?.configured,ownsRail]);
+  useEffect(()=>{
+    if(cloudSettings?.configured&&(ownsRail||providerOpen))refreshCloudAccount();
+    else if(!cloudSettings?.configured)setCloudAccount(null);
+  },[cloudSettings?.configured,ownsRail,providerOpen]);
   // Sign-in state changes in any canvas session (each has its own Settings dialog).
   useEffect(()=>{
     const reload=()=>invoke<CloudSettings>('cloud_settings').then(settings=>{
@@ -1225,8 +1229,15 @@ export function App({host}:{host?:SessionHost}={}) {
     window.addEventListener('cadpad-cloud-auth',reload);
     return()=>window.removeEventListener('cadpad-cloud-auth',reload);
   },[]);
+  /** The backend cleared a rejected key; reflect the signed-out state in every canvas and Settings. */
+  function cloudSignedOut(){
+    setCloudSettings(current=>current?{...current,configured:false}:current);
+    setCloudAccount(null);
+    setProviderSettings(current=>(current?.backend||current?.provider)==='cadpad_cloud'&&current?{...current,configured:false}:current);
+    window.dispatchEvent(new CustomEvent('cadpad-cloud-auth'));
+  }
   async function signOutCloud(){
-    try{await invoke('forget_cloud_key');setCloudSettings(current=>current?{...current,configured:false}:current);setCloudAccount(null);window.dispatchEvent(new CustomEvent('cadpad-cloud-auth'));}
+    try{await invoke('forget_cloud_key');cloudSignedOut();}
     catch(e){setError(message(e));}
   }
   const imageRequest=useRef<()=>void>(()=>{});imageRequest.current=()=>void pickImageForCad(true);
@@ -1647,8 +1658,12 @@ export function App({host}:{host?:SessionHost}={}) {
       if(focus&&workspace===focus.workspace_id)invoke<Project>('project',{workspace}).then(setFocusProject).catch(()=>{});
       return {workspace,result};
     }catch(e){
-      if((e as {code?:string})?.code==='LLM_NOT_CONFIGURED'){setProviderOpen(true);setError('Sign in to Cadpad Cloud to turn images into models.');}
-      else setError(message(e));
+      const failure=e as {code?:string;message?:string};
+      if(failure?.code==='LLM_NOT_CONFIGURED'){
+        cloudSignedOut();
+        setProviderOpen(true);
+        setError(failure.message&&failure.message!=='Sign in to Cadpad Cloud in Settings'?failure.message:'Sign in to Cadpad Cloud to turn images into models.');
+      }else setError(message(e));
       return null;
     }finally{mutationBusy.current=false;setBusy(false);}
   }
@@ -2651,6 +2666,7 @@ export function App({host}:{host?:SessionHost}={}) {
       cleaningCache={cleaningCache}
       providerSettings={providerSettings}
       cloudSettings={cloudSettings}
+      cloudAccount={cloudAccount}
       signingInCloud={signingInCloud}
       mcpSettings={mcpSettings}
       models={agentModels}

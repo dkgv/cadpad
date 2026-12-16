@@ -2,6 +2,7 @@ import React,{useEffect,useId,useState} from 'react';
 import {SearchableModelSelect,type ModelOption} from './model-select';
 import {Icon,type IconName} from './ui';
 import {LENGTH_UNIT_LABEL,setLengthUnit,useLengthUnit,type LengthUnit} from './units';
+import {accountInitials,accountPlanLabel,type CloudAccount} from './account-badge';
 
 export type CliDetection={backend:string;installed:boolean;authenticated:boolean;path?:string;detail:string};
 export type AgentSettings={provider:string;backend?:string;model:string;turn_timeout_minutes:number;configured:boolean;credential_storage:string;cli?:CliDetection[];bridge_available?:boolean};
@@ -26,12 +27,12 @@ export function providerDefaultLabel(backend?:string){
   return name?`${name} default`:'Provider default';
 }
 
-type SettingsTab='agent'|'units'|'cloud'|'storage';
+type SettingsTab='agent'|'units'|'account'|'storage';
 
 const settingsTabs:{id:SettingsTab;label:string;icon:IconName}[]=[
-  {id:'agent',label:'Agent',icon:'sliders'},
+  {id:'agent',label:'Agent',icon:'sparkles'},
   {id:'units',label:'Units',icon:'measure'},
-  {id:'cloud',label:'Cloud',icon:'sparkles'},
+  {id:'account',label:'Account',icon:'user'},
   {id:'storage',label:'Storage',icon:'folder'},
 ];
 
@@ -63,6 +64,7 @@ type Props={
   cleaningCache:boolean;
   providerSettings:AgentSettings|null;
   cloudSettings:CloudSettings|null;
+  cloudAccount:CloudAccount|null;
   signingInCloud:boolean;
   mcpSettings:McpSettings|null;
   models:ModelChoice[]|null;
@@ -83,7 +85,7 @@ type Props={
 };
 
 export function SettingsDialog({
-  open,dialogRef,agentBackend,modelId,apiKey,savingProvider,cleaningCache,providerSettings,cloudSettings,signingInCloud,mcpSettings,models,
+  open,dialogRef,agentBackend,modelId,apiKey,savingProvider,cleaningCache,providerSettings,cloudSettings,cloudAccount,signingInCloud,mcpSettings,models,
   onClose,onBackend,onModel,onApiKey,onSave,onSaveTurnTimeout,onForgetKey,onSignInCloud,onForgetCloudKey,onRecheck,onCleanCache,onExternalOpen,onDisconnect,onError,
 }:Props){
   const [copied,setCopied]=useState(false);
@@ -272,17 +274,36 @@ export function SettingsDialog({
             </label>
           </section>
         </div>
-        <div className="settings-panel" role="tabpanel" id="settings-panel-cloud" aria-labelledby="settings-tab-cloud" hidden={tab!=='cloud'}>
+        <div className="settings-panel" role="tabpanel" id="settings-panel-account" aria-labelledby="settings-tab-account" hidden={tab!=='account'}>
           <section className="provider-settings settings-section">
             <header className="settings-section-header">
-              <strong>Cadpad Cloud</strong>
-              <p>Turn a photo or screenshot into an editable model from the Cadpad Cloud tab in the sidebar, File → Model from Image…, or an image attached in the Assistant.</p>
+              <strong>Cadpad account</strong>
+              <p>Manage your Cadpad account and Cadpad Cloud access.</p>
             </header>
-            <div className="settings-inline-actions">
-              <button type="button" className="primary-button" disabled={signingInCloud} onClick={onSignInCloud}>{signingInCloud?'Waiting for browser…':'Sign in with browser'}</button>
-              {cloudSettings?.configured&&<button type="button" className="danger-button" disabled={signingInCloud} onClick={onForgetCloudKey}>Sign out</button>}
-            </div>
-            <p className="muted">{cloudSettings?.configured?'Signed in to Cadpad.':'Opens cadpad.app in your browser to sign in. Cadpad finishes setup once you approve.'}</p>
+            {cloudSettings?.configured?<>
+              <div className="settings-account-card">
+                <span className="account-avatar-large" aria-hidden="true">{accountInitials(cloudAccount)||'·'}</span>
+                <div className="settings-account-identity">
+                  {cloudAccount?.name&&cloudAccount.name!==cloudAccount.email&&<strong>{cloudAccount.name}</strong>}
+                  <span>{cloudAccount?.email||cloudAccount?.name||'Signed in to Cadpad'}</span>
+                </div>
+                <StatusChip tone="ok">Signed in</StatusChip>
+              </div>
+              {cloudAccount&&(cloudAccount.plan||typeof cloudAccount.remaining==='number'||typeof cloudAccount.generation_cost==='number')&&<div className="settings-account-stats">
+                {cloudAccount.plan&&<div><span>Plan</span><strong>{accountPlanLabel(cloudAccount)}</strong></div>}
+                {typeof cloudAccount.remaining==='number'&&<div><span>Credits remaining</span><strong>{cloudAccount.remaining.toLocaleString()}</strong></div>}
+                {typeof cloudAccount.generation_cost==='number'&&<div><span>Credits per generation</span><strong>{cloudAccount.generation_cost.toLocaleString()}</strong></div>}
+              </div>}
+              <div className="settings-inline-actions">
+                <button type="button" className="danger-button" disabled={signingInCloud} onClick={onForgetCloudKey}>Sign out</button>
+              </div>
+              <p className="muted">Removes the account key from this device.</p>
+            </>:<>
+              <div className="settings-inline-actions">
+                <button type="button" className="primary-button" disabled={signingInCloud} onClick={onSignInCloud}>{signingInCloud?'Waiting for browser…':'Sign in with browser'}</button>
+              </div>
+              <p className="muted">Opens cadpad.app in your browser to sign in. Cadpad finishes setup once you approve.</p>
+            </>}
           </section>
         </div>
         <div className="settings-panel" role="tabpanel" id="settings-panel-storage" aria-labelledby="settings-tab-storage" hidden={tab!=='storage'}>
