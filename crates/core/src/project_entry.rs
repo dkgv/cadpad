@@ -1041,7 +1041,7 @@ impl Core {
         )
     }
 
-    /// Native preview through the OCCT worker. No Python interpretation.
+    /// Native preview through the pure-Rust native worker. No Python interpretation.
     async fn build_native_thumbnail_meshes(
         &self,
         entry: &str,
@@ -1060,7 +1060,7 @@ impl Core {
         let config = crate::native::worker_config(&self.config).ok_or_else(|| {
             Error::domain(
                 "WORKER_UNAVAILABLE",
-                "Native previews require the OCCT worker",
+                "Native previews require the native worker",
             )
         })?;
         let (_send, cancel) = tokio::sync::watch::channel(false);

@@ -1822,7 +1822,7 @@ fn enrich_inspection_entities(result: &mut Value, model: &Value, _revision: &str
                     .entry("units".to_string())
                     .or_insert_with(|| json!("mm"));
                 object.entry("geometry_fingerprint".to_string()).or_insert_with(|| {
-                    json!({"format": "occt-brep-v3-no-display-v1", "sha256": "0".repeat(64)})
+                    json!({"format": crate::native::compat::FINGERPRINT_FORMAT, "sha256": "0".repeat(64)})
                 });
                 object
                     .entry("dimensions".to_string())

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::sync::{Mutex, watch};
-const FORMAT: &str = "occt-brep-v3-no-display-v1";
+const FORMAT: &str = crate::native::compat::FINGERPRINT_FORMAT;
 pub(crate) struct DisplayCheck {
     pub revision: String,
     pub epoch: Arc<String>,
@@ -30,13 +30,14 @@ pub(crate) fn validate_publication(model: &Value) -> Result<()> {
         Error::domain("INVALID_GEOMETRY", "Worker publication has no parts array")
     })?;
     if parts.iter().any(|part| {
-        part["geometry_fingerprint"]["format"] != FORMAT
+        let format = part["geometry_fingerprint"]["format"].as_str().unwrap_or("");
+        let producer = part["geometry_fingerprint"]
+            .get("producer")
+            .and_then(Value::as_str);
+        !crate::native::compat::exact_fingerprint_compatible(producer, format)
             || !part["geometry_fingerprint"]["sha256"]
                 .as_str()
                 .is_some_and(crate::portable::valid_hash)
-            || part["geometry_fingerprint"]
-                .get("producer")
-                .is_some_and(|producer| producer != crate::native::doc::KERNEL_ID)
     }) {
         return Err(Error::domain(
             "WORKER_UNAVAILABLE",

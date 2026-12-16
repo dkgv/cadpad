@@ -212,8 +212,12 @@ fn prepare(
         let Some(previous) = indexed.get(fingerprint).and_then(|parts| {
             parts.iter().find(|old| {
                 old["geometry_fingerprint"] == part["geometry_fingerprint"]
+                    && crate::native::compat::validate_display_cache_payload(
+                        old["mesh"]["format"].as_str().unwrap_or(""),
+                        old["mesh"]["cache_policy"].as_str().unwrap_or(policy),
+                    )
+                    .is_ok()
                     && old["mesh"]["cache_policy"] == policy
-                    && old["mesh"]["format"] == artifacts::MESH_FORMAT
             })
         }) else {
             continue;
@@ -397,7 +401,7 @@ mod tests {
         let handle = format!("{digest}.bin");
         std::fs::write(root.join("artifacts/w/old").join(&handle), data).unwrap();
         let policy = "a".repeat(64);
-        let old = json!({"dependencies":{"test":"1"},"parts":[{"geometry_fingerprint":{"format":"occt-brep-v3-no-display-v1","sha256":"b".repeat(64)},"mesh":{"format":artifacts::MESH_FORMAT,"cache_policy":policy,"buffers":{"vertices":{"handle":handle,"sha256":digest,"bytes":data.len()}},"face_ids":[],"edge_ids":[]}}]});
+        let old = json!({"dependencies":{"test":"1"},"parts":[{"geometry_fingerprint":{"format":crate::native::compat::FINGERPRINT_FORMAT,"sha256":"b".repeat(64)},"mesh":{"format":artifacts::MESH_FORMAT,"cache_policy":policy,"buffers":{"vertices":{"handle":handle,"sha256":digest,"bytes":data.len()}},"face_ids":[],"edge_ids":[]}}]});
         let mut new = old.clone();
         new["parts"][0].as_object_mut().unwrap().remove("mesh");
         (old, new, policy, handle)

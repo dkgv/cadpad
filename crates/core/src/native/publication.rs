@@ -44,18 +44,17 @@ pub fn validate_exact(model: &Value) -> Result<()> {
             )));
         }
         let fingerprint = &part["geometry_fingerprint"];
-        if fingerprint["format"] != "occt-brep-v3-no-display-v1"
-            || !fingerprint["sha256"]
-                .as_str()
-                .is_some_and(crate::portable::valid_hash)
+        if !fingerprint["sha256"]
+            .as_str()
+            .is_some_and(crate::portable::valid_hash)
         {
             return Err(invalid(format!(
                 "Native part `{name}` has no valid geometry fingerprint"
             )));
         }
-        if fingerprint.get("producer").is_some()
-            && fingerprint["producer"] != crate::native::doc::KERNEL_ID
-        {
+        let format = fingerprint["format"].as_str().unwrap_or("");
+        let producer = fingerprint.get("producer").and_then(Value::as_str);
+        if !crate::native::compat::exact_fingerprint_compatible(producer, format) {
             return Err(invalid(format!(
                 "Native part `{name}` was built by an incompatible kernel; rebuild is required"
             )));
@@ -685,7 +684,7 @@ mod tests {
                 "units": "mm",
                 "accuracy": "exact",
                 "geometry_fingerprint": {
-                    "format": "occt-brep-v3-no-display-v1",
+                    "format": crate::native::compat::FINGERPRINT_FORMAT,
                     "sha256": fingerprint,
                     "producer": crate::native::doc::KERNEL_ID,
                 },

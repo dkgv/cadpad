@@ -20,7 +20,8 @@ pub struct GeometryRef {
 }
 impl GeometryRef {
     fn validate(&self) -> Result<()> {
-        if self.format != "occt-brep-v3-no-display-v1" || !crate::portable::valid_hash(&self.sha256)
+        if !crate::native::compat::exact_fingerprint_compatible(None, &self.format)
+            || !crate::portable::valid_hash(&self.sha256)
         {
             return Err(Error::domain(
                 "INVALID_REQUEST",

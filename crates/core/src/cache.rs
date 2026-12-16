@@ -1256,7 +1256,7 @@ mod tests {
                 .revisions
                 .resident_mut(&rev)
                 .unwrap()
-                .model["parts"] = serde_json::json!([{"geometry_fingerprint":{"format":"occt-brep-v3-no-display-v1","sha256":"a".repeat(64)},"mesh":{"format":crate::artifacts::MESH_FORMAT,"buffers":{"vertices":{"handle":name}}}}]);
+                .model["parts"] = serde_json::json!([{"geometry_fingerprint":{"format":crate::native::compat::FINGERPRINT_FORMAT,"sha256":"a".repeat(64)},"mesh":{"format":crate::artifacts::MESH_FORMAT,"buffers":{"vertices":{"handle":name}}}}]);
         }
         let workspaces = core.workspaces.clone();
         let display = core.display_publication.clone();

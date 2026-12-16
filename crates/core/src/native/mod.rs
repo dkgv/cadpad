@@ -1,6 +1,7 @@
 //! Native parametric modeling. Rust owns documents, expressions, the evaluation
-//! graph and edit transactions; the OCCT worker only executes a typed plan.
+//! graph and edit transactions; the native worker only executes a typed plan.
 pub mod assembly;
+pub mod compat;
 pub mod doc;
 pub mod expr;
 pub mod generator;
@@ -8,6 +9,14 @@ pub mod project;
 pub mod publication;
 pub mod registry;
 pub mod session;
+pub mod step;
+pub mod step_units;
+pub mod step_geometry;
+pub mod step_topology;
+pub mod step_writer;
+pub mod step_assembly;
+pub mod step_heal;
+pub mod step_roundtrip;
 pub mod store;
 
 pub use doc::{Compiled, Document, Plan};
@@ -18,14 +27,29 @@ use crate::{Result, WorkerConfig};
 
 pub const PROTOCOL: &str = "cadpad-native-1";
 
-/// The OCCT worker built for this target, when one is available.
+/// The pure-Rust native worker available for this target or bundle.
 pub fn worker_executable() -> Option<std::path::PathBuf> {
-    cadpad_native_kernel::worker_path()
+    if !crate::native::compat::candidate_forced()
+        && let Some(path) = std::env::var_os("CADPAD_NATIVE_WORKER")
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_file())
+    {
+        return Some(path);
+    }
+    let base = WorkerConfig::bundled(std::path::PathBuf::from("cadpad-native-worker"));
+    crate::native::compat::candidate_worker_executable(&base)
 }
 
 /// Select the native worker, keeping the base config's lifecycle, admission,
 /// sandbox and guardian settings.
 fn locate_worker(base: &WorkerConfig) -> Option<std::path::PathBuf> {
+    if crate::native::compat::candidate_forced() {
+        // Forced candidate mode never falls back to another worker.
+        if base.is_native_worker() && base.executable.is_file() {
+            return Some(base.executable.clone());
+        }
+        return crate::native::compat::candidate_worker_executable(base);
+    }
     if base.is_native_worker() && base.executable.is_file() {
         return Some(base.executable.clone());
     }
@@ -34,16 +58,18 @@ fn locate_worker(base: &WorkerConfig) -> Option<std::path::PathBuf> {
     {
         return Some(path);
     }
-    // A packaged app keeps the OCCT worker next to the configured executable or
-    // in a sibling `native` directory. Both layouts carry their own `occt` folder.
-    let directory = base.executable.parent()?;
-    for candidate in [
-        directory.join("cadpad-native-worker"),
-        directory.join("native/cadpad-native-worker"),
-        directory.join("../native/cadpad-native-worker"),
-    ] {
-        if candidate.is_file() {
-            return Some(candidate);
+    // A packaged app keeps the native worker next to the configured executable
+    // or in a sibling `native` directory.
+    if let Some(directory) = base.executable.parent() {
+        for candidate in [
+            directory.join("cadpad-native-worker"),
+            directory.join("native/cadpad-native-worker"),
+            directory.join("../native/cadpad-native-worker"),
+            directory.join("worker/native/cadpad-native-worker"),
+        ] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
     worker_executable().filter(|path| path.is_file())
@@ -272,7 +298,7 @@ pub fn capabilities() -> serde_json::Value {
                 }
                 if let Some(map) = operation.as_object_mut() {
                     map.insert("policy".into(), serde_json::json!({
-                        "execution": "isolated_occt_worker",
+                        "execution": "isolated_native_worker",
                         "mutation": "revision_checked_draft",
                         "cancellation": true,
                         "requires_valid_solid": !matches!(kind.as_str(), "transform"),

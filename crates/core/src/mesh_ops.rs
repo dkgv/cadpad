@@ -557,12 +557,12 @@ pub mod boolean {
         BooleanCandidate {
             name: "opencascade-brep",
             license: "LGPL-2.1 with OCCT exception",
-            packaging: "already linked in the worker for STEP and B-rep work",
+            packaging: "previously linked in the OCCT worker for STEP and B-rep work; removed from the shipped candidate kernel",
             interface: "BRepAlgoAPI on B-rep solids; triangle meshes are tessellated B-reps, not shells",
             robustness: "mature on analytic solids; triangle soups have to be sewn into a shell first and sewing is the known failure mode",
             fidelity: "would turn a mesh into a B-rep, which plan I06 forbids as a silent conversion",
             speed: "not measured on these fixtures; worker startup and shell sewing dominate small meshes, exact booleans are moderate on large solids",
-            provenance: "OpenCASCADE 7.8.1, already vendored under target/occt",
+            provenance: "OpenCASCADE 7.8.1 historical baseline, not shipped",
         },
         BooleanCandidate {
             name: "igl-csg",

@@ -54,26 +54,9 @@ impl PackagedRuntime {
         .ok_or_else(|| {
             Error::domain(
                 "APP_UNAVAILABLE",
-                "Packaged runtime is missing the native OCCT worker",
+                "Packaged runtime is missing the native worker",
             )
         })?;
-        let libraries = worker
-            .parent()
-            .unwrap()
-            .join("occt")
-            .canonicalize()
-            .map_err(|error| {
-                Error::domain(
-                    "APP_UNAVAILABLE",
-                    format!("Bundled OCCT libraries are missing: {error}"),
-                )
-            })?;
-        if !libraries.starts_with(&root) || !libraries.is_dir() {
-            return Err(Error::domain(
-                "APP_UNAVAILABLE",
-                "Bundled OCCT libraries must stay within the runtime resources",
-            ));
-        }
         Ok(Self {
             worker,
             guardian: executable("cadpad-worker-guard")?,
@@ -101,7 +84,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("Cadpad Runtime With Spaces");
-        for directory in ["worker/native/occt", "mcp"] {
+        for directory in ["worker/native", "mcp"] {
             std::fs::create_dir_all(root.join(directory)).unwrap();
         }
         for file in [

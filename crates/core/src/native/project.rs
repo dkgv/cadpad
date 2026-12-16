@@ -677,7 +677,7 @@ pub fn starter_inputs(name: &str) -> Result<Inputs> {
     inputs.parameters = serde_json::to_value(compiled.parameters)?;
     inputs.dependencies = std::collections::BTreeMap::from([
         ("cadpad-native".to_string(), "1".to_string()),
-        ("occt".to_string(), "7.8.1".to_string()),
+        ("cadpad-kernel".to_string(), "0.1".to_string()),
     ]);
     crate::portable::validate_inputs(&inputs)?;
     Ok(inputs)
@@ -899,7 +899,7 @@ pub fn read_file_inputs_with_blobs(
     inputs.parameters = serde_json::to_value(compiled.parameters)?;
     inputs.dependencies = std::collections::BTreeMap::from([
         ("cadpad-native".to_string(), "1".to_string()),
-        ("occt".to_string(), "7.8.1".to_string()),
+        ("cadpad-kernel".to_string(), "0.1".to_string()),
     ]);
     let mut blobs = std::collections::BTreeMap::new();
     let assets_root = root.join("assets");

@@ -18,7 +18,7 @@ pub use plan::ReferenceDiagnostic;
 
 pub const SCHEMA: &str = "cadpad.native/1";
 pub const VERSION: u32 = 1;
-pub const KERNEL_ID: &str = "occt-7.8.1";
+pub const KERNEL_ID: &str = super::compat::KERNEL_ID;
 pub const PLAN_VERSION: u32 = 1;
 pub const MAX_PARTS: usize = 256;
 pub const MAX_FEATURES: usize = 256;

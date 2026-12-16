@@ -62,12 +62,18 @@ impl WorkerConfig {
     pub fn is_native_worker(&self) -> bool {
         native_worker_executable(&self.executable)
     }
-    /// Isolated OCCT worker.
+    /// Isolated pure-Rust native worker. In forced candidate mode only a
+    /// candidate worker is accepted; absence is an error, with no fallback.
     pub fn native() -> Option<Self> {
-        let executable = std::env::var_os("CADPAD_NATIVE_WORKER")
-            .map(PathBuf::from)
-            .filter(|path| path.is_file())
-            .or_else(|| cadpad_native_kernel::worker_path().filter(|path| path.is_file()))?;
+        let base = Self::bundled(PathBuf::from("cadpad-native-worker"));
+        let executable = if crate::native::compat::candidate_forced() {
+            crate::native::compat::candidate_worker_executable(&base)?
+        } else {
+            std::env::var_os("CADPAD_NATIVE_WORKER")
+                .map(PathBuf::from)
+                .filter(|path| path.is_file())
+                .or_else(|| crate::native::compat::candidate_worker_executable(&base))?
+        };
         Some(Self {
             executable,
             args: vec![],
@@ -296,11 +302,19 @@ impl crate::Core {
             guard = self.display_publication.read() => guard,
         };
         let config = crate::native::worker_config(&self.config).ok_or_else(|| {
-            Error::domain(
-                "WORKER_UNAVAILABLE",
-                "Native modeling requires the OCCT worker; build it with `cargo build` or install the native bundle",
-            )
+            if crate::native::compat::candidate_forced() {
+                Error::domain(
+                    "CANDIDATE_UNAVAILABLE",
+                    "Forced candidate kernel mode requires a candidate worker",
+                )
+            } else {
+                Error::domain(
+                    "WORKER_UNAVAILABLE",
+                    "Native modeling requires the pure-Rust native worker; build it with `cargo build -p cadpad-candidate-worker --bin cadpad-native-worker` or install the native bundle",
+                )
+            }
         })?;
+
         Worker::spawn_admitted(&config, cache, Some(run), admission).await
     }
 }
@@ -582,9 +596,12 @@ impl Worker {
         let mut request = json!({"jsonrpc":"2.0", "id":self.sequence,"protocol_version":1,
             "worker_generation":self.generation,"revision":revision,"method":method,"params":params,
             "workspace": self.cache.file_name().and_then(|name| name.to_str()).unwrap_or_default()});
+        let active_producer = crate::native::compat::requested_producer()
+            .map(|spec| spec.producer)
+            .unwrap_or(crate::native::compat::PRODUCER);
         if self.native {
-            request["producer"] = json!(crate::native::doc::KERNEL_ID);
-            request["producer_protocol"] = json!(crate::native::PROTOCOL);
+            request["producer"] = json!(active_producer);
+            request["producer_protocol"] = json!(crate::native::compat::PROTOCOL);
         }
         let bytes = serde_json::to_vec(&request)?;
         if bytes.len() > MAX_METADATA_BYTES {
@@ -647,8 +664,8 @@ impl Worker {
             || response["revision"] != revision
             || response["protocol_version"] != 1
             || (self.native
-                && (response["producer"] != crate::native::doc::KERNEL_ID
-                    || response["producer_protocol"] != crate::native::PROTOCOL))
+                && (response["producer"].as_str() != Some(active_producer)
+                    || response["producer_protocol"] != crate::native::compat::PROTOCOL))
         {
             self.stop().await?;
             return Err(Error::domain(
@@ -686,6 +703,12 @@ impl Worker {
         let mut result = json!({"data":response["result"],"logs":response["logs"],"logs_truncated":response["logs_truncated"],"display_cache_policy":response["display_cache_policy"]});
         if method == "build" {
             result["geometry_cache"] = response["geometry_cache"].clone();
+            let mut logs = result["logs"].as_str().unwrap_or_default().to_owned();
+            if !logs.is_empty() && !logs.ends_with('\n') {
+                logs.push('\n');
+            }
+            logs.push_str(&crate::native::compat::selection_log());
+            result["logs"] = json!(logs);
         }
         Ok(result)
     }

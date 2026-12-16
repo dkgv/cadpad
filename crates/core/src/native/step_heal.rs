@@ -1,0 +1,1716 @@
+//! STEP healing and validation (X1.7 / T6, T5).
+//!
+//! [`heal_topology`] runs the T6 healing passes over a decoded
+//! [`Topology`] and then validates the result with the T5-style checks in
+//! [`Topology::validate`]. Healing runs on a copy: a failure never leaves a
+//! partially healed or unhealed solid in the caller's topology.
+//!
+//! Healing passes, in order:
+//!
+//! 1. Measure vertex/edge/loop/free-edge gaps against the healing cap and
+//!    raise the effective tolerance (up to the cap) to cover them. A gap over
+//!    the cap fails with `STEP_HEALING_EXCEEDED`, carrying the offending
+//!    entity and the measured gap.
+//! 2. Weld vertices, collapse edges shorter than the tolerance, and merge
+//!    duplicate edges whose endpoints and curves match within tolerance,
+//!    recording every merged or collapsed edge in the [`HealingReport`].
+//! 3. Orient faces consistently by flood fill over shared edges, normalize
+//!    planar loop orientation, and flip closed shells whose signed volume has
+//!    the wrong sign.
+//! 4. Recompute missing pcurves by projection onto their face surfaces.
+//! 5. Validate the healed topology. Any validity failure is reported as
+//!    `STEP_INVALID_SOLID` with the entity involved.
+//!
+//! The default sewing tolerance is the topology's representation uncertainty,
+//! capped at 1e-3 mm. Layers are not repaired by healing; any layer names
+//! supplied by the caller are carried through the report's `skipped_layers`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+use super::step_geometry::{Point3, Surface};
+use super::step_topology::{
+    Edge, EdgeId, EdgePcurve, Face, FaceId, FaceBound, LoopKind, OrientedEdge, PcurveData,
+    ShellId, Topology, ValidityError, Vertex, VertexId, DEFAULT_TOLERANCE_MM,
+    STEP_INVALID_SOLID,
+};
+use super::step_units::StepError;
+
+/// A healing gap exceeds the configured cap.
+pub const STEP_HEALING_EXCEEDED: &str = "STEP_HEALING_EXCEEDED";
+
+/// Default maximum healing tolerance in millimetres.
+pub const DEFAULT_MAX_TOLERANCE_MM: f64 = 1e-3;
+
+/// Number of samples used when comparing two edge curves.
+const EDGE_MATCH_SAMPLES: usize = 8;
+/// Number of segments used to estimate an edge's length.
+const EDGE_LENGTH_SEGMENTS: usize = 32;
+
+/// Options for [`heal_topology`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct HealOptions {
+    /// Sewing tolerance in millimetres. Defaults to the topology's tolerance
+    /// (from the file uncertainty) capped at [`HealOptions::max_tolerance_mm`].
+    pub sewing_tolerance_mm: Option<f64>,
+    /// Maximum tolerance healing may raise to. Defaults to 1e-3 mm.
+    pub max_tolerance_mm: f64,
+    /// Layer names ignored by the import and carried into the report.
+    pub skipped_layers: Vec<String>,
+}
+
+impl Default for HealOptions {
+    fn default() -> Self {
+        Self {
+            sewing_tolerance_mm: None,
+            max_tolerance_mm: DEFAULT_MAX_TOLERANCE_MM,
+            skipped_layers: Vec::new(),
+        }
+    }
+}
+
+impl HealOptions {
+    pub fn with_sewing_tolerance(mut self, tolerance_mm: f64) -> Self {
+        self.sewing_tolerance_mm = Some(tolerance_mm);
+        self
+    }
+
+    pub fn with_max_tolerance(mut self, max_tolerance_mm: f64) -> Self {
+        self.max_tolerance_mm = max_tolerance_mm;
+        self
+    }
+
+    pub fn with_skipped_layers(mut self, layers: impl IntoIterator<Item = String>) -> Self {
+        self.skipped_layers = layers.into_iter().collect();
+        self
+    }
+}
+
+/// Whether a raised tolerance belongs to a vertex or an edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ToleranceEntity {
+    Vertex,
+    Edge,
+}
+
+/// One vertex or edge tolerance raised to cover a measured gap.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RaisedTolerance {
+    pub entity: ToleranceEntity,
+    pub step_id: u64,
+    pub gap_mm: f64,
+    pub tolerance_mm: f64,
+}
+
+/// One edge merged into another edge or collapsed because it was shorter than
+/// the healing tolerance.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MergedEdge {
+    /// Source index of the edge before healing.
+    pub edge_id: EdgeId,
+    /// STEP instance id of the merged or collapsed edge.
+    pub step_id: u64,
+    /// New index of the edge it was merged into, for duplicate merges.
+    pub merged_into: Option<EdgeId>,
+    /// STEP instance id of the edge it was merged into.
+    pub merged_into_step_id: Option<u64>,
+    /// True when the edge was removed by collapsing its endpoints.
+    pub collapsed: bool,
+    /// Approximate length of the edge before healing, in millimetres.
+    pub length_mm: f64,
+}
+
+/// One face whose orientation was corrected.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlippedFace {
+    pub face_id: FaceId,
+    pub step_id: u64,
+}
+
+/// One shell whose orientation was flipped.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlippedShell {
+    pub shell_id: ShellId,
+    pub step_id: u64,
+}
+
+/// One pcurve regenerated by projection.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecomputedPcurve {
+    pub edge: EdgeId,
+    pub face: FaceId,
+    pub edge_step_id: u64,
+    pub face_step_id: u64,
+}
+
+/// Everything healing changed while repairing a topology.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HealingReport {
+    /// Final geometric tolerance applied to the healed topology, in mm.
+    pub tolerance_mm: f64,
+    /// Duplicate edges merged and short edges collapsed.
+    pub merged_edges: Vec<MergedEdge>,
+    /// Vertex and edge tolerances raised to cover measured gaps.
+    pub raised_tolerances: Vec<RaisedTolerance>,
+    /// Faces reoriented by flood fill or planar loop normalization.
+    pub flipped_faces: Vec<FlippedFace>,
+    /// Shells flipped to make the outer volume positive and voids negative.
+    pub flipped_shells: Vec<FlippedShell>,
+    /// Missing pcurves regenerated by projection.
+    pub recomputed_pcurves: Vec<RecomputedPcurve>,
+    /// Layers skipped during import; healing never repairs layers.
+    pub skipped_layers: Vec<String>,
+}
+
+/// Heal a decoded topology with default options.
+pub fn heal(topology: &Topology) -> Result<(Topology, HealingReport), StepError> {
+    heal_topology(topology, &HealOptions::default())
+}
+
+/// Heal a decoded topology and validate the result.
+///
+/// The input is left untouched on failure, so an unhealed solid is never
+/// published. On success the returned topology has passed
+/// [`Topology::validate`].
+pub fn heal_topology(
+    source: &Topology,
+    options: &HealOptions,
+) -> Result<(Topology, HealingReport), StepError> {
+    let cap = if options.max_tolerance_mm.is_finite() && options.max_tolerance_mm > 0.0 {
+        options.max_tolerance_mm
+    } else {
+        DEFAULT_MAX_TOLERANCE_MM
+    };
+    let base = options
+        .sewing_tolerance_mm
+        .unwrap_or(source.tolerance_mm);
+    let base = if base.is_finite() && base > 0.0 {
+        base
+    } else {
+        DEFAULT_TOLERANCE_MM
+    };
+    let base = base.min(cap);
+
+    check_references(source)?;
+
+    let mut ledger = GapLedger::new(base, cap);
+    measure_source_gaps(source, &mut ledger)?;
+
+    let mut healed = source.clone();
+    let mut report = HealingReport {
+        tolerance_mm: ledger.effective(),
+        skipped_layers: options.skipped_layers.clone(),
+        ..HealingReport::default()
+    };
+    healed.tolerance_mm = report.tolerance_mm;
+
+    sew_and_merge(&mut healed, ledger.effective(), &mut ledger, &mut report)?;
+
+    orient_faces(&mut healed, &mut report);
+    orient_shells(&mut healed, &mut report);
+    sew_surface_models(&mut healed);
+
+    // Re-measure after vertex welding, edge merging and edge collapse. The
+    // final tolerance covers any residual gap on a retained entity.
+    measure_residual_gaps(&healed, &mut ledger)?;
+    let final_tolerance = ledger.effective();
+    healed.tolerance_mm = final_tolerance;
+
+    recompute_missing_pcurves(&mut healed, &mut report);
+
+    report.merged_edges.sort_by_key(|entry| entry.edge_id);
+    report.flipped_faces.sort_by_key(|entry| entry.face_id);
+    report.flipped_shells.sort_by_key(|entry| entry.shell_id);
+    report.recomputed_pcurves.sort_by_key(|entry| (entry.face, entry.edge));
+    report.raised_tolerances = ledger.report_entries(cap);
+    report.tolerance_mm = final_tolerance;
+
+    healed.validate().map_err(invalid_solid)?;
+    Ok((healed, report))
+}
+
+/// Heal a topology in place, replacing it only when healing and validation
+/// both succeed.
+pub fn heal_topology_in_place(
+    topology: &mut Topology,
+    options: &HealOptions,
+) -> Result<HealingReport, StepError> {
+    let (healed, report) = heal_topology(topology, options)?;
+    *topology = healed;
+    Ok(report)
+}
+
+// ---------------------------------------------------------------------------
+// Gap measurement and tolerance raising
+// ---------------------------------------------------------------------------
+
+struct GapLedger {
+    base: f64,
+    cap: f64,
+    max_gap: f64,
+    raises: BTreeMap<(ToleranceEntity, u64), f64>,
+}
+
+impl GapLedger {
+    fn new(base: f64, cap: f64) -> Self {
+        Self {
+            base,
+            cap,
+            max_gap: 0.0,
+            raises: BTreeMap::new(),
+        }
+    }
+
+    fn effective(&self) -> f64 {
+        self.base.max(self.max_gap).min(self.cap)
+    }
+
+    fn measure(
+        &mut self,
+        error_entity: u64,
+        kind: ToleranceEntity,
+        step_id: u64,
+        gap: f64,
+        what: &str,
+    ) -> Result<(), StepError> {
+        if !gap.is_finite() {
+            return Err(invalid_solid_message(
+                Some(error_entity),
+                format!("{what}: non-finite gap measurement"),
+            ));
+        }
+        if gap > self.cap + tolerance_epsilon(self.cap) {
+            return Err(gap_exceeded(error_entity, gap, self.cap, what));
+        }
+        if gap > self.max_gap {
+            self.max_gap = gap;
+        }
+        if gap > self.base && gap > 0.0 {
+            let entry = self.raises.entry((kind, step_id)).or_insert(0.0);
+            if gap > *entry {
+                *entry = gap;
+            }
+        }
+        Ok(())
+    }
+
+    fn record_only(&mut self, kind: ToleranceEntity, step_id: u64, gap: f64) {
+        if !gap.is_finite() || gap <= 0.0 {
+            return;
+        }
+        if gap > self.max_gap {
+            self.max_gap = gap;
+        }
+        if gap > self.base {
+            let entry = self.raises.entry((kind, step_id)).or_insert(0.0);
+            if gap > *entry {
+                *entry = gap;
+            }
+        }
+    }
+
+    fn report_entries(&self, cap: f64) -> Vec<RaisedTolerance> {
+        self.raises
+            .iter()
+            .map(|(&(entity, step_id), &gap)| RaisedTolerance {
+                entity,
+                step_id,
+                gap_mm: gap,
+                tolerance_mm: gap.min(cap),
+            })
+            .collect()
+    }
+}
+
+fn measure_source_gaps(topology: &Topology, ledger: &mut GapLedger) -> Result<(), StepError> {
+    measure_edge_vertex_gaps(topology, ledger)?;
+    measure_loop_gaps(topology, ledger)?;
+    measure_free_edge_gaps(topology, ledger)?;
+    Ok(())
+}
+
+fn measure_residual_gaps(topology: &Topology, ledger: &mut GapLedger) -> Result<(), StepError> {
+    measure_edge_vertex_gaps(topology, ledger)?;
+    measure_loop_gaps(topology, ledger)?;
+    Ok(())
+}
+
+fn measure_edge_vertex_gaps(topology: &Topology, ledger: &mut GapLedger) -> Result<(), StepError> {
+    for (edge_id, edge) in topology.edges.iter().enumerate() {
+        let Some(start_vertex) = topology.vertices.get(edge.start) else {
+            continue;
+        };
+        let Some(end_vertex) = topology.vertices.get(edge.end) else {
+            continue;
+        };
+        let curve_start = edge.curve.point_at(edge.start_parameter);
+        let curve_end = edge.curve.point_at(edge.end_parameter);
+        let start_gap = distance(curve_start, start_vertex.point);
+        if start_gap > ledger.base || !start_gap.is_finite() {
+            ledger.measure(
+                edge.step_id,
+                ToleranceEntity::Edge,
+                edge.step_id,
+                start_gap,
+                &format!("edge #{edge_id} start vertex gap"),
+            )?;
+            ledger.record_only(
+                ToleranceEntity::Vertex,
+                start_vertex.step_id,
+                start_gap,
+            );
+        }
+        let end_gap = distance(curve_end, end_vertex.point);
+        if end_gap > ledger.base || !end_gap.is_finite() {
+            ledger.measure(
+                edge.step_id,
+                ToleranceEntity::Edge,
+                edge.step_id,
+                end_gap,
+                &format!("edge #{edge_id} end vertex gap"),
+            )?;
+            ledger.record_only(ToleranceEntity::Vertex, end_vertex.step_id, end_gap);
+        }
+    }
+    Ok(())
+}
+
+fn measure_loop_gaps(topology: &Topology, ledger: &mut GapLedger) -> Result<(), StepError> {
+    for (loop_id, loop_record) in topology.loops.iter().enumerate() {
+        if loop_record.kind != LoopKind::Edge || loop_record.edges.is_empty() {
+            continue;
+        }
+        let mut first = None;
+        let mut previous: Option<(usize, Point3, u64)> = None;
+        for oriented in &loop_record.edges {
+            let Some(edge) = topology.edges.get(oriented.edge) else {
+                continue;
+            };
+            let (start_vid, end_vid) = if oriented.orientation {
+                (edge.start, edge.end)
+            } else {
+                (edge.end, edge.start)
+            };
+            let Some(start_vertex) = topology.vertices.get(start_vid) else {
+                continue;
+            };
+            let Some(end_vertex) = topology.vertices.get(end_vid) else {
+                continue;
+            };
+            if first.is_none() {
+                first = Some((start_vid, start_vertex.point, edge.step_id));
+            }
+            if let Some((previous_vid, previous_point, _)) = previous {
+                let gap = distance(previous_point, start_vertex.point);
+                if gap > ledger.base || !gap.is_finite() {
+                    let previous_step = topology
+                        .vertices
+                        .get(previous_vid)
+                        .map(|vertex| vertex.step_id)
+                        .unwrap_or(edge.step_id);
+                    ledger.measure(
+                        edge.step_id,
+                        ToleranceEntity::Vertex,
+                        start_vertex.step_id,
+                        gap,
+                        &format!("edge loop #{loop_id} gap"),
+                    )?;
+                    ledger.record_only(ToleranceEntity::Vertex, previous_step, gap);
+                }
+            }
+            previous = Some((end_vid, end_vertex.point, edge.step_id));
+        }
+        if let (Some((first_vid, first_point, first_step)), Some((last_vid, last_point, last_step))) =
+            (first, previous)
+        {
+            let gap = distance(last_point, first_point);
+            if gap > ledger.base || !gap.is_finite() {
+                let first_vertex_step = topology
+                    .vertices
+                    .get(first_vid)
+                    .map(|vertex| vertex.step_id)
+                    .unwrap_or(first_step);
+                let last_vertex_step = topology
+                    .vertices
+                    .get(last_vid)
+                    .map(|vertex| vertex.step_id)
+                    .unwrap_or(last_step);
+                ledger.measure(
+                    last_step,
+                    ToleranceEntity::Vertex,
+                    first_vertex_step,
+                    gap,
+                    &format!("edge loop #{loop_id} closure gap"),
+                )?;
+                ledger.record_only(ToleranceEntity::Vertex, last_vertex_step, gap);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn measure_free_edge_gaps(topology: &Topology, ledger: &mut GapLedger) -> Result<(), StepError> {
+    let mut uses: BTreeMap<EdgeId, usize> = BTreeMap::new();
+    for face in &topology.faces {
+        for bound in &face.bounds {
+            let Some(loop_record) = topology.loops.get(bound.loop_id) else {
+                continue;
+            };
+            if loop_record.kind != LoopKind::Edge {
+                continue;
+            }
+            for oriented in &loop_record.edges {
+                *uses.entry(oriented.edge).or_default() += 1;
+            }
+        }
+    }
+    let free_edges: Vec<EdgeId> = (0..topology.edges.len())
+        .filter(|edge_id| uses.get(edge_id).copied().unwrap_or(0) <= 1)
+        .collect();
+    let probe = (ledger.cap * 100.0).max(1e-2).min(10.0);
+    for (index_a, &edge_a) in free_edges.iter().enumerate() {
+        for &edge_b in free_edges.iter().skip(index_a + 1) {
+            let Some(a) = topology.edges.get(edge_a) else {
+                continue;
+            };
+            let Some(b) = topology.edges.get(edge_b) else {
+                continue;
+            };
+            let (Some(a_start), Some(a_end), Some(b_start), Some(b_end)) = (
+                topology.vertices.get(a.start).map(|vertex| vertex.point),
+                topology.vertices.get(a.end).map(|vertex| vertex.point),
+                topology.vertices.get(b.start).map(|vertex| vertex.point),
+                topology.vertices.get(b.end).map(|vertex| vertex.point),
+            ) else {
+                continue;
+            };
+            let dev_same = edge_pair_deviation(a, b, false);
+            let dev_rev = edge_pair_deviation(a, b, true);
+            let endpoints_same = distance(a_start, b_start).max(distance(a_end, b_end));
+            let endpoints_rev = distance(a_start, b_end).max(distance(a_end, b_start));
+            let score_same = dev_same.max(endpoints_same);
+            let score_rev = dev_rev.max(endpoints_rev);
+            let (reversed, score) = if score_same <= score_rev {
+                (false, score_same)
+            } else {
+                (true, score_rev)
+            };
+            if !score.is_finite() || score > probe + tolerance_epsilon(probe) {
+                continue;
+            }
+            let (curve_dev, endpoints) = if reversed {
+                (dev_rev, endpoints_rev)
+            } else {
+                (dev_same, endpoints_same)
+            };
+            if score > ledger.cap + tolerance_epsilon(ledger.cap) {
+                return Err(gap_exceeded(
+                    b.step_id,
+                    score,
+                    ledger.cap,
+                    &format!(
+                        "free edges #{} and #{} cannot be sewn",
+                        edge_a, edge_b
+                    ),
+                ));
+            }
+            ledger.record_only(ToleranceEntity::Edge, a.step_id, curve_dev);
+            ledger.record_only(ToleranceEntity::Edge, b.step_id, curve_dev);
+            let (a_start_step, a_end_step, b_start_step, b_end_step) = (
+                topology.vertices[a.start].step_id,
+                topology.vertices[a.end].step_id,
+                topology.vertices[b.start].step_id,
+                topology.vertices[b.end].step_id,
+            );
+            if reversed {
+                let gap_start = distance(a_start, b_end);
+                let gap_end = distance(a_end, b_start);
+                if gap_start > ledger.base {
+                    ledger.measure(
+                        b.step_id,
+                        ToleranceEntity::Vertex,
+                        b_end_step,
+                        gap_start,
+                        "free edge endpoint gap",
+                    )?;
+                    ledger.record_only(ToleranceEntity::Vertex, a_start_step, gap_start);
+                }
+                if gap_end > ledger.base {
+                    ledger.measure(
+                        b.step_id,
+                        ToleranceEntity::Vertex,
+                        b_start_step,
+                        gap_end,
+                        "free edge endpoint gap",
+                    )?;
+                    ledger.record_only(ToleranceEntity::Vertex, a_end_step, gap_end);
+                }
+            } else {
+                let gap_start = distance(a_start, b_start);
+                let gap_end = distance(a_end, b_end);
+                if gap_start > ledger.base {
+                    ledger.measure(
+                        b.step_id,
+                        ToleranceEntity::Vertex,
+                        b_start_step,
+                        gap_start,
+                        "free edge endpoint gap",
+                    )?;
+                    ledger.record_only(ToleranceEntity::Vertex, a_start_step, gap_start);
+                }
+                if gap_end > ledger.base {
+                    ledger.measure(
+                        b.step_id,
+                        ToleranceEntity::Vertex,
+                        b_end_step,
+                        gap_end,
+                        "free edge endpoint gap",
+                    )?;
+                    ledger.record_only(ToleranceEntity::Vertex, a_end_step, gap_end);
+                }
+            }
+            let _ = endpoints;
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Vertex welding, short-edge collapse and duplicate-edge merging
+// ---------------------------------------------------------------------------
+
+fn sew_and_merge(
+    topology: &mut Topology,
+    tolerance: f64,
+    ledger: &mut GapLedger,
+    report: &mut HealingReport,
+) -> Result<(), StepError> {
+    let tol = tolerance + tolerance_epsilon(tolerance);
+    let old_vertex_count = topology.vertices.len();
+    let old_edge_count = topology.edges.len();
+    let mut parent: Vec<usize> = (0..old_vertex_count).collect();
+
+    let mut collapsed = vec![false; old_edge_count];
+    let mut collapsed_entries = Vec::new();
+    for (edge_id, edge) in topology.edges.iter().enumerate() {
+        if edge.start >= old_vertex_count || edge.end >= old_vertex_count {
+            continue;
+        }
+        // A seam edge that starts and ends at the same vertex (a full circle)
+        // is not a short edge even if its chord is zero.
+        if edge.start == edge.end {
+            continue;
+        }
+        let length = edge_length(edge);
+        if length.is_finite() && length <= tol {
+            uf_union(&mut parent, edge.start, edge.end);
+            collapsed[edge_id] = true;
+            collapsed_entries.push(MergedEdge {
+                edge_id,
+                step_id: edge.step_id,
+                merged_into: None,
+                merged_into_step_id: None,
+                collapsed: true,
+                length_mm: length,
+            });
+        }
+    }
+
+    // Weld vertices that lie within the healing tolerance of each other.
+    if old_vertex_count > 0 && tol > 0.0 {
+        let cell = tol.max(1e-12);
+        let mut grid: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::new();
+        for index in 0..old_vertex_count {
+            let point = topology.vertices[index].point;
+            if !point.iter().all(|value| value.is_finite()) {
+                continue;
+            }
+            let key = (
+                (point[0] / cell).floor() as i64,
+                (point[1] / cell).floor() as i64,
+                (point[2] / cell).floor() as i64,
+            );
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        let neighbor = (
+                            key.0.saturating_add(dx),
+                            key.1.saturating_add(dy),
+                            key.2.saturating_add(dz),
+                        );
+                        if let Some(candidates) = grid.get(&neighbor) {
+                            for &other in candidates {
+                                let other_point = topology.vertices[other].point;
+                                if distance(point, other_point) <= tol {
+                                    uf_union(&mut parent, index, other);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            grid.entry(key).or_default().push(index);
+        }
+    }
+
+    // Build the compacted vertex list, keeping the first member's coordinate
+    // so canonical geometry is not shifted by welding a duplicate.
+    let mut clusters: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for index in 0..old_vertex_count {
+        let root = uf_find(&mut parent, index);
+        clusters.entry(root).or_default().push(index);
+    }
+    let mut vertex_map = vec![0usize; old_vertex_count];
+    let mut new_vertices = Vec::with_capacity(clusters.len());
+    for members in clusters.values() {
+        let first = members[0];
+        let new_id = new_vertices.len();
+        new_vertices.push(Vertex {
+            step_id: topology.vertices[first].step_id,
+            name: topology.vertices[first].name.clone(),
+            point: topology.vertices[first].point,
+        });
+        for &member in members {
+            vertex_map[member] = new_id;
+        }
+    }
+
+    // Group surviving edges by their (unordered) welded endpoint pair and
+    // merge duplicates whose curves agree within tolerance.
+    let mut groups: BTreeMap<(VertexId, VertexId), Vec<EdgeId>> = BTreeMap::new();
+    for (edge_id, edge) in topology.edges.iter().enumerate() {
+        if collapsed[edge_id] {
+            continue;
+        }
+        let (Some(&start), Some(&end)) = (vertex_map.get(edge.start), vertex_map.get(edge.end))
+        else {
+            continue;
+        };
+        let key = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        groups.entry(key).or_default().push(edge_id);
+    }
+
+    let mut edge_new_id: Vec<Option<EdgeId>> = vec![None; old_edge_count];
+    let mut edge_flip: Vec<bool> = vec![false; old_edge_count];
+    let mut new_edges: Vec<Edge> = Vec::with_capacity(old_edge_count);
+    let mut merged_entries = collapsed_entries;
+    for ids in groups.values() {
+        let mut assigned: Vec<(EdgeId, EdgeId)> = Vec::new();
+        for &old_id in ids {
+            if edge_new_id[old_id].is_some() {
+                continue;
+            }
+            let edge = &topology.edges[old_id];
+            let Some(&remapped_start) = vertex_map.get(edge.start) else {
+                continue;
+            };
+            let Some(&remapped_end) = vertex_map.get(edge.end) else {
+                continue;
+            };
+            let mut merged_into = None;
+            for &(canonical_old, canonical_new) in &assigned {
+                let canonical = &topology.edges[canonical_old];
+                let Some(&canonical_start) = vertex_map.get(canonical.start) else {
+                    continue;
+                };
+                let Some(&canonical_end) = vertex_map.get(canonical.end) else {
+                    continue;
+                };
+                let same_direction = remapped_start == canonical_start
+                    && remapped_end == canonical_end;
+                let reverse_direction = remapped_start == canonical_end
+                    && remapped_end == canonical_start;
+                let flip = if same_direction
+                    && curves_match(canonical, edge, false, tol)
+                {
+                    Some(false)
+                } else if reverse_direction && curves_match(canonical, edge, true, tol) {
+                    Some(true)
+                } else {
+                    None
+                };
+                if let Some(flip) = flip {
+                    edge_new_id[old_id] = Some(canonical_new);
+                    edge_flip[old_id] = flip;
+                    merged_into = Some((canonical_new, canonical.step_id));
+                    merged_entries.push(MergedEdge {
+                        edge_id: old_id,
+                        step_id: edge.step_id,
+                        merged_into: Some(canonical_new),
+                        merged_into_step_id: Some(canonical.step_id),
+                        collapsed: false,
+                        length_mm: edge_length(edge),
+                    });
+                    break;
+                }
+            }
+            if merged_into.is_some() {
+                continue;
+            }
+            let mut cloned = edge.clone();
+            cloned.start = remapped_start;
+            cloned.end = remapped_end;
+            let new_id = new_edges.len();
+            new_edges.push(cloned);
+            edge_new_id[old_id] = Some(new_id);
+            assigned.push((old_id, new_id));
+        }
+    }
+
+    topology.vertices = new_vertices;
+    topology.edges = new_edges;
+
+    for loop_record in &mut topology.loops {
+        match loop_record.kind {
+            LoopKind::Edge => {
+                let mut remapped = Vec::with_capacity(loop_record.edges.len());
+                for oriented in &loop_record.edges {
+                    if let Some(Some(new_edge)) = edge_new_id.get(oriented.edge).copied() {
+                        let flip = edge_flip.get(oriented.edge).copied().unwrap_or(false);
+                        remapped.push(OrientedEdge {
+                            step_id: oriented.step_id,
+                            edge: new_edge,
+                            orientation: oriented.orientation ^ flip,
+                        });
+                    }
+                }
+                loop_record.edges = remapped;
+            }
+            LoopKind::Vertex => {
+                if let Some(old_vertex) = loop_record.vertex
+                    && let Some(&new_vertex) = vertex_map.get(old_vertex)
+                {
+                    loop_record.vertex = Some(new_vertex);
+                }
+            }
+            LoopKind::Poly => {}
+        }
+    }
+
+    let face_edges = face_edge_pairs(topology);
+    let mut mapped_pcurves: BTreeMap<(EdgeId, FaceId), EdgePcurve> = BTreeMap::new();
+    for pcurve in &topology.pcurves {
+        let Some(Some(new_edge)) = edge_new_id.get(pcurve.edge).copied() else {
+            continue;
+        };
+        if !face_edges.contains(&(pcurve.face, new_edge)) {
+            continue;
+        }
+        let Some(face) = topology.faces.get(pcurve.face) else {
+            continue;
+        };
+        let mut updated = pcurve.clone();
+        updated.edge = new_edge;
+        updated.surface_step_id = face.surface_step_id;
+        if edge_flip.get(pcurve.edge).copied().unwrap_or(false) {
+            updated.data = PcurveData::Projected {
+                surface_step_id: face.surface_step_id,
+            };
+        }
+        if let Some(existing) = mapped_pcurves.get_mut(&(new_edge, pcurve.face)) {
+            if matches!(updated.data, PcurveData::Explicit(_))
+                && !matches!(existing.data, PcurveData::Explicit(_))
+            {
+                *existing = updated;
+            }
+        } else {
+            mapped_pcurves.insert((new_edge, pcurve.face), updated);
+        }
+    }
+    topology.pcurves = mapped_pcurves.into_values().collect();
+
+    report.merged_edges.extend(merged_entries);
+    let _ = ledger;
+    Ok(())
+}
+
+fn edge_pair_deviation(a: &Edge, b: &Edge, reversed: bool) -> f64 {
+    let mut maximum = 0.0f64;
+    for index in 0..=EDGE_MATCH_SAMPLES {
+        let s = index as f64 / EDGE_MATCH_SAMPLES as f64;
+        let other = if reversed { 1.0 - s } else { s };
+        let pa = edge_curve_point(a, s);
+        let pb = edge_curve_point(b, other);
+        if !pa.iter().all(|value| value.is_finite()) || !pb.iter().all(|value| value.is_finite()) {
+            return f64::INFINITY;
+        }
+        maximum = maximum.max(distance(pa, pb));
+    }
+    maximum
+}
+
+fn curves_match(a: &Edge, b: &Edge, reversed: bool, tolerance: f64) -> bool {
+    let limit = tolerance + tolerance_epsilon(tolerance);
+    for index in 0..=EDGE_MATCH_SAMPLES {
+        let s = index as f64 / EDGE_MATCH_SAMPLES as f64;
+        let other = if reversed { 1.0 - s } else { s };
+        let pa = edge_curve_point(a, s);
+        let pb = edge_curve_point(b, other);
+        if !pa.iter().all(|value| value.is_finite()) || !pb.iter().all(|value| value.is_finite()) {
+            return false;
+        }
+        if distance(pa, pb) > limit {
+            return false;
+        }
+    }
+    true
+}
+
+fn face_edge_pairs(topology: &Topology) -> BTreeSet<(FaceId, EdgeId)> {
+    let mut pairs = BTreeSet::new();
+    for (face_id, face) in topology.faces.iter().enumerate() {
+        for bound in &face.bounds {
+            let Some(loop_record) = topology.loops.get(bound.loop_id) else {
+                continue;
+            };
+            if loop_record.kind != LoopKind::Edge {
+                continue;
+            }
+            for oriented in &loop_record.edges {
+                pairs.insert((face_id, oriented.edge));
+            }
+        }
+    }
+    pairs
+}
+
+// ---------------------------------------------------------------------------
+// Face and shell orientation
+// ---------------------------------------------------------------------------
+
+fn orient_faces(topology: &mut Topology, report: &mut HealingReport) {
+    let face_count = topology.faces.len();
+    let mut uses: BTreeMap<EdgeId, Vec<(FaceId, bool)>> = BTreeMap::new();
+    for (face_id, face) in topology.faces.iter().enumerate() {
+        for bound in &face.bounds {
+            let Some(loop_record) = topology.loops.get(bound.loop_id) else {
+                continue;
+            };
+            if loop_record.kind != LoopKind::Edge {
+                continue;
+            }
+            for oriented in &loop_record.edges {
+                let direction = oriented.orientation ^ !bound.orientation;
+                uses.entry(oriented.edge).or_default().push((face_id, direction));
+            }
+        }
+    }
+
+    let mut adjacency: Vec<Vec<(FaceId, bool)>> = vec![Vec::new(); face_count];
+    for entries in uses.values() {
+        if entries.len() != 2 {
+            continue;
+        }
+        let (face_a, direction_a) = entries[0];
+        let (face_b, direction_b) = entries[1];
+        if face_a == face_b {
+            continue;
+        }
+        // Consistent adjacent faces traverse their shared edge in opposite
+        // directions: (da ^ pa) != (db ^ pb), so pb = pa ^ (da == db).
+        let parity = direction_a == direction_b;
+        adjacency[face_a].push((face_b, parity));
+        adjacency[face_b].push((face_a, parity));
+    }
+
+    let mut visited = vec![false; face_count];
+    let mut flip = vec![false; face_count];
+    let mut queue = VecDeque::new();
+    for seed in 0..face_count {
+        if visited[seed] {
+            continue;
+        }
+        visited[seed] = true;
+        flip[seed] = false;
+        queue.push_back(seed);
+        while let Some(face_id) = queue.pop_front() {
+            for &(neighbor, parity) in &adjacency[face_id] {
+                let required = flip[face_id] ^ parity;
+                if !visited[neighbor] {
+                    visited[neighbor] = true;
+                    flip[neighbor] = required;
+                    queue.push_back(neighbor);
+                }
+            }
+        }
+    }
+
+    let mut flipped: BTreeMap<FaceId, u64> = BTreeMap::new();
+    for (face_id, &should_flip) in flip.iter().enumerate() {
+        if should_flip {
+            flip_face(&mut topology.faces[face_id]);
+            flipped.insert(face_id, topology.faces[face_id].step_id);
+        }
+    }
+
+    for face_id in 0..topology.faces.len() {
+        if normalize_planar_face(topology, face_id) {
+            flipped
+                .entry(face_id)
+                .or_insert(topology.faces[face_id].step_id);
+        }
+    }
+
+    for (face_id, step_id) in flipped {
+        report.flipped_faces.push(FlippedFace { face_id, step_id });
+    }
+}
+
+fn flip_face(face: &mut Face) {
+    face.same_sense = !face.same_sense;
+    for bound in &mut face.bounds {
+        bound.orientation = !bound.orientation;
+    }
+}
+
+fn normalize_planar_face(topology: &mut Topology, face_id: FaceId) -> bool {
+    let Some(face) = topology.faces.get(face_id).cloned() else {
+        return false;
+    };
+    let Some(outer_index) = face.outer_bound_index() else {
+        return false;
+    };
+    let Surface::Plane(plane) = &face.surface else {
+        return false;
+    };
+    let tolerance = topology.tolerance_mm.max(1e-9);
+    let area_tolerance = tolerance * tolerance;
+    let mut areas: Vec<(usize, f64)> = Vec::with_capacity(face.bounds.len());
+    for (index, bound) in face.bounds.iter().enumerate() {
+        let points = bound_points(topology, bound);
+        if points.len() < 3 {
+            areas.push((index, 0.0));
+            continue;
+        }
+        let uv: Vec<[f64; 2]> = points
+            .iter()
+            .map(|point| {
+                let offset = [
+                    point[0] - plane.origin[0],
+                    point[1] - plane.origin[1],
+                    point[2] - plane.origin[2],
+                ];
+                [
+                    dot(offset, plane.x_axis),
+                    dot(offset, plane.y_axis),
+                ]
+            })
+            .collect();
+        areas.push((index, signed_area_2d(&uv)));
+    }
+    let all_ok = |same_sense: bool| -> bool {
+        areas.iter().all(|&(index, area)| {
+            let signed = if same_sense { area } else { -area };
+            if index == outer_index {
+                signed > area_tolerance
+            } else {
+                signed < -area_tolerance
+            }
+        })
+    };
+    if all_ok(face.same_sense) {
+        return false;
+    }
+    let toggled = !face.same_sense;
+    if all_ok(toggled) {
+        topology.faces[face_id].same_sense = toggled;
+        return true;
+    }
+    let Some(face_mut) = topology.faces.get_mut(face_id) else {
+        return false;
+    };
+    let mut changed = false;
+    for (index, area) in areas {
+        let signed = if face_mut.same_sense { area } else { -area };
+        let bad = if index == outer_index {
+            signed <= area_tolerance
+        } else {
+            signed >= -area_tolerance
+        };
+        if bad {
+            face_mut.bounds[index].orientation = !face_mut.bounds[index].orientation;
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn orient_shells(topology: &mut Topology, report: &mut HealingReport) {
+    let mut void_shells = BTreeSet::new();
+    for solid in &topology.solids {
+        for &void in &solid.voids {
+            void_shells.insert(void);
+        }
+    }
+    for shell_id in 0..topology.shells.len() {
+        if !topology.shells[shell_id].is_closed() {
+            continue;
+        }
+        let volume = topology.shell_signed_volume(shell_id);
+        let is_void = void_shells.contains(&shell_id);
+        let wrong_sign = if is_void { volume > 0.0 } else { volume < 0.0 };
+        if wrong_sign && volume.is_finite() && volume != 0.0 {
+            topology.shells[shell_id].orientation = !topology.shells[shell_id].orientation;
+            report.flipped_shells.push(FlippedShell {
+                shell_id,
+                step_id: topology.shells[shell_id].step_id,
+            });
+        }
+    }
+}
+
+fn sew_surface_models(topology: &mut Topology) {
+    let pending: Vec<(usize, String, Vec<ShellId>)> = topology
+        .surface_models
+        .iter()
+        .enumerate()
+        .filter(|(_, model)| model.solid.is_none())
+        .map(|(index, model)| (index, model.name.clone(), model.shells.clone()))
+        .collect();
+    for (index, name, shells) in pending {
+        if shells.is_empty() {
+            continue;
+        }
+        let shell_count = topology.shells.len();
+        let solid_count = topology.solids.len();
+        match topology.sew_shells(&name, &shells) {
+            Ok(solid_id) => {
+                topology.surface_models[index].solid = Some(solid_id);
+            }
+            Err(_) => {
+                topology.shells.truncate(shell_count);
+                topology.solids.truncate(solid_count);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Missing pcurves
+// ---------------------------------------------------------------------------
+
+fn recompute_missing_pcurves(topology: &mut Topology, report: &mut HealingReport) {
+    let existing: BTreeSet<(EdgeId, FaceId)> = topology
+        .pcurves
+        .iter()
+        .map(|pcurve| (pcurve.edge, pcurve.face))
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut missing = Vec::new();
+    for (face_id, face) in topology.faces.iter().enumerate() {
+        for bound in &face.bounds {
+            let Some(loop_record) = topology.loops.get(bound.loop_id) else {
+                continue;
+            };
+            if loop_record.kind != LoopKind::Edge {
+                continue;
+            }
+            for oriented in &loop_record.edges {
+                if oriented.edge >= topology.edges.len() {
+                    continue;
+                }
+                if seen.insert((face_id, oriented.edge))
+                    && !existing.contains(&(oriented.edge, face_id))
+                {
+                    missing.push((face_id, oriented.edge));
+                }
+            }
+        }
+    }
+    for (face_id, edge_id) in missing {
+        let Some(face) = topology.faces.get(face_id) else {
+            continue;
+        };
+        let Some(edge) = topology.edges.get(edge_id) else {
+            continue;
+        };
+        let surface_step_id = face.surface_step_id;
+        let face_step_id = face.step_id;
+        let edge_step_id = edge.step_id;
+        topology.pcurves.push(EdgePcurve {
+            edge: edge_id,
+            face: face_id,
+            surface_step_id,
+            data: PcurveData::Projected { surface_step_id },
+        });
+        report.recomputed_pcurves.push(RecomputedPcurve {
+            edge: edge_id,
+            face: face_id,
+            edge_step_id,
+            face_step_id,
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reference and geometry helpers
+// ---------------------------------------------------------------------------
+
+fn check_references(topology: &Topology) -> Result<(), StepError> {
+    let vertex_count = topology.vertices.len();
+    let edge_count = topology.edges.len();
+    let loop_count = topology.loops.len();
+    let face_count = topology.faces.len();
+    let shell_count = topology.shells.len();
+
+    for (edge_id, edge) in topology.edges.iter().enumerate() {
+        if edge.start >= vertex_count || edge.end >= vertex_count {
+            return Err(invalid_solid_message(
+                Some(edge.step_id),
+                format!("edge #{edge_id} references a missing vertex"),
+            ));
+        }
+    }
+    for (loop_id, loop_record) in topology.loops.iter().enumerate() {
+        if loop_record.kind == LoopKind::Edge {
+            for oriented in &loop_record.edges {
+                if oriented.edge >= edge_count {
+                    return Err(invalid_solid_message(
+                        Some(loop_record.step_id),
+                        format!("loop #{loop_id} references a missing edge"),
+                    ));
+                }
+            }
+        } else if loop_record.kind == LoopKind::Vertex
+            && let Some(vertex) = loop_record.vertex
+            && vertex >= vertex_count
+        {
+            return Err(invalid_solid_message(
+                Some(loop_record.step_id),
+                format!("loop #{loop_id} references a missing vertex"),
+            ));
+        }
+    }
+    for (face_id, face) in topology.faces.iter().enumerate() {
+        for bound in &face.bounds {
+            if bound.loop_id >= loop_count {
+                return Err(invalid_solid_message(
+                    Some(bound.step_id),
+                    format!("face #{face_id} bound references a missing loop"),
+                ));
+            }
+        }
+    }
+    for (shell_id, shell) in topology.shells.iter().enumerate() {
+        for &face in &shell.faces {
+            if face >= face_count {
+                return Err(invalid_solid_message(
+                    Some(shell.step_id),
+                    format!("shell #{shell_id} references a missing face"),
+                ));
+            }
+        }
+    }
+    for solid in &topology.solids {
+        if let Some(outer) = solid.outer
+            && outer >= shell_count
+        {
+            return Err(invalid_solid_message(
+                Some(solid.step_id),
+                "solid references a missing outer shell",
+            ));
+        }
+        for &void in &solid.voids {
+            if void >= shell_count {
+                return Err(invalid_solid_message(
+                    Some(solid.step_id),
+                    "solid references a missing void shell",
+                ));
+            }
+        }
+    }
+    for pcurve in &topology.pcurves {
+        if pcurve.edge >= edge_count || pcurve.face >= face_count {
+            return Err(invalid_solid_message(
+                Some(pcurve.surface_step_id),
+                "pcurve references a missing edge or face",
+            ));
+        }
+    }
+    for model in &topology.surface_models {
+        for &shell in &model.shells {
+            if shell >= shell_count {
+                return Err(invalid_solid_message(
+                    Some(model.step_id),
+                    "surface model references a missing shell",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn invalid_solid(error: ValidityError) -> StepError {
+    invalid_solid_message(
+        error.entity,
+        format!("{}: {}", error.code, error.message),
+    )
+}
+
+fn invalid_solid_message(entity: Option<u64>, message: impl Into<String>) -> StepError {
+    let mut error = StepError::new(STEP_INVALID_SOLID, message);
+    if let Some(entity) = entity {
+        error = error.with_entity(entity);
+    }
+    error
+}
+
+fn gap_exceeded(entity: u64, gap: f64, cap: f64, what: &str) -> StepError {
+    StepError::new(
+        STEP_HEALING_EXCEEDED,
+        format!(
+            "{what}: gap {gap:.6e} mm ({gap} mm) exceeds healing cap {cap:.6e} mm"
+        ),
+    )
+    .with_entity(entity)
+}
+
+fn tolerance_epsilon(tolerance: f64) -> f64 {
+    if tolerance.is_finite() && tolerance > 0.0 {
+        tolerance * 1e-6 + 1e-12
+    } else {
+        1e-12
+    }
+}
+
+fn uf_find(parent: &mut [usize], mut index: usize) -> usize {
+    let mut root = index;
+    while parent[root] != root {
+        root = parent[root];
+    }
+    while parent[index] != index {
+        let next = parent[index];
+        parent[index] = root;
+        index = next;
+    }
+    root
+}
+
+fn uf_union(parent: &mut [usize], a: usize, b: usize) {
+    let root_a = uf_find(parent, a);
+    let root_b = uf_find(parent, b);
+    if root_a == root_b {
+        return;
+    }
+    if root_a < root_b {
+        parent[root_b] = root_a;
+    } else {
+        parent[root_a] = root_b;
+    }
+}
+
+fn edge_curve_point(edge: &Edge, fraction: f64) -> Point3 {
+    let t = edge.start_parameter + (edge.end_parameter - edge.start_parameter) * fraction;
+    edge.curve.point_at(t)
+}
+
+fn edge_length(edge: &Edge) -> f64 {
+    let mut length = 0.0;
+    let mut previous = edge_curve_point(edge, 0.0);
+    for index in 1..=EDGE_LENGTH_SEGMENTS {
+        let point = edge_curve_point(
+            edge,
+            index as f64 / EDGE_LENGTH_SEGMENTS as f64,
+        );
+        let segment = distance(previous, point);
+        if !segment.is_finite() {
+            return f64::NAN;
+        }
+        length += segment;
+        previous = point;
+    }
+    length
+}
+
+fn bound_points(topology: &Topology, bound: &FaceBound) -> Vec<Point3> {
+    let mut points = topology.loop_points(bound.loop_id);
+    if !bound.orientation {
+        points.reverse();
+    }
+    points
+}
+
+fn signed_area_2d(points: &[[f64; 2]]) -> f64 {
+    if points.len() < 3 {
+        return 0.0;
+    }
+    let mut area = 0.0;
+    for index in 0..points.len() {
+        let next = (index + 1) % points.len();
+        area += points[index][0] * points[next][1] - points[next][0] * points[index][1];
+    }
+    0.5 * area
+}
+
+fn distance(a: Point3, b: Point3) -> f64 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+fn dot(a: Point3, b: Point3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::step_geometry::{self, Curve, Line};
+    use crate::native::step_topology::{decode_topology, LoopId, ShellKind, Vertex};
+    use crate::native::step_units::StepMetadata;
+    use crate::native::step_writer::{StepHeader, StepModel};
+
+    const UNITS: &str = "\
+#9001 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );
+#9002 = ( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) );
+#9003 = ( NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT() );
+#9004 = UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-06),#9001,'distance_accuracy_value','confusion accuracy');
+#9005 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#9004)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#9001,#9002,#9003)) REPRESENTATION_CONTEXT('Context #1','3D') );
+#9006 = SHAPE_REPRESENTATION('topology',(),#9005);
+";
+
+    fn parse_written(model: &StepModel) -> Topology {
+        let header = StepHeader::new("2026-12-15T00:00:00").with_file_name("heal.step");
+        let text = model.write(&header).expect("write step");
+        let text = text.replacen("DATA;\n", &format!("DATA;\n{UNITS}\n"), 1);
+        let file = crate::native::step::parse(text.as_bytes()).expect("parse step");
+        let metadata = StepMetadata::from_step_file(&file).expect("metadata");
+        decode_topology(&file, &metadata).expect("decode topology")
+    }
+
+    fn box_topology(min: [f64; 3], max: [f64; 3]) -> Topology {
+        let mut model = StepModel::new();
+        model.add_box_solid("plate", min, max).expect("box");
+        parse_written(&model)
+    }
+
+    fn baseline_box() -> Topology {
+        box_topology([0.0, 0.0, 0.0], [100.0, 60.0, 5.0])
+    }
+
+    /// Clone one face's boundary geometry, translated by `offset`, and point
+    /// that face's loop at the clones. This models a STEP file whose faces do
+    /// not share edges and whose seam is off by `offset`.
+    fn duplicate_face_geometry(topology: &mut Topology, face_id: FaceId, offset: [f64; 3]) {
+        let mut old_to_new_vertex = BTreeMap::new();
+        let mut old_to_new_edge = BTreeMap::new();
+        let next_vertex_step = topology
+            .vertices
+            .iter()
+            .map(|vertex| vertex.step_id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let next_edge_step = topology
+            .edges
+            .iter()
+            .map(|edge| edge.step_id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let face = topology.faces[face_id].clone();
+        for bound in &face.bounds {
+            let Some(loop_record) = topology.loops.get(bound.loop_id).cloned() else {
+                continue;
+            };
+            if loop_record.kind != LoopKind::Edge {
+                continue;
+            }
+            for oriented in &loop_record.edges {
+                let edge = topology.edges[oriented.edge].clone();
+                let mut remap_vertex = |old: VertexId| -> VertexId {
+                    if let Some(&existing) = old_to_new_vertex.get(&old) {
+                        return existing;
+                    }
+                    let source = &topology.vertices[old];
+                    let new_id = topology.vertices.len();
+                    let new_step = next_vertex_step + new_id as u64;
+                    let new_vertex = Vertex {
+                        step_id: new_step,
+                        name: source.name.clone(),
+                        point: [
+                            source.point[0] + offset[0],
+                            source.point[1] + offset[1],
+                            source.point[2] + offset[2],
+                        ],
+                    };
+                    topology.vertices.push(new_vertex);
+                    old_to_new_vertex.insert(old, new_id);
+                    new_id
+                };
+                let new_edge_id = if let Some(&existing) = old_to_new_edge.get(&oriented.edge) {
+                    existing
+                } else {
+                    let new_start = remap_vertex(edge.start);
+                    let new_end = remap_vertex(edge.end);
+                    let mut new_edge = edge.clone();
+                    new_edge.step_id = next_edge_step + topology.edges.len() as u64;
+                    new_edge.start = new_start;
+                    new_edge.end = new_end;
+                    if let Curve::Line(line) = &mut new_edge.curve {
+                        line.origin = [
+                            line.origin[0] + offset[0],
+                            line.origin[1] + offset[1],
+                            line.origin[2] + offset[2],
+                        ];
+                    }
+                    let id = topology.edges.len();
+                    topology.edges.push(new_edge);
+                    old_to_new_edge.insert(oriented.edge, id);
+                    id
+                };
+                // Record the mapping on the loop below.
+                let _ = new_edge_id;
+            }
+        }
+        // Retarget the face's loops now that all clones exist.
+        let loop_ids: Vec<LoopId> = topology.faces[face_id]
+            .bounds
+            .iter()
+            .map(|bound| bound.loop_id)
+            .collect();
+        for loop_id in loop_ids {
+            let mut updated = topology.loops[loop_id].clone();
+            for oriented in &mut updated.edges {
+                if let Some(&new_edge) = old_to_new_edge.get(&oriented.edge) {
+                    oriented.edge = new_edge;
+                }
+            }
+            topology.loops[loop_id] = updated;
+        }
+    }
+
+    fn add_short_edge(topology: &mut Topology, start: Point3, end: Point3) {
+        let next_vertex_step = topology
+            .vertices
+            .iter()
+            .map(|vertex| vertex.step_id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let next_edge_step = topology
+            .edges
+            .iter()
+            .map(|edge| edge.step_id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let start_id = topology.vertices.len();
+        topology.vertices.push(Vertex {
+            step_id: next_vertex_step,
+            name: String::new(),
+            point: start,
+        });
+        let end_id = topology.vertices.len();
+        topology.vertices.push(Vertex {
+            step_id: next_vertex_step + 1,
+            name: String::new(),
+            point: end,
+        });
+        let delta = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
+        let length = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+        topology.edges.push(Edge {
+            step_id: next_edge_step,
+            name: String::new(),
+            geometry_step_id: 0,
+            curve: Curve::Line(Line {
+                origin: start,
+                direction: [delta[0] / length, delta[1] / length, delta[2] / length],
+            }),
+            same_sense: true,
+            start: start_id,
+            end: end_id,
+            start_parameter: 0.0,
+            end_parameter: length,
+            explicit_pcurves: Vec::new(),
+        });
+    }
+
+    fn assert_volume_matches_relative(
+        healed: &Topology,
+        baseline: &Topology,
+        relative: f64,
+    ) {
+        let healed_props = healed.solid_properties(0).expect("healed properties");
+        let baseline_props = baseline.solid_properties(0).expect("baseline properties");
+        let delta = (healed_props.volume - baseline_props.volume).abs();
+        let limit = baseline_props.volume.abs() * relative;
+        assert!(
+            delta <= limit,
+            "volume {} differs from {} by {:.3e} (limit {:.3e})",
+            healed_props.volume,
+            baseline_props.volume,
+            delta,
+            limit
+        );
+    }
+
+    #[test]
+    fn heals_small_gaps_reversed_faces_missing_pcurves_and_flipped_shell() {
+        let baseline = baseline_box();
+        baseline.validate().expect("baseline valid");
+
+        for gap in [1e-5_f64, 1e-4_f64] {
+            let mut topology = baseline.clone();
+            duplicate_face_geometry(&mut topology, 0, [gap, 0.0, 0.0]);
+            // Reverse one face by toggling same_sense and another by reversing
+            // its bound orientation.
+            topology.faces[1].same_sense = false;
+            topology.faces[2].bounds[0].orientation =
+                !topology.faces[2].bounds[0].orientation;
+            // Missing pcurves on two face/edge pairs.
+            let removed: Vec<(EdgeId, FaceId)> = topology
+                .pcurves
+                .iter()
+                .take(2)
+                .map(|pcurve| (pcurve.edge, pcurve.face))
+                .collect();
+            topology
+                .pcurves
+                .retain(|pcurve| !removed.contains(&(pcurve.edge, pcurve.face)));
+            // Flip the shell orientation so its signed volume is negative.
+            topology.shells[0].orientation = false;
+
+            let (healed, report) = heal(&topology).expect("heal");
+            healed.validate().expect("healed valid");
+            assert_volume_matches_relative(&healed, &baseline, 1e-5);
+
+            assert!(
+                report.raised_tolerances.iter().any(|entry| entry.gap_mm >= gap * 0.99),
+                "expected a raised tolerance covering {gap:.1e}, got {:?}",
+                report.raised_tolerances
+            );
+            assert!(
+                report.merged_edges.iter().any(|entry| !entry.collapsed),
+                "expected duplicate edges to be merged: {:?}",
+                report.merged_edges
+            );
+            assert!(!report.flipped_faces.is_empty(), "expected reversed faces to be flipped");
+            assert!(!report.flipped_shells.is_empty(), "expected shell flip");
+            assert_eq!(report.recomputed_pcurves.len(), removed.len());
+            for (edge, face) in removed {
+                assert!(
+                    healed.pcurve(edge, face).is_some(),
+                    "missing pcurve ({edge}, {face}) was not recomputed"
+                );
+            }
+            assert!(healed.tolerance_mm >= gap * 0.99);
+        }
+    }
+
+    #[test]
+    fn heals_gap_by_raising_tolerance_without_rebuilding_shared_edges() {
+        let baseline = baseline_box();
+        let mut topology = baseline.clone();
+        // Shift a shared corner vertex while leaving edge curves untouched.
+        topology.vertices[0].point[2] += 1e-5;
+
+        let (healed, report) = heal(&topology).expect("heal");
+        healed.validate().expect("healed valid");
+        assert_volume_matches_relative(&healed, &baseline, 1e-5);
+        assert!(report.raised_tolerances.iter().any(|entry| {
+            entry.entity == ToleranceEntity::Vertex && entry.gap_mm >= 1e-5 * 0.99
+        }));
+        assert!(report.raised_tolerances.iter().any(|entry| {
+            entry.entity == ToleranceEntity::Edge && entry.gap_mm >= 1e-5 * 0.99
+        }));
+        assert!(healed.tolerance_mm >= 1e-5 * 0.99);
+        assert!(report.merged_edges.is_empty());
+    }
+
+    #[test]
+    fn collapses_short_edges_and_records_them() {
+        let baseline = baseline_box();
+        let mut topology = baseline.clone();
+        add_short_edge(
+            &mut topology,
+            [200.0, 200.0, 200.0],
+            [200.0 + 5e-7, 200.0, 200.0],
+        );
+
+        let (healed, report) = heal(&topology).expect("heal");
+        healed.validate().expect("healed valid");
+        assert_volume_matches_relative(&healed, &baseline, 1e-5);
+        let collapsed = report
+            .merged_edges
+            .iter()
+            .filter(|entry| entry.collapsed)
+            .collect::<Vec<_>>();
+        assert_eq!(collapsed.len(), 1, "report: {:?}", report.merged_edges);
+        assert!(collapsed[0].length_mm <= topology.tolerance_mm);
+    }
+
+    #[test]
+    fn gap_above_cap_fails_with_entity_and_gap() {
+        let baseline = baseline_box();
+
+        // A vertex displaced by 5e-3 mm from its edge curve exceeds the cap.
+        let mut displaced = baseline.clone();
+        displaced.vertices[0].point[2] += 5e-3;
+        let source_before = displaced.clone();
+        let error = heal(&displaced).expect_err("gap above cap");
+        assert_eq!(error.code, STEP_HEALING_EXCEEDED);
+        let entity = error.entity.expect("error carries entity");
+        assert!(entity > 0);
+        assert!(
+            error.message.contains("5.000000e-3"),
+            "message lacked gap: {}",
+            error.message
+        );
+        assert!(error.message.contains("gap"));
+        // Failure never mutates or publishes an unhealed solid.
+        assert_eq!(displaced, source_before);
+
+        // A free-edge seam gap above the cap is also rejected with the gap.
+        let mut unsewn = baseline.clone();
+        duplicate_face_geometry(&mut unsewn, 0, [5e-3, 0.0, 0.0]);
+        let error = heal(&unsewn).expect_err("free edge gap above cap");
+        assert_eq!(error.code, STEP_HEALING_EXCEEDED);
+        assert!(error.entity.is_some());
+        assert!(
+            error.message.contains("5.000000e-3"),
+            "message lacked gap: {}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn corrupted_or_invalid_solid_reports_step_invalid_solid() {
+        let baseline = baseline_box();
+
+        // A displaced explicit pcurve is a validity failure healing must not
+        // silently accept.
+        let mut bad_pcurve = baseline.clone();
+        let pcurve = bad_pcurve.pcurves[0].clone();
+        let face = &bad_pcurve.faces[pcurve.face];
+        bad_pcurve.pcurves[0].data = PcurveData::Explicit(Box::new(step_geometry::Pcurve {
+            basis_surface: Box::new(face.surface.clone()),
+            basis_surface_id: face.surface_step_id,
+            reference_curve: Box::new(Curve::Line(Line {
+                origin: [1000.0, 1000.0, 0.0],
+                direction: [0.0, 1.0, 0.0],
+            })),
+            reference_curve_id: 0,
+            representation_context: None,
+        }));
+        let error = heal(&bad_pcurve).expect_err("invalid pcurve");
+        assert_eq!(error.code, STEP_INVALID_SOLID);
+        assert!(error.entity.is_some());
+        assert!(
+            error.message.contains("PCURVE_MISMATCH"),
+            "message: {}",
+            error.message
+        );
+
+        // An open outer shell cannot be published as a valid solid.
+        let mut open = baseline.clone();
+        open.shells[0].kind = ShellKind::Open;
+        let error = heal(&open).expect_err("open solid shell");
+        assert_eq!(error.code, STEP_INVALID_SOLID);
+        assert!(error.entity.is_some());
+    }
+}
