@@ -1740,20 +1740,6 @@ export function App({host}:{host?:SessionHost}={}) {
       publishExportStatus(null);
     }
   }
-  async function shareProject(){
-    const current=currentProject.current;
-    if(!current||sharingProject)return;
-    setSharingProject(true);setError('');setNotice('');
-    try{
-      const entry=current.entry_point??current.model_entry?.entry??'';
-      const result=await invoke<{cancelled?:boolean;path?:string;destination?:string;name?:string;files?:number}>('export_cadpack',{workspace:current.workspace_id,entry});
-      if(!result.cancelled){
-        const name=result.name??result.path?.split(/[\\/]/).pop()??result.destination?.split(/[\\/]/).pop()??'project.cadpack';
-        setNotice(`Shared ${name}. To reopen it on another computer, choose Open Project and select the shared file or the folder where it was unpacked.`);
-      }
-    }catch(e){setError(message(e));}
-    finally{setSharingProject(false);}
-  }
   async function download(format:string){
     const current=currentProject.current;
     if(!current?.model.parts.length){
@@ -1764,7 +1750,6 @@ export function App({host}:{host?:SessionHost}={}) {
   }
   const [exportOpen,setExportOpen]=useState(false);
   const [exportPreset,setExportPreset]=useState<ExportFormat|undefined>();
-  const [sharingProject,setSharingProject]=useState(false);
   const [exportBusy,setExportBusy]=useState(false);
   const [exportCancelling,setExportCancelling]=useState(false);
   const [exportStatusText,setExportStatusText]=useState('');
@@ -2251,7 +2236,6 @@ export function App({host}:{host?:SessionHost}={}) {
       <div className="titlebar-tools">
         <ModelHistory entries={modelHistory} disabled={working} onUndo={()=>void run('undo')} onRestore={target=>void run('restore_checkpoint',{target})}/>
         {external?.changed&&<button type="button" className="external-changes-trigger" aria-label="Review files changed outside Cadpad" onClick={()=>{if(host)host.openChanges();else setExternalReviewOpen(true);}}><Icon name="file" size={14}/>Files changed <span>{Object.keys(external.changes).length}</span></button>}
-        <button type="button" className="titlebar-assistant" aria-label="Share or export project" title="Save this project as one shared file. To reopen it, choose Open Project and select the shared file." disabled={!project||sharingProject} onClick={()=>void shareProject()}><Icon name="folder" size={16}/><span>{sharingProject?'Sharing…':'Share'}</span></button>
         <button type="button" className="titlebar-assistant" aria-label="Export models" title="Export" aria-expanded={exportOpen} disabled={!project} onClick={()=>{setExportPreset(undefined);setExportOpen(true);}}><Icon name="export" size={16}/><span>Export</span></button>
         <button id="tab-assistant" className="titlebar-assistant" aria-label="Toggle Assistant panel" title="Toggle Assistant" aria-controls="panel-assistant-dock" aria-expanded={host?host.visibleTools.includes('assistant'):assistantOpen} onClick={()=>{if(host)host.showTool('assistant',true);else setAssistantOpen(!assistantOpen);setFocusedTool('assistant');}}><Icon name="chat" size={16}/><span>Assistant</span></button>
       </div>
@@ -2527,7 +2511,7 @@ export function App({host}:{host?:SessionHost}={}) {
               }} onFocus={()=>{setPanel('assistant');if(chatId!==activeChatId&&chatId!=='new')void changeChat('select',chatId);}} onKeyDown={event=>{if(event.key==='Enter'&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();setPanel('assistant');void sendPrompt(undefined,chatId==='new'?undefined:chatId);}}}/>
 <div className="composer-actions"><div className="composer-options">
                 <button type="button" className="composer-settings" disabled={savingProvider} onClick={()=>setProviderOpen(true)}><Icon name="sliders" size={14}/>Settings</button>
-                {savedBackend==='cadpad_cloud'?<span>Cadpad Cloud</span>:<SearchableModelSelect className="composer-model" ariaLabel="Assistant model" value={savedModel} options={composerModelOptions} placeholder={savedBackendIsDirect?'Choose a model':composerDefaultLabel} loading={!!savedBackend&&agentCatalog?.backend!==savedBackend} disabled={!savedBackend||savingProvider||agentSending||agentWorking} onChange={value=>void saveProvider(value)}/>}
+                {savedBackend==='cadpad_cloud'?<span className="composer-model">Cadpad Cloud</span>:<SearchableModelSelect className="composer-model" ariaLabel="Assistant model" value={savedModel} options={composerModelOptions} placeholder={savedBackendIsDirect?'Choose a model':composerDefaultLabel} loading={!!savedBackend&&agentCatalog?.backend!==savedBackend} disabled={!savedBackend||savingProvider||agentSending||agentWorking} onChange={value=>void saveProvider(value)}/>}
                 {gauge&&<span className={`composer-tokens${gauge.level}`} title={gauge.title}>{gauge.label}</span>}
               </div>{agentWorking||agentSending?<div className="composer-send-actions">{!!draft.trim()&&<button className="send-prompt" title="Send message" aria-label="Send message" disabled={!project||chatBusy||savingProvider} type="submit"><Icon name="arrowUp" size={18}/></button>}<button className="send-prompt" title="Stop assistant" aria-label="Stop assistant" disabled={agentStartCancelling||agentTurn?.state==='cancelling'} type="button" onClick={()=>void stopAgent()}><span className="stop-glyph" aria-hidden="true"/></button></div>:<button className="send-prompt" title="Send message" aria-label="Send message" disabled={!project||!draft.trim()||chatBusy||savingProvider} type="submit"><Icon name="arrowUp" size={18}/></button>}</div></div></form>
             </div>;

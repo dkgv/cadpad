@@ -189,7 +189,7 @@ export function SettingsDialog({
               </select>
             </label>
             {managed&&<div className="settings-field-group">
-              <p>Cadpad selects the model and sends assistant requests through OpenRouter. Each model request uses Cadpad Cloud credits.</p>
+              <p>Cadpad Cloud processes assistant requests using your cloud credits.</p>
               {!cloudSettings?.configured&&<button type="button" disabled={signingInCloud} onClick={onSignInCloud}>{signingInCloud?'Signing in…':'Sign in to Cadpad Cloud'}</button>}
             </div>}
             {!managed&&<>
