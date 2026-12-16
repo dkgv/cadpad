@@ -1,5 +1,6 @@
 use crate::{
     cli::{self, Backend, Bridge, StreamEvent},
+    cloud::CloudService,
     credentials::{Credentials, Secret},
     provider::{
         Anthropic, Block, Message, OpenRouter, OutputClock, Provider, ProviderRequest, Role,
@@ -192,6 +193,8 @@ async fn prose_print_cross_check(
         messages: vec![Message::text(Role::User, user)],
         tools: vec![],
         max_tokens: 700,
+        conversation_id: None,
+        turn_id: None,
     };
     let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
     let emit: crate::provider::EmitText = Arc::new(|_| {});
@@ -697,6 +700,77 @@ impl AgentService {
             json!({"messages": chat.messages, "turn": turn, "active_chat_id": book.active_id, "usage": chat.usage, "origin": chat.origin, "chats": chats}),
         )
     }
+    /// Store the user's rating for a Cadpad Cloud assistant response turn.
+    pub async fn rate_message(
+        &self,
+        workspace: &str,
+        chat_id: &str,
+        index: usize,
+        rating: i8,
+        cloud: &CloudService,
+    ) -> Result<Value> {
+        valid_workspace(workspace)?;
+        if !matches!(rating, -1 | 0 | 1) {
+            return Err(Error::domain(
+                "INVALID_PARAMETER",
+                "Rating must be 1, -1, or 0",
+            ));
+        }
+        if self.inner.settings.lock().await.backend != Backend::CadpadCloud {
+            return Err(Error::domain(
+                "INVALID_REQUEST",
+                "Ratings are available for Cadpad Cloud responses",
+            ));
+        }
+        let turn_id = {
+            let state = self.inner.state.lock().unwrap();
+            let chat = state
+                .conversations
+                .get(workspace)
+                .and_then(|book| book.chats.iter().find(|chat| chat.id == chat_id))
+                .ok_or_else(|| Error::domain("INVALID_REQUEST", "Unknown chat"))?;
+            let message = chat
+                .messages
+                .get(index)
+                .ok_or_else(|| Error::domain("INVALID_REQUEST", "Unknown message"))?;
+            if message.role != "assistant" {
+                return Err(Error::domain(
+                    "INVALID_REQUEST",
+                    "Only assistant responses can be rated",
+                ));
+            }
+            message.turn_id.clone().ok_or_else(|| {
+                Error::domain("INVALID_REQUEST", "This response has no archived turn")
+            })?
+        };
+        cloud.rate_chat_response(chat_id, &turn_id, rating).await?;
+        {
+            let mut state = self.inner.state.lock().unwrap();
+            let chat = state
+                .conversations
+                .get_mut(workspace)
+                .and_then(|book| book.chats.iter_mut().find(|chat| chat.id == chat_id))
+                .ok_or_else(|| Error::domain("INVALID_REQUEST", "Unknown chat"))?;
+            let message = chat
+                .messages
+                .get_mut(index)
+                .ok_or_else(|| Error::domain("INVALID_REQUEST", "Unknown message"))?;
+            if message.turn_id.as_deref() != Some(turn_id.as_str()) {
+                return Err(Error::domain(
+                    "STALE_CHAT",
+                    "The conversation changed. Reopen the chat and try again.",
+                ));
+            }
+            message.rating = (rating != 0).then_some(rating);
+            chat.updated_at = now();
+        }
+        self.persist_conversation(workspace).await?;
+        Ok(json!({
+            "conversation_id": chat_id,
+            "turn_id": turn_id,
+            "rating": (rating != 0).then_some(rating),
+        }))
+    }
     /// Switch history only while idle. Publish the selection after the file is saved.
     /// Undo the model changes made by the turns from user message `index` on in
     /// one chat, keeping changes from other chats and the user. The chat
@@ -1161,6 +1235,8 @@ impl AgentService {
             let previous_chat = chat.clone();
             let history = chat.messages.clone();
             chat.messages.push(ChatMessage {
+                turn_id: None,
+                rating: None,
                 checkpoint_revision: checkpoint,
                 actor: Some(turn.actor.clone()),
                 model_workspace: (model_workspace != workspace).then(|| model_workspace.clone()),
@@ -1654,6 +1730,8 @@ impl AgentService {
                     runner::RunInput {
                         workspace: model_workspace.clone(),
                         actor: turn.actor.clone(),
+                        conversation_id: turn.chat_id.clone(),
+                        turn_id: turn.id.clone(),
                         prompt,
                         history,
                         attachment,
@@ -1766,6 +1844,8 @@ impl AgentService {
                 finished.text.clone()
             };
             messages.push(ChatMessage {
+                turn_id: Some(finished.id.clone()),
+                rating: None,
                 checkpoint_revision: None,
                 actor: None,
                 model_workspace: None,

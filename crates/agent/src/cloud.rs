@@ -303,6 +303,39 @@ impl CloudService {
         })
     }
 
+    /// Record the signed-in user's rating for one assistant response turn.
+    pub async fn rate_chat_response(
+        &self,
+        conversation_id: &str,
+        turn_id: &str,
+        rating: i8,
+    ) -> Result<Value> {
+        let api_key = self.api_key().await?;
+        let response = self
+            .http
+            .post(format!("{}/v1/chat/feedback", self.endpoints.base_url))
+            .header("Authorization", format!("Bearer {}", api_key.expose()))
+            .json(&json!({
+                "conversation_id": conversation_id,
+                "turn_id": turn_id,
+                "rating": rating,
+            }))
+            .send()
+            .await
+            .map_err(network)?;
+        let status = response.status();
+        let body = response.bytes().await.map_err(network)?;
+        if !status.is_success() {
+            return Err(api_error(status.as_u16(), &body));
+        }
+        serde_json::from_slice(&body).map_err(|error| {
+            Error::domain(
+                "NETWORK_ERROR",
+                format!("Invalid feedback response: {error}"),
+            )
+        })
+    }
+
     /// Upload an image, poll until the job finishes, return the generated assets.
     pub async fn generate_from_image(
         &self,
@@ -498,4 +531,86 @@ fn api_error(status: u16, body: &[u8]) -> Error {
     let preview = String::from_utf8_lossy(body);
     let preview = preview.chars().take(240).collect::<String>();
     Error::domain("API_ERROR", format!("HTTP {status}: {preview}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    struct TestCredentials(String);
+    impl Credentials for TestCredentials {
+        fn get(&self) -> Result<Option<Secret>> {
+            Ok(Some(Secret::new(self.0.clone())?))
+        }
+        fn set(&self, _: Secret) -> Result<()> {
+            Ok(())
+        }
+        fn delete(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn rate_chat_response_posts_feedback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut request = String::new();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse::<usize>().unwrap();
+                }
+                request.push_str(&line);
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).await.unwrap();
+            let response = br#"{"conversation_id":"conv-1","turn_id":"turn-1","rating":-1}"#;
+            reader
+                .get_mut()
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        response.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            reader.get_mut().write_all(response).await.unwrap();
+            (request, String::from_utf8(body).unwrap())
+        });
+        let cloud = CloudService {
+            endpoints: Endpoints {
+                base_url: format!("http://{address}"),
+                auth_frontend_url: String::new(),
+            },
+            credentials: Arc::new(TestCredentials("cpd_test".into())),
+            http: reqwest::Client::new(),
+        };
+        let result = cloud
+            .rate_chat_response("conv-1", "turn-1", -1)
+            .await
+            .unwrap();
+        assert_eq!(result["rating"], -1);
+        let (request, body) = server.await.unwrap();
+        assert!(request.starts_with("POST /v1/chat/feedback "));
+        assert!(
+            request
+                .to_lowercase()
+                .contains("authorization: bearer cpd_test")
+        );
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["conversation_id"], "conv-1");
+        assert_eq!(body["turn_id"], "turn-1");
+        assert_eq!(body["rating"], -1);
+    }
 }

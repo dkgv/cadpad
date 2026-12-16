@@ -105,6 +105,10 @@ impl NativeEditChain {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rating: Option<i8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<String>,
@@ -252,6 +256,8 @@ impl ToolExecutor for CoreTools {
 pub struct RunInput {
     pub workspace: String,
     pub actor: String,
+    pub conversation_id: String,
+    pub turn_id: String,
     pub prompt: String,
     pub history: Vec<ChatMessage>,
     /// Resolved viewport references for this prompt; empty when none were attached.
@@ -307,6 +313,8 @@ pub async fn run(
     let RunInput {
         workspace,
         actor,
+        conversation_id,
+        turn_id,
         prompt,
         history,
         attachment,
@@ -407,6 +415,8 @@ pub async fn run(
             messages: messages.clone(),
             tools: catalog.definitions(),
             max_tokens: 8192,
+            conversation_id: Some(conversation_id.clone()),
+            turn_id: Some(turn_id.clone()),
         };
         let request_bytes =
             serde_json::to_vec(&messages)?.len() + serde_json::to_vec(&request.tools)?.len();

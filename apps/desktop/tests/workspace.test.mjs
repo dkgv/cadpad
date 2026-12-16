@@ -4734,3 +4734,36 @@ test('Share project exports a cadpack and shows plain-language reopen help',asyn
     harness.invoke=original;
   }
 });
+
+test('Cadpad Cloud assistant responses can be rated helpful or not helpful',async()=>{
+  const original=harness.invoke.bind(harness);
+  const ratings=[];
+  const conversation={active_chat_id:'rate-chat',chats:[{id:'rate-chat',title:'Rating',message_count:2}],messages:[{role:'user',text:'Make the bracket'},{role:'assistant',text:'Done.',turn_id:'turn-9'}],turn:null};
+  harness.invoke=async(command,args)=>{
+    if(command==='agent_settings')return {provider:'cadpad_cloud',backend:'cadpad_cloud',model:'',configured:true,credential_storage:'system_keychain'};
+    if(command==='agent_conversation')return structuredClone(conversation);
+    if(command==='agent_rate_message'){ratings.push(args);conversation.messages[1].rating=args.rating===0?undefined:args.rating;return {rating:args.rating===0?null:args.rating};}
+    return original(command,args);
+  };
+  try{
+    await act(async()=>root.unmount());
+    root=createRoot(document.getElementById('root'));
+    await act(async()=>{root.render(React.createElement(App));});await flush(30);
+    await act(async()=>harness.agent.onmessage({kind:'refresh'}));await flush();
+    const assistant=document.querySelector('.chat-message.assistant');
+    assert.ok(assistant,'assistant message rendered');
+    assert.ok(assistant.querySelector('[aria-label="Helpful"]'),'Cadpad Cloud responses expose a helpful rating');
+    assert.ok(assistant.querySelector('[aria-label="Not helpful"]'),'Cadpad Cloud responses expose a not-helpful rating');
+    await click(assistant.querySelector('[aria-label="Helpful"]'));await flush();
+    assert.deepEqual(ratings.at(-1),{workspace:'workspace-1',chatId:'rate-chat',index:1,rating:1});
+    assert.equal(document.querySelector('.chat-message.assistant [aria-label="Helpful"]').getAttribute('aria-pressed'),'true');
+    await click(document.querySelector('.chat-message.assistant [aria-label="Not helpful"]'));await flush();
+    assert.deepEqual(ratings.at(-1),{workspace:'workspace-1',chatId:'rate-chat',index:1,rating:-1});
+    assert.equal(document.querySelector('.chat-message.assistant [aria-label="Not helpful"]').getAttribute('aria-pressed'),'true');
+    await click(document.querySelector('.chat-message.assistant [aria-label="Not helpful"]'));await flush();
+    assert.deepEqual(ratings.at(-1),{workspace:'workspace-1',chatId:'rate-chat',index:1,rating:0});
+    assert.equal(document.querySelector('.chat-message.assistant [aria-label="Not helpful"]').getAttribute('aria-pressed'),'false');
+  }finally{
+    harness.invoke=original;
+  }
+});

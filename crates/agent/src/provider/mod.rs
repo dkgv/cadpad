@@ -100,6 +100,10 @@ pub struct ProviderRequest {
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
     pub max_tokens: u32,
+    /// Client conversation ID, sent to Cadpad Cloud to group archived exchanges.
+    pub conversation_id: Option<String>,
+    /// Assistant turn ID, sent to Cadpad Cloud to attach response feedback.
+    pub turn_id: Option<String>,
 }
 #[derive(Clone, Debug)]
 pub enum StopReason {

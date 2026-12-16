@@ -5,10 +5,10 @@ mod builtin;
 mod frontend_assets;
 mod menus;
 use builtin::{
-    agent_chat, agent_conversation, agent_models, agent_revert_chat, agent_settings, agent_start,
-    agent_stop, agent_turn, cloud_account, cloud_generate, cloud_generate_into_workspace,
-    cloud_settings, cloud_sign_in, cloud_stage_variant, configure_agent, connect_agent,
-    forget_agent_key, forget_cloud_key, set_agent_turn_timeout,
+    agent_chat, agent_conversation, agent_models, agent_rate_message, agent_revert_chat,
+    agent_settings, agent_start, agent_stop, agent_turn, cloud_account, cloud_generate,
+    cloud_generate_into_workspace, cloud_settings, cloud_sign_in, cloud_stage_variant,
+    configure_agent, connect_agent, forget_agent_key, forget_cloud_key, set_agent_turn_timeout,
 };
 mod files;
 mod git_status;
@@ -280,7 +280,7 @@ async fn start_services(app: &AppHandle) -> Result<(), Box<dyn std::error::Error
             .join("../../..")
             .canonicalize()?;
         let config = WorkerConfig::native().ok_or(
-            "Native modeling requires the OCCT worker; build it with cargo (`cadpad-native-kernel`)",
+            "Native modeling requires the native worker; build it with `cargo build -p cadpad-candidate-worker --bin cadpad-native-worker`",
         )?;
         (config, repo.join("target/debug/cadpad-mcp"))
     } else {
@@ -431,6 +431,7 @@ fn main() {
             agent_turn,
             agent_conversation,
             agent_chat,
+            agent_rate_message,
             agent_revert_chat,
             connect_agent,
             cloud_settings,

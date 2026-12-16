@@ -1,7 +1,7 @@
 import type {Inspection} from '@cadpad/viewer';
 import {fromMm,unitSymbol,useLengthUnit} from './units';
 
-export type IconName='chat'|'search'|'trash'|'cube'|'model'|'viewIso'|'viewFront'|'viewTop'|'viewRight'|'sparkles'|'measure'|'dimensions'|'ruler'|'grid'|'seeThrough'|'motion'|'settings'|'undo'|'export'|'save'|'eye'|'eyeOff'|'fit'|'chevron'|'close'|'arrowUp'|'plus'|'sliders'|'recordings'|'tests'|'folder'|'file'|'import'|'physics'|'history'|'edit'|'splitRight'|'splitDown'|'chain'|'image'|'scope'|'isolate';
+export type IconName='chat'|'search'|'trash'|'cube'|'model'|'viewIso'|'viewFront'|'viewTop'|'viewRight'|'sparkles'|'measure'|'dimensions'|'ruler'|'grid'|'seeThrough'|'motion'|'settings'|'undo'|'export'|'save'|'eye'|'eyeOff'|'fit'|'chevron'|'close'|'arrowUp'|'plus'|'sliders'|'recordings'|'tests'|'folder'|'file'|'import'|'physics'|'history'|'edit'|'splitRight'|'splitDown'|'chain'|'image'|'scope'|'isolate'|'thumbsUp'|'thumbsDown';
 const cameraCube=['M12 2.5 22 8v9L12 22.5 2 17V8Z','M2 8l10 5.5L22 8','M12 13.5v9'];
 const cameraFaces:Partial<Record<IconName,string>>={
   viewIso:'M12 2.5 22 8v9L12 22.5 2 17V8Z',
@@ -49,7 +49,9 @@ const paths:Record<IconName,string[]>={
   tests:['M9 5H6a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-3','M9 2h6v5H9Z','m8 14 3 3 5-6'],
   image:['M3 5h18v14H3Z','M10 9.5a1.5 1.5 0 1 0-3 0 1.5 1.5 0 0 0 3 0','m21 15-5-5-11 9'],
   chain:['M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71','M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71'],
-  sliders:['M4 6h5m4 0h7','M4 12h9m4 0h3','M4 18h2m4 0h10','M9 3v6','M13 9v6','M6 15v6']
+  sliders:['M4 6h5m4 0h7','M4 12h9m4 0h3','M4 18h2m4 0h10','M9 3v6','M13 9v6','M6 15v6'],
+  thumbsUp:['M7 10v11H4V10Z','M7 10l4-7a2 2 0 0 1 3 2l-1 5h5a2 2 0 0 1 2 2.4l-1.5 7A2 2 0 0 1 16.5 21H7'],
+  thumbsDown:['M17 14V3h3v11Z','M17 14l-4 7a2 2 0 0 1-3-2l1-5H6a2 2 0 0 1-2-2.4l1.5-7A2 2 0 0 1 7.5 3H17']
 };
 export function Icon({name,size=18}:{name:IconName;size?:number}){
   return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{cameraFaces[name]&&<path d={cameraFaces[name]} fill="currentColor" fillOpacity={name==='viewIso'?0.1:0.24} stroke="none"/>}{paths[name].map((d,i)=><path key={i} d={d}/>)}</svg>;

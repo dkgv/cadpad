@@ -105,6 +105,8 @@ fn request() -> ProviderRequest {
         messages: vec![Message::text(Role::User, "Create a plate".into())],
         tools: cadpad_core::tools::definitions(),
         max_tokens: 8192,
+        conversation_id: None,
+        turn_id: None,
     }
 }
 #[tokio::test]

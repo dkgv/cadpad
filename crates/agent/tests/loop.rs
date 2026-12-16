@@ -523,6 +523,8 @@ async fn policy_server(policy: Arc<dyn Provider>) -> (String, tokio::task::JoinH
                         messages,
                         tools: cadpad_core::tools::definitions(),
                         max_tokens: body["max_tokens"].as_u64().unwrap() as u32,
+                        conversation_id: None,
+                        turn_id: None,
                     },
                     cancel,
                     Arc::new(|_| {}),

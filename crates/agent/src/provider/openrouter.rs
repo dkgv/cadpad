@@ -535,8 +535,31 @@ impl Provider for OpenRouter {
                     )
                 })?;
         key.set_sensitive(true);
+        let mut builder = self
+            .client
+            .post(self.endpoint.clone())
+            .header(reqwest::header::AUTHORIZATION, key);
+        if self.managed {
+            for (name, raw) in [
+                (
+                    "X-Cadpad-Conversation-ID",
+                    request.conversation_id.as_deref(),
+                ),
+                ("X-Cadpad-Turn-ID", request.turn_id.as_deref()),
+            ] {
+                if let Some(value) = raw.map(str::trim).filter(|id| !id.is_empty()) {
+                    let header = reqwest::header::HeaderValue::from_str(value).map_err(|_| {
+                        Error::domain(
+                            "INVALID_PARAMETER",
+                            "Conversation or turn ID contains invalid header characters",
+                        )
+                    })?;
+                    builder = builder.header(name, header);
+                }
+            }
+        }
         let response = tokio::select! {
-            response=self.client.post(self.endpoint.clone()).header(reqwest::header::AUTHORIZATION,key).json(&self.body(&request)).send()=>response.map_err(|_|Error::domain("LLM_UNAVAILABLE","Provider connection failed or timed out"))?,
+            response=builder.json(&self.body(&request)).send()=>response.map_err(|_|Error::domain("LLM_UNAVAILABLE","Provider connection failed or timed out"))?,
             _=cancel.changed()=>return Err(Error::domain("CANCELLED","Agent stopped")),
         };
         if !response.status().is_success() {
@@ -606,6 +629,74 @@ impl Provider for OpenRouter {
             "LLM_PROTOCOL_ERROR",
             "Provider stream ended without a finish reason; no partial tool calls were executed",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn managed_cloud_requests_carry_conversation_id() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut headers = String::new();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse::<usize>().unwrap();
+                }
+                headers.push_str(&line);
+            }
+            let mut payload = vec![0; length];
+            reader.read_exact(&mut payload).await.unwrap();
+            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n";
+            reader
+                .get_mut()
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            headers
+        });
+        let provider = OpenRouter::connect(
+            &format!("http://{address}/v1/chat/completions"),
+            "cadpad-cloud".into(),
+            Secret::new("test-secret".into()).unwrap(),
+            true,
+        )
+        .unwrap();
+        let request = ProviderRequest {
+            system: "system".into(),
+            messages: vec![Message::text(Role::User, "hi".into())],
+            tools: vec![],
+            max_tokens: 10,
+            conversation_id: Some("conv-test".into()),
+            turn_id: Some("turn-test".into()),
+        };
+        let (_send, cancel) = tokio::sync::watch::channel(false);
+        provider
+            .respond(request, cancel, Arc::new(|_| {}), OutputClock::new())
+            .await
+            .unwrap();
+        let headers = server.await.unwrap().to_lowercase();
+        assert!(headers.contains("x-cadpad-conversation-id: conv-test"));
+        assert!(headers.contains("x-cadpad-turn-id: turn-test"));
     }
 }
 

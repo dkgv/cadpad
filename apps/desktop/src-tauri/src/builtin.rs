@@ -130,6 +130,20 @@ pub async fn agent_revert_chat(
         .map_err(error)
 }
 #[tauri::command]
+pub async fn agent_rate_message(
+    agent: State<'_, AgentService>,
+    cloud: State<'_, CloudService>,
+    workspace: String,
+    chat_id: String,
+    index: usize,
+    rating: i8,
+) -> Result<Value, Value> {
+    agent
+        .rate_message(&workspace, &chat_id, index, rating, cloud.inner())
+        .await
+        .map_err(error)
+}
+#[tauri::command]
 pub async fn connect_agent(
     agent: State<'_, AgentService>,
     subscriptions: State<'_, crate::subscriptions::Subscriptions>,
