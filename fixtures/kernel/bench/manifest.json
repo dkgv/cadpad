@@ -1,0 +1,758 @@
+{
+  "schema": "cadpad.kernel-bench-manifest/1",
+  "manifest_version": 1,
+  "frozen_at": "2026-12-15T00:00:00Z",
+  "status": "planning",
+  "scope": "Wave 0 lane 0h planning artifacts for P1, P9 and P11. Defines benchmark workloads and dataset manifests; it is not a measurement record.",
+  "reports": {
+    "P1": "docs/kernel-experiments/P1.md",
+    "P9": "docs/kernel-experiments/P9.md",
+    "P11": "docs/kernel-experiments/P11.md"
+  },
+  "units": {
+    "length": "mm",
+    "angle": "deg",
+    "time": "ms",
+    "mass": "g",
+    "volume": "mm^3",
+    "quaternion_order": "xyzw"
+  },
+  "planning_snapshot": {
+    "date_utc": "2026-12-15",
+    "git_head": "645ebc5",
+    "working_tree": "shared checkout with uncommitted changes; no source edits made by lane 0h",
+    "host": {
+      "os": "macOS 27.0.0 (Darwin 27.0.0)",
+      "arch": "arm64",
+      "cpu": "Apple M5",
+      "logical_cores": 10,
+      "rustc": "1.99.1 (58cf8f9c3 2026-10-13)"
+    },
+    "note": "Host details are recorded for reproducing commands; the baseline numbers below come from existing checked-in reports on 2026-12-14, not from a new run in this planning artifact."
+  },
+  "provenance": {
+    "existing_occt_baseline": {
+      "files": [
+        "docs/native-benchmarks.json",
+        "docs/native-procedural-bench.md",
+        "crates/core/examples/native_benchmark.rs"
+      ],
+      "kind": "existing_checked_in_data",
+      "report_revision": "94b7c4d+dirty",
+      "report_date_utc": "2026-12-14",
+      "platform": "macOS 27.0.1 arm64 (Apple M5), rustc 1.99.1",
+      "build_profile": "release",
+      "kernel": "OCCT 7.8.1 (native worker)",
+      "worker_only": true,
+      "app_checksum": null,
+      "samples_per_row": 5,
+      "thread_count": "not recorded by the harness; worker.cpp boolean_shape runs no parallel mode",
+      "note": "docs/native-benchmarks.json is a six-row coarse baseline with no timestamp; docs/native-procedural-bench.md section 8 records two later A03 runs (Run A and Run B) with stage rows. Values are copied exactly, not re-measured."
+    },
+    "published_p11_paper": {
+      "kind": "published_external_values_not_measured_in_this_repository",
+      "source": "Yang et al., Boolean Operation for CAD Models Using a Hybrid Representation, ACM Trans. Graph. 44(4), Article 114 (2025), Fig. 19, as quoted in docs/kernel-own-todo.md P11",
+      "note": "Means are the authors' published results on their workload and hardware. They are not Cadpad measurements and do not establish parity."
+    }
+  },
+  "occt_baseline": {
+    "kernel": "OCCT 7.8.1",
+    "source": "docs/native-benchmarks.json and docs/native-procedural-bench.md section 8",
+    "coarse_rows_docs_native_benchmarks_json": {
+      "arch": "aarch64",
+      "os": "macos",
+      "samples_per_row": 5,
+      "cold_open_build": {"p50_ms": 142.52, "p95_ms": 207.2, "max_ms": 207.2, "samples": 5},
+      "repeat_open_build": {"p50_ms": 143.03, "p95_ms": 143.3, "max_ms": 143.3, "samples": 5},
+      "parameter_edit_rebuild": {"p50_ms": 121.24, "p95_ms": 128.1, "max_ms": 128.1, "samples": 5},
+      "undo_rebuild": {"p50_ms": 113.68, "p95_ms": 115.15, "max_ms": 115.15, "samples": 5},
+      "native_thumbnail": {"p50_ms": 104.54, "p95_ms": 105.1, "max_ms": 105.1, "samples": 5},
+      "step_and_stl_export": {"p50_ms": 4.5, "p95_ms": 4.73, "max_ms": 4.73, "samples": 5},
+      "triangle_count": 520,
+      "volume_relative_error": 1.2287438213737865e-16,
+      "budgets_met": {
+        "cold_p95_under_8000ms": true,
+        "edit_p95_under_2000ms": true,
+        "export_p95_under_5000ms": true,
+        "repeat_p95_under_2000ms": true,
+        "thumbnail_p95_under_2000ms": true,
+        "undo_p95_under_2000ms": true,
+        "volume_error_under_1e_6": true
+      }
+    },
+    "coarse_rows_a03_runs": {
+      "source": "docs/native-procedural-bench.md section 8",
+      "Run A": {
+        "recorded_at_utc": "2026-12-14T15:55:57Z",
+        "cold_open_build": {"p50_ms": 141.33, "p95_ms": 5381.5},
+        "repeat_open_build": {"p50_ms": 142.14, "p95_ms": 193.18},
+        "parameter_edit_rebuild": {"p50_ms": 122.21, "p95_ms": 124.41},
+        "undo_rebuild": {"p50_ms": 112.99, "p95_ms": 114.44},
+        "native_thumbnail": {"p50_ms": 95.82, "p95_ms": 99.73},
+        "step_and_stl_export": {"p50_ms": 4.91, "p95_ms": 6.72}
+      },
+      "Run B": {
+        "recorded_at_utc": "2026-12-14T15:59:09Z",
+        "cold_open_build": {"p50_ms": 142.4, "p95_ms": 256.37},
+        "repeat_open_build": {"p50_ms": 141.46, "p95_ms": 146.77},
+        "parameter_edit_rebuild": {"p50_ms": 121.3, "p95_ms": 121.59},
+        "undo_rebuild": {"p50_ms": 113.18, "p95_ms": 113.45},
+        "native_thumbnail": {"p50_ms": 92.65, "p95_ms": 93.4},
+        "step_and_stl_export": {"p50_ms": 4.41, "p95_ms": 13.53}
+      }
+    },
+    "stage_rows_a03_p50_ms": {
+      "source": "docs/native-procedural-bench.md section 8; Run A / Run B; samples = 5",
+      "parse": {"Run A": 0.03, "Run B": 0.03},
+      "compile": {"Run A": 0.04, "Run B": 0.04},
+      "generator_cold": {"Run A": 0.1, "Run B": 0.1, "cold_evaluations": 1},
+      "generator_warm": {"Run A": 0.0, "Run B": 0.0, "warm_evaluations": 0},
+      "generator_document_compile_cold": {"Run A": 0.04, "Run B": 0.05},
+      "generator_document_compile_warm": {"Run A": 0.02, "Run B": 0.02},
+      "kernel_cold": {"Run A": 84.61, "Run B": 80.1, "solid_hits": 0, "solid_misses": 1},
+      "kernel_warm": {"Run A": 1.55, "Run B": 1.48, "solid_hits": 1, "solid_misses": 0},
+      "kernel_restart": {"Run A": 81.84, "Run B": 76.87, "solid_hits": 1, "solid_misses": 0},
+      "tessellation": {"Run A": 2.29, "Run B": 2.17, "deflection_mm": 0.1},
+      "display": {"Run A": 0.94, "Run B": 0.91, "note": "Core::artifact over 9 display buffers; viewer upload not measured"},
+      "export_step": {"Run A": 2.46, "Run B": 2.36},
+      "export_stl": {"Run A": 2.13, "Run B": 2.05},
+      "worker_spawn": {"Run A": 7.15, "Run B": 7.18}
+    },
+    "cache_memory_identity_a03": {
+      "source": "docs/native-procedural-bench.md section 8; Run A / Run B",
+      "solid_cache_cold": "hits 0 / misses 1",
+      "solid_cache_warm": "hits 1 / misses 0",
+      "solid_cache_after_restart": "hits 1 / misses 0",
+      "generator": "1 evaluation, 1 cache hit",
+      "display_buffer_handles_identical": true,
+      "display_cache_hits": 9,
+      "display_cache_misses": 0,
+      "worker_peak_rss_mib": {"Run A": 29.03, "Run B": 28.98},
+      "editor_peak_rss_mib": {"Run A": 17.31, "Run B": 17.23},
+      "recomputed_part_keys_edited": 1,
+      "regenerated_entity_ids": 11,
+      "entity_ids_per_part": 11,
+      "worker_restarts": 5
+    },
+    "published_p11_fig19_means_ms": {
+      "provenance": "published external means, not measured in this repository",
+      "OCCT": 1060,
+      "ACIS": 140,
+      "Rhino": 140,
+      "Hybrid": 60,
+      "note": "The authors report a 17x speedup over OCCT on their workload; these numbers exclude the rest of a user edit and do not set a latency target."
+    }
+  },
+  "sample_policy": {
+    "existing_rows": "5 samples per row from the checked-in A03 harness; when samples = 5, p95 equals the sample maximum.",
+    "v4_matrix": "Run release binaries on the same hardware with identical inputs, tolerances and display quality. Alternate baseline and candidate order. Keep genuine first launches separate. For warm interactions discard warm-up and collect at least 100 samples per case for p50/p95. Record raw samples, peak resident memory, thread count and correctness failures. Report preview and exact commit separately.",
+    "raw_samples_status": "The current native_benchmark example emits aggregate p50/p95/max, not per-iteration samples. Raw per-sample CSV is scaffolding until the harness emits one row per sample.",
+    "numerical_goals": "Set after P9 and P11; no per-card budget before V8."
+  },
+  "p1": {
+    "report": "docs/kernel-experiments/P1.md",
+    "question": "Trace one edit from input to first correct displayed frame and decide which stage is optimized first.",
+    "cases": [
+      {
+        "id": "no_op",
+        "description": "Recompile an unchanged document and publish; measures compile/pub warm path without a value change.",
+        "fixture": "inline_plate (crates/core/examples/native_benchmark.rs)",
+        "edit": null
+      },
+      {
+        "id": "pose_edit",
+        "description": "Pose-only edit of the spacing parameter; geometry should be reusable and no solid reevaluated.",
+        "fixture": "fixtures/procedural/two_instances.cadpad",
+        "edit": {"kind": "set_parameter", "name": "spacing", "from": 30, "to": 45, "unit": "mm"},
+        "expected_cache_state": "zero solid evaluations if pose-only caching holds (see P2)"
+      },
+      {
+        "id": "hole_diameter_edit",
+        "description": "Parameter edit through the full edit/build/display path.",
+        "fixture": "inline_plate (100x60x5 mm with diameter 10 mm hole at 20,20); same shape as fixtures/procedural/legacy_v0_plate.cadpad",
+        "edit": {"kind": "set_parameter", "name": "hole", "from": 10, "to": 8, "unit": "mm"}
+      },
+      {
+        "id": "worker_restart",
+        "description": "Build the same edited plan in a new worker process against the same on-disk shape cache; separates startup/cache restore from steady state.",
+        "fixture": "inline_plate",
+        "edit": null,
+        "cache_state": "same solid_cache directory, fresh worker"
+      }
+    ],
+    "required_trace_fields": [
+      "trace_id",
+      "job_id",
+      "correlation_id",
+      "revision",
+      "case",
+      "stage",
+      "start_ns",
+      "end_ns",
+      "duration_ms",
+      "worker_generation",
+      "hit_type",
+      "bytes_transferred"
+    ],
+    "required_stages": [
+      "input",
+      "compile",
+      "queue_wait",
+      "worker_acquire",
+      "ipc_write",
+      "deserialize",
+      "evaluate",
+      "validate",
+      "tessellate",
+      "cache_write",
+      "publication",
+      "gpu_upload",
+      "first_correct_frame"
+    ],
+    "existing_observability": [
+      {"what": "Job id and correlation_id (UUID) plus created_at epoch ms and diagnostics logs", "where": "crates/core/src/lib.rs Job and job_for_snapshot"},
+      {"what": "Per-worker JSON-RPC sequence id, worker_generation, revision, method, params, workspace", "where": "crates/core/src/worker.rs Worker::request"},
+      {"what": "Feature start/done progress events on stderr, surfaced as [timing] part -> feature (kind): ms in build logs", "where": "crates/native-kernel/native/worker.cpp FeatureProgress; crates/core/src/worker.rs Progress::take_timings"},
+      {"what": "Solid cache hits/misses in build reply cache block; mesh hits/misses/transforms in remesh dispatch logs", "where": "crates/native-kernel/native/worker.cpp build/remesh"},
+      {"what": "Rule-based 64 MiB JSON metadata cap on request and reply, without recording actual sizes", "where": "crates/core/src/worker.rs MAX_METADATA_BYTES and read_response"},
+      {"what": "Desktop model open-to-stage timings (renderer, preview, backend, buffers, draw, frame, pick) logged as [cadpad:model-open]", "where": "apps/desktop/src/model-open-timing.ts, apps/desktop/src/app.tsx, packages/viewer/src/index.ts CadViewport.load"},
+      {"what": "Viewer buffer upload call/byte counting with a mock WebGL device (not GPU pixels or frame times)", "where": "scripts/render-buffer-counter.mjs, scripts/check_render_buffers.mjs"}
+    ],
+    "trace_gaps": [
+      {"gap": "No trace_id in worker or core logs; Job.correlation_id is never passed to Worker::request or feature progress lines.", "where": "crates/core/src/lib.rs; crates/core/src/worker.rs"},
+      {"gap": "Request id is a per-worker monotonic sequence, not an end-to-end trace identity.", "where": "crates/core/src/worker.rs Worker::request"},
+      {"gap": "No queue_wait or worker_acquire/capacity-admission timing in run_build.", "where": "crates/core/src/lib.rs run_build; native_construction"},
+      {"gap": "No IPC serialization/deserialization timing or byte counts for request/response; 64 MiB limit is enforced but sizes are not logged.", "where": "crates/core/src/worker.rs read_response, Worker::request"},
+      {"gap": "No timed or structured spans for compile, validate_exact/validate_display/recovery/publication validation, cache writes/copies, publication commit, or artifact reads.", "where": "crates/core/src/lib.rs; crates/core/src/display_reuse.rs; crates/core/src/geometry_cache.rs; crates/core/src/native/publication.rs"},
+      {"gap": "remesh logs mesh hit/miss/transform counts but no duration; Core::artifact handoff is timed only in native_benchmark.rs.", "where": "crates/native-kernel/native/worker.cpp remesh; crates/core/examples/native_benchmark.rs measure_core"},
+      {"gap": "No GPU upload duration or edit-to-first-correct-frame span; desktop open timing is open-only, has no trace id/worker_generation/hit type/bytes, and backend is one undivided span.", "where": "apps/desktop/src/model-open-timing.ts; apps/desktop/src/workbench.tsx; packages/viewer/src/index.ts"},
+      {"gap": "scripts/check_render_buffers.mjs is a mock-device allocation check and depends on a removed Python scene generator and .venv in this checkout; it is not a real viewport/frame benchmark.", "where": "scripts/check_render_buffers.mjs"},
+      {"gap": "Current native_benchmark harness samples 5 iterations and emits p50/p95/max only, not raw per-sample rows; it does not discard a warm-up.", "where": "crates/core/examples/native_benchmark.rs main"}
+    ]
+  },
+  "p9": {
+    "report": "docs/kernel-experiments/P9.md",
+    "required_groups": ["rebuild", "boolean", "conversion", "viewport", "end_to_end_edit"],
+    "workloads": [
+      {
+        "id": "rebuild.inline_plate",
+        "group": "rebuild",
+        "label": "Rebuild: inline plate, cold/warm/restart kernel stages",
+        "description": "Separate parse, compile, kernel cold, kernel warm and kernel restart for the inline 100x60x5 mm plate with a diameter 10 mm hole at (20,20).",
+        "inputs": {
+          "fixture": "inline_plate (crates/core/examples/native_benchmark.rs plate_document)",
+          "document_bytes_note": "reported as 2.4 kB in docs/native-procedural-bench.md section 8",
+          "shape": "100x60x5 mm box with a diameter 10 mm through hole at (20,20)"
+        },
+        "operations": ["parse", "compile", "build_cold", "build_warm_same_worker", "build_restart_new_worker_same_solid_cache"],
+        "status": "occt_baseline_recorded",
+        "timing_boundary": "Rust parse/compile on file bytes; worker request build/remesh/export; worker spawn from Worker::spawn to ready; cold includes process spawn separately in worker_spawn row.",
+        "samples_existing": 5,
+        "samples_planned": 100,
+        "command": "cargo run --release -p cadpad-core --example native_benchmark",
+        "raw_samples_csv": "docs/kernel-experiments/data/P9/existing_occt_baseline.csv",
+        "raw_samples_template_csv": "docs/kernel-experiments/data/P9/raw_samples_template.csv",
+        "occt_baseline": {
+          "source": "docs/native-benchmarks.json; docs/native-procedural-bench.md section 8 Run A/Run B",
+          "rows": {
+            "cold_open_build": {"p50_ms": 142.52, "p95_ms": 207.2, "max_ms": 207.2, "samples": 5},
+            "repeat_open_build": {"p50_ms": 143.03, "p95_ms": 143.3, "max_ms": 143.3, "samples": 5},
+            "kernel_cold_p50_RunA_RunB_ms": [84.61, 80.1],
+            "kernel_warm_p50_RunA_RunB_ms": [1.55, 1.48],
+            "kernel_restart_p50_RunA_RunB_ms": [81.84, 76.87],
+            "parse_p50_ms": 0.03,
+            "compile_p50_ms": 0.04,
+            "worker_spawn_p50_RunA_RunB_ms": [7.15, 7.18]
+          }
+        },
+        "notes": "Coarse cold p95 in the checked-in six-row baseline is 207.20 ms; A03 Run A had a 5381.50 ms first-start outlier while Run B had 256.37 ms. With 5 samples p95 equals the sample maximum."
+      },
+      {
+        "id": "rebuild.frozen_fixture_sweep",
+        "group": "rebuild",
+        "label": "Rebuild: frozen procedural fixtures",
+        "description": "Parse/compile sweep exists for rotor, threaded_shaft, two_instances, legacy_v0_plate, step_import; kernel/build rows are pending.",
+        "inputs": {
+          "manifest": "fixtures/procedural/manifest.json",
+          "fixtures": [
+            "fixtures/procedural/rotor.cadpad",
+            "fixtures/procedural/threaded_shaft.cadpad",
+            "fixtures/procedural/two_instances.cadpad",
+            "fixtures/procedural/legacy_v0_plate.cadpad",
+            "fixtures/procedural/step_import.cadpad"
+          ]
+        },
+        "operations": ["parse", "compile", "build"],
+        "status": "partial_parse_compile_only_kernel_rows_unavailable",
+        "timing_boundary": "Parse/compile timed by native_benchmark fixture_sweep; no worker build is timed for these fixtures.",
+        "samples_existing": 5,
+        "samples_planned": 100,
+        "command": "cargo run --release -p cadpad-core --example native_benchmark",
+        "raw_samples_csv": "docs/kernel-experiments/data/P9/existing_occt_baseline.csv",
+        "raw_samples_template_csv": "docs/kernel-experiments/data/P9/raw_samples_template.csv",
+        "occt_baseline": {
+          "status": "unavailable",
+          "reason": "The harness only reports parse/compile fixture_sweep states; kernel rows for the frozen fixtures are a pending A03 row. Rotor parse_error was observed in section 8 runs before the pattern-count fix.",
+          "rows": null
+        },
+        "notes": "Do not treat the fixture sweep as a kernel baseline."
+      },
+      {
+        "id": "rebuild.history_sweep",
+        "group": "rebuild",
+        "label": "Rebuild: 100-step history, edit first/middle/last, undo/redo",
+        "description": "V4 experiment-matrix workload comparing whole-part cache versus prefix checkpoints on a 100-step history.",
+        "inputs": {"history_steps": 100, "edited_positions": ["first", "middle", "last"], "operations_extra": ["undo", "redo"]},
+        "operations": ["build", "edit_first", "edit_middle", "edit_last", "undo", "redo"],
+        "status": "unavailable",
+        "timing_boundary": "Not implemented in this checkout.",
+        "samples_existing": 0,
+        "samples_planned": 100,
+        "command": null,
+        "raw_samples_csv": null,
+        "raw_samples_template_csv": "docs/kernel-experiments/data/P9/raw_samples_template.csv",
+        "occt_baseline": {"status": "unavailable", "reason": "No 100-step history fixture or harness row exists in this checkout.", "rows": null},
+        "notes": "Belongs to P2/V4; listed so the rebuild group is not represented only by the plate."
+      },
+      {
+        "id": "boolean.plate_holes_sweep",
+        "group": "boolean",
+        "label": "Boolean: plate with 1, 10, 100, 1000 holes",
+        "description": "V4 experiment-matrix boolean sweep comparing sequential, batched and planar construction at increasing plate size and fixed pitch.",
+        "inputs": {"hole_counts": [1, 10, 100, 1000], "plate": "increasing size at fixed pitch", "expected_correctness": "volume, wall role and valid topology"},
+        "operations": ["build_with_holes"],
+        "status": "unavailable",
+        "timing_boundary": "Not implemented; native_benchmark currently builds one plate with one hole and does not expose a boolean sub-timing.",
+        "samples_existing": 0,
+        "samples_planned": 100,
+        "command": null,
+        "raw_samples_csv": null,
+        "raw_samples_template_csv": "docs/kernel-experiments/data/P9/raw_samples_template.csv",
+        "occt_baseline": {"status": "unavailable", "reason": "No checked-in OCCT boolean workload has been run; the existing plate row includes a hole but times the whole build.", "rows": null},
+        "notes": "Keep separate from rebuild: the boolean algorithm and hole count are the variables."
+      },
+      {
+        "id": "boolean.b1_b14_fixtures",
+        "group": "boolean",
+        "label": "Boolean: B1-B14 fixture set",
+        "description": "Task-card boolean fixtures under fixtures/kernel/M5/ with expected volumes and face counts.",
+        "inputs": {"fixture_directory": "fixtures/kernel/M5/", "ids": ["B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8", "B9", "B10", "B11", "B12", "B13", "B14"]},
+        "operations": ["union", "intersection", "cut"],
+        "status": "unavailable",
+        "timing_boundary": "Not present in this checkout.",
+        "samples_existing": 0,
+        "samples_planned": 100,
+        "command": null,
+        "raw_samples_csv": null,
+        "raw_samples_template_csv": "docs/kernel-experiments/data/P9/raw_samples_template.csv",
+        "occt_baseline": {"status": "unavailable", "reason": "fixtures/kernel/M5/ is not present in this checkout and no boolean timing row exists.", "rows": null},
+        "notes": "The manifest records the IDs from the M5 card; no fixture files are claimed to exist."
+      },
+      {
+        "id": "conversion.plate_step_stl_export",
+        "group": "conversion",
+        "label": "Conversion: STEP + STL export of the inline plate",
+        "description": "Time STEP and STL export separately on the built inline plate, and classify export from import in a future workload.",
+        "inputs": {"fixture": "inline_plate", "formats": ["STEP", "STL"]},
+        "operations": ["export_step", "export_stl"],
+        "status": "occt_baseline_recorded",
+        "timing_boundary": "Worker export requests after a built revision; coarse step_and_stl_export times both exports in sequence; stage rows time STEP and STL apart.",
+        "samples_existing": 5,
+        "samples_planned": 100,
+        "command": "cargo run --release -p cadpad-core --example native_benchmark",
+        "raw_samples_csv": "docs/kernel-experiments/data/P9/existing_occt_baseline.csv",
+        "raw_samples_template_csv": "docs/kernel-experiments/data/P9/raw_samples_template.csv",
+        "occt_baseline": {
+          "source": "docs/native-benchmarks.json; docs/native-procedural-bench.md section 8",
+          "rows": {
+            "step_and_stl_export": {"p50_ms": 4.5, "p95_ms": 4.73, "max_ms": 4.73, "samples": 5},
+            "export_step_p50_RunA_RunB_ms": [2.46, 2.36],
+            "export_stl_p50_RunA_RunB_ms": [2.13, 2.05]
+          }
+        },
+        "notes": "Import is timed separately in future workloads; no STEP import timing exists in the checked-in data."
+      },
+      {
+        "id": "conversion.step_import_corpus",
+        "group": "conversion",
+        "label": "Conversion: STEP import corpus",
+        "description": "Replay identical STEP files on Cadpad and OCCT on the same host, timing import separately; includes the fixed 500-file ABC list planned in X1.9.",
+        "inputs": {"required_corpus": "fixed 500 ABC STEP IDs checked in (X1.9); NIST MBE PMI models; exports from other CAD tools; Cadpad exports", "availability": "unavailable"},
+        "operations": ["import_step", "measure_volume_bounds_faces_names_colors"],
+        "status": "unavailable",
+        "timing_boundary": "Not implemented; no corpus is checked in.",
+        "samples_existing": 0,
+        "samples_planned": 100,
+        "command": null,
+        "raw_samples_csv": null,
+        "raw_samples_template_csv": "docs/kernel-experiments/data/P9/raw_samples_template.csv",
+        "occt_baseline": {"status": "unavailable", "reason": "No checked-in STEP corpus import timing exists.", "rows": null},
+        "notes": "fixtures/procedural/step_import.cadpad is a parse/compile fixture whose asset is generated, not a STEP corpus."
+      },
+      {
+        "id": "viewport.inline_plate_display",
+        "group": "viewport",
+        "label": "Viewport: tessellation and display artifact handoff",
+        "description": "Time remesh at 0.1 mm deflection and Core::artifact reads of the publication's 9 display buffers.",
+        "inputs": {"fixture": "inline_plate", "deflection_mm": 0.1, "display_buffers": 9},
+        "operations": ["remesh", "artifact_handoff"],
+        "status": "partial_occt_baseline_recorded",
+        "timing_boundary": "Worker remesh request, then Core::artifact per display buffer in the harness. Viewer GPU upload and first painted frame are outside this row.",
+        "samples_existing": 5,
+        "samples_planned": 100,
+        "command": "cargo run --release -p cadpad-core --example native_benchmark",
+        "raw_samples_csv": "docs/kernel-experiments/data/P9/existing_occt_baseline.csv",
+        "raw_samples_template_csv": "docs/kernel-experiments/data/P9/raw_samples_template.csv",
+        "occt_baseline": {
+          "source": "docs/native-procedural-bench.md section 8 stage rows",
+          "rows": {
+            "tessellation_p50_RunA_RunB_ms": [2.29, 2.17],
+            "display_p50_RunA_RunB_ms": [0.94, 0.91],
+            "display_cache_hits": 9,
+            "display_cache_misses": 0,
+            "display_buffer_handles_identical": true
+          }
+        },
+        "notes": "The display row is an artifact handoff in the harness process, not a GPU/viewport frame measurement. The coarse native_thumbnail row (p50 104.54 ms) is a separate thumbnail path."
+      },
+      {
+        "id": "viewport.open_to_first_frame",
+        "group": "viewport",
+        "label": "Viewport: desktop open-to-first-frame stages",
+        "description": "Desktop open timing stages renderer, preview, backend, buffers, draw, frame and pick; frame is the second requestAnimationFrame after ready.",
+        "inputs": {"metric_source": "apps/desktop/src/model-open-timing.ts", "stages": ["renderer", "preview", "backend", "buffers", "draw", "frame", "pick"]},
+        "operations": ["open_model", "first_visible_frame"],
+        "status": "instrumented_not_measured",
+        "timing_boundary": "Browser performance.now from openModel start to named stages; no GPU upload or real frame time is isolated.",
+        "samples_existing": 0,
+        "samples_planned": 100,
+        "command": null,
+        "raw_samples_csv": null,
+        "raw_samples_template_csv": "docs/kernel-experiments/data/P9/raw_samples_template.csv",
+        "occt_baseline": {"status": "unavailable", "reason": "No checked-in desktop frame timings; requires a packaged app session and a recorded run.", "rows": null},
+        "notes": "The existing console log is [cadpad:model-open]; it is open-only and has no trace ID. scripts/check_render_buffers.mjs is a mock device allocation check, not frame time, and its Python scene generator is absent in this checkout."
+      },
+      {
+        "id": "end_to_end_edit.parameter_hole_edit",
+        "group": "end_to_end_edit",
+        "label": "End-to-end edit: plate hole diameter 10 to 8 mm plus undo",
+        "description": "Full Core edit/build path through edit_native, build, undo, thumbnail and export on the inline plate.",
+        "inputs": {"fixture": "inline_plate", "edit": {"parameter": "hole", "from": 10, "to": 8, "unit": "mm"}},
+        "operations": ["parameter_edit_build", "undo_rebuild"],
+        "status": "occt_baseline_recorded",
+        "timing_boundary": "Core::open -> open_native -> build -> wait_job through edit_native/build/undo; includes Rust publication and worker request. Does not include viewer GPU upload or first displayed frame.",
+        "samples_existing": 5,
+        "samples_planned": 100,
+        "command": "cargo run --release -p cadpad-core --example native_benchmark",
+        "raw_samples_csv": "docs/kernel-experiments/data/P9/existing_occt_baseline.csv",
+        "raw_samples_template_csv": "docs/kernel-experiments/data/P9/raw_samples_template.csv",
+        "occt_baseline": {
+          "source": "docs/native-benchmarks.json; docs/native-procedural-bench.md section 8",
+          "rows": {
+            "parameter_edit_rebuild": {"p50_ms": 121.24, "p95_ms": 128.1, "max_ms": 128.1, "samples": 5},
+            "undo_rebuild": {"p50_ms": 113.68, "p95_ms": 115.15, "max_ms": 115.15, "samples": 5}
+          }
+        },
+        "notes": "This is a worker-plus-core edit span, not a trace-ID breakdown and not a first-frame measurement. Existing identity rows show one part key recomputed and 11 entity IDs regenerated by the edit."
+      },
+      {
+        "id": "end_to_end_edit.noop_pose_restart",
+        "group": "end_to_end_edit",
+        "label": "End-to-end edit: no-op, pose edit and worker restart",
+        "description": "P1 comparison cases through the display path with a trace ID; not yet instrumented or measured.",
+        "inputs": {
+          "cases": ["no_op", "pose_edit (two_instances spacing)", "worker_restart"],
+          "pose_fixture": "fixtures/procedural/two_instances.cadpad"
+        },
+        "operations": ["no_op", "pose_edit", "worker_restart"],
+        "status": "unavailable",
+        "timing_boundary": "Requires P1 trace IDs through compile, queue wait, worker acquisition, IPC, deserialize, evaluate, validate, tessellate, cache writes, publication and GPU upload.",
+        "samples_existing": 0,
+        "samples_planned": 100,
+        "command": null,
+        "raw_samples_csv": null,
+        "raw_samples_template_csv": "docs/kernel-experiments/data/P1/raw_samples_template.csv",
+        "occt_baseline": {"status": "unavailable", "reason": "No pose/no-op trace rows exist; the existing plate restart kernel row is recorded under rebuild.inline_plate.", "rows": null},
+        "notes": "The existing open timing covers only open, not an edit; the edit path has no trace id."
+      }
+    ]
+  },
+  "p11": {
+    "report": "docs/kernel-experiments/P11.md",
+    "label": "replication_attempt",
+    "replication_attempt": true,
+    "status": "replication_attempt_planned_not_measured",
+    "dataset_label": "replication_attempt",
+    "paper": {
+      "title": "Boolean Operation for CAD Models Using a Hybrid Representation",
+      "authors": "Yingyu Yang, Xiaohong Jia, Bolun Wang, Jieyin Yang, Shiqing Xin, Dong-Ming Yan",
+      "venue": "ACM Transactions on Graphics 44(4), Article 114 (2025)",
+      "figure": "Fig. 19",
+      "url": "https://publications.rwth-aachen.de/record/1016540/files/1016540.pdf?version=1#page=12",
+      "published_means_ms": {
+        "OCCT": 1060,
+        "ACIS": 140,
+        "Rhino": 140,
+        "Hybrid": 60
+      },
+      "provenance": "published_external_values_not_measured_in_this_repository",
+      "published_speedup_claim": "17x over OCCT on the authors' workload"
+    },
+    "set_a": {
+      "label": "replication_attempt",
+      "explicit_label": "replication_attempt",
+      "description": "Replication attempt of Fig. 19 Set A: intersecting, randomly rotated ABC model pairs. Model IDs and the paper's RNG/transform sequence are not published in the referenced excerpt and the ABC STEP files are not checked in, so this is explicitly a replication attempt scaffold, not a reproduction of the authors' exact pairs.",
+      "seed": 20261215,
+      "random_recipe": {
+        "generator": "SplitMix64",
+        "description": "State increments by 0x9e3779b97f4a7c15; output mixes z ^= z>>30; z *= 0xbf58476d1ce4e5b9; z ^= z>>27; z *= 0x94d049bb133111eb; z ^= z>>31; take top 53 bits / 2^53. Three uniforms (u1,u2,u3) -> unit quaternion (x,y,z,w) via Shoemake: s1=sqrt(1-u1), s2=sqrt(u1), x=s1*sin(2*pi*u2), y=s1*cos(2*pi*u2), z=s2*sin(2*pi*u3), w=s2*cos(2*pi*u3).",
+        "centering": "Before applying transforms, center each model A/B at its bounding-box center at the origin.",
+        "transform_a": "identity",
+        "transform_b": "rotation by the listed quaternion about the origin; translation [0,0,0] after centering",
+        "note": "Transforms are deterministic planning scaffolds derived from the stored seed. The paper states randomly rotated pairs but does not publish its random sequence; these are not claimed to equal the authors' transforms."
+      },
+      "source_dataset": {
+        "name": "ABC dataset (STEP files)",
+        "availability": "unavailable",
+        "reason": "The ABC model IDs used for Fig. 19 are not listed in the referenced excerpt, and no fixed ABC STEP list is checked into this repository (X1.9 plans a separate 500-file list that is not present yet).",
+        "local_path": null,
+        "checked_in_ids": null,
+        "required_before_run": "A frozen list of ABC instance IDs and their STEP assets, with checksums and licenses recorded."
+      },
+      "pair_count": null,
+      "pair_count_status": "unavailable",
+      "model_ids_status": "unavailable",
+      "model_ids": {
+        "status": "unavailable",
+        "ids": [],
+        "note": "The paper excerpt does not publish the ABC instance IDs used for Fig. 19 and no fixed ABC list is checked in. Per-pair model_a_id/model_b_id fields are null and marked unavailable rather than invented; fill them from the frozen X1.9 ABC list before a run."
+      },
+      "transforms": {
+        "count": 8,
+        "representation": "unit quaternion xyzw plus translation_mm, applied to model B after centering both models at their bounding-box centers",
+        "per_pair_fields": "pairs[i].transform_a and pairs[i].transform_b"
+      },
+      "model_ids_note": "Each pair stores model_a_id and model_b_id as null with availability unavailable rather than inventing IDs. Fill these from the frozen ABC list; do not substitute local fixtures and call it Set A.",
+      "operations": ["union", "intersection", "cut_a_minus_b", "cut_b_minus_a"],
+      "operations_note": "Run all four boolean operations per pair; report valid results, wrong results, explicit failures and timeouts over all inputs; report means for comparison and tails/failures separately.",
+      "pairs": [
+        {
+          "pair": 0,
+          "model_a_id": null,
+          "model_b_id": null,
+          "model_ids_availability": "unavailable",
+          "model_ids_reason": "ABC instance IDs for Fig. 19 are not published in the referenced excerpt and are not checked in.",
+          "transform_a": {"translation_mm": [0, 0, 0], "rotation_xyzw": [0, 0, 0, 1]},
+          "transform_b": {"translation_mm": [0, 0, 0], "rotation_xyzw": [0.312671244, -0.5496821, -0.262265968, -0.728905236]}
+        },
+        {
+          "pair": 1,
+          "model_a_id": null,
+          "model_b_id": null,
+          "model_ids_availability": "unavailable",
+          "model_ids_reason": "ABC instance IDs for Fig. 19 are not published in the referenced excerpt and are not checked in.",
+          "transform_a": {"translation_mm": [0, 0, 0], "rotation_xyzw": [0, 0, 0, 1]},
+          "transform_b": {"translation_mm": [0, 0, 0], "rotation_xyzw": [-0.287403833, -0.195966484, 0.802535936, -0.484698097]}
+        },
+        {
+          "pair": 2,
+          "model_a_id": null,
+          "model_b_id": null,
+          "model_ids_availability": "unavailable",
+          "model_ids_reason": "ABC instance IDs for Fig. 19 are not published in the referenced excerpt and are not checked in.",
+          "transform_a": {"translation_mm": [0, 0, 0], "rotation_xyzw": [0, 0, 0, 1]},
+          "transform_b": {"translation_mm": [0, 0, 0], "rotation_xyzw": [-0.679991056, 0.036552191, 0.674519365, 0.285131069]}
+        },
+        {
+          "pair": 3,
+          "model_a_id": null,
+          "model_b_id": null,
+          "model_ids_availability": "unavailable",
+          "model_ids_reason": "ABC instance IDs for Fig. 19 are not published in the referenced excerpt and are not checked in.",
+          "transform_a": {"translation_mm": [0, 0, 0], "rotation_xyzw": [0, 0, 0, 1]},
+          "transform_b": {"translation_mm": [0, 0, 0], "rotation_xyzw": [-0.467144781, -0.508079889, -0.597427513, -0.408302519]}
+        },
+        {
+          "pair": 4,
+          "model_a_id": null,
+          "model_b_id": null,
+          "model_ids_availability": "unavailable",
+          "model_ids_reason": "ABC instance IDs for Fig. 19 are not published in the referenced excerpt and are not checked in.",
+          "transform_a": {"translation_mm": [0, 0, 0], "rotation_xyzw": [0, 0, 0, 1]},
+          "transform_b": {"translation_mm": [0, 0, 0], "rotation_xyzw": [-0.335129491, 0.655875137, -0.671263606, -0.083193757]}
+        },
+        {
+          "pair": 5,
+          "model_a_id": null,
+          "model_b_id": null,
+          "model_ids_availability": "unavailable",
+          "model_ids_reason": "ABC instance IDs for Fig. 19 are not published in the referenced excerpt and are not checked in.",
+          "transform_a": {"translation_mm": [0, 0, 0], "rotation_xyzw": [0, 0, 0, 1]},
+          "transform_b": {"translation_mm": [0, 0, 0], "rotation_xyzw": [-0.029780444, -0.642496472, -0.764807842, -0.037153387]}
+        },
+        {
+          "pair": 6,
+          "model_a_id": null,
+          "model_b_id": null,
+          "model_ids_availability": "unavailable",
+          "model_ids_reason": "ABC instance IDs for Fig. 19 are not published in the referenced excerpt and are not checked in.",
+          "transform_a": {"translation_mm": [0, 0, 0], "rotation_xyzw": [0, 0, 0, 1]},
+          "transform_b": {"translation_mm": [0, 0, 0], "rotation_xyzw": [0.616024368, 0.579793548, -0.230688001, -0.48076654]}
+        },
+        {
+          "pair": 7,
+          "model_a_id": null,
+          "model_b_id": null,
+          "model_ids_availability": "unavailable",
+          "model_ids_reason": "ABC instance IDs for Fig. 19 are not published in the referenced excerpt and are not checked in.",
+          "transform_a": {"translation_mm": [0, 0, 0], "rotation_xyzw": [0, 0, 0, 1]},
+          "transform_b": {"translation_mm": [0, 0, 0], "rotation_xyzw": [-0.386767109, -0.507994007, 0.110214862, -0.761712529]}
+        }
+      ],
+      "occt_baseline": {
+        "local": {
+          "status": "unavailable",
+          "reason": "No Set A pair has been run locally; no checked-in OCCT pair timings exist. The only checked-in OCCT baseline is the inline plate, which is not this workload.",
+          "values": null
+        },
+        "published": {
+          "OCCT_mean_ms": 1060,
+          "provenance": "published external mean from Fig. 19 as quoted in docs/kernel-own-todo.md P11; not measured on this host",
+          "note": "Required local baseline is OCCT on these pairs on the same host with versions, tolerances, timeout and thread count recorded."
+        }
+      }
+    },
+    "adversarial": {
+      "seed": 20261216,
+      "description": "Adversarial pairs for P11: small interior loops, tangencies and coincident faces. These models are inline exact primitive definitions so the pair IDs and transforms are concrete; no external STEP files are claimed.",
+      "model_id_convention": "p11/adversarial/<primitive>; model_id identifies the inline definition below, not an ABC model.",
+      "pairs": [
+        {
+          "id": "adversarial.small_interior_loop",
+          "kind": "small_interior_loop",
+          "description": "Sphere of radius 2 mm centered 1 mm below the top face of a 40x40x10 mm box creates a closed intersection loop of radius sqrt(3) mm fully inside the top face.",
+          "model_a_id": "p11/adversarial/box-40x40x10",
+          "model_b_id": "p11/adversarial/sphere-r2",
+          "models": {
+            "model_a": {"kind": "box", "size_mm": [40, 40, 10], "min_mm": [0, 0, 0]},
+            "model_b": {"kind": "sphere", "radius_mm": 2, "center_mm": [0, 0, 0]}
+          },
+          "transforms": {
+            "model_a": {"translation_mm": [0, 0, 0], "rotation_xyzw": [0, 0, 0, 1]},
+            "model_b": {"translation_mm": [20, 20, 9], "rotation_xyzw": [0, 0, 0, 1]}
+          },
+          "expected_feature": "closed interior loop on box face z=10, away from boundary; loop radius sqrt(3) mm",
+          "operations": ["union", "intersection", "cut_a_minus_b", "cut_b_minus_a"],
+          "status": "planned_inline_definition"
+        },
+        {
+          "id": "adversarial.tangent_cylinder_plane",
+          "kind": "tangency",
+          "description": "Cylinder of radius 1 mm with axis at x=11,y=5 is tangent to the box face x=10 along a vertical line.",
+          "model_a_id": "p11/adversarial/box-10x10x10",
+          "model_b_id": "p11/adversarial/cylinder-r1-h10",
+          "models": {
+            "model_a": {"kind": "box", "size_mm": [10, 10, 10], "min_mm": [0, 0, 0]},
+            "model_b": {"kind": "cylinder", "radius_mm": 1, "height_mm": 10, "axis": [0, 0, 1], "base_mm": [0, 0, 0]}
+          },
+          "transforms": {
+            "model_a": {"translation_mm": [0, 0, 0], "rotation_xyzw": [0, 0, 0, 1]},
+            "model_b": {"translation_mm": [11, 5, 0], "rotation_xyzw": [0, 0, 0, 1]}
+          },
+          "expected_feature": "tangency along line x=10,y=5,z in [0,10]",
+          "operations": ["union", "intersection", "cut_a_minus_b", "cut_b_minus_a"],
+          "status": "planned_inline_definition"
+        },
+        {
+          "id": "adversarial.tangent_sphere_plane",
+          "kind": "tangency",
+          "description": "Sphere of radius 1 mm centered at (5,5,11) is tangent to the box top face z=10 at one point.",
+          "model_a_id": "p11/adversarial/box-10x10x10",
+          "model_b_id": "p11/adversarial/sphere-r1",
+          "models": {
+            "model_a": {"kind": "box", "size_mm": [10, 10, 10], "min_mm": [0, 0, 0]},
+            "model_b": {"kind": "sphere", "radius_mm": 1, "center_mm": [0, 0, 0]}
+          },
+          "transforms": {
+            "model_a": {"translation_mm": [0, 0, 0], "rotation_xyzw": [0, 0, 0, 1]},
+            "model_b": {"translation_mm": [5, 5, 11], "rotation_xyzw": [0, 0, 0, 1]}
+          },
+          "expected_feature": "point tangency at (5,5,10)",
+          "operations": ["union", "intersection", "cut_a_minus_b", "cut_b_minus_a"],
+          "status": "planned_inline_definition"
+        },
+        {
+          "id": "adversarial.coincident_faces",
+          "kind": "coincident_faces",
+          "description": "Two equal 10 mm cubes touch on the face x=10: box A face x=10 coincides with box B face x=0 over 10x10 mm.",
+          "model_a_id": "p11/adversarial/box-10x10x10",
+          "model_b_id": "p11/adversarial/box-10x10x10",
+          "models": {
+            "model_a": {"kind": "box", "size_mm": [10, 10, 10], "min_mm": [0, 0, 0]},
+            "model_b": {"kind": "box", "size_mm": [10, 10, 10], "min_mm": [0, 0, 0]}
+          },
+          "transforms": {
+            "model_a": {"translation_mm": [0, 0, 0], "rotation_xyzw": [0, 0, 0, 1]},
+            "model_b": {"translation_mm": [10, 0, 0], "rotation_xyzw": [0, 0, 0, 1]}
+          },
+          "expected_feature": "coincident planar faces x=10 over [0,10]x[0,10]",
+          "operations": ["union", "intersection", "cut_a_minus_b", "cut_b_minus_a"],
+          "status": "planned_inline_definition"
+        },
+        {
+          "id": "adversarial.coplanar_overlap",
+          "kind": "coincident_faces",
+          "description": "Two equal 10 mm cubes offset 5 mm in x share coplanar top/bottom faces z=10/z=0 and side faces y=0/y=10 over part of their area.",
+          "model_a_id": "p11/adversarial/box-10x10x10",
+          "model_b_id": "p11/adversarial/box-10x10x10",
+          "models": {
+            "model_a": {"kind": "box", "size_mm": [10, 10, 10], "min_mm": [0, 0, 0]},
+            "model_b": {"kind": "box", "size_mm": [10, 10, 10], "min_mm": [0, 0, 0]}
+          },
+          "transforms": {
+            "model_a": {"translation_mm": [0, 0, 0], "rotation_xyzw": [0, 0, 0, 1]},
+            "model_b": {"translation_mm": [5, 0, 0], "rotation_xyzw": [0, 0, 0, 1]}
+          },
+          "expected_feature": "overlapping coplanar face regions x in [5,10] on z=0 and z=10",
+          "operations": ["union", "intersection", "cut_a_minus_b", "cut_b_minus_a"],
+          "status": "planned_inline_definition"
+        },
+        {
+          "id": "adversarial.coincident_cylinders",
+          "kind": "coincident_faces",
+          "description": "Two equal radius-2, height-10 cylinders share the same axis and overlap in z in [5,10], so their lateral faces coincide over that span.",
+          "model_a_id": "p11/adversarial/cylinder-r2-h10",
+          "model_b_id": "p11/adversarial/cylinder-r2-h10",
+          "models": {
+            "model_a": {"kind": "cylinder", "radius_mm": 2, "height_mm": 10, "axis": [0, 0, 1], "base_mm": [0, 0, 0]},
+            "model_b": {"kind": "cylinder", "radius_mm": 2, "height_mm": 10, "axis": [0, 0, 1], "base_mm": [0, 0, 0]}
+          },
+          "transforms": {
+            "model_a": {"translation_mm": [0, 0, 0], "rotation_xyzw": [0, 0, 0, 1]},
+            "model_b": {"translation_mm": [0, 0, 5], "rotation_xyzw": [0, 0, 0, 1]}
+          },
+          "expected_feature": "coincident cylindrical surfaces over z in [5,10]",
+          "operations": ["union", "intersection", "cut_a_minus_b", "cut_b_minus_a"],
+          "status": "planned_inline_definition"
+        }
+      ],
+      "occt_baseline": {
+        "status": "unavailable",
+        "reason": "No adversarial pair has been run or timed in this checkout; run the same-model pairs against OCCT on the same host before claiming a comparison.",
+        "values": null
+      }
+    },
+    "raw_samples_csv": {
+      "set_a_template": "docs/kernel-experiments/data/P11/set_a_replication_results_template.csv",
+      "adversarial_template": "docs/kernel-experiments/data/P11/adversarial_results_template.csv",
+      "published_means": "docs/kernel-experiments/data/P11/published_fig19_means.csv",
+      "note": "All three are external published values or header-only templates; no local P11 rows exist."
+    },
+    "mesh_seeding": {
+      "decision": "defer",
+      "status": "not_implemented_not_measured",
+      "criterion": "Prototype mesh intersections as seeds for G6, refine on original surfaces and check trim topology behind M5.9/G6.4. Ship only if V8 shows a repeatable benefit; never infer absence of an exact intersection solely from a mesh miss. The paper identifies small loops as a limitation.",
+      "tasks": ["P11", "G6.4", "M5.9", "V8"]
+    }
+  }
+}

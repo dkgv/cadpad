@@ -105,36 +105,41 @@ fn revision() -> String {
     }
 }
 
-/// Kernel-tracked peak RSS of this process in MiB (not sampled).
-fn self_peak_rss_mib() -> f64 {
+/// Kernel-tracked peak RSS of this process in bytes (not sampled).
+fn self_peak_rss_bytes() -> u64 {
     #[cfg(unix)]
     {
         let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
         if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } == 0 {
-            let value = usage.ru_maxrss as f64;
+            let value = usage.ru_maxrss.max(0) as u64;
             // macOS reports bytes, Linux kilobytes.
             return if cfg!(target_os = "macos") {
-                value / (1024.0 * 1024.0)
+                value
             } else {
-                value / 1024.0
+                value.saturating_mul(1024)
             };
         }
-        0.0
+        0
     }
     #[cfg(not(unix))]
     {
-        0.0
+        0
     }
 }
 
-/// Peak RSS of the native worker children of this process, sampled with `ps`. Called
-/// right after each worker stage request, so the peak covers the loaded shape.
-fn worker_peak_rss_mib() -> f64 {
+/// Kernel-tracked peak RSS of this process in MiB (not sampled).
+fn self_peak_rss_mib() -> f64 {
+    self_peak_rss_bytes() as f64 / (1024.0 * 1024.0)
+}
+
+/// Peak RSS of the native worker children of this process in bytes, sampled with `ps`.
+/// Called right after each worker stage request, so the peak covers the loaded shape.
+fn worker_peak_rss_bytes() -> u64 {
     let output = std::process::Command::new("ps")
         .args(["-axo", "pid=,ppid=,rss=,comm="])
         .output();
     let Ok(output) = output else {
-        return 0.0;
+        return 0;
     };
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
     let mut processes: Vec<(i64, i64, f64, String)> = Vec::new();
@@ -154,7 +159,7 @@ fn worker_peak_rss_mib() -> f64 {
         processes.push((pid, ppid, rss, command));
     }
     let own = std::process::id() as i64;
-    let mut peak = 0.0f64;
+    let mut peak_kib = 0.0f64;
     for (pid, _, rss, command) in &processes {
         if !command.contains("cadpad-native-worker") {
             continue;
@@ -180,10 +185,10 @@ fn worker_peak_rss_mib() -> f64 {
             current = parent;
         }
         if is_descendant {
-            peak = peak.max(*rss);
+            peak_kib = peak_kib.max(*rss);
         }
     }
-    peak / 1024.0
+    (peak_kib * 1024.0).round().max(0.0) as u64
 }
 
 fn mesh_buffer_handles(model: &Value) -> Vec<String> {
@@ -240,6 +245,7 @@ struct CoreRows {
     undo: Vec<f64>,
     thumbnail: Vec<f64>,
     display: Vec<f64>,
+    display_bytes: Vec<u64>,
     export: Vec<f64>,
     triangles: u64,
     volume_relative_error: f64,
@@ -256,6 +262,7 @@ async fn measure_core(config: &WorkerConfig, plate: &Document, iterations: usize
         undo: Vec::new(),
         thumbnail: Vec::new(),
         display: Vec::new(),
+        display_bytes: Vec::new(),
         export: Vec::new(),
         triangles: 0,
         volume_relative_error: 0.0,
@@ -312,14 +319,17 @@ async fn measure_core(config: &WorkerConfig, plate: &Document, iterations: usize
         let publication = core.get_project(&opened.workspace_id).await.unwrap();
         let handles = mesh_buffer_handles(&publication["model"]);
         let t_display = Instant::now();
+        let mut display_total_bytes = 0u64;
         for handle in &handles {
             let bytes = core
                 .artifact(&opened.workspace_id, &rev1, handle)
                 .await
                 .unwrap();
             assert!(!bytes.is_empty());
+            display_total_bytes += bytes.len() as u64;
         }
         rows.display.push(t_display.elapsed().as_secs_f64() * 1000.0);
+        rows.display_bytes.push(display_total_bytes);
         if rows.display_handles_cold.is_empty() {
             rows.display_handles_cold = handles.clone();
         }
@@ -509,8 +519,11 @@ struct StageRows {
     cold_solid_misses: Vec<f64>,
     warm_solid_misses: Vec<f64>,
     restart_solid_misses: Vec<f64>,
+    ipc_build_bytes: Vec<u64>,
+    sample_worker_peak_rss_bytes: Vec<u64>,
+    sample_editor_peak_rss_bytes: Vec<u64>,
     worker_restarts: u64,
-    worker_peak_rss_mib: f64,
+    worker_peak_rss_bytes: u64,
 }
 
 /// Stage rows measured apart: Rust parse/compile, then one directly driven worker for
@@ -536,8 +549,11 @@ async fn measure_stages(
         cold_solid_misses: Vec::new(),
         warm_solid_misses: Vec::new(),
         restart_solid_misses: Vec::new(),
+        ipc_build_bytes: Vec::new(),
+        sample_worker_peak_rss_bytes: Vec::new(),
+        sample_editor_peak_rss_bytes: Vec::new(),
         worker_restarts: 0,
-        worker_peak_rss_mib: 0.0,
+        worker_peak_rss_bytes: 0,
     };
     let (_cancel_send, cancel) = tokio::sync::watch::channel(false);
     for _ in 0..iterations {
@@ -567,6 +583,8 @@ async fn measure_stages(
         });
 
         // Stages 4–7: one worker, cold shape cache.
+        let mut iter_worker_peak_bytes = 0u64;
+        let ipc_req_bytes = serde_json::to_vec(&build_params).map(|v| v.len() as u64).unwrap_or(0);
         let started = Instant::now();
         let mut worker = Worker::spawn(config, cache_dir.clone()).await.unwrap();
         rows.worker_spawn.push(started.elapsed().as_secs_f64() * 1000.0);
@@ -576,11 +594,13 @@ async fn measure_stages(
             .await
             .unwrap();
         rows.kernel_cold.push(started.elapsed().as_secs_f64() * 1000.0);
+        let ipc_resp_bytes = serde_json::to_vec(&cold_reply).map(|v| v.len() as u64).unwrap_or(0);
+        rows.ipc_build_bytes.push(ipc_req_bytes + ipc_resp_bytes);
         rows.cold_solid_hits
             .push(cold_reply["data"]["cache"]["solid_hits"].as_f64().unwrap_or(0.0));
         rows.cold_solid_misses
             .push(cold_reply["data"]["cache"]["solid_misses"].as_f64().unwrap_or(0.0));
-        rows.worker_peak_rss_mib = rows.worker_peak_rss_mib.max(worker_peak_rss_mib());
+        iter_worker_peak_bytes = iter_worker_peak_bytes.max(worker_peak_rss_bytes());
 
         let started = Instant::now();
         let _ = worker
@@ -588,7 +608,7 @@ async fn measure_stages(
             .await
             .unwrap();
         rows.tessellation.push(started.elapsed().as_secs_f64() * 1000.0);
-        rows.worker_peak_rss_mib = rows.worker_peak_rss_mib.max(worker_peak_rss_mib());
+        iter_worker_peak_bytes = iter_worker_peak_bytes.max(worker_peak_rss_bytes());
 
         let started = Instant::now();
         let _ = worker
@@ -602,7 +622,10 @@ async fn measure_stages(
             .await
             .unwrap();
         rows.export_stl.push(started.elapsed().as_secs_f64() * 1000.0);
-        rows.worker_peak_rss_mib = rows.worker_peak_rss_mib.max(worker_peak_rss_mib());
+        iter_worker_peak_bytes = iter_worker_peak_bytes.max(worker_peak_rss_bytes());
+        rows.worker_peak_rss_bytes = rows.worker_peak_rss_bytes.max(iter_worker_peak_bytes);
+        rows.sample_worker_peak_rss_bytes.push(iter_worker_peak_bytes);
+        rows.sample_editor_peak_rss_bytes.push(self_peak_rss_bytes());
 
         // Warm kernel row: same worker, same shape cache, one shape cache hit.
         let started = Instant::now();
@@ -801,10 +824,85 @@ fn fixture_sweep() -> Vec<Value> {
     rows
 }
 
+fn parse_cli_args() -> (usize, Option<std::path::PathBuf>) {
+    let mut samples = 100usize;
+    let mut csv_path: Option<std::path::PathBuf> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--samples" => {
+                let value = args
+                    .next()
+                    .expect("--samples requires an integer argument");
+                samples = value.parse::<usize>().expect("--samples must be a positive integer");
+                assert!(samples > 0, "--samples must be > 0");
+            }
+            "--csv" => {
+                let value = args.next().expect("--csv requires a file path");
+                csv_path = Some(std::path::PathBuf::from(value));
+            }
+            other => panic!("unknown argument: {other}"),
+        }
+    }
+    (samples, csv_path)
+}
+
+fn write_samples_csv(
+    path: &Path,
+    iterations: usize,
+    fixture_bytes_len: usize,
+    core_rows: &CoreRows,
+    stage_rows: &StageRows,
+) {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+    }
+    let mut out = String::from(
+        "sample_index,cold_open_build_ms,repeat_open_build_ms,parameter_edit_rebuild_ms,undo_rebuild_ms,native_thumbnail_ms,step_and_stl_export_ms,display_ms,parse_ms,compile_ms,worker_spawn_ms,kernel_cold_ms,kernel_warm_ms,kernel_restart_ms,tessellation_ms,export_step_ms,export_stl_ms,fixture_bytes,display_bytes,ipc_build_bytes,cold_solid_hits,cold_solid_misses,warm_solid_hits,warm_solid_misses,restart_solid_hits,restart_solid_misses,worker_peak_rss_bytes,editor_peak_rss_bytes\n",
+    );
+    for i in 0..iterations {
+        out.push_str(&format!(
+            "{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{},{},{},{},{},{},{},{},{},{},{}\n",
+            i,
+            core_rows.cold[i],
+            core_rows.repeat[i],
+            core_rows.edit[i],
+            core_rows.undo[i],
+            core_rows.thumbnail[i],
+            core_rows.export[i],
+            core_rows.display[i],
+            stage_rows.parse[i],
+            stage_rows.compile[i],
+            stage_rows.worker_spawn[i],
+            stage_rows.kernel_cold[i],
+            stage_rows.kernel_warm[i],
+            stage_rows.kernel_restart[i],
+            stage_rows.tessellation[i],
+            stage_rows.export_step[i],
+            stage_rows.export_stl[i],
+            fixture_bytes_len,
+            core_rows.display_bytes[i],
+            stage_rows.ipc_build_bytes[i],
+            stage_rows.cold_solid_hits[i] as u64,
+            stage_rows.cold_solid_misses[i] as u64,
+            stage_rows.warm_solid_hits[i] as u64,
+            stage_rows.warm_solid_misses[i] as u64,
+            stage_rows.restart_solid_hits[i] as u64,
+            stage_rows.restart_solid_misses[i] as u64,
+            stage_rows.sample_worker_peak_rss_bytes[i],
+            stage_rows.sample_editor_peak_rss_bytes[i],
+        ));
+    }
+    std::fs::write(path, out).unwrap();
+}
+
 #[tokio::main]
 async fn main() {
+    let (iterations, csv_path) = parse_cli_args();
     let config = WorkerConfig::native()
-        .expect("native OCCT worker must be built")
+        .expect("cadpad-native-worker-candidate must be built")
         .uncontained_for_trusted_tests();
     let plate = plate_document();
     let fixture_dir = tempfile::tempdir().unwrap();
@@ -812,9 +910,11 @@ async fn main() {
     project::save(&fixture_path, &plate).unwrap();
     let fixture_bytes = std::fs::read(&fixture_path).unwrap();
 
-    let iterations = 5usize;
     let core_rows = measure_core(&config, &plate, iterations).await;
     let stage_rows = measure_stages(&config, &fixture_bytes, iterations).await;
+    if let Some(csv) = &csv_path {
+        write_samples_csv(csv, iterations, fixture_bytes.len(), &core_rows, &stage_rows);
+    }
     let generator_stage = measure_generator();
     let identity = measure_identity(&config, &fixture_bytes).await;
     let fixture_rows = fixture_sweep();
@@ -913,8 +1013,11 @@ async fn main() {
             "display_cache_misses": display_cache_misses,
         },
         "memory": {
-            "worker_peak_rss_mib": rounded(stage_rows.worker_peak_rss_mib),
+            "worker_peak_rss_mib": rounded(stage_rows.worker_peak_rss_bytes as f64 / (1024.0 * 1024.0)),
             "editor_peak_rss_mib": rounded(self_peak_rss_mib()),
+            "worker_peak_rss_bytes": stage_rows.worker_peak_rss_bytes,
+            "editor_peak_rss_bytes": self_peak_rss_bytes(),
+            "peak_rss_bytes": stage_rows.worker_peak_rss_bytes.max(self_peak_rss_bytes()),
             "worker_peak_method": "ps sample of the cadpad-native-worker child after every stage request",
             "editor_peak_method": "getrusage(RUSAGE_SELF).ru_maxrss at the end of the run",
         },
