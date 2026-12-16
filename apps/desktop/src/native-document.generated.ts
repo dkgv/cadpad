@@ -126,7 +126,7 @@ export interface parameter {
 
 export interface part {
   "color"?: Array<number>;
-  "features"?: Array<{"id": string; "kind": "box"; "operation"?: "add" | "cut" | "intersect" | "split"; "params": {"anchor"?: "corner" | "center"; "at"?: Array<expression>; "size": Array<expression>}; "suppressed"?: boolean} | {"id": string; "kind": "cylinder"; "operation"?: "add" | "cut" | "intersect" | "split"; "params": {"at"?: Array<expression>; "axis"?: "x" | "y" | "z" | "-x" | "-y" | "-z"; "diameter": expression; "height": expression}; "suppressed"?: boolean} | {"id": string; "kind": "sphere"; "operation"?: "add" | "cut" | "intersect" | "split"; "params": {"at"?: Array<expression>; "diameter": expression}; "suppressed"?: boolean} | {"id": string; "kind": "cone"; "operation"?: "add" | "cut" | "intersect" | "split"; "params": {"at"?: Array<expression>; "axis"?: "x" | "y" | "z" | "-x" | "-y" | "-z"; "bottom_diameter": expression; "height": expression; "top_diameter": expression}; "suppressed"?: boolean} | {"id": string; "kind": "hole"; "operation"?: "cut"; "params": {"at": Array<expression>; "axis"?: "x" | "y" | "z" | "-x" | "-y" | "-z"; "depth"?: expression; "diameter": expression; "through"?: boolean}; "suppressed"?: boolean} | {"id": string; "kind": "hole_pattern"; "operation"?: "cut"; "params": {"at": Array<expression>; "axis"?: "x" | "y" | "z" | "-x" | "-y" | "-z"; "columns": expression; "depth"?: expression; "diameter": expression; "rows": expression; "spacing_x"?: expression; "spacing_y"?: expression; "through"?: boolean}; "suppressed"?: boolean} | {"id": string; "kind": "step_import"; "operation"?: "add" | "intersect"; "params": {"asset": string; "component"?: string}; "suppressed"?: boolean} | {"id": string; "kind": "extrude"; "operation"?: "add" | "cut" | "intersect" | "split"; "params": {"at"?: Array<expression>; "axis"?: "x" | "y" | "z" | "-x" | "-y" | "-z"; "height"?: expression; "profile": profile; "symmetric"?: boolean; "through"?: boolean; "until"?: string}; "suppressed"?: boolean} | {"id": string; "kind": "revolve"; "operation"?: "add" | "cut" | "intersect" | "split"; "params": {"angle"?: expression; "at"?: Array<expression>; "axis"?: "x" | "y" | "z" | "-x" | "-y" | "-z"; "profile": profile}; "suppressed"?: boolean} | {"id": string; "kind": "sweep"; "operation"?: "add" | "cut" | "intersect" | "split"; "params": {"frame"?: "auto" | "radial" | "fixed"; "path": path; "profile": profile; "reverse"?: boolean; "twist"?: expression}; "suppressed"?: boolean} | {"id": string; "kind": "loft"; "operation"?: "add" | "cut" | "intersect" | "split"; "params": {"guide"?: path; "guide_steps"?: expression; "ruled"?: boolean; "sections": Array<{"alignment"?: "raw" | "center"; "at"?: Array<expression>; "center"?: Array<expression>; "profile": profile; "rotation"?: expression; "scale"?: expression}>}; "suppressed"?: boolean} | {"id": string; "kind": "thread"; "operation"?: "cut" | "add"; "params": {"at"?: Array<expression>; "axis"?: "x" | "y" | "z" | "-x" | "-y" | "-z"; "depth": expression; "diameter": expression; "handedness"?: "right" | "left"; "internal"?: boolean; "length": expression; "pitch": expression; "starts"?: expression}; "suppressed"?: boolean} | {"id": string; "kind": "pattern"; "operation"?: "add"; "params": {"angle"?: expression; "axis"?: "x" | "y" | "z" | "-x" | "-y" | "-z"; "center"?: Array<expression>; "count": expression; "kind": "circular" | "linear" | "path"; "path"?: path; "step"?: Array<expression>}; "suppressed"?: boolean} | {"id": string; "kind": "transform"; "operation"?: "add"; "params": {"about"?: Array<expression>; "mirror"?: "x" | "y" | "z"; "rotate"?: Array<expression>; "translate"?: Array<expression>}; "suppressed"?: boolean} | {"id": string; "kind": "counterbore"; "operation"?: "cut"; "params": {"at": Array<expression>; "axis"?: "x" | "y" | "z" | "-x" | "-y" | "-z"; "counterbore_depth": expression; "counterbore_diameter": expression; "diameter": expression; "through"?: boolean}; "suppressed"?: boolean} | {"id": string; "kind": "countersink"; "operation"?: "cut"; "params": {"angle"?: expression; "at": Array<expression>; "axis"?: "x" | "y" | "z" | "-x" | "-y" | "-z"; "countersink_diameter": expression; "diameter": expression; "through"?: boolean}; "suppressed"?: boolean} | {"id": string; "kind": "pocket"; "operation"?: "cut"; "params": {"at": Array<expression>; "depth": expression; "size": Array<expression>}; "suppressed"?: boolean} | {"id": string; "kind": "fillet"; "operation"?: never; "params": {"edges"?: "all" | "vertical" | "outer_vertical" | "horizontal" | "top" | "bottom" | "x" | "y" | "z"; "radius": expression}; "suppressed"?: boolean} | {"id": string; "kind": "chamfer"; "operation"?: never; "params": {"distance": expression; "edges"?: "all" | "vertical" | "outer_vertical" | "horizontal" | "top" | "bottom" | "x" | "y" | "z"}; "suppressed"?: boolean} | {"id": string; "kind": "shell"; "operation"?: never; "params": {"faces"?: "all" | "vertical" | "outer_vertical" | "horizontal" | "top" | "bottom" | "x" | "y" | "z"; "thickness": expression}; "suppressed"?: boolean} | {"id": string; "kind": "offset"; "operation"?: never; "params": {"distance": expression}; "suppressed"?: boolean} | {"id": string; "kind": "generator"; "params": {"generator": string}; "suppressed"?: boolean}>;
+  "features"?: Array<{"id": string; "kind": "box"; "operation"?: "add" | "cut" | "intersect" | "split"; "params": {"anchor"?: "corner" | "center"; "at"?: Array<expression>; "size": Array<expression>}; "suppressed"?: boolean} | {"id": string; "kind": "cylinder"; "operation"?: "add" | "cut" | "intersect" | "split"; "params": {"at"?: Array<expression>; "axis"?: "x" | "y" | "z" | "-x" | "-y" | "-z"; "diameter": expression; "height": expression}; "suppressed"?: boolean} | {"id": string; "kind": "sphere"; "operation"?: "add" | "cut" | "intersect" | "split"; "params": {"at"?: Array<expression>; "diameter": expression}; "suppressed"?: boolean} | {"id": string; "kind": "cone"; "operation"?: "add" | "cut" | "intersect" | "split"; "params": {"at"?: Array<expression>; "axis"?: "x" | "y" | "z" | "-x" | "-y" | "-z"; "bottom_diameter": expression; "height": expression; "top_diameter": expression}; "suppressed"?: boolean} | {"id": string; "kind": "hole"; "operation"?: "cut"; "params": {"at": Array<expression>; "axis"?: "x" | "y" | "z" | "-x" | "-y" | "-z"; "depth"?: expression; "diameter": expression; "through"?: boolean}; "suppressed"?: boolean} | {"id": string; "kind": "hole_pattern"; "operation"?: "cut"; "params": {"at": Array<expression>; "axis"?: "x" | "y" | "z" | "-x" | "-y" | "-z"; "columns": expression; "depth"?: expression; "diameter": expression; "rows": expression; "spacing_x"?: expression; "spacing_y"?: expression; "through"?: boolean}; "suppressed"?: boolean} | {"id": string; "kind": "step_import"; "operation"?: "add" | "intersect"; "params": {"asset": string; "component"?: string}; "suppressed"?: boolean} | {"id": string; "kind": "extrude"; "operation"?: "add" | "cut" | "intersect" | "split"; "params": {"at"?: Array<expression>; "axis"?: "x" | "y" | "z" | "-x" | "-y" | "-z"; "height"?: expression; "profile": profile; "symmetric"?: boolean; "through"?: boolean; "until"?: string}; "suppressed"?: boolean} | {"id": string; "kind": "revolve"; "operation"?: "add" | "cut" | "intersect" | "split"; "params": {"angle"?: expression; "at"?: Array<expression>; "axis"?: "x" | "y" | "z" | "-x" | "-y" | "-z"; "profile": profile}; "suppressed"?: boolean} | {"id": string; "kind": "sweep"; "operation"?: "add" | "cut" | "intersect" | "split"; "params": {"frame"?: "auto" | "radial" | "fixed"; "path": path; "profile": profile; "reverse"?: boolean; "twist"?: expression}; "suppressed"?: boolean} | {"id": string; "kind": "loft"; "operation"?: "add" | "cut" | "intersect" | "split"; "params": {"guide"?: path; "guide_steps"?: expression; "ruled"?: boolean; "sections": Array<{"alignment"?: "raw" | "center"; "at"?: Array<expression>; "center"?: Array<expression>; "profile": profile; "rotation"?: expression; "scale"?: expression}>}; "suppressed"?: boolean} | {"id": string; "kind": "thread"; "operation"?: "cut" | "add"; "params": {"at"?: Array<expression>; "axis"?: "x" | "y" | "z" | "-x" | "-y" | "-z"; "depth": expression; "diameter": expression; "handedness"?: "right" | "left"; "internal"?: boolean; "length": expression; "pitch": expression; "starts"?: expression}; "suppressed"?: boolean} | {"id": string; "kind": "pattern"; "operation"?: "add"; "params": {"angle"?: expression; "axis"?: "x" | "y" | "z" | "-x" | "-y" | "-z"; "center"?: Array<expression>; "count": expression; "kind": "circular" | "linear" | "path"; "path"?: path; "step"?: Array<expression>}; "suppressed"?: boolean} | {"id": string; "kind": "transform"; "operation"?: "add"; "params": {"about"?: Array<expression>; "mirror"?: "x" | "y" | "z"; "rotate"?: Array<expression>; "translate"?: Array<expression>}; "suppressed"?: boolean} | {"id": string; "kind": "counterbore"; "operation"?: "cut"; "params": {"at": Array<expression>; "axis"?: "x" | "y" | "z" | "-x" | "-y" | "-z"; "counterbore_depth": expression; "counterbore_diameter": expression; "diameter": expression; "through"?: boolean}; "suppressed"?: boolean} | {"id": string; "kind": "countersink"; "operation"?: "cut"; "params": {"angle"?: expression; "at": Array<expression>; "axis"?: "x" | "y" | "z" | "-x" | "-y" | "-z"; "countersink_diameter": expression; "diameter": expression; "through"?: boolean}; "suppressed"?: boolean} | {"id": string; "kind": "pocket"; "operation"?: "cut"; "params": {"at": Array<expression>; "depth": expression; "size": Array<expression>}; "suppressed"?: boolean} | {"id": string; "kind": "fillet"; "operation"?: never; "params": {"edges"?: "all" | "vertical" | "outer_vertical" | "horizontal" | "top" | "bottom" | "x" | "y" | "z" | Array<{"between": Array<string>; "count"?: number; "distance"?: expression; "radius"?: expression} | {"count"?: number; "distance"?: expression; "keyword"?: "all" | "vertical" | "outer_vertical" | "horizontal" | "top" | "bottom" | "x" | "y" | "z"; "of": string; "radius"?: expression}>; "radius": expression}; "suppressed"?: boolean} | {"id": string; "kind": "chamfer"; "operation"?: never; "params": {"distance": expression; "edges"?: "all" | "vertical" | "outer_vertical" | "horizontal" | "top" | "bottom" | "x" | "y" | "z" | Array<{"between": Array<string>; "count"?: number; "distance"?: expression; "radius"?: expression} | {"count"?: number; "distance"?: expression; "keyword"?: "all" | "vertical" | "outer_vertical" | "horizontal" | "top" | "bottom" | "x" | "y" | "z"; "of": string; "radius"?: expression}>}; "suppressed"?: boolean} | {"id": string; "kind": "shell"; "operation"?: never; "params": {"faces"?: "all" | "vertical" | "outer_vertical" | "horizontal" | "top" | "bottom" | "x" | "y" | "z"; "thickness": expression}; "suppressed"?: boolean} | {"id": string; "kind": "offset"; "operation"?: never; "params": {"distance": expression}; "suppressed"?: boolean} | {"id": string; "kind": "generator"; "params": {"generator": string}; "suppressed"?: boolean}>;
   "id": string;
   "link"?: {"digest"?: string; "part"?: string; "path": string; "revision"?: string};
   "material"?: string;
@@ -158,7 +158,7 @@ export interface sketch_constraint {
 
 export type NativeOperationKind = "box" | "cylinder" | "sphere" | "cone" | "hole" | "hole_pattern" | "step_import" | "extrude" | "revolve" | "sweep" | "loft" | "thread" | "pattern" | "transform" | "counterbore" | "countersink" | "pocket" | "fillet" | "chamfer" | "shell" | "offset";
 
-export type NativeCapabilities = {"angles": Array<"deg" | "rad">; "document_version": number; "execution_policy": {"approval": string; "export": string; "generated_geometry": string; "generated_logic": string; "native_documents_never_execute_python": boolean;}; "generator_examples": {"api_version": number; "compatibility": string; "examples": Array<{"description": string; "inputs": {"height": {"kind": "parameter"; "parameter": "height";}; "root": {"kind": "parameter"; "parameter": "root";}; "shank": {"kind": "parameter"; "parameter": "shank";}; "tip": {"kind": "parameter"; "parameter": "tip";}; "twist": {"kind": "parameter"; "parameter": "twist";};}; "name": "twisted_blade"; "outputs": Array<"blade" | "shank">; "source": string; "source_digest": "0164ebb5abbce992d88f984b08a7f2bc3099dc56fc3870838d077fab6b3f0fef"; "source_kind": "managed"; "source_path": string;}>; "runtime": "cadpad-bounded-js/1";}; "generators": {"api_version": number; "entry_point": string; "frames": string; "helpers": {"cad.<operation>(key, params, operation?)": string; "cad.emit(key, kind, params, operation?)": string; "cad.feature(key, kind, params, operation?)": string; "cad.lerp(a, b, t)": string; "cad.polar(radius, angle_deg, center?, z?)": string; "cad.rotate2d(point, center, angle_deg)": string; "cad.scale2d(point, center, factor)": string; "cad.vector(x, y, z)": string;}; "limits": {"array_length": number; "call_depth": number; "generated_features": number; "object_keys": number; "output_bytes": number; "source_bytes": number; "steps": number; "string_bytes": number; "wall_time_ms": number;}; "omitted_capabilities": Array<string>; "operations": Array<{"class": "primitive" | "cut" | "finish"; "kind": NativeOperationKind; "operations": Array<"add" | "cut" | "intersect" | "split">; "params": Array<{"default": null | Array<number> | "corner" | "z" | boolean | "auto" | number | "right" | "all" | "top"; "description": string; "maximum": null | number; "minimum": null | number; "name": string; "required": boolean; "type": "lengths3" | "anchor" | "length" | "axis" | "lengths" | "bool" | "count" | "text" | "profile" | "angle" | "path" | "sections" | "angles3" | "edge_selector";}>; "returns": string; "signature": string;}>; "return_contract": {"errors": Array<"GENERATOR_SYNTAX" | "GENERATOR_ERROR" | "GENERATOR_LIMIT" | "GENERATOR_OUTPUT" | "GENERATOR_KEY_COLLISION" | "GENERATOR_INVALID_PARAMETER" | "GENERATOR_SOURCE_MISSING" | "GENERATOR_STORE_CONFLICT" | "GENERATOR_CANCELLED" | "SOURCE_DIGEST_MISMATCH" | "GENERATOR_APPROVAL_REQUIRED" | "UNDECLARED_MEASUREMENT" | "UNSUPPORTED_GENERATOR_API">; "shape": string;}; "runtime": {"id": "cadpad-bounded-js/1"; "state": string;}; "storage": {"examples": string; "examples_version": number; "managed_store": ".cadpad/generators"; "naming": "<sha256>.js"; "rejected": Array<"inline_code" | "arbitrary_path" | "remote_source" | "unknown_field">; "source_contract": string;}; "supported_syntax": Array<string>; "units": {"angle": "deg"; "length": "mm"; "scalar": "unitless";}; "vectors": string;}; "limits": {"document_bytes": number; "expression_bytes": number; "expression_count": number; "expression_list_values": number; "features_per_part": number; "generator_generated_features": number; "generator_source_bytes": number; "generator_steps": number; "occurrences": number; "parameters": number; "parts": number; "worker_metadata_bytes": number;}; "multi_body": {"example": {"cutter_part": {"features": Array<{"id": "feat:profile"; "kind": NativeOperationKind; "params": {"diameter": number; "height": number;};}>; "id": "part:cutter";}; "name": string; "reference": {"expected": "one"; "feature": "feat:hole"; "id": "ref:cutter"; "role": "tool"; "slot": "tool";}; "use": {"kind": NativeOperationKind; "operation": "cut"; "params": {"at": Array<number>; "diameter": number;};};}; "frames": string; "operations": {"add": string; "cut": string; "intersect": string; "split": string;}; "result_selection": Array<"new" | "target" | "all" | "largest">; "tool_consumption": {"lifetime": string; "multi_body": string; "untouched": string;}; "units": {"angle": "deg"; "length": "mm"; "scalar": "unitless";};}; "op_version": number; "operations": Array<{"class": "primitive" | "cut" | "finish"; "description": string; "examples": Array<{"params": Record<string, unknown>;}>; "kind": NativeOperationKind; "operations": Array<"add" | "cut" | "intersect" | "split">; "params": Array<{"default": null | Array<number> | "corner" | "z" | boolean | "auto" | number | "right" | "all" | "top"; "description": string; "maximum": null | number; "minimum": null | number; "name": string; "required": boolean; "type": "lengths3" | "anchor" | "length" | "axis" | "lengths" | "bool" | "count" | "text" | "profile" | "angle" | "path" | "sections" | "angles3" | "edge_selector";}>; "policy": {"cancellation": boolean; "error_codes": Array<"INVALID_PARAMETER" | "UNSUPPORTED_OPERATION" | "MISSING_PARAMETER" | "INVALID_EDIT">; "execution": "isolated_occt_worker"; "mutation": "revision_checked_draft"; "published_roles": Array<"top" | "bottom" | "x_min" | "x_max" | "y_min" | "y_max" | "side" | "surface" | "wall" | "body" | "start" | "end" | "counterbore_wall" | "countersink" | "floor" | "inner" | "outer">; "requires_valid_solid": boolean;}; "roles": Array<"top" | "bottom" | "x_min" | "x_max" | "y_min" | "y_max" | "side" | "surface" | "wall" | "body" | "start" | "end" | "counterbore_wall" | "countersink" | "floor" | "inner" | "outer">; "version": number;}>; "protocol": "cadpad-native-1"; "reference_slots": {"roles": {"body": Array<"body" | "side" | "top" | "bottom" | "wall" | "surface" | "inner" | "outer" | "floor" | "start" | "end" | "x_min" | "x_max" | "y_min" | "y_max" | "z_min" | "z_max">; "frame": Array<"frame" | "plane" | "axis" | "origin">; "measurement": Array<"measurement" | "measure" | "width" | "height" | "length" | "diameter" | "radius" | "thickness" | "volume" | "area" | "mass" | "bound">; "output": string; "path": Array<"path" | "guide" | "sweep_path" | "rail">; "profile": Array<"profile" | "section" | "sketch" | "loop">; "tool": Array<"tool" | "cutter" | "tool_body">;}; "rule": string; "slots": Array<"body" | "tool" | "profile" | "path" | "frame" | "measurement" | "output">;}; "runtime": {"alternatives": Array<{"evidence": string; "option": string; "outcome": string;}>; "api_version": number; "chosen": string; "limits": {"array_length": number; "call_depth": number; "generated_features": number; "object_keys": number; "output_bytes": number; "source_bytes": number; "steps": number; "string_bytes": number; "wall_time_ms": number;}; "runtime": "cadpad-bounded-js/1"; "second_engine": string;}; "sketch_constraint_evaluator": {"geometry_operations_may_run_solver": boolean; "scope": string; "status": "definition_only"; "supported": Array<"coincident" | "horizontal" | "vertical" | "distance" | "angle" | "radius" | "tangent" | "equal">;}; "storage": {"approval": string; "managed_store": ".cadpad/generators"; "naming": "<sha256>.js"; "rejects": Array<"inline_code" | "arbitrary_path" | "remote_source" | "unknown_field">;}; "thread_standards": {"compliance_claims": boolean; "note": string; "presets": Array<unknown>;}; "units": Array<"mm" | "cm" | "m" | "in">; "versions": {"document": number; "generator_api": number; "kernel": "occt-7.8.1"; "operation": number; "plan": number; "runtime": "cadpad-bounded-js/1"; "worker_protocol": "cadpad-native-1";};};
+export type NativeCapabilities = {"angles": Array<"deg" | "rad">; "document_version": number; "execution_policy": {"approval": string; "export": string; "generated_geometry": string; "generated_logic": string; "native_documents_never_execute_python": boolean;}; "generator_examples": {"api_version": number; "compatibility": string; "examples": Array<{"description": string; "inputs": {"height": {"kind": "parameter"; "parameter": "height";}; "root": {"kind": "parameter"; "parameter": "root";}; "shank": {"kind": "parameter"; "parameter": "shank";}; "tip": {"kind": "parameter"; "parameter": "tip";}; "twist": {"kind": "parameter"; "parameter": "twist";};}; "name": "twisted_blade"; "outputs": Array<"blade" | "shank">; "source": string; "source_digest": "0164ebb5abbce992d88f984b08a7f2bc3099dc56fc3870838d077fab6b3f0fef"; "source_kind": "managed"; "source_path": string;}>; "runtime": "cadpad-bounded-js/1";}; "generators": {"api_version": number; "entry_point": string; "frames": string; "helpers": {"cad.<operation>(key, params, operation?)": string; "cad.emit(key, kind, params, operation?)": string; "cad.feature(key, kind, params, operation?)": string; "cad.lerp(a, b, t)": string; "cad.polar(radius, angle_deg, center?, z?)": string; "cad.rotate2d(point, center, angle_deg)": string; "cad.scale2d(point, center, factor)": string; "cad.vector(x, y, z)": string;}; "limits": {"array_length": number; "call_depth": number; "generated_features": number; "object_keys": number; "output_bytes": number; "source_bytes": number; "steps": number; "string_bytes": number; "wall_time_ms": number;}; "omitted_capabilities": Array<string>; "operations": Array<{"class": "primitive" | "cut" | "finish"; "kind": NativeOperationKind; "operations": Array<"add" | "cut" | "intersect" | "split">; "params": Array<{"default": null | Array<number> | "corner" | "z" | boolean | "auto" | number | "right" | "all" | "top"; "description": string; "maximum": null | number; "minimum": null | number; "name": string; "required": boolean; "type": "lengths3" | "anchor" | "length" | "axis" | "lengths" | "bool" | "count" | "text" | "profile" | "angle" | "path" | "sections" | "angles3" | "edge_selector";}>; "returns": string; "signature": string;}>; "return_contract": {"errors": Array<"GENERATOR_SYNTAX" | "GENERATOR_ERROR" | "GENERATOR_LIMIT" | "GENERATOR_OUTPUT" | "GENERATOR_KEY_COLLISION" | "GENERATOR_INVALID_PARAMETER" | "GENERATOR_SOURCE_MISSING" | "GENERATOR_STORE_CONFLICT" | "GENERATOR_CANCELLED" | "SOURCE_DIGEST_MISMATCH" | "GENERATOR_APPROVAL_REQUIRED" | "UNDECLARED_MEASUREMENT" | "UNSUPPORTED_GENERATOR_API">; "shape": string;}; "runtime": {"id": "cadpad-bounded-js/1"; "state": string;}; "storage": {"examples": string; "examples_version": number; "managed_store": ".cadpad/generators"; "naming": "<sha256>.js"; "rejected": Array<"inline_code" | "arbitrary_path" | "remote_source" | "unknown_field">; "source_contract": string;}; "supported_syntax": Array<string>; "units": {"angle": "deg"; "length": "mm"; "scalar": "unitless";}; "vectors": string;}; "limits": {"document_bytes": number; "expression_bytes": number; "expression_count": number; "expression_list_values": number; "features_per_part": number; "generator_generated_features": number; "generator_source_bytes": number; "generator_steps": number; "occurrences": number; "parameters": number; "parts": number; "worker_metadata_bytes": number;}; "multi_body": {"example": {"cutter_part": {"features": Array<{"id": "feat:profile"; "kind": NativeOperationKind; "params": {"diameter": number; "height": number;};}>; "id": "part:cutter";}; "name": string; "reference": {"expected": "one"; "feature": "feat:hole"; "id": "ref:cutter"; "role": "tool"; "slot": "tool";}; "use": {"kind": NativeOperationKind; "operation": "cut"; "params": {"at": Array<number>; "diameter": number;};};}; "frames": string; "operations": {"add": string; "cut": string; "intersect": string; "split": string;}; "result_selection": Array<"new" | "target" | "all" | "largest">; "tool_consumption": {"lifetime": string; "multi_body": string; "untouched": string;}; "units": {"angle": "deg"; "length": "mm"; "scalar": "unitless";};}; "op_version": number; "operations": Array<{"class": "primitive" | "cut" | "finish"; "description": string; "examples": Array<{"params": Record<string, unknown>;}>; "kind": NativeOperationKind; "operations": Array<"add" | "cut" | "intersect" | "split">; "params": Array<{"default": null | Array<number> | "corner" | "z" | boolean | "auto" | number | "right" | "all" | "top"; "description": string; "maximum": null | number; "minimum": null | number; "name": string; "required": boolean; "type": "lengths3" | "anchor" | "length" | "axis" | "lengths" | "bool" | "count" | "text" | "profile" | "angle" | "path" | "sections" | "angles3" | "edge_selector";}>; "policy": {"cancellation": boolean; "error_codes": Array<"INVALID_PARAMETER" | "UNSUPPORTED_OPERATION" | "MISSING_PARAMETER" | "INVALID_EDIT">; "execution": "isolated_native_worker"; "mutation": "revision_checked_draft"; "published_roles": Array<"top" | "bottom" | "x_min" | "x_max" | "y_min" | "y_max" | "side" | "surface" | "wall" | "body" | "start" | "end" | "inner" | "counterbore_wall" | "countersink" | "floor" | "outer">; "requires_valid_solid": boolean;}; "roles": Array<"top" | "bottom" | "x_min" | "x_max" | "y_min" | "y_max" | "side" | "surface" | "wall" | "body" | "start" | "end" | "inner" | "counterbore_wall" | "countersink" | "floor" | "outer">; "version": number;}>; "protocol": "cadpad-native-1"; "reference_slots": {"roles": {"body": Array<"body" | "side" | "top" | "bottom" | "wall" | "surface" | "inner" | "outer" | "floor" | "start" | "end" | "x_min" | "x_max" | "y_min" | "y_max" | "z_min" | "z_max">; "frame": Array<"frame" | "plane" | "axis" | "origin">; "measurement": Array<"measurement" | "measure" | "width" | "height" | "length" | "diameter" | "radius" | "thickness" | "volume" | "area" | "mass" | "bound">; "output": string; "path": Array<"path" | "guide" | "sweep_path" | "rail">; "profile": Array<"profile" | "section" | "sketch" | "loop">; "tool": Array<"tool" | "cutter" | "tool_body">;}; "rule": string; "slots": Array<"body" | "tool" | "profile" | "path" | "frame" | "measurement" | "output">;}; "runtime": {"alternatives": Array<{"evidence": string; "option": string; "outcome": string;}>; "api_version": number; "chosen": string; "limits": {"array_length": number; "call_depth": number; "generated_features": number; "object_keys": number; "output_bytes": number; "source_bytes": number; "steps": number; "string_bytes": number; "wall_time_ms": number;}; "runtime": "cadpad-bounded-js/1"; "second_engine": string;}; "sketch_constraint_evaluator": {"geometry_operations_may_run_solver": boolean; "scope": string; "status": "definition_only"; "supported": Array<"coincident" | "horizontal" | "vertical" | "distance" | "angle" | "radius" | "tangent" | "equal">;}; "storage": {"approval": string; "managed_store": ".cadpad/generators"; "naming": "<sha256>.js"; "rejects": Array<"inline_code" | "arbitrary_path" | "remote_source" | "unknown_field">;}; "thread_standards": {"compliance_claims": boolean; "note": string; "presets": Array<unknown>;}; "units": Array<"mm" | "cm" | "m" | "in">; "versions": {"document": number; "generator_api": number; "kernel": "cadpad-kernel-0.1"; "operation": number; "plan": number; "runtime": "cadpad-bounded-js/1"; "worker_protocol": "cadpad-native-1";};};
 
 export const NATIVE_SCHEMA: Record<string, unknown> = {
   "$defs": {
@@ -2428,16 +2428,95 @@ export const NATIVE_SCHEMA: Record<string, unknown> = {
                       "edges": {
                         "default": "all",
                         "description": "Which BRep edges the finish applies to",
-                        "enum": [
-                          "all",
-                          "vertical",
-                          "outer_vertical",
-                          "horizontal",
-                          "top",
-                          "bottom",
-                          "x",
-                          "y",
-                          "z"
+                        "oneOf": [
+                          {
+                            "enum": [
+                              "all",
+                              "vertical",
+                              "outer_vertical",
+                              "horizontal",
+                              "top",
+                              "bottom",
+                              "x",
+                              "y",
+                              "z"
+                            ]
+                          },
+                          {
+                            "items": {
+                              "oneOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "between": {
+                                      "items": {
+                                        "pattern": "^[A-Za-z][A-Za-z0-9_.:-]*/[A-Za-z][A-Za-z0-9_.:-]*$",
+                                        "type": "string"
+                                      },
+                                      "maxItems": 2,
+                                      "minItems": 2,
+                                      "type": "array"
+                                    },
+                                    "count": {
+                                      "maximum": 1024,
+                                      "minimum": 1,
+                                      "type": "integer"
+                                    },
+                                    "distance": {
+                                      "$ref": "#/$defs/expression"
+                                    },
+                                    "radius": {
+                                      "$ref": "#/$defs/expression"
+                                    }
+                                  },
+                                  "required": [
+                                    "between"
+                                  ],
+                                  "type": "object"
+                                },
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "count": {
+                                      "maximum": 1024,
+                                      "minimum": 1,
+                                      "type": "integer"
+                                    },
+                                    "distance": {
+                                      "$ref": "#/$defs/expression"
+                                    },
+                                    "keyword": {
+                                      "enum": [
+                                        "all",
+                                        "vertical",
+                                        "outer_vertical",
+                                        "horizontal",
+                                        "top",
+                                        "bottom",
+                                        "x",
+                                        "y",
+                                        "z"
+                                      ]
+                                    },
+                                    "of": {
+                                      "pattern": "^[A-Za-z][A-Za-z0-9_.:-]*/[A-Za-z][A-Za-z0-9_.:-]*$",
+                                      "type": "string"
+                                    },
+                                    "radius": {
+                                      "$ref": "#/$defs/expression"
+                                    }
+                                  },
+                                  "required": [
+                                    "of"
+                                  ],
+                                  "type": "object"
+                                }
+                              ]
+                            },
+                            "maxItems": 64,
+                            "minItems": 1,
+                            "type": "array"
+                          }
                         ],
                         "x-cadpad-type": "EdgeSelector"
                       },
@@ -2491,16 +2570,95 @@ export const NATIVE_SCHEMA: Record<string, unknown> = {
                       "edges": {
                         "default": "all",
                         "description": "Which BRep edges the finish applies to",
-                        "enum": [
-                          "all",
-                          "vertical",
-                          "outer_vertical",
-                          "horizontal",
-                          "top",
-                          "bottom",
-                          "x",
-                          "y",
-                          "z"
+                        "oneOf": [
+                          {
+                            "enum": [
+                              "all",
+                              "vertical",
+                              "outer_vertical",
+                              "horizontal",
+                              "top",
+                              "bottom",
+                              "x",
+                              "y",
+                              "z"
+                            ]
+                          },
+                          {
+                            "items": {
+                              "oneOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "between": {
+                                      "items": {
+                                        "pattern": "^[A-Za-z][A-Za-z0-9_.:-]*/[A-Za-z][A-Za-z0-9_.:-]*$",
+                                        "type": "string"
+                                      },
+                                      "maxItems": 2,
+                                      "minItems": 2,
+                                      "type": "array"
+                                    },
+                                    "count": {
+                                      "maximum": 1024,
+                                      "minimum": 1,
+                                      "type": "integer"
+                                    },
+                                    "distance": {
+                                      "$ref": "#/$defs/expression"
+                                    },
+                                    "radius": {
+                                      "$ref": "#/$defs/expression"
+                                    }
+                                  },
+                                  "required": [
+                                    "between"
+                                  ],
+                                  "type": "object"
+                                },
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "count": {
+                                      "maximum": 1024,
+                                      "minimum": 1,
+                                      "type": "integer"
+                                    },
+                                    "distance": {
+                                      "$ref": "#/$defs/expression"
+                                    },
+                                    "keyword": {
+                                      "enum": [
+                                        "all",
+                                        "vertical",
+                                        "outer_vertical",
+                                        "horizontal",
+                                        "top",
+                                        "bottom",
+                                        "x",
+                                        "y",
+                                        "z"
+                                      ]
+                                    },
+                                    "of": {
+                                      "pattern": "^[A-Za-z][A-Za-z0-9_.:-]*/[A-Za-z][A-Za-z0-9_.:-]*$",
+                                      "type": "string"
+                                    },
+                                    "radius": {
+                                      "$ref": "#/$defs/expression"
+                                    }
+                                  },
+                                  "required": [
+                                    "of"
+                                  ],
+                                  "type": "object"
+                                }
+                              ]
+                            },
+                            "maxItems": 64,
+                            "minItems": 1,
+                            "type": "array"
+                          }
                         ],
                         "x-cadpad-type": "EdgeSelector"
                       }
@@ -4860,7 +5018,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
           "MISSING_PARAMETER",
           "INVALID_EDIT"
         ],
-        "execution": "isolated_occt_worker",
+        "execution": "isolated_native_worker",
         "mutation": "revision_checked_draft",
         "published_roles": [
           "top",
@@ -4950,7 +5108,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
           "MISSING_PARAMETER",
           "INVALID_EDIT"
         ],
-        "execution": "isolated_occt_worker",
+        "execution": "isolated_native_worker",
         "mutation": "revision_checked_draft",
         "published_roles": [
           "side",
@@ -5015,7 +5173,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
           "MISSING_PARAMETER",
           "INVALID_EDIT"
         ],
-        "execution": "isolated_occt_worker",
+        "execution": "isolated_native_worker",
         "mutation": "revision_checked_draft",
         "published_roles": [
           "surface"
@@ -5105,7 +5263,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
           "MISSING_PARAMETER",
           "INVALID_EDIT"
         ],
-        "execution": "isolated_occt_worker",
+        "execution": "isolated_native_worker",
         "mutation": "revision_checked_draft",
         "published_roles": [
           "side",
@@ -5194,7 +5352,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
           "MISSING_PARAMETER",
           "INVALID_EDIT"
         ],
-        "execution": "isolated_occt_worker",
+        "execution": "isolated_native_worker",
         "mutation": "revision_checked_draft",
         "published_roles": [
           "wall",
@@ -5321,7 +5479,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
           "MISSING_PARAMETER",
           "INVALID_EDIT"
         ],
-        "execution": "isolated_occt_worker",
+        "execution": "isolated_native_worker",
         "mutation": "revision_checked_draft",
         "published_roles": [
           "wall",
@@ -5380,7 +5538,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
           "MISSING_PARAMETER",
           "INVALID_EDIT"
         ],
-        "execution": "isolated_occt_worker",
+        "execution": "isolated_native_worker",
         "mutation": "revision_checked_draft",
         "published_roles": [
           "body"
@@ -5492,19 +5650,21 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
           "MISSING_PARAMETER",
           "INVALID_EDIT"
         ],
-        "execution": "isolated_occt_worker",
+        "execution": "isolated_native_worker",
         "mutation": "revision_checked_draft",
         "published_roles": [
           "start",
           "end",
-          "side"
+          "side",
+          "inner"
         ],
         "requires_valid_solid": true
       },
       "roles": [
         "start",
         "end",
-        "side"
+        "side",
+        "inner"
       ],
       "version": 1
     },
@@ -5581,7 +5741,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
           "MISSING_PARAMETER",
           "INVALID_EDIT"
         ],
-        "execution": "isolated_occt_worker",
+        "execution": "isolated_native_worker",
         "mutation": "revision_checked_draft",
         "published_roles": [
           "side",
@@ -5690,7 +5850,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
           "MISSING_PARAMETER",
           "INVALID_EDIT"
         ],
-        "execution": "isolated_occt_worker",
+        "execution": "isolated_native_worker",
         "mutation": "revision_checked_draft",
         "published_roles": [
           "start",
@@ -5798,7 +5958,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
           "MISSING_PARAMETER",
           "INVALID_EDIT"
         ],
-        "execution": "isolated_occt_worker",
+        "execution": "isolated_native_worker",
         "mutation": "revision_checked_draft",
         "published_roles": [
           "start",
@@ -5927,7 +6087,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
           "MISSING_PARAMETER",
           "INVALID_EDIT"
         ],
-        "execution": "isolated_occt_worker",
+        "execution": "isolated_native_worker",
         "mutation": "revision_checked_draft",
         "published_roles": [
           "side"
@@ -6035,7 +6195,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
           "MISSING_PARAMETER",
           "INVALID_EDIT"
         ],
-        "execution": "isolated_occt_worker",
+        "execution": "isolated_native_worker",
         "mutation": "revision_checked_draft",
         "published_roles": [],
         "requires_valid_solid": true
@@ -6113,7 +6273,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
           "MISSING_PARAMETER",
           "INVALID_EDIT"
         ],
-        "execution": "isolated_occt_worker",
+        "execution": "isolated_native_worker",
         "mutation": "revision_checked_draft",
         "published_roles": [],
         "requires_valid_solid": false
@@ -6205,7 +6365,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
           "MISSING_PARAMETER",
           "INVALID_EDIT"
         ],
-        "execution": "isolated_occt_worker",
+        "execution": "isolated_native_worker",
         "mutation": "revision_checked_draft",
         "published_roles": [
           "wall",
@@ -6306,7 +6466,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
           "MISSING_PARAMETER",
           "INVALID_EDIT"
         ],
-        "execution": "isolated_occt_worker",
+        "execution": "isolated_native_worker",
         "mutation": "revision_checked_draft",
         "published_roles": [
           "wall",
@@ -6383,7 +6543,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
           "MISSING_PARAMETER",
           "INVALID_EDIT"
         ],
-        "execution": "isolated_occt_worker",
+        "execution": "isolated_native_worker",
         "mutation": "revision_checked_draft",
         "published_roles": [
           "wall",
@@ -6439,7 +6599,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
           "MISSING_PARAMETER",
           "INVALID_EDIT"
         ],
-        "execution": "isolated_occt_worker",
+        "execution": "isolated_native_worker",
         "mutation": "revision_checked_draft",
         "published_roles": [
           "surface"
@@ -6491,7 +6651,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
           "MISSING_PARAMETER",
           "INVALID_EDIT"
         ],
-        "execution": "isolated_occt_worker",
+        "execution": "isolated_native_worker",
         "mutation": "revision_checked_draft",
         "published_roles": [
           "surface"
@@ -6543,7 +6703,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
           "MISSING_PARAMETER",
           "INVALID_EDIT"
         ],
-        "execution": "isolated_occt_worker",
+        "execution": "isolated_native_worker",
         "mutation": "revision_checked_draft",
         "published_roles": [
           "inner",
@@ -6588,7 +6748,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
           "MISSING_PARAMETER",
           "INVALID_EDIT"
         ],
-        "execution": "isolated_occt_worker",
+        "execution": "isolated_native_worker",
         "mutation": "revision_checked_draft",
         "published_roles": [
           "surface"
@@ -6676,13 +6836,13 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
   "runtime": {
     "alternatives": [
       {
-        "evidence": "the workspace is offline and quickjs-ng is not vendored; adding an engine would add a native dependency without a measured footprint or isolation gain over one contained OCCT worker",
+        "evidence": "the workspace is offline and quickjs-ng is not vendored; adding an engine would add a native dependency without a measured footprint or isolation gain over one contained native worker",
         "option": "QuickJS behind a disabled capability",
         "outcome": "not chosen"
       },
       {
         "evidence": "the kernel worker must stay a typed plan executor; hosting scripts there would give generated code the same process as geometry and break per-evaluation step budgets",
-        "option": "reuse the contained OCCT worker for scripting",
+        "option": "reuse the contained native worker for scripting",
         "outcome": "not chosen"
       },
       {
@@ -6747,7 +6907,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
   "versions": {
     "document": 1,
     "generator_api": 1,
-    "kernel": "occt-7.8.1",
+    "kernel": "cadpad-kernel-0.1",
     "operation": 1,
     "plan": 1,
     "runtime": "cadpad-bounded-js/1",
