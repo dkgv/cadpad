@@ -10,7 +10,7 @@
   "scripts": {
     "dev": "npm run dev -w @cadpad/desktop",
     "build": "npm run build -w @cadpad/desktop",
-    "desktop": "cargo build --locked -p cadpad-core -p cadpad-mcp --bins && npm run tauri -w @cadpad/desktop -- dev",
+    "desktop": "make dev",
     "test:viewer": "node --experimental-strip-types --test packages/viewer/tests/*.test.ts",
     "bench:reference": "node --experimental-strip-types scripts/check_reference_picking.ts",
     "bench:dense-picking": "node --experimental-strip-types scripts/check_dense_picking.ts",
