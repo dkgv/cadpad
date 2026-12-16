@@ -1,0 +1,29 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "edge queries",
+  "units": "mm",
+  "parameters": {},
+  "parts": [
+    {
+      "id": "part:a",
+      "name": "a",
+      "features": [
+        {"id": "feat:base", "kind": "box", "params": {"size": [20, 20, 20]}},
+        {
+          "id": "feat:round",
+          "kind": "fillet",
+          "params": {
+            "radius": 2,
+            "edges": [
+              {"between": ["feat:base/top", "feat:base/x_max"], "count": 1},
+              {"of": "feat:base/top", "keyword": "top", "count": 4}
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "occurrences": [{"id": "occ:a", "name": "a", "part": "part:a"}],
+  "outputs": [{"id": "out:a", "occurrences": ["occ:a"]}]
+}

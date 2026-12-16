@@ -19,9 +19,9 @@ fn scalar_expression(value: &Value) -> bool {
 /// Structural check of one stored parameter value against its registry type.
 /// Value ranges and expression evaluation are checked when the plan resolves;
 /// malformed JSON shapes fail document validation with `INVALID_DOCUMENT`.
-fn param_shape_matches(ty: registry::ParamType, value: &Value) -> bool {
+fn param_shape_matches(param: &registry::ParamSpec, value: &Value) -> bool {
     use registry::ParamType;
-    match ty {
+    match param.ty {
         ParamType::Length
         | ParamType::Angle
         | ParamType::Scalar
@@ -35,7 +35,14 @@ fn param_shape_matches(ty: registry::ParamType, value: &Value) -> bool {
             })
         }
         ParamType::Bool => value.is_boolean(),
-        ParamType::Axis | ParamType::Anchor | ParamType::EdgeSelector => value.is_string(),
+        ParamType::Axis | ParamType::Anchor => value.is_string(),
+        ParamType::EdgeSelector => {
+            value.is_string()
+                || (param.name == "edges"
+                    && value.as_array().is_some_and(|items| {
+                        !items.is_empty() && items.len() <= 64 && items.iter().all(Value::is_object)
+                    }))
+        }
         ParamType::Text => value
             .as_str()
             .is_some_and(|text| !text.is_empty() && text.len() <= 1024),
@@ -492,11 +499,28 @@ impl Document {
                             ),
                         ));
                     };
-                    if !param_shape_matches(param.ty, value) {
+                    if !param_shape_matches(param, value) {
                         return Err(invalid(
                             "INVALID_DOCUMENT",
                             format!(
                                 "Feature `{}` ({}) parameter `{key}` has the wrong shape",
+                                feature.id, feature.kind
+                            ),
+                        )
+                        .with_details(json!({
+                            "feature": feature.id,
+                            "kind": feature.kind,
+                            "parameter": key
+                        })));
+                    }
+                    if param.ty == registry::ParamType::EdgeSelector
+                        && let Err(message) =
+                            registry::validate_edge_selector(value, param.name == "edges")
+                    {
+                        return Err(invalid(
+                            "INVALID_PARAMETER",
+                            format!(
+                                "Feature `{}` ({}) parameter `{key}`: {message}",
                                 feature.id, feature.kind
                             ),
                         )

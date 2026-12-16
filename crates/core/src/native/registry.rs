@@ -374,7 +374,7 @@ const EXTRUDE: OperationSpec = OperationSpec {
             "Stop at an existing solid plane: top or bottom along the extrusion axis",
         ),
     ],
-    roles: &["start", "end", "side"],
+    roles: &["start", "end", "side", "inner"],
     version: OP_VERSION,
     description: "Extrude a closed profile along a principal axis",
 };
@@ -936,8 +936,205 @@ fn type_schema(ty: ParamType) -> Value {
     }
 }
 
+pub const EDGE_KEYWORDS: &[&str] = &[
+    "all",
+    "vertical",
+    "outer_vertical",
+    "horizontal",
+    "top",
+    "bottom",
+    "x",
+    "y",
+    "z",
+];
+
+/// Role syntax for the S1 edge query grammar: `<feature-id>/<role>`.
+pub fn valid_face_role(role: &str) -> bool {
+    let mut parts = role.split('/');
+    let Some(feature) = parts.next() else {
+        return false;
+    };
+    let Some(face_role) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() || feature.is_empty() || face_role.is_empty() {
+        return false;
+    }
+    let valid_part = |part: &str| {
+        let mut chars = part.chars();
+        chars
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic())
+            && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | ':' | '-'))
+    };
+    valid_part(feature) && valid_part(face_role)
+}
+
+fn valid_edge_count(value: &Value) -> bool {
+    match value {
+        Value::Number(number) => number
+            .as_u64()
+            .is_some_and(|count| count >= 1 && count <= 1024),
+        _ => false,
+    }
+}
+
+/// Validate the S1 edge selector grammar. Keyword strings are always accepted;
+/// the query-list form is only accepted for the `edges` parameter.
+pub fn validate_edge_selector(value: &Value, allow_queries: bool) -> std::result::Result<(), String> {
+    if let Some(keyword) = value.as_str() {
+        if EDGE_KEYWORDS.contains(&keyword) {
+            return Ok(());
+        }
+        return Err(format!("unsupported edge selector `{keyword}`"));
+    }
+    if !allow_queries {
+        return Err("edge selector must be a keyword string".into());
+    }
+    let Some(queries) = value.as_array() else {
+        return Err("edge selector must be a keyword string or a list of queries".into());
+    };
+    if queries.is_empty() {
+        return Err("edge query list must not be empty".into());
+    }
+    if queries.len() > 64 {
+        return Err("edge query list has more than 64 queries".into());
+    }
+    for (index, query) in queries.iter().enumerate() {
+        let Some(object) = query.as_object() else {
+            return Err(format!("edge query {index} must be an object"));
+        };
+        for key in object.keys() {
+            if !matches!(
+                key.as_str(),
+                "between" | "of" | "keyword" | "count" | "radius" | "distance"
+            ) {
+                return Err(format!("edge query {index} has unknown key `{key}`"));
+            }
+        }
+        for key in ["radius", "distance"] {
+            if let Some(value) = object.get(key) {
+                let valid = match value {
+                    Value::Number(number) => number.as_f64().is_some_and(f64::is_finite),
+                    Value::String(text) => !text.is_empty() && text.len() <= 1024,
+                    _ => false,
+                };
+                if !valid {
+                    return Err(format!(
+                        "edge query {index} `{key}` must be a finite length expression"
+                    ));
+                }
+            }
+        }
+        if let Some(count) = object.get("count")
+            && !valid_edge_count(count)
+        {
+            return Err(format!("edge query {index} `count` must be an integer >= 1"));
+        }
+        let has_between = object.contains_key("between");
+        let has_of = object.contains_key("of");
+        if has_between == has_of {
+            return Err(format!(
+                "edge query {index} needs exactly one of `between` or `of`"
+            ));
+        }
+        if has_between {
+            if object.contains_key("keyword") {
+                return Err(format!(
+                    "edge query {index} `keyword` is only valid with `of`"
+                ));
+            }
+            let Some(roles) = object.get("between").and_then(Value::as_array) else {
+                return Err(format!("edge query {index} `between` must be a list of two roles"));
+            };
+            if roles.len() != 2 {
+                return Err(format!("edge query {index} `between` needs exactly two roles"));
+            }
+            for role in roles {
+                match role.as_str() {
+                    Some(role) if valid_face_role(role) => {}
+                    _ => {
+                        return Err(format!(
+                            "edge query {index} has a malformed face role"
+                        ));
+                    }
+                }
+            }
+        } else {
+            match object.get("of").and_then(Value::as_str) {
+                Some(role) if valid_face_role(role) => {}
+                _ => {
+                    return Err(format!("edge query {index} has a malformed `of` face role"));
+                }
+            }
+            if let Some(keyword) = object.get("keyword") {
+                match keyword.as_str() {
+                    Some(keyword) if EDGE_KEYWORDS.contains(&keyword) => {}
+                    _ => {
+                        return Err(format!(
+                            "edge query {index} has an unsupported `keyword`"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn edge_selector_schema(allow_queries: bool) -> Value {
+    let keywords = json!(["all","vertical","outer_vertical","horizontal","top","bottom","x","y","z"]);
+    if !allow_queries {
+        return json!({"enum": keywords});
+    }
+    let role_schema = json!({
+        "type":"string",
+        "pattern":"^[A-Za-z][A-Za-z0-9_.:-]*/[A-Za-z][A-Za-z0-9_.:-]*$"
+    });
+    json!({
+        "oneOf":[
+            {"enum": keywords},
+            {
+                "type":"array",
+                "minItems":1,
+                "maxItems":64,
+                "items":{
+                    "oneOf":[
+                        {
+                            "type":"object",
+                            "additionalProperties":false,
+                            "required":["between"],
+                            "properties":{
+                                "between":{"type":"array","minItems":2,"maxItems":2,"items":role_schema},
+                                "count":{"type":"integer","minimum":1,"maximum":1024},
+                                "radius":{"$ref":"#/$defs/expression"},
+                                "distance":{"$ref":"#/$defs/expression"}
+                            }
+                        },
+                        {
+                            "type":"object",
+                            "additionalProperties":false,
+                            "required":["of"],
+                            "properties":{
+                                "of":role_schema,
+                                "keyword":{"enum":keywords},
+                                "count":{"type":"integer","minimum":1,"maximum":1024},
+                                "radius":{"$ref":"#/$defs/expression"},
+                                "distance":{"$ref":"#/$defs/expression"}
+                            }
+                        }
+                    ]
+                }
+            }
+        ]
+    })
+}
+
 pub fn param_schema(param: &ParamSpec) -> Value {
     let mut schema = type_schema(param.ty);
+    if param.ty == ParamType::EdgeSelector {
+        schema = edge_selector_schema(param.name == "edges");
+    }
     // Fixed keyword parameters keep a closed enum even though their stored
     // expression type is Text or Axis.
     if param.name == "frame" && param.ty == ParamType::Text {

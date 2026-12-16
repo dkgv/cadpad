@@ -1132,15 +1132,12 @@ fn validate_param_value(
             }
         }
         T::EdgeSelector => {
-            if !matches!(
-                value.as_str(),
-                Some("all" | "vertical" | "outer_vertical" | "horizontal" | "top" | "bottom" | "x" | "y" | "z")
-            ) {
-                return Err(format!(
-                    "Feature `{feature}` ({kind}) parameter `{}` has an unsupported edge selector",
+            registry::validate_edge_selector(value, param.name == "edges").map_err(|message| {
+                format!(
+                    "Feature `{feature}` ({kind}) parameter `{}`: {message}",
                     param.name
-                ));
-            }
+                )
+            })?;
         }
         T::Text => {
             if !value.is_string() {
@@ -4175,10 +4172,10 @@ pub fn runtime_decision() -> Value {
             {
                 "option": "QuickJS behind a disabled capability",
                 "outcome": "not chosen",
-                "evidence": "the workspace is offline and quickjs-ng is not vendored; adding an engine would add a native dependency without a measured footprint or isolation gain over one contained OCCT worker"
+                "evidence": "the workspace is offline and quickjs-ng is not vendored; adding an engine would add a native dependency without a measured footprint or isolation gain over one contained native worker"
             },
             {
-                "option": "reuse the contained OCCT worker for scripting",
+                "option": "reuse the contained native worker for scripting",
                 "outcome": "not chosen",
                 "evidence": "the kernel worker must stay a typed plan executor; hosting scripts there would give generated code the same process as geometry and break per-evaluation step budgets"
             },

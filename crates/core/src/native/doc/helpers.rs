@@ -277,16 +277,57 @@ pub(super) fn resolve_param(
                     format!("`{label}` must be a non-empty asset key"),
                 )
             }),
-        ParamType::EdgeSelector => match value.as_str() {
-            Some(
-                value @ ("all" | "vertical" | "outer_vertical" | "horizontal" | "top" | "bottom"
-                | "x" | "y" | "z"),
-            ) => Ok(json!(value)),
-            _ => Err(invalid(
-                "INVALID_PARAMETER",
-                format!("`{label}` has an unsupported edge selector"),
-            )),
-        },
+        ParamType::EdgeSelector => {
+            registry::validate_edge_selector(value, label == "edges").map_err(|message| {
+                invalid(
+                    "INVALID_PARAMETER",
+                    format!("`{label}` {message}"),
+                )
+            })?;
+            let mut resolved_selector = value.clone();
+            if let Some(queries) = resolved_selector.as_array_mut() {
+                for query in queries {
+                    let Some(object) = query.as_object_mut() else {
+                        continue;
+                    };
+                    for key in ["radius", "distance"] {
+                        let Some(expression) = object.get(key).cloned() else {
+                            continue;
+                        };
+                        let spec = registry::ParamSpec {
+                            name: if key == "radius" { "radius" } else { "distance" },
+                            ty: ParamType::Length,
+                            required: true,
+                            default: None,
+                            minimum: None,
+                            maximum: None,
+                            description: "",
+                        };
+                        let resolved_value = resolve_scalar(&expression, Dim::Length, &spec, resolved)
+                            .map_err(|error| {
+                                invalid(
+                                    "INVALID_PARAMETER",
+                                    format!("`{label}` query `{key}`: {error}"),
+                                )
+                            })?;
+                        let number = resolved_value.as_f64().ok_or_else(|| {
+                            invalid(
+                                "INVALID_PARAMETER",
+                                format!("`{label}` query `{key}` must be finite"),
+                            )
+                        })?;
+                        if !number.is_finite() || number <= 0.0 {
+                            return Err(invalid(
+                                "INVALID_PARAMETER",
+                                format!("`{label}` query `{key}` must be positive and finite"),
+                            ));
+                        }
+                        object.insert(key.to_string(), json!(number));
+                    }
+                }
+            }
+            Ok(resolved_selector)
+        }
     }
 }
 

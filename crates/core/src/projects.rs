@@ -1476,6 +1476,16 @@ impl Core {
     ) -> Result<Value> {
         let (_, compiled, _, _) = self.native_snapshot(workspace_id, revision).await?;
         let included = included_node_ids(&compiled, filter);
+        let face_roles = {
+            let all = self.workspace(workspace_id).await?;
+            let workspace = all
+                .get(workspace_id)
+                .ok_or_else(|| Error::domain("APP_UNAVAILABLE", "Unknown workspace"))?;
+            published_face_roles(
+                &workspace.stored.revisions.read(revision)?.model,
+                included.as_ref(),
+            )
+        };
         let visible: Vec<&crate::native::doc::Node> = compiled
             .nodes
             .iter()
@@ -1527,6 +1537,7 @@ impl Core {
             "nodes": nodes,
             "reverse_dependencies": reverse_dependencies,
             "parameters": parameters,
+            "face_roles": face_roles,
             "plan_version": crate::native::doc::PLAN_VERSION,
             "capabilities": crate::native::capabilities(),
         });
@@ -2610,6 +2621,58 @@ impl NativeReadFilter {
         }
         Value::Object(summary)
     }
+}
+
+/// Published queryable face roles from the built model's feature map, keyed
+/// by part id then `<feature-id>/<role>`, keeping only `face:N` entities.
+/// Unqualified `top`/`bottom` aliases are omitted because edge queries use
+/// `<feature-id>/<role>`.
+fn published_face_roles(
+    model: &Value,
+    included: Option<&std::collections::BTreeSet<String>>,
+) -> BTreeMap<String, BTreeMap<String, Vec<String>>> {
+    let mut roles: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+    for part in model["parts"].as_array().into_iter().flatten() {
+        let part_id = part["native"]["part"]
+            .as_str()
+            .or_else(|| part["instance_id"].as_str())
+            .unwrap_or("");
+        if part_id.is_empty() {
+            continue;
+        }
+        let part_included =
+            included.is_none_or(|set| set.contains(&format!("part:{part_id}")));
+        let Some(features) = part["features"].as_object() else {
+            continue;
+        };
+        let mut part_roles = BTreeMap::new();
+        for (role, ids) in features {
+            let Some((feature_id, _)) = role.split_once('/') else {
+                continue;
+            };
+            if let Some(set) = included
+                && !part_included
+                && !set.contains(&format!("feature:{part_id}/{feature_id}"))
+            {
+                continue;
+            }
+            let faces: Vec<String> = ids
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|id| id.starts_with("face:"))
+                .map(str::to_owned)
+                .collect();
+            if !faces.is_empty() {
+                part_roles.insert(role.clone(), faces);
+            }
+        }
+        if !part_roles.is_empty() {
+            roles.entry(part_id.to_owned()).or_default().extend(part_roles);
+        }
+    }
+    roles
 }
 
 fn describe_node(
