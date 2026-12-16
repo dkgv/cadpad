@@ -39,6 +39,7 @@ pub mod motion;
 pub mod native;
 pub mod native_admission;
 mod native_views;
+pub mod obj;
 pub mod origins;
 pub mod paths;
 pub mod placements;
