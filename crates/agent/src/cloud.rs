@@ -114,6 +114,9 @@ pub struct CloudService {
     http: reqwest::Client,
 }
 
+pub(crate) const SESSION_EXPIRED_MESSAGE: &str =
+    "Your Cadpad Cloud session expired. Sign in again.";
+
 impl CloudService {
     pub async fn open(credentials: Arc<dyn Credentials>) -> Result<Self> {
         Ok(Self {
@@ -293,7 +296,7 @@ impl CloudService {
         let status = response.status();
         let body = response.bytes().await.map_err(network)?;
         if !status.is_success() {
-            return Err(api_error(status.as_u16(), &body));
+            return Err(self.response_error(status.as_u16(), &body).await);
         }
         serde_json::from_slice(&body).map_err(|error| {
             Error::domain(
@@ -326,7 +329,7 @@ impl CloudService {
         let status = response.status();
         let body = response.bytes().await.map_err(network)?;
         if !status.is_success() {
-            return Err(api_error(status.as_u16(), &body));
+            return Err(self.response_error(status.as_u16(), &body).await);
         }
         serde_json::from_slice(&body).map_err(|error| {
             Error::domain(
@@ -383,7 +386,7 @@ impl CloudService {
         let status = response.status();
         let body = response.bytes().await.map_err(network)?;
         if !status.is_success() {
-            return Err(api_error(status.as_u16(), &body));
+            return Err(self.response_error(status.as_u16(), &body).await);
         }
         let created: Value = serde_json::from_slice(&body).map_err(|error| {
             Error::domain(
@@ -418,7 +421,7 @@ impl CloudService {
             let status = response.status();
             let body = response.bytes().await.map_err(network)?;
             if !status.is_success() {
-                return Err(api_error(status.as_u16(), &body));
+                return Err(self.response_error(status.as_u16(), &body).await);
             }
             let job: JobResponse = serde_json::from_slice(&body).map_err(|error| {
                 Error::domain("NETWORK_ERROR", format!("Invalid job response: {error}"))
@@ -471,6 +474,18 @@ impl CloudService {
                     Error::domain("LLM_NOT_CONFIGURED", "Sign in to Cadpad Cloud in Settings")
                 })
             })
+    }
+
+    /// A rejected bearer key cannot be recovered by retrying. Remove the stale
+    /// credential so the app returns to its signed-out state and can mint a
+    /// fresh key through browser sign-in.
+    async fn response_error(&self, status: u16, body: &[u8]) -> Error {
+        if status == 401 {
+            let credentials = self.credentials.clone();
+            let _ = tokio::task::spawn_blocking(move || credentials.delete()).await;
+            return Error::domain("LLM_NOT_CONFIGURED", SESSION_EXPIRED_MESSAGE);
+        }
+        api_error(status, body)
     }
 }
 
@@ -612,5 +627,121 @@ mod tests {
         assert_eq!(body["conversation_id"], "conv-1");
         assert_eq!(body["turn_id"], "turn-1");
         assert_eq!(body["rating"], -1);
+    }
+
+    struct ExpiringCredentials {
+        key: std::sync::Mutex<Option<String>>,
+    }
+    impl Credentials for ExpiringCredentials {
+        fn get(&self) -> Result<Option<Secret>> {
+            match self.key.lock().unwrap().clone() {
+                Some(key) => Ok(Some(Secret::new(key)?)),
+                None => Ok(None),
+            }
+        }
+        fn set(&self, secret: Secret) -> Result<()> {
+            *self.key.lock().unwrap() = Some(secret.expose().to_string());
+            Ok(())
+        }
+        fn delete(&self) -> Result<()> {
+            *self.key.lock().unwrap() = None;
+            Ok(())
+        }
+    }
+
+    async fn unauthorized_server() -> (String, tokio::task::JoinHandle<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut request = String::new();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse::<usize>().unwrap();
+                }
+                request.push_str(&line);
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).await.unwrap();
+            let response = br#"{"error":{"code":"unauthorized","message":"Valid Bearer API key or Firebase ID token required"}}"#;
+            reader
+                .get_mut()
+                .write_all(
+                    format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        response.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            reader.get_mut().write_all(response).await.unwrap();
+            request
+        });
+        (format!("http://{address}"), server)
+    }
+
+    #[tokio::test]
+    async fn unauthorized_account_clears_the_stale_key() {
+        let (base_url, server) = unauthorized_server().await;
+        let credentials = Arc::new(ExpiringCredentials {
+            key: std::sync::Mutex::new(Some("cpd_stale".into())),
+        });
+        let cloud = CloudService {
+            endpoints: Endpoints {
+                base_url,
+                auth_frontend_url: String::new(),
+            },
+            credentials: credentials.clone(),
+            http: reqwest::Client::new(),
+        };
+        let error = cloud.account().await.unwrap_err();
+        assert_eq!(error.code(), "LLM_NOT_CONFIGURED");
+        assert!(error.to_string().contains("session expired"));
+        assert!(credentials.get().unwrap().is_none());
+        let request = server.await.unwrap();
+        assert!(request.starts_with("GET /v1/account "));
+    }
+
+    #[tokio::test]
+    async fn unauthorized_generation_clears_the_stale_key() {
+        let (base_url, server) = unauthorized_server().await;
+        let credentials = Arc::new(ExpiringCredentials {
+            key: std::sync::Mutex::new(Some("cpd_stale".into())),
+        });
+        let cloud = CloudService {
+            endpoints: Endpoints {
+                base_url,
+                auth_frontend_url: String::new(),
+            },
+            credentials: credentials.clone(),
+            http: reqwest::Client::new(),
+        };
+        let error = cloud
+            .generate_from_image(
+                vec![137, 80, 78, 71],
+                "image/png".into(),
+                Some("bracket".into()),
+                Some("bracket.png".into()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "LLM_NOT_CONFIGURED");
+        assert!(error.to_string().contains("session expired"));
+        assert!(credentials.get().unwrap().is_none());
+        let request = server.await.unwrap();
+        assert!(request.starts_with("POST /v1/generate "));
+        assert!(
+            request
+                .to_lowercase()
+                .contains("authorization: bearer cpd_stale")
+        );
     }
 }

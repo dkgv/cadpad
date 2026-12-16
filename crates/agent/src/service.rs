@@ -1754,6 +1754,22 @@ impl AgentService {
         } else {
             result
         };
+        // A rejected Cadpad Cloud key cannot be retried; clear it so the next
+        // turn prompts for browser sign-in instead of failing the same way.
+        let result = match result {
+            Err(error)
+                if settings.backend == Backend::CadpadCloud
+                    && error.code() == "LLM_AUTHENTICATION_FAILED" =>
+            {
+                let credentials = credentials_for(&self.inner.credentials, settings.backend);
+                let _ = tokio::task::spawn_blocking(move || credentials.delete()).await;
+                Err(Error::domain(
+                    "LLM_NOT_CONFIGURED",
+                    crate::cloud::SESSION_EXPIRED_MESSAGE,
+                ))
+            }
+            other => other,
+        };
         self.inner.core.revoke_actor(&turn.actor).await;
         // No terminal cancellation state before all owned native jobs stop.
         loop {
