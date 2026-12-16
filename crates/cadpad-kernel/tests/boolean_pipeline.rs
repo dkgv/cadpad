@@ -755,3 +755,83 @@ fn p6_and_p10_benchmark_report() {
         }
     }
 }
+
+#[test]
+fn compound_cut_distributes_over_components_and_keeps_valid_closed_solids() {
+    let mut topo = Topology::new();
+    let left = make_box_solid(
+        &mut topo,
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(10.0, 10.0, 10.0),
+    );
+    let right = make_box_solid(
+        &mut topo,
+        Point3::new(10.0, 0.0, 0.0),
+        Point3::new(20.0, 10.0, 10.0),
+    );
+    let compound = topo.add_compound(&[left, right]).unwrap();
+    let tool = make_box_solid(
+        &mut topo,
+        Point3::new(7.0, 3.0, -5.0),
+        Point3::new(12.0, 7.0, 15.0),
+    );
+    let result = boolean_solids(&topo, compound, tool, BooleanOp::Cut).unwrap();
+    assert_eq!(result.solids.len(), 2);
+    assert_close(result_volume(&result), 1800.0, "compound cut volume");
+}
+
+#[test]
+fn disjoint_cut_passthrough_copies_only_the_operand_subshape() {
+    let mut topo = Topology::new();
+    let kept = make_box_solid(
+        &mut topo,
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(10.0, 10.0, 10.0),
+    );
+    let far = make_box_solid(
+        &mut topo,
+        Point3::new(30.0, 0.0, 0.0),
+        Point3::new(40.0, 10.0, 10.0),
+    );
+    let result = boolean_solids(&topo, kept, far, BooleanOp::Cut).unwrap();
+    assert_valid_result(&result);
+    assert_eq!(result.solids.len(), 1);
+    assert_close(result_volume(&result), 1000.0, "disjoint cut volume");
+}
+
+#[test]
+fn curved_box_with_two_parallel_cylinder_holes_stays_valid() {
+    let mut topo = Topology::new();
+    let plate = make_box_solid(
+        &mut topo,
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(10.0, 10.0, 10.0),
+    );
+    let first = make_cylinder_solid(
+        &mut topo,
+        Point3::new(3.0, -2.0, 5.0),
+        Direction3::Y,
+        1.0,
+        14.0,
+    );
+    let second = make_cylinder_solid(
+        &mut topo,
+        Point3::new(7.0, -2.0, 5.0),
+        Direction3::Y,
+        1.0,
+        14.0,
+    );
+    let cut_one = boolean_solids(&topo, plate, first, BooleanOp::Cut).unwrap();
+    assert_valid_result(&cut_one);
+    let mut merged = cut_one.topology.clone();
+    let root = cut_one.shape.unwrap();
+    let second = merged.append(&topo, second);
+    let cut_two = boolean_solids(&merged, root, second, BooleanOp::Cut).unwrap();
+    assert_valid_result(&cut_two);
+    assert_eq!(cut_two.solids.len(), 1);
+    assert_close(
+        result_volume(&cut_two),
+        1000.0 - 2.0 * PI * 1.0 * 1.0 * 10.0,
+        "two parallel cylinder holes volume",
+    );
+}

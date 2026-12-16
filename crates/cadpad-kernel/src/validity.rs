@@ -683,7 +683,7 @@ impl<'a> ValidityChecker<'a> {
                 (a.y + b.y + c.y) / 3.0,
                 (a.z + b.z + c.z) / 3.0,
             );
-            let centroid_2d = project_point_2d(centroid, normal, outer_points[0]);
+            let centroid_2d = project_point_2d(centroid, normal, Point3::ORIGIN);
             let in_hole = hole_polygons.iter().any(|polygon| {
                 point_in_polygon(polygon, centroid_2d) == PointLocation::Inside
             });
@@ -993,7 +993,7 @@ fn project_points_2d(points: &[Point3], normal: Vector3) -> Vec<Point2> {
     if points.is_empty() {
         return Vec::new();
     }
-    let origin = points[0];
+    let origin = Point3::ORIGIN;
     let Some((u, v)) = basis_for_normal(normal) else {
         return points.iter().map(|point| Point2::new(point.x, point.y)).collect();
     };

@@ -41,12 +41,19 @@ use crate::predicates::{PointLocation, point_in_polygon};
 use crate::spatial::{Bvh, expand_aabb};
 use crate::stitching::{EdgeFragment, FaceFragment, StitchError, Stitcher};
 use crate::surfaces::{ParameterCurve, Plane};
-use crate::tolerance::{ANGULAR_TOLERANCE_RAD, CONFUSION_TOLERANCE_MM};
+use crate::tolerance::{ANGULAR_TOLERANCE_RAD, CONFUSION_TOLERANCE_MM, RAY_GRAZING_COSINE_TOLERANCE};
 use crate::topology::{
     Orientation, PlanarSurface, Shape, ShapeId, ShapeKind, SurfaceHandle, Topology,
     TopologyError,
 };
 use crate::validity::{ValidityChecker, ValidityFailure};
+
+/// Boolean coordinate tolerance scale. Legacy millimetre coordinates can
+/// produce sub-micron sliver edges at near-coincident boundaries; merging
+/// vertices within this small multiple of F2 confusion keeps those boolean
+/// results topologically closed while staying well inside the accumulated
+/// entity tolerance growth policy.
+const BOOLEAN_TOLERANCE_FACTOR: f64 = 16.0;
 
 /// Supported boolean operations on solids.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -261,11 +268,25 @@ pub fn boolean_solids_with_strategy(
     op: BooleanOp,
     strategy: BooleanStrategy,
 ) -> Result<BooleanResult, BooleanError> {
+    if matches!(op, BooleanOp::Cut | BooleanOp::Common)
+        && let (Some(aabb_a), Some(aabb_b)) =
+            (shape_aabb(topo, solid_a), shape_aabb(topo, solid_b))
+        && !aabb_interiors_overlap(aabb_a, aabb_b)
+    {
+        return if op == BooleanOp::Cut {
+            passthrough_boolean_result(topo, solid_a)
+        } else {
+            Ok(empty_boolean_result())
+        };
+    }
+    if let Some(result) = boolean_compound_operands(topo, solid_a, solid_b, op, strategy)? {
+        return Ok(result);
+    }
     if !solid_is_planar(topo, solid_a) || !solid_is_planar(topo, solid_b) {
         return boolean_solids_curved(topo, solid_a, solid_b, op);
     }
 
-    let tol = CONFUSION_TOLERANCE_MM;
+    let tol = CONFUSION_TOLERANCE_MM * BOOLEAN_TOLERANCE_FACTOR;
     let mut vmap = SharedVertexMap::new(tol);
 
     let mut solid_a_data = extract_solid_data(topo, solid_a, &mut vmap, tol)?;
@@ -533,6 +554,288 @@ impl FaceRecord {
 struct SolidData {
     edges: Vec<EdgeRecord>,
     faces: Vec<FaceRecord>,
+}
+
+fn empty_boolean_result() -> BooleanResult {
+    BooleanResult {
+        topology: Topology::new(),
+        shape: None,
+        solids: Vec::new(),
+        shells: Vec::new(),
+        face_origins: Vec::new(),
+    }
+}
+
+/// Flatten a compound occurrence into leaf occurrences with their composed
+/// placements and orientations. Non-compound leaves are kept as-is.
+fn compound_operand_children(topo: &Topology, root: Shape) -> Vec<Shape> {
+    fn flatten(
+        topo: &Topology,
+        shape: Shape,
+        parent_placement: Transform3,
+        parent_orientation: Orientation,
+        out: &mut Vec<Shape>,
+    ) {
+        let placement = parent_placement.compose(shape.placement());
+        let orientation = parent_orientation.compose(shape.orientation());
+        if matches!(topo.kind(shape.id()), Some(ShapeKind::Compound))
+            && let Some(children) = topo.compound_children(shape)
+            && !children.is_empty()
+        {
+            for &child in children {
+                flatten(topo, child, placement, orientation, out);
+            }
+            return;
+        }
+        out.push(Shape::new(shape.id(), orientation, placement));
+    }
+
+    let mut children = Vec::new();
+    flatten(
+        topo,
+        root,
+        Transform3::IDENTITY,
+        Orientation::Forward,
+        &mut children,
+    );
+    children
+}
+
+/// Execute a compound boolean by distributing the operation over the
+/// compound's separate solids. Each component keeps its own closed topology,
+/// so touching or overlapping components never share stitched edges.
+fn boolean_compound_operands(
+    topo: &Topology,
+    solid_a: Shape,
+    solid_b: Shape,
+    op: BooleanOp,
+    strategy: BooleanStrategy,
+) -> Result<Option<BooleanResult>, BooleanError> {
+    if !matches!(op, BooleanOp::Cut | BooleanOp::Common) {
+        return Ok(None);
+    }
+    let a_compound = matches!(topo.kind(solid_a.id()), Some(ShapeKind::Compound));
+    let b_compound = matches!(topo.kind(solid_b.id()), Some(ShapeKind::Compound));
+    if !a_compound && !b_compound {
+        return Ok(None);
+    }
+    if a_compound {
+        let children = compound_operand_children(topo, solid_a);
+        if children.is_empty() {
+            return Err(BooleanError::EmptyInput(solid_a.id()));
+        }
+        let mut results = Vec::with_capacity(children.len());
+        for child in children {
+            results.push(boolean_solids_with_strategy(
+                topo, child, solid_b, op, strategy,
+            )?);
+        }
+        return combine_boolean_results(results).map(Some);
+    }
+    let children = compound_operand_children(topo, solid_b);
+    if children.is_empty() {
+        return Err(BooleanError::EmptyInput(solid_b.id()));
+    }
+    match op {
+        BooleanOp::Cut => boolean_batch_cut_with_policy(
+            topo,
+            solid_a,
+            &children,
+            BooleanOp::Cut,
+            BatchPolicy::SEQUENTIAL,
+        )
+        .map(Some),
+        BooleanOp::Common => {
+            let mut results = Vec::with_capacity(children.len());
+            for child in children {
+                results.push(boolean_solids_with_strategy(
+                    topo, solid_a, child, op, strategy,
+                )?);
+            }
+            combine_boolean_results(results).map(Some)
+        }
+        BooleanOp::Fuse => Ok(None),
+    }
+}
+
+/// Merge independent boolean results into one compound result, preserving
+/// each solid and shell as its own closed component.
+fn combine_boolean_results(results: Vec<BooleanResult>) -> Result<BooleanResult, BooleanError> {
+    let mut topology = Topology::new();
+    let mut shapes = Vec::new();
+    let mut solids = Vec::new();
+    let mut shells = Vec::new();
+    let mut face_origins = Vec::new();
+    for result in results {
+        let Some(root) = result.shape else {
+            continue;
+        };
+        let original_root = root.id();
+        let appended_root = topology.append(&result.topology, root);
+        let remap = |id: ShapeId| {
+            Topology::append_offset(original_root, appended_root.id(), id)
+        };
+        for &solid in &result.solids {
+            solids.push(Shape::new(
+                remap(solid.id()),
+                solid.orientation(),
+                solid.placement(),
+            ));
+        }
+        for &shell in &result.shells {
+            shells.push(Shape::new(
+                remap(shell.id()),
+                shell.orientation(),
+                shell.placement(),
+            ));
+        }
+        for origin in &result.face_origins {
+            let mut origin = *origin;
+            origin.face = remap(origin.face);
+            face_origins.push(origin);
+        }
+        if result.solids.is_empty() {
+            shapes.push(appended_root);
+        } else {
+            shapes.extend(result.solids.iter().map(|&solid| {
+                Shape::new(remap(solid.id()), solid.orientation(), solid.placement())
+            }));
+        }
+    }
+    if shapes.is_empty() {
+        return Ok(empty_boolean_result());
+    }
+    let shape = if shapes.len() == 1 {
+        Some(shapes[0])
+    } else {
+        Some(topology.add_compound(&shapes)?)
+    };
+    Ok(BooleanResult {
+        topology,
+        shape,
+        solids,
+        shells,
+        face_origins,
+    })
+}
+
+/// True when the interiors of two axis-aligned boxes overlap with positive
+/// volume. Touching faces, edges or corners do not count.
+fn aabb_interiors_overlap(a: Aabb3, b: Aabb3) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let threshold = CONFUSION_TOLERANCE_MM * BOOLEAN_TOLERANCE_FACTOR;
+    (a.max.x.min(b.max.x) - a.min.x.max(b.min.x)) > threshold
+        && (a.max.y.min(b.max.y) - a.min.y.max(b.min.y)) > threshold
+        && (a.max.z.min(b.max.z) - a.min.z.max(b.min.z)) > threshold
+}
+
+/// Conservative boundary AABB for a shape occurrence. Returns `None` when a
+/// face type could extend beyond its boundary loops (sphere, torus, NURBS) or
+/// when geometry cannot be read, so callers fall back to the full pipeline.
+fn shape_aabb(topo: &Topology, shape: Shape) -> Option<Aabb3> {
+    let mut faces = Vec::new();
+    collect_faces_with_placement(
+        topo,
+        shape,
+        Transform3::IDENTITY,
+        Orientation::Forward,
+        &mut faces,
+    );
+    if faces.is_empty() {
+        return None;
+    }
+    let mut aabb = Aabb3::empty();
+    let mut any = false;
+    for face in faces {
+        match face_surface_geom(topo, face) {
+            Some(SurfaceGeom::Plane(_) | SurfaceGeom::Cylinder(_) | SurfaceGeom::Cone(_)) => {}
+            _ => return None,
+        }
+        let mut wires = Vec::new();
+        wires.push(topo.face_outer_wire(face)?);
+        if let Some(inners) = topo.face_inner_wires(face) {
+            wires.extend_from_slice(inners);
+        }
+        for wire in wires {
+            let wire_placement = face.placement().compose(wire.placement());
+            let edges = topo.wire_edges(wire)?;
+            for &edge in edges {
+                let edge_placement = wire_placement.compose(edge.placement());
+                let geom = edge_curve_geom(topo, edge)?;
+                let range = topo.edge_parameter_range(edge)?;
+                let curve = WCurve::new(geom).transformed(&edge_placement);
+                let edge_aabb = curve.aabb(range.0, range.1);
+                if !edge_aabb.is_empty() {
+                    aabb.include_aabb(edge_aabb);
+                    any = true;
+                }
+            }
+        }
+    }
+    if any { Some(aabb) } else { None }
+}
+
+fn collect_solids_shells(
+    topo: &Topology,
+    shape: Shape,
+    solids: &mut Vec<Shape>,
+    shells: &mut Vec<Shape>,
+) {
+    match topo.kind(shape.id()) {
+        Some(ShapeKind::Solid) => {
+            solids.push(shape);
+            if let Some(solid_shells) = topo.solid_shells(shape) {
+                for &shell in solid_shells {
+                    shells.push(Shape::new(
+                        shell.id(),
+                        shape.orientation().compose(shell.orientation()),
+                        shape.placement().compose(shell.placement()),
+                    ));
+                }
+            }
+        }
+        Some(ShapeKind::Shell) => shells.push(shape),
+        Some(ShapeKind::Compound) => {
+            if let Some(children) = topo.compound_children(shape) {
+                for &child in children {
+                    collect_solids_shells(
+                        topo,
+                        Shape::new(
+                            child.id(),
+                            shape.orientation().compose(child.orientation()),
+                            shape.placement().compose(child.placement()),
+                        ),
+                        solids,
+                        shells,
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Copy a shape unchanged into a fresh result topology (used when a Cut tool
+/// lies completely outside the operand's interior).
+fn passthrough_boolean_result(
+    topo: &Topology,
+    shape: Shape,
+) -> Result<BooleanResult, BooleanError> {
+    let (topology, root) = topo
+        .extract_subshape(shape)
+        .ok_or(BooleanError::EmptyInput(shape.id()))?;
+    let mut solids = Vec::new();
+    let mut shells = Vec::new();
+    collect_solids_shells(&topology, root, &mut solids, &mut shells);
+    Ok(BooleanResult {
+        topology,
+        shape: Some(root),
+        solids,
+        shells,
+        face_origins: Vec::new(),
+    })
 }
 
 fn extract_solid_data(
@@ -1286,7 +1589,8 @@ fn split_face_arrangement(
         let cw_area = cw.area.abs();
         let mut best_parent: Option<(usize, f64)> = None;
         for (idx, ccw) in ccw_cycles.iter().enumerate() {
-            if ccw.area <= cw_area + tol * tol {
+            let area_tol = tol * (ccw.area.abs() + cw_area).max(1.0);
+            if ccw.area <= cw_area + area_tol {
                 continue;
             }
             if point_in_polygon(&ccw.pts_2d, test_pt) == PointLocation::Inside {
@@ -1310,7 +1614,8 @@ fn split_face_arrangement(
         let nested_in_sibling_hole = candidate_holes.iter().any(|&(other_idx, other_parent)| {
             other_idx != cw_idx
                 && other_parent == parent_idx
-                && cw_cycles[other_idx].area.abs() > cw_area + tol * tol
+                && cw_cycles[other_idx].area.abs()
+                    > cw_area + tol * (cw_area + cw_cycles[other_idx].area.abs()).max(1.0)
                 && point_in_polygon(&cw_cycles[other_idx].pts_2d, test_pt) == PointLocation::Inside
         });
         if !nested_in_sibling_hole {
@@ -1325,16 +1630,30 @@ fn split_face_arrangement(
         }
     }
 
-    ccw_cycles
-        .into_iter()
-        .zip(holes_for_ccw)
-        .map(|(ccw, holes)| FaceFrag {
+    let mut frags = Vec::with_capacity(ccw_cycles.len());
+    for (ccw, holes) in ccw_cycles.into_iter().zip(holes_for_ccw) {
+        if !holes.is_empty() {
+            let holes_2d: Vec<Vec<Point2>> = holes
+                .iter()
+                .map(|verts| {
+                    verts
+                        .iter()
+                        .map(|&v| face.project(vmap.point(v)))
+                        .collect()
+                })
+                .collect();
+            if interior_samples_2d(&ccw.pts_2d, &holes_2d, tol).is_empty() {
+                continue;
+            }
+        }
+        frags.push(FaceFrag {
             face_idx,
             outer_verts: ccw.verts,
             hole_verts: holes,
             barrier_edges: barrier_edges.clone(),
-        })
-        .collect()
+        });
+    }
+    frags
 }
 
 fn segment_intersection_2d(
@@ -2425,7 +2744,7 @@ pub fn boolean_batch_cut_with_policy(
     op: BooleanOp,
     policy: BatchPolicy,
 ) -> Result<BooleanResult, BooleanError> {
-    let tol = CONFUSION_TOLERANCE_MM;
+    let tol = CONFUSION_TOLERANCE_MM * BOOLEAN_TOLERANCE_FACTOR;
     if tools.is_empty() {
         if op == BooleanOp::Common {
             return Ok(BooleanResult {
@@ -3162,7 +3481,7 @@ fn boolean_solids_curved(
     solid_b: Shape,
     op: BooleanOp,
 ) -> Result<BooleanResult, BooleanError> {
-    let tol = CONFUSION_TOLERANCE_MM;
+    let tol = CONFUSION_TOLERANCE_MM * BOOLEAN_TOLERANCE_FACTOR;
     let mut vmap = SharedVertexMap::new(tol);
 
     let mut sa = extract_curved_solid(topo, solid_a, &mut vmap, tol)?;
@@ -4550,18 +4869,27 @@ fn split_curved_face_arrangement(
         })
         .collect();
 
-    // Assign interior CW hole cycles to their smallest enclosing CCW fragment.
+    // Assign interior CW hole cycles to their smallest strictly enclosing CCW
+    // fragment. The twin CCW cycle of the hole itself has equal area and must
+    // not swallow its own hole boundary.
     for (hole_edges, hole_uv, _) in neg_cycles {
-        let Some(test_pt) = hole_uv.first().copied() else {
+        let Some(test_pt) = interior_samples_2d(&hole_uv, &[], utol)
+            .first()
+            .copied()
+        else {
             continue;
         };
+        let hole_area = polygon_signed_area_2d(&hole_uv).abs();
         let mut best: Option<(usize, f64)> = None;
         for (idx, frag) in frags.iter().enumerate() {
-            if point_in_polygon(&frag.outer_uv, test_pt) == PointLocation::Inside {
-                let area = polygon_signed_area_2d(&frag.outer_uv);
-                if best.is_none_or(|(_, best_a)| area < best_a) {
-                    best = Some((idx, area));
-                }
+            let area = polygon_signed_area_2d(&frag.outer_uv);
+            if area <= hole_area + utol {
+                continue;
+            }
+            if point_in_polygon(&frag.outer_uv, test_pt) == PointLocation::Inside
+                && best.is_none_or(|(_, best_a)| area < best_a)
+            {
+                best = Some((idx, area));
             }
         }
         if let Some((idx, _)) = best {
@@ -4570,7 +4898,20 @@ fn split_curved_face_arrangement(
         }
     }
 
-    Ok(frags)
+    // The arrangement also yields the positive cycles that bound the original
+    // face's inner loops (the hole disks). Those regions are outside the face
+    // domain and must not become independent fragments.
+    let mut kept = Vec::with_capacity(frags.len());
+    for frag in frags {
+        let samples = interior_samples_2d(&frag.outer_uv, &frag.holes_uv, utol);
+        if let Some(sample) = samples.first()
+            && point_in_face_uv_strict(face, *sample)
+        {
+            kept.push(frag);
+        }
+    }
+
+    Ok(kept)
 }
 
 fn departure_angle(pts: &[Point2]) -> f64 {
@@ -4670,7 +5011,7 @@ fn classify_point_in_curved_solid(
                 if let Some(uv) = face.surf.inverse(p_hit) {
                     if let Some(n) = face.surf.normal(uv) {
                         if let Some(un) = n.normalize() {
-                            if un.as_vector().dot(dir.as_vector()).abs() < 1.0e-4 {
+                            if un.as_vector().dot(dir.as_vector()).abs() < RAY_GRAZING_COSINE_TOLERANCE {
                                 ambiguous = true;
                                 break 'faces;
                             }

@@ -36,6 +36,10 @@ pub const CONFUSION_TOLERANCE_MM: f64 = 1e-7;
 /// Angular tolerance in radians for parallelism and orthogonality tests.
 pub const ANGULAR_TOLERANCE_RAD: f64 = 1e-12;
 
+/// Absolute direction-dot threshold below which a ray and surface normal are
+/// treated as grazing during curved-solid ray classification.
+pub const RAY_GRAZING_COSINE_TOLERANCE: f64 = 1.0e-4;
+
 /// Linear tolerance added per non-rigid reconstruction step of an entity.
 pub const OPERATION_TOLERANCE_GROWTH_MM: f64 = 1e-9;
 

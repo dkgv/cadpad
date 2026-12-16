@@ -819,6 +819,89 @@ impl Topology {
         remap(root)
     }
 
+    /// Copy only the subshape reachable from `root` into a fresh topology,
+    /// compacting record ids and preserving pcurve bindings on kept faces/edges.
+    pub fn extract_subshape(&self, root: Shape) -> Option<(Topology, Shape)> {
+        let traversal = self.traverse(root)?;
+        let mut ids: Vec<ShapeId> = traversal
+            .vertices
+            .into_iter()
+            .chain(traversal.edges)
+            .chain(traversal.wires)
+            .chain(traversal.faces)
+            .chain(traversal.shells)
+            .chain(traversal.solids)
+            .chain(traversal.compounds)
+            .collect();
+        ids.sort_unstable();
+        let mapping: BTreeMap<ShapeId, ShapeId> = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (*id, ShapeId(index as u32)))
+            .collect();
+        let mut topology = Topology::new();
+        for id in ids {
+            let record = self.records.get(id.index())?;
+            let remap = |shape: Shape| Shape {
+                id: mapping[&shape.id],
+                ..shape
+            };
+            let body = match &record.body {
+                ShapeBody::Vertex(vertex) => ShapeBody::Vertex(vertex.clone()),
+                ShapeBody::Edge(edge) => ShapeBody::Edge(EdgeData {
+                    curve: edge.curve.clone(),
+                    parameter_range: edge.parameter_range,
+                    start: remap(edge.start),
+                    end: remap(edge.end),
+                }),
+                ShapeBody::Wire(wire) => ShapeBody::Wire(WireData {
+                    edges: wire.edges.iter().map(|edge| remap(*edge)).collect(),
+                    closed: wire.closed,
+                }),
+                ShapeBody::Face(face) => ShapeBody::Face(FaceData {
+                    outer_wire: remap(face.outer_wire),
+                    inner_wires: face.inner_wires.iter().map(|wire| remap(*wire)).collect(),
+                    surface: face.surface.clone(),
+                }),
+                ShapeBody::Shell(shell) => ShapeBody::Shell(ShellData {
+                    faces: shell.faces.iter().map(|face| remap(*face)).collect(),
+                }),
+                ShapeBody::Solid(solid) => ShapeBody::Solid(SolidData {
+                    shells: solid.shells.iter().map(|shell| remap(*shell)).collect(),
+                }),
+                ShapeBody::Compound(compound) => ShapeBody::Compound(CompoundData {
+                    children: compound
+                        .children
+                        .iter()
+                        .map(|child| remap(*child))
+                        .collect(),
+                }),
+            };
+            topology.records.push(ShapeRecord {
+                kind: record.kind,
+                body,
+                ref_count: record.ref_count,
+            });
+        }
+        for binding in &self.pcurves {
+            if let (Some(&face), Some(&edge)) =
+                (mapping.get(&binding.face), mapping.get(&binding.edge))
+            {
+                topology.pcurves.push(FacePcurveBinding {
+                    face,
+                    edge,
+                    orientation: binding.orientation,
+                    pcurve: binding.pcurve.clone(),
+                });
+            }
+        }
+        let root = Shape {
+            id: *mapping.get(&root.id)?,
+            ..root
+        };
+        Some((topology, root))
+    }
+
     /// Remap a record id of an arena appended with [`Topology::append`],
     /// given the id the appended root received and the root's original id.
     pub fn append_offset(original_root: ShapeId, appended_root: ShapeId, id: ShapeId) -> ShapeId {
