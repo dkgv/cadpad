@@ -1007,17 +1007,13 @@ fn face_role_map(brep: &BrepShape) -> BTreeMap<ShapeId, Vec<String>> {
 
 fn build_compound_with_cuts(compound: &crate::compound::CompoundShape, feature_id: &str) -> Option<BrepShape> {
     if compound.shapes.is_empty() {
-        eprintln!("DIAG empty compound");
         return None;
     }
     let mut topology = Topology::new();
     let mut roots = Vec::new();
     let mut roles = BTreeMap::new();
     for child in &compound.shapes {
-        let Some(converted) = to_brep(child) else {
-            eprintln!("DIAG child conversion failed: kind={} feature={}", child.kind(), child.feature_id());
-            return None;
-        };
+        let converted = to_brep(child)?;
         let appended = topology.append(&converted.topology, converted.root);
         for (id, role_list) in face_role_map(&converted) {
             roles.insert(
@@ -1032,25 +1028,17 @@ fn build_compound_with_cuts(compound: &crate::compound::CompoundShape, feature_i
     } else {
         topology.add_compound(&roots).ok()?
     };
-    let built = BrepShape::new(feature_id, topology, root, roles);
-    let Ok(built) = built else {
-        eprintln!("DIAG base BrepShape failed for feature {}", feature_id);
-        return None;
-    };
-    let mut current = Shape::Brep(Box::new(built));
-    for (i, cut) in compound.cuts.iter().enumerate() {
-        match crate::brep::brep_boolean(
+    let mut current = Shape::Brep(Box::new(
+        BrepShape::new(feature_id, topology, root, roles).ok()?,
+    ));
+    for cut in &compound.cuts {
+        current = crate::brep::brep_boolean(
             &current,
             cut,
             cadpad_kernel::boolean::BooleanOp::Cut,
             cut.feature_id(),
-        ) {
-            Ok(next) => current = next,
-            Err(err) => {
-                eprintln!("DIAG cut {i} ({} kind={}) failed on compound {}: code={} msg={}", cut.feature_id(), cut.kind(), feature_id, err.code, err.message);
-                return None;
-            }
-        }
+        )
+        .ok()?;
     }
     to_brep(&current)
 }
