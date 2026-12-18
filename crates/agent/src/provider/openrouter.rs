@@ -16,6 +16,9 @@ const MAX_REASONING_BYTES: usize = 512 * 1024;
 const MAX_TOOL_INPUT_BYTES: usize = 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
+/// Output cap Cadpad Cloud accepts per request (cadpad-backend `internal/api/llm.go`).
+const MANAGED_MAX_TOKENS: u32 = 32768;
+
 pub struct OpenRouter {
     client: reqwest::Client,
     endpoint: reqwest::Url,
@@ -87,8 +90,14 @@ impl OpenRouter {
         for message in &request.messages {
             messages.extend(wire_message(message));
         }
+        // Cadpad Cloud rejects requests above its own output cap.
+        let max_tokens = if self.managed {
+            request.max_tokens.min(MANAGED_MAX_TOKENS)
+        } else {
+            request.max_tokens
+        };
         let mut body = json!({
-            "max_tokens": request.max_tokens,
+            "max_tokens": max_tokens,
             "messages": messages,
             "stream": true,
             // Modeling needs tool calling; do not route to an endpoint that drops it.
@@ -697,6 +706,24 @@ mod tests {
         let headers = server.await.unwrap().to_lowercase();
         assert!(headers.contains("x-cadpad-conversation-id: conv-test"));
         assert!(headers.contains("x-cadpad-turn-id: turn-test"));
+    }
+
+    #[test]
+    fn managed_cloud_clamps_output_cap_to_backend_limit() {
+        let key = || Secret::new("test-secret".into()).unwrap();
+        let request = ProviderRequest {
+            system: "system".into(),
+            messages: vec![Message::text(Role::User, "hi".into())],
+            tools: vec![],
+            max_tokens: 65536,
+            conversation_id: None,
+            turn_id: None,
+        };
+        let endpoint = "http://127.0.0.1:9/v1/chat/completions";
+        let managed = OpenRouter::connect(endpoint, "cadpad-cloud".into(), key(), true).unwrap();
+        assert_eq!(managed.body(&request)["max_tokens"], MANAGED_MAX_TOKENS);
+        let direct = OpenRouter::connect(endpoint, "some/model".into(), key(), false).unwrap();
+        assert_eq!(direct.body(&request)["max_tokens"], 65536);
     }
 }
 

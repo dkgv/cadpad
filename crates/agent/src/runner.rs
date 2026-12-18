@@ -236,12 +236,7 @@ pub struct CoreTools {
 #[async_trait]
 impl ToolExecutor for CoreTools {
     async fn call(&self, name: &str, args: Value) -> Result<Value> {
-        if args["workspace_id"] != self.workspace {
-            return Err(Error::domain(
-                "WORKSPACE_MISMATCH",
-                "Agent calls must target the workspace selected when this turn started",
-            ));
-        }
+        let args = pin_workspace(name, args, &self.workspace)?;
         self.core
             .dispatch(
                 &ToolContext {
@@ -253,6 +248,53 @@ impl ToolExecutor for CoreTools {
             .await
     }
 }
+/// Keep every agent call on the turn's workspace. Workspace-scoped tools get
+/// the turn's workspace when the model omits it and are refused when it names
+/// another; tools without workspace scope (such as `native_schema`) run
+/// without the field, which their argument schema would otherwise reject.
+fn pin_workspace(name: &str, mut args: Value, workspace: &str) -> Result<Value> {
+    let mismatch = || {
+        Error::domain(
+            "WORKSPACE_MISMATCH",
+            "Agent calls must target the workspace selected when this turn started",
+        )
+    };
+    let scoped = cadpad_core::tools::definition(cadpad_core::tools::canonical_name(name))
+        .map(|tool| tool.input_schema["properties"].get("workspace_id").is_some());
+    let Some(scoped) = scoped else {
+        // Unknown to the shared catalog: keep the strict check.
+        return if args["workspace_id"] == workspace {
+            Ok(args)
+        } else {
+            Err(mismatch())
+        };
+    };
+    let Some(fields) = args.as_object_mut() else {
+        return Ok(args);
+    };
+    match fields.get("workspace_id") {
+        None | Some(Value::Null) => {
+            if scoped {
+                fields.insert("workspace_id".into(), Value::from(workspace));
+            } else {
+                fields.remove("workspace_id");
+            }
+        }
+        Some(given) if given == workspace => {
+            if !scoped {
+                fields.remove("workspace_id");
+            }
+        }
+        Some(_) => return Err(mismatch()),
+    }
+    Ok(args)
+}
+/// Output cap for one provider reply. Large typed edits (a batch of feature
+/// updates) need room; a reply that still hits it is retried in smaller parts.
+const MAX_REPLY_TOKENS: u32 = 16384;
+/// Truncated replies tolerated in one turn before it stops.
+const MAX_REPLY_CUTOFFS: u32 = 2;
+const CUTOFF_NOTE: &str = "Your previous reply hit the output token limit and was discarded; none of its tool calls ran. Redo it in smaller steps: keep reasoning brief, send one edit per edit_native call chained by draft_id and document_digest, and pass build=true only on the last one.";
 pub struct RunInput {
     pub workspace: String,
     pub actor: String,
@@ -397,6 +439,7 @@ pub async fn run(
     let mut calls = 0;
     let mut failures = 0;
     let mut repairs = 0;
+    let mut cutoffs = 0;
     let mut native_edits = NativeEditChain::default();
     let mut text = String::new();
     let mut artifacts = vec![];
@@ -414,7 +457,7 @@ pub async fn run(
             system,
             messages: messages.clone(),
             tools: catalog.definitions(),
-            max_tokens: 8192,
+            max_tokens: MAX_REPLY_TOKENS,
             conversation_id: Some(conversation_id.clone()),
             turn_id: Some(turn_id.clone()),
         };
@@ -455,10 +498,21 @@ pub async fn run(
         core.ensure_actor_active(&actor)?;
         match reply.stop {
             StopReason::MaxTokens => {
-                return Err(Error::domain(
-                    "AGENT_LIMIT",
-                    "Provider reply reached its token limit; partial tool inputs were not executed",
-                ));
+                cutoffs += 1;
+                if cutoffs > MAX_REPLY_CUTOFFS {
+                    return Err(Error::domain(
+                        "AGENT_LIMIT",
+                        "Provider reply reached its token limit; partial tool inputs were not executed",
+                    ));
+                }
+                // Drop the truncated reply (its tool inputs are incomplete) and
+                // ask for the same work in smaller pieces.
+                if let Some(last) = messages.last_mut() {
+                    last.content.push(Block::Text {
+                        text: CUTOFF_NOTE.to_owned(),
+                    });
+                }
+                continue;
             }
             StopReason::Refusal => {
                 return Err(Error::domain(
@@ -699,6 +753,29 @@ pub async fn run(
     ))
 }
 
+#[cfg(test)]
+mod workspace_pin_tests {
+    use super::*;
+
+    #[test]
+    fn unscoped_tools_run_without_workspace() {
+        let args = pin_workspace("native_schema", json!({"operation":"box"}), "ws").unwrap();
+        assert_eq!(args, json!({"operation":"box"}));
+        let args = pin_workspace("native_schema", json!({"workspace_id":"ws"}), "ws").unwrap();
+        assert_eq!(args, json!({}));
+        assert!(pin_workspace("native_schema", json!({"workspace_id":"other"}), "ws").is_err());
+    }
+
+    #[test]
+    fn scoped_tools_stay_on_the_turn_workspace() {
+        let args = pin_workspace("get_selection", json!({}), "ws").unwrap();
+        assert_eq!(args["workspace_id"], "ws");
+        let args = pin_workspace("get_selection", json!({"workspace_id":"ws"}), "ws").unwrap();
+        assert_eq!(args["workspace_id"], "ws");
+        assert!(pin_workspace("get_selection", json!({"workspace_id":"other"}), "ws").is_err());
+        assert!(pin_workspace("not_a_tool", json!({}), "ws").is_err());
+    }
+}
 #[cfg(test)]
 mod native_transaction_tests {
     use super::*;
