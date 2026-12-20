@@ -1,6 +1,44 @@
 use super::*;
-use super::exec::{section_measurements, stl_face_triangles};
+use super::exec::{section_measurements, strip_derived_part_data, stl_face_triangles};
 use crate::{Core, Job, worker::WorkerConfig};
+
+#[test]
+fn get_project_projection_drops_bulky_lineage_and_face_rollups() {
+    let mut project = json!({
+        "workspace_id": "ws",
+        "model": {
+            "parts": [{
+                "instance_id": "thrust_frame",
+                "name": "thrust_frame",
+                "volume": 12.0,
+                "features": {"feat:base/top": ["face:0"]},
+                "dimensions": [],
+                "lineage": {"feat:base": {"generated": ["face:0"]}},
+                "feature_kinds": {"base": {"entity": "face"}},
+                "face_areas": [1.0],
+                "face_perimeters": [4.0],
+                "face_curved_perimeters": [0.0],
+                "mesh": {"buffers": {}}
+            }]
+        }
+    });
+    strip_derived_part_data(&mut project);
+    let part = &project["model"]["parts"][0];
+    for field in [
+        "lineage",
+        "feature_kinds",
+        "face_areas",
+        "face_perimeters",
+        "face_curved_perimeters",
+        "mesh",
+    ] {
+        assert!(part.get(field).is_none(), "expected {field} to be dropped");
+    }
+    assert_eq!(part["instance_id"], json!("thrust_frame"));
+    assert_eq!(part["volume"], json!(12.0));
+    assert_eq!(part["features"]["feat:base/top"], json!(["face:0"]));
+    assert_eq!(part["dimensions"], json!([]));
+}
 
 #[test]
 fn k01_native_catalog_publishes_versioned_policy_limits_and_examples() {

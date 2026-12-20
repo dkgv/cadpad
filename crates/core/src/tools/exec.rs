@@ -3,6 +3,33 @@ use crate::{Core, Error, Result};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+/// Per-part internal data that is not part of the `get_project` contract and
+/// can dwarf the rest of the payload on native assemblies (full history
+/// lineage alone is often over a megabyte). Agents measure faces with
+/// `inspect` and read lineage slices with `native_graph` instead.
+const DERIVED_PART_FIELDS: [&str; 6] = [
+    "mesh",
+    "lineage",
+    "feature_kinds",
+    "face_areas",
+    "face_perimeters",
+    "face_curved_perimeters",
+];
+
+pub(super) fn strip_derived_part_data(project: &mut Value) {
+    let Some(parts) = project["model"]["parts"].as_array_mut() else {
+        return;
+    };
+    for part in parts {
+        let Some(part) = part.as_object_mut() else {
+            continue;
+        };
+        for field in DERIVED_PART_FIELDS {
+            part.remove(field);
+        }
+    }
+}
+
 impl Core {
     pub async fn dispatch(
         &self,
@@ -46,13 +73,7 @@ impl Core {
                 match args.workspace_id {
                     Some(workspace) => {
                         let mut project = self.get_project(&workspace).await?;
-                        if let Some(parts) = project["model"]["parts"].as_array_mut() {
-                            for part in parts {
-                                if let Some(part) = part.as_object_mut() {
-                                    part.remove("mesh");
-                                }
-                            }
-                        }
+                        strip_derived_part_data(&mut project);
                         if let Some(activity) = project["activity"].as_array_mut() {
                             if activity.len() > 20 {
                                 activity.drain(..activity.len() - 20);
