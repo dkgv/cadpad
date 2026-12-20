@@ -5,7 +5,7 @@ import {LENGTH_UNIT_LABEL,setLengthUnit,useLengthUnit,type LengthUnit} from './u
 import {accountInitials,accountPlanLabel,type CloudAccount} from './account-badge';
 
 export type CliDetection={backend:string;installed:boolean;authenticated:boolean;path?:string;detail:string};
-export type AgentSettings={provider:string;backend?:string;model:string;turn_timeout_minutes:number;configured:boolean;credential_storage:string;cli?:CliDetection[];bridge_available?:boolean};
+export type AgentSettings={provider:string;backend?:string;model:string;turn_timeout_minutes:number;max_reply_tokens?:number;configured:boolean;credential_storage:string;cli?:CliDetection[];bridge_available?:boolean};
 export type CloudSettings={base_url:string;configured:boolean;credential_storage:string};
 export type ModelChoice={id:string;label:string};
 export type McpSettings={config:unknown;bridge_installed:boolean;sessions:{id:string;client_name:string;connected:boolean;calls:number}[]};
@@ -74,6 +74,7 @@ type Props={
   onApiKey:(value:string)=>void;
   onSave:()=>void;
   onSaveTurnTimeout:(minutes:number)=>Promise<boolean>;
+  onSaveMaxReplyTokens:(tokens:number)=>Promise<boolean>;
   onForgetKey:()=>void;
   onSignInCloud:()=>void;
   onForgetCloudKey:()=>void;
@@ -86,7 +87,7 @@ type Props={
 
 export function SettingsDialog({
   open,dialogRef,agentBackend,modelId,apiKey,savingProvider,cleaningCache,providerSettings,cloudSettings,cloudAccount,signingInCloud,mcpSettings,models,
-  onClose,onBackend,onModel,onApiKey,onSave,onSaveTurnTimeout,onForgetKey,onSignInCloud,onForgetCloudKey,onRecheck,onCleanCache,onExternalOpen,onDisconnect,onError,
+  onClose,onBackend,onModel,onApiKey,onSave,onSaveTurnTimeout,onSaveMaxReplyTokens,onForgetKey,onSignInCloud,onForgetCloudKey,onRecheck,onCleanCache,onExternalOpen,onDisconnect,onError,
 }:Props){
   const [copied,setCopied]=useState(false);
   const [customModel,setCustomModel]=useState(false);
@@ -97,6 +98,12 @@ export function SettingsDialog({
   const draftMinutes=Number(turnTimeoutDraft);
   const canSaveTurnTimeout=!savingProvider&&!savingTurnTimeout&&turnTimeoutDraft!==null&&draftMinutes!==savedTurnTimeout;
   const turnTimeoutHelpId=useId();
+  const [replyTokensDraft,setReplyTokensDraft]=useState<string|null>(null);
+  const [savingReplyTokens,setSavingReplyTokens]=useState(false);
+  const savedReplyTokens=providerSettings?.max_reply_tokens;
+  const draftReplyTokens=Number(replyTokensDraft);
+  const canSaveReplyTokens=!savingProvider&&!savingReplyTokens&&replyTokensDraft!==null&&Number.isInteger(draftReplyTokens)&&draftReplyTokens>=1024&&draftReplyTokens<=200000&&draftReplyTokens!==savedReplyTokens;
+  const replyTokensHelpId=useId();
   const lengthUnit=useLengthUnit();
   const cli=providerSettings?.cli?.find(item=>item.backend===agentBackend);
   const managed=agentBackend==='cadpad_cloud';
@@ -109,7 +116,7 @@ export function SettingsDialog({
   useEffect(()=>{if(!copied)return;const timer=window.setTimeout(()=>setCopied(false),1600);return()=>window.clearTimeout(timer);},[copied]);
   useEffect(()=>{setCustomModel(false);},[agentBackend]);
   // Each opening starts on the primary tab; leaving the dialog releases the live MCP session feed.
-  useEffect(()=>{if(!open){setTab('agent');setTurnTimeoutDraft(null);}},[open]);
+  useEffect(()=>{if(!open){setTab('agent');setTurnTimeoutDraft(null);setReplyTokensDraft(null);}},[open]);
   useEffect(()=>{onExternalOpen(open&&tab==='agent');},[open,tab,onExternalOpen]);
   const catalog=models??[];
   const known=!!modelId&&catalog.some(model=>model.id===modelId);
@@ -159,6 +166,17 @@ export function SettingsDialog({
       if(await onSaveTurnTimeout(draftMinutes))setTurnTimeoutDraft(null);
     }finally{
       setSavingTurnTimeout(false);
+    }
+  }
+
+  async function saveReplyTokens(event:React.FormEvent<HTMLFormElement>){
+    event.preventDefault();
+    if(!canSaveReplyTokens)return;
+    setSavingReplyTokens(true);
+    try{
+      if(await onSaveMaxReplyTokens(draftReplyTokens))setReplyTokensDraft(null);
+    }finally{
+      setSavingReplyTokens(false);
     }
   }
 
@@ -237,6 +255,19 @@ export function SettingsDialog({
               </button>
             </div>
           </form>
+          {api&&<form className="provider-settings settings-section" onSubmit={saveReplyTokens}>
+            <label>Max reply length (tokens)
+              <input type="number" min={1024} max={200000} step={1024} required aria-describedby={replyTokensHelpId}
+                value={replyTokensDraft??savedReplyTokens??''} disabled={savedReplyTokens===undefined||savingReplyTokens}
+                onChange={event=>setReplyTokensDraft(event.target.value)}/>
+            </label>
+            <p className="muted" id={replyTokensHelpId}>Most output the assistant may write in one reply, including thinking and tool calls, for {apiLabel} API requests. Keep it within your model’s output limit. A cut-off reply is retried in smaller steps.</p>
+            <div className="settings-inline-actions">
+              <button type="submit" disabled={!canSaveReplyTokens}>
+                {savingReplyTokens?'Saving…':'Save reply length'}
+              </button>
+            </div>
+          </form>}
           <section className="settings-section">
             <header className="settings-section-header">
               <strong>External agents</strong>

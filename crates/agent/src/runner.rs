@@ -27,6 +27,9 @@ pub struct Limits {
     pub job_timeout: Duration,
     /// How long a turn may go without text or thinking before it is stopped.
     pub turn_timeout: Duration,
+    /// Output cap for one provider reply. Large typed edits (a batch of feature
+    /// updates) need room; a reply that still hits it is retried in smaller parts.
+    pub reply_tokens: u32,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -39,6 +42,7 @@ impl Default for Limits {
             context_bytes: 2 * 1024 * 1024,
             job_timeout: Duration::from_secs(180),
             turn_timeout: Duration::from_secs(600),
+            reply_tokens: DEFAULT_REPLY_TOKENS,
         }
     }
 }
@@ -289,9 +293,8 @@ fn pin_workspace(name: &str, mut args: Value, workspace: &str) -> Result<Value> 
     }
     Ok(args)
 }
-/// Output cap for one provider reply. Large typed edits (a batch of feature
-/// updates) need room; a reply that still hits it is retried in smaller parts.
-const MAX_REPLY_TOKENS: u32 = 16384;
+/// Default output cap for one provider reply; API-key users can change it.
+pub const DEFAULT_REPLY_TOKENS: u32 = 16384;
 /// Truncated replies tolerated in one turn before it stops.
 const MAX_REPLY_CUTOFFS: u32 = 2;
 const CUTOFF_NOTE: &str = "Your previous reply hit the output token limit and was discarded; none of its tool calls ran. Redo it in smaller steps: keep reasoning brief, send one edit per edit_native call chained by draft_id and document_digest, and pass build=true only on the last one.";
@@ -457,7 +460,7 @@ pub async fn run(
             system,
             messages: messages.clone(),
             tools: catalog.definitions(),
-            max_tokens: MAX_REPLY_TOKENS,
+            max_tokens: limits.reply_tokens,
             conversation_id: Some(conversation_id.clone()),
             turn_id: Some(turn_id.clone()),
         };

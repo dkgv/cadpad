@@ -216,9 +216,7 @@ async fn builtin_loop_repairs_inspects_captures_refines_exports_and_keeps_creden
         return;
     };
     let temp = tempfile::tempdir().unwrap();
-    let core = Core::open(temp.path().join("core"), native)
-        .await
-        .unwrap();
+    let core = Core::open(temp.path().join("core"), native).await.unwrap();
     let ws = core.create_workspace("user").await.unwrap();
     let other = core.create_workspace("user").await.unwrap();
     let (endpoint, http_server) = policy_server(Arc::new(Script::new())).await;
@@ -366,9 +364,9 @@ impl Provider for SlowNative {
             (
                 "edit_native",
                 json!({"workspace_id":ws,"revision":base,"edit":{"kind":"add_feature","part":"part:body",
-                    "feature":{"id":"feat:many","kind":"hole_pattern","params":{
-                        "diameter":0.4,"at":[1,1],"columns":64,"rows":64,"spacing_x":1.5,"spacing_y":1.5
-                    }}}}),
+                "feature":{"id":"feat:many","kind":"hole_pattern","params":{
+                    "diameter":0.4,"at":[1,1],"columns":64,"rows":64,"spacing_x":1.5,"spacing_y":1.5
+                }}}}),
             )
         } else {
             *draft = last_result(&request)["draft_id"].as_str().unwrap().into();
@@ -409,7 +407,12 @@ async fn stop_waits_for_native_termination_and_preserves_the_committed_model() {
             if let Some(revision) = job.resulting_revision {
                 break revision;
             }
-            assert_ne!(job.state, cadpad_core::JobState::Failed, "{:?}", job.diagnostics);
+            assert_ne!(
+                job.state,
+                cadpad_core::JobState::Failed,
+                "{:?}",
+                job.diagnostics
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -594,7 +597,8 @@ impl Provider for RepeatedFailure {
                     "feature":{"id":"feat:round","kind":"fillet","params":{"radius":500,"edges":"vertical"}}}})
         } else {
             if *step == 1 {
-                *self.draft.lock().unwrap() = last_result(&request)["draft_id"].as_str().unwrap().into();
+                *self.draft.lock().unwrap() =
+                    last_result(&request)["draft_id"].as_str().unwrap().into();
             }
             json!({"workspace_id":context["workspace_id"],"expected_base_revision":context["revision"],"draft_id":*self.draft.lock().unwrap()})
         };
@@ -617,9 +621,7 @@ async fn repeated_build_failures_stop_at_the_budget_and_history_recovers_without
         return;
     };
     let temp = tempfile::tempdir().unwrap();
-    let core = Core::open(temp.path().join("core"), native)
-        .await
-        .unwrap();
+    let core = Core::open(temp.path().join("core"), native).await.unwrap();
     let ws = core.create_workspace("user").await.unwrap();
     let original = core.get_project(&ws).await.unwrap()["revision"].clone();
     let credentials = Arc::new(MemoryCredentials::default());
@@ -1721,7 +1723,10 @@ async fn k05_token_budget_stops_a_turn_and_preserves_the_last_valid_model() {
     assert_eq!(finished.state, TurnState::Failed);
     let error = finished.error.unwrap();
     assert_eq!(error["code"], "AGENT_LIMIT");
-    assert!(error["message"].as_str().unwrap().contains("token budget"), "{error}");
+    assert!(
+        error["message"].as_str().unwrap().contains("token budget"),
+        "{error}"
+    );
 }
 
 struct RepeatedToolError;
@@ -1788,4 +1793,82 @@ async fn k05_repair_attempt_limit_stops_a_failing_repair_loop() {
             .contains("repair-attempt limit"),
         "{error}"
     );
+}
+
+/// Records the reply cap of each request and ends the turn.
+struct RecordReplyCap(Mutex<Vec<u32>>);
+#[async_trait]
+impl Provider for RecordReplyCap {
+    async fn respond(
+        &self,
+        request: ProviderRequest,
+        _: watch::Receiver<bool>,
+        _: EmitText,
+        _activity: OutputClock,
+    ) -> Result<ProviderReply> {
+        self.0.lock().unwrap().push(request.max_tokens);
+        Ok(ProviderReply {
+            content: vec![Block::Text {
+                text: "Done.".into(),
+            }],
+            stop: StopReason::EndTurn,
+            usage: None,
+        })
+    }
+}
+#[tokio::test]
+async fn saved_reply_cap_reaches_api_provider_requests() {
+    let temp = tempfile::tempdir().unwrap();
+    let core = Core::open(temp.path().join("core"), config())
+        .await
+        .unwrap();
+    let workspace = core.create_workspace("user").await.unwrap();
+    let agent_root = temp.path().join("agent");
+    let credentials = Arc::new(MemoryCredentials::default());
+    let provider = Arc::new(RecordReplyCap(Mutex::new(vec![])));
+    let factory = Arc::new(Factory(provider.clone()));
+    let service = AgentService::open(
+        core.clone(),
+        agent_root.clone(),
+        credentials.clone(),
+        factory.clone(),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    for tokens in [0, 1023, 200_001] {
+        assert_eq!(
+            service
+                .set_max_reply_tokens(tokens)
+                .await
+                .unwrap_err()
+                .code(),
+            "INVALID_PARAMETER"
+        );
+    }
+    service.set_max_reply_tokens(40_000).await.unwrap();
+    let settings = service
+        .configure(
+            "openrouter_api".into(),
+            "some/model".into(),
+            Some("private-api-key".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(settings["max_reply_tokens"].as_u64(), Some(40_000));
+    drop(service);
+
+    // The cap survives a restart and is sent with each request.
+    let service = AgentService::open(
+        core.clone(),
+        agent_root,
+        credentials,
+        factory,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    let turn = service.start(workspace, "Hello".into()).await.unwrap();
+    assert_eq!(terminal(&service, &turn).await.state, TurnState::Succeeded);
+    assert_eq!(*provider.0.lock().unwrap(), vec![40_000]);
 }

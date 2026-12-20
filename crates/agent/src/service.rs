@@ -29,7 +29,13 @@ pub struct Settings {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     turn_timeout_minutes: Option<NonZeroU16>,
+    /// Output cap for one reply on API-key providers; Cadpad Cloud sets its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_reply_tokens: Option<u32>,
 }
+/// Bounds for the user-set reply cap: below this, ordinary edits get cut off;
+/// above it, no current provider accepts the request.
+const REPLY_TOKENS_RANGE: std::ops::RangeInclusive<u32> = 1024..=200_000;
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnState {
@@ -456,6 +462,15 @@ impl AgentService {
             .unwrap_or(self.inner.limits.turn_timeout)
     }
 
+    fn reply_tokens(&self, settings: &Settings) -> u32 {
+        match settings.backend {
+            Backend::AnthropicApi | Backend::OpenRouterApi => settings
+                .max_reply_tokens
+                .unwrap_or(self.inner.limits.reply_tokens),
+            _ => self.inner.limits.reply_tokens,
+        }
+    }
+
     pub async fn settings(&self) -> Result<Value> {
         let settings = self.inner.settings.lock().await.clone();
         let detections = cli::detect_all().await;
@@ -483,6 +498,7 @@ impl AgentService {
             "backend": settings.backend.as_str(),
             "model": if settings.backend == Backend::CadpadCloud { "" } else { cli::selected_model(&settings.model) },
             "turn_timeout_minutes": self.turn_timeout(&settings).as_secs_f64() / 60.0,
+            "max_reply_tokens": settings.max_reply_tokens.unwrap_or(self.inner.limits.reply_tokens),
             "configured": configured,
             "credential_storage": if settings.backend.is_cli() {"local_cli"} else {"system_keychain"},
             "cli": detections,
@@ -541,6 +557,7 @@ impl AgentService {
                 model
             },
             turn_timeout_minutes: settings.turn_timeout_minutes,
+            max_reply_tokens: settings.max_reply_tokens,
         };
         write_json(&self.inner.root.join("settings.json"), &next).await?;
         *settings = next;
@@ -558,6 +575,25 @@ impl AgentService {
         let mut settings = self.inner.settings.lock().await;
         let mut next = settings.clone();
         next.turn_timeout_minutes = Some(minutes);
+        write_json(&self.inner.root.join("settings.json"), &next).await?;
+        *settings = next;
+        Ok(())
+    }
+
+    pub async fn set_max_reply_tokens(&self, tokens: u32) -> Result<()> {
+        if !REPLY_TOKENS_RANGE.contains(&tokens) {
+            return Err(Error::domain(
+                "INVALID_PARAMETER",
+                format!(
+                    "Enter a reply length between {} and {} tokens",
+                    REPLY_TOKENS_RANGE.start(),
+                    REPLY_TOKENS_RANGE.end()
+                ),
+            ));
+        }
+        let mut settings = self.inner.settings.lock().await;
+        let mut next = settings.clone();
+        next.max_reply_tokens = Some(tokens);
         write_json(&self.inner.root.join("settings.json"), &next).await?;
         *settings = next;
         Ok(())
@@ -1481,6 +1517,7 @@ impl AgentService {
         let actor = turn.actor.clone();
         let limits = Limits {
             turn_timeout: self.turn_timeout(&settings),
+            reply_tokens: self.reply_tokens(&settings),
             ..self.inner.limits.clone()
         };
         let timeout = limits.turn_timeout;

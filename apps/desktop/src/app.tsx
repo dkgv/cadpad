@@ -1014,6 +1014,17 @@ export function App({host}:{host?:SessionHost}={}) {
       return false;
     }
   }
+  async function saveAgentMaxReplyTokens(tokens:number){
+    setError('');
+    try{
+      await invoke('set_agent_max_reply_tokens',{tokens});
+      setProviderSettings(settings=>settings?{...settings,max_reply_tokens:tokens}:settings);
+      return true;
+    }catch(error){
+      setError(message(error));
+      return false;
+    }
+  }
   async function signInCloud(){
     setSigningInCloud(true);setError('');
     try{
@@ -2676,6 +2687,7 @@ export function App({host}:{host?:SessionHost}={}) {
       onApiKey={setApiKey}
       onSave={()=>void saveProvider()}
       onSaveTurnTimeout={saveAgentTurnTimeout}
+      onSaveMaxReplyTokens={saveAgentMaxReplyTokens}
       onForgetKey={()=>invoke('forget_agent_key').then(()=>{if(providerSettings)setProviderSettings({...providerSettings,configured:false});setApiKey('');}).catch(e=>setError(message(e)))}
       onSignInCloud={()=>void signInCloud()}
       onForgetCloudKey={()=>void signOutCloud()}

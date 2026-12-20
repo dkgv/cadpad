@@ -19,6 +19,13 @@ pub async fn set_agent_turn_timeout(
     agent.set_turn_timeout(minutes).await.map_err(error)
 }
 #[tauri::command]
+pub async fn set_agent_max_reply_tokens(
+    agent: State<'_, AgentService>,
+    tokens: u32,
+) -> Result<(), Value> {
+    agent.set_max_reply_tokens(tokens).await.map_err(error)
+}
+#[tauri::command]
 pub async fn agent_models(
     agent: State<'_, AgentService>,
     backend: Option<String>,

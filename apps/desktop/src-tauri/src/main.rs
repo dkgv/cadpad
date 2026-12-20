@@ -8,7 +8,8 @@ use builtin::{
     agent_chat, agent_conversation, agent_models, agent_rate_message, agent_revert_chat,
     agent_settings, agent_start, agent_stop, agent_turn, cloud_account, cloud_generate,
     cloud_generate_into_workspace, cloud_settings, cloud_sign_in, cloud_stage_variant,
-    configure_agent, connect_agent, forget_agent_key, forget_cloud_key, set_agent_turn_timeout,
+    configure_agent, connect_agent, forget_agent_key, forget_cloud_key, set_agent_max_reply_tokens,
+    set_agent_turn_timeout,
 };
 mod files;
 mod git_status;
@@ -424,6 +425,7 @@ fn main() {
             agent_models,
             agent_settings,
             set_agent_turn_timeout,
+            set_agent_max_reply_tokens,
             configure_agent,
             forget_agent_key,
             agent_start,
