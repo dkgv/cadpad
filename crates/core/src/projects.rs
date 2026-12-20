@@ -958,8 +958,8 @@ impl Core {
     }
 
     /// Stage STEP bytes as a managed import asset, declare the asset on the
-    /// native document, add a `step_import` feature to the first local part
-    /// (creating one when none exists), validate, persist and start a build.
+    /// native document, add a new part holding a single `step_import`
+    /// feature, validate, persist and start a build.
     pub async fn import_native_step_bytes(
         &self,
         workspace_id: &str,
@@ -1040,78 +1040,63 @@ impl Core {
                 },
             );
             let mut edits = Vec::new();
-            let existing_part = document
-                .parts
-                .iter()
-                .find(|part| part.link.is_none())
-                .map(|part| part.id.clone());
-            let target_part = match existing_part {
-                Some(part) => part,
-                None => {
-                    let mut part_id = "part:imported".to_string();
-                    let mut index = 1;
-                    while document.parts.iter().any(|part| part.id == part_id) {
-                        index += 1;
-                        part_id = format!("part:imported-{index}");
-                    }
-                    let mut occurrence_id = "occ:imported".to_string();
-                    let mut index = 1;
-                    while document
-                        .occurrences
-                        .iter()
-                        .any(|item| item.id == occurrence_id)
-                    {
-                        index += 1;
-                        occurrence_id = format!("occ:imported-{index}");
-                    }
-                    let mut occurrence_name = "imported".to_string();
-                    let mut index = 1;
-                    while document
-                        .occurrences
-                        .iter()
-                        .any(|item| item.name == occurrence_name)
-                    {
-                        index += 1;
-                        occurrence_name = format!("imported-{index}");
-                    }
-                    let part = crate::native::doc::Part {
-                        link: None,
-                        id: part_id.clone(),
-                        name: occurrence_name.clone(),
-                        material: None,
-                        color: None,
-                        features: Vec::new(),
-                        references: Vec::new(),
-                        parameter_overrides: BTreeMap::new(),
-                    };
-                    let occurrence = crate::native::doc::Occurrence {
-                        placements: BTreeMap::new(),
-                        id: occurrence_id,
-                        name: occurrence_name,
-                        part: part_id.clone(),
-                        parent: None,
-                        frame: None,
-                        pattern: None,
-                        mirror: None,
-                        position: Vec::new(),
-                        rotation: Vec::new(),
-                        visible: true,
-                        color: None,
-                        fastener: None,
-                    };
-                    edits.push(crate::native::Edit::AddPart { part, occurrence });
-                    part_id
-                }
-            };
-            let part_ref = document.parts.iter().find(|part| part.id == target_part);
-            let mut feature_id = "feat:import".to_string();
+            // An imported solid always gets its own part and occurrence. A
+            // `step_import` must start from empty geometry, so appending it
+            // to an existing part (e.g. the first part of an assembly) can
+            // never build.
+            let mut target_part = "part:imported".to_string();
             let mut index = 1;
-            while part_ref.is_some_and(|part| {
-                part.features.iter().any(|item| item.id == feature_id)
-            }) {
+            while document.parts.iter().any(|part| part.id == target_part) {
                 index += 1;
-                feature_id = format!("feat:import-{index}");
+                target_part = format!("part:imported-{index}");
             }
+            let mut occurrence_id = "occ:imported".to_string();
+            let mut index = 1;
+            while document
+                .occurrences
+                .iter()
+                .any(|item| item.id == occurrence_id)
+            {
+                index += 1;
+                occurrence_id = format!("occ:imported-{index}");
+            }
+            let mut occurrence_name = "imported".to_string();
+            let mut index = 1;
+            while document
+                .occurrences
+                .iter()
+                .any(|item| item.name == occurrence_name)
+            {
+                index += 1;
+                occurrence_name = format!("imported-{index}");
+            }
+            let part = crate::native::doc::Part {
+                link: None,
+                id: target_part.clone(),
+                name: occurrence_name.clone(),
+                material: None,
+                color: None,
+                features: Vec::new(),
+                references: Vec::new(),
+                parameter_overrides: BTreeMap::new(),
+            };
+            let occurrence = crate::native::doc::Occurrence {
+                placements: BTreeMap::new(),
+                id: occurrence_id,
+                name: occurrence_name,
+                part: target_part.clone(),
+                parent: None,
+                frame: None,
+                pattern: None,
+                mirror: None,
+                position: Vec::new(),
+                rotation: Vec::new(),
+                visible: true,
+                color: None,
+                fastener: None,
+            };
+            edits.push(crate::native::Edit::AddPart { part, occurrence });
+            let feature_id = "feat:import".to_string();
             let feature = crate::native::doc::Feature {
                 id: feature_id.clone(),
                 kind: "step_import".into(),
@@ -2520,6 +2505,7 @@ impl Core {
                 let _ = send.send(true);
             }
             drop(ws.worker.take());
+            ws.worker_binary = None;
             let directory = self.root.join("workspaces").join(workspace);
             let remaining = workspaces
                 .values()

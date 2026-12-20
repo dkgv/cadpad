@@ -1338,7 +1338,7 @@ async fn native_step_import_stages_asset_creates_part_and_builds() {
             &target.workspace_id,
             &target_revision,
             "part.step",
-            step_bytes,
+            step_bytes.clone(),
             "test",
         )
         .await
@@ -1372,6 +1372,37 @@ async fn native_step_import_stages_asset_creates_part_and_builds() {
     let project = core.get_project(&target.workspace_id).await.unwrap();
     assert_eq!(project["model"]["parts"].as_array().unwrap().len(), 1);
     assert_eq!(project["model"]["parts"][0]["name"], json!("imported"));
+
+    // A second import into a document that already has a part gets its own
+    // new part; it is never appended to the existing part's features.
+    let second = core
+        .import_native_step_bytes(
+            &target.workspace_id,
+            done.resulting_revision.as_deref().unwrap(),
+            "part.step",
+            step_bytes,
+            "test",
+        )
+        .await
+        .unwrap();
+    assert_eq!(second["feature"]["part"], json!("part:imported-2"), "{second}");
+    assert_eq!(second["feature"]["id"], json!("feat:import"), "{second}");
+    let second_job = second["job"]["id"].as_str().unwrap().to_string();
+    let second_done = core
+        .wait_job(
+            &target.workspace_id,
+            &second_job,
+            std::time::Duration::from_secs(120),
+            "test",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        second_done.state,
+        cadpad_core::JobState::Succeeded,
+        "{:?}",
+        second_done.diagnostics
+    );
 }
 
 #[tokio::test]
