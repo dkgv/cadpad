@@ -2053,6 +2053,10 @@ impl<'a> BrepEmitter<'a> {
                     ],
                 )
             }
+            // STEP has no ruled-helical surface entity in this writer. The
+            // caller falls back to the same watertight tessellated solid used
+            // by standalone helix sweeps.
+            SurfaceGeom::Helical(_) => return None,
         })
     }
 

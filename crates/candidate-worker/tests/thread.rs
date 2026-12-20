@@ -597,3 +597,155 @@ fn candidate_cylinder_bore_thread_cut_and_mixed_compound_stay_closed() {
     assert!(mixed["face_count"].as_u64().unwrap() > 40, "{mixed}");
     let _ = std::fs::remove_dir_all(cache);
 }
+
+/// Keep the part of a polygon with `x >= floor` (Sutherland-Hodgman).
+fn clip_min_x(polygon: &[[f64; 2]], floor: f64) -> Vec<[f64; 2]> {
+    let mut out = Vec::new();
+    for index in 0..polygon.len() {
+        let a = polygon[index];
+        let b = polygon[(index + 1) % polygon.len()];
+        let (a_in, b_in) = (a[0] >= floor, b[0] >= floor);
+        if a_in != b_in {
+            let fraction = (floor - a[0]) / (b[0] - a[0]);
+            out.push([floor, a[1] + fraction * (b[1] - a[1])]);
+        }
+        if b_in {
+            out.push(b);
+        }
+    }
+    out
+}
+
+/// Sweep volume of a polygon about a helix: `2π/lead · height · ∫(R + x) dA`.
+fn polygon_sweep_volume(polygon: &[[f64; 2]], radius: f64, lead: f64, height: f64) -> f64 {
+    let mut twice_area = 0.0;
+    let mut six_moment_x = 0.0;
+    for index in 0..polygon.len() {
+        let a = polygon[index];
+        let b = polygon[(index + 1) % polygon.len()];
+        let cross = a[0] * b[1] - b[0] * a[1];
+        twice_area += cross;
+        six_moment_x += cross * (a[0] + b[0]);
+    }
+    let radial_integral = radius * twice_area / 2.0 + six_moment_x / 6.0;
+    (2.0 * PI / lead) * height * radial_integral.abs()
+}
+
+fn polygon_sweep_feature(
+    id: &str,
+    operation: &str,
+    points: Value,
+    radius: f64,
+    axis: &str,
+) -> Value {
+    add_feature(
+        id,
+        "sweep",
+        operation,
+        json!({
+            "profile": {"kind": "polygon", "points": points},
+            "frame": "radial",
+            "path": {
+                "kind": "helix",
+                "center": [0.0, 0.0, 4.0],
+                "radius": radius,
+                "pitch": 1.5,
+                "height": 12.0,
+                "handedness": "right",
+                "axis": axis,
+                "start_angle": 0.0
+            }
+        }),
+    )
+}
+
+#[test]
+fn candidate_polygon_helix_sweep_add_builds_bolt_thread_on_cylinder() {
+    let cache = temp_dir("polygon-bolt-cache");
+    let mut worker = Worker::new(cache.clone(), "gen-thread".into());
+    let ridge = [
+        [-0.05, -0.7116],
+        [1.02015, -0.09375],
+        [1.02015, 0.09375],
+        [-0.05, 0.7116],
+    ];
+    let build_plan = plan(
+        vec![part(
+            "part:bolt",
+            vec![
+                cylinder(5.66, 20.0),
+                polygon_sweep_feature("feat:thread_ridge", "add", json!(ridge), 2.87985, "z"),
+            ],
+        )],
+        vec![json!({"id": "occ:bolt", "name": "bolt", "part": "part:bolt"})],
+    );
+    let built = request(
+        &mut worker,
+        "build",
+        json!({"plan": build_plan, "generate_mesh": true}),
+    );
+    assert!(built.get("error").is_none(), "{built}");
+    let bolt = &built["result"]["parts"][0];
+    assert_eq!(bolt["topology"]["loose_edges"], 0, "{bolt}");
+    assert!(bolt["face_count"].as_u64().unwrap() > 6, "{bolt}");
+    // Core cylinder plus the ridge material outside the core surface; the
+    // ridge floor sits 0.00015 mm inside the core.
+    let core = PI * 2.83 * 2.83 * 20.0;
+    let prism = polygon_sweep_volume(&ridge, 2.87985, 1.5, 12.0);
+    let volume = bolt["volume"].as_f64().unwrap();
+    assert!(
+        (volume - (core + prism)).abs() <= 5.0e-3 * prism,
+        "bolt volume {volume} vs {}",
+        core + prism
+    );
+    let size = bolt["bounds"]["size"].as_array().unwrap();
+    assert!((size[0].as_f64().unwrap() - 2.0 * 3.9003).abs() < 0.05, "{bolt}");
+    assert!((size[2].as_f64().unwrap() - 20.0).abs() < 1.0e-6, "{bolt}");
+    assert_watertight_stl(&mut worker, &cache);
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+#[test]
+fn candidate_polygon_helix_sweep_cut_builds_nut_thread_in_bore() {
+    let cache = temp_dir("polygon-nut-cache");
+    let mut worker = Worker::new(cache.clone(), "gen-thread".into());
+    // Wider end outward: the groove opens into the 2.6 mm bore wall.
+    let groove = [[-0.3, 0.0], [-0.3, 1.44], [2.5, 0.96], [2.5, 0.48]];
+    let build_plan = plan(
+        vec![part(
+            "part:nut",
+            vec![
+                cylinder(16.0, 20.0),
+                add_feature(
+                    "feat:bore",
+                    "hole",
+                    "cut",
+                    json!({"diameter": 5.2, "at": [0.0, 0.0], "through": true}),
+                ),
+                polygon_sweep_feature("feat:thread_cut", "cut", json!(groove), 2.8, "z"),
+            ],
+        )],
+        vec![json!({"id": "occ:nut", "name": "nut", "part": "part:nut"})],
+    );
+    let built = request(
+        &mut worker,
+        "build",
+        json!({"plan": build_plan, "generate_mesh": true}),
+    );
+    assert!(built.get("error").is_none(), "{built}");
+    let nut = &built["result"]["parts"][0];
+    assert_eq!(nut["topology"]["loose_edges"], 0, "{nut}");
+    assert!(nut["face_count"].as_u64().unwrap() > 6, "{nut}");
+    let blank = PI * (8.0 * 8.0 - 2.6 * 2.6) * 20.0;
+    // Only the part of the groove beyond the bore wall (x >= 2.6 - 2.8) removes material.
+    let removed = polygon_sweep_volume(&clip_min_x(&groove, 2.6 - 2.8), 2.8, 1.5, 12.0);
+    assert!(removed > 1.0, "groove volume {removed}");
+    let volume = nut["volume"].as_f64().unwrap();
+    assert!(
+        (volume - (blank - removed)).abs() <= 1.0e-3 * removed,
+        "nut volume {volume} vs {}",
+        blank - removed
+    );
+    assert_watertight_stl(&mut worker, &cache);
+    let _ = std::fs::remove_dir_all(cache);
+}

@@ -26,7 +26,7 @@
 //!   resulting solid via [`ValidityChecker`] (T5).
 
 use std::collections::BTreeMap;
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::fmt;
 use std::sync::Arc;
 
@@ -2503,6 +2503,11 @@ fn build_box_face_trimmed_edges(
 
 /// Fillet the top and/or bottom circular rim of a cylinder (F4) using exact
 /// [`Torus`] blend surface(s) (M12.4–M12.8).
+///
+/// Both rims share one direct toroidal construction path with the candidate
+/// worker: one full lateral cylinder face, exact circular rim edges, and one
+/// torus face per filleted rim with meridian-arc seam pcurves on both sides of
+/// the parameter seam.
 pub fn fillet_cylinder_rim(
     center: Point3,
     axis: Direction3,
@@ -2547,310 +2552,331 @@ pub fn fillet_cylinder_rim(
         });
     }
 
-    let tol = EntityTolerance::exact().grown_by(2);
     let cyl = Cylinder::new(center, axis, radius).ok_or_else(|| FilletError::PatchFailed {
         detail: "failed to construct cylinder".into(),
     })?;
-    let x_ax = cyl.x_axis;
-    let y_ax = cyl.y_axis();
-    let ax_vec = axis.as_vector();
-    let x_vec = x_ax.as_vector();
+    let u_ax = cyl.x_axis;
+    let v_ax = Direction3::new(cyl.y_axis()).ok_or_else(|| FilletError::PatchFailed {
+        detail: "failed to construct cylinder frame".into(),
+    })?;
+    let d_vec = axis.as_vector();
+    let u_vec = u_ax.as_vector();
+    let r = radius;
+    let h = height;
+    let f = fillet_radius;
+    let at = |z: f64| center + d_vec * z;
+    let add_vec = |p: Point3, v: Vector3| p + v;
+    let scale_vec = |v: Vector3, s: f64| v * s;
 
-    let cyl_sup = SupportSurface::Cylinder(cyl);
-    let mut spines = Vec::new();
-    let mut blends = Vec::new();
-    let mut fragments = Vec::new();
-
-    let v_bot = if bottom { fillet_radius } else { 0.0 };
-    let v_top = if top { height - fillet_radius } else { height };
-
-    // Split lateral cylinder into 2 half-cylinders ([0, PI] and [PI, TAU]) so
-    // no face has a periodic seam edge and all faces pass T5 ValidityChecker.
-    let cyl_surf: SurfaceHandle = Arc::new(cyl_sup.clone());
-    let bot_circle = Circle::with_x_axis(center + ax_vec * v_bot, axis, x_ax, radius).unwrap();
-    let top_circle = Circle::with_x_axis(center + ax_vec * v_top, axis, x_ax, radius).unwrap();
-    let bot_curve: CurveHandle = Arc::new(CircleTopoCurve(bot_circle));
-    let top_curve: CurveHandle = Arc::new(CircleTopoCurve(top_circle));
-
-    let mut bot_cap_edges = Vec::new();
-    let mut top_cap_edges = Vec::new();
-    let bot_origin = center;
-    let top_origin = center + ax_vec * height;
-
-    for half in 0..2 {
-        let u_start = PI * (half as f64);
-        let u_mid = u_start + PI * 0.5;
-        let u_end = u_start + PI;
-        let mut half_edges = Vec::new();
-        for &(u0, u1) in &[(u_start, u_mid), (u_mid, u_end)] {
-            half_edges.push(
-                EdgeFragment::with_range(Arc::clone(&bot_curve), (u0, u1)).with_pcurve(
-                    ParameterCurve::line(Point2::new(u0, v_bot), Point2::new(u1, v_bot)),
-                ),
-            );
-            half_edges.push(
-                EdgeFragment::with_range(Arc::clone(&top_curve), (u0, u1)).with_pcurve(
-                    ParameterCurve::line(Point2::new(u0, v_top), Point2::new(u1, v_top)),
-                ),
-            );
-            if !bottom {
-                let mut frag = EdgeFragment::with_range(Arc::clone(&bot_curve), (u0, u1));
-                if let Some(pc) =
-                    plane_circle_arc_pcurve(bot_origin, x_vec, -y_ax, &bot_circle, u0, u1)
-                {
-                    frag = frag.with_pcurve(pc);
-                }
-                bot_cap_edges.push(frag);
-            }
-            if !top {
-                let mut frag = EdgeFragment::with_range(Arc::clone(&top_curve), (u0, u1));
-                if let Some(pc) =
-                    plane_circle_arc_pcurve(top_origin, x_vec, y_ax, &top_circle, u0, u1)
-                {
-                    frag = frag.with_pcurve(pc);
-                }
-                top_cap_edges.push(frag);
+    // Topology builder matching the worker's direct cylinder recipe.
+    struct DirectBuilder {
+        topology: Topology,
+        vertices: Vec<(Point3, KShape)>,
+        edges: Vec<KShape>,
+    }
+    use crate::geom::{CurveGeom, curve_handle};
+    use crate::topology::{Orientation, Shape as KShape, Topology};
+    struct UseEdge {
+        edge: usize,
+        forward: bool,
+        pcurve: Option<(Point2, Point2)>,
+    }
+    impl DirectBuilder {
+        fn new() -> Self {
+            Self {
+                topology: Topology::new(),
+                vertices: Vec::new(),
+                edges: Vec::new(),
             }
         }
-        let p_s0 = cyl.eval(u_start, v_bot);
-        let p_s1 = cyl.eval(u_start, v_top);
-        let p_e0 = cyl.eval(u_end, v_bot);
-        let p_e1 = cyl.eval(u_end, v_top);
-        half_edges.push(
-            EdgeFragment::line(p_e0, p_e1).with_pcurve(ParameterCurve::line(
-                Point2::new(u_end, v_bot),
-                Point2::new(u_end, v_top),
-            )),
-        );
-        half_edges.push(
-            EdgeFragment::line(p_s1, p_s0).with_pcurve(ParameterCurve::line(
-                Point2::new(u_start, v_top),
-                Point2::new(u_start, v_bot),
-            )),
-        );
-        fragments.push(FaceFragment::new(Arc::clone(&cyl_surf), half_edges));
-    }
-
-    // Bottom cap (if unfilleted)
-    if !bottom {
-        let bot_surf: SurfaceHandle =
-            Arc::new(PlanarSurface::new(center, x_vec, -y_ax).unwrap());
-        fragments.push(FaceFragment::new(bot_surf, bot_cap_edges));
-    }
-
-    // Top cap (if unfilleted)
-    if !top {
-        let top_surf: SurfaceHandle =
-            Arc::new(PlanarSurface::new(center + ax_vec * height, x_vec, y_ax).unwrap());
-        fragments.push(FaceFragment::new(top_surf, top_cap_edges));
-    }
-
-    // Top rim torus blend + trimmed top cap
-    if top {
-        let top_plane = Plane::with_x_axis(center + ax_vec * height, axis, x_ax)
-            .ok_or_else(|| FilletError::PatchFailed {
-                detail: "failed to construct top plane".into(),
-            })?;
-        let top_sup = SupportSurface::Plane(top_plane);
-        let spine = compute_spine_and_contacts(
-            &cyl_sup,
-            &top_sup,
-            fillet_radius,
-            (-1.0, -1.0),
-            None,
-            tol,
-        )?;
-        let blend = build_blend_surface(&cyl_sup, &top_sup, &spine, tol)?;
-        verify_blend_normal_continuity(
-            &blend,
-            &cyl_sup,
-            &top_sup,
-            16,
-            ANGULAR_TOLERANCE_RAD * 100.0,
-        )?;
-
-        let (torus, (v0, v1)) = match &blend {
-            BlendSurface::Torus {
-                surface, v_range, ..
-            } => (*surface, *v_range),
-            _ => {
-                return Err(FilletError::BlendFitFailed {
-                    detail: "expected torus blend for cylinder top rim".into(),
-                });
-            }
-        };
-        let t_x = torus.x_axis.as_vector();
-        let t_y = torus.y_axis();
-        let t_ax = torus.axis;
-        let r_inner = radius - fillet_radius;
-        let t_top_circle = Circle::with_x_axis(center + ax_vec * v_top, t_ax, torus.x_axis, radius).unwrap();
-        let t_inner_circle = Circle::with_x_axis(center + ax_vec * height, t_ax, torus.x_axis, r_inner).unwrap();
-        let t_top_curve: CurveHandle = Arc::new(CircleTopoCurve(t_top_circle));
-        let t_inner_curve: CurveHandle = Arc::new(CircleTopoCurve(t_inner_circle));
-
-        let p_v0 = torus.eval(0.0, v0);
-        let p_top_0 = t_top_circle.eval(0.0);
-        let (v_top_p, v_inner_p) = if p_v0.distance(p_top_0) <= CONFUSION_TOLERANCE_MM * 100.0 {
-            (v0, v1)
-        } else {
-            (v1, v0)
-        };
-
-        let mut cap_edges = Vec::new();
-        let torus_surf = blend.clone().into_surface_handle();
-        let make_meridian_arc = |u_val: f64| -> CurveHandle {
-            let radial = t_x * u_val.cos() + t_y * u_val.sin();
-            let tang = t_y * u_val.cos() - t_x * u_val.sin();
-            let m_center = torus.center + radial * torus.major_radius;
-            let m_normal = Direction3::new(-tang).unwrap();
-            let m_x = Direction3::new(radial).unwrap();
-            Arc::new(CircleTopoCurve(
-                Circle::with_x_axis(m_center, m_normal, m_x, fillet_radius).unwrap(),
-            ))
-        };
-        let arc_0 = make_meridian_arc(0.0);
-        let arc_pi = make_meridian_arc(PI);
-
-        for half in 0..2 {
-            let u_start = PI * (half as f64);
-            let u_mid = u_start + PI * 0.5;
-            let u_end = u_start + PI;
-            let mut half_edges = Vec::new();
-            for &(u0, u1) in &[(u_start, u_mid), (u_mid, u_end)] {
-                half_edges.push(
-                    EdgeFragment::with_range(Arc::clone(&t_top_curve), (u0, u1)).with_pcurve(
-                        ParameterCurve::line(Point2::new(u0, v_top_p), Point2::new(u1, v_top_p)),
-                    ),
-                );
-                half_edges.push(
-                    EdgeFragment::with_range(Arc::clone(&t_inner_curve), (u0, u1)).with_pcurve(
-                        ParameterCurve::line(
-                            Point2::new(u0, v_inner_p),
-                            Point2::new(u1, v_inner_p),
-                        ),
-                    ),
-                );
-                let mut frag = EdgeFragment::with_range(Arc::clone(&t_inner_curve), (u0, u1));
-                if let Some(pc) =
-                    plane_circle_arc_pcurve(top_origin, t_x, t_y, &t_inner_circle, u0, u1)
-                {
-                    frag = frag.with_pcurve(pc);
+        fn vertex(&mut self, point: Point3) -> KShape {
+            for (existing, shape) in &self.vertices {
+                if existing.distance(point) <= CONFUSION_TOLERANCE_MM {
+                    return *shape;
                 }
-                cap_edges.push(frag);
             }
-            let (m_start, m_end) = if half == 0 {
-                (Arc::clone(&arc_0), Arc::clone(&arc_pi))
+            let shape = self.topology.add_vertex(point);
+            self.vertices.push((point, shape));
+            shape
+        }
+        fn edge_curve(
+            &mut self,
+            curve: CurveGeom,
+            range: (f64, f64),
+        ) -> Option<usize> {
+            let start = curve.eval(range.0);
+            let end = curve.eval(range.1);
+            let start_vertex = self.vertex(start);
+            let end_vertex = self.vertex(end);
+            let shape = self
+                .topology
+                .add_edge(curve_handle(curve), range, start_vertex, end_vertex)
+                .ok()?;
+            self.edges.push(shape);
+            Some(self.edges.len() - 1)
+        }
+        fn circle(
+            &mut self,
+            center: Point3,
+            normal: Direction3,
+            x_axis: Direction3,
+            radius: f64,
+            range: (f64, f64),
+        ) -> Option<usize> {
+            let circle = Circle::with_x_axis(center, normal, x_axis, radius)?;
+            self.edge_curve(CurveGeom::Circle(circle), range)
+        }
+        fn segment(&mut self, start: Point3, end: Point3) -> Option<usize> {
+            self.edge_curve(
+                CurveGeom::Segment { start, end },
+                (0.0, 1.0),
+            )
+        }
+        fn face(&mut self, surface: SurfaceHandle, uses: &[UseEdge]) -> Option<KShape> {
+            let edges: Vec<KShape> = uses
+                .iter()
+                .map(|u| {
+                    let orientation = if u.forward {
+                        Orientation::Forward
+                    } else {
+                        Orientation::Reversed
+                    };
+                    self.edges[u.edge].with_orientation(orientation)
+                })
+                .collect();
+            let wire = self.topology.add_wire(&edges).ok()?;
+            let face = self.topology.add_face(Some(surface), wire, &[]).ok()?;
+            for u in uses {
+                if let Some((start, end)) = u.pcurve {
+                    let orientation = if u.forward {
+                        Orientation::Forward
+                    } else {
+                        Orientation::Reversed
+                    };
+                    self.topology
+                        .attach_oriented_pcurve(
+                            face.id(),
+                            self.edges[u.edge].id(),
+                            orientation,
+                            ParameterCurve::line(start, end),
+                        )
+                        .ok()?;
+                }
+            }
+            Some(face)
+        }
+        fn finish(mut self, faces: &[KShape]) -> Option<(Topology, KShape, KShape)> {
+            let shell = self.topology.add_shell(faces).ok()?;
+            let solid = self.topology.add_solid(&[shell]).ok()?;
+            Some((self.topology, shell, solid))
+        }
+    }
+    let p = |x: f64, y: f64| Point2::new(x, y);
+    let v_bot = if bottom { f } else { 0.0 };
+    let v_top = if top { h - f } else { h };
+    let mut builder = DirectBuilder::new();
+    let low = builder
+        .circle(at(v_bot), axis, u_ax, r, (0.0, TAU))
+        .ok_or_else(|| FilletError::PatchFailed { detail: "failed to construct lower rim circle".into() })?;
+    let high = builder
+        .circle(at(v_top), axis, u_ax, r, (0.0, TAU))
+        .ok_or_else(|| FilletError::PatchFailed { detail: "failed to construct upper rim circle".into() })?;
+    let seam = builder
+        .segment(
+            add_vec(at(v_bot), scale_vec(u_vec, r)),
+            add_vec(at(v_top), scale_vec(u_vec, r)),
+        )
+        .ok_or_else(|| FilletError::PatchFailed { detail: "failed to construct cylinder seam".into() })?;
+    let wall = Arc::new(Cylinder::with_x_axis(center, axis, u_ax, r).ok_or_else(|| {
+        FilletError::PatchFailed {
+            detail: "failed to construct cylinder wall".into(),
+        }
+    })?) as SurfaceHandle;
+    let side = builder
+        .face(
+            wall,
+            &[
+                UseEdge {
+                    edge: low,
+                    forward: true,
+                    pcurve: Some((p(0.0, v_bot), p(TAU, v_bot))),
+                },
+                UseEdge {
+                    edge: seam,
+                    forward: true,
+                    pcurve: Some((p(TAU, v_bot), p(TAU, v_top))),
+                },
+                UseEdge {
+                    edge: high,
+                    forward: false,
+                    pcurve: Some((p(0.0, v_top), p(TAU, v_top))),
+                },
+                UseEdge {
+                    edge: seam,
+                    forward: false,
+                    pcurve: Some((p(0.0, v_bot), p(0.0, v_top))),
+                },
+            ],
+        )
+        .ok_or_else(|| FilletError::PatchFailed {
+            detail: "failed to construct cylinder wall face".into(),
+        })?;
+    let mut faces = vec![side];
+    for top_rim in [false, true] {
+        let filleted = if top_rim { top } else { bottom };
+        let end_z = if top_rim { h } else { 0.0 };
+        let end = at(end_z);
+        let cap_plane = Plane::with_x_axis(
+            end,
+            if top_rim { axis } else { -axis },
+            u_ax,
+        )
+        .ok_or_else(|| FilletError::PatchFailed {
+            detail: "failed to construct cap plane".into(),
+        })?;
+        let cap_surface: SurfaceHandle = Arc::new(cap_plane);
+        if filleted {
+            let center_z = if top_rim { h - f } else { f };
+            let torus_center = at(center_z);
+            let torus = Torus::with_x_axis(torus_center, axis, u_ax, r - f, f).ok_or_else(|| {
+                FilletError::PatchFailed {
+                    detail: "failed to construct torus blend".into(),
+                }
+            })?;
+            let outer = if top_rim { high } else { low };
+            let inner = builder
+                .circle(end, axis, u_ax, r - f, (0.0, TAU))
+                .ok_or_else(|| FilletError::PatchFailed {
+                    detail: "failed to construct cap rim circle".into(),
+                })?;
+            let meridian = Circle::with_x_axis(
+                add_vec(torus_center, scale_vec(u_vec, r - f)),
+                -v_ax,
+                u_ax,
+                f,
+            )
+            .ok_or_else(|| FilletError::PatchFailed {
+                detail: "failed to construct meridian arc".into(),
+            })?;
+            let (a, c, first, last) = if top_rim {
+                (0.0, FRAC_PI_2, outer, inner)
             } else {
-                (Arc::clone(&arc_pi), Arc::clone(&arc_0))
+                (-FRAC_PI_2, 0.0, inner, outer)
             };
-            half_edges.push(
-                EdgeFragment::with_range(m_end, (v0, v1)).with_pcurve(ParameterCurve::line(
-                    Point2::new(u_end, v0),
-                    Point2::new(u_end, v1),
-                )),
-            );
-            half_edges.push(
-                EdgeFragment::with_range(m_start, (v0, v1)).with_pcurve(ParameterCurve::line(
-                    Point2::new(u_start, v0),
-                    Point2::new(u_start, v1),
-                )),
-            );
-            fragments.push(FaceFragment::new(Arc::clone(&torus_surf), half_edges));
+            let arc = builder
+                .edge_curve(CurveGeom::Circle(meridian), (a, c))
+                .ok_or_else(|| FilletError::PatchFailed {
+                    detail: "failed to construct meridian arc edge".into(),
+                })?;
+            let torus_surface: SurfaceHandle = Arc::new(torus);
+            let blend = builder
+                .face(
+                    torus_surface,
+                    &[
+                        UseEdge {
+                            edge: first,
+                            forward: true,
+                            pcurve: Some((p(0.0, a), p(TAU, a))),
+                        },
+                        UseEdge {
+                            edge: arc,
+                            forward: true,
+                            pcurve: Some((p(TAU, a), p(TAU, c))),
+                        },
+                        UseEdge {
+                            edge: last,
+                            forward: false,
+                            pcurve: Some((p(0.0, c), p(TAU, c))),
+                        },
+                        UseEdge {
+                            edge: arc,
+                            forward: false,
+                            pcurve: Some((p(0.0, a), p(0.0, c))),
+                        },
+                    ],
+                )
+                .ok_or_else(|| FilletError::PatchFailed {
+                    detail: "failed to construct torus blend face".into(),
+                })?;
+            let cap = builder
+                .face(
+                    cap_surface,
+                    &[UseEdge {
+                        edge: inner,
+                        forward: top_rim,
+                        pcurve: None,
+                    }],
+                )
+                .ok_or_else(|| FilletError::PatchFailed {
+                    detail: "failed to construct filleted cap face".into(),
+                })?;
+            faces.extend([blend, cap]);
+        } else {
+            let outer = if top_rim { high } else { low };
+            let cap = builder
+                .face(
+                    cap_surface,
+                    &[UseEdge {
+                        edge: outer,
+                        forward: top_rim,
+                        pcurve: None,
+                    }],
+                )
+                .ok_or_else(|| FilletError::PatchFailed {
+                    detail: "failed to construct cap face".into(),
+                })?;
+            faces.push(cap);
         }
-
-        let top_surf: SurfaceHandle =
-            Arc::new(PlanarSurface::new(top_origin, t_x, t_y).unwrap());
-        fragments.push(FaceFragment::new(top_surf, cap_edges));
-        spines.push(spine);
-        blends.push(blend);
     }
+    let (topology, shell, solid) = builder
+        .finish(&faces)
+        .ok_or_else(|| FilletError::PatchFailed {
+            detail: "failed to finish cylinder rim solid".into(),
+        })?;
+    validate_pcurves_with_tolerance(&topology, EntityTolerance::exact().grown_by(2).linear_mm)?;
 
-    // Bottom rim torus blend + trimmed bottom cap
-    if bottom {
-        let bot_plane = Plane::with_x_axis(center, -axis, x_ax)
-            .ok_or_else(|| FilletError::PatchFailed {
-                detail: "failed to construct bottom plane".into(),
-            })?;
-        let bot_sup = SupportSurface::Plane(bot_plane);
+    let mut blends = Vec::new();
+    let mut spines = Vec::new();
+    let tol = EntityTolerance::exact().grown_by(2);
+    let cyl_sup = SupportSurface::Cylinder(cyl);
+    for (is_top, enabled) in [(true, top), (false, bottom)] {
+        if !enabled {
+            continue;
+        }
+        let plane = Plane::with_x_axis(
+            if is_top { at(h) } else { center },
+            if is_top { axis } else { -axis },
+            u_ax,
+        )
+        .ok_or_else(|| FilletError::PatchFailed {
+            detail: "failed to construct rim support plane".into(),
+        })?;
+        let support = SupportSurface::Plane(plane);
         let spine = compute_spine_and_contacts(
             &cyl_sup,
-            &bot_sup,
-            fillet_radius,
+            &support,
+            f,
             (-1.0, -1.0),
             None,
             tol,
         )?;
-        let blend = build_blend_surface(&cyl_sup, &bot_sup, &spine, tol)?;
+        let blend = build_blend_surface(&cyl_sup, &support, &spine, tol)?;
         verify_blend_normal_continuity(
             &blend,
             &cyl_sup,
-            &bot_sup,
+            &support,
             16,
             ANGULAR_TOLERANCE_RAD * 100.0,
         )?;
-
-        let r_inner = radius - fillet_radius;
-        let inner_circle = Circle::with_x_axis(center, axis, x_ax, r_inner).unwrap();
-        let inner_curve: CurveHandle = Arc::new(CircleTopoCurve(inner_circle));
-
-        let mut torus_edges = Vec::new();
-        let mut cap_edges = Vec::new();
-        let (v0, v1) = match &blend {
-            BlendSurface::Torus { v_range, .. } => *v_range,
-            _ => (-PI * 0.5, 0.0),
-        };
-        let segs = 4usize;
-        for seg in 0..segs {
-            let u0 = TAU * (seg as f64) / (segs as f64);
-            let u1 = TAU * ((seg + 1) as f64) / (segs as f64);
-            torus_edges.push(
-                EdgeFragment::with_range(Arc::clone(&bot_curve), (u0, u1))
-                    .with_pcurve(ParameterCurve::line(Point2::new(u0, v1), Point2::new(u1, v1))),
-            );
-            torus_edges.push(
-                EdgeFragment::with_range(Arc::clone(&inner_curve), (u0, u1))
-                    .with_pcurve(ParameterCurve::line(Point2::new(u0, v0), Point2::new(u1, v0))),
-            );
-            let mut frag = EdgeFragment::with_range(Arc::clone(&inner_curve), (u0, u1));
-            if let Some(pc) = plane_circle_arc_pcurve(bot_origin, x_vec, -y_ax, &inner_circle, u0, u1) {
-                frag = frag.with_pcurve(pc);
-            }
-            cap_edges.push(frag);
-        }
-        let torus_seam_curve: CurveHandle = Arc::new(
-            CircleTopoCurve(
-                Circle::with_x_axis(
-                    center + x_vec * r_inner + ax_vec * v_bot,
-                    Direction3::new(-y_ax).unwrap(),
-                    x_ax,
-                    fillet_radius,
-                )
-                .unwrap(),
-            ),
-        );
-        let (arc_t0, arc_t1) = (-PI * 0.5, 0.0);
-        torus_edges.push(
-            EdgeFragment::with_range(torus_seam_curve, (arc_t0, arc_t1)).with_seam_pcurves(
-                ParameterCurve::line(Point2::new(TAU, v0), Point2::new(TAU, v1)),
-                ParameterCurve::line(Point2::new(0.0, v0), Point2::new(0.0, v1)),
-            ),
-        );
-
-        let bot_surf: SurfaceHandle =
-            Arc::new(PlanarSurface::new(center, x_vec, -y_ax).unwrap());
-        fragments.push(FaceFragment::new(blend.clone().into_surface_handle(), torus_edges));
-        fragments.push(FaceFragment::new(bot_surf, cap_edges));
-        spines.push(spine);
         blends.push(blend);
+        spines.push(spine);
     }
-
-    let stitch = Stitcher::new()
-        .with_tolerance(tol.linear_mm)
-        .stitch_solids(&fragments)?;
-    validate_pcurves_with_tolerance(&stitch.topology, tol.linear_mm)?;
-
     Ok(FilletResult {
-        stitch,
+        stitch: StitchResult {
+            topology,
+            solids: vec![solid],
+            shells: vec![shell],
+        },
         blends,
         spines,
     })

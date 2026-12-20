@@ -28,6 +28,7 @@ mod paths;
 mod project_entry;
 mod procedural_fixtures;
 mod projects;
+mod stringer_acceptance;
 mod requirements_compile;
 mod requirements_diagnostics;
 mod requirements_evaluate;

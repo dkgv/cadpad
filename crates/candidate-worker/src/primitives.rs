@@ -1399,6 +1399,27 @@ impl Shape {
         }
     }
 
+    /// Topological closure reported in the part summary. Analytic legacy
+    /// shapes are closed solids by construction; B-rep solids derive it from
+    /// their actual shell edge uses and compounds require every child closed.
+    pub fn topology_status(&self) -> (bool, usize) {
+        match self {
+            Self::Brep(shape) => shape.topology_status(),
+            Self::Compound(shape) => {
+                let mut closed = true;
+                let mut loose = 0usize;
+                for child in shape.shapes.iter().chain(shape.cuts.iter()) {
+                    let (child_closed, child_loose) = child.topology_status();
+                    closed &= child_closed;
+                    loose += child_loose;
+                }
+                (closed, loose)
+            }
+            Self::Transformed(shape) => shape.inner.topology_status(),
+            _ => (true, 0),
+        }
+    }
+
     pub fn as_box(&self) -> Option<&BoxShape> {
         match self {
             Self::Box(shape) => Some(shape),

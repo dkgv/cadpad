@@ -240,6 +240,7 @@ fn surface_d1(surface: &SurfaceGeom, u: f64, v: f64) -> (Vector3, Vector3) {
         SurfaceGeom::Sphere(s) => GeomSurface::first_derivatives(s, u, v),
         SurfaceGeom::Torus(s) => GeomSurface::first_derivatives(s, u, v),
         SurfaceGeom::Nurbs(s) => GeomSurface::first_derivatives(s, u, v),
+        SurfaceGeom::Helical(s) => GeomSurface::first_derivatives(s, u, v),
     }
 }
 
@@ -389,6 +390,37 @@ fn de_boor(q: usize, knots: &[f64], ctrl: &[(f64, f64)], t: f64) -> (f64, f64) {
 
 /// Point and first derivative of a parameter-space curve.
 fn pcurve_d(pc: &ParameterCurve, s: f64) -> ([f64; 2], [f64; 2]) {
+    // Cubic Hermite fits have triple interior knots. Evaluate the active
+    // Bezier span directly instead of rebuilding the whole derivative spline.
+    if let ParameterCurve::BSpline {
+        degree: 3,
+        knots,
+        control_points,
+    } = pc
+    {
+        let i = knots.partition_point(|&k| k <= s).saturating_sub(1);
+        if i >= 3
+            && i < control_points.len()
+            && i + 3 < knots.len()
+            && knots[i - 2] == knots[i]
+            && knots[i + 1] == knots[i + 3]
+            && knots[i + 1] > knots[i]
+        {
+            let width = knots[i + 1] - knots[i];
+            let t = (s - knots[i]) / width;
+            let u = 1.0 - t;
+            let span = &control_points[i - 3..=i];
+            let component = |a: f64, b: f64, c: f64, d: f64| {
+                let value = u * u * u * a + 3.0 * u * t * (u * b + t * c) + t * t * t * d;
+                let slope =
+                    3.0 * (u * u * (b - a) + 2.0 * u * t * (c - b) + t * t * (d - c)) / width;
+                (value, slope)
+            };
+            let (x, dx) = component(span[0].x, span[1].x, span[2].x, span[3].x);
+            let (y, dy) = component(span[0].y, span[1].y, span[2].y, span[3].y);
+            return ([x, y], [dx, dy]);
+        }
+    }
     let point = pc.eval(s);
     let d = match pc {
         ParameterCurve::Line { start, end } => (end.x - start.x, end.y - start.y),
@@ -643,7 +675,16 @@ struct FaceCtx<'a> {
     width_v: f64,
 }
 
-fn panel_width(surface: &SurfaceGeom, periodic: bool, domain: (f64, f64)) -> f64 {
+/// Width of one composite Gauss–Legendre panel of the inner integral along
+/// `u` (`along_u`) or `v`.
+///
+/// A helical surface winds once per `lead` of its axial `u` parameter, so a
+/// width proportional to the span alone puts many turns in one panel on a long
+/// thread (72 turns at `span / 8` lost about 2% of the volume). Bounding the
+/// `u` width by half a lead keeps every panel within half a turn whatever the
+/// thread length; `MAX_PANELS` then caps this at 2048 turns. The ruling
+/// parameter `v` is straight and keeps the span-based width.
+fn panel_width(surface: &SurfaceGeom, along_u: bool, periodic: bool, domain: (f64, f64)) -> f64 {
     if periodic {
         return TAU / 8.0;
     }
@@ -653,24 +694,37 @@ fn panel_width(surface: &SurfaceGeom, periodic: bool, domain: (f64, f64)) -> f64
     }
     match surface {
         SurfaceGeom::Nurbs(_) => span / 16.0,
+        SurfaceGeom::Helical(helical) if along_u => (span / 8.0).min(0.5 * helical.lead),
+        SurfaceGeom::Helical(h) => {
+            // Along a ruling the radius is linear. Keep the ratio of
+            // endpoint radii within two on each quadrature panel.
+            let r0 = h.radius + h.profile[0][0];
+            let r1 = h.radius + h.profile[1][0];
+            span / ((r1 - r0).abs() / r0.min(r1)).ceil().max(1.0)
+        }
         _ => span / 4.0,
     }
 }
 
 impl FaceCtx<'_> {
     /// Area, area moments, volume and volume moments integrands at `(u, v)`.
-    fn integrand(&self, u: f64, v: f64) -> [f64; K] {
+    /// `N = 1` computes only signed volume; `N = K` computes every component.
+    fn integrand<const N: usize>(&self, u: f64, v: f64) -> [f64; N] {
         let (su, sv) = surface_d1(self.surface, u, v);
         let local = su.cross(sv);
-        let area = local.length();
         let n = self.placement.transform_vector(local) * self.sign;
         let p = self
             .placement
             .transform_vector(self.surface.eval(u, v).to_vector())
             + self.shift;
         let pn = p.dot(n);
+        let mut g = [0.0; N];
+        if N == 1 {
+            g[0] = pn / 3.0;
+            return g;
+        }
+        let area = local.length();
         let c = [p.x, p.y, p.z];
-        let mut g = [0.0; K];
         g[0] = area;
         for i in 0..3 {
             g[1 + i] = c[i] * area;
@@ -688,10 +742,43 @@ impl FaceCtx<'_> {
 
     /// `∫_{from}^{to}` of the integrand along `u` (at `v = fixed`) or along
     /// `v` (at `u = fixed`) by composite Gauss–Legendre.
-    fn inner(&self, along_u: bool, fixed: f64, from: f64, to: f64) -> [f64; K] {
+    fn inner<const N: usize>(&self, along_u: bool, fixed: f64, from: f64, to: f64) -> [f64; N] {
         let delta = to - from;
-        let mut acc = [0.0; K];
+        let mut acc = [0.0; N];
         if delta == 0.0 || !delta.is_finite() {
+            return acc;
+        }
+        if N == 1
+            && let SurfaceGeom::Plane(plane) = self.surface
+        {
+            // The plane's signed distance to the integration origin is
+            // constant. Evaluating it once also avoids cancellation noise
+            // when the plane passes directly through the origin.
+            let p = self.placement.transform_vector(plane.origin.to_vector()) + self.shift;
+            let normal = self.placement.transform_vector(plane.normal.as_vector());
+            acc[0] = delta * p.dot(normal) * self.sign / 3.0;
+            return acc;
+        }
+        if N == 1
+            && along_u
+            && let SurfaceGeom::Helical(h) = self.surface
+        {
+            // At fixed v the radius is constant. Relative to the helix origin,
+            // p·(Su × Sv) is affine in u, so its mean is its midpoint value.
+            // The translation adds a constant axial term and a rotating normal
+            // whose transverse mean is its midpoint times sinc(half sweep).
+            let mid = from + delta * 0.5;
+            let (su, sv) = surface_d1(self.surface, mid, fixed);
+            let normal = su.cross(sv);
+            let axis = h.axis.direction.as_vector();
+            let transverse = normal - axis * normal.dot(axis);
+            let half = std::f64::consts::PI * delta / h.lead;
+            let sinc = if half == 0.0 { 1.0 } else { half.sin() / half };
+            let offset = self.placement.transform_vector(h.axis.origin.to_vector()) + self.shift;
+            let correction =
+                offset.dot(self.placement.transform_vector(transverse)) * (sinc - 1.0) * self.sign
+                    / 3.0;
+            acc[0] = delta * (self.integrand::<1>(mid, fixed)[0] + correction);
             return acc;
         }
         let width = if along_u { self.width_u } else { self.width_v };
@@ -709,11 +796,11 @@ impl FaceCtx<'_> {
             for (x, w) in rule.nodes.iter().zip(&rule.weights) {
                 let s = mid + half * x;
                 let g = if along_u {
-                    self.integrand(s, fixed)
+                    self.integrand::<N>(s, fixed)
                 } else {
-                    self.integrand(fixed, s)
+                    self.integrand::<N>(fixed, s)
                 };
-                for k in 0..K {
+                for k in 0..N {
                     acc[k] += w * half * g[k];
                 }
             }
@@ -891,13 +978,14 @@ fn polyline_area(uses: &[EdgeUse<'_>]) -> f64 {
     0.5 * twice
 }
 
-/// Integrals `[area, ∫p dA (3), V, ∫p dV (3), ∫ppᵀ dV (6)]` of a face in the
-/// root frame relative to `origin`.
-fn face_integrals(
+/// Integrals of a face in the root frame relative to `origin`.
+/// `N = K` returns `[area, ∫p dA (3), V, ∫p dV (3), ∫ppᵀ dV (6)]`;
+/// `N = 1` returns only the signed volume `V`.
+fn face_integrals<const N: usize>(
     topology: &Topology,
     face: Shape,
     origin: Point3,
-) -> Result<[f64; K], BrepPropsError> {
+) -> Result<[f64; N], BrepPropsError> {
     let id = face.id();
     if topology.kind(id) != Some(ShapeKind::Face) {
         return Err(bad(id, "shape is not a face"));
@@ -949,7 +1037,17 @@ fn face_integrals(
     if any_a && periodic.1 {
         return Err(bad(id, "winding loops on a doubly periodic surface need seams"));
     }
-    let form = if any_a { Form::Du } else { Form::Dv };
+    // For irregularly trimmed helical sides, integrate along the straight
+    // ruling. Integrating from the first turn to every trim sample repeatedly
+    // traverses the entire thread. Signed volume has its own exact primitive.
+    let ruled = N != 1
+        && matches!(surface, SurfaceGeom::Helical(_))
+        && loops.iter().any(|l| {
+            l.uses
+                .iter()
+                .any(|e| matches!(e.source, Source::Pcurve(ParameterCurve::BSpline { .. })))
+        });
+    let form = if any_a || ruled { Form::Du } else { Form::Dv };
 
     let first_start = loops[0].uses[0]
         .endpoint(true)
@@ -977,12 +1075,12 @@ fn face_integrals(
         placement,
         shift: placement.translation() - origin.to_vector(),
         sign: if face.orientation().is_reversed() { -1.0 } else { 1.0 },
-        width_u: panel_width(&surface, periodic.0, domain.0),
-        width_v: panel_width(&surface, periodic.1, domain.1),
+        width_u: panel_width(&surface, true, periodic.0, domain.0),
+        width_v: panel_width(&surface, false, periodic.1, domain.1),
     };
 
     let rule = rule();
-    let mut total = [0.0; K];
+    let mut total = [0.0; N];
     for l in &loops {
         let sigma = if l.winding != (0, 0) {
             1.0
@@ -992,23 +1090,34 @@ fn face_integrals(
         };
         for edge_use in &l.uses {
             let shift = edge_use.shift;
-            let mut f = |p: f64| -> Option<[f64; K]> {
+            let mut f = |p: f64| -> Option<[f64; N]> {
                 let [u0, v0, du, dv] = edge_use.raw_at(p)?;
                 let (u, v) = (u0 + shift.0, v0 + shift.1);
-                let (inner, weight) = match form {
-                    Form::Dv => (ctx.inner(true, v, u_ref, u), dv),
-                    Form::Du => (ctx.inner(false, u, v_ref, v), -du),
+                // The inner integral is multiplied by `dv` (or `du`); where
+                // that is exactly zero, as along a straight trim of constant
+                // `v` (or `u`), the costly inner quadrature contributes
+                // nothing. Only an exact zero is skipped.
+                let zero_weight = match form {
+                    Form::Dv => dv == 0.0,
+                    Form::Du => du == 0.0,
                 };
-                let mut out = [0.0; K];
-                for k in 0..K {
+                if zero_weight {
+                    return Some([0.0; N]);
+                }
+                let (inner, weight) = match form {
+                    Form::Dv => (ctx.inner::<N>(true, v, u_ref, u), dv),
+                    Form::Du => (ctx.inner::<N>(false, u, v_ref, v), -du),
+                };
+                let mut out = [0.0; N];
+                for k in 0..N {
                     out[k] = inner[k] * weight;
                 }
                 Some(out)
             };
-            let part = adaptive::<K>(rule, edge_use.a, edge_use.b, &mut f)
+            let part = adaptive::<N>(rule, edge_use.a, edge_use.b, &mut f)
                 .ok_or_else(|| bad(id, "edge could not be mapped into the face parameter space"))?;
             let direction = if edge_use.reversed { -sigma } else { sigma };
-            for k in 0..K {
+            for k in 0..N {
                 total[k] += direction * part[k];
             }
         }
@@ -1062,6 +1171,38 @@ fn reference_point(topology: &Topology, face: Shape) -> Option<Point3> {
 // Public API
 // ---------------------------------------------------------------------------
 
+fn integration_origin(topology: &Topology, faces: &[Shape]) -> Point3 {
+    let mut sum = Vector3::ZERO;
+    let mut count = 0usize;
+    for face in faces {
+        if let Some(p) = reference_point(topology, *face) {
+            sum += p.to_vector();
+            count += 1;
+        }
+    }
+    if count > 0 {
+        (sum / count as f64).to_point()
+    } else {
+        Point3::ORIGIN
+    }
+}
+
+/// Exact signed volume of the closed solid(s) under `root`, without computing
+/// area, centroids or inertia. Voids (inner shells) subtract.
+pub fn topology_signed_volume(topology: &Topology, root: Shape) -> Result<f64, BrepPropsError> {
+    let mut faces = Vec::new();
+    collect_faces(topology, root, &mut faces);
+    if faces.is_empty() {
+        return Err(BrepPropsError::Empty);
+    }
+    let origin = integration_origin(topology, &faces);
+    let mut volume = 0.0;
+    for face in faces {
+        volume += face_integrals::<1>(topology, face, origin)?[0];
+    }
+    Ok(volume)
+}
+
 /// Volume, area, centroid and inertia of the closed solid(s) under `root`.
 /// Voids (inner shells) subtract. Coordinates are the root's frame.
 pub fn topology_mass_properties(
@@ -1074,23 +1215,11 @@ pub fn topology_mass_properties(
         return Err(BrepPropsError::Empty);
     }
 
-    let mut sum = Vector3::ZERO;
-    let mut count = 0usize;
-    for face in &faces {
-        if let Some(p) = reference_point(topology, *face) {
-            sum += p.to_vector();
-            count += 1;
-        }
-    }
-    let origin = if count > 0 {
-        (sum / count as f64).to_point()
-    } else {
-        Point3::ORIGIN
-    };
+    let origin = integration_origin(topology, &faces);
 
     let mut total = [0.0; K];
     for face in &faces {
-        let part = face_integrals(topology, *face, origin)?;
+        let part = face_integrals::<K>(topology, *face, origin)?;
         for k in 0..K {
             total[k] += part[k];
         }
@@ -1128,6 +1257,125 @@ pub fn topology_mass_properties(
     ))
 }
 
+/// Mass properties plus every face's area, centroid, perimeter and planar
+/// normal, computed from a single adaptive integration pass with one common
+/// origin.
+pub fn topology_mass_and_face_properties(
+    topology: &Topology,
+    root: Shape,
+) -> Result<(MassProperties, Vec<(ShapeId, FaceProperties)>), BrepPropsError> {
+    let mut faces = Vec::new();
+    collect_faces(topology, root, &mut faces);
+    if faces.is_empty() {
+        return Err(BrepPropsError::Empty);
+    }
+    let origin = integration_origin(topology, &faces);
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .min(faces.len())
+        .min(8);
+    let compute_face = |face: Shape| -> Result<(ShapeId, [f64; K], FaceProperties), BrepPropsError> {
+        let integrals = face_integrals::<K>(topology, face, origin)?;
+        let area = integrals[0];
+        let centroid = if area != 0.0 {
+            origin + Vector3::new(integrals[1], integrals[2], integrals[3]) / area
+        } else {
+            origin
+        };
+        let mut perimeter = 0.0;
+        let mut wires = Vec::new();
+        if let Some(outer) = topology.face_outer_wire(face) {
+            wires.push(outer);
+        }
+        wires.extend(topology.face_inner_wires(face).unwrap_or(&[]).iter().copied());
+        for wire in wires {
+            for edge in topology.wire_edges(wire).unwrap_or(&[]) {
+                perimeter += edge_length(topology, *edge);
+            }
+        }
+        let plane_normal = match resolve_surface(topology, face) {
+            Some(SurfaceGeom::Plane(plane)) => {
+                let n = face.placement().transform_vector(plane.normal.as_vector());
+                Some(if face.orientation().is_reversed() { -n } else { n })
+            }
+            _ => None,
+        };
+        let properties = FaceProperties {
+            face: face.id(),
+            area,
+            centroid,
+            perimeter,
+            plane_normal,
+        };
+        Ok((face.id(), integrals, properties))
+    };
+    let computed = if workers <= 1 || faces.len() < 16 {
+        faces
+            .iter()
+            .map(|face| compute_face(*face))
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|worker| {
+                    let compute_face = &compute_face;
+                    let faces = &faces;
+                    scope.spawn(move || {
+                        let mut local = Vec::new();
+                        for index in (worker..faces.len()).step_by(workers) {
+                            local.push(compute_face(faces[index])?);
+                        }
+                        Ok::<_, BrepPropsError>(local)
+                    })
+                })
+                .collect();
+            let mut combined = Vec::with_capacity(faces.len());
+            for handle in handles {
+                let local = handle
+                    .join()
+                    .unwrap_or_else(|_| Err(BrepPropsError::Empty))?;
+                combined.extend(local);
+            }
+            combined.sort_by_key(|(id, _, _)| *id);
+            Ok::<_, BrepPropsError>(combined)
+        })?
+    };
+    let mut total = [0.0; K];
+    let mut face_list = Vec::with_capacity(faces.len());
+    for (id, integrals, properties) in computed {
+        for k in 0..K {
+            total[k] += integrals[k];
+        }
+        face_list.push((id, properties));
+    }
+    let area = total[0];
+    let volume = total[4];
+    let rel = if volume != 0.0 {
+        Vector3::new(total[5], total[6], total[7]) / volume
+    } else if area != 0.0 {
+        Vector3::new(total[1], total[2], total[3]) / area
+    } else {
+        Vector3::ZERO
+    };
+    let (xx, yy, zz, xy, yz, zx) = (total[8], total[9], total[10], total[11], total[12], total[13]);
+    let d = [rel.x, rel.y, rel.z];
+    let about_origin = [
+        [yy + zz, -xy, -zx],
+        [-xy, xx + zz, -yz],
+        [-zx, -yz, xx + yy],
+    ];
+    let d2 = rel.length_squared();
+    let mut inertia = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            let kronecker = if i == j { d2 } else { 0.0 };
+            inertia[i][j] = about_origin[i][j] - volume * (kronecker - d[i] * d[j]);
+        }
+    }
+    let mass = MassProperties::new(volume, area, origin + rel, inertia);
+    Ok((mass, face_list))
+}
+
 /// Exact properties of one face occurrence (placement/orientation applied).
 pub fn face_properties(topology: &Topology, face: Shape) -> Result<FaceProperties, BrepPropsError> {
     let id = face.id();
@@ -1135,7 +1383,7 @@ pub fn face_properties(topology: &Topology, face: Shape) -> Result<FacePropertie
         return Err(bad(id, "shape is not a face"));
     }
     let origin = reference_point(topology, face).unwrap_or(Point3::ORIGIN);
-    let integrals = face_integrals(topology, face, origin)?;
+    let integrals = face_integrals::<K>(topology, face, origin)?;
     let area = integrals[0];
     let centroid = if area != 0.0 {
         origin + Vector3::new(integrals[1], integrals[2], integrals[3]) / area
@@ -1170,4 +1418,42 @@ pub fn face_properties(topology: &Topology, face: Shape) -> Result<FacePropertie
         perimeter,
         plane_normal,
     })
+}
+
+#[cfg(test)]
+mod helical_volume_tests {
+    use super::*;
+    use crate::math::{Axis3, Direction3};
+    use crate::surfaces::HelicalSurface;
+
+    #[test]
+    fn axial_volume_matches_full_quadrature_on_partial_and_reversed_spans() {
+        for handed in [-1.0, 1.0] {
+            let surface = SurfaceGeom::Helical(
+                HelicalSurface::new(
+                    Axis3::new(Point3::new(8.0, 3.0, -4.0), Direction3::X),
+                    Direction3::Y,
+                    4.0,
+                    1.5,
+                    handed,
+                    120.0,
+                    [[0.2, -0.5], [1.1, 0.4]],
+                )
+                .unwrap(),
+            );
+            let ctx = FaceCtx {
+                surface: &surface,
+                placement: Transform3::IDENTITY,
+                shift: Vector3::new(-1.0, 4.0, 12.0),
+                sign: -1.0,
+                width_u: 0.75,
+                width_v: 0.125,
+            };
+            for (a, b) in [(0.3, 0.4), (0.25, 109.9), (33.0, 2.1)] {
+                let exact = ctx.inner::<1>(true, 0.37, a, b)[0];
+                let reference = ctx.inner::<K>(true, 0.37, a, b)[4];
+                assert!((exact - reference).abs() < 1e-10 * reference.abs().max(1.0));
+            }
+        }
+    }
 }

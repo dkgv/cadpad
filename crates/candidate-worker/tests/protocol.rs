@@ -180,7 +180,7 @@ fn candidate_box_protocol_smoke() {
     assert_eq!(part["visible"], true);
     assert_eq!(
         part["topology"],
-        json!({"faces": 6, "edges": 12, "loose_edges": 0})
+        json!({"faces": 6, "edges": 12, "loose_edges": 0, "closed": true})
     );
     assert_eq!(
         part["native"],

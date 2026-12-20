@@ -366,6 +366,53 @@ pub struct BuiltModel {
     pub occurrences: Vec<BuiltOccurrence>,
 }
 
+struct BooleanValidationGuard(bool);
+
+impl Drop for BooleanValidationGuard {
+    fn drop(&mut self) {
+        cadpad_kernel::boolean::set_boolean_validation_enabled(self.0);
+    }
+}
+
+fn validate_brep(brep: &crate::brep::BrepShape) -> Result<(), WorkerError> {
+    cadpad_kernel::boolean::validate_boolean_result(&brep.topology, brep.root)
+        .map_err(|error| {
+            WorkerError::new(
+                "BUILD_FAILED",
+                format!(
+                    "Feature `{}` final B-rep validation failed: {error}",
+                    brep.feature_id
+                ),
+            )
+            .feature(&brep.feature_id)
+        })
+}
+
+fn validate_published_shape(shape: &Shape) -> Result<(), WorkerError> {
+    match shape {
+        Shape::Brep(brep) => validate_brep(brep),
+        Shape::Compound(compound) => {
+            for child in &compound.shapes {
+                validate_published_shape(child)?;
+            }
+            Ok(())
+        }
+        Shape::Transformed(transformed) => validate_published_shape(&transformed.inner),
+        _ => Ok(()),
+    }
+}
+
+#[derive(Default)]
+struct BuildProfile {
+    feature_ns: u128,
+    conversion_ns: u128,
+    final_validation_ns: u128,
+    fingerprint_ns: u128,
+    mass_properties_ns: u128,
+    tessellation_ns: u128,
+    publication_ns: u128,
+}
+
 pub struct WorkerState {
     pub cache: PathBuf,
     pub generation: String,
@@ -501,6 +548,12 @@ impl WorkerState {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
+        let build_started = Instant::now();
+        crate::brep::reset_boolean_profile();
+        let _validation_guard = BooleanValidationGuard(
+            cadpad_kernel::boolean::set_boolean_validation_enabled(false),
+        );
+        let mut build_profile = BuildProfile::default();
         let mut logs = String::new();
         let mut definitions = BTreeMap::<String, PartDef>::new();
         let solid_cache_directory = solid_cache_directory(params);
@@ -576,6 +629,9 @@ impl WorkerState {
                 } else {
                     process_feature(feature, &shape)
                 };
+                build_profile.feature_ns = build_profile
+                    .feature_ns
+                    .saturating_add(started.elapsed().as_nanos());
                 let milliseconds = started.elapsed().as_secs_f64() * 1000.0;
                 emit_progress(
                     &part_name,
@@ -598,6 +654,20 @@ impl WorkerState {
                     "Part `{part_name}` failed: Part has no active features"
                 ))
             })?;
+            // Deferred compound cuts must become exact B-rep subtraction before
+            // publication so display meshes and STEP/STL exports agree with the
+            // reported volume and topology. Conversion covers the whole
+            // compound, applying each overlapping cut to every additive child.
+            let conversion_started = Instant::now();
+            let shape = if matches!(&shape, Shape::Compound(compound) if !compound.cuts.is_empty()) {
+                match crate::brep_build::to_brep(&shape) {
+                    Some(brep) => Shape::Brep(Box::new(brep)),
+                    None => shape,
+                }
+            } else {
+                shape
+            };
+            build_profile.conversion_ns += conversion_started.elapsed().as_nanos();
             if let Shape::CircularBlades(blades) = &shape {
                 return Err(WorkerError::new(
                     "UNSUPPORTED_OPERATION",
@@ -607,7 +677,33 @@ impl WorkerState {
                 )
                 .feature(&blades.pattern_feature_id));
             }
-            let fingerprint = shape.fingerprint();
+            // The immutable topology can be checked while its derived cache
+            // is built. Neither the cache nor the fingerprint may be published
+            // until validation succeeds.
+            let validate = || {
+                let started = Instant::now();
+                (validate_published_shape(&shape), started.elapsed().as_nanos())
+            };
+            let fingerprint = || {
+                let started = Instant::now();
+                (shape.fingerprint(), started.elapsed().as_nanos())
+            };
+            let (fingerprint, fingerprint_ns) = if matches!(&shape, Shape::Brep(b) if b.faces.len() >= 64) {
+                std::thread::scope(|scope| {
+                    let pending = scope.spawn(fingerprint);
+                    let (valid, elapsed) = validate();
+                    build_profile.final_validation_ns += elapsed;
+                    let result = pending.join();
+                    valid?;
+                    Ok::<_, WorkerError>(result.unwrap())
+                })?
+            } else {
+                let (valid, elapsed) = validate();
+                build_profile.final_validation_ns += elapsed;
+                valid?;
+                fingerprint()
+            };
+            build_profile.fingerprint_ns += fingerprint_ns;
             let prior = self.solid_cache.remove(&fingerprint);
             let disk_hit = prior.is_none()
                 && solid_cache_directory
@@ -672,6 +768,7 @@ impl WorkerState {
                 &self.cache,
                 generate_mesh,
                 deflection,
+                &mut build_profile,
             )?;
             let occurrence_id = occurrence_object
                 .get("id")
@@ -718,6 +815,43 @@ impl WorkerState {
             .and_then(Value::as_str)
             .filter(|kernel| !kernel.is_empty())
             .unwrap_or(PRODUCER);
+        let boolean_profile = crate::brep::take_boolean_profile();
+        let (cache_mass_ns, cache_mesh_ns, cache_faces_ns, cache_other_ns) =
+            crate::brep::take_brep_cache_timings();
+        let total_ns = build_started.elapsed().as_nanos();
+        logs.push_str(&format!(
+            "profile build total_ms={:.1} feature_ms={:.1} conversion_ms={:.1} fingerprint_ms={:.1} boolean_ms={:.1} extract_ms={:.1} extract_fit_ms={:.1} extract_fit_count={} extract_aabb_ms={:.1} extract_bounds_ms={:.1} intersection_ms={:.1} roots_ms={:.1} pairs_ms={:.1} canon_ms={:.1} split_ms={:.1} classification_ms={:.1} stitching_ms={:.1} stitch_assembly_ms={:.1} stitch_orient_ms={:.1} stitch_plan_ms={:.1} stitch_commit_ms={:.1} validation_ms={:.1} frontier_ms={:.1} mass_properties_ms={:.1} cache_mass_ms={:.1} tessellation_ms={:.1} cache_mesh_ms={:.1} cache_faces_ms={:.1} cache_other_ms={:.1} publication_ms={:.1} solid_hits={solid_hits} solid_misses={solid_misses}\n",
+            total_ns as f64 / 1.0e6,
+            build_profile.feature_ns as f64 / 1.0e6,
+            build_profile.conversion_ns as f64 / 1.0e6,
+            build_profile.fingerprint_ns as f64 / 1.0e6,
+            boolean_profile.total_ns as f64 / 1.0e6,
+            boolean_profile.extract_ns as f64 / 1.0e6,
+            boolean_profile.extract_fit_ns as f64 / 1.0e6,
+            boolean_profile.extract_fit_count,
+            boolean_profile.extract_aabb_ns as f64 / 1.0e6,
+            boolean_profile.extract_bounds_ns as f64 / 1.0e6,
+            boolean_profile.intersection_ns as f64 / 1.0e6,
+            boolean_profile.roots_ns as f64 / 1.0e6,
+            boolean_profile.pairs_ns as f64 / 1.0e6,
+            boolean_profile.canon_ns as f64 / 1.0e6,
+            boolean_profile.split_ns as f64 / 1.0e6,
+            boolean_profile.classification_ns as f64 / 1.0e6,
+            boolean_profile.stitching_ns as f64 / 1.0e6,
+            boolean_profile.stitch_assembly_ns as f64 / 1.0e6,
+            boolean_profile.stitch_orient_ns as f64 / 1.0e6,
+            boolean_profile.stitch_plan_ns as f64 / 1.0e6,
+            boolean_profile.stitch_commit_ns as f64 / 1.0e6,
+            (boolean_profile.validation_ns + build_profile.final_validation_ns) as f64 / 1.0e6,
+            boolean_profile.frontier_intersection_ns() as f64 / 1.0e6,
+            build_profile.mass_properties_ns as f64 / 1.0e6,
+            cache_mass_ns as f64 / 1.0e6,
+            build_profile.tessellation_ns as f64 / 1.0e6,
+            cache_mesh_ns as f64 / 1.0e6,
+            cache_faces_ns as f64 / 1.0e6,
+            cache_other_ns as f64 / 1.0e6,
+            build_profile.publication_ns as f64 / 1.0e6,
+        ));
         let result = json!({
             "parts": parts,
             "parameters": parameters,
@@ -2509,16 +2643,20 @@ fn process_feature(
         let Some(existing) = existing else {
             return Ok(Some(added));
         };
-        let existing_bounds = existing.bounds();
-        let added_bounds = added.bounds();
-        let overlaps = (0..3).all(|axis| {
-            existing_bounds.min[axis] < added_bounds.max[axis] - 1.0e-9
-                && added_bounds.min[axis] < existing_bounds.max[axis] - 1.0e-9
-        });
+        // A B-rep bounds query populates its entire display and mass cache.
+        // Defer it until overlap actually decides whether to fuse.
+        let overlaps = || {
+            let existing_bounds = existing.bounds();
+            let added_bounds = added.bounds();
+            (0..3).all(|axis| {
+                existing_bounds.min[axis] < added_bounds.max[axis] - 1.0e-9
+                    && added_bounds.min[axis] < existing_bounds.max[axis] - 1.0e-9
+            })
+        };
         let existing_is_accumulated_compound = matches!(existing, Shape::Compound(_));
         if matches!(existing, Shape::Brep(_))
             || operation == "fuse"
-            || (overlaps && !existing_is_accumulated_compound)
+            || (!existing_is_accumulated_compound && overlaps())
         {
             match crate::brep::brep_boolean(
                 existing,
@@ -3032,6 +3170,17 @@ fn process_feature(
             "sweep" => parse_sweep(params, &feature_id)?,
             _ => unreachable!(),
         };
+        if kind == "sweep"
+            && matches!(operation, "add" | "fuse")
+            && let Some(existing) = existing
+            && matches!(&tool, Shape::HelixSweep(helix) if helix.polygon_profile().is_some())
+        {
+            match apply_sweep_add(existing, params, &feature_id) {
+                Ok(shape) => return Ok(Some(shape)),
+                Err(err) if err.code == "UNSUPPORTED_OPERATION" => {}
+                Err(err) => return Err(err),
+            }
+        }
         let Some(existing) = existing else {
             if matches!(operation, "add" | "fuse") {
                 return Ok(Some(tool));
@@ -3135,6 +3284,97 @@ fn apply_sweep_cut(
         )
         .feature(feature_id));
     }
+    let profile = helix.polygon_profile().map(<[[f64; 2]]>::to_vec);
+    // A polygon groove that opens into the bore wall cuts the inner surface.
+    let outer = profile.is_none()
+        || bore.is_none_or(|radius| helix.radius + helix.x_min > radius + 1.0e-9);
+    let groove = HelixGroove {
+        feature_id: feature_id.to_owned(),
+        center: helix.center,
+        axis: cylinder.axis,
+        path_radius: helix.radius,
+        lead: helix.lead,
+        height: helix.height,
+        handedness: helix.handed,
+        start_angle: helix.start_angle,
+        x_min: helix.x_min,
+        x_max: helix.x_max,
+        y_min: helix.y_min,
+        y_max: helix.y_max,
+        outer,
+        profile,
+    };
+    ThreadedCylinderShape::new(cylinder, bore, vec![groove], feature_id, "surface")
+        .map(Shape::ThreadedCylinder)
+}
+
+/// Add a polygon-profile helical ridge onto a coaxial cylinder as an external
+/// thread. Other profiles and bases report `UNSUPPORTED_OPERATION` so the
+/// caller can fall back to the general boolean path.
+fn apply_sweep_add(
+    existing: &Shape,
+    params: &Map<String, Value>,
+    feature_id: &str,
+) -> Result<Shape, WorkerError> {
+    let unsupported = |message: String| {
+        WorkerError::new("UNSUPPORTED_OPERATION", message).feature(feature_id)
+    };
+    let parsed = parse_sweep(params, feature_id)?;
+    let Shape::HelixSweep(helix) = parsed else {
+        return Err(unsupported(format!(
+            "Feature `{feature_id}` sweep add requires a helix path by the candidate kernel"
+        )));
+    };
+    let Some(profile) = helix.polygon_profile().map(<[[f64; 2]]>::to_vec) else {
+        return Err(unsupported(format!(
+            "Feature `{feature_id}` helix sweep add onto a cylinder requires a polygon profile by the candidate kernel"
+        )));
+    };
+    if let Shape::Compound(compound) = existing {
+        let mut selected = None;
+        for (index, child) in compound.shapes.iter().enumerate() {
+            let Shape::Cylinder(cylinder) = child else {
+                continue;
+            };
+            let direction = cylinder.axis.direction();
+            let axial_direction = dot(direction, helix.normal);
+            if axial_direction.abs() < 1.0 - 1.0e-9 {
+                continue;
+            }
+            let delta = sub(helix.center, cylinder.base);
+            let axial = dot(delta, direction);
+            let lateral = sub(delta, scale(direction, axial));
+            if dot(lateral, lateral).sqrt() > 1.0e-6 {
+                continue;
+            }
+            let end = axial + axial_direction * helix.height;
+            let (low, high) = (axial.min(end), axial.max(end));
+            if low < -1.0e-6 || high > cylinder.height + 1.0e-6 {
+                continue;
+            }
+            selected = Some(index);
+            break;
+        }
+        if let Some(index) = selected {
+            let tool = Shape::HelixSweep(helix.clone());
+            let fused = crate::brep::brep_boolean(
+                &compound.shapes[index],
+                &tool,
+                cadpad_kernel::boolean::BooleanOp::Fuse,
+                feature_id,
+            )?;
+            let mut updated = compound.clone();
+            updated.shapes[index] = fused;
+            return Ok(Shape::Compound(updated));
+        }
+    }
+    let (cylinder, bore) = thread_base_cylinder(existing, feature_id)?;
+    let cylinder_dir = cylinder.axis.direction();
+    if dot(helix.normal, cylinder_dir) < 1.0 - 1.0e-9 {
+        return Err(unsupported(format!(
+            "Feature `{feature_id}` helix sweep add axis must match the cylinder axis by the candidate kernel"
+        )));
+    }
     let groove = HelixGroove {
         feature_id: feature_id.to_owned(),
         center: helix.center,
@@ -3149,8 +3389,9 @@ fn apply_sweep_cut(
         y_min: helix.y_min,
         y_max: helix.y_max,
         outer: true,
+        profile: Some(profile),
     };
-    ThreadedCylinderShape::new(cylinder, bore, vec![groove], feature_id, "surface")
+    ThreadedCylinderShape::new_additive(cylinder, bore, vec![groove], feature_id, "side")
         .map(Shape::ThreadedCylinder)
 }
 
@@ -3309,7 +3550,12 @@ fn apply_cylinder_cut(
                 through: true,
                 depth: None,
             };
-            validate_cylinder_hole(base, &hole, feature_id)?;
+            // The analytic holed cylinder needs the hole inside the cross-section.
+            // A cut that breaks through the rim (a scallop) is still a valid cut;
+            // it goes to the general boolean like any other non-hole cut.
+            if validate_cylinder_hole(base, &hole, feature_id).is_err() {
+                return Ok(fallback());
+            }
             Ok(Shape::CylinderWithHole(CylinderWithHoleShape::new(
                 base.clone(),
                 hole,
@@ -3331,7 +3577,11 @@ fn apply_cylinder_cut(
                 through: true,
                 depth: None,
             };
-            validate_outer_circle(base, &hole, hole.radius, feature_id)?;
+            // Likewise a cut that breaks through a box side (a notch) is a
+            // general boolean, not an analytic hole.
+            if validate_outer_circle(base, &hole, hole.radius, feature_id).is_err() {
+                return Ok(fallback());
+            }
             Ok(Shape::BoxWithHoles(HoledBoxShape {
                 base: base.clone(),
                 hole,
@@ -3368,6 +3618,7 @@ fn threaded_cylinder_grooves(
             y_min: -axial_width * 0.5,
             y_max: axial_width * 0.5,
             outer,
+            profile: None,
         })
         .collect()
 }
@@ -3518,6 +3769,91 @@ fn build_internal_thread_tool(
     ThreadedCylinderShape::new(cylinder, Some(minor), grooves, feature_id, "side")
 }
 
+fn coaxial_cylinder_cut_radius(compound: &crate::compound::CompoundShape, axis: Axis) -> Option<f64> {
+    compound.cuts.iter().find_map(|cut| match cut {
+        Shape::Cylinder(cylinder)
+            if cylinder.axis.index() == axis.index()
+                && dot(cylinder.axis.direction(), axis.direction()).abs() >= 1.0 - 1.0e-9 =>
+        {
+            Some(cylinder.radius)
+        }
+        _ => None,
+    })
+}
+
+fn add_internal_thread_cut(
+    existing: &Shape,
+    spec: &ThreadSpec,
+    feature_id: &str,
+) -> Result<Shape, WorkerError> {
+    let major = spec.diameter * 0.5;
+    let Shape::Compound(compound) = existing else {
+        return Err(WorkerError::new(
+            "UNSUPPORTED_OPERATION",
+            format!(
+                "Feature `{feature_id}` internal thread tool requires a compound base by the candidate kernel"
+            ),
+        )
+        .feature(feature_id));
+    };
+    let mut updated = Shape::Compound(compound.clone());
+    let bore_radius = match coaxial_cylinder_cut_radius(compound, spec.axis) {
+        Some(radius) => radius,
+        None => {
+            let radial = (major - spec.depth).clamp(1.0e-6, major - 1.0e-6);
+            let bounds = existing.bounds();
+            let ai = spec.axis.index();
+            let span = (bounds.max[ai] - bounds.min[ai]).abs().max(1.0) + 2.0;
+            let mut base = spec.at;
+            base[ai] = bounds.min[ai] - 1.0;
+            let tool = CylinderShape::new(base, radial, span, positive_axis(spec.axis), feature_id);
+            updated = crate::compound::CompoundShape::add_cut(&updated, Shape::Cylinder(tool));
+            radial
+        }
+    };
+    if major <= bore_radius + 1.0e-9 {
+        return Err(WorkerError::invalid_parameter(
+            "diameter",
+            format!(
+                "Feature `{feature_id}` internal thread major diameter must exceed the bore diameter"
+            ),
+        )
+        .feature(feature_id));
+    }
+    // Extend the cut slightly into the already-empty bore so its inner wall is
+    // not coincident with the existing bore cylinder; the swept solid inside
+    // the bore changes nothing while giving the boolean a transverse helix
+    // intersection instead of an overlapping coincident face pair.
+    let margin = (bore_radius * 0.02).clamp(1.0e-3, 0.05);
+    let radial_lo = (bore_radius - margin).max(1.0e-6);
+    let radial_hi = major;
+    let path_radius = 0.5 * (radial_lo + radial_hi);
+    let half_width = 0.5 * (radial_hi - radial_lo);
+    let lead = spec.pitch * spec.starts as f64;
+    let axial_width = spec.pitch * 0.5;
+    for index in 0..spec.starts {
+        let start_angle = std::f64::consts::TAU * index as f64 / spec.starts as f64;
+        let helix = HelixSweepShape::new_polygon(
+            spec.at,
+            spec.axis,
+            path_radius,
+            lead,
+            spec.length,
+            spec.handedness,
+            start_angle,
+            vec![
+                [-half_width, -axial_width * 0.5],
+                [half_width, -axial_width * 0.5],
+                [half_width, axial_width * 0.5],
+                [-half_width, axial_width * 0.5],
+            ],
+            feature_id,
+        )?;
+        updated = crate::compound::CompoundShape::add_cut(&updated, Shape::HelixSweep(helix));
+    }
+    Ok(updated)
+}
+
 fn apply_thread(
     existing: &Shape,
     params: &Map<String, Value>,
@@ -3604,11 +3940,7 @@ fn apply_thread(
         }
         Shape::Compound(compound) => {
             if spec.internal {
-                let tool = build_internal_thread_tool(&spec, feature_id)?;
-                Ok(crate::compound::CompoundShape::add_cut(
-                    existing,
-                    Shape::ThreadedCylinder(tool),
-                ))
+                add_internal_thread_cut(existing, &spec, feature_id)
             } else {
                 let mut selected: Option<usize> = None;
                 for (index, child) in compound.shapes.iter().enumerate() {
@@ -5400,6 +5732,30 @@ fn rectangle_profile_bounds(
     Ok((min[0], max[0], min[1], max[1]))
 }
 
+/// Vertices of a profile that is a single closed loop of line segments with no
+/// holes, or `None` if it has arcs, holes or a broken loop.
+fn straight_polygon_vertices(profile: &Profile) -> Option<Vec<[f64; 2]>> {
+    if !profile.holes.is_empty() {
+        return None;
+    }
+    let segments = &profile.outer.segments;
+    let mut vertices = Vec::with_capacity(segments.len());
+    for (index, segment) in segments.iter().enumerate() {
+        let ProfileSegment::Line { start, end } = segment else {
+            return None;
+        };
+        let next = match segments[(index + 1) % segments.len()] {
+            ProfileSegment::Line { start, .. } => start,
+            _ => return None,
+        };
+        if (end[0] - next[0]).abs() > 1.0e-9 || (end[1] - next[1]).abs() > 1.0e-9 {
+            return None;
+        }
+        vertices.push(*start);
+    }
+    Some(vertices)
+}
+
 fn parse_helix_sweep(
     params: &Map<String, Value>,
     path: &Value,
@@ -5520,7 +5876,48 @@ fn parse_helix_sweep(
         return Ok(Shape::HelixSweep(shape));
     }
     let profile = parse_profile(params, feature_id)?;
-    let (x_min, x_max, y_min, y_max) = rectangle_profile_bounds(&profile, feature_id)?;
+    let (x_min, x_max, y_min, y_max) = match rectangle_profile_bounds(&profile, feature_id) {
+        Ok(bounds) => bounds,
+        Err(error) if error.code == "UNSUPPORTED_OPERATION" => {
+            // Not an axis-aligned rectangle: accept any straight-edged polygon
+            // (convexity is validated by the shape constructor).
+            let Some(polygon) = straight_polygon_vertices(&profile) else {
+                return Err(WorkerError::new(
+                    "UNSUPPORTED_OPERATION",
+                    format!(
+                        "Feature `{feature_id}` helix sweep requires a circular profile or a convex straight-edged polygon without arcs or holes by the candidate kernel"
+                    ),
+                )
+                .feature(feature_id));
+            };
+            let (poly_y_min, poly_y_max) = polygon.iter().fold(
+                (f64::INFINITY, f64::NEG_INFINITY),
+                |(min, max), point| (min.min(point[1]), max.max(point[1])),
+            );
+            if poly_y_max - poly_y_min > lead + 1.0e-6 {
+                return Err(WorkerError::invalid_parameter(
+                    "profile",
+                    format!(
+                        "Feature `{feature_id}` helical sweep self-intersects: profile axial extent exceeds helix lead"
+                    ),
+                )
+                .feature(feature_id));
+            }
+            let shape = HelixSweepShape::new_polygon(
+                center,
+                axis,
+                radius,
+                lead,
+                height,
+                handedness,
+                start_angle.to_radians(),
+                polygon,
+                feature_id,
+            )?;
+            return Ok(Shape::HelixSweep(shape));
+        }
+        Err(error) => return Err(error),
+    };
     if y_max - y_min > lead + 1.0e-6 {
         return Err(WorkerError::invalid_parameter(
             "profile",
@@ -6341,7 +6738,9 @@ fn publish_part(
     cache: &Path,
     generate_mesh: bool,
     deflection: f64,
+    profile: &mut BuildProfile,
 ) -> Result<Value, WorkerError> {
+    let publish_started = Instant::now();
     let occurrence_object = occurrence
         .as_object()
         .ok_or_else(|| WorkerError::simple("Plan occurrence must be an object"))?;
@@ -6361,6 +6760,7 @@ fn publish_part(
     let shape = &definition.shape;
     let fingerprint = shape.fingerprint();
     let bounds = shape.rotated_bounds(pose.rotation);
+    let mass_started = Instant::now();
     let mass = shape.mass_properties(pose.rotation);
     let face_areas = shape.face_areas();
     let face_perimeters = shape.face_perimeters();
@@ -6368,6 +6768,8 @@ fn publish_part(
     let face_count = shape.face_count();
     let edge_count = shape.edge_count();
     let solid_count = shape.solid_count();
+    let (closed, loose_edges) = shape.topology_status();
+    let mass_elapsed = mass_started.elapsed();
 
     let step_import_ids: Vec<String> = definition
         .step_imports
@@ -7006,7 +7408,7 @@ fn publish_part(
         },
         "dimensions": dimensions,
         "visible": visible,
-        "topology": {"faces": face_count, "edges": edge_count, "loose_edges": 0},
+        "topology": {"faces": face_count, "edges": edge_count, "loose_edges": loose_edges, "closed": closed},
         "native": {"part": part_id, "occurrence": occurrence_id},
         "lineage": lineage,
     });
@@ -7084,9 +7486,25 @@ fn publish_part(
     {
         part["fastener"] = fastener.clone();
     }
+    let mut tessellation_elapsed = std::time::Duration::ZERO;
     if generate_mesh {
+        let tessellation_started = Instant::now();
         part["mesh"] = mesh_json(cache, shape, pose.rotation, deflection)?;
+        tessellation_elapsed = tessellation_started.elapsed();
     }
+    let publication_elapsed = publish_started
+        .elapsed()
+        .saturating_sub(mass_elapsed)
+        .saturating_sub(tessellation_elapsed);
+    profile.mass_properties_ns = profile
+        .mass_properties_ns
+        .saturating_add(mass_elapsed.as_nanos());
+    profile.tessellation_ns = profile
+        .tessellation_ns
+        .saturating_add(tessellation_elapsed.as_nanos());
+    profile.publication_ns = profile
+        .publication_ns
+        .saturating_add(publication_elapsed.as_nanos());
     Ok(part)
 }
 

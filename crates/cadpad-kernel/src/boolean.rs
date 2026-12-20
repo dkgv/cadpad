@@ -21,6 +21,92 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
+
+static BOOLEAN_VALIDATION_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Controls intermediate validation while a worker chains booleans. Callers
+/// must validate the final result before publishing.
+pub fn set_boolean_validation_enabled(enabled: bool) -> bool {
+    BOOLEAN_VALIDATION_ENABLED.swap(enabled, Ordering::Relaxed)
+}
+
+pub fn validate_boolean_result(
+    topology: &crate::topology::Topology,
+    root: crate::topology::Shape,
+) -> Result<(), BooleanError> {
+    let tol = CONFUSION_TOLERANCE_MM * BOOLEAN_TOLERANCE_FACTOR;
+    let pcurves = topology.validity_pcurves();
+    ValidityChecker::with_pcurves(topology, &pcurves)
+        .with_tolerance(tol)
+        .validate_members(topology.kind(root.id()) == Some(ShapeKind::Compound))
+        .map_err(Into::into)
+}
+
+static BOOLEAN_EXTRACT_NANOS: AtomicU64 = AtomicU64::new(0);
+static BOOLEAN_EXTRACT_FIT_NANOS: AtomicU64 = AtomicU64::new(0);
+static BOOLEAN_EXTRACT_AABB_NANOS: AtomicU64 = AtomicU64::new(0);
+static BOOLEAN_EXTRACT_BOUNDS_NANOS: AtomicU64 = AtomicU64::new(0);
+static BOOLEAN_EXTRACT_FIT_COUNT: AtomicU64 = AtomicU64::new(0);
+static BOOLEAN_INTERSECTION_NANOS: AtomicU64 = AtomicU64::new(0);
+static BOOLEAN_ROOTS_NANOS: AtomicU64 = AtomicU64::new(0);
+static BOOLEAN_PAIRS_NANOS: AtomicU64 = AtomicU64::new(0);
+static BOOLEAN_CANON_NANOS: AtomicU64 = AtomicU64::new(0);
+static BOOLEAN_SPLIT_NANOS: AtomicU64 = AtomicU64::new(0);
+static BOOLEAN_CLASSIFY_NANOS: AtomicU64 = AtomicU64::new(0);
+static BOOLEAN_STITCH_NANOS: AtomicU64 = AtomicU64::new(0);
+static BOOLEAN_VALIDATION_NANOS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BooleanStageTimes {
+    pub extract_ns: u128,
+    pub extract_fit_ns: u128,
+    pub extract_aabb_ns: u128,
+    pub extract_bounds_ns: u128,
+    pub extract_fit_count: u64,
+    pub intersection_ns: u128,
+    pub roots_ns: u128,
+    pub pairs_ns: u128,
+    pub canon_ns: u128,
+    pub split_ns: u128,
+    pub classification_ns: u128,
+    pub stitching_ns: u128,
+    pub validation_ns: u128,
+}
+
+/// Returns accumulated stage nanoseconds since the last call and resets the
+/// counters. Atomic counters aggregate parallel deferred compound conversions
+/// performed by the worker.
+pub fn take_boolean_stage_times() -> BooleanStageTimes {
+    BooleanStageTimes {
+        extract_ns: BOOLEAN_EXTRACT_NANOS.swap(0, Ordering::Relaxed) as u128,
+        extract_fit_ns: BOOLEAN_EXTRACT_FIT_NANOS.swap(0, Ordering::Relaxed) as u128,
+        extract_aabb_ns: BOOLEAN_EXTRACT_AABB_NANOS.swap(0, Ordering::Relaxed) as u128,
+        extract_bounds_ns: BOOLEAN_EXTRACT_BOUNDS_NANOS.swap(0, Ordering::Relaxed) as u128,
+        extract_fit_count: BOOLEAN_EXTRACT_FIT_COUNT.swap(0, Ordering::Relaxed),
+        intersection_ns: BOOLEAN_INTERSECTION_NANOS.swap(0, Ordering::Relaxed) as u128,
+        roots_ns: BOOLEAN_ROOTS_NANOS.swap(0, Ordering::Relaxed) as u128,
+        pairs_ns: BOOLEAN_PAIRS_NANOS.swap(0, Ordering::Relaxed) as u128,
+        canon_ns: BOOLEAN_CANON_NANOS.swap(0, Ordering::Relaxed) as u128,
+        split_ns: BOOLEAN_SPLIT_NANOS.swap(0, Ordering::Relaxed) as u128,
+        classification_ns: BOOLEAN_CLASSIFY_NANOS.swap(0, Ordering::Relaxed) as u128,
+        stitching_ns: BOOLEAN_STITCH_NANOS.swap(0, Ordering::Relaxed) as u128,
+        validation_ns: BOOLEAN_VALIDATION_NANOS.swap(0, Ordering::Relaxed) as u128,
+    }
+}
+
+fn record_stage_nanos(counter: &AtomicU64, nanos: u128) {
+    counter.fetch_add(nanos.min(u64::MAX as u128) as u64, Ordering::Relaxed);
+}
+
+fn record_stitch_nanos(nanos: u128) {
+    record_stage_nanos(&BOOLEAN_STITCH_NANOS, nanos);
+}
+
+fn record_validation_nanos(nanos: u128) {
+    record_stage_nanos(&BOOLEAN_VALIDATION_NANOS, nanos);
+}
 
 use crate::boolean_geom::{
     BoundedSurf, WCurve, WSurf, curve_curve_points, curve_surface_roots, fit_pcurve,
@@ -611,11 +697,14 @@ fn boolean_compound_operands(
     op: BooleanOp,
     strategy: BooleanStrategy,
 ) -> Result<Option<BooleanResult>, BooleanError> {
-    if !matches!(op, BooleanOp::Cut | BooleanOp::Common) {
-        return Ok(None);
-    }
     let a_compound = matches!(topo.kind(solid_a.id()), Some(ShapeKind::Compound));
     let b_compound = matches!(topo.kind(solid_b.id()), Some(ShapeKind::Compound));
+    if op == BooleanOp::Fuse && !a_compound {
+        return Ok(None);
+    }
+    if !matches!(op, BooleanOp::Cut | BooleanOp::Common | BooleanOp::Fuse) {
+        return Ok(None);
+    }
     if !a_compound && !b_compound {
         return Ok(None);
     }
@@ -631,6 +720,9 @@ fn boolean_compound_operands(
             )?);
         }
         return combine_boolean_results(results).map(Some);
+    }
+    if op == BooleanOp::Fuse {
+        return Ok(None);
     }
     let children = compound_operand_children(topo, solid_b);
     if children.is_empty() {
@@ -1698,6 +1790,15 @@ fn polygon_signed_area_2d(pts: &[Point2]) -> f64 {
 /// Find up to two guaranteed-strictly-interior 2D sample points for a trimmed
 /// polygon (outer CCW, holes CW) via horizontal scanline intervals.
 fn interior_samples_2d(outer: &[Point2], holes: &[Vec<Point2>], tol: f64) -> Vec<Point2> {
+    scanline_samples(outer, holes, tol, false)
+}
+
+fn scanline_samples(
+    outer: &[Point2],
+    holes: &[Vec<Point2>],
+    tol: f64,
+    curved: bool,
+) -> Vec<Point2> {
     let mut ys: Vec<f64> = outer.iter().map(|p| p.y).collect();
     for hole in holes {
         ys.extend(hole.iter().map(|p| p.y));
@@ -1713,7 +1814,17 @@ fn interior_samples_2d(outer: &[Point2], holes: &[Vec<Point2>], tol: f64) -> Vec
         return Vec::new();
     }
 
+    // For curved trims the chord approximation is least reliable at an
+    // extremum. Start inside the largest clear band between vertex heights.
     let mut cand_ys = Vec::new();
+    if curved
+        && let Some(band) = ys
+            .windows(2)
+            .max_by(|a, b| (a[1] - a[0]).total_cmp(&(b[1] - b[0])))
+        && band[1] - band[0] > tol
+    {
+        cand_ys.push(0.5 * (band[0] + band[1]));
+    }
     for pair in ys.windows(2) {
         if pair[1] - pair[0] > tol {
             cand_ys.push(0.5 * (pair[0] + pair[1]));
@@ -1723,6 +1834,33 @@ fn interior_samples_2d(outer: &[Point2], holes: &[Vec<Point2>], tol: f64) -> Vec
     }
 
     let mut samples = Vec::new();
+    // Seed with the polygon centroid when it lies in the material region.
+    // Scanline bands below can start close to a sharp extremum, where the
+    // coarse polygon approximation of a nearby hole is unreliable. Planar
+    // booleans keep the original scanline-only contract.
+    if curved {
+        let mut twice_area = 0.0;
+        let mut cx = 0.0;
+        let mut cy = 0.0;
+        for i in 0..outer.len() {
+            let a = outer[i];
+            let b = outer[(i + 1) % outer.len()];
+            let cross = a.x * b.y - b.x * a.y;
+            twice_area += cross;
+            cx += (a.x + b.x) * cross;
+            cy += (a.y + b.y) * cross;
+        }
+        if twice_area.abs() > tol * tol {
+            let centroid = Point2::new(cx / (3.0 * twice_area), cy / (3.0 * twice_area));
+            if point_in_polygon(outer, centroid) == PointLocation::Inside
+                && holes
+                    .iter()
+                    .all(|h| point_in_polygon(h, centroid) == PointLocation::Outside)
+            {
+                samples.push(centroid);
+            }
+        }
+    }
     for y in cand_ys {
         let mut xs = Vec::new();
         let mut collect_xs = |poly: &[Point2]| {
@@ -1754,7 +1892,7 @@ fn interior_samples_2d(outer: &[Point2], holes: &[Vec<Point2>], tol: f64) -> Vec
                         .all(|h| point_in_polygon(h, pt) == PointLocation::Outside)
                 {
                     samples.push(pt);
-                    if samples.len() >= 2 {
+                    if samples.len() >= if curved { 3 } else { 2 } {
                         return samples;
                     }
                 }
@@ -2042,6 +2180,14 @@ fn stitch_and_validate_selected(
     selected: Vec<FaceFragment>,
     tol: f64,
 ) -> Result<BooleanResult, BooleanError> {
+    stitch_with_sources(selected, tol, &[])
+}
+
+fn stitch_with_sources(
+    selected: Vec<FaceFragment>,
+    tol: f64,
+    sources: &[(BooleanOperand, ShapeId, bool)],
+) -> Result<BooleanResult, BooleanError> {
     if selected.is_empty() {
         return Ok(BooleanResult {
             topology: Topology::new(),
@@ -2052,29 +2198,46 @@ fn stitch_and_validate_selected(
         });
     }
 
-    let stitch_result = Stitcher::new().with_tolerance(tol).stitch_solids(&selected)?;
+    let stitch_started = Instant::now();
+    // Final shell traversal may reorder and flip the selected fragments.
+    let mut face_origins = Vec::with_capacity(sources.len());
+    let stitch_result = Stitcher::new().with_tolerance(tol).stitch_solids_with_history(
+        &selected,
+        |index, face, flipped| {
+            if let Some(&(operand, source_face, reversed)) = sources.get(index) {
+                face_origins.push(FaceOrigin {
+                    face, operand, source_face, reversed: reversed ^ flipped,
+                });
+            }
+        },
+    )?;
+    record_stitch_nanos(stitch_started.elapsed().as_nanos());
     let mut out_topo = stitch_result.topology;
     let solids = stitch_result.solids;
     let shells = stitch_result.shells;
-
-    let pcurves = out_topo.validity_pcurves();
-    ValidityChecker::with_pcurves(&out_topo, &pcurves)
-        .with_tolerance(tol)
-        .validate()?;
 
     let shape = match solids.len() {
         0 => None,
         1 => Some(solids[0]),
         _ => Some(out_topo.add_compound(&solids)?),
     };
+    if BOOLEAN_VALIDATION_ENABLED.load(Ordering::Relaxed)
+        && shape.is_some()
+    {
+        let validation_started = Instant::now();
+        let pcurves = out_topo.validity_pcurves();
+        ValidityChecker::with_pcurves(&out_topo, &pcurves)
+            .with_tolerance(tol)
+            .validate()?;
+        record_validation_nanos(validation_started.elapsed().as_nanos());
+    }
 
     Ok(BooleanResult {
         topology: out_topo,
         shape,
         solids,
         shells,
-        // TODO(kernel-wire B): populate from fragment provenance.
-        face_origins: Vec::new(),
+        face_origins,
     })
 }
 
@@ -3407,6 +3570,7 @@ struct CImprint {
 
 #[derive(Clone)]
 struct CFace {
+    source_face: ShapeId,
     surf: WSurf,
     handle: SurfaceHandle,
     reversed: bool,
@@ -3461,7 +3625,90 @@ impl CFace {
         if self.surf.eval(uv).distance(p) > tol * 8.0 {
             return false;
         }
-        self.contains_uv(uv)
+        if self.contains_uv(uv) {
+            return true;
+        }
+        // The UV trim polygons use chords of the sampled boundary curves, so
+        // a point exactly on a curved trim can lie just outside the chords.
+        // Treat it as contained when it is within tolerance of a trim curve.
+        self.boundary_within(p, uv, tol * 8.0)
+    }
+
+    fn boundary_within_3d(&self, point: Point3, tolerance: f64) -> bool {
+        self.surf
+            .inverse(point)
+            .is_some_and(|uv| self.boundary_within(point, uv, tolerance))
+    }
+
+    fn boundary_within(&self, point: Point3, uv: Point2, tolerance: f64) -> bool {
+        let u_shifts: Vec<f64> = match self.surf.period_u() {
+            Some(period) => vec![-period, 0.0, period],
+            None => vec![0.0],
+        };
+        let v_shifts: Vec<f64> = match self.surf.period_v() {
+            Some(period) => vec![-period, 0.0, period],
+            None => vec![0.0],
+        };
+        let distance_2d = |a: Point2, b: Point2| -> f64 { a.distance(b) };
+        for uses in &self.loops {
+            for edge_use in uses {
+                if edge_use.degenerate_pole {
+                    continue;
+                }
+                let pc = &edge_use.pcurve;
+                for &du in &u_shifts {
+                    for &dv in &v_shifts {
+                        let target = Point2::new(uv.x + du, uv.y + dv);
+                        let best_s = match pc {
+                            ParameterCurve::Line { start, end } => {
+                                let dx = end.x - start.x;
+                                let dy = end.y - start.y;
+                                let length_squared = dx * dx + dy * dy;
+                                if length_squared <= f64::EPSILON {
+                                    0.0
+                                } else {
+                                    (((target.x - start.x) * dx + (target.y - start.y) * dy)
+                                        / length_squared)
+                                        .clamp(0.0, 1.0)
+                                }
+                            }
+                            _ => {
+                                let count = 32usize;
+                                let mut best_s = 0.0;
+                                let mut best = f64::INFINITY;
+                                for index in 0..=count {
+                                    let s = index as f64 / count as f64;
+                                    let d = distance_2d(pc.eval_normalized(s), target);
+                                    if d < best {
+                                        best = d;
+                                        best_s = s;
+                                    }
+                                }
+                                let mut lo = (best_s - 1.0 / count as f64).max(0.0);
+                                let mut hi = (best_s + 1.0 / count as f64).min(1.0);
+                                for _ in 0..32 {
+                                    let mid1 = lo + (hi - lo) / 3.0;
+                                    let mid2 = hi - (hi - lo) / 3.0;
+                                    if distance_2d(pc.eval_normalized(mid1), target)
+                                        <= distance_2d(pc.eval_normalized(mid2), target)
+                                    {
+                                        hi = mid2;
+                                    } else {
+                                        lo = mid1;
+                                    }
+                                }
+                                0.5 * (lo + hi)
+                            }
+                        };
+                        let boundary_uv = pc.eval_normalized(best_s);
+                        if self.surf.eval(boundary_uv).distance(point) <= tolerance {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn center_uv(&self) -> Point2 {
@@ -3473,6 +3720,7 @@ impl CFace {
 struct CSolid {
     edges: Vec<CEdge>,
     faces: Vec<CFace>,
+    aabb: Aabb3,
 }
 
 fn boolean_solids_curved(
@@ -3484,9 +3732,12 @@ fn boolean_solids_curved(
     let tol = CONFUSION_TOLERANCE_MM * BOOLEAN_TOLERANCE_FACTOR;
     let mut vmap = SharedVertexMap::new(tol);
 
+    let extract_started = Instant::now();
     let mut sa = extract_curved_solid(topo, solid_a, &mut vmap, tol)?;
     let mut sb = extract_curved_solid(topo, solid_b, &mut vmap, tol)?;
+    record_stage_nanos(&BOOLEAN_EXTRACT_NANOS, extract_started.elapsed().as_nanos());
 
+    let intersection_started = Instant::now();
     let boxes_a: Vec<Aabb3> = sa.faces.iter().map(|f| f.aabb).collect();
     let boxes_b: Vec<Aabb3> = sb.faces.iter().map(|f| f.aabb).collect();
     let bvh_a = Bvh::build_with_tolerance(&boxes_a, tol);
@@ -3499,6 +3750,7 @@ fn boolean_solids_curved(
         }
     }
 
+    let roots_started = Instant::now();
     // Edge-face roots so vertices/edges piercing or touching a face split cleanly.
     for edge in &mut sa.edges {
         for fb_idx in bvh_b.query_box(expand_aabb(edge.aabb, tol)) {
@@ -3525,9 +3777,19 @@ fn boolean_solids_curved(
         }
     }
 
+    record_stage_nanos(&BOOLEAN_ROOTS_NANOS, roots_started.elapsed().as_nanos());
     let mut imprints_a: Vec<Vec<CImprint>> = vec![Vec::new(); sa.faces.len()];
     let mut imprints_b: Vec<Vec<CImprint>> = vec![Vec::new(); sb.faces.len()];
+    let pairs_started = Instant::now();
 
+    // Prefer original boundary curves from coplanar faces over refitted
+    // intersections of their neighbours with the same plane.
+    face_pairs.sort_by_key(|&(a, b)| {
+        !matches!((&sa.faces[a].surf.geom, &sb.faces[b].surf.geom),
+            (SurfaceGeom::Plane(pa), SurfaceGeom::Plane(pb))
+            if pa.normal.cross(pb.normal).length() <= ANGULAR_TOLERANCE_RAD
+                && sa.faces[a].surf.signed_distance(pb.origin).abs() <= tol)
+    });
     for &(fa_idx, fb_idx) in &face_pairs {
         intersect_curved_face_pair(
             &mut sa,
@@ -3541,16 +3803,93 @@ fn boolean_solids_curved(
         );
     }
 
+    record_stage_nanos(&BOOLEAN_PAIRS_NANOS, pairs_started.elapsed().as_nanos());
+    let canon_started = Instant::now();
+    canonicalize_curved_contacts(&mut sa, &mut sb, &mut imprints_a, &mut imprints_b, &mut vmap, tol);
+    record_stage_nanos(&BOOLEAN_CANON_NANOS, canon_started.elapsed().as_nanos());
+    if std::env::var_os("CADPAD_DEBUG_IMPRINTS").is_some() {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/cadpad_amb.log") {
+            use std::io::Write;
+            for (label, solid, imprints) in [("A", &sa, &imprints_a), ("B", &sb, &imprints_b)] {
+                for (fi, face) in solid.faces.iter().enumerate() {
+                    let surf = match &face.surf.geom {
+                        SurfaceGeom::Plane(_) => "plane",
+                        SurfaceGeom::Cylinder(_) => "cylinder",
+                        SurfaceGeom::Cone(_) => "cone",
+                        SurfaceGeom::Sphere(_) => "sphere",
+                        SurfaceGeom::Torus(_) => "torus",
+                        SurfaceGeom::Nurbs(_) => "nurbs",
+                        SurfaceGeom::Helical(_) => "helical",
+                    };
+                    let _ = writeln!(f, "{label} face{fi} {surf} imprints={}", imprints[fi].len());
+                    for imp in &imprints[fi] {
+                        let p0 = imp.curve.eval(imp.t0);
+                        let pm = imp.curve.eval(0.5 * (imp.t0 + imp.t1));
+                        let p1 = imp.curve.eval(imp.t1);
+                        let kind = match imp.curve.geom {
+                            CurveGeom::Segment { .. } | CurveGeom::Line(_) => "line",
+                            CurveGeom::Circle(_) => "circle",
+                            CurveGeom::Arc(_) => "arc",
+                            CurveGeom::Ellipse(_) => "ellipse",
+                            CurveGeom::Bezier(_) => "bezier",
+                            CurveGeom::BSpline(_) => "bspline",
+                            CurveGeom::Helix(_) => "helix",
+                        };
+                        let _ = writeln!(f, "  {kind} t=({:.3},{:.3}) p0=({:.3},{:.3},{:.3}) pm=({:.3},{:.3},{:.3}) p1=({:.3},{:.3},{:.3})", imp.t0, imp.t1, p0.x,p0.y,p0.z, pm.x,pm.y,pm.z, p1.x,p1.y,p1.z);
+                    }
+                }
+            }
+        }
+    }
+    record_stage_nanos(&BOOLEAN_INTERSECTION_NANOS, intersection_started.elapsed().as_nanos());
+    let split_started = Instant::now();
     split_curved_edges(&mut sa, &vmap, tol);
     split_curved_edges(&mut sb, &vmap, tol);
 
     let frags_a = split_curved_solid_faces(&sa, &imprints_a, &mut vmap, tol)?;
     let frags_b = split_curved_solid_faces(&sb, &imprints_b, &mut vmap, tol)?;
+    record_stage_nanos(&BOOLEAN_SPLIT_NANOS, split_started.elapsed().as_nanos());
 
-    let classes_a = classify_curved_fragments(&frags_a, &sa, &sb, solid_b, tol)?;
-    let classes_b = classify_curved_fragments(&frags_b, &sb, &sa, solid_a, tol)?;
+    let classify_started = Instant::now();
+    let classify_a = || classify_curved_fragments(&frags_a, &sa, &sb, op, false, tol);
+    let classify_b = || classify_curved_fragments(&frags_b, &sb, &sa, op, true, tol);
+    let (classes_a, classes_b) = if frags_a.len() + frags_b.len() >= 64 {
+        std::thread::scope(|scope| {
+            let b = scope.spawn(classify_b);
+            (classify_a(), b.join().unwrap())
+        })
+    } else {
+        (classify_a(), classify_b())
+    };
+    let (classes_a, classes_b) = (classes_a?, classes_b?);
+    record_stage_nanos(&BOOLEAN_CLASSIFY_NANOS, classify_started.elapsed().as_nanos());
+    if std::env::var_os("CADPAD_DEBUG_FRAGS").is_some() {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/cadpad_amb.log") {
+            use std::io::Write;
+            let targets = [
+                Point3::new(25.99735, -2.14667, 52.60996),
+                Point3::new(26.4, -2.11725, 51.83549),
+                Point3::new(3.5, 0.0, -5.0),
+                Point3::new(0.0, 3.5, -5.0),
+            ];
+            for (label, frags, classes) in [("A", &frags_a, &classes_a), ("B", &frags_b, &classes_b)] {
+                for (frag, cls) in frags.iter().zip(classes.iter()) {
+                    let matches = true;
+                    if matches {
+                        let _ = writeln!(f, "FRAG {label} face{} class={cls:?} outer={} holes={}", frag.face_idx, frag.outer.len(), frag.holes.len());
+                        for edge in frag.outer.iter().chain(frag.holes.iter().flatten()) {
+                            let a = edge.curve.eval(edge.t0);
+                            let b = edge.curve.eval(edge.t1);
+                            let _ = writeln!(f, "  edge dir={} a=({:.4},{:.4},{:.4}) b=({:.4},{:.4},{:.4})", if edge.forward { "F" } else { "R" }, a.x,a.y,a.z,b.x,b.y,b.z);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let mut selected: Vec<FaceFragment> = Vec::new();
+    let mut sources = Vec::new();
     for (frag, &cls) in frags_a.iter().zip(&classes_a) {
         let keep = match op {
             BooleanOp::Fuse => matches!(cls, FragClass::Out | FragClass::OnSame),
@@ -3558,6 +3897,7 @@ fn boolean_solids_curved(
             BooleanOp::Common => matches!(cls, FragClass::In | FragClass::OnSame),
         };
         if keep {
+            sources.push((BooleanOperand::A, sa.faces[frag.face_idx].source_face, false));
             selected.push(build_curved_face_fragment(frag, &sa.faces[frag.face_idx], false, tol));
         }
     }
@@ -3568,6 +3908,7 @@ fn boolean_solids_curved(
             BooleanOp::Common => (matches!(cls, FragClass::In), false),
         };
         if keep {
+            sources.push((BooleanOperand::B { index: 0 }, sb.faces[frag.face_idx].source_face, reverse));
             selected.push(build_curved_face_fragment(
                 frag,
                 &sb.faces[frag.face_idx],
@@ -3577,7 +3918,7 @@ fn boolean_solids_curved(
         }
     }
 
-    stitch_and_validate_selected(selected, tol)
+    stitch_with_sources(selected, tol, &sources)
 }
 
 fn extract_curved_solid(
@@ -3663,11 +4004,11 @@ fn extract_curved_solid(
             let mut prev_uv: Option<Point2> = None;
             for (use_pos, &(edge, effective_orient)) in ordered.iter().enumerate() {
                 let placement = wire_placement.compose(edge.placement());
-                let (t0, t1) = topo
-                    .edge_parameter_range(edge)
-                    .ok_or(BooleanError::UnsupportedSurface(face.id()))?;
-                let cgeom = edge_curve_geom(topo, edge)
-                    .ok_or(BooleanError::UnsupportedSurface(face.id()))?;
+            let (t0, t1) = topo
+                .edge_parameter_range(edge)
+                .ok_or(BooleanError::UnsupportedSurface(face.id()))?;
+            let cgeom = edge_curve_geom(topo, edge)
+                .ok_or(BooleanError::UnsupportedSurface(face.id()))?;
                 let wcurve = WCurve::new(cgeom).transformed(&placement);
 
                 let edge_idx = if let Some(&idx) = edge_by_shape.get(&edge.id()) {
@@ -3687,7 +4028,9 @@ fn extract_curved_solid(
                         idx
                     } else {
                         let idx = edges.len();
+                        let aabb_started = Instant::now();
                         let aabb = wcurve.aabb(t0, t1);
+                        record_stage_nanos(&BOOLEAN_EXTRACT_AABB_NANOS, aabb_started.elapsed().as_nanos());
                         edges.push(CEdge {
                             v0,
                             v1,
@@ -3733,8 +4076,11 @@ fn extract_curved_solid(
                         surf.inverse(p_start)
                             .map_or(h, |uv| surf.unwrap_near(uv, h))
                     });
+                    let fit_started = Instant::now();
                     let pc_fwd = fit_pcurve(&surf, &wcurve, t0, t1, start_hint)
                         .ok_or(BooleanError::UnsupportedSurface(face.id()))?;
+                    BOOLEAN_EXTRACT_FIT_COUNT.fetch_add(1, Ordering::Relaxed);
+                    record_stage_nanos(&BOOLEAN_EXTRACT_FIT_NANOS, fit_started.elapsed().as_nanos());
                     if forward {
                         pc_fwd
                     } else {
@@ -3757,8 +4103,18 @@ fn extract_curved_solid(
                 let end_uv = pcurve.eval_normalized(if forward { 1.0 } else { 0.0 });
                 prev_uv = Some(end_uv);
 
-                for i in 0..16 {
-                    let s = i as f64 / 15.0;
+                let segments = if surf.is_plane()
+                    && !matches!(
+                        wcurve.geom,
+                        CurveGeom::Segment { .. } | CurveGeom::Line(_)
+                    )
+                {
+                    wcurve.sample_count(t0, t1).max(64)
+                } else {
+                    15
+                };
+                for i in 0..=segments {
+                    let s = i as f64 / segments as f64;
                     let s = if forward { s } else { 1.0 - s };
                     let uv = pcurve.eval_normalized(s);
                     if loop_uv_pts.last().is_none_or(|p| p.distance(uv) > uv_tol()) {
@@ -3829,8 +4185,11 @@ fn extract_curved_solid(
             loops.push(loop_uses);
         }
 
+        let bounds_started = Instant::now();
         let (aabb, uv_bounds) = compute_curved_face_bounds(&surf, &outer_uv, tol);
+        record_stage_nanos(&BOOLEAN_EXTRACT_BOUNDS_NANOS, bounds_started.elapsed().as_nanos());
         faces.push(CFace {
+            source_face: face.id(),
             surf,
             handle,
             reversed,
@@ -3842,7 +4201,11 @@ fn extract_curved_solid(
         });
     }
 
-    Ok(CSolid { edges, faces })
+    let mut aabb = faces[0].aabb;
+    for face in &faces[1..] {
+        aabb = aabb.union(face.aabb);
+    }
+    Ok(CSolid { edges, faces, aabb })
 }
 
 fn shift_pcurve(pc: &ParameterCurve, delta: Vector2) -> ParameterCurve {
@@ -3881,12 +4244,29 @@ fn compute_curved_face_bounds(
     let mut u_max = f64::NEG_INFINITY;
     let mut v_min = f64::INFINITY;
     let mut v_max = f64::NEG_INFINITY;
-    let mut aabb = Aabb3::empty();
     for &uv in outer_uv {
         u_min = u_min.min(uv.x);
         u_max = u_max.max(uv.x);
         v_min = v_min.min(uv.y);
         v_max = v_max.max(uv.y);
+    }
+    let uv_bounds = ((u_min, u_max), (v_min, v_max));
+    if matches!(surf.geom, SurfaceGeom::Plane(_)) {
+        let mut aabb = Aabb3::empty();
+        for &uv in outer_uv {
+            aabb.include_point(surf.eval(uv));
+        }
+        let p00 = surf.eval(Point2::new(u_min, v_min));
+        let p10 = surf.eval(Point2::new(u_max, v_min));
+        let p01 = surf.eval(Point2::new(u_min, v_max));
+        let max_step = p10
+            .distance(p00)
+            .max(p01.distance(p00))
+            / 16.0;
+        return (expand_aabb(aabb, max_step * 0.5 + tol), uv_bounds);
+    }
+    let mut aabb = Aabb3::empty();
+    for &uv in outer_uv {
         aabb.include_point(surf.eval(uv));
     }
     let grid = 16usize;
@@ -3907,10 +4287,175 @@ fn compute_curved_face_bounds(
             prev = Some(p);
         }
     }
-    (
-        expand_aabb(aabb, max_step * 0.5 + tol),
-        ((u_min, u_max), (v_min, v_max)),
-    )
+    (expand_aabb(aabb, max_step * 0.5 + tol), uv_bounds)
+}
+
+/// For a plane parallel to the screw axis, solve r cos(theta) = distance
+/// on each turn. The generic marcher can miss entire disconnected branches.
+fn longitudinal_sections(
+    face: &CFace,
+    plane: &WSurf,
+    tol: f64,
+) -> Option<Vec<(WCurve, f64, f64, bool)>> {
+    let (SurfaceGeom::Helical(h), SurfaceGeom::Plane(p)) = (&face.surf.geom, &plane.geom) else {
+        return None;
+    };
+    let axis = h.axis.direction.as_vector();
+    let mut normal = p.normal.as_vector();
+    if normal.dot(axis).abs() > ANGULAR_TOLERANCE_RAD {
+        return None;
+    }
+    let signed = (p.origin - h.axis.origin).dot(normal);
+    if signed < 0.0 {
+        normal = -normal;
+    }
+    let d = signed.abs();
+    let [[x0, _], [x1, _]] = h.profile;
+    let r0 = h.radius + x0;
+    let r1 = h.radius + x1;
+    let max = r0.max(r1);
+    let min = r0.min(r1);
+    if d > max + tol {
+        return Some(vec![]);
+    }
+    if d <= tol || (max - d).abs() <= tol || (min - d).abs() <= tol {
+        return None;
+    }
+    let phase = normal
+        .dot(h.axis.direction.cross(h.x_axis))
+        .atan2(normal.dot(h.x_axis.as_vector()));
+    let rate = TAU * h.handedness / h.lead;
+    let outer = (d / max).acos();
+    let inner = (d / min).min(1.0).acos();
+    let (lo, hi) = face.uv_bounds.0;
+    let mut result = Vec::new();
+    let mut center = phase / rate;
+    center += ((lo - outer / rate.abs() - center) / h.lead).ceil() * h.lead;
+    while center <= hi + outer / rate.abs() {
+        let axial = |a: f64| center + a / rate.abs();
+        if (r1 - r0).abs() <= tol {
+            for u in [axial(-outer), axial(outer)] {
+                if u < lo || u > hi {
+                    continue;
+                }
+                let start = face.surf.eval(Point2::new(u, 0.0));
+                let end = face.surf.eval(Point2::new(u, 1.0));
+                result.push((
+                    WCurve::new(CurveGeom::Segment { start, end }),
+                    0.0,
+                    1.0,
+                    false,
+                ));
+            }
+        } else {
+            let arcs = if inner == 0.0 {
+                vec![(-outer, outer)]
+            } else {
+                vec![(-outer, -inner), (inner, outer)]
+            };
+            for (a, b) in arcs {
+                let start = axial(a).max(lo);
+                let end = axial(b).min(hi);
+                if start >= end {
+                    continue;
+                }
+                let eval = |t: f64| {
+                    let u = start + (end - start) * t;
+                    let angle = rate * (u - center);
+                    let radius = d / angle.cos();
+                    let uv = Point2::new(u, (radius - r0) / (r1 - r0));
+                    let (du, dv) = face.surf.derivs(uv);
+                    (
+                        face.surf.eval(uv),
+                        (du + dv * (radius * rate * angle.tan() / (r1 - r0))) * (end - start),
+                    )
+                };
+                let mut n = 8;
+                loop {
+                    let (pts, tangents): (Vec<_>, Vec<_>) =
+                        (0..=n).map(|i| eval(i as f64 / n as f64)).unzip();
+                    let curve = WCurve::new(CurveGeom::BSpline(
+                        crate::boolean_geom::hermite_bspline_3d(&pts, &tangents)?,
+                    ));
+                    if (0..n).all(|i| {
+                        let t = (i as f64 + 0.5) / n as f64;
+                        curve.eval(t).distance(eval(t).0) <= CONFUSION_TOLERANCE_MM * 0.25
+                    }) {
+                        result.push((curve, 0.0, 1.0, false));
+                        break;
+                    }
+                    if n >= 256 {
+                        return None;
+                    }
+                    n *= 2;
+                }
+            }
+        }
+        if center + h.lead <= center {
+            return None;
+        }
+        center += h.lead;
+    }
+    Some(result)
+}
+
+fn snap_curved_imprint_endpoint(
+    point: Point3,
+    solids: [(&mut CSolid, &[usize]); 2],
+    vmap: &mut SharedVertexMap,
+    tol: f64,
+) -> Point3 {
+    let snap_tolerance = tol * 8.0;
+    let mut best: Option<(f64, Point3)> = None;
+    for (solid, indices) in solids {
+        for &edge_idx in indices {
+            let edge = &mut solid.edges[edge_idx];
+            let expanded = expand_aabb(edge.aabb, snap_tolerance);
+            if point.x < expanded.min.x
+                || point.x > expanded.max.x
+                || point.y < expanded.min.y
+                || point.y > expanded.max.y
+                || point.z < expanded.min.z
+                || point.z > expanded.max.z
+            {
+                continue;
+            }
+            let (te, distance) = edge.curve.closest_param(point, edge.t0, edge.t1);
+            if distance <= snap_tolerance {
+                let lo = edge.t0.min(edge.t1);
+                let hi = edge.t0.max(edge.t1);
+                // Prefer an existing split parameter on this edge when it is
+                // already close, so two near-tangent intersections cannot
+                // create a sliver arc between almost identical parameters.
+                let mut chosen = te;
+                let mut snapped = edge.curve.eval(te);
+                let mut reused = false;
+                for &existing in &edge.split_params {
+                    if existing < lo || existing > hi {
+                        continue;
+                    }
+                    let candidate = edge.curve.eval(existing);
+                    if candidate.distance(point) <= snap_tolerance {
+                        chosen = existing;
+                        snapped = candidate;
+                        reused = true;
+                        break;
+                    }
+                }
+                if !reused && te > lo + tol && te < hi - tol {
+                    edge.split_params.push(chosen);
+                    vmap.insert(snapped);
+                } else if reused {
+                    vmap.insert(snapped);
+                }
+                let _ = chosen;
+                if best.is_none_or(|(best_d, _)| distance < best_d) {
+                    best = Some((distance, snapped));
+                }
+            }
+        }
+    }
+    best.map(|(_, snapped)| snapped).unwrap_or(point)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3926,6 +4471,41 @@ fn intersect_curved_face_pair(
 ) {
     let fa_surf = sa.faces[fa_idx].surf.clone();
     let fb_surf = sb.faces[fb_idx].surf.clone();
+    // A transverse plane is affine in a helical face's UV coordinates.
+    // If it only touches the trim, an adjacent coplanar cap already supplied
+    // the boundary. Refitting it would introduce a second parametrization.
+    let cap_contact = |solid: &CSolid, face: &CFace, plane: &WSurf| {
+        let (SurfaceGeom::Helical(h), SurfaceGeom::Plane(p)) = (&face.surf.geom, &plane.geom)
+        else {
+            return false;
+        };
+        if h.axis.direction.cross(p.normal).length() > ANGULAR_TOLERANCE_RAD {
+            return false;
+        }
+        let mut min = f64::INFINITY;
+        let mut max = f64::NEG_INFINITY;
+        for &uv in &face.outer_uv {
+            let d = plane.signed_distance(face.surf.eval(uv));
+            min = min.min(d);
+            max = max.max(d);
+        }
+        (min.abs() <= tol || max.abs() <= tol)
+            && solid.faces.iter().any(|other| {
+                matches!(&other.surf.geom, SurfaceGeom::Plane(q)
+                if q.normal.cross(p.normal).length() <= ANGULAR_TOLERANCE_RAD
+                    && plane.signed_distance(q.origin).abs() <= tol)
+                    && other.loops.iter().flatten().any(|edge| {
+                        face.loops
+                            .iter()
+                            .flatten()
+                            .any(|e| e.edge_idx == edge.edge_idx)
+                    })
+            })
+    };
+    if cap_contact(sa, &sa.faces[fa_idx], &fb_surf) || cap_contact(sb, &sb.faces[fb_idx], &fa_surf)
+    {
+        return;
+    }
     let box_ab = Aabb3 {
         min: Point3::new(
             sa.faces[fa_idx].aabb.min.x.max(sb.faces[fb_idx].aabb.min.x) - tol * 10.0,
@@ -3990,6 +4570,168 @@ fn intersect_curved_face_pair(
             }
         }
     }
+    // A coaxial cylinder fixes the radius and hence the ruling parameter.
+    // Leave coincident walls and contacts on trim boundaries to the general solver.
+    let pair = match (&fa_surf.geom, &fb_surf.geom) {
+        (SurfaceGeom::Helical(h), SurfaceGeom::Cylinder(c)) => {
+            Some((h, c, sa.faces[fa_idx].uv_bounds))
+        }
+        (SurfaceGeom::Cylinder(c), SurfaceGeom::Helical(h)) => {
+            Some((h, c, sb.faces[fb_idx].uv_bounds))
+        }
+        _ => None,
+    };
+    if let Some((h, c, ((u0, u1), (v0, v1)))) = pair {
+        let axis = h.axis.direction.as_vector();
+        if axis.cross(c.axis.as_vector()).length() * (h.height + c.radius) < tol * 0.01
+            && (h.axis.origin - c.origin)
+                .cross(c.axis.as_vector())
+                .length()
+                < tol * 0.01
+        {
+            let [[x0, y0], [x1, y1]] = h.profile;
+            let x = c.radius - h.radius;
+            if x < x0.min(x1) - tol || x > x0.max(x1) + tol {
+                return;
+            }
+            if (x1 - x0).abs() > tol {
+                let ruling = (x - x0) / (x1 - x0);
+                if ruling < v0 - tol || ruling > v1 + tol {
+                    return;
+                }
+            }
+            if (x1 - x0).abs() <= tol {
+                // The helical wall has constant radius and coincides with the
+                // cylinder; the general marcher would fabricate dense seams.
+                use_general = false;
+            } else {
+                let v = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+                let origin = h.axis.origin + axis * (y0 + (y1 - y0) * v);
+                let pitch = h.handedness * h.lead;
+                if let Some(helix) = crate::curves::Helix::with_x_axis(
+                    crate::math::Axis3::new(origin, h.axis.direction),
+                    h.x_axis,
+                    c.radius,
+                    pitch,
+                ) {
+                    let start = std::f64::consts::TAU * u0 / pitch;
+                    let end = std::f64::consts::TAU * u1 / pitch;
+                    curves.push((
+                        WCurve::new(CurveGeom::Helix(helix)),
+                        end.min(start),
+                        end.max(start),
+                        false,
+                    ));
+                    use_general = false;
+                }
+            }
+        }
+    }
+    // A transverse plane cuts a helical patch along its profile edges: a
+    // constant-radius edge gives a circular arc, while a slanted edge gives
+    // the exact curve `u = z - y(v)` on the surface. Keeping this closed form
+    // covers every turn and avoids general-surface marcher misses.
+    for (face, other) in [(&sa.faces[fa_idx], &fb_surf), (&sb.faces[fb_idx], &fa_surf)] {
+        if let (SurfaceGeom::Helical(h), SurfaceGeom::Plane(p)) = (&face.surf.geom, &other.geom)
+            && h.axis.direction.cross(p.normal).length() <= ANGULAR_TOLERANCE_RAD
+        {
+            let axis = h.axis.direction.as_vector();
+            let z = (p.origin - h.axis.origin).dot(axis);
+            let [[x0, y0], [x1, y1]] = h.profile;
+            let ((u_lo, u_hi), (v_lo, v_hi)) = face.uv_bounds;
+            let v_lo = v_lo.max(0.0);
+            let v_hi = v_hi.min(1.0);
+            if x0 == x1 {
+                let a = z - y0;
+                let b = z - y1;
+                let lo = a.min(b).max(u_lo);
+                let hi = a.max(b).min(u_hi);
+                if hi < lo {
+                    return;
+                }
+                if hi > lo
+                    && let Some(circle) = crate::curves::Circle::with_x_axis(
+                        h.axis.origin + axis * z,
+                        h.axis.direction,
+                        h.x_axis,
+                        h.radius + x0,
+                    )
+                {
+                    let rate = TAU * h.handedness / h.lead;
+                    let (t0, t1) = (lo * rate, hi * rate);
+                    curves.push((
+                        WCurve::new(CurveGeom::Circle(circle)),
+                        t0.min(t1),
+                        t0.max(t1),
+                        false,
+                    ));
+                }
+            } else {
+                let dy = y1 - y0;
+                if dy.abs() <= tol {
+                    let u = z - y0;
+                    if u >= u_lo - tol && u <= u_hi + tol && v_hi - v_lo > tol {
+                        let start = face.surf.eval(Point2::new(u, v_lo));
+                        let end = face.surf.eval(Point2::new(u, v_hi));
+                        if start.distance(end) > tol {
+                            curves.push((
+                                WCurve::new(CurveGeom::Segment { start, end }),
+                                0.0,
+                                1.0,
+                                false,
+                            ));
+                        }
+                    }
+                } else {
+                    let v_a = (z - y0 - u_lo) / dy;
+                    let v_b = (z - y0 - u_hi) / dy;
+                    let start = v_lo.max(v_a.min(v_b));
+                    let end = v_hi.min(v_a.max(v_b));
+                    if end > start + tol {
+                        let eval = |t: f64| {
+                            let v = start + (end - start) * t;
+                            let u = z - y0 - dy * v;
+                            let uv = Point2::new(u, v);
+                            let (du, dv) = face.surf.derivs(uv);
+                            (
+                                face.surf.eval(uv),
+                                (du * -dy + dv) * (end - start),
+                            )
+                        };
+                        let mut n = 8;
+                        loop {
+                            let (pts, tangents): (Vec<_>, Vec<_>) =
+                                (0..=n).map(|i| eval(i as f64 / n as f64)).unzip();
+                            if let Some(bspline) =
+                                crate::boolean_geom::hermite_bspline_3d(&pts, &tangents)
+                            {
+                                let curve = WCurve::new(CurveGeom::BSpline(bspline));
+                                if (0..n).all(|i| {
+                                    let t = (i as f64 + 0.5) / n as f64;
+                                    curve.eval(t).distance(eval(t).0) <= tol * 0.25
+                                }) {
+                                    curves.push((curve, 0.0, 1.0, false));
+                                    break;
+                                }
+                            }
+                            if n >= 256 {
+                                break;
+                            }
+                            n *= 2;
+                        }
+                    }
+                }
+            }
+            use_general = false;
+        }
+    }
+    if use_general
+        && let Some(sections) = longitudinal_sections(&sa.faces[fa_idx], &fb_surf, tol)
+            .or_else(|| longitudinal_sections(&sb.faces[fb_idx], &fa_surf, tol))
+    {
+        curves = sections;
+        use_general = false;
+    }
     if use_general {
         let ba = BoundedSurf {
             surf: &fa_surf,
@@ -4045,8 +4787,27 @@ fn intersect_curved_face_pair(
 
     for (ic, t_min, t_max, is_closed) in curves {
         let mut params: Vec<f64> = Vec::new();
+        let hull = match &ic.geom {
+            CurveGeom::BSpline(c) => Some(Aabb3::from_points(c.control_points().iter().copied())),
+            CurveGeom::Segment { start, end } => Some(Aabb3::from_points([*start, *end])),
+            _ => Some(ic.aabb(t_min, t_max)),
+        };
+        let misses = |edge: &CEdge| {
+            hull.is_some_and(|b| {
+                let a = expand_aabb(edge.aabb, tol);
+                a.min.x > b.max.x
+                    || a.max.x < b.min.x
+                    || a.min.y > b.max.y
+                    || a.max.y < b.min.y
+                    || a.min.z > b.max.z
+                    || a.max.z < b.min.z
+            })
+        };
         for &e_idx in &fa_edge_indices {
             let e = &mut sa.edges[e_idx];
+            if misses(e) {
+                continue;
+            }
             for (ti, te) in curve_curve_points(&ic, t_min, t_max, &e.curve, e.t0, e.t1) {
                 vmap.insert(ic.eval(ti));
                 params.push(ti);
@@ -4055,13 +4816,15 @@ fn intersect_curved_face_pair(
         }
         for &e_idx in &fb_edge_indices {
             let e = &mut sb.edges[e_idx];
+            if misses(e) {
+                continue;
+            }
             for (ti, te) in curve_curve_points(&ic, t_min, t_max, &e.curve, e.t0, e.t1) {
                 vmap.insert(ic.eval(ti));
                 params.push(ti);
                 e.split_params.push(te);
             }
         }
-
         if is_closed {
             let period = t_max - t_min;
             for p in &mut params {
@@ -4092,6 +4855,26 @@ fn intersect_curved_face_pair(
             } else if dedup.len() == 1 {
                 let mid = (dedup[0] + 0.5 * period - t_min).rem_euclid(period) + t_min;
                 dedup.push(mid);
+                // A synthetic opposite vertex on a closed intersection also
+                // splits any coincident boundary circle on both operands.
+                let point = ic.eval(mid);
+                for (solid, edges) in [(&mut *sa, &fa_edge_indices), (&mut *sb, &fb_edge_indices)] {
+                    for &index in edges {
+                        let edge = &mut solid.edges[index];
+                        if let CurveGeom::Circle(c) = &edge.curve.geom {
+                            let delta = point - c.center;
+                            let angle =
+                                delta.dot(c.y_axis()).atan2(delta.dot(c.x_axis.as_vector()));
+                            let lo = edge.t0.min(edge.t1);
+                            let t = lo + (angle - lo).rem_euclid(TAU);
+                            if t < edge.t0.max(edge.t1) && edge.curve.eval(t).distance(point) <= tol
+                            {
+                                edge.split_params.push(t);
+                                vmap.insert(point);
+                            }
+                        }
+                    }
+                }
                 dedup.sort_by(|a, b| a.total_cmp(b));
             }
             for i in 0..dedup.len() {
@@ -4106,17 +4889,49 @@ fn intersect_curved_face_pair(
                 if sa.faces[fa_idx].contains_point_3d(pm, tol)
                     && sb.faces[fb_idx].contains_point_3d(pm, tol)
                 {
-                    let va = vmap.insert(ic.eval(ta));
-                    let vb = vmap.insert(ic.eval(tb));
+                    let pa = snap_curved_imprint_endpoint(
+                        ic.eval(ta),
+                        [(sa, &fa_edge_indices), (sb, &fb_edge_indices)],
+                        vmap,
+                        tol,
+                    );
+                    let pb = snap_curved_imprint_endpoint(
+                        ic.eval(tb),
+                        [(sa, &fa_edge_indices), (sb, &fb_edge_indices)],
+                        vmap,
+                        tol,
+                    );
+                    let (curve, ct0, ct1) = if matches!(ic.geom, CurveGeom::Line(_)) {
+                        (
+                            WCurve::new(CurveGeom::Segment {
+                                start: pa,
+                                end: pb,
+                            }),
+                            0.0,
+                            1.0,
+                        )
+                    } else {
+                        (ic.clone(), ta, tb)
+                    };
+                    let va = vmap.insert(pa);
+                    let vb = vmap.insert(pb);
                     let imp = CImprint {
-                        curve: ic.clone(),
-                        t0: ta,
-                        t1: tb,
+                        curve,
+                        t0: ct0,
+                        t1: ct1,
                         v0: va,
                         v1: vb,
                     };
-                    imprints_a.push(imp.clone());
-                    imprints_b.push(imp);
+                    let skip_a = matches!(sa.faces[fa_idx].surf.geom, SurfaceGeom::Helical(_))
+                        && sa.faces[fa_idx].boundary_within_3d(pm, tol * 8.0);
+                    let skip_b = matches!(sb.faces[fb_idx].surf.geom, SurfaceGeom::Helical(_))
+                        && sb.faces[fb_idx].boundary_within_3d(pm, tol * 8.0);
+                    if !skip_a {
+                        imprints_a.push(imp.clone());
+                    }
+                    if !skip_b {
+                        imprints_b.push(imp);
+                    }
                 }
             }
         } else {
@@ -4139,8 +4954,20 @@ fn intersect_curved_face_pair(
                 if sa.faces[fa_idx].contains_point_3d(pm, tol)
                     && sb.faces[fb_idx].contains_point_3d(pm, tol)
                 {
-                    let va = vmap.insert(ic.eval(ta));
-                    let vb = vmap.insert(ic.eval(tb));
+                    let pa = snap_curved_imprint_endpoint(
+                        ic.eval(ta),
+                        [(sa, &fa_edge_indices), (sb, &fb_edge_indices)],
+                        vmap,
+                        tol,
+                    );
+                    let pb = snap_curved_imprint_endpoint(
+                        ic.eval(tb),
+                        [(sa, &fa_edge_indices), (sb, &fb_edge_indices)],
+                        vmap,
+                        tol,
+                    );
+                    let va = vmap.insert(pa);
+                    let vb = vmap.insert(pb);
                     let imp = CImprint {
                         curve: ic.clone(),
                         t0: ta,
@@ -4148,8 +4975,16 @@ fn intersect_curved_face_pair(
                         v0: va,
                         v1: vb,
                     };
-                    imprints_a.push(imp.clone());
-                    imprints_b.push(imp);
+                    let skip_a = matches!(sa.faces[fa_idx].surf.geom, SurfaceGeom::Helical(_))
+                        && sa.faces[fa_idx].boundary_within_3d(pm, tol * 8.0);
+                    let skip_b = matches!(sb.faces[fb_idx].surf.geom, SurfaceGeom::Helical(_))
+                        && sb.faces[fb_idx].boundary_within_3d(pm, tol * 8.0);
+                    if !skip_a {
+                        imprints_a.push(imp.clone());
+                    }
+                    if !skip_b {
+                        imprints_b.push(imp);
+                    }
                 }
             }
         }
@@ -4327,6 +5162,138 @@ fn imprint_curved_overlap(
     }
 }
 
+fn canonicalize_curved_contacts(
+    sa: &mut CSolid,
+    sb: &mut CSolid,
+    imprints_a: &mut [Vec<CImprint>],
+    imprints_b: &mut [Vec<CImprint>],
+    vmap: &mut SharedVertexMap,
+    tol: f64,
+) {
+    let snap_tol = tol * 8.0;
+    // Gather every split parameter point on both solids, then cluster nearby
+    // contacts. Near-tangent intersections can yield several mathematically
+    // distinct but numerically coincident points on adjacent edges; snapping
+    // them to one medoid keeps every fragment wire closed without relaxing
+    // the geometric tolerance.
+    let mut entries: Vec<(usize, usize, f64, Point3)> = Vec::new();
+    for (solid_idx, solid) in [&*sa, &*sb].into_iter().enumerate() {
+        for (edge_idx, edge) in solid.edges.iter().enumerate() {
+            let lo = edge.t0.min(edge.t1);
+            let hi = edge.t0.max(edge.t1);
+            for &t in &edge.split_params {
+                if t > lo && t < hi {
+                    entries.push((solid_idx, edge_idx, t, edge.curve.eval(t)));
+                }
+            }
+        }
+    }
+    let mut cluster_of: Vec<Option<usize>> = vec![None; entries.len()];
+    let mut clusters: Vec<Vec<usize>> = Vec::new();
+    for idx in 0..entries.len() {
+        if cluster_of[idx].is_some() {
+            continue;
+        }
+        let cluster_idx = clusters.len();
+        let mut members = Vec::new();
+        let mut stack = vec![idx];
+        cluster_of[idx] = Some(cluster_idx);
+        while let Some(current) = stack.pop() {
+            members.push(current);
+            for other in 0..entries.len() {
+                if cluster_of[other].is_some() {
+                    continue;
+                }
+                if entries[current].3.distance(entries[other].3) <= snap_tol {
+                    cluster_of[other] = Some(cluster_idx);
+                    stack.push(other);
+                }
+            }
+        }
+        clusters.push(members);
+    }
+    let mut canonical: Vec<Point3> = Vec::with_capacity(clusters.len());
+    let mut cluster_rep: Vec<Option<Point3>> = vec![None; entries.len()];
+    for members in &clusters {
+        let representative = members
+            .iter()
+            .map(|&candidate| {
+                let point = entries[candidate].3;
+                let total: f64 = members
+                    .iter()
+                    .map(|&other| point.distance(entries[other].3))
+                    .sum();
+                (total, point)
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, point)| point)
+            .unwrap_or(Point3::ORIGIN);
+        canonical.push(representative);
+        for &member in members {
+            cluster_rep[member] = Some(representative);
+        }
+    }
+    for (solid_idx, solid) in [&mut *sa, &mut *sb].into_iter().enumerate() {
+        for (edge_idx, edge) in solid.edges.iter_mut().enumerate() {
+            let lo = edge.t0.min(edge.t1);
+            let hi = edge.t0.max(edge.t1);
+            let mut params: Vec<f64> = Vec::new();
+            for (entry_idx, entry) in entries.iter().enumerate() {
+                if entry.0 != solid_idx || entry.1 != edge_idx {
+                    continue;
+                }
+                let target = cluster_rep[entry_idx].unwrap_or(entry.3);
+                let (parameter, _) = edge.curve.closest_param(target, edge.t0, edge.t1);
+                let parameter = parameter.clamp(lo, hi);
+                let point = edge.curve.eval(parameter);
+                if params
+                    .iter()
+                    .any(|prev| edge.curve.eval(*prev).distance(point) <= snap_tol)
+                {
+                    continue;
+                }
+                params.push(parameter);
+            }
+            params.sort_by(|a, b| a.total_cmp(b));
+            edge.split_params = params;
+        }
+    }
+    let snap_point = |point: Point3, canonical: &[Point3]| -> Point3 {
+        let mut best: Option<(f64, Point3)> = None;
+        for &candidate in canonical {
+            let distance = candidate.distance(point);
+            if distance <= snap_tol && best.is_none_or(|(d, _)| distance < d) {
+                best = Some((distance, candidate));
+            }
+        }
+        best.map(|(_, p)| p).unwrap_or(point)
+    };
+    for imprints in [&mut *imprints_a, &mut *imprints_b] {
+        for list in imprints {
+            for imp in list {
+                let straight = matches!(
+                    imp.curve.geom,
+                    CurveGeom::Segment { .. } | CurveGeom::Line(_)
+                );
+                if !straight {
+                    continue;
+                }
+                let p0 = imp.curve.eval(imp.t0);
+                let p1 = imp.curve.eval(imp.t1);
+                let s0 = snap_point(p0, &canonical);
+                let s1 = snap_point(p1, &canonical);
+                if s0 != p0 || s1 != p1 {
+                    imp.curve = WCurve::new(CurveGeom::Segment { start: s0, end: s1 });
+                    imp.t0 = 0.0;
+                    imp.t1 = 1.0;
+                    imp.v0 = vmap.insert(s0);
+                    imp.v1 = vmap.insert(s1);
+                }
+            }
+        }
+    }
+}
+
 fn split_curved_edges(solid: &mut CSolid, vmap: &SharedVertexMap, tol: f64) {
     for edge in &mut solid.edges {
         if edge.sub_edges.len() == 1 && edge.v0 == edge.v1 {
@@ -4436,6 +5403,59 @@ fn split_curved_solid_faces(
 ) -> Result<Vec<CFrag>, BooleanError> {
     let mut out = Vec::new();
     for (face_idx, face) in solid.faces.iter().enumerate() {
+        let simple = imprints[face_idx].is_empty()
+            && !face.loops.is_empty()
+            && face.loops.iter().flatten().all(|edge_use| {
+                !edge_use.degenerate_pole
+                    && solid.edges[edge_use.edge_idx].sub_edges.len() <= 1
+            });
+        if simple {
+            let mut frag_loops: Vec<Vec<CFragEdge>> = Vec::with_capacity(face.loops.len());
+            let mut valid = true;
+            for lp in &face.loops {
+                let mut edges = Vec::with_capacity(lp.len());
+                for edge_use in lp {
+                    let e = &solid.edges[edge_use.edge_idx];
+                    let (v0, v1, t0, t1, pcurve) = if edge_use.forward {
+                        (e.v0, e.v1, e.t0, e.t1, edge_use.pcurve.clone())
+                    } else {
+                        (
+                            e.v1,
+                            e.v0,
+                            e.t1,
+                            e.t0,
+                            reverse_param_curve(&edge_use.pcurve),
+                        )
+                    };
+                    edges.push(CFragEdge {
+                        v0,
+                        v1,
+                        curve: e.curve.clone(),
+                        t0,
+                        t1,
+                        pcurve,
+                        forward: true,
+                        degenerate_pole: false,
+                    });
+                }
+                if edges.is_empty() {
+                    valid = false;
+                    break;
+                }
+                frag_loops.push(edges);
+            }
+            if valid && !frag_loops.is_empty() {
+                let outer = frag_loops.remove(0);
+                out.push(CFrag {
+                    face_idx,
+                    outer,
+                    holes: frag_loops,
+                    outer_uv: face.outer_uv.clone(),
+                    holes_uv: face.holes_uv.clone(),
+                });
+                continue;
+            }
+        }
         let mut items: Vec<UvEdgeItem> = Vec::new();
 
         for lp in &face.loops {
@@ -4739,9 +5759,21 @@ fn split_curved_face_arrangement(
         if n0 == n1 && item.degenerate_pole {
             continue;
         }
-        let mut pts_fwd = Vec::with_capacity(16);
-        for i in 0..16 {
-            pts_fwd.push(item.pcurve.eval_normalized(i as f64 / 15.0));
+        let sample_count = 64usize;
+        let mut pts_fwd = Vec::with_capacity(sample_count);
+        for i in 0..sample_count {
+            pts_fwd.push(item.pcurve.eval_normalized(i as f64 / (sample_count - 1) as f64));
+        }
+        // Near-duplicate split parameters on a curved edge can collapse to a
+        // zero-extent UV segment after node merging. Keep true closed loops
+        // (whose samples spread away from the start), but drop collapsed
+        // slivers so they cannot corrupt the face cycle walk.
+        if n0 == n1
+            && pts_fwd
+                .iter()
+                .all(|p| p.distance(uv0) <= utol)
+        {
+            continue;
         }
         let pts_rev: Vec<Point2> = pts_fwd.iter().copied().rev().collect();
         let dep_fwd = departure_angle(&pts_fwd);
@@ -4903,7 +5935,7 @@ fn split_curved_face_arrangement(
     // domain and must not become independent fragments.
     let mut kept = Vec::with_capacity(frags.len());
     for frag in frags {
-        let samples = interior_samples_2d(&frag.outer_uv, &frag.holes_uv, utol);
+        let samples = curved_samples(face, &frag, utol);
         if let Some(sample) = samples.first()
             && point_in_face_uv_strict(face, *sample)
         {
@@ -4912,6 +5944,18 @@ fn split_curved_face_arrangement(
     }
 
     Ok(kept)
+}
+
+fn curved_samples(face: &CFace, frag: &CFrag, tol: f64) -> Vec<Point2> {
+    let samples = scanline_samples(&frag.outer_uv, &frag.holes_uv, tol, true);
+    if samples
+        .first()
+        .is_some_and(|p| point_in_face_uv_strict(face, *p))
+    {
+        return samples;
+    }
+    let _ = face;
+    samples
 }
 
 fn departure_angle(pts: &[Point2]) -> f64 {
@@ -4964,6 +6008,95 @@ fn ray_surface_roots(
     ts
 }
 
+// An outward radial ray holds the axial coordinate and angle fixed.
+// Every turn therefore reduces to a straight segment in the profile plane.
+fn radial_hits(
+    s: &crate::surfaces::HelicalSurface,
+    point: Point3,
+    dir: Direction3,
+    tol: f64,
+) -> Option<Vec<f64>> {
+    let axis = s.axis.direction.as_vector();
+    let delta = point - s.axis.origin;
+    let z = delta.dot(axis);
+    let radial = delta - axis * z;
+    let rho = radial.length();
+    if rho <= tol
+        || (radial.normalize()?.as_vector() - dir.as_vector()).length() > ANGULAR_TOLERANCE_RAD
+    {
+        return None;
+    }
+    let angle = radial
+        .dot(s.axis.direction.cross(s.x_axis))
+        .atan2(radial.dot(s.x_axis.as_vector()));
+    let base = s.handedness * angle * s.lead / std::f64::consts::TAU;
+    let [[r0, z0], [r1, z1]] = s.profile;
+    let lo = (z - z0.max(z1)).max(0.0) - tol;
+    let hi = (z - z0.min(z1)).min(s.height) + tol;
+    if (hi - lo) / s.lead > 1024.0 {
+        return None;
+    }
+    let mut hits = Vec::new();
+    let mut u = base + ((lo - base) / s.lead).ceil() * s.lead;
+    while u <= hi {
+        if (z1 - z0).abs() <= tol {
+            return None;
+        }
+        let v = (z - u - z0) / (z1 - z0);
+        let t = s.radius + r0 + (r1 - r0) * v - rho;
+        if t > tol {
+            if u <= tol
+                || u >= s.height - tol
+                || (z - u - z0).abs() <= tol
+                || (z - u - z1).abs() <= tol
+            {
+                return None;
+            }
+            if (0.0..=1.0).contains(&v) {
+                hits.push(t);
+            }
+        }
+        if u + s.lead <= u {
+            return None;
+        }
+        u += s.lead;
+    }
+    Some(hits)
+}
+
+fn ray_intersects_aabb(
+    origin: Point3,
+    direction: Direction3,
+    aabb: Aabb3,
+    min_t: f64,
+    max_t: f64,
+) -> bool {
+    let dir = direction.as_vector();
+    let mut t_min = min_t;
+    let mut t_max = max_t;
+    for (origin_component, dir_component, low, high) in [
+        (origin.x, dir.x, aabb.min.x, aabb.max.x),
+        (origin.y, dir.y, aabb.min.y, aabb.max.y),
+        (origin.z, dir.z, aabb.min.z, aabb.max.z),
+    ] {
+        if dir_component.abs() <= f64::EPSILON {
+            if origin_component < low || origin_component > high {
+                return false;
+            }
+            continue;
+        }
+        let t0 = (low - origin_component) / dir_component;
+        let t1 = (high - origin_component) / dir_component;
+        let (near, far) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+        t_min = t_min.max(near);
+        t_max = t_max.min(far);
+        if t_min > t_max {
+            return false;
+        }
+    }
+    true
+}
+
 fn classify_point_in_curved_solid(
     solid: &CSolid,
     point: Point3,
@@ -4972,16 +6105,17 @@ fn classify_point_in_curved_solid(
     if solid.faces.is_empty() {
         return Ok(PointClass::Outside);
     }
-    let mut overall = solid.faces[0].aabb;
-    for face in &solid.faces {
-        if face.contains_point_3d(point, tol) {
-            return Ok(PointClass::Boundary);
-        }
-        overall = overall.union(face.aabb);
-    }
+    let overall = solid.aabb;
     let expanded = expand_aabb(overall, tol * 4.0);
     if !expanded.contains_point(point) {
         return Ok(PointClass::Outside);
+    }
+    for face in &solid.faces {
+        if expand_aabb(face.aabb, tol * 8.0).contains_point(point)
+            && face.contains_point_3d(point, tol)
+        {
+            return Ok(PointClass::Boundary);
+        }
     }
     let diag = overall.min.distance(overall.max).max(1.0);
     let max_t = point.distance(overall.center().unwrap_or(point)) + diag * 2.0 + 10.0;
@@ -4991,8 +6125,30 @@ fn classify_point_in_curved_solid(
         Vector3::new(0.19, 0.31, 1.0),
         Vector3::new(0.73, -0.41, 0.54),
         Vector3::new(-0.51, 0.67, -0.53),
+        Vector3::new(-0.83, -0.29, 0.47),
+        Vector3::new(0.43, -0.87, -0.23),
+        Vector3::new(-0.17, 0.41, -0.89),
+        Vector3::new(0.61, 0.71, -0.35),
+        Vector3::new(-0.67, -0.63, -0.39),
+        Vector3::new(0.11, 0.93, 0.35),
+        Vector3::new(0.91, -0.13, -0.39),
     ];
-    for raw in raw_dirs {
+    let radial = solid.faces.iter().find_map(|f| {
+        let (origin, axis) = match &f.surf.geom {
+            SurfaceGeom::Helical(h) => (h.axis.origin, h.axis.direction.as_vector()),
+            SurfaceGeom::Cylinder(c) if solid.faces.len() == 3 => (c.origin, c.axis.as_vector()),
+            _ => return None,
+        };
+        let d = point - origin;
+        Some(d - axis * d.dot(axis))
+    });
+    let candidates = radial
+        .into_iter()
+        .map(|r| (true, r))
+        .chain(raw_dirs.into_iter().map(|r| (false, r)));
+    let mut inside_votes = 0usize;
+    let mut outside_votes = 0usize;
+    for (special, raw) in candidates {
         let Some(dir) = raw.normalize() else {
             continue;
         };
@@ -5000,7 +6156,40 @@ fn classify_point_in_curved_solid(
         let mut hits: Vec<f64> = Vec::new();
         let mut ambiguous = false;
         'faces: for face in &solid.faces {
-            for t in ray_surface_roots(point, dir, tol, max_t, &face.surf) {
+            let roots = match &face.surf.geom {
+                SurfaceGeom::Plane(plane)
+                    if special && face.surf.signed_distance(point).abs() <= tol =>
+                {
+                    let in_plane_ray = plane
+                        .normal
+                        .as_vector()
+                        .dot(dir.as_vector())
+                        .abs()
+                        <= ANGULAR_TOLERANCE_RAD;
+                    if in_plane_ray
+                        && ray_intersects_aabb(
+                            point,
+                            dir,
+                            expand_aabb(face.aabb, tol),
+                            tol,
+                            max_t,
+                        )
+                    {
+                        ambiguous = true;
+                        break 'faces;
+                    }
+                    Vec::new()
+                }
+                SurfaceGeom::Helical(h) if special => {
+                    let Some(ts) = radial_hits(h, point, dir, tol) else {
+                        ambiguous = true;
+                        break 'faces;
+                    };
+                    ts
+                }
+                _ => ray_surface_roots(point, dir, tol, max_t, &face.surf),
+            };
+            for t in roots {
                 if t <= tol {
                     continue;
                 }
@@ -5011,7 +6200,9 @@ fn classify_point_in_curved_solid(
                 if let Some(uv) = face.surf.inverse(p_hit) {
                     if let Some(n) = face.surf.normal(uv) {
                         if let Some(un) = n.normalize() {
-                            if un.as_vector().dot(dir.as_vector()).abs() < RAY_GRAZING_COSINE_TOLERANCE {
+                            if un.as_vector().dot(dir.as_vector()).abs()
+                                < RAY_GRAZING_COSINE_TOLERANCE
+                            {
                                 ambiguous = true;
                                 break 'faces;
                             }
@@ -5025,40 +6216,89 @@ fn classify_point_in_curved_solid(
                 hits.push(t);
             }
         }
+        if std::env::var_os("CADPAD_DEBUG_CLASS").is_some()
+            && point.distance(Point3::new(-17.75, -3.1832, 49.0)) < 0.1
+        {
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/cadpad_amb.log") {
+                use std::io::Write;
+                let _ = writeln!(f, " CLASS special={special} ambiguous={ambiguous} hits={} dir=({:.3},{:.3},{:.3})", hits.len(), raw.x, raw.y, raw.z);
+            }
+        }
         if ambiguous {
             continue;
         }
-        return Ok(if hits.len() % 2 == 1 {
-            PointClass::Inside
+        let inside = hits.len() % 2 == 1;
+        if special {
+            return Ok(if inside {
+                PointClass::Inside
+            } else {
+                PointClass::Outside
+            });
+        }
+        if inside {
+            inside_votes += 1;
         } else {
-            PointClass::Outside
-        });
+            outside_votes += 1;
+        }
+    }
+    if inside_votes > outside_votes && inside_votes >= 2 {
+        return Ok(PointClass::Inside);
+    }
+    if outside_votes > inside_votes && outside_votes >= 2 {
+        return Ok(PointClass::Outside);
     }
     Err(BooleanError::AmbiguousClassification {
         detail: "curved solid ray classification remained ambiguous".to_string(),
     })
 }
 
+fn fragment_kept(cls: FragClass, op: BooleanOp, from_b: bool) -> bool {
+    if from_b {
+        match op {
+            BooleanOp::Fuse => matches!(cls, FragClass::Out),
+            BooleanOp::Cut => matches!(cls, FragClass::In),
+            BooleanOp::Common => matches!(cls, FragClass::In),
+        }
+    } else {
+        match op {
+            BooleanOp::Fuse => matches!(cls, FragClass::Out | FragClass::OnSame),
+            BooleanOp::Cut => matches!(cls, FragClass::Out | FragClass::OnOpposite),
+            BooleanOp::Common => matches!(cls, FragClass::In | FragClass::OnSame),
+        }
+    }
+}
+
 fn classify_curved_fragments(
     frags: &[CFrag],
     own_solid: &CSolid,
     partner_solid: &CSolid,
-    _partner_shape: Shape,
+    op: BooleanOp,
+    from_b: bool,
     tol: f64,
 ) -> Result<Vec<FragClass>, BooleanError> {
     let mut out = Vec::with_capacity(frags.len());
     for frag in frags {
         let face = &own_solid.faces[frag.face_idx];
-        let samples = interior_samples_2d(&frag.outer_uv, &frag.holes_uv, uv_tol());
+        let samples = curved_samples(face, frag, uv_tol());
         if samples.is_empty() {
             return Err(BooleanError::AmbiguousClassification {
                 detail: "no interior sample for curved face fragment".to_string(),
             });
         }
-        let mut cls_list = Vec::with_capacity(samples.len());
+        let mut interior: Option<(FragClass, bool)> = None;
+        let mut boundary: Option<(FragClass, bool)> = None;
         for &uv in &samples {
             let p3 = face.surf.eval(uv);
             let c = classify_point_in_curved_solid(partner_solid, p3, tol)?;
+            if std::env::var_os("CADPAD_DEBUG_SAMPLES").is_some()
+                && frag.face_idx == 0
+                && matches!(face.surf.geom, SurfaceGeom::Cylinder(_))
+            {
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/cadpad_amb.log") {
+                    use std::io::Write;
+                    let _ = writeln!(f, " SAMPLE from_b={from_b} face0 outer={} p=({:.4},{:.4},{:.4}) uv=({:.4},{:.4}) class={c:?}", frag.outer.len(), p3.x,p3.y,p3.z, uv.x,uv.y);
+                }
+            }
             let fc = match c {
                 PointClass::Inside => FragClass::In,
                 PointClass::Outside => FragClass::Out,
@@ -5087,14 +6327,28 @@ fn classify_curved_fragments(
                     matched
                 }
             };
-            cls_list.push(fc);
+            let keep = fragment_kept(fc, op, from_b);
+            let slot = match fc {
+                FragClass::In | FragClass::Out => &mut interior,
+                FragClass::OnSame | FragClass::OnOpposite => &mut boundary,
+            };
+            match slot {
+                Some((_, first_keep)) if *first_keep != keep => {
+                    return Err(BooleanError::AmbiguousClassification {
+                        detail: "curved fragment interior samples disagreed".to_string(),
+                    });
+                }
+                Some(_) => {}
+                None => *slot = Some((fc, keep)),
+            }
         }
-        if cls_list.len() >= 2 && cls_list[0] != cls_list[1] {
+        if let Some((cls, _)) = interior.or(boundary) {
+            out.push(cls);
+        } else {
             return Err(BooleanError::AmbiguousClassification {
-                detail: "curved fragment interior samples disagreed".to_string(),
+                detail: "no interior sample for curved face fragment".to_string(),
             });
         }
-        out.push(cls_list[0]);
     }
     Ok(out)
 }

@@ -1,0 +1,957 @@
+{
+  "schema": "cadpad.native/1",
+  "version": 1,
+  "name": "Stringer thrust frame release-path regression",
+  "description": "Exact thrust_frame extracted from tensioner/crank_screw.cadpad for compound-cut performance coverage",
+  "units": "mm",
+  "materials": {
+    "petg_cf": {
+      "density_kg_m3": 1290
+    },
+    "pa6_cf": {
+      "density_kg_m3": 1240
+    }
+  },
+  "parameters": {},
+  "parts": [
+    {
+      "id": "part:thrust_frame",
+      "name": "thrust_frame",
+      "material": "petg_cf",
+      "features": [
+        {
+          "id": "feat:side_pos",
+          "kind": "extrude",
+          "operation": "add",
+          "params": {
+            "profile": {
+              "kind": "polygon",
+              "points": [
+                [
+                  438.0,
+                  -96.0
+                ],
+                [
+                  656.0,
+                  -96.0
+                ],
+                [
+                  656.0,
+                  -175.0
+                ],
+                [
+                  644.7647,
+                  -175.0
+                ],
+                [
+                  639.0,
+                  -126.0
+                ],
+                [
+                  610.0,
+                  -126.0
+                ],
+                [
+                  604.0,
+                  -177.0
+                ],
+                [
+                  593.0,
+                  -177.0
+                ],
+                [
+                  593.0,
+                  -126.0
+                ],
+                [
+                  438.0,
+                  -126.0
+                ]
+              ]
+            },
+            "height": 10.0,
+            "axis": "y",
+            "at": [
+              0,
+              14.0,
+              0
+            ]
+          }
+        },
+        {
+          "id": "feat:side_neg",
+          "kind": "extrude",
+          "operation": "add",
+          "params": {
+            "profile": {
+              "kind": "polygon",
+              "points": [
+                [
+                  438.0,
+                  -96.0
+                ],
+                [
+                  656.0,
+                  -96.0
+                ],
+                [
+                  656.0,
+                  -175.0
+                ],
+                [
+                  644.7647,
+                  -175.0
+                ],
+                [
+                  639.0,
+                  -126.0
+                ],
+                [
+                  610.0,
+                  -126.0
+                ],
+                [
+                  604.0,
+                  -177.0
+                ],
+                [
+                  593.0,
+                  -177.0
+                ],
+                [
+                  593.0,
+                  -126.0
+                ],
+                [
+                  438.0,
+                  -126.0
+                ]
+              ]
+            },
+            "height": 10.0,
+            "axis": "y",
+            "at": [
+              0,
+              -24.0,
+              0
+            ]
+          }
+        },
+        {
+          "id": "feat:front_lug",
+          "kind": "box",
+          "operation": "add",
+          "params": {
+            "size": [
+              12.0,
+              30.0,
+              33.0
+            ],
+            "at": [
+              438.0,
+              -15.0,
+              96.0
+            ],
+            "anchor": "corner"
+          }
+        },
+        {
+          "id": "feat:front_axle_boss",
+          "kind": "box",
+          "operation": "add",
+          "params": {
+            "size": [
+              11.0,
+              30.0,
+              20.8
+            ],
+            "at": [
+              593.0,
+              -15.0,
+              156.2
+            ],
+            "anchor": "corner"
+          }
+        },
+        {
+          "id": "feat:saddle",
+          "kind": "box",
+          "operation": "add",
+          "params": {
+            "size": [
+              15.0,
+              30.0,
+              31.0
+            ],
+            "at": [
+              594.0,
+              -15.0,
+              101.0
+            ],
+            "anchor": "corner"
+          }
+        },
+        {
+          "id": "feat:saddle_pocket",
+          "kind": "extrude",
+          "operation": "cut",
+          "params": {
+            "profile": {
+              "kind": "polygon",
+              "points": [
+                [
+                  593.9,
+                  14.0
+                ],
+                [
+                  594.0,
+                  14.0
+                ],
+                [
+                  596.0,
+                  9.4
+                ],
+                [
+                  598.1,
+                  9.4
+                ],
+                [
+                  598.1,
+                  10.8
+                ],
+                [
+                  610.6,
+                  10.8
+                ],
+                [
+                  610.6,
+                  -10.8
+                ],
+                [
+                  598.1,
+                  -10.8
+                ],
+                [
+                  598.1,
+                  -9.4
+                ],
+                [
+                  596.0,
+                  -9.4
+                ],
+                [
+                  594.0,
+                  -14.0
+                ],
+                [
+                  593.9,
+                  -14.0
+                ]
+              ]
+            },
+            "height": 26.5,
+            "at": [
+              0,
+              0,
+              106.5
+            ]
+          }
+        },
+        {
+          "id": "feat:rear_axle_boss",
+          "kind": "extrude",
+          "operation": "add",
+          "params": {
+            "profile": {
+              "kind": "polygon",
+              "points": [
+                [
+                  642.6471,
+                  -157.0
+                ],
+                [
+                  656.0,
+                  -157.0
+                ],
+                [
+                  656.0,
+                  -175.0
+                ],
+                [
+                  644.7647,
+                  -175.0
+                ]
+              ]
+            },
+            "height": 30.0,
+            "axis": "y",
+            "at": [
+              0,
+              -15.0,
+              0
+            ]
+          }
+        },
+        {
+          "id": "feat:cheek_neg",
+          "kind": "box",
+          "operation": "add",
+          "params": {
+            "size": [
+              57.0,
+              7.3,
+              44.0
+            ],
+            "at": [
+              599.0,
+              -31.5,
+              56.0
+            ],
+            "anchor": "corner"
+          }
+        },
+        {
+          "id": "feat:toe_neg",
+          "kind": "box",
+          "operation": "add",
+          "params": {
+            "size": [
+              57.0,
+              12.5,
+              14.0
+            ],
+            "at": [
+              599.0,
+              -31.5,
+              96.0
+            ],
+            "anchor": "corner"
+          }
+        },
+        {
+          "id": "feat:cheek_pos",
+          "kind": "box",
+          "operation": "add",
+          "params": {
+            "size": [
+              57.0,
+              7.3,
+              44.0
+            ],
+            "at": [
+              599.0,
+              24.2,
+              56.0
+            ],
+            "anchor": "corner"
+          }
+        },
+        {
+          "id": "feat:toe_pos",
+          "kind": "box",
+          "operation": "add",
+          "params": {
+            "size": [
+              57.0,
+              12.5,
+              14.0
+            ],
+            "at": [
+              599.0,
+              19.0,
+              96.0
+            ],
+            "anchor": "corner"
+          }
+        },
+        {
+          "id": "feat:stub_m8_0",
+          "kind": "cylinder",
+          "operation": "cut",
+          "params": {
+            "diameter": 8.6,
+            "height": 70.0,
+            "axis": "y",
+            "at": [
+              610.37,
+              -35.0,
+              67.25
+            ]
+          }
+        },
+        {
+          "id": "feat:stub_m8_1",
+          "kind": "cylinder",
+          "operation": "cut",
+          "params": {
+            "diameter": 8.6,
+            "height": 70.0,
+            "axis": "y",
+            "at": [
+              638.37,
+              -35.0,
+              67.25
+            ]
+          }
+        },
+        {
+          "id": "feat:gear_bay_cut",
+          "kind": "extrude",
+          "operation": "cut",
+          "params": {
+            "profile": {
+              "kind": "polygon",
+              "points": [
+                [
+                  610.0,
+                  -102.0
+                ],
+                [
+                  636.176471,
+                  -102.0
+                ],
+                [
+                  639.117647,
+                  -127.0
+                ],
+                [
+                  610.0,
+                  -127.0
+                ]
+              ]
+            },
+            "height": 30.0,
+            "axis": "y",
+            "at": [
+              0.0,
+              -15.0,
+              0.0
+            ]
+          }
+        },
+        {
+          "id": "feat:keyed_shoe",
+          "kind": "extrude",
+          "operation": "add",
+          "params": {
+            "profile": {
+              "kind": "polygon",
+              "points": [
+                [
+                  -96.2,
+                  13.75
+                ],
+                [
+                  -95.9,
+                  13.75
+                ],
+                [
+                  -84.9,
+                  17.25
+                ],
+                [
+                  -74.4,
+                  17.25
+                ],
+                [
+                  -72.9,
+                  20.6
+                ],
+                [
+                  -72.2,
+                  20.6
+                ],
+                [
+                  -72.2,
+                  -20.6
+                ],
+                [
+                  -72.9,
+                  -20.6
+                ],
+                [
+                  -74.4,
+                  -17.25
+                ],
+                [
+                  -84.9,
+                  -17.25
+                ],
+                [
+                  -95.9,
+                  -13.75
+                ],
+                [
+                  -96.2,
+                  -13.75
+                ]
+              ]
+            },
+            "height": 40.0,
+            "axis": "x",
+            "at": [
+              610.0,
+              0,
+              0
+            ]
+          }
+        },
+        {
+          "id": "feat:shoe_hollow",
+          "kind": "extrude",
+          "operation": "cut",
+          "params": {
+            "profile": {
+              "kind": "polygon",
+              "points": [
+                [
+                  -71.9,
+                  -9.0
+                ],
+                [
+                  -71.9,
+                  9.0
+                ],
+                [
+                  -89.2,
+                  9.0
+                ],
+                [
+                  -93.2,
+                  5.0
+                ],
+                [
+                  -93.2,
+                  -5.0
+                ],
+                [
+                  -89.2,
+                  -9.0
+                ]
+              ]
+            },
+            "height": 40.2,
+            "axis": "x",
+            "at": [
+              609.9,
+              0,
+              0
+            ]
+          }
+        },
+        {
+          "id": "feat:shoe_cap",
+          "kind": "box",
+          "operation": "add",
+          "params": {
+            "size": [
+              41.0,
+              48.0,
+              5.4
+            ],
+            "at": [
+              609.0,
+              -24.0,
+              96.1
+            ],
+            "anchor": "corner"
+          }
+        },
+        {
+          "id": "feat:side_window_0",
+          "kind": "extrude",
+          "operation": "cut",
+          "params": {
+            "profile": {
+              "kind": "polygon",
+              "points": [
+                [
+                  457.9,
+                  -106.0
+                ],
+                [
+                  476.1,
+                  -106.0
+                ],
+                [
+                  478.0,
+                  -104.1
+                ],
+                [
+                  478.0,
+                  -102.9
+                ],
+                [
+                  476.1,
+                  -101.0
+                ],
+                [
+                  457.9,
+                  -101.0
+                ],
+                [
+                  456.0,
+                  -102.9
+                ],
+                [
+                  456.0,
+                  -104.1
+                ]
+              ],
+              "bulges": [
+                0.0,
+                -0.41421356,
+                0.0,
+                -0.41421356,
+                0.0,
+                -0.41421356,
+                0.0,
+                -0.41421356
+              ]
+            },
+            "height": 50.0,
+            "axis": "y",
+            "at": [
+              0.0,
+              -25.0,
+              0.0
+            ]
+          }
+        },
+        {
+          "id": "feat:side_window_1",
+          "kind": "extrude",
+          "operation": "cut",
+          "params": {
+            "profile": {
+              "kind": "polygon",
+              "points": [
+                [
+                  513.9,
+                  -106.0
+                ],
+                [
+                  582.1,
+                  -106.0
+                ],
+                [
+                  584.0,
+                  -104.1
+                ],
+                [
+                  584.0,
+                  -102.9
+                ],
+                [
+                  582.1,
+                  -101.0
+                ],
+                [
+                  513.9,
+                  -101.0
+                ],
+                [
+                  512.0,
+                  -102.9
+                ],
+                [
+                  512.0,
+                  -104.1
+                ]
+              ],
+              "bulges": [
+                0.0,
+                -0.41421356,
+                0.0,
+                -0.41421356,
+                0.0,
+                -0.41421356,
+                0.0,
+                -0.41421356
+              ]
+            },
+            "height": 50.0,
+            "axis": "y",
+            "at": [
+              0.0,
+              -25.0,
+              0.0
+            ]
+          }
+        },
+        {
+          "id": "feat:release_path_cut",
+          "kind": "box",
+          "operation": "cut",
+          "params": {
+            "size": [
+              139.0,
+              50.0,
+              17.0
+            ],
+            "at": [
+              454.0,
+              -25.0,
+              110.0
+            ],
+            "anchor": "corner"
+          }
+        },
+        {
+          "id": "feat:carriage_install_pocket",
+          "kind": "box",
+          "operation": "cut",
+          "params": {
+            "size": [
+              25.5,
+              41.4,
+              16.0
+            ],
+            "at": [
+              482.5,
+              -20.7,
+              95.0
+            ],
+            "anchor": "corner"
+          }
+        },
+        {
+          "id": "feat:front_screw_bore",
+          "kind": "cylinder",
+          "operation": "cut",
+          "params": {
+            "diameter": 14.4,
+            "height": 14.0,
+            "axis": "x",
+            "at": [
+              437.0,
+              0.0,
+              118.0
+            ]
+          }
+        },
+        {
+          "id": "feat:front_screw_bore_crown",
+          "kind": "extrude",
+          "operation": "cut",
+          "params": {
+            "profile": {
+              "kind": "polygon",
+              "points": [
+                [
+                  -118.0,
+                  0.0
+                ],
+                [
+                  -112.908831,
+                  5.091169
+                ],
+                [
+                  -117.6,
+                  10.08
+                ],
+                [
+                  -118.4,
+                  10.08
+                ],
+                [
+                  -123.091169,
+                  5.091169
+                ]
+              ]
+            },
+            "height": 14.0,
+            "axis": "x",
+            "at": [
+              437.0,
+              0.0,
+              0.0
+            ]
+          }
+        },
+        {
+          "id": "feat:front_axle_bore",
+          "kind": "cylinder",
+          "operation": "cut",
+          "params": {
+            "diameter": 14.4,
+            "height": 13.0,
+            "axis": "x",
+            "at": [
+              592.0,
+              0.0,
+              166.0
+            ]
+          }
+        },
+        {
+          "id": "feat:front_axle_bore_crown",
+          "kind": "extrude",
+          "operation": "cut",
+          "params": {
+            "profile": {
+              "kind": "polygon",
+              "points": [
+                [
+                  -166.0,
+                  0.0
+                ],
+                [
+                  -160.908831,
+                  5.091169
+                ],
+                [
+                  -165.6,
+                  10.08
+                ],
+                [
+                  -166.4,
+                  10.08
+                ],
+                [
+                  -171.091169,
+                  5.091169
+                ]
+              ]
+            },
+            "height": 13.0,
+            "axis": "x",
+            "at": [
+              592.0,
+              0.0,
+              0.0
+            ]
+          }
+        },
+        {
+          "id": "feat:front_axle_flange_recess",
+          "kind": "cylinder",
+          "operation": "cut",
+          "params": {
+            "diameter": 17.4,
+            "height": 2.5,
+            "axis": "x",
+            "at": [
+              592.9,
+              0.0,
+              166.0
+            ]
+          }
+        },
+        {
+          "id": "feat:front_axle_flange_crown",
+          "kind": "extrude",
+          "operation": "cut",
+          "params": {
+            "profile": {
+              "kind": "polygon",
+              "points": [
+                [
+                  -166.0,
+                  0.0
+                ],
+                [
+                  -159.848171,
+                  6.151829
+                ],
+                [
+                  -165.6,
+                  12.18
+                ],
+                [
+                  -166.4,
+                  12.18
+                ],
+                [
+                  -172.151829,
+                  6.151829
+                ]
+              ]
+            },
+            "height": 2.5,
+            "axis": "x",
+            "at": [
+              592.9,
+              0.0,
+              0.0
+            ]
+          }
+        },
+        {
+          "id": "feat:rear_axle_bore",
+          "kind": "cylinder",
+          "operation": "cut",
+          "params": {
+            "diameter": 14.4,
+            "height": 19.0,
+            "axis": "x",
+            "at": [
+              638.0,
+              0.0,
+              166.0
+            ]
+          }
+        },
+        {
+          "id": "feat:rear_axle_bore_crown",
+          "kind": "extrude",
+          "operation": "cut",
+          "params": {
+            "profile": {
+              "kind": "polygon",
+              "points": [
+                [
+                  -166.0,
+                  0.0
+                ],
+                [
+                  -160.908831,
+                  5.091169
+                ],
+                [
+                  -165.6,
+                  10.08
+                ],
+                [
+                  -166.4,
+                  10.08
+                ],
+                [
+                  -171.091169,
+                  5.091169
+                ]
+              ]
+            },
+            "height": 19.0,
+            "axis": "x",
+            "at": [
+              638.0,
+              0.0,
+              0.0
+            ]
+          }
+        }
+      ],
+      "references": []
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ:thrust_frame",
+      "name": "thrust_frame",
+      "part": "part:thrust_frame"
+    }
+  ],
+  "outputs": [
+    {
+      "id": "out:release_path",
+      "occurrences": [
+        "occ:thrust_frame"
+      ],
+      "formats": [
+        "step",
+        "stl"
+      ]
+    }
+  ]
+}

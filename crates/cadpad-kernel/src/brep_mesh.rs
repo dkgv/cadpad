@@ -343,10 +343,19 @@ fn sample_forward(
             None => Vec::new(),
         },
     };
-    local
+    let mut points: Vec<Point3> = local
         .into_iter()
         .map(|p| placement.transform_point(p))
-        .collect()
+        .collect();
+    if !points.is_empty() {
+        if let Some((start, end)) = topology.edge_endpoints(shape) {
+            points[0] = start;
+            if points.len() > 1 {
+                *points.last_mut().unwrap() = end;
+            }
+        }
+    }
+    points
 }
 
 fn angle_between(a: Vector3, b: Vector3) -> f64 {
@@ -388,6 +397,10 @@ fn sample_handle(
     out
 }
 
+/// Extra non-dyadic interior parameter fractions probed before a handle
+/// segment is accepted.
+const HANDLE_PROBE_FRACTIONS: [f64; 2] = [0.276_393_2, 0.723_606_8];
+
 fn refine_handle(
     curve: &dyn TopoCurve,
     a: (f64, Point3),
@@ -406,6 +419,12 @@ fn refine_handle(
     } else {
         point_segment_distance(pm, a.1, b.1) > linear
             || angle_between(pm - a.1, b.1 - pm) > angular
+            || HANDLE_PROBE_FRACTIONS.iter().any(|&f| {
+                // Non-dyadic probes defeat aliasing on periodic curves whose
+                // midpoint happens to lie on the chord.
+                let p = curve.point_at(a.0 + f * (b.0 - a.0));
+                point_segment_distance(p, a.1, b.1) > linear
+            })
     };
     if split {
         refine_handle(curve, a, (tm, pm), linear, angular, depth + 1, out);
@@ -1319,6 +1338,170 @@ impl Tri2 {
     }
 }
 
+/// Structured initial triangulation for axis-aligned rectangular domains.
+///
+/// Ear clipping followed by Delaunay legalization degenerates on long thin
+/// strips (for example a multi-turn helical thread face in uv space): ear
+/// clipping yields long fans and legalization then performs an enormous
+/// number of flips. For a rectangle whose left and right sides are single
+/// edges, zipping the bottom and top chains yields a valid, well-shaped
+/// start. Returns `None` when the polygon is ineligible or the result fails
+/// validation; the caller then falls back to ear clipping.
+fn strip_triangulation(sc: &[Point2], polygon: &[usize]) -> Option<Vec<[usize; 3]>> {
+    let n = polygon.len();
+    if n < 4 {
+        return None;
+    }
+    let pts: Vec<Point2> = polygon.iter().map(|&i| sc[i]).collect();
+    let (mut x0, mut x1, mut y0, mut y1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+    for p in &pts {
+        if !(p.x.is_finite() && p.y.is_finite()) {
+            return None;
+        }
+        x0 = x0.min(p.x);
+        x1 = x1.max(p.x);
+        y0 = y0.min(p.y);
+        y1 = y1.max(p.y);
+    }
+    let (w, h) = (x1 - x0, y1 - y0);
+    if !(w > 0.0 && h > 0.0) {
+        return None;
+    }
+    let tol = crate::tolerance::STRIP_RELATIVE_TOLERANCE * w.max(h);
+    // Side classification per vertex: bit0 left, bit1 right, bit2 bottom, bit3 top.
+    let mask = |p: Point2| -> u8 {
+        let mut m = 0u8;
+        if (p.x - x0).abs() <= tol {
+            m |= 1;
+        }
+        if (x1 - p.x).abs() <= tol {
+            m |= 2;
+        }
+        if (p.y - y0).abs() <= tol {
+            m |= 4;
+        }
+        if (y1 - p.y).abs() <= tol {
+            m |= 8;
+        }
+        m
+    };
+    let masks: Vec<u8> = pts.iter().map(|&p| mask(p)).collect();
+    if masks.iter().any(|&m| m == 0) {
+        return None;
+    }
+    // Locate the bottom-left corner as the walk start.
+    let corner = |m: u8, a: u8, b: u8| m & a != 0 && m & b != 0;
+    let start = (0..n).find(|&i| corner(masks[i], 1, 4))?;
+    let at = |k: usize| (start + k) % n;
+    // Bottom chain: from bottom-left until the bottom-right corner.
+    let mut k = 0usize;
+    let mut bottom = vec![at(0)];
+    loop {
+        k += 1;
+        if k >= n {
+            return None;
+        }
+        let i = at(k);
+        if masks[i] & 4 == 0 {
+            return None;
+        }
+        bottom.push(i);
+        if corner(masks[i], 2, 4) {
+            break;
+        }
+    }
+    // Right side: must go directly to the top-right corner.
+    k += 1;
+    if k >= n {
+        return None;
+    }
+    let tr = at(k);
+    if !corner(masks[tr], 2, 8) {
+        return None;
+    }
+    // Top chain: from top-right until the top-left corner.
+    let mut top_rev = vec![tr];
+    loop {
+        k += 1;
+        if k >= n {
+            return None;
+        }
+        let i = at(k);
+        if masks[i] & 8 == 0 {
+            return None;
+        }
+        top_rev.push(i);
+        if corner(masks[i], 1, 8) {
+            break;
+        }
+    }
+    // Left side: must close directly back onto the start.
+    if k + 1 != n {
+        return None;
+    }
+    let strictly = |chain: &[usize], increasing: bool| {
+        chain.windows(2).all(|w| {
+            let (a, b) = (pts[w[0]].x, pts[w[1]].x);
+            if increasing {
+                b > a
+            } else {
+                b < a
+            }
+        })
+    };
+    if !strictly(&bottom, true) || !strictly(&top_rev, false) {
+        return None;
+    }
+    let a: Vec<usize> = bottom;
+    let b: Vec<usize> = top_rev.into_iter().rev().collect();
+    let (mut i, mut j) = (0usize, 0usize);
+    let mut out: Vec<[usize; 3]> = Vec::with_capacity(n - 2);
+    while i + 1 < a.len() || j + 1 < b.len() {
+        let take_bottom = if j + 1 == b.len() {
+            true
+        } else if i + 1 == a.len() {
+            false
+        } else {
+            pts[a[i + 1]].x <= pts[b[j + 1]].x
+        };
+        if take_bottom {
+            out.push([a[i], a[i + 1], b[j]]);
+            i += 1;
+        } else {
+            out.push([a[i], b[j + 1], b[j]]);
+            j += 1;
+        }
+    }
+    if out.len() != n - 2 {
+        return None;
+    }
+    if out
+        .iter()
+        .any(|t| orient2d(pts[t[0]], pts[t[1]], pts[t[2]]) != Sign::Positive)
+    {
+        return None;
+    }
+    // Every polygon boundary edge must be used by exactly one triangle.
+    let mut counts: BTreeMap<(usize, usize), u32> = BTreeMap::new();
+    for t in &out {
+        for (p, q) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            *counts.entry((p.min(q), p.max(q))).or_insert(0) += 1;
+        }
+    }
+    for e in 0..n {
+        let (p, q) = (e, (e + 1) % n);
+        if counts.get(&(p.min(q), p.max(q))) != Some(&1) {
+            return None;
+        }
+    }
+    // Map local indices back to the caller's vertex ids.
+    Some(
+        out.into_iter()
+            .map(|t| [polygon[t[0]], polygon[t[1]], polygon[t[2]]])
+            .collect(),
+    )
+}
+
 /// Triangulate one face and return its triangles over shared vertex indices.
 fn mesh_face(
     topology: &Topology,
@@ -1401,7 +1584,15 @@ fn mesh_face(
     let outer_ids = loops[0].clone();
     let hole_ids: Vec<Vec<usize>> = loops[1..].to_vec();
     let polygon = merge_holes(&tri.sc, outer_ids, &hole_ids).map_err(&bad)?;
-    let initial = ear_clip(&tri.sc, &polygon).map_err(&bad)?;
+    let strip = if holes.is_empty() {
+        strip_triangulation(&tri.sc, &polygon)
+    } else {
+        None
+    };
+    let initial = match strip {
+        Some(triangles) => triangles,
+        None => ear_clip(&tri.sc, &polygon).map_err(&bad)?,
+    };
     for [a, b, c] in initial {
         tri.add_tri(a, b, c);
     }
@@ -1481,4 +1672,139 @@ fn mesh_face(
         }
     }
     Ok(triangles)
+}
+
+#[cfg(test)]
+mod strip_tests {
+    use super::*;
+
+    fn pts_from(coords: &[(f64, f64)]) -> (Vec<Point2>, Vec<usize>) {
+        let sc: Vec<Point2> = coords.iter().map(|&(x, y)| Point2::new(x, y)).collect();
+        let poly: Vec<usize> = (0..sc.len()).collect();
+        (sc, poly)
+    }
+
+    /// CCW rectangle from bottom-left with the given interior chain x values.
+    fn rect(w: f64, h: f64, bottom: &[f64], top: &[f64]) -> Vec<(f64, f64)> {
+        let mut c = vec![(0.0, 0.0)];
+        c.extend(bottom.iter().map(|&x| (x, 0.0)));
+        c.push((w, 0.0));
+        c.push((w, h));
+        c.extend(top.iter().rev().map(|&x| (x, h)));
+        c.push((0.0, h));
+        c
+    }
+
+    fn check_valid(sc: &[Point2], poly: &[usize], tris: &[[usize; 3]], area: f64) {
+        assert_eq!(tris.len(), poly.len() - 2);
+        let mut sum = 0.0;
+        let mut counts: BTreeMap<(usize, usize), u32> = BTreeMap::new();
+        for t in tris {
+            let (a, b, c) = (sc[t[0]], sc[t[1]], sc[t[2]]);
+            assert_eq!(orient2d(a, b, c), Sign::Positive);
+            sum += 0.5 * ((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y));
+            for (p, q) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                *counts.entry((p.min(q), p.max(q))).or_insert(0) += 1;
+            }
+        }
+        for e in 0..poly.len() {
+            let (p, q) = (poly[e], poly[(e + 1) % poly.len()]);
+            assert_eq!(counts.get(&(p.min(q), p.max(q))), Some(&1));
+        }
+        assert!((sum - area).abs() <= 1e-9 * area);
+    }
+
+    #[test]
+    fn uneven_rectangle() {
+        let c = rect(10.0, 3.0, &[1.0, 2.5, 3.1, 5.0, 7.7, 9.0], &[2.2, 6.6]);
+        let (sc, poly) = pts_from(&c);
+        let t = strip_triangulation(&sc, &poly).expect("eligible");
+        check_valid(&sc, &poly, &t, 30.0);
+    }
+
+    #[test]
+    fn long_thin_strip() {
+        let bottom: Vec<f64> = (1..3000)
+            .map(|i| i as f64 * (2000.0 / 3000.0) + 0.0001 * ((i * 7) % 13) as f64)
+            .collect();
+        let top: Vec<f64> = (1..2500)
+            .map(|i| i as f64 * (2000.0 / 2500.0) + 0.0002 * ((i * 5) % 11) as f64)
+            .collect();
+        let c = rect(2000.0, 1.0, &bottom, &top);
+        let (sc, poly) = pts_from(&c);
+        let t = strip_triangulation(&sc, &poly).expect("eligible");
+        check_valid(&sc, &poly, &t, 2000.0);
+    }
+
+    #[test]
+    fn non_rectangles_rejected() {
+        let (sc, poly) = pts_from(&[(0.0, 0.0), (4.0, 0.0), (3.0, 2.0), (1.0, 2.0)]);
+        assert!(strip_triangulation(&sc, &poly).is_none());
+        let (sc, poly) = pts_from(&[
+            (0.0, 0.0),
+            (4.0, 0.0),
+            (4.0, 1.0),
+            (1.0, 1.0),
+            (1.0, 3.0),
+            (0.0, 3.0),
+        ]);
+        assert!(strip_triangulation(&sc, &poly).is_none());
+    }
+
+    #[test]
+    fn side_intermediate_vertex_rejected() {
+        let (sc, poly) = pts_from(&[
+            (0.0, 0.0),
+            (4.0, 0.0),
+            (4.0, 1.0),
+            (4.0, 2.0),
+            (0.0, 2.0),
+        ]);
+        assert!(strip_triangulation(&sc, &poly).is_none());
+    }
+
+    #[test]
+    fn cw_and_non_monotone_rejected() {
+        let mut c = rect(10.0, 3.0, &[2.0, 5.0], &[4.0]);
+        c.reverse();
+        let (sc, poly) = pts_from(&c);
+        assert!(strip_triangulation(&sc, &poly).is_none());
+        let c = rect(10.0, 3.0, &[5.0, 2.0], &[4.0]);
+        let (sc, poly) = pts_from(&c);
+        assert!(strip_triangulation(&sc, &poly).is_none());
+    }
+
+    #[test]
+    fn rotated_start() {
+        let c = rect(10.0, 3.0, &[2.0, 5.0, 8.0], &[4.0, 6.0]);
+        let n = c.len();
+        for shift in 0..n {
+            let rot: Vec<(f64, f64)> = (0..n).map(|k| c[(k + shift) % n]).collect();
+            let (sc, poly) = pts_from(&rot);
+            let t = strip_triangulation(&sc, &poly).expect("eligible");
+            check_valid(&sc, &poly, &t, 30.0);
+        }
+    }
+
+    struct Helix;
+    impl TopoCurve for Helix {
+        fn point_at(&self, t: f64) -> Point3 {
+            Point3::new(5.0 * (TAU * t).cos(), 5.0 * (TAU * t).sin(), 2.0 * t)
+        }
+    }
+
+    struct Line;
+    impl TopoCurve for Line {
+        fn point_at(&self, t: f64) -> Point3 {
+            Point3::new(t, 2.0 * t, 0.0)
+        }
+    }
+
+    #[test]
+    fn handle_sampling_not_aliased() {
+        let pts = sample_handle(&Helix, (0.0, 8.0), 0.01, 0.1);
+        assert!(pts.len() > 100, "got {}", pts.len());
+        let line = sample_handle(&Line, (0.0, 1.0), 0.01, 0.1);
+        assert_eq!(line.len(), 1 + (1 << HANDLE_MIN_DEPTH));
+    }
 }

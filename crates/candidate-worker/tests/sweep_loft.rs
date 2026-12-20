@@ -756,3 +756,211 @@ fn candidate_sweep_fixed_auto_twist_and_reverse_straight_paths() {
     assert!(!reverse["features"]["feat:rev/side"].as_array().unwrap().is_empty());
     let _ = std::fs::remove_dir_all(cache);
 }
+
+const THREAD_RIDGE: [[f64; 2]; 4] = [
+    [-0.05, -0.7116],
+    [1.02015, -0.09375],
+    [1.02015, 0.09375],
+    [-0.05, 0.7116],
+];
+
+fn polygon_helix_params(points: Value, axis: &str, handedness: &str) -> Value {
+    json!({
+        "profile": {"kind": "polygon", "points": points},
+        "frame": "radial",
+        "path": {
+            "kind": "helix",
+            "center": [0, 0, 5],
+            "radius": 2.87985,
+            "pitch": 1.5,
+            "height": 12.0,
+            "handedness": handedness,
+            "axis": axis,
+            "start_angle": 0
+        }
+    })
+}
+
+/// Sweep volume of a polygon about the helix: `2π/lead · height · ∫(R + x) dA`.
+fn polygon_helix_volume(points: &[[f64; 2]], radius: f64, lead: f64, height: f64) -> f64 {
+    let mut twice_area = 0.0;
+    let mut six_moment_x = 0.0;
+    for index in 0..points.len() {
+        let a = points[index];
+        let b = points[(index + 1) % points.len()];
+        let cross = a[0] * b[1] - b[0] * a[1];
+        twice_area += cross;
+        six_moment_x += cross * (a[0] + b[0]);
+    }
+    let radial_integral = radius * twice_area / 2.0 + six_moment_x / 6.0;
+    (2.0 * PI / lead) * height * radial_integral.abs()
+}
+
+fn mesh_signed_volume(faces: &[cadpad_candidate_worker::sweep_loft::HelixFaceMesh]) -> f64 {
+    let mut volume = 0.0;
+    for face in faces {
+        for triangle in &face.triangles {
+            let a = face.vertices[triangle[0] as usize];
+            let b = face.vertices[triangle[1] as usize];
+            let c = face.vertices[triangle[2] as usize];
+            let cross = [
+                b[1] * c[2] - b[2] * c[1],
+                b[2] * c[0] - b[0] * c[2],
+                b[0] * c[1] - b[1] * c[0],
+            ];
+            volume += (a[0] * cross[0] + a[1] * cross[1] + a[2] * cross[2]) / 6.0;
+        }
+    }
+    volume
+}
+
+#[test]
+fn candidate_sweep_helix_polygon_trapezoid_builds_with_exact_volume() {
+    use cadpad_candidate_worker::primitives::Axis;
+    use cadpad_candidate_worker::sweep_loft::HelixSweepShape;
+
+    let expected = polygon_helix_volume(&THREAD_RIDGE, 2.87985, 1.5, 12.0);
+    for axis in ["z", "x", "y"] {
+        let (cache, part) = build_single(
+            &format!("helix-polygon-{axis}"),
+            "feat:thread",
+            "sweep",
+            polygon_helix_params(json!(THREAD_RIDGE), axis, "right"),
+        );
+        close(part["volume"].as_f64().unwrap(), expected, "polygon helix volume");
+        // Four side faces plus the start and end caps.
+        assert_eq!(part["face_count"], 6, "{axis}: {part}");
+        assert_eq!(part["edge_count"], 0);
+        assert_eq!(part["topology"]["loose_edges"], 0);
+        assert_eq!(part["features"]["feat:thread/side"], json!(["face:0"]));
+        assert_eq!(part["features"]["feat:thread/side_1"], json!(["face:1"]));
+        assert_eq!(part["features"]["feat:thread/side_2"], json!(["face:2"]));
+        assert_eq!(part["features"]["feat:thread/side_3"], json!(["face:3"]));
+        assert_eq!(part["features"]["feat:thread/start"], json!(["face:4"]));
+        assert_eq!(part["features"]["feat:thread/end"], json!(["face:5"]));
+        let _ = std::fs::remove_dir_all(cache);
+    }
+
+    // The tessellation encloses the analytic volume for either handedness,
+    // either input orientation and the wider-end-inward trapezoid.
+    let reversed: Vec<[f64; 2]> = THREAD_RIDGE.iter().rev().copied().collect();
+    let dovetail = vec![[-0.3, 0.0], [-0.3, 1.44], [2.5, 0.96], [2.5, 0.48]];
+    for (points, axis, handed) in [
+        (THREAD_RIDGE.to_vec(), Axis::Z, 1.0),
+        (THREAD_RIDGE.to_vec(), Axis::X, -1.0),
+        (reversed, Axis::Y, 1.0),
+        (dovetail, Axis::Z, -1.0),
+    ] {
+        let shape = HelixSweepShape::new_polygon(
+            [0.0, 0.0, 5.0],
+            axis,
+            2.87985,
+            1.5,
+            12.0,
+            handed,
+            0.0,
+            points.clone(),
+            "feat:thread",
+        )
+        .unwrap();
+        assert_eq!(shape.face_count(), points.len() + 2);
+        let analytic = polygon_helix_volume(&points, 2.87985, 1.5, 12.0);
+        close(shape.volume(), analytic, "shape volume");
+        // Faceting undershoots the curved sides (~1% at 0.02, ~0.3% at 0.005).
+        let faces = shape.mesh_faces(0.005);
+        assert_eq!(faces.len(), points.len() + 2);
+        let meshed = mesh_signed_volume(&faces);
+        assert!(
+            (meshed - analytic).abs() <= 1.0e-2 * analytic,
+            "mesh volume {meshed} vs analytic {analytic}"
+        );
+        for index in 0..points.len() {
+            assert_eq!(shape.face_info(index).surface_type, "TORUS", "side face type");
+        }
+        let start = shape.face_info(points.len());
+        let end = shape.face_info(points.len() + 1);
+        assert_eq!(start.surface_type, "PLANE");
+        assert_eq!(end.surface_type, "PLANE");
+        // The caps close the sweep, so each normal is a unit helix tangent.
+        for normal in [start.normal.unwrap(), end.normal.unwrap()] {
+            let length = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2])
+                .sqrt();
+            assert!((length - 1.0).abs() < 1.0e-9, "cap normal {normal:?}");
+        }
+    }
+}
+
+#[test]
+fn candidate_sweep_helix_axis_aligned_polygon_rectangle_keeps_rectangle_path() {
+    let rectangle = json!({
+        "profile": {"kind": "rectangle", "size": [2, 1]},
+        "frame": "radial",
+        "path": {
+            "kind": "helix", "center": [0, 0, 0], "radius": 10, "pitch": 4,
+            "height": 12, "handedness": "right", "axis": "z"
+        }
+    });
+    let polygon = json!({
+        "profile": {"kind": "polygon", "points": [[-1, -0.5], [1, -0.5], [1, 0.5], [-1, 0.5]]},
+        "frame": "radial",
+        "path": {
+            "kind": "helix", "center": [0, 0, 0], "radius": 10, "pitch": 4,
+            "height": 12, "handedness": "right", "axis": "z"
+        }
+    });
+    let (cache_a, a) = build_single("helix-rect-kind", "feat:trim", "sweep", rectangle);
+    let (cache_b, b) = build_single("helix-rect-polygon", "feat:trim", "sweep", polygon);
+    assert_eq!(a["face_count"], 3);
+    assert_eq!(b["face_count"], 3, "{b}");
+    close(
+        b["volume"].as_f64().unwrap(),
+        a["volume"].as_f64().unwrap(),
+        "rectangle polygon volume",
+    );
+    close(a["volume"].as_f64().unwrap(), 117.5 * PI, "trimmed rectangle volume");
+    assert_eq!(a["geometry_fingerprint"]["sha256"], b["geometry_fingerprint"]["sha256"]);
+    assert_eq!(b["features"]["feat:trim/side"], json!(["face:0"]));
+    let _ = std::fs::remove_dir_all(cache_a);
+    let _ = std::fs::remove_dir_all(cache_b);
+}
+
+#[test]
+fn candidate_sweep_helix_polygon_rejects_concave_and_curved_profiles() {
+    let mut worker = Worker::new(temp_cache("helix-polygon-reject"), "gen-sweep-loft".into());
+    let mut reject = |label: &str, profile: Value| -> Value {
+        let mut params = polygon_helix_params(json!([]), "z", "right");
+        params["profile"] = profile;
+        params["path"]["pitch"] = json!(3.0);
+        let rejected = request(
+            &mut worker,
+            "build",
+            json!({
+                "plan": single_part_plan("feat:thread", "sweep", params),
+                "generate_mesh": false
+            }),
+        );
+        assert_eq!(
+            rejected["error"]["data"]["code"], "UNSUPPORTED_OPERATION",
+            "{label}: {rejected}"
+        );
+        assert_eq!(rejected["error"]["data"]["feature"], "feat:thread", "{label}");
+        rejected
+    };
+    let concave = reject(
+        "concave",
+        json!({"kind": "polygon", "points": [
+            [-0.3, 0.0], [1.0, 0.0], [1.0, 0.4], [0.2, 0.4], [0.2, 1.0], [-0.3, 1.0]
+        ]}),
+    );
+    let message = concave["error"]["message"].to_string();
+    assert!(message.contains("convex"), "{concave}");
+    let curved = reject(
+        "bulged",
+        json!({
+            "kind": "polygon",
+            "points": [[-0.3, 0.0], [1.0, 0.0], [1.0, 1.0], [-0.3, 1.0]],
+            "bulges": [0.0, 0.5, 0.0, 0.0]
+        }),
+    );
+    assert!(curved["error"]["message"].to_string().contains("convex straight-edged"), "{curved}");
+}

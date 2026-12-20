@@ -685,8 +685,41 @@ impl SampleCurve for Arc {
 impl SampleCurve for Ellipse {}
 impl SampleCurve for BezierCurve {}
 impl SampleCurve for BSplineCurve {}
-impl<C: Curve> SampleCurve for TrimmedCurve<C> {}
-impl SampleCurve for Helix {}
+// A trimmed curve keeps the basis curve's parameter, so it delegates to the
+// basis sampler (exact for lines, circles, arcs and helices) over the same range.
+impl<C: SampleCurve> SampleCurve for TrimmedCurve<C> {
+    fn sample_with_deflection(&self, range: (f64, f64), deflection: f64) -> Vec<Point3> {
+        self.curve.sample_with_deflection(range, deflection)
+    }
+
+    fn sample_with_policy(
+        &self,
+        range: (f64, f64),
+        linear: f64,
+        angular: f64,
+    ) -> Vec<Point3> {
+        self.curve.sample_with_policy(range, linear, angular)
+    }
+}
+// A helix deviates from a chord only radially (its axial advance is linear in
+// the parameter), so the circle's exact sagitta bound applies. The adaptive
+// sampler must not be used: its probes sit at fixed fractions of the range,
+// and on a helix of whole turns they all land on the chord (8 turns put every
+// eighth-range probe exactly one turn apart), so it accepts one segment.
+impl SampleCurve for Helix {
+    fn sample_with_deflection(&self, range: (f64, f64), deflection: f64) -> Vec<Point3> {
+        sample_circle_like(|t| self.eval(t), self.radius, range, deflection, f64::INFINITY)
+    }
+
+    fn sample_with_policy(
+        &self,
+        range: (f64, f64),
+        linear: f64,
+        angular: f64,
+    ) -> Vec<Point3> {
+        sample_circle_like(|t| self.eval(t), self.radius, range, linear, angular)
+    }
+}
 
 /// Sample a curve with a chordal deflection bound.
 ///
@@ -836,6 +869,7 @@ fn refine_adaptive<C: Curve + ?Sized>(
 ) {
     const MAX_DEPTH: usize = 40;
     const FRACTIONS: [f64; 7] = [0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875];
+    const IRRATIONAL_FRACTIONS: [f64; 2] = [0.2763932022500210, 0.7236067977499790];
     let width = tb - ta;
     let tiny_width = (1.0 + ta.abs() + tb.abs()) * f64::EPSILON * 64.0;
     if depth >= MAX_DEPTH || width <= tiny_width {
@@ -846,6 +880,14 @@ fn refine_adaptive<C: Curve + ?Sized>(
     let mut max_deviation = 0.0;
     let midpoint_parameter = 0.5 * (ta + tb);
     let midpoint_point = curve.eval(midpoint_parameter);
+    // Non-dyadic probes keep periodic curves from aliasing onto the chord.
+    for &fraction in &IRRATIONAL_FRACTIONS {
+        let point = curve.eval(ta + width * fraction);
+        let deviation = point_to_segment_distance(point, pa, pb);
+        if deviation > max_deviation {
+            max_deviation = deviation;
+        }
+    }
     for &fraction in &FRACTIONS {
         let parameter = ta + width * fraction;
         let point = if fraction == 0.5 {

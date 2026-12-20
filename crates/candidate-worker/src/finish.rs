@@ -823,6 +823,39 @@ pub fn apply_finish(
                 ));
             }
             Shape::Cylinder(base) => {
+                if selected.len() == 2
+                    && selected.iter().any(|e| e.index == 0)
+                    && selected.iter().any(|e| e.index == 1)
+                {
+                    let radius = selected[0].override_value.unwrap_or(base_value);
+                    if (radius - selected[1].override_value.unwrap_or(base_value)).abs() > TOL_MM {
+                        return Err(unsupported_finish(
+                            feature_id,
+                            kind,
+                            existing,
+                            "both rims require the same radius",
+                        ));
+                    }
+                    if radius >= base.radius - TOL_MM || 2.0 * radius >= base.height - TOL_MM {
+                        return Err(map_fillet_error(
+                            cadpad_kernel::fillet::FilletError::FaceConsumed {
+                                detail: "rim fillets consume the cap or overlap".into(),
+                            },
+                            feature_id,
+                            radius,
+                        ));
+                    }
+                    let rounded = crate::brep_build::rounded_cylinder(base, radius, feature_id)
+                        .ok_or_else(|| {
+                            unsupported_finish(
+                                feature_id,
+                                kind,
+                                existing,
+                                "cannot construct cylinder rim blends",
+                            )
+                        })?;
+                    return Ok(Shape::Brep(Box::new(rounded)));
+                }
                 let edge = if selected.len() == 1 {
                     &selected[0]
                 } else {

@@ -362,6 +362,11 @@ mod threads {
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
     }
 
+    fn release_path_fixture_value() -> Value {
+        let path = fixtures_root().join("stringer_thrust_frame_release.cadpad");
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
     /// Keep only the named parts of the fixture (and their occurrences).
     fn subset(mut value: Value, names: &[&str]) -> Value {
         let parts: Vec<Value> = value["parts"]
@@ -474,6 +479,24 @@ mod threads {
         // add hundreds of faces beyond the few analytic collars and journals.
         assert!(built.part("screw")["face_count"].as_u64().unwrap() > 100);
         assert!(built.part("upper_nut")["face_count"].as_u64().unwrap() > 40);
+    }
+
+    #[tokio::test]
+    async fn stringer_thrust_frame_release_path_cut_stays_within_budget() {
+        if !worker_available() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let built = build_value(temp.path(), release_path_fixture_value()).await;
+        let budget = Duration::from_secs(55);
+        assert!(
+            built.elapsed <= budget,
+            "thrust_frame release path cut took {:?}, budget {:?}",
+            built.elapsed,
+            budget
+        );
+        assert!(built.part("thrust_frame")["volume"].as_f64().unwrap() > 0.0);
+        assert!(built.part("thrust_frame")["face_count"].as_u64().unwrap() > 0);
     }
 
     #[tokio::test]

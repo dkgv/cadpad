@@ -209,7 +209,7 @@ fn cylinder_protocol_publication_inspect_and_mesh() {
     assert_eq!(part["shape_kind"], "Solid");
     assert_eq!(
         part["topology"],
-        json!({"faces": 3, "edges": 2, "loose_edges": 0})
+        json!({"faces": 3, "edges": 2, "loose_edges": 0, "closed": true})
     );
     assert_eq!(part["position"], json!([10.0, 0.0, 0.0]));
     assert_eq!(part["features"]["feat:cyl/side"], json!(["face:0"]));
@@ -339,7 +339,7 @@ fn sphere_protocol_publication_inspect_and_mesh() {
     assert_eq!(part["edge_count"], 0);
     assert_eq!(
         part["topology"],
-        json!({"faces": 1, "edges": 0, "loose_edges": 0})
+        json!({"faces": 1, "edges": 0, "loose_edges": 0, "closed": true})
     );
     assert_eq!(part["features"]["feat:sph/surface"], json!(["face:0"]));
     assert!(part["features"].get("top").is_none());
@@ -838,7 +838,7 @@ fn check_outward_triangles(data: &cadpad_candidate_worker::geometry::MeshData, l
     );
 }
 
-fn check_watertight(triangles: &[([f64; 3], [[f64; 3]; 3])], label: &str) {
+fn check_watertight(triangles: &[([f64; 3], [[f64; 3]; 3])], label: &str) -> f64 {
     let key = |point: [f64; 3]| -> [i64; 3] {
         [
             (point[0] * 1.0e7).round() as i64,
@@ -848,6 +848,7 @@ fn check_watertight(triangles: &[([f64; 3], [[f64; 3]; 3])], label: &str) {
     };
     let mut directed: HashMap<([i64; 3], [i64; 3]), i32> = HashMap::new();
     let mut undirected: HashMap<([i64; 3], [i64; 3]), i32> = HashMap::new();
+    let mut signed_volume = 0.0;
     for (_, corners) in triangles {
         let k = [key(corners[0]), key(corners[1]), key(corners[2])];
         for index in 0..3 {
@@ -858,6 +859,11 @@ fn check_watertight(triangles: &[([f64; 3], [[f64; 3]; 3])], label: &str) {
             let pair = if a <= b { (a, b) } else { (b, a) };
             *undirected.entry(pair).or_insert(0) += 1;
         }
+        let [a, b, c] = *corners;
+        signed_volume += (a[0] * (b[1] * c[2] - b[2] * c[1])
+            + a[1] * (b[2] * c[0] - b[0] * c[2])
+            + a[2] * (b[0] * c[1] - b[1] * c[0]))
+            / 6.0;
     }
     for (pair, count) in &undirected {
         assert_eq!(
@@ -869,6 +875,11 @@ fn check_watertight(triangles: &[([f64; 3], [[f64; 3]; 3])], label: &str) {
         assert_eq!(forward, 1, "{label}: unbalanced forward edge {pair:?}");
         assert_eq!(backward, 1, "{label}: unbalanced backward edge {pair:?}");
     }
+    assert!(
+        signed_volume > 0.0,
+        "{label}: outward winding requires positive signed volume, got {signed_volume}"
+    );
+    signed_volume
 }
 
 #[test]
@@ -896,7 +907,12 @@ fn primitive_meshes_are_outward_sized_and_watertight() {
         assert_eq!(data.face_types, shape.face_types(), "{label}: face types");
         assert_eq!(data.edge_types, shape.edge_types(), "{label}: edge types");
         let triangles = world_triangles(&shape, Pose::IDENTITY);
-        check_watertight(&triangles, label);
+        let mesh_volume = check_watertight(&triangles, label);
+        let exact_volume = shape.volume();
+        assert!(
+            (mesh_volume - exact_volume).abs() <= 0.05 * exact_volume.abs().max(1.0),
+            "{label}: mesh volume {mesh_volume} disagrees with exact {exact_volume}"
+        );
 
         let rotation = Mat3::from_euler_degrees([37.0, 21.0, 11.0]);
         let rotated = build_mesh_data(&shape, rotation, 0.05);
@@ -968,7 +984,7 @@ fn holed_box_publishes_roles_measurements_inspect_and_watertight_mesh() {
     assert_eq!(part["edge_count"], 14);
     assert_eq!(
         part["topology"],
-        json!({"faces": 7, "edges": 14, "loose_edges": 0})
+        json!({"faces": 7, "edges": 14, "loose_edges": 0, "closed": true})
     );
     assert_eq!(part["solids"], 1);
     assert_eq!(part["shells"], 1);

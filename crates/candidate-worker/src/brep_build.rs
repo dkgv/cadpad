@@ -17,10 +17,15 @@ use crate::brep::{BrepShape, MATCH_TOLERANCE, dr};
 use crate::geometry::Mat3;
 use crate::primitives::{ConeShape, CylinderShape, FaceInfo, Shape, SphereShape};
 use crate::profile::{ExtrudeShape, ProfileSegment};
-use cadpad_kernel::curves::{Arc as KArc, Circle};
+use crate::sweep_loft::HelixSweepShape;
+use cadpad_kernel::curves::{Arc as KArc, Circle, Helix};
 use cadpad_kernel::geom::{CurveGeom, SurfaceGeom, curve_handle, surface_handle};
-use cadpad_kernel::math::{Direction3, Point2, Point3, Quaternion, Transform3, Vector3};
-use cadpad_kernel::surfaces::{Cone, Cylinder, ParameterCurve, Plane, Sphere};
+use cadpad_kernel::math::{
+    Axis3, Direction3, Point2, Point3, Quaternion, Transform3, Vector3,
+};
+use cadpad_kernel::surfaces::{
+    Cone, Cylinder, HelicalSurface, ParameterCurve, Plane, Sphere,
+};
 use cadpad_kernel::topology::{Orientation, Shape as KShape, ShapeId, Topology};
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -338,6 +343,43 @@ fn build_cylinder(shape: &CylinderShape) -> Option<(Topology, KShape)> {
         &[vec![Use::plain(bottom_circle, false)]],
     )?;
     builder.finish(&[lateral_face, top_face, bottom_face])
+}
+
+/// Both rims use the kernel's direct cylinder rim fillet so the worker and
+/// native kernel share one toroidal construction path and pcurve seam layout.
+pub(crate) fn rounded_cylinder(shape: &CylinderShape, f: f64, id: &str) -> Option<BrepShape> {
+    let center = p3(shape.base);
+    let axis = d3(shape.axis.direction())?;
+    let result = cadpad_kernel::fillet::fillet_cylinder_rim(
+        center,
+        axis,
+        shape.radius,
+        shape.height,
+        true,
+        true,
+        f,
+    )
+    .ok()?;
+    let solid = *result.stitch.solids.first()?;
+    let traversal = result.stitch.topology.traverse(solid)?;
+    let mut roles: BTreeMap<ShapeId, Vec<String>> = BTreeMap::new();
+    for face_id in &traversal.faces {
+        let face = KShape::new(*face_id, Orientation::Forward, Transform3::IDENTITY);
+        let geom = cadpad_kernel::geom::face_surface_geom(&result.stitch.topology, face)?;
+        let role = match geom {
+            SurfaceGeom::Cylinder(_) => vec![format!("{}/side", shape.feature_id)],
+            SurfaceGeom::Plane(plane) if plane.normal.dot(axis) > 0.0 => {
+                vec![format!("{}/top", shape.feature_id), "top".to_owned()]
+            }
+            SurfaceGeom::Plane(_) => {
+                vec![format!("{}/bottom", shape.feature_id), "bottom".to_owned()]
+            }
+            SurfaceGeom::Torus(_) => vec![format!("{id}/surface")],
+            _ => return None,
+        };
+        roles.insert(*face_id, role);
+    }
+    BrepShape::new(id, result.stitch.topology, solid, roles).ok()
 }
 
 fn build_cone(shape: &ConeShape) -> Option<(Topology, KShape)> {
@@ -684,6 +726,132 @@ fn build_extrude(shape: &ExtrudeShape) -> Option<(Topology, KShape)> {
     builder.finish(&faces)
 }
 
+/// Untrimmed polygon helix sweep: one exact `HelicalSurface` face per profile
+/// edge (in the shape's counter-clockwise polygon order) followed by the start
+/// and end caps, which are planar copies of the profile at `t = 0` and
+/// `t = height`. Circle and rectangle helix sweeps are not converted: a circle
+/// profile is not a straight edge and the rectangle variant is trimmed
+/// axially.
+fn build_helix_sweep(shape: &HelixSweepShape) -> Option<(Topology, KShape)> {
+    let polygon = shape.polygon_profile()?;
+    let count = polygon.len();
+    let height = shape.height;
+    let rate = shape.handed * TAU / shape.lead;
+    let ascending = shape.handed > 0.0;
+    let radial_at = |angle: f64| {
+        let (sin, cos) = angle.sin_cos();
+        add3(scale3(shape.u, cos), scale3(shape.v, sin))
+    };
+    let at = |t: f64, point: [f64; 2]| {
+        add3(
+            shape.center,
+            add3(
+                scale3(radial_at(shape.start_angle + rate * t), shape.radius + point[0]),
+                scale3(shape.normal, t + point[1]),
+            ),
+        )
+    };
+    let axis = Axis3::new(p3(shape.center), d3(shape.normal)?);
+    let x_axis = d3(radial_at(shape.start_angle))?;
+    let mut builder = Builder::new();
+
+    // One helical edge per profile vertex, traced over the full travel.
+    let mut helices = Vec::with_capacity(count);
+    for point in polygon {
+        let origin = add3(shape.center, scale3(shape.normal, point[1]));
+        let helix = Helix::with_x_axis(
+            Axis3::new(p3(origin), d3(shape.normal)?),
+            x_axis,
+            shape.radius + point[0],
+            shape.handed * shape.lead,
+        )?;
+        let range = if ascending {
+            (0.0, rate * height)
+        } else {
+            (rate * height, 0.0)
+        };
+        helices.push(builder.edge(CurveGeom::Helix(helix), range)?);
+    }
+
+    let mut faces = Vec::with_capacity(count + 2);
+    for index in 0..count {
+        let next = (index + 1) % count;
+        let (a, b) = (polygon[index], polygon[next]);
+        let surface = HelicalSurface::new(
+            axis,
+            x_axis,
+            shape.radius,
+            shape.lead,
+            shape.handed,
+            height,
+            [a, b],
+        )?;
+        // Outward side normal in the (radial, axial) plane for a CCW polygon.
+        let outward_2d = [b[1] - a[1], -(b[0] - a[0])];
+        let outward = add3(
+            scale3(radial_at(shape.start_angle + rate * 0.5 * height), outward_2d[0]),
+            scale3(shape.normal, outward_2d[1]),
+        );
+        let natural = SurfaceGeom::Helical(surface).normal(0.5 * height, 0.5)?;
+        let reversed = natural.dot(v3(outward)) < 0.0;
+
+        let (top, top_forward) = builder.line_between(at(height, a), at(height, b))?;
+        let (bottom, bottom_forward) = builder.line_between(at(0.0, a), at(0.0, b))?;
+        // Helix pcurves run along the curve's own direction, which follows
+        // increasing `u` only for a positive handedness.
+        let along_u = |v: f64| {
+            if ascending {
+                ([0.0, v], [height, v])
+            } else {
+                ([height, v], [0.0, v])
+            }
+        };
+        let (low_start, low_end) = along_u(0.0);
+        let (high_start, high_end) = along_u(1.0);
+        let (top_v0, top_v1) = if top_forward { (0.0, 1.0) } else { (1.0, 0.0) };
+        let (bottom_v0, bottom_v1) = if bottom_forward { (0.0, 1.0) } else { (1.0, 0.0) };
+        // Counter-clockwise about the natural normal in (u, v).
+        let mut uses = vec![
+            Use::with(helices[index], ascending, low_start, low_end),
+            Use::with(top, top_forward, [height, top_v0], [height, top_v1]),
+            Use::with(helices[next], !ascending, high_start, high_end),
+            Use::with(bottom, !bottom_forward, [0.0, bottom_v0], [0.0, bottom_v1]),
+        ];
+        if reversed {
+            uses.reverse();
+            for u in &mut uses {
+                u.forward = !u.forward;
+            }
+        }
+        faces.push(builder.face(SurfaceGeom::Helical(surface), reversed, &[uses])?);
+    }
+
+    for upper in [false, true] {
+        let t = if upper { height } else { 0.0 };
+        let (sin, cos) = (shape.start_angle + rate * t).sin_cos();
+        let tangent = add3(scale3(shape.u, -sin), scale3(shape.v, cos));
+        let outward = scale3(tangent, if upper { shape.handed } else { -shape.handed });
+        let mut points: Vec<[f64; 3]> = polygon.iter().map(|point| at(t, *point)).collect();
+        let mut newell = [0.0; 3];
+        for index in 0..count {
+            let c = cross3(points[index], points[(index + 1) % count]);
+            newell = add3(newell, c);
+        }
+        if dot3(newell, outward) < 0.0 {
+            points.reverse();
+        }
+        let plane = plane_surface(points[0], outward, radial_at(shape.start_angle + rate * t))?;
+        let mut uses = Vec::with_capacity(count);
+        for index in 0..count {
+            let (edge, forward) =
+                builder.line_between(points[index], points[(index + 1) % count])?;
+            uses.push(builder.plane_use(edge, forward, &plane));
+        }
+        faces.push(builder.face(SurfaceGeom::Plane(plane), false, &[uses])?);
+    }
+    builder.finish(&faces)
+}
+
 // ---------------------------------------------------------------------------
 // Face matching and role transfer
 // ---------------------------------------------------------------------------
@@ -987,6 +1155,17 @@ fn convert_geometry(shape: &Shape) -> Option<(BrepShape, Vec<usize>)> {
             let mapping = match_faces(shape, &brep).unwrap_or_default();
             Some((brep, mapping))
         }
+        Shape::HelixSweep(helix) => {
+            // Faces are built in the shape's own order, so the map is the identity.
+            let (topology, root) = build_helix_sweep(helix)?;
+            let brep =
+                BrepShape::new(shape.feature_id(), topology, root, BTreeMap::new()).ok()?;
+            if brep.face_count() != shape.face_count() {
+                return None;
+            }
+            let mapping = (0..brep.face_count()).collect();
+            Some((brep, mapping))
+        }
         leaf => {
             let (topology, root) = build_geometry(leaf)?;
             let brep =
@@ -1005,42 +1184,83 @@ fn face_role_map(brep: &BrepShape) -> BTreeMap<ShapeId, Vec<String>> {
         .collect()
 }
 
+fn build_compound_child_with_cuts(
+    child: &Shape,
+    cuts: &[Shape],
+    cut_breps: &[BrepShape],
+) -> Option<BrepShape> {
+    let mut current = to_brep(child)?;
+    let child_bounds = child.bounds();
+    for (cut, cut_brep) in cuts.iter().zip(cut_breps) {
+        // A cut whose interior does not overlap this additive child cannot
+        // alter it; skipping it avoids boundary-touch boolean failures.
+        let cut_bounds = cut.bounds();
+        let overlaps = (0..3).all(|axis| {
+            let lo = child_bounds.min[axis].max(cut_bounds.min[axis]);
+            let hi = child_bounds.max[axis].min(cut_bounds.max[axis]);
+            hi - lo > MATCH_TOLERANCE
+        });
+        if !overlaps {
+            continue;
+        }
+        current = crate::brep::brep_boolean_intermediate(
+            &current,
+            cut_brep,
+            cadpad_kernel::boolean::BooleanOp::Cut,
+            cut.feature_id(),
+        )
+        .ok()?;
+    }
+    Some(current)
+}
+
 fn build_compound_with_cuts(compound: &crate::compound::CompoundShape, feature_id: &str) -> Option<BrepShape> {
     if compound.shapes.is_empty() {
         return None;
     }
+    // Tools are shared by every overlapping child. Convert them once, then
+    // evaluate independent children in parallel without changing output order.
+    let cut_breps = compound.cuts.iter().map(to_brep).collect::<Option<Vec<_>>>()?;
+    let build_child = |child: &Shape| build_compound_child_with_cuts(child, &compound.cuts, &cut_breps);
+    // Round-robin scheduling balances uneven curved cuts; eight workers bound
+    // the number of heavyweight boolean pipelines alive at once.
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .min(8)
+        .min(compound.shapes.len());
+    let converted_children = if workers <= 1 || compound.cuts.is_empty() {
+        compound.shapes.iter().map(build_child).collect::<Option<Vec<_>>>()?
+    } else {
+        let build_child_ref = &build_child;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|worker| {
+                    scope.spawn(move || {
+                        compound
+                            .shapes
+                            .iter()
+                            .enumerate()
+                            .skip(worker)
+                            .step_by(workers)
+                            .map(|(index, child)| Some((index, build_child_ref(child)?)))
+                            .collect::<Option<Vec<_>>>()
+                    })
+                })
+                .collect();
+            let mut results = Vec::with_capacity(compound.shapes.len());
+            for handle in handles {
+                results.extend(handle.join().expect("parallel compound boolean worker panicked")?);
+            }
+            results.sort_unstable_by_key(|(index, _)| *index);
+            Some(results.into_iter().map(|(_, brep)| brep).collect::<Vec<_>>())
+        })?
+    };
     let mut topology = Topology::new();
     let mut roots = Vec::new();
     let mut roles = BTreeMap::new();
-    for child in &compound.shapes {
-        let mut current = Shape::Brep(Box::new(to_brep(child)?));
-        let child_bounds = child.bounds();
-        for cut in &compound.cuts {
-            // A cut whose interior does not overlap this additive child cannot
-            // alter it; skipping it avoids boundary-touch boolean failures.
-            let cut_bounds = cut.bounds();
-            let overlaps = (0..3).all(|axis| {
-                let lo = child_bounds.min[axis].max(cut_bounds.min[axis]);
-                let hi = child_bounds.max[axis].min(cut_bounds.max[axis]);
-                hi - lo > MATCH_TOLERANCE
-            });
-            if !overlaps {
-                continue;
-            }
-            current = crate::brep::brep_boolean(
-                &current,
-                cut,
-                cadpad_kernel::boolean::BooleanOp::Cut,
-                cut.feature_id(),
-            )
-            .ok()?;
-        }
-        let converted = match &current {
-            Shape::Brep(brep) => (**brep).clone(),
-            other => to_brep(other)?,
-        };
+    for converted in &converted_children {
         let appended = topology.append(&converted.topology, converted.root);
-        for (id, role_list) in face_role_map(&converted) {
+        for (id, role_list) in face_role_map(converted) {
             roles.insert(
                 Topology::append_offset(converted.root.id(), appended.id(), id),
                 role_list,
@@ -1053,7 +1273,7 @@ fn build_compound_with_cuts(compound: &crate::compound::CompoundShape, feature_i
     } else {
         topology.add_compound(&roots).ok()?
     };
-    BrepShape::new(feature_id, topology, root, roles).ok()
+    BrepShape::new_intermediate(feature_id, topology, root, roles).ok()
 }
 
 fn build_holed_box(holed: &crate::primitives::HoledBoxShape) -> Option<BrepShape> {
@@ -1117,6 +1337,34 @@ mod tests {
     use crate::profile::Profile;
     use cadpad_kernel::validity::{signed_shell_volume, validate_topology_with_pcurves};
     use serde_json::json;
+
+    #[test]
+    fn both_cylinder_rims_preserve_caps_and_allow_a_through_bore() {
+        for axis in [Axis::X, Axis::NegZ] {
+            let origin = [3., 1., -2.];
+            let base = CylinderShape::new(origin, 6., 12., axis, "base");
+            let rounded = rounded_cylinder(&base, 1., "round").unwrap();
+            assert_valid(&rounded);
+            assert_eq!(rounded.face_count(), 5);
+            let bore = Shape::Cylinder(CylinderShape::new(
+                add3(origin, neg3(axis.direction())),
+                3.,
+                14.,
+                axis,
+                "bore",
+            ));
+            let cut = crate::brep::brep_boolean(
+                &Shape::Brep(Box::new(rounded)),
+                &bore,
+                cadpad_kernel::boolean::BooleanOp::Cut,
+                "cut",
+            )
+            .unwrap();
+            // Integrate the square of the circular rim profile at each end.
+            let expected = PI * (360. + 2. * (25. + 5. * PI / 2. + 2. / 3.) - 108.);
+            assert!((cut.volume() - expected).abs() < 1e-5 * expected);
+        }
+    }
 
     fn assert_equivalent(source: &Shape, brep: &BrepShape) {
         assert_eq!(brep.face_count(), source.face_count(), "face count");
@@ -1249,6 +1497,185 @@ mod tests {
         let brep = to_brep(&moved).expect("transformed compound converts");
         assert_eq!(brep.face_count(), moved.face_count());
         assert!((brep.volume() - moved.volume()).abs() < 1.0e-6 * moved.volume());
+    }
+
+    fn trapezoid_helix(axis: Axis, handed: f64, id: &str) -> Shape {
+        Shape::HelixSweep(
+            HelixSweepShape::new_polygon(
+                [1.0, 2.0, 5.0],
+                axis,
+                2.87985,
+                1.5,
+                12.0,
+                handed,
+                0.3,
+                vec![
+                    [-0.05, -0.7116],
+                    [1.02015, -0.09375],
+                    [1.02015, 0.09375],
+                    [-0.05, 0.7116],
+                ],
+                id,
+            )
+            .expect("polygon helix"),
+        )
+    }
+
+    #[test]
+    fn polygon_helix_sweep_converts_validates_and_keeps_roles() {
+        for axis in [Axis::Z, Axis::X] {
+            for handed in [1.0, -1.0] {
+                let shape = trapezoid_helix(axis, handed, "thread");
+                let brep = to_brep(&shape).expect("polygon helix converts");
+                assert_valid(&brep);
+                assert_eq!(brep.face_count(), shape.face_count());
+                assert!(
+                    (brep.volume() - shape.volume()).abs() <= 1.0e-3 * shape.volume(),
+                    "volume {} vs {} ({axis:?}, {handed})",
+                    brep.volume(),
+                    shape.volume()
+                );
+                let roles = brep.feature_roles();
+                for (role, index) in shape.feature_roles() {
+                    assert!(
+                        roles.iter().any(|(name, face)| *name == role && *face == index),
+                        "role {role} should map to face {index}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Checks a converted polygon helix sweep against the Pappus-Guldin volume.
+    ///
+    /// The profile lies in the (radial, axial) meridian half-plane with x
+    /// measured from `radius` outward, and the sweep is a screw motion of that
+    /// plane about the axis. The axial translation does not change the swept
+    /// volume, so V = area * 2*pi * (radius + centroid_x) * turns with
+    /// turns = height / lead (the polygon is untrimmed and does not self-overlap
+    /// because the lead exceeds the profile axial extent).
+    fn check_helix_volume(
+        axis: Axis,
+        handed: f64,
+        turns: f64,
+        origin: [f64; 3],
+        start_angle: f64,
+    ) {
+        let profile = vec![
+            [-0.05, -0.7116],
+            [1.02015, -0.09375],
+            [1.02015, 0.09375],
+            [-0.05, 0.7116],
+        ];
+        let radius = 2.87985;
+        let lead = 1.5;
+        let height = lead * turns;
+        let edges = profile.len();
+        let (mut twice_area, mut cx_sum) = (0.0_f64, 0.0_f64);
+        for i in 0..edges {
+            let a = profile[i];
+            let b = profile[(i + 1) % edges];
+            let cross = a[0] * b[1] - b[0] * a[1];
+            twice_area += cross;
+            cx_sum += (a[0] + b[0]) * cross;
+        }
+        let area = twice_area.abs() / 2.0;
+        let centroid_x = cx_sum / (3.0 * twice_area);
+        let expected = area * std::f64::consts::TAU * (radius + centroid_x) * turns;
+        let shape = Shape::HelixSweep(
+            HelixSweepShape::new_polygon(
+                origin,
+                axis,
+                radius,
+                lead,
+                height,
+                handed,
+                start_angle,
+                profile,
+                "thread",
+            )
+            .expect("polygon helix"),
+        );
+        let brep = to_brep(&shape).expect("polygon helix converts");
+        assert_eq!(brep.face_count(), edges + 2);
+        assert_valid(&brep);
+        let props = brep.mass_properties();
+        assert!(
+            (props.volume - expected).abs() <= 1.0e-6 * expected,
+            "volume {} vs {expected} ({turns} turns, {axis:?})",
+            props.volume
+        );
+        assert!(
+            (brep.volume() - expected).abs() <= 1.0e-6 * expected,
+            "brep.volume {} vs {expected}",
+            brep.volume()
+        );
+        // Whole turns: the radial first moment integrates to zero and the
+        // axial centroid is the path midpoint (profile is symmetric in y here
+        // because its axial centroid is zero). Fractional turns skip the
+        // radial check.
+        let c = props.centroid;
+        let axial = match axis {
+            Axis::X => 0,
+            Axis::Y => 1,
+            Axis::Z => 2,
+            _ => unreachable!("only positive axes are tested"),
+        };
+        if (turns - turns.round()).abs() < 1.0e-12 {
+            for k in 0..3 {
+                if k != axial {
+                    assert!(
+                        (c[k] - origin[k]).abs() <= 1.0e-6 * radius,
+                        "radial centroid {} off axis (component {k})",
+                        c[k] - origin[k]
+                    );
+                }
+            }
+            assert!(
+                (c[axial] - (origin[axial] + height / 2.0)).abs() <= 1.0e-6 * height,
+                "axial centroid {} vs {}",
+                c[axial],
+                origin[axial] + height / 2.0
+            );
+        }
+        // Inertia is deliberately not asserted: a helix is not axisymmetric,
+        // so the transverse moments are not exactly equal.
+    }
+
+    #[test]
+    fn long_polygon_helix_volume_matches_pappus_72_turns() {
+        check_helix_volume(Axis::Z, 1.0, 72.0, [0.0; 3], 0.0);
+    }
+
+    #[test]
+    fn fractional_polygon_helix_volume_matches_pappus_72_25_turns() {
+        check_helix_volume(Axis::X, -1.0, 72.25, [1.5, -2.0, 3.0], 0.7);
+    }
+
+    #[test]
+    fn polygon_helix_volume_matches_pappus_8_5_turns_y() {
+        check_helix_volume(Axis::Y, 1.0, 8.5, [0.0; 3], 0.0);
+    }
+
+    #[test]
+    fn compound_with_polygon_helix_converts() {
+        let core = Shape::Cylinder(CylinderShape::new(
+            [1.0, 2.0, 0.0],
+            2.0,
+            20.0,
+            Axis::Z,
+            "core",
+        ));
+        let ridge = trapezoid_helix(Axis::Z, 1.0, "ridge");
+        let expected = core.volume() + ridge.volume();
+        let compound = Shape::Compound(crate::compound::CompoundShape::new(vec![core, ridge]));
+        let brep = to_brep(&compound).expect("compound with helix converts");
+        assert_eq!(brep.face_count(), compound.face_count());
+        assert!(
+            (brep.volume() - expected).abs() <= 1.0e-3 * expected,
+            "volume {} vs {expected}",
+            brep.volume()
+        );
     }
 
     #[test]

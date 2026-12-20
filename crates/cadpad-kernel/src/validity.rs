@@ -179,12 +179,26 @@ impl<'a> ValidityChecker<'a> {
 
     /// Run all checks in order, returning the first failure.
     pub fn validate(&self) -> Result<(), ValidityFailure> {
+        self.validate_members(false)
+    }
+
+    /// Compound members are independent solids and can share boundaries.
+    /// Still check intersections between every pair of shells of each solid.
+    pub(crate) fn validate_members(&self, independent: bool) -> Result<(), ValidityFailure> {
         self.check_vertices_on_edges()?;
         self.check_pcurves()?;
         self.check_wires_and_loops()?;
         self.check_shell_edge_uses()?;
         self.check_face_self_intersections()?;
-        self.check_shell_intersections()?;
+        if independent {
+            for id in self.topology.ids_with_kind(ShapeKind::Solid) {
+                if let Some(shells) = self.topology.solid_shells(Self::base_shape(id)) {
+                    self.check_shell_intersections(shells.iter().map(|s| s.id()).collect())?;
+                }
+            }
+        } else {
+            self.check_shell_intersections(self.topology.ids_with_kind(ShapeKind::Shell))?;
+        }
         self.check_signed_volumes()?;
         Ok(())
     }
@@ -520,6 +534,7 @@ impl<'a> ValidityChecker<'a> {
         Ok(())
     }
 
+
     fn face_wires(&self, face: Shape) -> Vec<Shape> {
         let mut wires = Vec::new();
         if let Some(outer) = self.topology.face_outer_wire(face) {
@@ -536,6 +551,7 @@ impl<'a> ValidityChecker<'a> {
     // -----------------------------------------------------------------
 
     fn check_face_self_intersections(&self) -> Result<(), ValidityFailure> {
+        let binding_index = self.pcurve_index();
         for face_id in self.topology.ids_with_kind(ShapeKind::Face) {
             let face = Self::base_shape(face_id);
             let reference_normal = self.face_reference_normal(face);
@@ -543,19 +559,31 @@ impl<'a> ValidityChecker<'a> {
             if wires.is_empty() {
                 continue;
             }
-            let mut loops: Vec<Vec<Point2>> = Vec::with_capacity(wires.len());
-            let mut all_sampled = true;
-            for wire in &wires {
-                let Some(points) = self.loop_points_3d(*wire, loop_sample_count()) else {
-                    all_sampled = false;
-                    break;
-                };
-                let projected = project_points_2d(&points, reference_normal);
-                loops.push(projected);
-            }
-            if !all_sampled {
-                continue;
-            }
+            // A face's trimming loops live in its surface's parameter space.
+            // Projecting the 3D loop onto one plane is only exact for planar
+            // faces: a multi-turn helical or wrapped face overlaps itself
+            // when flattened although its (u, v) loop is simple. Use the
+            // pcurves when every wire of the face has a complete, continuous
+            // uv loop; otherwise project ALL wires so the mutual-crossing
+            // checks never compare incompatible coordinate systems.
+            let uv_loops = self.face_loops_uv(&binding_index, face_id, &wires);
+            let loops: Vec<Vec<Point2>> = if let Some(uv_loops) = uv_loops {
+                uv_loops
+            } else {
+                let mut projected_loops = Vec::with_capacity(wires.len());
+                let mut all_sampled = true;
+                for wire in &wires {
+                    let Some(points) = self.loop_points_3d(*wire, loop_sample_count()) else {
+                        all_sampled = false;
+                        break;
+                    };
+                    projected_loops.push(project_points_2d(&points, reference_normal));
+                }
+                if !all_sampled {
+                    continue;
+                }
+                projected_loops
+            };
             for loop_points in &loops {
                 if polyline_self_intersects(loop_points) {
                     return Err(self.failure(
@@ -584,7 +612,7 @@ impl<'a> ValidityChecker<'a> {
     // Check 6: shell mutual intersection through the G8 spatial index
     // -----------------------------------------------------------------
 
-    fn check_shell_intersections(&self) -> Result<(), ValidityFailure> {
+    fn check_shell_intersections(&self, shell_ids: Vec<ShapeId>) -> Result<(), ValidityFailure> {
         struct FaceEntry {
             face: Shape,
             shell: ShapeId,
@@ -592,8 +620,11 @@ impl<'a> ValidityChecker<'a> {
             triangles: Vec<[Point3; 3]>,
         }
 
+        if shell_ids.len() < 2 {
+            return Ok(());
+        }
         let mut entries = Vec::new();
-        for shell_id in self.topology.ids_with_kind(ShapeKind::Shell) {
+        for shell_id in shell_ids {
             let shell = Self::base_shape(shell_id);
             let Some(faces) = self.topology.shell_faces(shell) else {
                 continue;
@@ -789,8 +820,8 @@ impl<'a> ValidityChecker<'a> {
             .iter()
             .all(|face| crate::geom::face_surface_geom(self.topology, *face).is_some());
         if all_typed {
-            if let Ok(props) = crate::brep_props::topology_mass_properties(self.topology, shell) {
-                return props.volume;
+            if let Ok(volume) = crate::brep_props::topology_signed_volume(self.topology, shell) {
+                return volume;
             }
         }
         let shell_sign = orientation_sign(shell.orientation());
@@ -877,6 +908,169 @@ impl<'a> ValidityChecker<'a> {
         Some(result)
     }
 
+    /// Index of pcurve bindings by `(face, edge)`, holding positions into
+    /// `self.pcurves` in their original order (deterministic).
+    fn pcurve_index(&self) -> BTreeMap<(ShapeId, ShapeId), Vec<usize>> {
+        let mut index: BTreeMap<(ShapeId, ShapeId), Vec<usize>> = BTreeMap::new();
+        for (position, binding) in self.pcurves.iter().enumerate() {
+            index
+                .entry((binding.face, binding.edge))
+                .or_default()
+                .push(position);
+        }
+        index
+    }
+
+    /// uv loops for every wire of `face`, or `None` unless ALL of them are
+    /// complete and continuous, so the caller picks one coordinate system for
+    /// the whole face.
+    fn face_loops_uv(
+        &self,
+        index: &BTreeMap<(ShapeId, ShapeId), Vec<usize>>,
+        face_id: ShapeId,
+        wires: &[Shape],
+    ) -> Option<Vec<Vec<Point2>>> {
+        if self.pcurves.is_empty() || wires.is_empty() {
+            return None;
+        }
+        // Periodicity comes from the typed surface; a face without one gets
+        // no seam unwrapping, so any pcurve discontinuity rejects uv.
+        let periods = match crate::geom::face_surface_geom(self.topology, Self::base_shape(face_id))
+        {
+            Some(geom) => {
+                let (periodic_u, periodic_v) = geom.periodic();
+                (
+                    periodic_u.then_some(std::f64::consts::TAU),
+                    periodic_v.then_some(std::f64::consts::TAU),
+                )
+            }
+            None => (None, None),
+        };
+        wires
+            .iter()
+            .map(|wire| {
+                self.loop_points_uv(index, face_id, *wire, loop_sample_count(), periods)
+            })
+            .collect()
+    }
+
+    /// The loop sampled through its pcurves on `face`, or `None` unless every
+    /// edge occurrence has exactly one matching pcurve binding and consecutive
+    /// pcurves meet.
+    ///
+    /// Continuity tolerance is `max(1e-7 * uv extent of the loop, 1e-9)`.
+    /// Across a seam of a surface periodic in `u` or `v` (`periods`), a
+    /// pcurve may start a whole number of periods away from where the
+    /// previous one ended; the following points are then shifted by that
+    /// amount. The closing pair must meet without any shift, so a loop that
+    /// winds around a period is rejected (callers then project instead).
+    fn loop_points_uv(
+        &self,
+        index: &BTreeMap<(ShapeId, ShapeId), Vec<usize>>,
+        face: ShapeId,
+        wire: Shape,
+        samples: usize,
+        periods: (Option<f64>, Option<f64>),
+    ) -> Option<Vec<Point2>> {
+        if self.pcurves.is_empty() {
+            return None;
+        }
+        let edges = self.loop_edge_occurrences(wire)?;
+        let count = samples.max(2);
+        let tolerance = crate::tolerance::PCURVE_JOIN_ABSOLUTE;
+        let mut per_edge: Vec<Vec<Point2>> = Vec::with_capacity(edges.len());
+        for (edge, effective) in edges {
+            let candidates = index.get(&(face, edge.id()))?;
+            let mut matching = candidates
+                .iter()
+                .map(|position| &self.pcurves[*position])
+                .filter(|binding| {
+                    binding.orientation.is_none_or(|orientation| orientation == effective)
+                });
+            let binding = matching.next()?;
+            if matching.next().is_some() {
+                return None;
+            }
+            // Straight pcurves need only endpoints; curved pcurves (circles,
+            // arcs, B-splines) are sampled densely enough that nested loops
+            // cannot appear to cross through chord sagitta.
+            let edge_count = match binding.pcurve {
+                ParameterCurve::Line { .. } => 2,
+                _ => count.max(64),
+            };
+            let mut edge_points: Vec<Point2> = (0..edge_count)
+                .map(|index| {
+                    binding
+                        .pcurve
+                        .eval_normalized(index as f64 / (edge_count - 1) as f64)
+                })
+                .collect();
+            if effective.is_reversed() {
+                edge_points.reverse();
+            }
+            if edge_points.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
+                return None;
+            }
+            per_edge.push(edge_points);
+        }
+        let (mut min_x, mut max_x, mut min_y, mut max_y) =
+            (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+        for point in per_edge.iter().flatten() {
+            min_x = min_x.min(point.x);
+            max_x = max_x.max(point.x);
+            min_y = min_y.min(point.y);
+            max_y = max_y.max(point.y);
+        }
+        let continuity = ((max_x - min_x).max(max_y - min_y)
+            * crate::tolerance::PCURVE_JOIN_RELATIVE)
+            .max(tolerance);
+
+        // Whole-period shift that makes a gap `delta` vanish, or `None` when
+        // the gap is not a period multiple within tolerance.
+        let unwrap = |delta: f64, period: Option<f64>| -> Option<f64> {
+            match period {
+                Some(period) => {
+                    let shift = (delta / period).round() * period;
+                    ((delta - shift).abs() <= continuity).then_some(shift)
+                }
+                None => (delta.abs() <= continuity).then_some(0.0),
+            }
+        };
+
+        let mut shift = (0.0f64, 0.0f64);
+        let mut points: Vec<Point2> = Vec::new();
+        for edge_points in per_edge {
+            if let Some(last) = points.last().copied() {
+                let first = edge_points[0];
+                shift.0 += unwrap(last.x - (first.x + shift.0), periods.0)?;
+                shift.1 += unwrap(last.y - (first.y + shift.1), periods.1)?;
+            }
+            // The continuity check above already verified the shared endpoint.
+            // Keep it once. A tiny artificial connector between two estimates
+            // of the same vertex can make adjacent edges appear to cross.
+            let skip = usize::from(!points.is_empty());
+            for point in edge_points.into_iter().skip(skip) {
+                let point = Point2::new(point.x + shift.0, point.y + shift.1);
+                if let Some(last) = points.last()
+                    && (last.x - point.x).abs() <= tolerance
+                    && (last.y - point.y).abs() <= tolerance
+                {
+                    continue;
+                }
+                points.push(point);
+            }
+        }
+        if points.len() > 1 {
+            let first = points[0];
+            let last = points[points.len() - 1];
+            if (first.x - last.x).abs() > continuity || (first.y - last.y).abs() > continuity {
+                return None;
+            }
+            points.pop();
+        }
+        (points.len() >= 3).then_some(points)
+    }
+
     fn loop_points_3d(&self, wire: Shape, samples: usize) -> Option<Vec<Point3>> {
         let edges = self.loop_edge_occurrences(wire)?;
         let count = samples.max(2);
@@ -886,9 +1080,16 @@ impl<'a> ValidityChecker<'a> {
             let range = self.topology.edge_parameter_range(edge)?;
             let (start, end) = self.topology.edge_endpoints(edge)?;
             let reversed = edge.orientation().is_reversed();
-            let mut edge_points = Vec::with_capacity(count);
-            for index in 0..count {
-                let s = index as f64 / (count - 1) as f64;
+            let edge_count = match crate::geom::edge_curve_geom(self.topology, edge) {
+                Some(crate::geom::CurveGeom::Segment { .. } | crate::geom::CurveGeom::Line(_)) => 2,
+                // Curved edge sampling is densified only for the geometric
+                // checks; the endpoint fan volume keeps its 2-point contract.
+                _ if samples <= 2 => count,
+                _ => count.max(64),
+            };
+            let mut edge_points = Vec::with_capacity(edge_count);
+            for index in 0..edge_count {
+                let s = index as f64 / (edge_count - 1) as f64;
                 let t = range.0 + (range.1 - range.0) * s;
                 let point = edge.placement().transform_point(curve.point_at(t));
                 edge_points.push(point);
@@ -1068,16 +1269,35 @@ fn signs_opposite(first: Sign, second: Sign) -> bool {
         || (first == Sign::Negative && second == Sign::Positive)
 }
 
+fn segment_boxes(points: &[Point2]) -> Vec<Aabb3> {
+    let count = points.len();
+    (0..count)
+        .map(|index| {
+            let a = points[index];
+            let b = points[(index + 1) % count];
+            Aabb3::from_points([
+                Point3::new(a.x, a.y, 0.0),
+                Point3::new(b.x, b.y, 0.0),
+            ])
+        })
+        .collect()
+}
+
 fn polyline_self_intersects(points: &[Point2]) -> bool {
     if points.len() < 4 {
         return false;
     }
     let count = points.len();
+    let boxes = segment_boxes(points);
+    let bvh = Bvh::build_with_tolerance(&boxes, 0.0);
     for first in 0..count {
         let a = points[first];
         let b = points[(first + 1) % count];
-        for second in (first + 1)..count {
-            if second == first + 1 || (first == 0 && second == count - 1) {
+        for second in bvh.query_box(boxes[first]) {
+            if second <= first
+                || second == first + 1
+                || (first == 0 && second == count - 1)
+            {
                 continue;
             }
             let c = points[second];
@@ -1094,10 +1314,16 @@ fn polylines_intersect(first: &[Point2], second: &[Point2]) -> bool {
     if first.len() < 3 || second.len() < 3 {
         return false;
     }
+    let boxes = segment_boxes(second);
+    let bvh = Bvh::build_with_tolerance(&boxes, 0.0);
     for i in 0..first.len() {
         let a = first[i];
         let b = first[(i + 1) % first.len()];
-        for j in 0..second.len() {
+        let query = Aabb3::from_points([
+            Point3::new(a.x.min(b.x), a.y.min(b.y), 0.0),
+            Point3::new(a.x.max(b.x), a.y.max(b.y), 0.0),
+        ]);
+        for j in bvh.query_box(query) {
             let c = second[j];
             let d = second[(j + 1) % second.len()];
             if segments_cross(a, b, c, d) {
@@ -1345,4 +1571,148 @@ fn triangles_intersect(first: [Point3; 3], second: [Point3; 3], tolerance: f64) 
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::topology::{PlanarSurface, SurfaceHandle};
+    use std::sync::Arc;
+
+    struct TestFace {
+        topo: Topology,
+        face: Shape,
+        outer_edges: Vec<Shape>,
+        hole_edges: Vec<Shape>,
+    }
+
+    fn square(min: f64, max: f64) -> [Point3; 4] {
+        [
+            Point3::new(min, min, 0.0),
+            Point3::new(max, min, 0.0),
+            Point3::new(max, max, 0.0),
+            Point3::new(min, max, 0.0),
+        ]
+    }
+
+    fn loop_edges(topo: &mut Topology, points: &[Point3; 4]) -> Vec<Shape> {
+        let vertices: Vec<Shape> = points.iter().map(|p| topo.add_vertex(*p)).collect();
+        (0..4)
+            .map(|i| topo.add_line_edge(vertices[i], vertices[(i + 1) % 4]).unwrap())
+            .collect()
+    }
+
+    /// Planar face on z = 0 (uv == xy) with a CCW outer loop and an optional
+    /// clockwise hole.
+    fn build_face(outer: [Point3; 4], hole: Option<[Point3; 4]>) -> TestFace {
+        let mut topo = Topology::new();
+        let outer_edges = loop_edges(&mut topo, &outer);
+        let outer_wire = topo.add_wire(&outer_edges).unwrap();
+        let mut hole_edges = Vec::new();
+        let mut inner_wires = Vec::new();
+        if let Some(hole) = hole {
+            hole_edges = loop_edges(&mut topo, &hole);
+            let reversed: Vec<Shape> = hole_edges.iter().rev().map(|e| e.reversed()).collect();
+            inner_wires.push(topo.add_wire(&reversed).unwrap());
+        }
+        let surface: SurfaceHandle =
+            Arc::new(PlanarSurface::new(Point3::ORIGIN, Vector3::X, Vector3::Y).unwrap());
+        let face = topo.add_face(Some(surface), outer_wire, &inner_wires).unwrap();
+        TestFace {
+            topo,
+            face,
+            outer_edges,
+            hole_edges,
+        }
+    }
+
+    /// Line pcurves for each edge through `uv` corner points.
+    fn bindings(face: &TestFace, edges: &[Shape], uv: &[Point2; 4]) -> Vec<PcurveBinding> {
+        edges
+            .iter()
+            .enumerate()
+            .map(|(i, edge)| {
+                PcurveBinding::new(
+                    face.face.id(),
+                    edge.id(),
+                    ParameterCurve::line(uv[i], uv[(i + 1) % 4]),
+                )
+            })
+            .collect()
+    }
+
+    fn uv_of(points: &[Point3; 4], du: f64) -> [Point2; 4] {
+        [0, 1, 2, 3].map(|i| Point2::new(points[i].x + du, points[i].y))
+    }
+
+    #[test]
+    fn complete_pcurves_on_all_wires_use_uv() {
+        let outer = square(0.0, 10.0);
+        let hole = square(2.0, 4.0);
+        let face = build_face(outer, Some(hole));
+        let mut pcurves = bindings(&face, &face.outer_edges, &uv_of(&outer, 0.0));
+        pcurves.extend(bindings(&face, &face.hole_edges, &uv_of(&hole, 0.0)));
+        let checker = ValidityChecker::with_pcurves(&face.topo, &pcurves);
+        let index = checker.pcurve_index();
+        let wires = checker.face_wires(face.face);
+        let loops = checker
+            .face_loops_uv(&index, face.face.id(), &wires)
+            .expect("complete pcurves give uv loops");
+        assert_eq!(loops.len(), 2);
+        assert!(checker.check_face_self_intersections().is_ok());
+    }
+
+    #[test]
+    fn missing_inner_pcurve_projects_whole_face() {
+        let outer = square(0.0, 10.0);
+        let hole = square(2.0, 4.0);
+        let face = build_face(outer, Some(hole));
+        // Outer pcurves are shifted by 3 in u: mixing them with the
+        // unshifted projected hole would make the hole cross the outer loop.
+        let mut pcurves = bindings(&face, &face.outer_edges, &uv_of(&outer, 3.0));
+        let hole_bindings = bindings(&face, &face.hole_edges, &uv_of(&hole, 0.0));
+        pcurves.extend(hole_bindings.into_iter().take(3));
+        let checker = ValidityChecker::with_pcurves(&face.topo, &pcurves);
+        let index = checker.pcurve_index();
+        let wires = checker.face_wires(face.face);
+        assert!(checker.face_loops_uv(&index, face.face.id(), &wires).is_none());
+        assert!(checker.check_face_self_intersections().is_ok());
+    }
+
+    #[test]
+    fn self_crossing_uv_loop_is_reported() {
+        // Valid square in 3D, bow-tie in parameter space.
+        let outer = square(0.0, 10.0);
+        let face = build_face(outer, None);
+        let bow_tie = [
+            Point2::new(0.0, 1.0),
+            Point2::new(2.0, 0.0),
+            Point2::new(2.0, 2.0),
+            Point2::new(0.0, 0.0),
+        ];
+        let pcurves = bindings(&face, &face.outer_edges, &bow_tie);
+        let failure = ValidityChecker::with_pcurves(&face.topo, &pcurves)
+            .check_face_self_intersections()
+            .expect_err("bow-tie uv loop must be reported");
+        assert_eq!(failure.code, ValidityCode::FaceSelfIntersection);
+    }
+
+    #[test]
+    fn discontinuous_pcurves_are_rejected_without_periodicity() {
+        let outer = square(0.0, 10.0);
+        let face = build_face(outer, None);
+        let mut uv = uv_of(&outer, 0.0);
+        uv[2] = Point2::new(uv[2].x + std::f64::consts::TAU, uv[2].y);
+        // Edge 1 ends at uv[2] while edge 2 starts at uv[2]; shift only edge 2.
+        let mut pcurves = bindings(&face, &face.outer_edges, &uv_of(&outer, 0.0));
+        pcurves[2] = PcurveBinding::new(
+            face.face.id(),
+            face.outer_edges[2].id(),
+            ParameterCurve::line(uv[2], Point2::new(uv[3].x + std::f64::consts::TAU, uv[3].y)),
+        );
+        let checker = ValidityChecker::with_pcurves(&face.topo, &pcurves);
+        let index = checker.pcurve_index();
+        let wires = checker.face_wires(face.face);
+        assert!(checker.face_loops_uv(&index, face.face.id(), &wires).is_none());
+    }
 }

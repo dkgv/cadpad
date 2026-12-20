@@ -18,7 +18,9 @@ use crate::curves::{
     Line,
 };
 use crate::math::{Point3, Vector3};
-use crate::surfaces::{Cone, Cylinder, NurbsSurface, Plane, Sphere, Surface as GeomSurface, Torus};
+use crate::surfaces::{
+    Cone, Cylinder, HelicalSurface, NurbsSurface, Plane, Sphere, Surface as GeomSurface, Torus,
+};
 use crate::topology::{
     Curve as TopoCurve, CurveHandle, Shape, Surface as TopoSurface, SurfaceHandle, Topology,
 };
@@ -32,6 +34,7 @@ pub enum SurfaceGeom {
     Sphere(Sphere),
     Torus(Torus),
     Nurbs(NurbsSurface),
+    Helical(HelicalSurface),
 }
 
 impl SurfaceGeom {
@@ -44,6 +47,7 @@ impl SurfaceGeom {
             Self::Sphere(s) => s.eval(u, v),
             Self::Torus(s) => s.eval(u, v),
             Self::Nurbs(s) => s.eval(u, v),
+            Self::Helical(s) => s.eval(u, v),
         }
     }
 
@@ -56,6 +60,7 @@ impl SurfaceGeom {
             Self::Sphere(s) => s.normal(u, v),
             Self::Torus(s) => s.normal(u, v),
             Self::Nurbs(s) => s.normal(u, v),
+            Self::Helical(s) => s.normal(u, v),
         };
         n.map(|d| d.as_vector())
     }
@@ -69,13 +74,14 @@ impl SurfaceGeom {
             Self::Sphere(s) => s.domain(),
             Self::Torus(s) => s.domain(),
             Self::Nurbs(s) => s.domain(),
+            Self::Helical(s) => s.domain(),
         }
     }
 
     /// `(periodic_u, periodic_v)` for the natural parameterization.
     pub fn periodic(&self) -> (bool, bool) {
         match self {
-            Self::Plane(_) | Self::Nurbs(_) => (false, false),
+            Self::Plane(_) | Self::Nurbs(_) | Self::Helical(_) => (false, false),
             Self::Cylinder(_) | Self::Cone(_) | Self::Sphere(_) => (true, false),
             Self::Torus(_) => (true, true),
         }
@@ -89,7 +95,7 @@ impl SurfaceGeom {
             Self::Cylinder(s) => Some(A::Cylinder(*s)),
             Self::Cone(s) => Some(A::Cone(*s)),
             Self::Sphere(s) => Some(A::Sphere(*s)),
-            Self::Torus(_) | Self::Nurbs(_) => None,
+            Self::Torus(_) | Self::Nurbs(_) | Self::Helical(_) => None,
         }
     }
 
@@ -143,6 +149,7 @@ impl SurfaceGeom {
             Self::Nurbs(s) => {
                 crate::closest::closest_point_on_surface(s, p).map(|c| (c.u, c.v))
             }
+            Self::Helical(s) => s.inverse(p),
         }
     }
 
@@ -156,6 +163,7 @@ impl SurfaceGeom {
             Self::Sphere(_) => "sphere",
             Self::Torus(_) => "torus",
             Self::Nurbs(_) => "bspline",
+            Self::Helical(_) => "helical",
         }
     }
 }
@@ -227,6 +235,7 @@ topo_surface!(Cone, Cone);
 topo_surface!(Sphere, Sphere);
 topo_surface!(Torus, Torus);
 topo_surface!(NurbsSurface, Nurbs);
+topo_surface!(HelicalSurface, Helical);
 
 macro_rules! topo_curve {
     ($ty:ty, $variant:ident) => {
@@ -263,6 +272,7 @@ pub fn surface_handle(geom: SurfaceGeom) -> SurfaceHandle {
         SurfaceGeom::Sphere(s) => Arc::new(s),
         SurfaceGeom::Torus(s) => Arc::new(s),
         SurfaceGeom::Nurbs(s) => Arc::new(s),
+        SurfaceGeom::Helical(s) => Arc::new(s),
     }
 }
 

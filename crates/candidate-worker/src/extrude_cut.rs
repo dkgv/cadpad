@@ -32,7 +32,7 @@ pub fn apply_extrude_cut(
         .feature(feature_id));
     }
 
-    let bounds = existing.bounds();
+    let bounds = std::cell::LazyCell::new(|| existing.bounds());
     let axis_index = axis.index();
     let direction = axis.direction()[axis_index];
     let mut start = at;
@@ -105,6 +105,18 @@ pub fn apply_extrude_cut(
         feature_id,
     );
 
+    // Keep an exact B-rep across successive operations when the kernel can
+    // stitch this cut. Otherwise retain the existing deferred compound cut.
+    if matches!(existing, Shape::Brep(_))
+        && let Ok(result) = crate::brep::brep_boolean(
+            existing,
+            &Shape::Extrude(cut_shape.clone()),
+            cadpad_kernel::boolean::BooleanOp::Cut,
+            feature_id,
+        )
+    {
+        return Ok(result);
+    }
     if !matches!(existing, Shape::Box(_) | Shape::BooleanBox(_)) {
         return Ok(crate::compound::CompoundShape::add_cut(
             existing,

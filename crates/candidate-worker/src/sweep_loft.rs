@@ -1042,6 +1042,30 @@ fn polygon_area(polygon: &[[f64; 2]]) -> f64 {
     area.abs() * 0.5
 }
 
+/// Area centroid of a simple polygon; falls back to the vertex mean when the
+/// polygon has no area.
+fn polygon_centroid(polygon: &[[f64; 2]]) -> [f64; 2] {
+    let mut twice_area = 0.0;
+    let mut cx = 0.0;
+    let mut cy = 0.0;
+    for index in 0..polygon.len() {
+        let a = polygon[index];
+        let b = polygon[(index + 1) % polygon.len()];
+        let cross = a[0] * b[1] - b[0] * a[1];
+        twice_area += cross;
+        cx += (a[0] + b[0]) * cross;
+        cy += (a[1] + b[1]) * cross;
+    }
+    if twice_area.abs() <= 1.0e-15 {
+        let count = polygon.len().max(1) as f64;
+        return [
+            polygon.iter().map(|point| point[0]).sum::<f64>() / count,
+            polygon.iter().map(|point| point[1]).sum::<f64>() / count,
+        ];
+    }
+    [cx / (3.0 * twice_area), cy / (3.0 * twice_area)]
+}
+
 #[derive(Clone, Debug)]
 pub struct HelixFaceMesh {
     pub face_type: u32,
@@ -1152,6 +1176,8 @@ pub struct HelixSweepShape {
     pub y_max: f64,
     pub feature_id: String,
     circle_radius: Option<f64>,
+    polygon: Option<Vec<[f64; 2]>>,
+    polygon_infos: Vec<FaceInfo>,
     lower_span: (f64, f64),
     upper_span: (f64, f64),
     side_area: f64,
@@ -1189,6 +1215,7 @@ impl HelixSweepShape {
             y_min,
             y_max,
             None,
+            None,
             feature_id,
         )
     }
@@ -1218,6 +1245,99 @@ impl HelixSweepShape {
             -profile_radius,
             profile_radius,
             Some(profile_radius),
+            None,
+            feature_id,
+        )
+    }
+
+    /// Construct an untrimmed radial sweep of a convex straight-edged polygon.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_polygon(
+        center: [f64; 3],
+        axis: Axis,
+        radius: f64,
+        lead: f64,
+        height: f64,
+        handed: f64,
+        start_angle: f64,
+        polygon: Vec<[f64; 2]>,
+        feature_id: &str,
+    ) -> Result<Self, WorkerError> {
+        let invalid = |message: String| {
+            WorkerError::invalid_parameter("profile", message).feature(feature_id)
+        };
+        if polygon.len() < 3 || polygon.len() > 256 {
+            return Err(invalid(format!(
+                "Feature `{feature_id}` helix polygon profile needs 3 to 256 vertices"
+            )));
+        }
+        let mut signed_twice_area = 0.0;
+        for index in 0..polygon.len() {
+            let a = polygon[index];
+            let b = polygon[(index + 1) % polygon.len()];
+            if a.iter().chain(b.iter()).any(|value| !value.is_finite()) {
+                return Err(invalid(format!(
+                    "Feature `{feature_id}` helix polygon coordinates must be finite"
+                )));
+            }
+            signed_twice_area += a[0] * b[1] - b[0] * a[1];
+        }
+        if signed_twice_area.abs() <= 1.0e-12 {
+            return Err(invalid(format!(
+                "Feature `{feature_id}` helix sweep profile has no area"
+            )));
+        }
+        // Normalise to counter-clockwise in the (radial, axial) plane so the
+        // side faces, caps and their winding are independent of input order.
+        let mut polygon = polygon;
+        if signed_twice_area < 0.0 {
+            polygon.reverse();
+        }
+        let orientation = 1.0;
+        for index in 0..polygon.len() {
+            let a = polygon[index];
+            let b = polygon[(index + 1) % polygon.len()];
+            let c = polygon[(index + 2) % polygon.len()];
+            let ab = [b[0] - a[0], b[1] - a[1]];
+            let bc = [c[0] - b[0], c[1] - b[1]];
+            if ab[0].hypot(ab[1]) <= 1.0e-9 {
+                return Err(invalid(format!(
+                    "Feature `{feature_id}` helix polygon has a zero-length edge"
+                )));
+            }
+            let turn = ab[0] * bc[1] - ab[1] * bc[0];
+            if turn * orientation < -1.0e-10 {
+                return Err(WorkerError::new(
+                    "UNSUPPORTED_OPERATION",
+                    format!(
+                        "Feature `{feature_id}` helix sweep requires a circular profile or a convex straight-edged polygon without holes by the candidate kernel"
+                    ),
+                )
+                .feature(feature_id));
+            }
+        }
+        let (x_min, x_max) = polygon.iter().fold(
+            (f64::INFINITY, f64::NEG_INFINITY),
+            |(min, max), point| (min.min(point[0]), max.max(point[0])),
+        );
+        let (y_min, y_max) = polygon.iter().fold(
+            (f64::INFINITY, f64::NEG_INFINITY),
+            |(min, max), point| (min.min(point[1]), max.max(point[1])),
+        );
+        Self::construct(
+            center,
+            axis,
+            radius,
+            lead,
+            height,
+            handed,
+            start_angle,
+            x_min,
+            x_max,
+            y_min,
+            y_max,
+            None,
+            Some(polygon),
             feature_id,
         )
     }
@@ -1236,6 +1356,7 @@ impl HelixSweepShape {
         y_min: f64,
         y_max: f64,
         circle_radius: Option<f64>,
+        polygon: Option<Vec<[f64; 2]>>,
         feature_id: &str,
     ) -> Result<Self, WorkerError> {
         let invalid = |param: &str, message: String| {
@@ -1276,7 +1397,7 @@ impl HelixSweepShape {
                 ),
             ));
         }
-        let (lower_span, upper_span) = if circle_radius.is_some() {
+        let (lower_span, upper_span) = if circle_radius.is_some() || polygon.is_some() {
             ((0.0, 0.0), (0.0, 0.0))
         } else {
             if !(y_min < -1.0e-9 && y_max > 1.0e-9) {
@@ -1317,6 +1438,8 @@ impl HelixSweepShape {
             y_max,
             feature_id: feature_id.to_owned(),
             circle_radius,
+            polygon,
+            polygon_infos: Vec::new(),
             lower_span,
             upper_span,
             side_area: 0.0,
@@ -1332,13 +1455,78 @@ impl HelixSweepShape {
         if let Some(profile_radius) = circle_radius {
             shape.lower_area = PI * profile_radius * profile_radius;
             shape.upper_area = PI * profile_radius * profile_radius;
+        } else if let Some(polygon) = &shape.polygon {
+            shape.lower_area = polygon_area(polygon);
+            shape.upper_area = shape.lower_area;
         } else {
             shape.lower_area = shape.cap_area(shape.lower_span.1 - shape.lower_span.0);
             shape.upper_area = shape.cap_area(shape.upper_span.1 - shape.upper_span.0);
         }
         let faces = shape.mesh_faces(crate::DEFAULT_DEFLECTION);
         let mesh = mesh_mass_properties(&faces);
-        shape.side_area = mesh_face_area(&faces[0]);
+        shape.side_area = faces[..faces.len().saturating_sub(2)]
+            .iter()
+            .map(mesh_face_area)
+            .sum();
+        if let Some(polygon) = shape.polygon.clone() {
+            let edge_count = polygon.len();
+            let cap_perimeter: f64 = (0..edge_count)
+                .map(|index| {
+                    let a = polygon[index];
+                    let b = polygon[(index + 1) % edge_count];
+                    (b[0] - a[0]).hypot(b[1] - a[1])
+                })
+                .sum();
+            let helix_length = |x: f64| -> f64 {
+                shape.height * (1.0 + (TAU * (shape.radius + x) / shape.lead).powi(2)).sqrt()
+            };
+            let mut infos = Vec::with_capacity(faces.len());
+            for (index, face) in faces.iter().enumerate() {
+                if index < edge_count {
+                    let a = polygon[index];
+                    let b = polygon[(index + 1) % edge_count];
+                    let edge_length = (b[0] - a[0]).hypot(b[1] - a[1]);
+                    let helices = helix_length(a[0]) + helix_length(b[0]);
+                    let sum = face
+                        .vertices
+                        .iter()
+                        .fold([0.0; 3], |acc, point| add(acc, *point));
+                    let center = if face.vertices.is_empty() {
+                        shape.center
+                    } else {
+                        scale(sum, 1.0 / face.vertices.len() as f64)
+                    };
+                    infos.push(FaceInfo {
+                        surface_type: "TORUS",
+                        type_code: SURFACE_TORUS,
+                        area: mesh_face_area(face),
+                        perimeter: helices + 2.0 * edge_length,
+                        curved_perimeter: helices,
+                        center,
+                        normal: None,
+                        radius: None,
+                        bottom_radius: None,
+                        top_radius: None,
+                    });
+                } else {
+                    let upper = index == edge_count + 1;
+                    let (center, normal) = shape.polygon_cap_geometry(&polygon, upper);
+                    infos.push(FaceInfo {
+                        surface_type: "PLANE",
+                        type_code: SURFACE_PLANE,
+                        area: shape.lower_area,
+                        perimeter: cap_perimeter,
+                        curved_perimeter: 0.0,
+                        center,
+                        normal: Some(normal),
+                        radius: None,
+                        bottom_radius: None,
+                        top_radius: None,
+                    });
+                }
+            }
+            shape.polygon_infos = infos;
+        }
         shape.mass = MassProperties {
             volume: shape.exact_volume(),
             area: shape.side_area + shape.lower_area + shape.upper_area,
@@ -1346,6 +1534,12 @@ impl HelixSweepShape {
             inertia: mesh.inertia,
         };
         Ok(shape)
+    }
+
+    /// Counter-clockwise polygon profile (radial x, axial y) when the sweep was
+    /// built from one.
+    pub fn polygon_profile(&self) -> Option<&[[f64; 2]]> {
+        self.polygon.as_deref()
     }
 
     fn angle_at(&self, t: f64) -> f64 {
@@ -1388,6 +1582,21 @@ impl HelixSweepShape {
                 * profile_radius
                 * profile_radius;
         }
+        if let Some(polygon) = &self.polygon {
+            let mut twice_area = 0.0;
+            let mut six_moment_x = 0.0;
+            for index in 0..polygon.len() {
+                let a = polygon[index];
+                let b = polygon[(index + 1) % polygon.len()];
+                let cross = a[0] * b[1] - b[0] * a[1];
+                twice_area += cross;
+                six_moment_x += cross * (a[0] + b[0]);
+            }
+            // ∫ x dA = Σ cross(a,b) (a.x+b.x) / 6. The signed
+            // orientation cancels when the Jacobian's absolute value is taken.
+            let radial_integral = self.radius * twice_area / 2.0 + six_moment_x / 6.0;
+            return ((TAU / self.lead) * self.height * radial_integral).abs();
+        }
         let area = polygon_area(&self.q_polygon());
         let width = self.x_max - self.x_min;
         let radial_integral =
@@ -1416,6 +1625,99 @@ impl HelixSweepShape {
         (center, scale(tangent, sign))
     }
 
+    /// Centre and outward normal of a polygon cap. The cap lies in the
+    /// radial/axial plane at the helix angle, so its normal is the helix
+    /// tangent, pointing against the sweep at the start and along it at the end.
+    fn polygon_cap_geometry(&self, polygon: &[[f64; 2]], upper: bool) -> ([f64; 3], [f64; 3]) {
+        let t = if upper { self.height } else { 0.0 };
+        let [cx, cy] = polygon_centroid(polygon);
+        let center = self.point(t, cx, cy);
+        let (sin, cos) = self.angle_at(t).sin_cos();
+        let tangent = add(scale(self.u, -sin), scale(self.v, cos));
+        let sign = if upper { self.handed } else { -self.handed };
+        (center, scale(tangent, sign))
+    }
+
+    fn polygon_cap_points(&self, polygon: &[[f64; 2]], upper: bool) -> Vec<[f64; 3]> {
+        let t = if upper { self.height } else { 0.0 };
+        polygon
+            .iter()
+            .map(|point| self.point(t, point[0], point[1]))
+            .collect()
+    }
+
+    fn mesh_faces_polygon(&self, polygon: &[[f64; 2]], deflection: f64) -> Vec<HelixFaceMesh> {
+        let outer_radius = self.radius + self.x_max;
+        let per_turn = crate::mesh::circle_segments(outer_radius, deflection).max(1);
+        let total_angle = TAU * self.height / self.lead;
+        let slice_count = ((total_angle / (TAU / per_turn as f64)).ceil() as usize)
+            .max(1)
+            .min(4096);
+        let count = polygon.len();
+        // Triangles are authored for a left-handed helix and flipped for a
+        // right-handed one so sides and caps share one outward winding.
+        let flip = self.handed > 0.0;
+        let oriented = |triangle: [u32; 3]| -> [u32; 3] {
+            if flip {
+                [triangle[0], triangle[2], triangle[1]]
+            } else {
+                triangle
+            }
+        };
+        let mut faces = Vec::with_capacity(count + 2);
+        for edge in 0..count {
+            let start = polygon[edge];
+            let end = polygon[(edge + 1) % count];
+            let mut vertices = Vec::with_capacity((slice_count + 1) * 2);
+            for slice in 0..=slice_count {
+                let t = self.height * slice as f64 / slice_count as f64;
+                vertices.push(self.point(t, start[0], start[1]));
+                vertices.push(self.point(t, end[0], end[1]));
+            }
+            let mut triangles = Vec::with_capacity(slice_count * 2);
+            for slice in 0..slice_count {
+                let a = (slice * 2) as u32;
+                let b = a + 1;
+                let d = a + 2;
+                let c = a + 3;
+                triangles.push(oriented([a, b, d]));
+                triangles.push(oriented([b, c, d]));
+            }
+            faces.push(HelixFaceMesh {
+                face_type: SURFACE_TORUS,
+                vertices,
+                normals: Vec::new(),
+                triangles,
+            });
+        }
+        let [cx, cy] = polygon_centroid(polygon);
+        for upper in [false, true] {
+            let t = if upper { self.height } else { 0.0 };
+            let mut vertices = Vec::with_capacity(count + 1);
+            vertices.push(self.point(t, cx, cy));
+            vertices.extend(self.polygon_cap_points(polygon, upper));
+            let triangles = (0..count)
+                .map(|index| {
+                    let next = (index + 1) % count;
+                    let (first, second) = ((index + 1) as u32, (next + 1) as u32);
+                    // Counter-clockwise fan for the start cap, reversed for the end cap.
+                    oriented(if upper {
+                        [0, first, second]
+                    } else {
+                        [0, second, first]
+                    })
+                })
+                .collect();
+            faces.push(HelixFaceMesh {
+                face_type: SURFACE_PLANE,
+                vertices,
+                normals: Vec::new(),
+                triangles,
+            });
+        }
+        faces
+    }
+
     fn cap_geometry(&self, upper: bool) -> (f64, f64, f64, [f64; 3]) {
         let (span, z) = if upper {
             (self.upper_span, self.height)
@@ -1440,9 +1742,10 @@ impl HelixSweepShape {
     }
 
     pub fn mesh_faces(&self, deflection: f64) -> Vec<HelixFaceMesh> {
-        let faces = match self.circle_radius {
-            Some(profile_radius) => self.mesh_faces_circle(profile_radius, deflection),
-            None => self.mesh_faces_rectangle(deflection),
+        let faces = match (self.circle_radius, &self.polygon) {
+            (Some(profile_radius), _) => self.mesh_faces_circle(profile_radius, deflection),
+            (None, Some(polygon)) => self.mesh_faces_polygon(polygon, deflection),
+            (None, None) => self.mesh_faces_rectangle(deflection),
         };
         finalize_helix_faces(faces)
     }
@@ -1664,6 +1967,24 @@ impl HelixSweepShape {
             }
             return best;
         }
+        if let Some(polygon) = &self.polygon {
+            // The cross-section at each t is the convex polygon mapped
+            // affinely, so the support point is always one of its vertices.
+            let mut best = self.point(0.0, polygon[0][0], polygon[0][1]);
+            let mut best_value = f64::NEG_INFINITY;
+            for index in 0..=SAMPLES {
+                let t = self.height * index as f64 / SAMPLES as f64;
+                for vertex in polygon {
+                    let point = self.point(t, vertex[0], vertex[1]);
+                    let value = dot(direction, point);
+                    if value > best_value {
+                        best_value = value;
+                        best = point;
+                    }
+                }
+            }
+            return best;
+        }
         let mut best = self.point(0.0, self.x_min, 0.0);
         let mut best_value = f64::NEG_INFINITY;
         for index in 0..=SAMPLES {
@@ -1729,6 +2050,19 @@ impl HelixSweepShape {
                 "start_angle": self.start_angle,
                 "profile": {"kind": "circle", "radius": profile_radius},
             })
+        } else if let Some(polygon) = &self.polygon {
+            json!({
+                "kind": "helix_sweep",
+                "center": self.center,
+                "axis": self.normal,
+                "u": self.u,
+                "radius": self.radius,
+                "lead": self.lead,
+                "height": self.height,
+                "handedness": self.handed,
+                "start_angle": self.start_angle,
+                "profile": {"kind": "polygon", "points": polygon},
+            })
         } else {
             json!({
                 "kind": "helix_sweep",
@@ -1747,7 +2081,10 @@ impl HelixSweepShape {
     }
 
     pub fn face_count(&self) -> usize {
-        3
+        match &self.polygon {
+            Some(polygon) => polygon.len() + 2,
+            None => 3,
+        }
     }
 
     pub fn edge_count(&self) -> usize {
@@ -1759,6 +2096,9 @@ impl HelixSweepShape {
     }
 
     pub fn face_info(&self, index: usize) -> FaceInfo {
+        if self.polygon.is_some() {
+            return self.polygon_infos[index.min(self.polygon_infos.len() - 1)].clone();
+        }
         match index {
             0 => FaceInfo {
                 surface_type: "TORUS",
@@ -1850,6 +2190,28 @@ impl HelixSweepShape {
     }
 
     pub fn face_rotated_bounds(&self, index: usize, rotation: Mat3) -> Bounds {
+        if let Some(polygon) = &self.polygon {
+            let edges = polygon.len();
+            if index >= edges {
+                return Bounds::from_points(
+                    self.polygon_cap_points(polygon, index > edges)
+                        .into_iter()
+                        .map(|point| rotation.mul_vec(point)),
+                );
+            }
+            // Side face: bound the swept edge by sampling its two end curves.
+            let a = polygon[index];
+            let b = polygon[(index + 1) % edges];
+            let total_angle = TAU * self.height / self.lead;
+            let samples = ((total_angle / (TAU / 64.0)).ceil() as usize).clamp(1, 4096);
+            let mut points = Vec::with_capacity((samples + 1) * 2);
+            for step in 0..=samples {
+                let t = self.height * step as f64 / samples as f64;
+                points.push(rotation.mul_vec(self.point(t, a[0], a[1])));
+                points.push(rotation.mul_vec(self.point(t, b[0], b[1])));
+            }
+            return Bounds::from_points(points.into_iter());
+        }
         if index == 0 {
             return self.rotated_bounds(rotation);
         }
@@ -1874,6 +2236,21 @@ impl HelixSweepShape {
     }
 
     pub fn feature_roles(&self) -> Vec<(String, usize)> {
+        if let Some(polygon) = &self.polygon {
+            let edges = polygon.len();
+            let mut roles = Vec::with_capacity(edges + 2);
+            for index in 0..edges {
+                let name = if index == 0 {
+                    format!("{}/side", self.feature_id)
+                } else {
+                    format!("{}/side_{}", self.feature_id, index)
+                };
+                roles.push((name, index));
+            }
+            roles.push((format!("{}/start", self.feature_id), edges));
+            roles.push((format!("{}/end", self.feature_id), edges + 1));
+            return roles;
+        }
         vec![
             (format!("{}/side", self.feature_id), 0),
             (format!("{}/start", self.feature_id), 1),

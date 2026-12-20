@@ -33,6 +33,10 @@ opt-level = 3
 [profile.dev.package.cadpad-core]
 opt-level = 1
 
+# Interactive model builds spend most of their time in geometry calculations.
+[profile.dev.package.cadpad-kernel]
+opt-level = 2
+
 # Mesh queries (placements, requirement checks) run millions of point
 # projections in parry3d; unoptimized, its vector math is 10-50x slower and
 # a placement search takes minutes. Dependencies build once, so this costs
@@ -48,3 +52,7 @@ opt-level = 3
 
 [profile.dev.package.simba]
 opt-level = 3
+
+# Native feature evaluation and mesh publication run in the interactive worker.
+[profile.dev.package.cadpad-candidate-worker]
+opt-level = 2

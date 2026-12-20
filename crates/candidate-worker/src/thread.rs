@@ -24,7 +24,9 @@ const MAX_Z_INTERVALS: usize = 144;
 /// One helical groove in cylinder-local coordinates. `center` is the helix
 /// start point on the cylinder axis, `path_radius` the helix radius, and the
 /// profile is an axis-aligned rectangle `[x_min, x_max]` radial relative to the
-/// path and `[y_min, y_max]` axial relative to the helix parameter.
+/// path and `[y_min, y_max]` axial relative to the helix parameter. When
+/// `profile` is set it is the exact convex cross-section (radial x, axial y)
+/// and `x_min..x_max`, `y_min..y_max` are its bounding box.
 #[derive(Clone, Debug)]
 pub struct HelixGroove {
     pub feature_id: String,
@@ -40,6 +42,7 @@ pub struct HelixGroove {
     pub y_min: f64,
     pub y_max: f64,
     pub outer: bool,
+    pub profile: Option<Vec<[f64; 2]>>,
 }
 
 #[derive(Clone, Debug)]
@@ -129,6 +132,95 @@ fn polygon_area(polygon: &[[f64; 2]]) -> f64 {
         area += a[0] * b[1] - b[0] * a[1];
     }
     area.abs() * 0.5
+}
+
+/// Counter-clockwise copy of a polygon.
+fn polygon_ccw(polygon: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    let mut twice_area = 0.0;
+    for index in 0..polygon.len() {
+        let a = polygon[index];
+        let b = polygon[(index + 1) % polygon.len()];
+        twice_area += a[0] * b[1] - b[0] * a[1];
+    }
+    let mut copy = polygon.to_vec();
+    if twice_area < 0.0 {
+        copy.reverse();
+    }
+    copy
+}
+
+/// Raw moments `(A, ∫x, ∫y, ∫xy)` of a counter-clockwise polygon.
+fn polygon_moments(polygon: &[[f64; 2]]) -> (f64, f64, f64, f64) {
+    let (mut area, mut mx, mut my, mut mxy) = (0.0, 0.0, 0.0, 0.0);
+    for index in 0..polygon.len() {
+        let a = polygon[index];
+        let b = polygon[(index + 1) % polygon.len()];
+        let cross = a[0] * b[1] - b[0] * a[1];
+        area += cross / 2.0;
+        mx += cross * (a[0] + b[0]) / 6.0;
+        my += cross * (a[1] + b[1]) / 6.0;
+        mxy += cross * (a[0] * b[1] + 2.0 * a[0] * a[1] + 2.0 * b[0] * b[1] + b[0] * a[1])
+            / 24.0;
+    }
+    (area, mx, my, mxy)
+}
+
+/// Radial extent `(min x, max x)` of a convex polygon along the horizontal
+/// line at axial coordinate `y`, or `None` if the line misses it.
+fn polygon_x_range(polygon: &[[f64; 2]], y: f64) -> Option<(f64, f64)> {
+    let mut range: Option<(f64, f64)> = None;
+    let mut include = |x: f64| {
+        range = Some(match range {
+            Some((lo, hi)) => (lo.min(x), hi.max(x)),
+            None => (x, x),
+        });
+    };
+    for index in 0..polygon.len() {
+        let a = polygon[index];
+        let b = polygon[(index + 1) % polygon.len()];
+        if (a[1] - y) * (b[1] - y) > 0.0 {
+            continue;
+        }
+        if (b[1] - a[1]).abs() <= 1.0e-15 {
+            include(a[0]);
+            include(b[0]);
+        } else {
+            let fraction = (y - a[1]) / (b[1] - a[1]);
+            include(a[0] + fraction * (b[0] - a[0]));
+        }
+    }
+    range
+}
+
+/// Region of a convex counter-clockwise polygon bounded on the inside by the
+/// vertical line `x = floor` and on the outside by its outer (max x) boundary.
+fn polygon_under_outer_envelope(polygon: &[[f64; 2]], floor: f64) -> Vec<[f64; 2]> {
+    let count = polygon.len();
+    let mut bottom = 0usize;
+    let mut top = 0usize;
+    for index in 1..count {
+        let point = polygon[index];
+        let (low, high) = (polygon[bottom], polygon[top]);
+        if point[1] < low[1] - 1.0e-12 || ((point[1] - low[1]).abs() <= 1.0e-12 && point[0] > low[0]) {
+            bottom = index;
+        }
+        if point[1] > high[1] + 1.0e-12 || ((point[1] - high[1]).abs() <= 1.0e-12 && point[0] > high[0]) {
+            top = index;
+        }
+    }
+    let mut chain = Vec::with_capacity(count + 2);
+    let mut index = bottom;
+    loop {
+        chain.push(polygon[index]);
+        if index == top {
+            break;
+        }
+        index = (index + 1) % count;
+    }
+    let far = floor - 1.0;
+    chain.push([far, polygon[top][1]]);
+    chain.push([far, polygon[bottom][1]]);
+    clip_half_plane(&chain, 1.0, 0.0, -floor)
 }
 
 fn face_area_and_center(face: &ThreadMeshFace) -> (f64, [f64; 3]) {
@@ -319,6 +411,19 @@ impl ThreadedCylinderShape {
                     "Thread groove profile is degenerate".to_owned(),
                 ));
             }
+            if let Some(profile) = &groove.profile
+                && (profile.len() < 3
+                    || profile
+                        .iter()
+                        .any(|point| !point[0].is_finite() || !point[1].is_finite())
+                    || polygon_area(profile) <= 1.0e-12)
+            {
+                return Err(invalid(
+                    "profile",
+                    "Thread groove polygon profile needs three or more finite vertices with area"
+                        .to_owned(),
+                ));
+            }
             let delta = sub(groove.center, cylinder.base);
             let axial = dot(delta, axis_dir);
             let lateral = sub(delta, scale(axis_dir, axial));
@@ -454,7 +559,94 @@ impl ThreadedCylinderShape {
         polygon_area(&polygon)
     }
 
+    /// Exact volume swept by a polygon groove profile restricted to the radial
+    /// window `x_lo <= x <= x_hi` (relative to the path radius) and to the
+    /// cylinder's axial extent. The sweep volume is
+    /// `2π/lead · ∫ (R + x) · L(y) dA` where `L(y)` is the length of the helix
+    /// parameter interval that keeps the slice inside the cylinder; `L` is
+    /// piecewise linear in `y`, so each strip integrates exactly from polygon
+    /// moments.
+    fn polygon_groove_volume(
+        &self,
+        groove: &HelixGroove,
+        polygon: &[[f64; 2]],
+        x_lo: f64,
+        x_hi: f64,
+    ) -> f64 {
+        // A polygon sweep is untrimmed: only the cylinder limits its axial
+        // reach, while the helix parameter runs over `[0, height]`.
+        let d = self.cylinder.axis.direction();
+        let c_ax = dot(sub(groove.center, self.cylinder.base), d);
+        let low = -c_ax;
+        let high = self.cylinder.height - c_ax;
+        if high <= low + 1.0e-12 {
+            return 0.0;
+        }
+        let mut region = polygon.to_vec();
+        if x_lo.is_finite() {
+            region = clip_half_plane(&region, 1.0, 0.0, -x_lo);
+        }
+        if x_hi.is_finite() {
+            region = clip_half_plane(&region, -1.0, 0.0, x_hi);
+        }
+        if region.len() < 3 {
+            return 0.0;
+        }
+        let (y_lo, y_hi) = region.iter().fold(
+            (f64::INFINITY, f64::NEG_INFINITY),
+            |(lo, hi), point| (lo.min(point[1]), hi.max(point[1])),
+        );
+        let length = |y: f64| -> f64 {
+            ((groove.height).min(high - y) - 0.0_f64.max(low - y)).max(0.0)
+        };
+        let mut breaks = vec![y_lo, y_hi];
+        for value in [
+            low - groove.height,
+            low,
+            high - groove.height,
+            high,
+        ] {
+            if value > y_lo && value < y_hi {
+                breaks.push(value);
+            }
+        }
+        breaks.sort_by(|a, b| a.total_cmp(b));
+        let mut total = 0.0;
+        for pair in breaks.windows(2) {
+            let (y0, y1) = (pair[0], pair[1]);
+            if y1 - y0 <= 1.0e-12 {
+                continue;
+            }
+            let strip = clip_half_plane(&region, 0.0, 1.0, -y0);
+            let strip = clip_half_plane(&strip, 0.0, -1.0, y1);
+            if strip.len() < 3 {
+                continue;
+            }
+            let (l0, l1) = (length(y0), length(y1));
+            let slope = (l1 - l0) / (y1 - y0);
+            let offset = l0 - slope * y0;
+            let (area, mx, my, mxy) = polygon_moments(&strip);
+            total += groove.path_radius * offset * area
+                + offset * mx
+                + groove.path_radius * slope * my
+                + slope * mxy;
+        }
+        (TAU / groove.lead) * total
+    }
+
     fn groove_removed_volume(&self, groove: &HelixGroove) -> f64 {
+        if let Some(profile) = &groove.profile {
+            let (solid_lo, solid_hi) = match self.bore {
+                Some(bore) => (bore, self.cylinder.radius),
+                None => (0.0, self.cylinder.radius),
+            };
+            return self.polygon_groove_volume(
+                groove,
+                &polygon_ccw(profile),
+                solid_lo - groove.path_radius,
+                solid_hi - groove.path_radius,
+            );
+        }
         let area = self.groove_axial_area(groove);
         if area <= 1.0e-15 {
             return 0.0;
@@ -473,6 +665,19 @@ impl ThreadedCylinderShape {
     }
 
     fn groove_added_volume(&self, groove: &HelixGroove) -> f64 {
+        if let Some(profile) = &groove.profile {
+            // Material added outside the core cylinder: the region between the
+            // core surface and the profile's outer boundary, matching the
+            // height-field mesh.
+            let floor = self.cylinder.radius - groove.path_radius;
+            let region = polygon_under_outer_envelope(&polygon_ccw(profile), floor);
+            return self.polygon_groove_volume(
+                groove,
+                &region,
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+            );
+        }
         let area = self.groove_axial_area(groove);
         if area <= 1.0e-15 {
             return 0.0;
@@ -530,24 +735,73 @@ impl ThreadedCylinderShape {
         n_lo <= n_hi
     }
 
+    /// Radial extent `(x_lo, x_hi)` of the groove at this angle and axial
+    /// position, relative to the path radius, or `None` when it does not reach
+    /// here. Rectangular grooves have a constant extent; polygon grooves vary
+    /// with the axial offset `y = z - t` along the profile.
+    fn groove_extent(&self, groove: &HelixGroove, theta: f64, axial_z: f64) -> Option<(f64, f64)> {
+        let Some(profile) = &groove.profile else {
+            return self
+                .groove_covers(groove, theta, axial_z)
+                .then_some((groove.x_min, groove.x_max));
+        };
+        let d = self.cylinder.axis.direction();
+        let c_ax = dot(sub(groove.center, self.cylinder.base), d);
+        let z_local = axial_z - c_ax;
+        // Untrimmed polygon sweep: the profile reaches `y_min..y_max` beyond the
+        // helix span, limited only by the cylinder.
+        let low = -c_ax;
+        let high = self.cylinder.height - c_ax;
+        if high <= low + 1.0e-12 || z_local < low - 1.0e-9 || z_local > high + 1.0e-9 {
+            return None;
+        }
+        let raw = groove.handedness * groove.lead * (theta - groove.start_angle) / TAU;
+        let t_lo = 0.0_f64.max(z_local - groove.y_max);
+        let t_hi = groove.height.min(z_local - groove.y_min);
+        if t_hi < t_lo - 1.0e-9 {
+            return None;
+        }
+        let eps = 1.0e-9;
+        let n_lo = ((t_lo - raw - eps) / groove.lead).ceil();
+        let n_hi = ((t_hi - raw + eps) / groove.lead).floor();
+        let mut extent: Option<(f64, f64)> = None;
+        let mut n = n_lo;
+        let mut visited = 0;
+        while n <= n_hi && visited < 8 {
+            let t = raw + n * groove.lead;
+            if let Some((lo, hi)) = polygon_x_range(profile, z_local - t) {
+                extent = Some(match extent {
+                    Some((current_lo, current_hi)) => (current_lo.min(lo), current_hi.max(hi)),
+                    None => (lo, hi),
+                });
+            }
+            n += 1.0;
+            visited += 1;
+        }
+        extent
+    }
+
     fn outer_radius_at(&self, theta: f64, z: f64) -> f64 {
         let mut radius = self.cylinder.radius;
         for groove in &self.grooves {
-            if !groove.outer || !self.groove_covers(groove, theta, z) {
+            if !groove.outer {
                 continue;
             }
+            let Some((x_lo, x_hi)) = self.groove_extent(groove, theta, z) else {
+                continue;
+            };
             if self.additive {
-                let crest = groove.path_radius + groove.x_max;
+                let crest = groove.path_radius + x_hi;
                 if crest > radius {
                     radius = crest;
                 }
                 continue;
             }
-            if groove.path_radius + groove.x_max < self.cylinder.radius - 1.0e-9 {
+            if groove.path_radius + x_hi < self.cylinder.radius - 1.0e-9 {
                 continue;
             }
-            if groove.path_radius + groove.x_min < groove.path_radius + groove.x_max {
-                let floor = (groove.path_radius + groove.x_min).clamp(0.0, self.cylinder.radius);
+            if groove.path_radius + x_lo < groove.path_radius + x_hi {
+                let floor = (groove.path_radius + x_lo).clamp(0.0, self.cylinder.radius);
                 if floor < radius {
                     radius = floor;
                 }
@@ -574,11 +828,14 @@ impl ThreadedCylinderShape {
     fn inner_radius_at(&self, theta: f64, z: f64, bore: f64) -> f64 {
         let mut radius = bore;
         for groove in &self.grooves {
-            if groove.outer || !self.groove_covers(groove, theta, z) {
+            if groove.outer {
                 continue;
             }
-            let floor = groove.path_radius + groove.x_min;
-            let ceil = groove.path_radius + groove.x_max;
+            let Some((x_lo, x_hi)) = self.groove_extent(groove, theta, z) else {
+                continue;
+            };
+            let floor = groove.path_radius + x_lo;
+            let ceil = groove.path_radius + x_hi;
             if floor <= radius + 1.0e-9 && ceil > radius {
                 radius = radius.max(ceil.min(self.cylinder.radius));
             }
@@ -823,7 +1080,7 @@ impl ThreadedCylinderShape {
             .grooves
             .iter()
             .map(|groove| {
-                json!({
+                let mut value = json!({
                     "center": groove.center,
                     "axis": groove.axis.as_str(),
                     "path_radius": groove.path_radius,
@@ -836,7 +1093,11 @@ impl ThreadedCylinderShape {
                     "y_min": groove.y_min,
                     "y_max": groove.y_max,
                     "outer": groove.outer,
-                })
+                });
+                if let Some(profile) = &groove.profile {
+                    value["profile"] = json!(profile);
+                }
+                value
             })
             .collect();
         let canonical = json!({
@@ -1014,8 +1275,15 @@ fn build_z_levels(cylinder: &CylinderShape, grooves: &[HelixGroove]) -> Vec<f64>
     let mut levels = vec![0.0, height];
     for groove in grooves {
         let c_ax = dot(sub(groove.center, cylinder.base), d);
-        let start = c_ax.max(0.0);
-        let end = (c_ax + groove.height).min(height);
+        // Polygon sweeps are untrimmed and reach past the helix span by the
+        // profile's axial extent.
+        let (reach_low, reach_high) = if groove.profile.is_some() {
+            (groove.y_min.min(0.0), groove.height + groove.y_max.max(0.0))
+        } else {
+            (0.0, groove.height)
+        };
+        let start = (c_ax + reach_low).max(0.0);
+        let end = (c_ax + reach_high).min(height);
         if end <= start + 1.0e-9 {
             continue;
         }

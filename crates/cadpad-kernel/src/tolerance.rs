@@ -127,3 +127,13 @@ pub(crate) const ORIENT3D_FILTER_FACTOR: f64 =
 /// Static filter factor for `incircle`: `(10 + 96*eps) * eps`.
 pub(crate) const INCIRCLE_FILTER_FACTOR: f64 =
     (10.0 + 96.0 * f64::EPSILON) * f64::EPSILON;
+
+/// Minimum resolvable length for constructing a helical ruling and inverting it.
+pub(crate) const HELIX_RESOLUTION_MM: f64 = 1e-12;
+/// Minimum radial clearance of a helical profile from its axis.
+pub(crate) const HELIX_AXIS_CLEARANCE_MM: f64 = 1e-9;
+/// Relative tolerance for recognizing straight sides of a sampled UV strip.
+pub(crate) const STRIP_RELATIVE_TOLERANCE: f64 = 1e-9;
+/// Absolute and span-relative limits when joining sampled parameter curves.
+pub(crate) const PCURVE_JOIN_ABSOLUTE: f64 = 1e-9;
+pub(crate) const PCURVE_JOIN_RELATIVE: f64 = 1e-7;

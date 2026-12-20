@@ -110,12 +110,13 @@ pub fn validate_exact(model: &Value) -> Result<()> {
             }
         }
         if part["shape_kind"] == "Solid"
-            && part["topology"]["loose_edges"]
+            && (part["topology"]["loose_edges"]
                 .as_u64()
                 .is_some_and(|loose| loose > 0)
+                || part["topology"]["closed"].as_bool() == Some(false))
         {
             return Err(invalid(format!(
-                "Native part `{name}` solid has loose boundary edges"
+                "Native part `{name}` solid is not a closed manifold"
             )));
         }
         if let Some(dimensions) = part["dimensions"].as_array() {
@@ -701,7 +702,7 @@ mod tests {
                 "face_perimeters": [perimeter],
                 "face_curved_perimeters": [curved_perimeter],
                 "shape_kind": "Solid",
-                "topology": { "faces": 1, "edges": 4, "loose_edges": 0 },
+                "topology": { "faces": 1, "edges": 4, "loose_edges": 0, "closed": true },
                 "features": { "extrude": ["face:0"] },
                 "mesh": {
                     "format": artifacts::MESH_FORMAT,

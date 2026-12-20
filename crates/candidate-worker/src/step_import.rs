@@ -377,21 +377,27 @@ pub(crate) fn shape_descriptor(shape: &Shape) -> Value {
             "grooves": shape
                 .grooves
                 .iter()
-                .map(|groove| json!({
-                    "feature_id": groove.feature_id,
-                    "center": groove.center,
-                    "axis": groove.axis.as_str(),
-                    "path_radius": groove.path_radius,
-                    "lead": groove.lead,
-                    "height": groove.height,
-                    "handedness": groove.handedness,
-                    "start_angle": groove.start_angle,
-                    "x_min": groove.x_min,
-                    "x_max": groove.x_max,
-                    "y_min": groove.y_min,
-                    "y_max": groove.y_max,
-                    "outer": groove.outer,
-                }))
+                .map(|groove| {
+                    let mut value = json!({
+                        "feature_id": groove.feature_id,
+                        "center": groove.center,
+                        "axis": groove.axis.as_str(),
+                        "path_radius": groove.path_radius,
+                        "lead": groove.lead,
+                        "height": groove.height,
+                        "handedness": groove.handedness,
+                        "start_angle": groove.start_angle,
+                        "x_min": groove.x_min,
+                        "x_max": groove.x_max,
+                        "y_min": groove.y_min,
+                        "y_max": groove.y_max,
+                        "outer": groove.outer,
+                    });
+                    if let Some(profile) = &groove.profile {
+                        value["profile"] = json!(profile);
+                    }
+                    value
+                })
                 .collect::<Vec<_>>(),
         }),
         Shape::Loft(shape) => json!({
@@ -1200,6 +1206,26 @@ fn shape_from_json(value: &Value) -> Result<Shape, String> {
                         .get("outer")
                         .and_then(Value::as_bool)
                         .ok_or_else(|| invalid_metadata("groove missing outer"))?,
+                    profile: match groove.get("profile") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::Array(points)) => {
+                            let mut polygon = Vec::with_capacity(points.len());
+                            for point in points {
+                                let pair = point
+                                    .as_array()
+                                    .filter(|pair| pair.len() == 2)
+                                    .and_then(|pair| Some([pair[0].as_f64()?, pair[1].as_f64()?]))
+                                    .ok_or_else(|| {
+                                        invalid_metadata("groove profile point is not [x, y]")
+                                    })?;
+                                polygon.push(pair);
+                            }
+                            Some(polygon)
+                        }
+                        Some(_) => {
+                            return Err(invalid_metadata("groove profile must be an array"));
+                        }
+                    },
                 });
             }
             let primary_feature_id = str_field(value, "primary_feature_id")?;

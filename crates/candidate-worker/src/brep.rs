@@ -18,7 +18,9 @@ use crate::primitives::{
 use crate::profile::EdgeGeometry3D;
 use cadpad_kernel::boolean::{BooleanOperand, BooleanResult};
 use cadpad_kernel::brep_mesh::{mesh_topology, sample_edge};
-use cadpad_kernel::brep_props::{edge_length, face_properties, topology_mass_properties};
+use cadpad_kernel::brep_props::{
+    edge_length, topology_mass_and_face_properties, topology_mass_properties,
+};
 use cadpad_kernel::curves::Curve as GeomCurve;
 use cadpad_kernel::geom::{CurveGeom, SurfaceGeom, edge_curve_geom, face_surface_geom};
 use cadpad_kernel::math::{Direction3, Point3, Transform3, Vector3};
@@ -29,6 +31,144 @@ use cadpad_kernel::topology::{
 };
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+static BOOLEAN_TOTAL_NANOS: AtomicU64 = AtomicU64::new(0);
+static BOOLEAN_STITCH_NANOS: AtomicU64 = AtomicU64::new(0);
+static BOOLEAN_VALIDATION_NANOS: AtomicU64 = AtomicU64::new(0);
+static CACHE_MASS_NANOS: AtomicU64 = AtomicU64::new(0);
+static CACHE_MESH_NANOS: AtomicU64 = AtomicU64::new(0);
+static CACHE_FACES_NANOS: AtomicU64 = AtomicU64::new(0);
+static CACHE_OTHER_NANOS: AtomicU64 = AtomicU64::new(0);
+static BOOLEAN_EXTRACT_NANOS: AtomicU64 = AtomicU64::new(0);
+static BOOLEAN_EXTRACT_FIT_NANOS: AtomicU64 = AtomicU64::new(0);
+static BOOLEAN_EXTRACT_AABB_NANOS: AtomicU64 = AtomicU64::new(0);
+static BOOLEAN_EXTRACT_BOUNDS_NANOS: AtomicU64 = AtomicU64::new(0);
+static BOOLEAN_EXTRACT_FIT_COUNT: AtomicU64 = AtomicU64::new(0);
+static BOOLEAN_INTERSECTION_STAGE_NANOS: AtomicU64 = AtomicU64::new(0);
+static BOOLEAN_ROOTS_NANOS: AtomicU64 = AtomicU64::new(0);
+static BOOLEAN_PAIRS_NANOS: AtomicU64 = AtomicU64::new(0);
+static BOOLEAN_CANON_NANOS: AtomicU64 = AtomicU64::new(0);
+static BOOLEAN_SPLIT_NANOS: AtomicU64 = AtomicU64::new(0);
+static BOOLEAN_CLASSIFY_NANOS: AtomicU64 = AtomicU64::new(0);
+static STITCH_ASSEMBLY_NANOS: AtomicU64 = AtomicU64::new(0);
+static STITCH_ORIENT_NANOS: AtomicU64 = AtomicU64::new(0);
+static STITCH_PLAN_NANOS: AtomicU64 = AtomicU64::new(0);
+static STITCH_COMMIT_NANOS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BooleanProfile {
+    pub total_ns: u128,
+    pub extract_ns: u128,
+    pub extract_fit_ns: u128,
+    pub extract_aabb_ns: u128,
+    pub extract_bounds_ns: u128,
+    pub extract_fit_count: u64,
+    pub intersection_ns: u128,
+    pub roots_ns: u128,
+    pub pairs_ns: u128,
+    pub canon_ns: u128,
+    pub split_ns: u128,
+    pub classification_ns: u128,
+    pub stitching_ns: u128,
+    pub stitch_assembly_ns: u128,
+    pub stitch_orient_ns: u128,
+    pub stitch_plan_ns: u128,
+    pub stitch_commit_ns: u128,
+    pub validation_ns: u128,
+}
+
+impl BooleanProfile {
+    pub(crate) fn frontier_intersection_ns(self) -> u128 {
+        self.total_ns.saturating_sub(
+            self.extract_ns
+                .saturating_add(self.intersection_ns)
+                .saturating_add(self.split_ns)
+                .saturating_add(self.classification_ns)
+                .saturating_add(self.stitching_ns)
+                .saturating_add(self.validation_ns),
+        )
+    }
+}
+
+pub(crate) fn reset_boolean_profile() {
+    BOOLEAN_TOTAL_NANOS.store(0, Ordering::Relaxed);
+    BOOLEAN_STITCH_NANOS.store(0, Ordering::Relaxed);
+    BOOLEAN_VALIDATION_NANOS.store(0, Ordering::Relaxed);
+    BOOLEAN_EXTRACT_NANOS.store(0, Ordering::Relaxed);
+    BOOLEAN_EXTRACT_FIT_NANOS.store(0, Ordering::Relaxed);
+    BOOLEAN_EXTRACT_AABB_NANOS.store(0, Ordering::Relaxed);
+    BOOLEAN_EXTRACT_BOUNDS_NANOS.store(0, Ordering::Relaxed);
+    BOOLEAN_EXTRACT_FIT_COUNT.store(0, Ordering::Relaxed);
+    BOOLEAN_INTERSECTION_STAGE_NANOS.store(0, Ordering::Relaxed);
+    BOOLEAN_ROOTS_NANOS.store(0, Ordering::Relaxed);
+    BOOLEAN_PAIRS_NANOS.store(0, Ordering::Relaxed);
+    BOOLEAN_CANON_NANOS.store(0, Ordering::Relaxed);
+    BOOLEAN_SPLIT_NANOS.store(0, Ordering::Relaxed);
+    BOOLEAN_CLASSIFY_NANOS.store(0, Ordering::Relaxed);
+    STITCH_ASSEMBLY_NANOS.store(0, Ordering::Relaxed);
+    STITCH_ORIENT_NANOS.store(0, Ordering::Relaxed);
+    STITCH_PLAN_NANOS.store(0, Ordering::Relaxed);
+    STITCH_COMMIT_NANOS.store(0, Ordering::Relaxed);
+    CACHE_MASS_NANOS.store(0, Ordering::Relaxed);
+    CACHE_MESH_NANOS.store(0, Ordering::Relaxed);
+    CACHE_FACES_NANOS.store(0, Ordering::Relaxed);
+    CACHE_OTHER_NANOS.store(0, Ordering::Relaxed);
+}
+
+pub(crate) fn take_brep_cache_timings() -> (u128, u128, u128, u128) {
+    (
+        CACHE_MASS_NANOS.swap(0, Ordering::Relaxed) as u128,
+        CACHE_MESH_NANOS.swap(0, Ordering::Relaxed) as u128,
+        CACHE_FACES_NANOS.swap(0, Ordering::Relaxed) as u128,
+        CACHE_OTHER_NANOS.swap(0, Ordering::Relaxed) as u128,
+    )
+}
+
+pub(crate) fn take_boolean_profile() -> BooleanProfile {
+    BooleanProfile {
+        total_ns: BOOLEAN_TOTAL_NANOS.swap(0, Ordering::Relaxed) as u128,
+        extract_ns: BOOLEAN_EXTRACT_NANOS.swap(0, Ordering::Relaxed) as u128,
+        extract_fit_ns: BOOLEAN_EXTRACT_FIT_NANOS.swap(0, Ordering::Relaxed) as u128,
+        extract_aabb_ns: BOOLEAN_EXTRACT_AABB_NANOS.swap(0, Ordering::Relaxed) as u128,
+        extract_bounds_ns: BOOLEAN_EXTRACT_BOUNDS_NANOS.swap(0, Ordering::Relaxed) as u128,
+        extract_fit_count: BOOLEAN_EXTRACT_FIT_COUNT.swap(0, Ordering::Relaxed),
+        intersection_ns: BOOLEAN_INTERSECTION_STAGE_NANOS.swap(0, Ordering::Relaxed) as u128,
+        roots_ns: BOOLEAN_ROOTS_NANOS.swap(0, Ordering::Relaxed) as u128,
+        pairs_ns: BOOLEAN_PAIRS_NANOS.swap(0, Ordering::Relaxed) as u128,
+        canon_ns: BOOLEAN_CANON_NANOS.swap(0, Ordering::Relaxed) as u128,
+        split_ns: BOOLEAN_SPLIT_NANOS.swap(0, Ordering::Relaxed) as u128,
+        classification_ns: BOOLEAN_CLASSIFY_NANOS.swap(0, Ordering::Relaxed) as u128,
+        stitching_ns: BOOLEAN_STITCH_NANOS.swap(0, Ordering::Relaxed) as u128,
+        stitch_assembly_ns: STITCH_ASSEMBLY_NANOS.swap(0, Ordering::Relaxed) as u128,
+        stitch_orient_ns: STITCH_ORIENT_NANOS.swap(0, Ordering::Relaxed) as u128,
+        stitch_plan_ns: STITCH_PLAN_NANOS.swap(0, Ordering::Relaxed) as u128,
+        stitch_commit_ns: STITCH_COMMIT_NANOS.swap(0, Ordering::Relaxed) as u128,
+        validation_ns: BOOLEAN_VALIDATION_NANOS.swap(0, Ordering::Relaxed) as u128,
+    }
+}
+
+fn record_boolean_profile(total_ns: u128, stages: cadpad_kernel::boolean::BooleanStageTimes) {
+    let add = |counter: &AtomicU64, value: u128| {
+        counter.fetch_add(value.min(u64::MAX as u128) as u64, Ordering::Relaxed);
+    };
+    add(&BOOLEAN_TOTAL_NANOS, total_ns);
+    add(&BOOLEAN_EXTRACT_NANOS, stages.extract_ns);
+    add(&BOOLEAN_EXTRACT_FIT_NANOS, stages.extract_fit_ns);
+    add(&BOOLEAN_EXTRACT_AABB_NANOS, stages.extract_aabb_ns);
+    add(&BOOLEAN_EXTRACT_BOUNDS_NANOS, stages.extract_bounds_ns);
+    BOOLEAN_EXTRACT_FIT_COUNT.fetch_add(stages.extract_fit_count, Ordering::Relaxed);
+    add(&BOOLEAN_INTERSECTION_STAGE_NANOS, stages.intersection_ns);
+    add(&BOOLEAN_ROOTS_NANOS, stages.roots_ns);
+    add(&BOOLEAN_PAIRS_NANOS, stages.pairs_ns);
+    add(&BOOLEAN_CANON_NANOS, stages.canon_ns);
+    add(&BOOLEAN_SPLIT_NANOS, stages.split_ns);
+    add(&BOOLEAN_CLASSIFY_NANOS, stages.classification_ns);
+    add(&BOOLEAN_STITCH_NANOS, stages.stitching_ns);
+    add(&BOOLEAN_VALIDATION_NANOS, stages.validation_ns);
+}
 
 /// Surface type code published for B-spline surfaces (matches imported STEP).
 pub const SURFACE_BSPLINE: u32 = 6;
@@ -107,6 +247,7 @@ pub fn transform_surface(geom: &SurfaceGeom, transform: &Transform3) -> SurfaceG
         SurfaceGeom::Sphere(s) => SurfaceGeom::Sphere(s.transformed(transform)),
         SurfaceGeom::Torus(s) => SurfaceGeom::Torus(s.transformed(transform)),
         SurfaceGeom::Nurbs(s) => SurfaceGeom::Nurbs(s.transformed(transform)),
+        SurfaceGeom::Helical(s) => SurfaceGeom::Helical(s.transformed(transform)),
     }
 }
 
@@ -236,7 +377,8 @@ struct BrepCache {
 }
 
 /// General B-rep shape: a kernel topology, its root occurrence and the
-/// persistent face roles, with exact properties cached at construction.
+/// persistent face roles, with exact properties cached at construction or on
+/// first use for boolean results.
 #[derive(Clone, Debug)]
 pub struct BrepShape {
     pub feature_id: String,
@@ -248,7 +390,7 @@ pub struct BrepShape {
     pub edges: Vec<ShapeId>,
     /// Persistent roles per face (parallel to `faces`).
     pub face_roles: Vec<Vec<String>>,
-    cache: BrepCache,
+    cache: OnceLock<BrepCache>,
 }
 
 fn failure(feature_id: &str, message: impl Into<String>) -> WorkerError {
@@ -262,7 +404,7 @@ fn surface_info_fields(surface: &SurfaceGeom) -> (&'static str, u32) {
         SurfaceGeom::Cone(_) => ("CONE", SURFACE_CONE),
         SurfaceGeom::Sphere(_) => ("SPHERE", SURFACE_SPHERE),
         SurfaceGeom::Torus(_) => ("TORUS", SURFACE_TORUS),
-        SurfaceGeom::Nurbs(_) => ("BSPLINE", SURFACE_BSPLINE),
+        SurfaceGeom::Nurbs(_) | SurfaceGeom::Helical(_) => ("BSPLINE", SURFACE_BSPLINE),
     }
 }
 
@@ -429,6 +571,7 @@ impl BrepShape {
         root: KShape,
         face_roles_by_face_id: BTreeMap<ShapeId, Vec<String>>,
     ) -> Result<Self, WorkerError> {
+        let profile_started = Instant::now();
         let traversal = topology
             .traverse(root)
             .ok_or_else(|| failure(feature_id, "brep root is not part of its topology"))?;
@@ -442,8 +585,37 @@ impl BrepShape {
         let edge_index: BTreeMap<ShapeId, usize> =
             edges.iter().enumerate().map(|(index, id)| (*id, index)).collect();
 
-        let mass = topology_mass_properties(&topology, root)
+        // Both readers use the same immutable topology. Overlap the two
+        // expensive passes on large solids, keeping small primitives inline.
+        let integrate = || {
+            let started = Instant::now();
+            let result = topology_mass_and_face_properties(&topology, root);
+            CACHE_MASS_NANOS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            result
+        };
+        let tessellate = || {
+            let started = Instant::now();
+            let result = mesh_topology(
+                &topology,
+                root,
+                Deflection::new(SUPPORT_DEFLECTION, SUPPORT_ANGULAR),
+            );
+            CACHE_MESH_NANOS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            result
+        };
+        let (properties, mesh) = if faces.len() >= 64 {
+            std::thread::scope(|scope| {
+                let mesh = scope.spawn(tessellate);
+                (integrate(), mesh.join().unwrap())
+            })
+        } else {
+            (integrate(), tessellate())
+        };
+        let (mass, face_properties_by_id) = properties
             .map_err(|error| failure(feature_id, error.to_string()))?;
+        let mesh = mesh.map_err(|error| failure(feature_id, error.to_string()))?;
+        let face_properties_by_id: BTreeMap<ShapeId, _> =
+            face_properties_by_id.into_iter().collect();
         let mass = MassProperties {
             volume: mass.volume,
             area: mass.area,
@@ -480,13 +652,6 @@ impl BrepShape {
             });
         }
 
-        // Tessellation used for bounds/support points and interior support.
-        let mesh = mesh_topology(
-            &topology,
-            root,
-            Deflection::new(SUPPORT_DEFLECTION, SUPPORT_ANGULAR),
-        )
-        .map_err(|error| failure(feature_id, error.to_string()))?;
         let face_position: BTreeMap<ShapeId, usize> =
             faces.iter().enumerate().map(|(index, id)| (*id, index)).collect();
         let mut face_points: Vec<Vec<[f64; 3]>> = vec![Vec::new(); faces.len()];
@@ -538,9 +703,11 @@ impl BrepShape {
                 face_triangles[local].push(corners);
             }
         }
+        let profile_faces_started = Instant::now();
         for (index, (surface, reversed, occurrence)) in surfaces.into_iter().enumerate() {
-            let properties = face_properties(&topology, occurrence)
-                .map_err(|error| failure(feature_id, error.to_string()))?;
+            let properties = face_properties_by_id
+                .get(&faces[index])
+                .ok_or_else(|| failure(feature_id, "brep face has no integrated properties"))?;
             let mut edge_indices = Vec::new();
             for edge_id in occurrences.face_edges.get(&faces[index]).into_iter().flatten() {
                 if let Some(position) = edge_index.get(edge_id) {
@@ -603,7 +770,7 @@ impl BrepShape {
                         info.top_radius = Some((high * tangent).max(0.0));
                     }
                 }
-                SurfaceGeom::Nurbs(_) => {}
+                SurfaceGeom::Nurbs(_) | SurfaceGeom::Helical(_) => {}
             }
             face_caches.push(FaceCache {
                 surface,
@@ -618,7 +785,22 @@ impl BrepShape {
             .iter()
             .map(|id| face_roles_by_face_id.get(id).cloned().unwrap_or_default())
             .collect();
+        let profile_fingerprint_started = Instant::now();
         let fingerprint = canonical_fingerprint(&topology, root, &traversal, &face_roles);
+        let profile_faces_nanos = profile_faces_started
+            .elapsed()
+            .saturating_sub(profile_fingerprint_started.elapsed())
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+        CACHE_FACES_NANOS.fetch_add(profile_faces_nanos, Ordering::Relaxed);
+        CACHE_OTHER_NANOS.fetch_add(
+            profile_started
+                .elapsed()
+                .as_nanos()
+                .saturating_sub(profile_faces_nanos as u128)
+                .min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
         let solids = traversal.solids.len();
         let shells = traversal.shells.len();
         Ok(Self {
@@ -628,14 +810,64 @@ impl BrepShape {
             faces,
             edges,
             face_roles,
-            cache: BrepCache {
+            cache: OnceLock::from(BrepCache {
                 mass,
                 faces: face_caches,
                 edges: edge_caches,
                 fingerprint,
                 solids,
                 shells,
-            },
+            }),
+        })
+    }
+
+    /// Construct only the topology and role data needed to chain another
+    /// boolean. Expensive exact properties and tessellation are deferred until
+    /// a geometric query; normal public construction remains eager and
+    /// fallible through [`BrepShape::new`].
+    pub(crate) fn new_intermediate(
+        feature_id: &str,
+        topology: Topology,
+        root: KShape,
+        face_roles_by_face_id: BTreeMap<ShapeId, Vec<String>>,
+    ) -> Result<Self, WorkerError> {
+        let traversal = topology
+            .traverse(root)
+            .ok_or_else(|| failure(feature_id, "brep root is not part of its topology"))?;
+        let faces = traversal.faces.clone();
+        let edges = traversal.edges.clone();
+        if faces.is_empty() {
+            return Err(failure(feature_id, "brep has no faces"));
+        }
+        let face_roles = faces
+            .iter()
+            .map(|id| face_roles_by_face_id.get(id).cloned().unwrap_or_default())
+            .collect();
+        Ok(Self {
+            feature_id: feature_id.to_owned(),
+            topology,
+            root,
+            faces,
+            edges,
+            face_roles,
+            cache: OnceLock::new(),
+        })
+    }
+
+    fn cache(&self) -> &BrepCache {
+        self.cache.get_or_init(|| {
+            let roles = self
+                .faces
+                .iter()
+                .copied()
+                .zip(self.face_roles.iter().cloned())
+                .collect();
+            let materialized = BrepShape::new(&self.feature_id, self.topology.copy(), self.root, roles)
+                .unwrap_or_else(|error| panic!("deferred B-rep cache construction failed: {error:?}"));
+            materialized
+                .cache
+                .into_inner()
+                .expect("eager B-rep construction initializes its cache")
         })
     }
 
@@ -644,35 +876,37 @@ impl BrepShape {
     pub fn with_roles(mut self, mut roles: Vec<Vec<String>>) -> Self {
         roles.resize(self.faces.len(), Vec::new());
         self.face_roles = roles;
-        if let Some(traversal) = self.topology.traverse(self.root) {
-            self.cache.fingerprint =
+        if let Some(cache) = self.cache.get_mut()
+            && let Some(traversal) = self.topology.traverse(self.root)
+        {
+            cache.fingerprint =
                 canonical_fingerprint(&self.topology, self.root, &traversal, &self.face_roles);
         }
         self
     }
 
     pub fn fingerprint(&self) -> String {
-        self.cache.fingerprint.clone()
+        self.cache().fingerprint.clone()
     }
 
     pub fn volume(&self) -> f64 {
-        self.cache.mass.volume
+        self.cache().mass.volume
     }
 
     pub fn area(&self) -> f64 {
-        self.cache.mass.area
+        self.cache().mass.area
     }
 
     pub fn mass_properties(&self) -> MassProperties {
-        self.cache.mass
+        self.cache().mass
     }
 
     pub fn solid_count(&self) -> usize {
-        self.cache.solids.max(1)
+        self.cache().solids.max(1)
     }
 
     pub fn shell_count(&self) -> usize {
-        self.cache.shells.max(1)
+        self.cache().shells.max(1)
     }
 
     pub fn face_count(&self) -> usize {
@@ -684,37 +918,65 @@ impl BrepShape {
     }
 
     pub fn face_info(&self, index: usize) -> FaceInfo {
-        self.cache.faces[index].info.clone()
+        self.cache().faces[index].info.clone()
     }
 
     pub fn edge_info(&self, index: usize) -> EdgeInfo {
-        self.cache.edges[index].info.clone()
+        self.cache().edges[index].info.clone()
     }
 
     /// Typed surface of face `index` in the root frame.
     pub fn face_surface(&self, index: usize) -> Option<&SurfaceGeom> {
-        self.cache.faces.get(index).map(|face| &face.surface)
+        self.cache().faces.get(index).map(|face| &face.surface)
     }
 
     /// Typed curve and parameter range of edge `index` in the root frame.
     pub fn edge_curve(&self, index: usize) -> Option<(&CurveGeom, (f64, f64))> {
-        self.cache.edges.get(index).map(|edge| (&edge.curve, edge.range))
+        self.cache().edges.get(index).map(|edge| (&edge.curve, edge.range))
     }
 
     /// Edge indices bounding face `index`.
     pub fn face_edge_indices(&self, index: usize) -> &[usize] {
-        &self.cache.faces[index].edges
+        &self.cache().faces[index].edges
     }
 
     /// Kernel occurrence of edge `index` (root-frame placement applied).
     pub fn edge_occurrence(&self, index: usize) -> KShape {
-        self.cache.edges[index].occurrence
+        self.cache().edges[index].occurrence
+    }
+
+    /// Closed-manifold status derived directly from the shell edge uses.
+    /// Returns `(closed, loose_edges)` where an edge is loose unless it is
+    /// used exactly twice by the faces of the solid.
+    pub fn topology_status(&self) -> (bool, usize) {
+        let mut uses: BTreeMap<ShapeId, usize> = BTreeMap::new();
+        for face_id in &self.faces {
+            let face = KShape::new(*face_id, Orientation::Forward, Transform3::IDENTITY);
+            let mut wires = Vec::new();
+            if let Some(outer) = self.topology.face_outer_wire(face) {
+                wires.push(outer);
+            }
+            if let Some(inners) = self.topology.face_inner_wires(face) {
+                wires.extend_from_slice(inners);
+            }
+            for wire in wires {
+                for edge in self.topology.wire_edges(wire).unwrap_or(&[]) {
+                    *uses.entry(edge.id()).or_insert(0) += 1;
+                }
+            }
+        }
+        let loose_edges = self
+            .edges
+            .iter()
+            .filter(|edge| uses.get(edge).copied().unwrap_or(0) != 2)
+            .count();
+        (loose_edges == 0, loose_edges)
     }
 
     /// For each edge, the distinct faces (by index) that bound it.
     pub fn edge_face_incidence(&self) -> Vec<Vec<usize>> {
         let mut incidence = vec![Vec::new(); self.edges.len()];
-        for (face_index, face) in self.cache.faces.iter().enumerate() {
+        for (face_index, face) in self.cache().faces.iter().enumerate() {
             for edge in &face.edges {
                 if !incidence[*edge].contains(&face_index) {
                     incidence[*edge].push(face_index);
@@ -736,7 +998,7 @@ impl BrepShape {
     }
 
     pub fn edge_circle(&self, index: usize) -> Option<([f64; 3], f64, Axis)> {
-        let edge = self.cache.edges.get(index)?;
+        let edge = self.cache().edges.get(index)?;
         let circle = circle_of(&edge.curve)?;
         Some((
             pt(circle.center),
@@ -746,7 +1008,7 @@ impl BrepShape {
     }
 
     pub fn edge_line(&self, index: usize) -> Option<([f64; 3], [f64; 3])> {
-        let edge = self.cache.edges.get(index)?;
+        let edge = self.cache().edges.get(index)?;
         match edge.curve {
             CurveGeom::Segment { .. } | CurveGeom::Line(_) => Some((edge.start, edge.end)),
             _ => None,
@@ -754,7 +1016,7 @@ impl BrepShape {
     }
 
     pub fn edge_geometry(&self, index: usize) -> Option<EdgeGeometry3D> {
-        let edge = self.cache.edges.get(index)?;
+        let edge = self.cache().edges.get(index)?;
         match &edge.curve {
             CurveGeom::Segment { .. } | CurveGeom::Line(_) => Some(EdgeGeometry3D::Line {
                 start: edge.start,
@@ -777,7 +1039,7 @@ impl BrepShape {
 
     /// Display polyline of edge `index` in the rotated frame.
     pub fn edge_polyline(&self, index: usize, rotation: Mat3, deflection: f64) -> Vec<[f64; 3]> {
-        let Some(edge) = self.cache.edges.get(index) else {
+        let Some(edge) = self.cache().edges.get(index) else {
             return Vec::new();
         };
         sample_edge(
@@ -791,11 +1053,11 @@ impl BrepShape {
     }
 
     fn edge_support(&self, index: usize, direction: [f64; 3]) -> f64 {
-        curve_support(&self.cache.edges[index], direction)
+        curve_support(&self.cache().edges[index], direction)
     }
 
     fn face_support(&self, index: usize, direction: [f64; 3]) -> f64 {
-        let face = &self.cache.faces[index];
+        let face = &self.cache().faces[index];
         let mut best = f64::NEG_INFINITY;
         for edge in &face.edges {
             best = best.max(self.edge_support(*edge, direction));
@@ -816,7 +1078,7 @@ impl BrepShape {
     /// Maximum of `direction . x` over the whole shape.
     pub fn support_value(&self, direction: [f64; 3]) -> f64 {
         let mut best = f64::NEG_INFINITY;
-        for index in 0..self.cache.faces.len() {
+        for index in 0..self.cache().faces.len() {
             best = best.max(self.face_support(index, direction));
         }
         if best.is_finite() { best } else { 0.0 }
@@ -830,7 +1092,7 @@ impl BrepShape {
             return self.mass_properties().centroid;
         }
         let mut best_value = f64::NEG_INFINITY;
-        let mut best_point = self.cache.mass.centroid;
+        let mut best_point = self.cache().mass.centroid;
         let mut consider = |point: [f64; 3]| {
             let value = dotp(direction, point);
             if value > best_value {
@@ -838,7 +1100,7 @@ impl BrepShape {
                 best_point = point;
             }
         };
-        for face in &self.cache.faces {
+        for face in &self.cache().faces {
             for point in &face.points {
                 consider(*point);
             }
@@ -850,7 +1112,7 @@ impl BrepShape {
                 }
             }
         }
-        for edge in &self.cache.edges {
+        for edge in &self.cache().edges {
             consider(edge.start);
             consider(edge.end);
             match &edge.curve {
@@ -1029,6 +1291,21 @@ impl Canon {
                         }
                     }
                     None => self.tag("nw"),
+                }
+            }
+            SurfaceGeom::Helical(s) => {
+                self.tag("helical");
+                self.point(s.axis.origin);
+                self.direction(s.axis.direction);
+                self.direction(s.x_axis);
+                self.f(s.radius);
+                self.f(s.lead);
+                self.f(s.handedness);
+                self.f(s.height);
+                for point in s.profile {
+                    for coordinate in point {
+                        self.f(coordinate);
+                    }
                 }
             }
         }
@@ -1337,14 +1614,50 @@ pub fn brep_boolean(
         )
         .feature(feature_id));
     };
-    let combined = combined_operands(&a, &b);
-    let result = cadpad_kernel::boolean::boolean_solids(
+    let brep = brep_boolean_from_breps(&a, &b, op, feature_id)?;
+    Ok(crate::primitives::Shape::Brep(Box::new(brep)))
+}
+
+/// Chain a boolean on already converted operands without eagerly recomputing
+/// exact mass properties, face integrals and tessellation for the intermediate
+/// result. Those caches are initialized on demand if a caller queries them.
+pub(crate) fn brep_boolean_intermediate(
+    a: &BrepShape,
+    b: &BrepShape,
+    op: cadpad_kernel::boolean::BooleanOp,
+    feature_id: &str,
+) -> Result<BrepShape, WorkerError> {
+    brep_boolean_from_breps(a, b, op, feature_id)
+}
+
+fn brep_boolean_from_breps(
+    a: &BrepShape,
+    b: &BrepShape,
+    op: cadpad_kernel::boolean::BooleanOp,
+    feature_id: &str,
+) -> Result<BrepShape, WorkerError> {
+    let combined = combined_operands(a, b);
+    let _ = cadpad_kernel::boolean::take_boolean_stage_times();
+    let started = Instant::now();
+    let boolean = cadpad_kernel::boolean::boolean_solids(
         &combined.topology,
         combined.a_root,
         combined.b_root,
         op,
-    )
-    .map_err(|error| {
+    );
+    let total_ns = started.elapsed().as_nanos();
+    let stages = cadpad_kernel::boolean::take_boolean_stage_times();
+    record_boolean_profile(total_ns, stages);
+    let (assembly_ns, orient_ns, plan_ns, commit_ns) =
+        cadpad_kernel::stitching::take_stitch_stage_times();
+    let add = |counter: &AtomicU64, value: u128| {
+        counter.fetch_add(value.min(u64::MAX as u128) as u64, Ordering::Relaxed);
+    };
+    add(&STITCH_ASSEMBLY_NANOS, assembly_ns);
+    add(&STITCH_ORIENT_NANOS, orient_ns);
+    add(&STITCH_PLAN_NANOS, plan_ns);
+    add(&STITCH_COMMIT_NANOS, commit_ns);
+    let result = boolean.map_err(|error| {
         let code = if matches!(
             error,
             cadpad_kernel::boolean::BooleanError::UnsupportedSurface(_)
@@ -1362,7 +1675,7 @@ pub fn brep_boolean(
         )
         .feature(feature_id)
     })?;
-    let roles = roles_after_boolean(&a, &b, &combined, &result);
+    let roles = roles_after_boolean(a, b, &combined, &result);
     let Some(root) = result.shape else {
         return Err(WorkerError::new(
             "BUILD_FAILED",
@@ -1373,8 +1686,7 @@ pub fn brep_boolean(
         )
         .feature(feature_id));
     };
-    let brep = BrepShape::new(feature_id, result.topology, root, roles)?;
-    Ok(crate::primitives::Shape::Brep(Box::new(brep)))
+    BrepShape::new_intermediate(feature_id, result.topology, root, roles)
 }
 
 /// Split `existing` by `tool` into `Cut` (`A \ B`) and `Common` (`A ∩ B`)
@@ -1451,6 +1763,54 @@ mod tests {
     fn principal_axis_picks_dominant_component() {
         assert_eq!(principal_axis([0.1, -0.9, 0.2]), Axis::NegY);
         assert_eq!(principal_axis([0.0, 0.0, 1.0]), Axis::Z);
+    }
+
+    #[test]
+    fn intermediate_booleans_defer_exact_caches_until_a_geometric_query() {
+        let box_shape = |feature_id: &str, min: [f64; 3], max: [f64; 3]| {
+            crate::primitives::Shape::Box(crate::geometry::BoxShape {
+                min,
+                max,
+                feature_id: feature_id.to_owned(),
+            })
+        };
+        let base = crate::brep_build::to_brep(&box_shape(
+            "base",
+            [0.0, 0.0, 0.0],
+            [10.0, 10.0, 10.0],
+        ))
+        .unwrap();
+        let top = crate::brep_build::to_brep(&box_shape(
+            "top",
+            [0.0, 0.0, 5.0],
+            [10.0, 10.0, 15.0],
+        ))
+        .unwrap();
+        let first = brep_boolean_intermediate(
+            &base,
+            &top,
+            cadpad_kernel::boolean::BooleanOp::Cut,
+            "top",
+        )
+        .unwrap();
+        assert!(first.cache.get().is_none());
+
+        let left = crate::brep_build::to_brep(&box_shape(
+            "left",
+            [0.0, 0.0, 0.0],
+            [5.0, 10.0, 10.0],
+        ))
+        .unwrap();
+        let second = brep_boolean_intermediate(
+            &first,
+            &left,
+            cadpad_kernel::boolean::BooleanOp::Cut,
+            "left",
+        )
+        .unwrap();
+        assert!(second.cache.get().is_none());
+        assert!((second.volume() - 250.0).abs() < 1.0e-9);
+        assert!(second.cache.get().is_some());
     }
 
     #[test]

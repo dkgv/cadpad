@@ -14,6 +14,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::classification::{Classifier, PointClass};
+use crate::geom::{SurfaceGeom, face_surface_geom};
 use crate::math::{Point2, Point3, Transform3, Vector3};
 use crate::surfaces::ParameterCurve;
 use crate::tolerance::CONFUSION_TOLERANCE_MM;
@@ -22,6 +23,29 @@ use crate::topology::{
     Topology, TopologyError,
 };
 use crate::validity::{ValidityChecker, ValidityFailure, signed_shell_volume};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+static STITCH_ASSEMBLY_NANOS: AtomicU64 = AtomicU64::new(0);
+static STITCH_ORIENT_NANOS: AtomicU64 = AtomicU64::new(0);
+static STITCH_PLAN_NANOS: AtomicU64 = AtomicU64::new(0);
+static STITCH_COMMIT_NANOS: AtomicU64 = AtomicU64::new(0);
+
+pub fn take_stitch_stage_times() -> (u128, u128, u128, u128) {
+    (
+        STITCH_ASSEMBLY_NANOS.swap(0, Ordering::Relaxed) as u128,
+        STITCH_ORIENT_NANOS.swap(0, Ordering::Relaxed) as u128,
+        STITCH_PLAN_NANOS.swap(0, Ordering::Relaxed) as u128,
+        STITCH_COMMIT_NANOS.swap(0, Ordering::Relaxed) as u128,
+    )
+}
+
+fn record_stitch_time(counter: &AtomicU64, started: Instant) {
+    counter.fetch_add(
+        started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+        Ordering::Relaxed,
+    );
+}
 
 const CURVE_MATCH_SAMPLES: [f64; 3] = [0.25, 0.5, 0.75];
 const LOOP_SAMPLE_COUNT: usize = 16;
@@ -209,6 +233,30 @@ impl crate::topology::Curve for SnappedCurve {
 
     fn parameter_range(&self) -> (f64, f64) {
         self.range
+    }
+
+    fn geom(&self) -> Option<crate::geom::CurveGeom> {
+        match self.inner.geom()? {
+            crate::geom::CurveGeom::Segment { .. } => Some(crate::geom::CurveGeom::Segment {
+                start: self.point_at(self.range.0),
+                end: self.point_at(self.range.1),
+            }),
+            crate::geom::CurveGeom::Line(line) => {
+                let span = self.range.1 - self.range.0;
+                if span.abs() <= f64::EPSILON {
+                    return self.inner.geom();
+                }
+                let direction = line.direction.as_vector()
+                    + (self.end_offset - self.start_offset) / span;
+                let direction = crate::math::Direction3::new(direction)?;
+                let origin = line.origin + self.start_offset
+                    - direction.as_vector() * self.range.0;
+                Some(crate::geom::CurveGeom::Line(crate::curves::Line::new(
+                    origin, direction,
+                )))
+            }
+            other => Some(other),
+        }
     }
 }
 
@@ -856,9 +904,18 @@ impl Stitcher {
     /// End-to-end stitching from unordered/split [`FaceFragment`]s to valid
     /// [`Solid`]s, preserving shared edges, dual seam pcurves, and void nesting.
     pub fn stitch_solids(&self, faces: &[FaceFragment]) -> Result<StitchResult, StitchError> {
+        self.stitch_solids_with_history(faces, |_, _, _| {})
+    }
+
+    pub(crate) fn stitch_solids_with_history(
+        &self,
+        faces: &[FaceFragment],
+        mut committed: impl FnMut(usize, ShapeId, bool),
+    ) -> Result<StitchResult, StitchError> {
         if faces.is_empty() {
             return Err(StitchError::EmptyInput);
         }
+        let assembly_started = Instant::now();
         let mut topo = Topology::new();
         let mut assembled_faces = Vec::with_capacity(faces.len());
         for face in faces {
@@ -883,8 +940,45 @@ impl Stitcher {
                     .collect()
             })
             .collect();
-        let (components, face_flips) = orient_shell_components(&edge_uses, assembled_faces.len())?;
+        record_stitch_time(&STITCH_ASSEMBLY_NANOS, assembly_started);
+        let orient_started = Instant::now();
+        let (components, face_flips) = match orient_shell_components(&edge_uses, assembled_faces.len()) {
+            Ok(value) => value,
+            Err(error) => {
+                if std::env::var_os("CADPAD_DEBUG_STITCH").is_some() {
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/cadpad_stitch.log") {
+                        use std::io::Write;
+                        let _ = writeln!(f, "STITCH ERROR {:?} faces={}", error, faces.len());
+                        for (fi, (surface, face)) in assembled_faces.iter().enumerate() {
+                            let surf = format!("{:?}", surface.geom().map(|g| std::mem::discriminant(&g)));
+                            for edge in face.outer_edges.iter().chain(face.inner_edges.iter().flatten()) {
+                                let shape = Shape::new(edge.id(), Orientation::Forward, Transform3::IDENTITY);
+                                if let (Some(curve), Some(range)) = (topo.edge_curve(shape), topo.edge_parameter_range(shape)) {
+                                    let a = curve.point_at(range.0);
+                                    let b = curve.point_at(range.1);
+                                    let m = curve.point_at(0.5 * (range.0 + range.1));
+                                    let kind = match curve.geom() {
+                                        Some(crate::geom::CurveGeom::Segment { .. } | crate::geom::CurveGeom::Line(_)) => "line",
+                                        Some(crate::geom::CurveGeom::Circle(_)) => "circle",
+                                        Some(crate::geom::CurveGeom::Arc(_)) => "arc",
+                                        Some(crate::geom::CurveGeom::Ellipse(_)) => "ellipse",
+                                        Some(crate::geom::CurveGeom::Bezier(_)) => "bezier",
+                                        Some(crate::geom::CurveGeom::BSpline(_)) => "bspline",
+                                        Some(crate::geom::CurveGeom::Helix(_)) => "helix",
+                                        None => "none",
+                                    };
+                                    let _ = writeln!(f, " face {fi} surf={surf} edge={:?} orient={:?} kind={kind} a=({:.5},{:.5},{:.5}) m=({:.5},{:.5},{:.5}) b=({:.5},{:.5},{:.5})", edge.id(), edge.orientation(), a.x,a.y,a.z,m.x,m.y,m.z,b.x,b.y,b.z);
+                                }
+                            }
+                        }
+                    }
+                }
+                return Err(error);
+            }
+        };
 
+        record_stitch_time(&STITCH_ORIENT_NANOS, orient_started);
+        let plan_started = Instant::now();
         // Build a staging topology to evaluate signed volumes and point-in-solid
         // containment cleanly without polluting the final Topology.
         let mut staging = topo.clone();
@@ -904,6 +998,8 @@ impl Stitcher {
         }
 
         let plan = plan_solid_classification(&staging, &staging_shells, self.tolerance)?;
+        record_stitch_time(&STITCH_PLAN_NANOS, plan_started);
+        let commit_started = Instant::now();
         let mut shell_needs_flip = vec![false; components.len()];
         for group in &plan {
             shell_needs_flip[group.outer_index] = group.outer_needs_flip;
@@ -924,7 +1020,9 @@ impl Stitcher {
                 } else {
                     (Arc::clone(surface), assembled.clone())
                 };
-                shell_faces.push(self.commit_face(&mut topo, &surf, &face_data)?);
+                let face = self.commit_face(&mut topo, &surf, &face_data)?;
+                committed(face_idx, face.id(), flip);
+                shell_faces.push(face);
             }
             final_shells.push(topo.add_shell(&shell_faces)?);
         }
@@ -939,6 +1037,7 @@ impl Stitcher {
             solids.push(topo.add_solid(&solid_shells)?);
         }
 
+        record_stitch_time(&STITCH_COMMIT_NANOS, commit_started);
         Ok(StitchResult {
             topology: topo,
             solids,
@@ -1229,11 +1328,73 @@ fn shell_test_point(topo: &Topology, shell: Shape) -> Option<Point3> {
     None
 }
 
+fn fast_single_shell_orientation(
+    topo: &Topology,
+    shell: Shape,
+    tolerance: f64,
+) -> Option<bool> {
+    let faces = topo.shell_faces(shell)?;
+    let mut points = Vec::new();
+    for &face in faces {
+        let mut wires = Vec::new();
+        if let Some(outer) = topo.face_outer_wire(face) {
+            wires.push(outer);
+        }
+        if let Some(inner) = topo.face_inner_wires(face) {
+            wires.extend_from_slice(inner);
+        }
+        for wire in wires {
+            for edge in topo.wire_edges(wire).unwrap_or(&[]) {
+                if let Some((start, end)) = topo.edge_endpoints(*edge) {
+                    points.push(start);
+                    points.push(end);
+                }
+            }
+        }
+    }
+    if points.is_empty() {
+        return None;
+    }
+    let tolerance = tolerance * 8.0;
+    for &face in faces {
+        let Some(SurfaceGeom::Plane(plane)) = face_surface_geom(topo, face) else {
+            continue;
+        };
+        let Some(normal) = topo.face_normal(face) else {
+            continue;
+        };
+        let origin = face.placement().transform_point(plane.origin);
+        let mut max_distance = f64::NEG_INFINITY;
+        let mut min_distance = f64::INFINITY;
+        for &point in &points {
+            let distance = (point - origin).dot(normal);
+            max_distance = max_distance.max(distance);
+            min_distance = min_distance.min(distance);
+        }
+        if max_distance <= tolerance && min_distance < -tolerance {
+            return Some(true);
+        }
+        if min_distance >= -tolerance && max_distance > tolerance {
+            return Some(false);
+        }
+    }
+    None
+}
+
 fn plan_solid_classification(
     topo: &Topology,
     shells: &[Shape],
     tolerance: f64,
 ) -> Result<Vec<SolidPlan>, StitchError> {
+    if shells.len() == 1
+        && let Some(outward) = fast_single_shell_orientation(topo, shells[0], tolerance)
+    {
+        return Ok(vec![SolidPlan {
+            outer_index: 0,
+            outer_needs_flip: !outward,
+            voids: Vec::new(),
+        }]);
+    }
     let mut volumes = Vec::with_capacity(shells.len());
     for (idx, &shell) in shells.iter().enumerate() {
         let vol = signed_shell_volume(topo, shell);

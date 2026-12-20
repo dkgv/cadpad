@@ -1103,3 +1103,150 @@ fn sample_curve_works_through_erased_handle() {
     assert!(points.len() > 2);
     assert_point_close(points[0], circle.eval(0.0), 1e-12, "handle start");
 }
+
+/// Maximum distance from the curve to an ordered polyline that follows it.
+///
+/// `curve_polyline_max_deviation` measures every sample against every segment,
+/// which is quadratic and far too slow for thousands of points (a 72-turn
+/// helix). Here the curve samples and the polyline advance together, so each
+/// sample is measured against a few segments at the current position. That can
+/// only overestimate the true distance (a nearer segment elsewhere is ignored),
+/// so the bound it checks is never loosened.
+fn walking_deviation<C: Curve + ?Sized>(
+    curve: &C,
+    points: &[Point3],
+    range: (f64, f64),
+    samples: usize,
+) -> f64 {
+    fn segment_distance(p: Point3, a: Point3, b: Point3) -> f64 {
+        let ab = b - a;
+        let length_squared = ab.dot(ab);
+        let t = if length_squared > 0.0 {
+            ((p - a).dot(ab) / length_squared).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (p - (a + ab * t)).length()
+    }
+    const WINDOW: usize = 4;
+    assert!(points.len() >= 2, "polyline needs two points");
+    let mut current = 0usize;
+    let mut maximum = 0.0f64;
+    for index in 0..=samples {
+        let parameter = range.0 + (range.1 - range.0) * (index as f64 / samples as f64);
+        let p = curve.eval(parameter);
+        let last = (current + WINDOW).min(points.len() - 2);
+        let (best, distance) = (current..=last)
+            .map(|k| (k, segment_distance(p, points[k], points[k + 1])))
+            .fold((current, f64::INFINITY), |acc, item| if item.1 < acc.1 { item } else { acc });
+        current = best;
+        maximum = maximum.max(distance);
+    }
+    maximum
+}
+
+fn check_every_turn<C: SampleCurve>(curve: &C, t0: f64, t1: f64, bound: f64, label: &str) {
+    let sweep = t1 - t0;
+    let turns = sweep / TAU;
+    let samples_for = |count: usize| 32 * count.max(1);
+
+    let deflection_points = curve.sample_with_deflection((t0, t1), 0.01);
+    let policy_points = curve.sample_with_policy((t0, t1), 0.01, 0.2);
+    let angular_minimum = (sweep / 0.2).ceil() as usize + 1;
+    assert!(
+        policy_points.len() >= angular_minimum,
+        "{label}: angular policy gave {} points, need {angular_minimum}",
+        policy_points.len()
+    );
+
+    for (name, points) in [("deflection", deflection_points), ("policy", policy_points)] {
+        assert!(
+            points.len() as f64 >= 8.0 * turns,
+            "{label} {name}: {} points for {turns} turns",
+            points.len()
+        );
+        let deviation = walking_deviation(curve, &points, (t0, t1), samples_for(points.len()));
+        assert!(deviation <= bound, "{label} {name}: deviation {deviation}");
+        assert_point_close(points[0], curve.eval(t0), 1e-12, "first");
+        assert_point_close(points[points.len() - 1], curve.eval(t1), 1e-12, "last");
+    }
+
+    let forward_deflection = curve.sample_with_deflection((t0, t1), 0.01);
+    let reversed_deflection = curve.sample_with_deflection((t1, t0), 0.01);
+    assert_eq!(forward_deflection.len(), reversed_deflection.len(), "{label} reversed");
+    assert_point_close(reversed_deflection[0], curve.eval(t1), 1e-12, "reversed first");
+    assert_point_close(
+        reversed_deflection[reversed_deflection.len() - 1],
+        curve.eval(t0),
+        1e-12,
+        "reversed last",
+    );
+    let forward_policy = curve.sample_with_policy((t0, t1), 0.01, 0.2);
+    let reversed_policy = curve.sample_with_policy((t1, t0), 0.01, 0.2);
+    assert_eq!(forward_policy.len(), reversed_policy.len(), "{label} reversed policy");
+    assert_point_close(reversed_policy[0], curve.eval(t1), 1e-12, "reversed policy first");
+    assert_point_close(
+        reversed_policy[reversed_policy.len() - 1],
+        curve.eval(t0),
+        1e-12,
+        "reversed policy last",
+    );
+}
+
+#[test]
+fn helix_sampling_follows_every_turn() {
+    for pitch in [1.5, -1.5] {
+        let helix =
+            Helix::new(Axis3::new(Point3::ORIGIN, Direction3::Z), 3.0, pitch).expect("helix");
+        for turns in [1.0, 6.0, 8.0, 16.0, 72.0, 8.25, 72.25] {
+            for start in [0.0, 1.3] {
+                let (t0, t1) = (start, start + TAU * turns);
+                let label = format!("pitch {pitch} turns {turns} start {start}");
+                check_every_turn(&helix, t0, t1, 0.01 + 1.0e-9, &format!("direct {label}"));
+                let trimmed = TrimmedCurve::new(helix, t0, t1);
+                check_every_turn(&trimmed, t0, t1, 0.01 + 1.0e-9, &format!("trimmed {label}"));
+                let nested = TrimmedCurve::new(trimmed.clone(), t0, t1);
+                check_every_turn(&nested, t0, t1, 0.01 + 1.0e-9, &format!("nested {label}"));
+            }
+        }
+    }
+}
+
+/// Helix that relies on the default (generic adaptive) sampler.
+#[derive(Clone, Copy)]
+struct GenericHelix {
+    radius: f64,
+    rise_per_radian: f64,
+}
+
+impl Curve for GenericHelix {
+    fn domain(&self) -> (f64, f64) {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    }
+    fn eval(&self, t: f64) -> Point3 {
+        Point3::new(self.radius * t.cos(), self.radius * t.sin(), self.rise_per_radian * t)
+    }
+    fn first_derivative(&self, t: f64) -> Vector3 {
+        Vector3::new(-self.radius * t.sin(), self.radius * t.cos(), self.rise_per_radian)
+    }
+    fn second_derivative(&self, t: f64) -> Vector3 {
+        Vector3::new(-self.radius * t.cos(), -self.radius * t.sin(), 0.0)
+    }
+    fn transformed(&self, _transform: &cadpad_kernel::math::Transform3) -> Self {
+        *self
+    }
+}
+
+impl SampleCurve for GenericHelix {}
+
+#[test]
+fn generic_adaptive_sampler_follows_every_turn() {
+    let helix = GenericHelix { radius: 3.0, rise_per_radian: 1.5 / TAU };
+    for turns in [8.0, 16.0] {
+        // The generic sampler accepts a segment at 90% of the linear bound, so
+        // the true deviation stays under the bound with a small margin.
+        check_every_turn(&helix, 0.0, TAU * turns, 0.01 + 1.0e-9, &format!("generic {turns}"));
+        let trimmed = TrimmedCurve::new(helix, 0.0, TAU * turns);
+        check_every_turn(&trimmed, 0.0, TAU * turns, 0.01 + 1.0e-9, &format!("generic trimmed {turns}"));
+    }
+}

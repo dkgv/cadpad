@@ -994,6 +994,171 @@ impl Surface for NurbsSurface {
 }
 
 // ---------------------------------------------------------------------------
+// Ruled helical surface
+// ---------------------------------------------------------------------------
+
+/// Exact radial-frame sweep of one straight profile edge along a circular helix.
+///
+/// `u` is axial travel along the helix and `v` interpolates the profile edge.
+/// The edge's x coordinates are radial offsets from `radius`; y coordinates
+/// are axial offsets from the helix. `x_axis` is the radial direction at `u=0`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HelicalSurface {
+    pub axis: Axis3,
+    pub x_axis: Direction3,
+    pub radius: f64,
+    pub lead: f64,
+    pub handedness: f64,
+    pub height: f64,
+    pub profile: [[f64; 2]; 2],
+}
+
+impl HelicalSurface {
+    /// Construct a ruled helical patch over `u in [0, height]`.
+    pub fn new(
+        axis: Axis3,
+        x_axis: Direction3,
+        radius: f64,
+        lead: f64,
+        handedness: f64,
+        height: f64,
+        profile: [[f64; 2]; 2],
+    ) -> Option<Self> {
+        let x_axis = perpendicular_x_axis(axis.direction, x_axis)?;
+        let delta = [
+            profile[1][0] - profile[0][0],
+            profile[1][1] - profile[0][1],
+        ];
+        if !radius.is_finite()
+            || !lead.is_finite()
+            || !height.is_finite()
+            || !handedness.is_finite()
+            || handedness.abs() <= crate::tolerance::ANGULAR_TOLERANCE_RAD
+            || radius <= 0.0
+            || lead <= 0.0
+            || height <= 0.0
+            || radius + profile[0][0].min(profile[1][0])
+                <= crate::tolerance::HELIX_AXIS_CLEARANCE_MM
+            || delta.iter().any(|value| !value.is_finite())
+            || delta[0].hypot(delta[1]) <= crate::tolerance::HELIX_RESOLUTION_MM
+            || profile.iter().flatten().any(|value| !value.is_finite())
+        {
+            return None;
+        }
+        Some(Self {
+            axis,
+            x_axis,
+            radius,
+            lead,
+            handedness: handedness.signum(),
+            height,
+            profile,
+        })
+    }
+
+    fn y_axis(&self) -> Vector3 {
+        self.axis.direction.cross(self.x_axis)
+    }
+
+    fn angular_rate(&self) -> f64 {
+        self.handedness * TAU / self.lead
+    }
+
+    fn radial(&self, angle: f64) -> Vector3 {
+        let (sin, cos) = angle.sin_cos();
+        self.x_axis.as_vector() * cos + self.y_axis() * sin
+    }
+
+    fn radial_derivative(&self, angle: f64) -> Vector3 {
+        let (sin, cos) = angle.sin_cos();
+        self.y_axis() * cos - self.x_axis.as_vector() * sin
+    }
+
+    /// Invert a point on the surface. Parameters are not clamped to the patch.
+    pub fn inverse(&self, point: Point3) -> Option<(f64, f64)> {
+        let delta = point - self.axis.origin;
+        let axial = delta.dot(self.axis.direction.as_vector());
+        let radial = delta - self.axis.direction.as_vector() * axial;
+        let rho = radial.length();
+        let [x0, y0] = self.profile[0];
+        let [x1, y1] = self.profile[1];
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let length_squared = dx * dx + dy * dy;
+        if length_squared <= crate::tolerance::HELIX_RESOLUTION_MM.powi(2)
+            || rho <= crate::tolerance::HELIX_RESOLUTION_MM
+        {
+            return None;
+        }
+        // The angle about the axis fixes `u` up to whole turns; the turn is
+        // the one nearest the axial estimate. Deriving `u` from the axial
+        // height alone is exact only on the surface: for a point near it
+        // (a chord midpoint during meshing, a boolean sample) it can land on
+        // another turn of the helix, a whole lead away.
+        let angle = radial.dot(self.y_axis()).atan2(radial.dot(self.x_axis.as_vector()));
+        let rate = self.angular_rate();
+        let nominal = angle / rate;
+        let estimate = if dx.abs() > crate::tolerance::HELIX_RESOLUTION_MM {
+            ((rho - self.radius - x0) / dx).clamp(-1.0, 2.0)
+        } else {
+            0.5
+        };
+        let target = axial - y0 - dy * estimate;
+        let turn = TAU / rate;
+        let u = nominal + ((target - nominal) / turn).round() * turn;
+        // Nearest point of the ruling at `u` in the (radial, axial) plane.
+        let v = (dx * (rho - self.radius - x0) + dy * (axial - u - y0)) / length_squared;
+        Some((u, v))
+    }
+}
+
+impl Surface for HelicalSurface {
+    fn domain(&self) -> ((f64, f64), (f64, f64)) {
+        ((0.0, self.height), (0.0, 1.0))
+    }
+
+    fn eval(&self, u: f64, v: f64) -> Point3 {
+        let [x0, y0] = self.profile[0];
+        let [x1, y1] = self.profile[1];
+        let x = x0 + (x1 - x0) * v;
+        let y = y0 + (y1 - y0) * v;
+        self.axis.origin
+            + self.radial(self.angular_rate() * u) * (self.radius + x)
+            + self.axis.direction.as_vector() * (u + y)
+    }
+
+    fn first_derivatives(&self, u: f64, v: f64) -> (Vector3, Vector3) {
+        let [x0, y0] = self.profile[0];
+        let [x1, y1] = self.profile[1];
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let angle = self.angular_rate() * u;
+        let du = self.radial_derivative(angle) * (self.angular_rate() * (self.radius + x0 + dx * v))
+            + self.axis.direction.as_vector();
+        let dv = self.radial(angle) * dx + self.axis.direction.as_vector() * dy;
+        (du, dv)
+    }
+
+    fn second_derivatives(&self, u: f64, v: f64) -> (Vector3, Vector3, Vector3) {
+        let dx = self.profile[1][0] - self.profile[0][0];
+        let rate = self.angular_rate();
+        let angle = rate * u;
+        let radius = self.radius + self.profile[0][0] + dx * v;
+        let duu = self.radial(angle) * (-rate * rate * radius);
+        let duv = self.radial_derivative(angle) * (rate * dx);
+        (duu, duv, Vector3::ZERO)
+    }
+
+    fn transformed(&self, transform: &Transform3) -> Self {
+        Self {
+            axis: self.axis.transformed(transform),
+            x_axis: transform.transform_direction(self.x_axis),
+            ..*self
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Extrusion surface
 // ---------------------------------------------------------------------------
 

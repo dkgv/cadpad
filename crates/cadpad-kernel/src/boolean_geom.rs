@@ -15,6 +15,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use crate::curves::{BSplineCurve, Circle, Curve as GeomCurve, Line};
 use crate::geom::{CurveGeom, SurfaceGeom};
 use crate::math::{Aabb3, Direction3, Point2, Point3, Transform3, Vector3};
+use crate::spatial::expand_aabb;
 use crate::surfaces::{ParameterCurve, Surface as GeomSurface};
 use crate::tolerance::{ANGULAR_TOLERANCE_RAD, CONFUSION_TOLERANCE_MM};
 
@@ -54,6 +55,7 @@ impl WSurf {
             SurfaceGeom::Sphere(s) => s,
             SurfaceGeom::Torus(s) => s,
             SurfaceGeom::Nurbs(s) => s,
+            SurfaceGeom::Helical(s) => s,
         }
     }
 
@@ -146,6 +148,15 @@ impl WSurf {
                     None => f64::INFINITY,
                 }
             }
+            SurfaceGeom::Helical(s) => match s.inverse(p) {
+                Some((u, v)) => {
+                    let n = GeomSurface::normal(s, u, v)
+                        .map(|d| d.as_vector())
+                        .unwrap_or(Vector3::ZERO);
+                    (p - GeomSurface::eval(s, u, v)).dot(n)
+                }
+                None => f64::INFINITY,
+            },
         }
     }
 
@@ -176,6 +187,10 @@ impl WSurf {
             SurfaceGeom::Nurbs(s) => {
                 let c = crate::closest::closest_point_on_surface(s, p)?;
                 GeomSurface::normal(s, c.u, c.v).map(|d| d.as_vector())
+            }
+            SurfaceGeom::Helical(s) => {
+                let (u, v) = s.inverse(p)?;
+                GeomSurface::normal(s, u, v).map(|d| d.as_vector())
             }
         }
     }
@@ -269,6 +284,7 @@ impl WSurf {
             SurfaceGeom::Sphere(s) => SurfaceGeom::Sphere(s.transformed(t)),
             SurfaceGeom::Torus(s) => SurfaceGeom::Torus(s.transformed(t)),
             SurfaceGeom::Nurbs(s) => SurfaceGeom::Nurbs(s.transformed(t)),
+            SurfaceGeom::Helical(s) => SurfaceGeom::Helical(s.transformed(t)),
         };
         Self { geom }
     }
@@ -486,6 +502,9 @@ impl WCurve {
     /// Axis-aligned box of `[t0, t1]` from a polyline, expanded by the
     /// maximal chord sagitta estimate.
     pub fn aabb(&self, t0: f64, t1: f64) -> Aabb3 {
+        if let CurveGeom::Helix(helix) = &self.geom {
+            return hex_aabb(helix, t0, t1);
+        }
         let n = self.sample_count(t0, t1).max(1) * 2;
         let mut aabb = Aabb3::empty();
         let mut max_step = 0.0f64;
@@ -654,6 +673,79 @@ pub(crate) fn curve_surface_roots(c: &WCurve, t0: f64, t1: f64, s: &WSurf) -> Ve
     out
 }
 
+fn cos_range(lo: f64, hi: f64, phase: f64) -> (f64, f64) {
+    if hi - lo >= TAU {
+        return (-1.0, 1.0);
+    }
+    let c_lo = (lo - phase).cos();
+    let c_hi = (hi - phase).cos();
+    let mut min = c_lo.min(c_hi);
+    let mut max = c_lo.max(c_hi);
+    let mut top = phase + TAU * ((lo - phase) / TAU).ceil();
+    top += TAU * ((lo - top) / TAU).ceil();
+    if top <= hi + f64::EPSILON {
+        max = 1.0;
+    }
+    let mut bottom = phase + PI;
+    bottom += TAU * ((lo - bottom) / TAU).ceil();
+    if bottom <= hi + f64::EPSILON {
+        min = -1.0;
+    }
+    (min, max)
+}
+
+fn hex_aabb(helix: &crate::curves::Helix, t0: f64, t1: f64) -> Aabb3 {
+    let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+    let axis = helix.axis.direction.as_vector();
+    let x = helix.x_axis.as_vector();
+    let y = helix.axis.direction.cross(helix.x_axis);
+    let center = helix.axis.origin;
+    let advance = helix.pitch / TAU;
+    let center_array = [center.x, center.y, center.z];
+    let axis_array = [axis.x, axis.y, axis.z];
+    let x_array = [x.x, x.y, x.z];
+    let y_array = [y.x, y.y, y.z];
+    let mut min = [0.0; 3];
+    let mut max = [0.0; 3];
+    for index in 0..3 {
+        let eu = x_array[index];
+        let ev = y_array[index];
+        let amplitude = (eu * eu + ev * ev).sqrt();
+        let (cos_min, cos_max) = if amplitude <= f64::EPSILON {
+            (0.0, 0.0)
+        } else {
+            cos_range(lo, hi, ev.atan2(eu))
+        };
+        let radial_min = helix.radius * amplitude * cos_min;
+        let radial_max = helix.radius * amplitude * cos_max;
+        let axial_a = axis_array[index] * advance * lo;
+        let axial_b = axis_array[index] * advance * hi;
+        let (axial_min, axial_max) = if axial_a <= axial_b {
+            (axial_a, axial_b)
+        } else {
+            (axial_b, axial_a)
+        };
+        min[index] = center_array[index] + radial_min + axial_min;
+        max[index] = center_array[index] + radial_max + axial_max;
+    }
+    expand_aabb(
+        Aabb3::from_points([
+            Point3::new(min[0], min[1], min[2]),
+            Point3::new(max[0], max[1], max[2]),
+        ]),
+        TOL * 4.0,
+    )
+}
+
+fn boxes_separated(a: Aabb3, b: Aabb3, tolerance: f64) -> bool {
+    a.min.x > b.max.x + tolerance
+        || a.max.x + tolerance < b.min.x
+        || a.min.y > b.max.y + tolerance
+        || a.max.y + tolerance < b.min.y
+        || a.min.z > b.max.z + tolerance
+        || a.max.z + tolerance < b.min.z
+}
+
 /// Parameter pairs where two curves cross (or touch) within tolerance.
 /// Pairs where the curves run parallel (overlap) are skipped: overlap end
 /// points are existing vertices.
@@ -665,6 +757,50 @@ pub(crate) fn curve_curve_points(
     b0: f64,
     b1: f64,
 ) -> Vec<(f64, f64)> {
+    if let (CurveGeom::Helix(ha), CurveGeom::Helix(hb)) = (&a.geom, &b.geom) {
+        let da = ha.axis.direction.as_vector();
+        let db = hb.axis.direction.as_vector();
+        if da.cross(db).length() <= ANGULAR_TOLERANCE_RAD {
+            let delta = hb.axis.origin - ha.axis.origin;
+            let lateral = delta - da * delta.dot(da);
+            if lateral.length() <= TOL * 4.0 && (ha.radius - hb.radius).abs() > TOL * 4.0 {
+                return Vec::new();
+            }
+        }
+    }
+    if matches!(a.geom, CurveGeom::Helix(_)) || matches!(b.geom, CurveGeom::Helix(_)) {
+        if boxes_separated(a.aabb(a0, a1), b.aabb(b0, b1), TOL * 4.0) {
+            return Vec::new();
+        }
+    }
+    // Axial height on a helix is affine in its parameter. Bound candidate
+    // turns by the other curve's convex hull before sampling a long edge.
+    let (b0, b1) = if let CurveGeom::Helix(h) = &b.geom
+        && h.pitch.abs() > TOL
+        && let Some(points) = match &a.geom {
+            CurveGeom::BSpline(c) => Some(c.control_points().to_vec()),
+            CurveGeom::Segment { start, end } => Some(vec![*start, *end]),
+            _ => None,
+        } {
+        let axis = h.axis.direction.as_vector();
+        let scale = TAU / h.pitch;
+        let pad = 4.0 * TOL * scale.abs();
+        let mut min = f64::INFINITY;
+        let mut max = f64::NEG_INFINITY;
+        for point in points {
+            let t = (point - h.axis.origin).dot(axis) * scale;
+            min = min.min(t - pad);
+            max = max.max(t + pad);
+        }
+        let lo = min.max(b0.min(b1));
+        let hi = max.min(b0.max(b1));
+        if lo > hi {
+            return Vec::new();
+        }
+        if b0 <= b1 { (lo, hi) } else { (hi, lo) }
+    } else {
+        (b0, b1)
+    };
     let na = (a.sample_count(a0, a1) * 2).max(16);
     let nb = (b.sample_count(b0, b1) * 2).max(16);
     let pa: Vec<(f64, Point3)> = (0..=na)
@@ -679,6 +815,7 @@ pub(crate) fn curve_curve_points(
             (t, b.eval(t))
         })
         .collect();
+    let lengths: Vec<_> = pb.windows(2).map(|w| w[0].1.distance(w[1].1)).collect();
     let mut out: Vec<(f64, f64)> = Vec::new();
     for i in 0..na {
         let (ta0, p0) = pa[i];
@@ -687,9 +824,20 @@ pub(crate) fn curve_curve_points(
         for j in 0..nb {
             let (tb0, q0) = pb[j];
             let (tb1, q1) = pb[j + 1];
-            let lb = q0.distance(q1);
+            let limit = (la + lengths[j]) * 0.25 + TOL * 4.0;
+            // Each coordinate gap is a lower bound on segment distance.
+            // Reuse the refinement threshold so near contacts still reach the solver.
+            let separated = |a: f64, b: f64, c: f64, d: f64| {
+                a.min(b) - c.max(d) > limit || c.min(d) - a.max(b) > limit
+            };
+            if separated(p0.x, p1.x, q0.x, q1.x)
+                || separated(p0.y, p1.y, q0.y, q1.y)
+                || separated(p0.z, p1.z, q0.z, q1.z)
+            {
+                continue;
+            }
             let (sa, sb, dist) = segment_segment_closest(p0, p1, q0, q1);
-            if dist > (la + lb) * 0.25 + TOL * 4.0 {
+            if dist > limit {
                 continue;
             }
             let ta = ta0 + (ta1 - ta0) * sa;
