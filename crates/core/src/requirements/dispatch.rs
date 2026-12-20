@@ -528,6 +528,7 @@ async fn plan_chunk(
                 .is_some_and(|current| Arc::ptr_eq(current, &worker))
         {
             ws.worker = None;
+            ws.worker_binary = None;
         }
     }
     let data = result?["data"].clone();

@@ -282,6 +282,7 @@ struct Workspace {
     display_epoch: Arc<String>,
     stored: StoredWorkspace,
     worker: Option<Arc<Mutex<Worker>>>,
+    worker_binary: Option<crate::worker::WorkerBinary>,
     worker_last_used: u64,
     cancellation: HashMap<String, watch::Sender<bool>>,
     recovery_drifted: std::collections::HashSet<String>,
@@ -580,6 +581,7 @@ impl Core {
                 motion: None,
                 stored,
                 worker: None,
+                worker_binary: None,
                 worker_last_used: 0,
                 cancellation: HashMap::new(),
                 recovery_drifted: std::collections::HashSet::new(),
@@ -801,6 +803,7 @@ impl Core {
     /// skip-source authoritative reuse so recovery drift can be accepted.
     pub async fn rebuild(&self, workspace_id: &str, base: &str, actor: &str) -> Result<Job> {
         let _memory = self.pin_workspace(workspace_id).await?;
+        self.retire_stale_worker(workspace_id).await;
         let draft = {
             let mut workspaces = self.workspace(workspace_id).await?;
             self.ensure_actor_active(actor)?;
@@ -1547,11 +1550,13 @@ impl Core {
                 ws.stored = next;
                 if let Some(worker) = candidate {
                     ws.motion = candidate_motion;
+                    ws.worker_binary = worker.binary().cloned();
                     ws.worker = Some(Arc::new(Mutex::new(worker)));
                     ws.worker_last_used = self.worker_cache.next_use();
                 } else if stl_model::is_mesh(&ws.stored.current_revision().model) {
                     ws.motion = candidate_motion;
                     ws.worker = None;
+                    ws.worker_binary = None;
                 }
             }
             Err(error) => {
@@ -1743,6 +1748,7 @@ impl Core {
                     .is_some_and(|current| Arc::ptr_eq(current, &worker))
                 {
                     ws.worker = None;
+                    ws.worker_binary = None;
                 }
             }
             result?["data"].clone()

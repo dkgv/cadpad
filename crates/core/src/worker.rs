@@ -261,11 +261,44 @@ fn native_worker_executable(executable: &Path) -> bool {
         .is_some_and(|name| name.contains("cadpad-native-worker"))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorkerBinary {
+    executable: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl WorkerBinary {
+    pub(crate) fn capture(executable: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(executable).ok()?;
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            executable: executable.to_path_buf(),
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            device: metadata.dev(),
+            #[cfg(unix)]
+            inode: metadata.ino(),
+        })
+    }
+
+    pub(crate) fn matches(&self, executable: &Path) -> bool {
+        Self::capture(executable).is_some_and(|current| current == *self)
+    }
+}
+
 pub struct Worker {
     child: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     generation: String,
+    binary: Option<WorkerBinary>,
     sequence: u64,
     native: bool,
     pub cache: PathBuf,
@@ -345,6 +378,7 @@ impl Worker {
         admission: Option<crate::native_admission::Slot>,
     ) -> Result<Self> {
         config.limits.validate()?;
+        let binary = WorkerBinary::capture(&config.executable);
         let source = run.as_ref().map(|run| run.source.clone());
         let mut leases = vec![crate::cache::Lease::shared(&cache)?];
         if let Some(run) = run {
@@ -511,6 +545,7 @@ impl Worker {
             input,
             output,
             generation,
+            binary,
             sequence: 0,
             native: native_worker_executable(&config.executable),
             cache,
@@ -741,6 +776,9 @@ impl Worker {
     pub async fn stop(&mut self) -> Result<()> {
         self.stop_report().await?;
         Ok(())
+    }
+    pub(crate) fn binary(&self) -> Option<&WorkerBinary> {
+        self.binary.as_ref()
     }
     async fn stop_report(&mut self) -> Result<Option<crate::worker_limits::Report>> {
         #[cfg(unix)]

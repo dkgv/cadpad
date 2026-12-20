@@ -222,6 +222,36 @@ impl Core {
             .await
     }
 
+    pub(crate) async fn retire_stale_worker(&self, workspace: &str) {
+        let retired = {
+            let Ok(mut workspaces) = self.workspace(workspace).await else {
+                return;
+            };
+            let Some(ws) = workspaces.get_mut(workspace) else {
+                return;
+            };
+            let current = crate::native::worker_config(&self.config).map(|config| config.executable);
+            let stale = ws.worker_binary.as_ref().is_some_and(|binary| {
+                current
+                    .as_deref()
+                    .is_none_or(|executable| !binary.matches(executable))
+            });
+            if stale {
+                let retired = ws.worker.take();
+                ws.worker_binary = None;
+                retired
+            } else {
+                None
+            }
+        };
+        if let Some(worker) = retired
+            && let Ok(mutex) = Arc::try_unwrap(worker)
+        {
+            let mut worker = mutex.into_inner();
+            let _ = worker.stop().await;
+        }
+    }
+
     async fn worker_for_revision(
         &self,
         workspace: &str,
@@ -230,6 +260,7 @@ impl Core {
         purpose: WorkerPurpose,
     ) -> Result<crate::worker_cache::WorkerUse> {
         let _memory = self.pin_workspace(workspace).await?;
+        self.retire_stale_worker(workspace).await;
         let recovery = {
             let workspaces = self.workspace(workspace).await?;
             let ws = workspaces
@@ -370,6 +401,7 @@ impl Core {
         if !share_worker {
             return Ok(self.worker_cache.private_use(worker));
         }
+        ws.worker_binary = worker.binary().cloned();
         ws.worker = Some(Arc::new(Mutex::new(worker)));
         Ok(self.worker_cache.acquire(ws).unwrap())
     }
@@ -637,6 +669,7 @@ impl Core {
                     .is_some_and(|current| Arc::ptr_eq(current, &worker))
                 {
                     ws.worker = None;
+                    ws.worker_binary = None;
                 }
             }
             result

@@ -279,6 +279,7 @@ impl Core {
                 motion: None,
                 stored,
                 worker: None,
+                worker_binary: None,
                 worker_last_used: 0,
                 cancellation: HashMap::new(),
                 recovery_drifted: std::collections::HashSet::new(),

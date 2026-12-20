@@ -1732,6 +1732,7 @@ impl Core {
                     recovery: std::sync::Arc::new(tokio::sync::Mutex::new(())),
                     display_epoch: std::sync::Arc::new(crate::id()),
                     worker: None,
+                    worker_binary: None,
                     worker_last_used: 0,
                     cancellation: std::collections::HashMap::new(),
                     recovery_drifted: std::collections::HashSet::new(),
