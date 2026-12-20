@@ -2,8 +2,6 @@ import React, {useState} from 'react';
 import {Icon} from './ui';
 
 export type ModelImage={data:string;mime:string;name:string};
-/** One generated version; the label is shown on its button. */
-export type ModelVersionChoice={label:string;title?:string};
 /** One past Cadpad Cloud generation pulled from the backend. */
 export type CloudHistoryItem={id:string;filename?:string|null;prompt?:string|null;created_at?:string|null;status?:string|null};
 
@@ -20,15 +18,12 @@ export function readModelImage(file:File):Promise<ModelImage>{
   });
 }
 
-export function ImageToModel({signedIn,signingIn,image,guidance,generating,versions,staged,disabled,history=[],historyLoading=false,historyError,onSignIn,onChoose,onFile,onClear,onGuidance,onGenerate,onVersion,onDismissVersions,onSelectHistory}:{
+export function ImageToModel({signedIn,signingIn,image,guidance,generating,cancelling=false,history=[],historyLoading=false,historyError,onSignIn,onChoose,onFile,onClear,onGuidance,onGenerate,onCancel,onSelectHistory}:{
   /** null while the keychain check is pending. */
   signedIn:boolean|null;signingIn:boolean;
-  image:ModelImage|null;guidance:string;generating:boolean;
-  versions:ModelVersionChoice[];staged:number;
-  /** No open model, or another change or build is running. */
-  disabled:boolean;
+  image:ModelImage|null;guidance:string;generating:boolean;cancelling?:boolean;
   history?:CloudHistoryItem[];historyLoading?:boolean;historyError?:string;
-  onSignIn:()=>void;onChoose:()=>void;onFile:(file:File)=>void;onClear:()=>void;onGuidance:(value:string)=>void;onGenerate:()=>void;onVersion:(index:number)=>void;onDismissVersions:()=>void;
+  onSignIn:()=>void;onChoose:()=>void;onFile:(file:File)=>void;onClear:()=>void;onGuidance:(value:string)=>void;onGenerate:()=>void;onCancel?:()=>void;
   onSelectHistory?:(item:CloudHistoryItem)=>void;
 }){
   const [dropDepth,setDropDepth]=useState(0);
@@ -47,7 +42,7 @@ export function ImageToModel({signedIn,signingIn,image,guidance,generating,versi
   return <aside className="image-model-panel inspector-page" id="panel-image" aria-label="Cadpad Cloud" tabIndex={-1}
     onPaste={event=>{if((event.target as HTMLElement).closest('textarea'))return;const file=firstImage(event.clipboardData.items);if(file&&!generating){event.preventDefault();onFile(file);}}}>
     <div className="image-model-content">
-      <p className="muted">Turn a photo, sketch or screenshot into an editable model in the open document.</p>
+      <p className="muted">Turn a photo, sketch or screenshot into an new editable model.</p>
       {signedIn===false&&<section className="image-model-signin">
         <strong>Sign in to Cadpad</strong>
         <p className="muted">Images are processed by Cadpad Cloud.</p>
@@ -68,16 +63,13 @@ export function ImageToModel({signedIn,signingIn,image,guidance,generating,versi
         <span>Guidance <small>optional</small></span>
         <textarea value={guidance} disabled={generating} placeholder="e.g. a wall bracket, 3 mm thick, two M4 holes" onChange={event=>onGuidance(event.target.value)}/>
       </label>
-      <button type="button" className="primary-button image-model-generate" disabled={!image||generating||disabled||signedIn===false} onClick={onGenerate}>
-        {generating?<><span className="cloud-spinner" aria-hidden="true"/>Generating…</>:<><Icon name="sparkles" size={14}/>Generate model</>}
-      </button>
-      {generating&&<p className="muted" role="status">This can take a minute or two. The result is imported into the current model.</p>}
-      {!generating&&disabled&&image&&<p className="muted">Open a model and wait for any build to finish before generating.</p>}
-      {!!versions.length&&<section className="image-model-versions" aria-label="Generated versions">
-        <header><strong>Versions</strong><button type="button" className="icon-button" aria-label="Dismiss generated versions" onClick={onDismissVersions}><Icon name="close" size={13}/></button></header>
-        <p className="muted">Pick the version closest to your image. Each choice is imported into the model as its own part.</p>
-        <div className="image-model-version-list">{versions.map((version,index)=><button key={index} type="button" className={index===staged?'is-active':''} aria-pressed={index===staged} title={version.title} disabled={generating||disabled&&index!==staged} onClick={()=>onVersion(index)}>{version.label}</button>)}</div>
-      </section>}
+      <div className="image-model-generate-row">
+        <button type="button" className="primary-button image-model-generate" disabled={!image||generating||signedIn===false} onClick={onGenerate}>
+          {generating?<><span className="cloud-spinner" aria-hidden="true"/>Generating…</>:<><Icon name="sparkles" size={14}/>Generate model</>}
+        </button>
+        {generating&&<button type="button" className="image-model-cancel" disabled={cancelling||!onCancel} onClick={onCancel}>{cancelling?'Canceling…':'Cancel'}</button>}
+      </div>
+      {generating&&<p className="muted" role="status">This can take a minute or two. Keep working — you'll be asked to pick a version when it's ready.</p>}
       <section className="image-model-history" aria-label="History">
         <header className="image-model-history-heading">
           <button type="button" aria-expanded={historyOpen} aria-controls="image-model-history-body" onClick={()=>setHistoryOpen(open=>!open)}>

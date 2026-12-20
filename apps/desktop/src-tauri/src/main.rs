@@ -6,8 +6,9 @@ mod frontend_assets;
 mod menus;
 use builtin::{
     agent_chat, agent_conversation, agent_models, agent_rate_message, agent_revert_chat,
-    agent_settings, agent_start, agent_stop, agent_turn, cloud_account, cloud_generate,
-    cloud_generate_into_workspace, cloud_settings, cloud_sign_in, cloud_stage_variant,
+    agent_settings, agent_start, agent_stop, agent_turn, cloud_account, cloud_cancel_generate,
+    cloud_generate, cloud_history, cloud_import_variant, cloud_job, cloud_prepare_variants,
+    cloud_rate_generation, cloud_settings, cloud_sign_in,
     configure_agent, connect_agent, forget_agent_key, forget_cloud_key, set_agent_max_reply_tokens,
     set_agent_turn_timeout,
 };
@@ -321,6 +322,7 @@ fn main() {
             menus::install(app)?;
             app.manage(files::PendingProjectFolder::default());
             app.manage(files::ActiveExportCancel::default());
+            app.manage(builtin::ActiveCloudGeneration::default());
             app.manage(subscriptions::Subscriptions::default());
             app.manage(project_watch::ProjectWatchers::default());
             let (finished, status) = watch::channel(None);
@@ -438,11 +440,15 @@ fn main() {
             connect_agent,
             cloud_settings,
             cloud_account,
+            cloud_history,
             forget_cloud_key,
             cloud_sign_in,
             cloud_generate,
-            cloud_generate_into_workspace,
-            cloud_stage_variant
+            cloud_cancel_generate,
+            cloud_job,
+            cloud_prepare_variants,
+            cloud_import_variant,
+            cloud_rate_generation
         ])
         .run(tauri::generate_context!())
         .expect("Cadpad failed to launch");

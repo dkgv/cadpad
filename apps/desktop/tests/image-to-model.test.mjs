@@ -40,6 +40,17 @@ test('Cadpad Cloud tab includes a collapsible History section that is empty by d
   assert.ok(itemButton,'history item renders when provided');
   await act(async()=>{itemButton.click();});
   assert.deepEqual(selected,history);
+
+  let cancelled=0;
+  await act(async()=>root.render(React.createElement(ImageToModel,{...baseProps,generating:true,onCancel:()=>{cancelled+=1;}})));
+  const generate=document.querySelector('.image-model-generate');
+  const cancel=document.querySelector('.image-model-cancel');
+  assert.ok(generate?.disabled,'generate is disabled while running');
+  assert.ok(cancel,'cancel button appears next to generate while running');
+  assert.equal(cancel.parentElement,generate.parentElement,'cancel sits beside generate');
+  assert.equal(cancel.textContent,'Cancel');
+  await act(async()=>{cancel.click();});
+  assert.equal(cancelled,1,'cancel invokes the cancel handler');
  }finally{
   await act(async()=>root.unmount());
   await rm(directory,{recursive:true,force:true});

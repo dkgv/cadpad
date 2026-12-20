@@ -1,11 +1,43 @@
 use cadpad_agent::cloud::CloudService;
 use cadpad_agent::service::AgentService;
-use crate::files::{decode_base64, import_generated};
+use crate::files::{decode_base64, import_generated, native_project_entry};
 use cadpad_core::{Core, Error, error_value};
 use serde_json::{Value, json};
 use tauri::{State, ipc::Channel};
+use tokio::sync::watch;
+
 fn error(error: Error) -> Value {
     error_value(&error)
+}
+
+/// Lets the Cadpad Cloud panel stop an in-flight image→CAD generation.
+#[derive(Default)]
+pub struct ActiveCloudGeneration(std::sync::Mutex<Option<watch::Sender<bool>>>);
+
+struct CloudGenerationGuard<'a>(&'a ActiveCloudGeneration);
+
+impl Drop for CloudGenerationGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.0.lock().unwrap() = None;
+    }
+}
+
+fn begin_cloud_generation(
+    cancel: &ActiveCloudGeneration,
+) -> (watch::Receiver<bool>, CloudGenerationGuard<'_>) {
+    let (sender, receive) = watch::channel(false);
+    *cancel.0.lock().unwrap() = Some(sender);
+    (receive, CloudGenerationGuard(cancel))
+}
+
+#[tauri::command]
+pub fn cloud_cancel_generate(cancel: State<'_, ActiveCloudGeneration>) -> bool {
+    cancel
+        .0
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|sender| sender.send(true).is_ok())
 }
 #[tauri::command]
 pub async fn agent_settings(agent: State<'_, AgentService>) -> Result<Value, Value> {
@@ -188,6 +220,36 @@ pub async fn cloud_account(cloud: State<'_, CloudService>) -> Result<Value, Valu
 }
 
 #[tauri::command]
+pub async fn cloud_history(cloud: State<'_, CloudService>) -> Result<Value, Value> {
+    cloud.image_history().await.map_err(error)
+}
+
+#[tauri::command]
+pub async fn cloud_job(
+    cloud: State<'_, CloudService>,
+    job_id: String,
+) -> Result<Value, Value> {
+    cloud.image_job(&job_id).await.map_err(error)
+}
+
+/// Send the user's pick (or `ranking: []` for "none fit") for one generation.
+#[tauri::command]
+pub async fn cloud_rate_generation(
+    cloud: State<'_, CloudService>,
+    job_id: String,
+    ranking: Vec<String>,
+    presented_order: Vec<String>,
+    comment: Option<String>,
+    none_fit: Option<bool>,
+) -> Result<(), Value> {
+    cloud
+        .rate_image_job(&job_id, ranking, presented_order, comment, none_fit.unwrap_or(false))
+        .await
+        .map(|_| ())
+        .map_err(error)
+}
+
+#[tauri::command]
 pub async fn forget_cloud_key(cloud: State<'_, CloudService>) -> Result<(), Value> {
     cloud.forget_key().await.map_err(error)
 }
@@ -201,74 +263,200 @@ pub async fn cloud_sign_in(cloud: State<'_, CloudService>) -> Result<Value, Valu
 #[tauri::command]
 pub async fn cloud_generate(
     cloud: State<'_, CloudService>,
+    cancel: State<'_, ActiveCloudGeneration>,
     image_base64: String,
     mime_type: Option<String>,
     prompt: Option<String>,
     filename: Option<String>,
 ) -> Result<Value, Value> {
-    let image = decode_base64(&image_base64).map_err(error)?;
-    cloud
-        .generate_from_image(
-            image,
-            mime_type.unwrap_or_else(|| "image/png".into()),
-            prompt,
-            filename,
-        )
-        .await
-        .map_err(error)
+    let generated = {
+        let (receive, _guard) = begin_cloud_generation(&*cancel);
+        let image = decode_base64(&image_base64).map_err(error)?;
+        cloud
+            .generate_from_image_cancellable(
+                image,
+                mime_type.unwrap_or_else(|| "image/png".into()),
+                prompt,
+                filename,
+                receive,
+            )
+            .await
+            .map_err(error)?
+    };
+    Ok(generated.unwrap_or_else(|| json!({"cancelled": true})))
 }
 
-/// `{job, import}` for the frontend: the build job lives either at `job` or is the value itself.
-fn staged_response(imported: Value) -> (Value, Value) {
-    let job = imported.get("job").cloned().unwrap_or_else(|| imported.clone());
-    (job, imported)
-}
-
-/// Generate geometry from an image and import its STEP/STL into the open workspace.
-#[tauri::command]
-pub async fn cloud_generate_into_workspace(
-    cloud: State<'_, CloudService>,
-    core: State<'_, Core>,
-    workspace: String,
-    image_base64: String,
-    mime_type: Option<String>,
-    prompt: Option<String>,
-    filename: Option<String>,
-) -> Result<Value, Value> {
-    let image = decode_base64(&image_base64).map_err(error)?;
-    let generated = cloud
-        .generate_from_image(
-            image,
-            mime_type.unwrap_or_else(|| "image/png".into()),
-            prompt,
-            filename,
-        )
+/// Wait for the build job inside an import/edit reply and fail unless it succeeded.
+async fn settle_job(core: &Core, workspace: &str, job: &Value) -> Result<Value, Value> {
+    let id = job
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| error(Error::domain("BUILD_FAILED", "The import did not start a build")))?;
+    let done = core
+        .wait_job(workspace, id, std::time::Duration::from_secs(180), "local-user")
         .await
         .map_err(error)?;
-    let label = generated
+    if done.state != cadpad_core::JobState::Succeeded {
+        let message = done.diagnostics["message"]
+            .as_str()
+            .unwrap_or("The generated geometry did not build")
+            .to_string();
+        return Err(error(Error::domain("BUILD_FAILED", message)));
+    }
+    serde_json::to_value(&done)
+        .map_err(|failure| error(Error::domain("BUILD_FAILED", failure.to_string())))
+}
+
+/// Import one generation variant into `workspace` as its own part and wait for the build.
+/// `expect_entry` guards against importing into any model other than the one just created;
+/// `replace_starter` drops the untouched starter box of a freshly created model afterwards.
+async fn stage_variant(
+    core: &Core,
+    workspace: &str,
+    variant: &Value,
+    label: &str,
+    expect_entry: Option<&str>,
+    replace_starter: bool,
+) -> Result<(), Value> {
+    let before = core.get_project(workspace).await.map_err(error)?;
+    if let Some(expected) = expect_entry
+        && native_project_entry(&before) != Some(expected)
+    {
+        return Err(error(Error::domain(
+            "INVALID_REQUEST",
+            "The new model is not open yet, so the generated geometry was not imported",
+        )));
+    }
+    let starter = replace_starter
+        && before
+            .pointer("/model/parts")
+            .and_then(Value::as_array)
+            .is_some_and(|parts| parts.len() == 1 && parts[0]["name"] == "body");
+    let imported = import_generated(core, workspace, variant, label).await?;
+    let job = imported.get("job").cloned().unwrap_or(imported);
+    settle_job(core, workspace, &job).await?;
+    if starter {
+        // Best effort: a leftover starter box is harmless, a failed cleanup must not lose the import.
+        let revision = core
+            .get_project(workspace)
+            .await
+            .ok()
+            .and_then(|project| project["revision"].as_str().map(str::to_owned));
+        if let Some(revision) = revision
+            && let Ok((_, _, Some(job))) = core
+                .edit_native(
+                    workspace,
+                    &revision,
+                    None,
+                    cadpad_core::native::Edit::RemovePart { part: "part:body".into() },
+                    true,
+                    "cloud-generate",
+                )
+                .await
+        {
+            let job = serde_json::to_value(&job).unwrap_or(Value::Null);
+            let _ = settle_job(core, workspace, &job).await;
+        }
+    }
+    Ok(())
+}
+
+/// The winner followed by up to two alternates, each a self-contained generation variant.
+fn generation_variants(generation: &Value) -> Vec<Value> {
+    let mut winner = generation.clone();
+    let alternates = winner
+        .as_object_mut()
+        .and_then(|map| map.remove("alternates"));
+    let mut variants = vec![winner];
+    if let Some(Value::Array(alternates)) = alternates {
+        variants.extend(alternates);
+    }
+    variants.truncate(3);
+    variants
+}
+
+fn variant_option_id(variant: &Value, index: usize) -> String {
+    variant
+        .get("option_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("opt_{index}"))
+}
+
+/// Stage every variant of a generation in its own hidden native scratch workspace,
+/// in parallel, so the choice dialog can preview each one. A variant that fails to
+/// import or build carries an `error` and no `workspace`; the others stay usable.
+#[tauri::command]
+pub async fn cloud_prepare_variants(
+    core: State<'_, Core>,
+    generation: Value,
+    name: Option<String>,
+) -> Result<Value, Value> {
+    let title = name
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "Generated model".into());
+    let short: String = generation
         .get("job_id")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .chars()
         .take(8)
-        .collect::<String>();
-    let (job, imported) = staged_response(import_generated(&core, &workspace, &generated, &label).await?);
-    Ok(json!({"generation": generated, "job": job, "import": imported}))
+        .collect();
+    let core = core.inner().clone();
+    let mut staged = Vec::new();
+    for (index, variant) in generation_variants(&generation).into_iter().enumerate() {
+        let meta = json!({
+            "option_id": variant_option_id(&variant, index),
+            "label": format!("Option {}", index + 1),
+            "member": variant.get("member").cloned().unwrap_or(Value::Null),
+            "model": variant.get("model").cloned().unwrap_or(Value::Null),
+        });
+        let label = format!("{short}-{}", index + 1);
+        let core = core.clone();
+        let title = title.clone();
+        let handle = tauri::async_runtime::spawn(async move {
+            let workspace = core
+                .create_native_workspace("local-user", &title)
+                .await
+                .map_err(error)?;
+            match stage_variant(&core, &workspace, &variant, &label, None, true).await {
+                Ok(()) => Ok(workspace),
+                Err(failure) => {
+                    let _ = core.forget_workspace(&workspace).await;
+                    Err(failure)
+                }
+            }
+        });
+        staged.push((meta, handle));
+    }
+    let mut prepared = Vec::new();
+    for (mut meta, handle) in staged {
+        match handle.await {
+            Ok(Ok(workspace)) => meta["workspace"] = json!(workspace),
+            Ok(Err(failure)) => {
+                meta["error"] = failure
+                    .get("message")
+                    .cloned()
+                    .unwrap_or_else(|| json!("Couldn't import this option"));
+            }
+            Err(_) => meta["error"] = json!("Couldn't import this option"),
+        }
+        prepared.push(meta);
+    }
+    Ok(Value::Array(prepared))
 }
 
-/// Import a cloud generation variant (an `alternates[]` entry from a previous
-/// generation response) into the workspace, then build.
+/// Import the chosen variant into a project model that was just created, as its own part.
+/// Refuses unless `workspace` is exactly the model at `entry`.
 #[tauri::command]
-pub async fn cloud_stage_variant(
+pub async fn cloud_import_variant(
     core: State<'_, Core>,
     workspace: String,
+    entry: String,
     variant: Value,
-) -> Result<Value, Value> {
-    let label = variant
-        .get("member")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let (job, imported) = staged_response(import_generated(&core, &workspace, &variant, &label).await?);
-    Ok(json!({"variant": variant, "job": job, "import": imported}))
+    label: Option<String>,
+) -> Result<(), Value> {
+    let label = label.unwrap_or_default();
+    stage_variant(&core, &workspace, &variant, &label, Some(&entry), true).await
 }

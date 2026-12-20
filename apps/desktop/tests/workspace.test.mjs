@@ -127,6 +127,7 @@ beforeEach(async()=>{
     if(command==='find_model_face'&&args.model&&Object.keys(args.model).some(key=>key!=='entry'&&key!=='builder'))throw `invalid args \`model\` for command \`find_model_face\`: unknown field`;
     if(command==='find_model_face')return {fit:'exact',face:{face:`${args.entity.instance_id}.${args.entity.entity_id.replace(':','_')}`}};
     if(command==='model_history')return [];
+    if(command==='cloud_history')return [];
     return {id:'job-1',state:'succeeded',diagnostics:{}};
   }};globalThis.__cadpadUiHarness=harness;
   root=createRoot(document.getElementById('root'));await act(async()=>{root.render(React.createElement(App));});await flush();
@@ -1887,13 +1888,100 @@ test('dropping an image onto the assistant pane attaches it to the next prompt',
   }
 });
 
+test('Cadpad Cloud history loads past generations and opens the variant dialog for a selected one',async()=>{
+  const original=harness.invoke.bind(harness);
+  harness.invoke=async(command,args)=>{
+    if(command==='cloud_settings')return {base_url:'https://api.cadpad.app',configured:true,credential_storage:'system_keychain'};
+    if(command==='cloud_history'){
+      harness.calls.push([command,args]);
+      return [
+        {id:'job-old',prompt:'old bracket',status:'succeeded',created_at:'2026-12-17T13:25:24Z'},
+        {id:'job-failed',prompt:'failed run',status:'failed',created_at:'2026-12-17T12:00:00Z'},
+      ];
+    }
+    if(command==='cloud_job'){
+      harness.calls.push([command,args]);
+      return {job_id:args.jobId,option_id:'opt_0',format:'step',entry_point:'model.step',source:'',assets:[],alternates:[]};
+    }
+    if(command==='cloud_prepare_variants'){
+      harness.calls.push([command,args]);
+      return [{option_id:'opt_0',label:'Option 1',error:'Couldn\'t import this option'}];
+    }
+    return original(command,args);
+  };
+  await mountWorkbench();
+  await click(document.getElementById('tab-image'));
+  await flush(30);
+  const toggle=document.querySelector('.image-model-history-heading button');
+  assert.ok(toggle,'history section exists in the Cadpad Cloud panel');
+  await click(toggle);
+  assert.match(document.getElementById('image-model-history-body')?.textContent??'',/old bracket/);
+  assert.doesNotMatch(document.getElementById('image-model-history-body')?.textContent??'',/failed run/);
+  assert.equal(document.querySelector('.image-model-history-count')?.textContent,'1');
+  const item=document.querySelector('.image-model-history-item');
+  assert.ok(item,'completed generation renders in history');
+  await click(item);
+  await flush(30);
+  const fetched=harness.calls.findLast(([name])=>name==='cloud_job');
+  assert.ok(fetched,'selecting history fetches the generation');
+  assert.equal(fetched[1].jobId,'job-old');
+  assert.ok(harness.calls.some(([name])=>name==='cloud_prepare_variants'),'its variants are staged for preview');
+  assert.match(document.querySelector('.cloud-variants-dialog')?.textContent??'',/Choose a generated model/);
+});
+
+test('Cadpad Cloud history does not touch the focused model view',async()=>{
+  const original=harness.invoke.bind(harness),views=new Map();
+  const files=[{path:'cad/crank.py',description:'Crank',diagnostic:null,builders:[{id:'crank',label:'crank()',kind:'geometry_candidate',available:true,reason:'',line:1}]}];
+  let stageCalls=0;
+  harness.invoke=async(command,args)=>{
+    if(command==='project_source_index')return {files};
+    if(command==='workspaces')return [{workspace_id:'workspace-1',name:'Rail assembly',running:0},...[...views.values()].map(project=>({workspace_id:project.workspace_id,name:project.name,running:0,model_parent:'workspace-1'}))];
+    if(command==='open_project_model'){
+      harness.calls.push([command,args]);
+      const project=fixture();project.workspace_id='view-crank';project.revision='crank-r1';project.saved_revision='r1';project.model_parent='workspace-1';project.model_source_dirty=false;
+      project.model_entry={entry:args.entry,builder:args.builder};
+      project.motion={...project.motion,workspace_id:project.workspace_id,revision:project.revision};
+      project.model.parts=[{...project.model.parts[0],id:'crank',instance_id:'crank',name:'crank'}];
+      project.activity=[{id:'initial-build',state:'succeeded',diagnostics:{}}];
+      views.set(project.workspace_id,project);
+      return {project:structuredClone(project),job:project.activity[0]};
+    }
+    if(command==='project'&&views.has(args.workspace))return structuredClone(views.get(args.workspace));
+    if(command==='cloud_settings')return {base_url:'https://api.cadpad.app',configured:true,credential_storage:'system_keychain'};
+    if(command==='cloud_history')return [{id:'job-old',prompt:'old bracket',status:'succeeded',created_at:'2026-12-17T13:25:24Z'}];
+    if(command==='cloud_job'){
+      harness.calls.push([command,args]);
+      return {job_id:args.jobId,option_id:'opt_0',format:'step',entry_point:'model.step',source:'',assets:[],alternates:[]};
+    }
+    if(command==='cloud_prepare_variants'){
+      harness.calls.push([command,args]);
+      return [{option_id:'opt_0',label:'Option 1',error:'Couldn\'t import this option'}];
+    }
+    return original(command,args);
+  };
+  await mountWorkbench();await flush(20);
+  await expandModelFolders('cad');
+  await click([...document.querySelectorAll('#panel-model .library-part-link')].find(button=>button.querySelector('.library-model-name')?.textContent==='Crank'));
+  await flush(30);
+  assert.equal(harness.calls.findLast(([name])=>name==='open_project_model')?.[1].builder,'crank');
+  await click(document.getElementById('tab-image'));await flush(30);
+  const toggle=document.querySelector('.image-model-history-heading button');
+  assert.ok(toggle,'Cadpad Cloud history is available in the shared chrome');
+  await click(toggle);await flush(10);
+  const item=()=>document.querySelector('.image-model-history-item');
+  await click(item());await flush(20);
+  assert.equal(harness.calls.filter(([name])=>name==='cloud_job').length,1);
+  assert.ok(document.querySelector('.cloud-variants-dialog'),'history opens the variant dialog instead of importing');
+  assert.equal(harness.calls.some(([name])=>name==='cloud_import_variant'),false,'nothing is imported into the focused model view');
+});
+
 test('an expired Cadpad Cloud key clears the session and prompts a fresh sign-in',async()=>{
   const originalInvoke=harness.invoke.bind(harness);
   let signedIn=true;
   harness.invoke=async(command,args)=>{
     if(command==='cloud_settings')return {base_url:'https://api.cadpad.app',configured:signedIn,credential_storage:'system_keychain'};
     if(command==='cloud_account')return signedIn?{email:'ada@example.com'}:Promise.reject({code:'LLM_NOT_CONFIGURED',message:'Your Cadpad Cloud session expired. Sign in again.'});
-    if(command==='cloud_generate_into_workspace'){
+    if(command==='cloud_generate'){
       harness.calls.push([command,args]);
       signedIn=false;
       throw {code:'LLM_NOT_CONFIGURED',message:'Your Cadpad Cloud session expired. Sign in again.'};
@@ -1915,7 +2003,7 @@ test('an expired Cadpad Cloud key clears the session and prompts a fresh sign-in
     assert.ok(document.querySelector('.composer-image'));
     await click(document.querySelector('.composer-image-action'));
     await flush(30);
-    const call=harness.calls.findLast(([name])=>name==='cloud_generate_into_workspace');
+    const call=harness.calls.findLast(([name])=>name==='cloud_generate');
     assert.ok(call,'the image is sent to Cadpad Cloud');
     assert.match(document.querySelector('.app-alert-toast')?.textContent??'',/session expired/i);
     assert.ok(document.querySelector('.composer-image'),'the attached image stays available for retry after signing in');

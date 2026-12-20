@@ -519,7 +519,7 @@ fn import_kind(name: &str) -> Result<ImportKind, Value> {
         _ => Err(dialog_error("Choose a STEP or STL file")),
     }
 }
-fn native_project_entry(project: &Value) -> Option<&str> {
+pub(crate) fn native_project_entry(project: &Value) -> Option<&str> {
     let candidate = project
         .pointer("/model_entry/entry")
         .and_then(Value::as_str)

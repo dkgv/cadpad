@@ -43,6 +43,7 @@ import type {SlashCommand} from './slash-commands';
 import {resetSourceCatalogCache} from './source-catalog';
 import {QuickModelSelector} from './quick-model';
 import {ExportDialog,type ExportChoice,type ExportFormat,type PlatePart} from './export-dialog';
+import {CloudVariantsDialog,modelFileStem,uniqueModelPath,type CloudDestination,type CloudVariant} from './cloud-variants-dialog';
 import {MigrationAssistant,buildMigrationPrompt,type LegacyProjectScan,type MigrationDestination,type MigrationStage} from './migration-assistant';
 import {LiveReply,FinishedReply,Markdown,ChatLinks,type AgentStep} from './agent-steps';
 import {useDockDrag} from './dock-drag';
@@ -140,8 +141,11 @@ function rewrap(wrapped:string|undefined,display:string|undefined,next:string):{
 }
 const MAX_FOLDERS=8;
 /** A cloud image→CAD result (the winner or an `alternates[]` entry); only its geometry assets are used. */
-type CloudVersion={member?:string;model?:string|null;format?:string;entry_point?:string;source?:string;assets?:unknown[]};
+type CloudVersion={option_id?:string;member?:string;model?:string|null;format?:string;entry_point?:string;source?:string;assets?:unknown[]};
 type CloudGeneration=CloudVersion&{job_id:string;alternates?:CloudVersion[]};
+type CloudGenerateResult={cancelled:true}|CloudGeneration;
+/** A finished generation waiting for the user's pick; each variant is staged in a hidden scratch model for its preview. */
+type CloudChoice={token:number;generation:CloudGeneration;image:ModelImage|null;preparing:boolean;variants:CloudVariant[];failure?:string;creating:boolean};
 const entityKey=(entity:Entity)=>`${entity.revision}|${entity.instance_id}|${entity.entity_id}`;
 type ViewStatus={workspace:string;revision:string;generation?:string;phase:'loading'|'ready'|'missing'|'failed';message?:string};
 type CameraAction=ViewCubeDirection|'fit';
@@ -205,12 +209,17 @@ export function App({host}:{host?:SessionHost}={}) {
   const [attachedImage,setAttachedImage]=useState<AttachedImage|null>(null);
   const [imageDropDepth,setImageDropDepth]=useState(0);
   // Versions from the last image→CAD generation; `staged` indexes the one in the model.
-  const [cloudVersions,setCloudVersions]=useState<{workspace:string;versions:CloudVersion[];staged:number}|null>(null);
+  const [cloudChoice,setCloudChoice]=useState<CloudChoice|null>(null);
+  const cloudChoiceToken=useRef(0);
+  const cloudChoiceRef=useRef<CloudChoice|null>(null);cloudChoiceRef.current=cloudChoice;
   const [cloudGenerating,setCloudGenerating]=useState(false);
+  const [cloudCancelling,setCloudCancelling]=useState(false);
   // Cadpad Cloud panel: the image to send and optional guidance text.
   const [cloudImage,setCloudImage]=useState<ModelImage|null>(null),[cloudGuidance,setCloudGuidance]=useState('');
-  // Past Cadpad Cloud generations; will be pulled from the backend.
-  const [cloudHistory]=useState<CloudHistoryItem[]>([]);
+  // Past Cadpad Cloud generations; pulled from the backend.
+  const [cloudHistory,setCloudHistory]=useState<CloudHistoryItem[]>([]);
+  const [cloudHistoryLoading,setCloudHistoryLoading]=useState(false);
+  const [cloudHistoryError,setCloudHistoryError]=useState<string|undefined>(undefined);
   // Explorer folders attached to the next message, as project-relative paths.
   const [folderReferences,setFolderReferences]=useState<string[]>([]);
   function referenceFolder(path:string){
@@ -343,6 +352,17 @@ export function App({host}:{host?:SessionHost}={}) {
   const [busy,setBusy] = useState(false);
   const mutationBusy=useRef(false);
   const liveJob=useRef<Job|null>(null);
+  const liveJobWorkspace=useRef<string|null>(null);
+  /** Track which workspace the active job belongs to; the shared chrome follows the focused canvas. */
+  function assignJob(workspace:string|null|undefined,next:Job|null){
+    liveJobWorkspace.current=workspace??null;
+    liveJob.current=next;
+    setJob(next);
+  }
+  function jobRunning(workspace?:string|null){
+    const job=liveJob.current;
+    return !!job&&['queued','running'].includes(job.state)&&!!workspace&&liveJobWorkspace.current===workspace;
+  }
   const [hidden,updateHidden] = useState<Set<string>>(new Set());
   const hiddenIntent=useRef<Set<string>>(new Set());
   function setHidden(next:Set<string>){hiddenIntent.current=next;updateHidden(next);}
@@ -691,7 +711,7 @@ export function App({host}:{host?:SessionHost}={}) {
   async function restoreMessageCheckpoint(checkpointRevision:string|undefined,index:number,chatId:string,exact=false){
     const current=currentProject.current;
     if(!current)return;
-    if(liveJob.current&&['queued','running'].includes(liveJob.current.state))throw new Error('Wait for the current build to finish before changing the model.');
+    if(jobRunning(current.workspace_id))throw new Error('Wait for the current build to finish before changing the model.');
     const messages=chatId===activeChatId?chat:chatMessagesRef.current[chatId]||[];
     const ownChanges=!exact&&messages.slice(index).filter(entry=>entry.role==='user').every(entry=>entry.actor);
     if(ownChanges){
@@ -1047,7 +1067,7 @@ export function App({host}:{host?:SessionHost}={}) {
     currentMotion.current=snapshot;viewer.current?.setMotion(snapshot);setMotion(snapshot);
   }
   async function refreshMotion(){const current=currentProject.current;if(current)receiveMotion(await invoke<MotionSnapshot>('motion',{workspace:current.workspace_id,revision:current.revision}));}
-  function adopt(next:Project) { if(!sessionAlive.current)return; if(!next||typeof next.workspace_id!=='string'||typeof next.revision!=='string'||!Array.isArray(next.model?.parts)||!Array.isArray(next.activity)||!next.parameters||typeof next.parameters!=='object')throw new Error('The workspace reply is invalid. Open another project or rebuild this workspace; existing projects are unchanged.'); if(hostRef.current&&next.workspace_id!==hostRef.current.workspaceId)return; const switching=currentProject.current?.workspace_id!==next.workspace_id;const rebuilding=currentProject.current?.revision!==next.revision;activeWorkspace.current=next.workspace_id;currentProject.current=next;setProject(next);hostRef.current?.onProject(next);if(switching||rebuilding){currentMotion.current=null;if(rebuilding)setError('');}receiveMotion(next.motion);if(switching)setJob(next.activity.find(job=>['queued','running'].includes(job.state))||next.activity.at(-1)||null); }
+  function adopt(next:Project) { if(!sessionAlive.current)return; if(!next||typeof next.workspace_id!=='string'||typeof next.revision!=='string'||!Array.isArray(next.model?.parts)||!Array.isArray(next.activity)||!next.parameters||typeof next.parameters!=='object')throw new Error('The workspace reply is invalid. Open another project or rebuild this workspace; existing projects are unchanged.'); if(hostRef.current&&next.workspace_id!==hostRef.current.workspaceId)return; const switching=currentProject.current?.workspace_id!==next.workspace_id;const rebuilding=currentProject.current?.revision!==next.revision;activeWorkspace.current=next.workspace_id;currentProject.current=next;setProject(next);hostRef.current?.onProject(next);if(switching||rebuilding){currentMotion.current=null;if(rebuilding)setError('');}receiveMotion(next.motion);if(switching)assignJob(next.workspace_id,next.activity.find(job=>['queued','running'].includes(job.state))||next.activity.at(-1)||null); }
   useEffect(()=>{invoke<{workspace_id:string;name:string;running:number;model_parent?:string}[]>('workspaces').then(setWorkspaces).catch(e=>setError(message(e)));},[project?.workspace_id,project?.name,job?.state]);
   useEffect(()=>{
     if(project)updateThumbnailRevision(project.workspace_id,project.revision);
@@ -1055,11 +1075,11 @@ export function App({host}:{host?:SessionHost}={}) {
   async function switchWorkspace(workspace:string){
     if(hostRef.current){hostRef.current.onOpenWorkspace(workspace);return;}
     // Invalidate callbacks from the previous tab before awaiting IPC.
-    activeWorkspace.current=workspace;setJob(null);setSelection(null);setExternal(null);setError('');
+    activeWorkspace.current=workspace;assignJob(workspace,null);setSelection(null);setExternal(null);setError('');
     try{
       const next=await invoke<Project>('switch_project',{workspace});
       if(activeWorkspace.current!==workspace)return;
-      adopt(next);const active=next.activity.find(job=>['queued','running'].includes(job.state))||next.activity.at(-1)||null;liveJob.current=active;setJob(active);
+      adopt(next);const active=next.activity.find(job=>['queued','running'].includes(job.state))||next.activity.at(-1)||null;assignJob(next.workspace_id,active);
     }catch(e){if(activeWorkspace.current===workspace)setError(message(e));}
   }
 
@@ -1068,14 +1088,15 @@ export function App({host}:{host?:SessionHost}={}) {
     channel.onmessage=event=>{
       const current=currentProject.current;
       const focusWs=hostRef.current?.chrome?hostRef.current.focusWorkspace:'';
-      if(focusWs&&event.workspace_id===focusWs&&focusWs!==current?.workspace_id){
-        if(event.job)setFocusJob({workspace:focusWs,job:event.job});
+      const focusedOther=!!focusWs&&focusWs!==current?.workspace_id;
+      if(focusWs&&event.workspace_id===focusWs&&focusedOther){
+        if(event.job){setFocusJob({workspace:focusWs,job:event.job});assignJob(focusWs,event.job);}
         if(event.kind==='refresh'||event.job&&!['queued','running'].includes(event.job.state)){
           invoke<Project>('project',{workspace:focusWs}).then(next=>{if(hostRef.current?.focusWorkspace===focusWs)setFocusProject(next);}).catch(()=>{});
         }
       }
       if(!current || event.workspace_id!==current.workspace_id&&event.kind!=='refresh')return;
-      if(event.job){liveJob.current=event.job;setJob(event.job);}
+      if(event.job&&!focusedOther)assignJob(event.workspace_id,event.job);
       if(event.kind==='tool_started')setAgentActivity('Agent is working…');
       if(event.kind==='tool_succeeded'||event.kind==='tool_failed'||event.kind==='refresh')setAgentActivity('');
       if(event.kind==='refresh'||event.kind==='recordings_changed'||event.kind==='requirements_changed'||event.job&&!['queued','running'].includes(event.job.state)){
@@ -1148,10 +1169,16 @@ export function App({host}:{host?:SessionHost}={}) {
   useEffect(()=>{
     if(!host?.chrome){setFocusProject(null);return;}
     const target=host.focusWorkspace;
-    if(!target||target===host.workspaceId){setFocusProject(null);return;}
+    if(!target)return;
     let cancelled=false;
     invoke<Project>('project',{workspace:target}).then(next=>{
-      if(!cancelled&&hostRef.current?.focusWorkspace===target)setFocusProject(next);
+      if(cancelled||hostRef.current?.focusWorkspace!==target)return;
+      if(target===host.workspaceId)setFocusProject(null);else setFocusProject(next);
+      const current=liveJob.current;
+      if(liveJobWorkspace.current===target&&current&&['queued','running'].includes(current.state))return;
+      const activity=[...next.activity].reverse();
+      const active=activity.find(job=>['queued','running'].includes(job.state))||activity[0]||null;
+      assignJob(target,active);
     }).catch(error=>{if(!cancelled&&hostRef.current?.chrome)setError(message(error));});
     return()=>{cancelled=true;};
   },[host?.chrome,host?.focusWorkspace,host?.workspaceId]);
@@ -1226,10 +1253,25 @@ export function App({host}:{host?:SessionHost}={}) {
       if((e as {code?:string})?.code==='LLM_NOT_CONFIGURED')cloudSignedOut();
     });
   }
+  function refreshCloudHistory(){
+    setCloudHistoryLoading(true);setCloudHistoryError(undefined);
+    return invoke<CloudHistoryItem[]>('cloud_history').then(items=>{
+      setCloudHistory(Array.isArray(items)?items.filter(item=>!item.status||item.status==='succeeded'):[]);
+    }).catch(e=>{
+      const code=e&&typeof e==='object'&&'code' in e?e.code:undefined;
+      if(code==='LLM_NOT_CONFIGURED')cloudSignedOut();
+      else setCloudHistoryError(message(e));
+      setCloudHistory([]);
+    }).finally(()=>setCloudHistoryLoading(false));
+  }
   useEffect(()=>{
     if(cloudSettings?.configured&&(ownsRail||providerOpen))refreshCloudAccount();
     else if(!cloudSettings?.configured)setCloudAccount(null);
   },[cloudSettings?.configured,ownsRail,providerOpen]);
+  useEffect(()=>{
+    if(cloudSettings?.configured&&(ownsRail||imageToolShown))void refreshCloudHistory();
+    else if(!cloudSettings?.configured){setCloudHistory([]);setCloudHistoryError(undefined);}
+  },[cloudSettings?.configured,ownsRail,imageToolShown]);
   // Sign-in state changes in any canvas session (each has its own Settings dialog).
   useEffect(()=>{
     const reload=()=>invoke<CloudSettings>('cloud_settings').then(settings=>{
@@ -1244,6 +1286,7 @@ export function App({host}:{host?:SessionHost}={}) {
   function cloudSignedOut(){
     setCloudSettings(current=>current?{...current,configured:false}:current);
     setCloudAccount(null);
+    setCloudHistory([]);setCloudHistoryError(undefined);setCloudHistoryLoading(false);
     setProviderSettings(current=>(current?.backend||current?.provider)==='cadpad_cloud'&&current?{...current,configured:false}:current);
     window.dispatchEvent(new CustomEvent('cadpad-cloud-auth'));
   }
@@ -1603,14 +1646,19 @@ export function App({host}:{host?:SessionHost}={}) {
   useEffect(()=>{liveJob.current=job;},[job]);
   useEffect(() => {
     if (!job || !project || !['queued','running'].includes(job.state)) return;
+    const workspace=liveJobWorkspace.current??project.workspace_id;
     let active=true;
     const timer = setTimeout(() => {
-      invoke<Job>('job',{workspace:project.workspace_id,jobId:job.id}).then(async next => {
-        const refreshed=next.state==='succeeded' ? await invoke<Project>('project',{workspace:project.workspace_id}) : null;
-        if(!active || activeWorkspace.current!==project.workspace_id)return;
-        liveJob.current=next;setJob(next);
-        if(refreshed)adopt(refreshed);
-
+      invoke<Job>('job',{workspace,jobId:job.id}).then(async next => {
+        const refreshed=next.state==='succeeded' ? await invoke<Project>('project',{workspace}) : null;
+        const own=workspace===currentProject.current?.workspace_id;
+        if(!active || hostRef.current&&hostRef.current.chrome&&!own&&hostRef.current.focusWorkspace!==workspace)return;
+        if(own&&activeWorkspace.current!==workspace)return;
+        assignJob(workspace,next);
+        if(refreshed){
+          if(own)adopt(refreshed);
+          else if(hostRef.current?.focusWorkspace===workspace)setFocusProject(refreshed);
+        }
       }).catch(e=>{if(active)setError(message(e));});
     },200);
     return () => {active=false;clearTimeout(timer);};
@@ -1634,7 +1682,7 @@ export function App({host}:{host?:SessionHost}={}) {
     const target=focus&&hostRef.current?.focusWorkspace===focus.workspace_id?focus:currentProject.current;
     const workspace=target?.workspace_id??project?.workspace_id;
     if(!workspace||mutationBusy.current)return;
-    if(liveJob.current&&['queued','running'].includes(liveJob.current.state)){
+    if(jobRunning(workspace)){
       setError('Wait for the current build to finish before changing the model.');
       return;
     }
@@ -1646,37 +1694,10 @@ export function App({host}:{host?:SessionHost}={}) {
       const next=await invoke<Job&{cancelled?:boolean;job?:Job}>(command,{workspace,revision,...args});
       if(!next.cancelled){
         const job=next.job&&typeof next.job==='object'&&'state' in next.job?next.job:next;
-        liveJob.current=job;setJob(job);
+        assignJob(workspace,job);
         if(focus&&workspace===focus.workspace_id)invoke<Project>('project',{workspace}).then(setFocusProject).catch(()=>{});
       }
     } catch(e){setError(message(e));}finally{mutationBusy.current=false;setBusy(false);}
-  }
-  /** Shared guard + job hand-off for cloud commands that import generated geometry and start a build. */
-  async function cloudMutation<T extends {job:Job}>(start:(workspace:string)=>Promise<T>):Promise<{workspace:string;result:T}|null>{
-    const focus=hostRef.current?.chrome?focusProject:null;
-    const target=focus&&hostRef.current?.focusWorkspace===focus.workspace_id?focus:currentProject.current;
-    const workspace=target?.workspace_id;
-    if(!workspace||mutationBusy.current)return null;
-    if(liveJob.current&&['queued','running'].includes(liveJob.current.state)){
-      setError('Wait for the current build to finish before changing the model.');
-      return null;
-    }
-    mutationBusy.current=true;
-    setBusy(true);setError('');setNotice('');
-    try{
-      const result=await start(workspace);
-      liveJob.current=result.job;setJob(result.job);
-      if(focus&&workspace===focus.workspace_id)invoke<Project>('project',{workspace}).then(setFocusProject).catch(()=>{});
-      return {workspace,result};
-    }catch(e){
-      const failure=e as {code?:string;message?:string};
-      if(failure?.code==='LLM_NOT_CONFIGURED'){
-        cloudSignedOut();
-        setProviderOpen(true);
-        setError(failure.message&&failure.message!=='Sign in to Cadpad Cloud in Settings'?failure.message:'Sign in to Cadpad Cloud to turn images into models.');
-      }else setError(message(e));
-      return null;
-    }finally{mutationBusy.current=false;setBusy(false);}
   }
   const signInPrompt='Sign in to Cadpad Cloud to turn images into models.';
   /** Re-read the keychain: another canvas session may have signed in or out since this one loaded. */
@@ -1686,30 +1707,136 @@ export function App({host}:{host?:SessionHost}={}) {
     return settings?.configured??true;
   }
   function openImageTool(){hostRef.current?.showTool('image');}
-  /** Send an image to Cadpad Cloud and import the generated STEP/STL geometry into the open model. */
+  /** Send an image to Cadpad Cloud in the background; the finished versions open in a choice dialog. No model is touched. */
   async function generateFromImage(image:ModelImage,prompt?:string):Promise<boolean>{
     if(cloudGenerating)return false;
     setCloudImage(image);if(prompt!==undefined)setCloudGuidance(prompt);openImageTool();
     if(!await cloudSignedIn()){setError(signInPrompt);return false;}
-    setCloudGenerating(true);
+    setCloudGenerating(true);setCloudCancelling(false);setError('');
     try{
-      const done=await cloudMutation(workspace=>invoke<{generation:CloudGeneration;job:Job}>('cloud_generate_into_workspace',{workspace,imageBase64:image.data,mimeType:image.mime,prompt:prompt?.trim()||null,filename:image.name}));
-      if(!done)return false;
-      const {alternates=[],job_id:_,...winner}=done.result.generation;
-      setCloudVersions(alternates.length?{workspace:done.workspace,versions:[winner,...alternates],staged:0}:null);
+      const result=await invoke<CloudGenerateResult>('cloud_generate',{imageBase64:image.data,mimeType:image.mime,prompt:prompt?.trim()||null,filename:image.name});
       refreshCloudAccount();
-      setNotice(`Generated a model from ${image.name}.${alternates.length?' Pick another version in Cadpad Cloud if this one is off.':''}`);
+      if('cancelled' in result){setNotice('Generation canceled.');return false;}
+      void refreshCloudHistory();
+      void openCloudChoice(result,image);
       return true;
-    }finally{setCloudGenerating(false);}
+    }catch(e){
+      const failure=e as {code?:string;message?:string};
+      if(failure?.code==='LLM_NOT_CONFIGURED'){
+        cloudSignedOut();
+        setProviderOpen(true);
+        setError(failure.message&&failure.message!=='Sign in to Cadpad Cloud in Settings'?failure.message:signInPrompt);
+      }else setError(message(e));
+      return false;
+    }finally{setCloudGenerating(false);setCloudCancelling(false);}
   }
-  async function chooseCloudVersion(index:number){
-    const current=cloudVersions;const version=current?.versions[index];
-    if(!current||!version||index===current.staged)return;
-    const done=await cloudMutation(workspace=>{
-      if(workspace!==current.workspace)throw new Error('These versions belong to another model.');
-      return invoke<{job:Job}>('cloud_stage_variant',{workspace,variant:version});
-    });
-    if(done)setCloudVersions(latest=>latest===current?{...current,staged:index}:latest);
+  /** Winner followed by alternates (at most three), as the backend and the dialog order them. */
+  function cloudVariantsOf(generation:CloudGeneration){
+    const {alternates=[],...winner}=generation;
+    return [winner as CloudVersion,...alternates].slice(0,3).map((version,index)=>({...version,option_id:version.option_id??`opt_${index}`}));
+  }
+  function discardVariants(variants:CloudVariant[],keep?:string){
+    for(const variant of variants)if(variant.workspace&&variant.workspace!==keep)void invoke('forget_workspace',{workspace:variant.workspace}).catch(()=>{});
+  }
+  /** Open the choice dialog and stage every variant in a hidden scratch model for its preview. */
+  async function openCloudChoice(generation:CloudGeneration,image:ModelImage|null){
+    discardVariants(cloudChoiceRef.current?.variants??[]);
+    const token=++cloudChoiceToken.current;
+    setCloudChoice({token,generation,image,preparing:true,variants:[],creating:false});
+    try{
+      const variants=await invoke<CloudVariant[]>('cloud_prepare_variants',{generation,name:image?modelFileStem(image.name):null});
+      if(cloudChoiceToken.current!==token){discardVariants(variants);return;}
+      setCloudChoice(current=>current?.token===token?{...current,preparing:false,variants,failure:variants.every(variant=>variant.error)?'None of the generated options could be imported.':undefined}:current);
+    }catch(e){
+      setCloudChoice(current=>current?.token===token?{...current,preparing:false,failure:message(e)}:current);
+    }
+  }
+  function closeCloudChoice(keep?:string){
+    const current=cloudChoiceRef.current;
+    cloudChoiceToken.current++;
+    if(current)discardVariants(current.variants,keep);
+    setCloudChoice(null);
+  }
+  /** Fire-and-forget: a rating failure never blocks creating a model. */
+  function rateCloudChoice(choice:CloudChoice,ranking:string[],comment?:string,noneFit=false){
+    const presentedOrder=cloudVariantsOf(choice.generation).map(version=>version.option_id);
+    void invoke('cloud_rate_generation',{jobId:choice.generation.job_id,ranking,presentedOrder,comment:comment?.trim()||null,noneFit}).catch(()=>{});
+  }
+  function noneFitCloudChoice(comment:string){
+    const choice=cloudChoiceRef.current;if(!choice||choice.creating)return;
+    rateCloudChoice(choice,[],comment,true);
+    closeCloudChoice();
+    setNotice('Thanks for the feedback.');
+  }
+  /** New model in the saved project folder, with the chosen variant imported as its own part. Never imports anywhere but the file just created. */
+  async function createCloudModelInProject(choice:CloudChoice,variant:CloudVariant,destination:{folder:string;name:string}){
+    const root=currentProject.current?.model_parent||hostRef.current?.projectWorkspace||currentProject.current?.workspace_id;
+    if(!root)throw new Error('Open a project first.');
+    const generated=cloudVariantsOf(choice.generation).find(version=>version.option_id===variant.option_id);
+    if(!generated)throw new Error('This option is no longer available.');
+    const tried:string[]=[];
+    let created='';
+    for(let attempt=0;attempt<10&&!created;attempt++){
+      const path=uniqueModelPath(destination.folder,destination.name,[...projectPaths,...tried]);
+      tried.push(path);
+      try{created=(await invoke<{path:string}>('create_project_model',{workspace:root,path})).path;}
+      catch(e){if(!/already exists/i.test(message(e)))throw e;}
+    }
+    if(!created)throw new Error('Could not find a free file name. Choose another name.');
+    resetSourceCatalogCache();
+    const args={entry:created,variant:generated,label:variant.option_id};
+    const host=hostRef.current;
+    if(host?.ensureModelView){
+      // Import into the model's own view first, then open it: the tab reuses that view.
+      const view=await host.ensureModelView(created,'$native');
+      await invoke('cloud_import_variant',{workspace:view.workspace,...args});
+      await openModelEntry(created,'$native');
+      const opened=await host.ensureModelView(created,'$native').catch(()=>null);
+      if(opened&&opened.workspace!==view.workspace){
+        await invoke('cloud_import_variant',{workspace:opened.workspace,...args});
+        host.onProject(await invoke<Project>('project',{workspace:opened.workspace}));
+      }
+      return;
+    }
+    await openModelEntry(created,'$native');
+    let workspace='';
+    for(let attempt=0;attempt<50&&!workspace;attempt++){
+      const current=currentProject.current;
+      if(current?.model_entry?.entry===created&&!current.activity.some(job=>['queued','running'].includes(job.state)))workspace=current.workspace_id;
+      else await new Promise(resolve=>setTimeout(resolve,100));
+    }
+    if(!workspace)throw new Error('The new model did not open, so nothing was imported. It was created in your project.');
+    await invoke('cloud_import_variant',{workspace,...args});
+    adopt(await invoke<Project>('project',{workspace}));assignJob(workspace,null);
+  }
+  async function createFromCloudChoice(variant:CloudVariant,destination:CloudDestination){
+    const choice=cloudChoiceRef.current;
+    if(!choice||choice.creating||!variant.workspace)return;
+    setCloudChoice({...choice,creating:true,failure:undefined});
+    try{
+      if(destination.kind==='scratch'){
+        // The staged scratch model already holds the part: open it as the new untitled model.
+        const next=await invoke<Project>('project',{workspace:variant.workspace});
+        if(hostRef.current)hostRef.current.onOpen(next);
+        else{adopt(next);assignJob(next.workspace_id,null);setSelection(null);setExternal(null);}
+      }else await createCloudModelInProject(choice,variant,destination);
+      rateCloudChoice(choice,[variant.option_id]);
+      closeCloudChoice(destination.kind==='scratch'?variant.workspace:undefined);
+    }catch(e){
+      setCloudChoice(current=>current?.token===choice.token?{...current,creating:false,failure:message(e)}:current);
+    }
+  }
+  async function cancelCloudGeneration(){
+    if(!cloudGenerating||cloudCancelling)return;
+    setCloudCancelling(true);
+    try{if(!await invoke<boolean>('cloud_cancel_generate'))setCloudCancelling(false);}
+    catch(e){setCloudCancelling(false);setError(message(e));}
+  }
+  /** A History entry reopens the same choice dialog; nothing is imported until a destination is confirmed. */
+  async function openCloudHistory(item:CloudHistoryItem){
+    if(cloudChoiceRef.current?.creating)return;
+    try{void openCloudChoice(await invoke<CloudGeneration>('cloud_job',{jobId:item.id}),null);}
+    catch(e){setError(message(e));}
   }
   /** Native picker. `generate` starts right away (menu, empty state); otherwise it only fills the panel. */
   async function pickImageForCad(generate:boolean){
@@ -1718,7 +1845,7 @@ export function App({host}:{host?:SessionHost}={}) {
       const picked=await invoke<{cancelled?:boolean;name:string;mime_type:string;image_base64:string}>('choose_image');
       if(picked.cancelled)return;
       const image={data:picked.image_base64,mime:picked.mime_type,name:picked.name};
-      if(generate&&currentProject.current&&!working)await generateFromImage(image,cloudGuidance);
+      if(generate)await generateFromImage(image,cloudGuidance);
       else setCloudImage(image);
     }catch(e){setError(message(e));}
   }
@@ -1869,12 +1996,12 @@ export function App({host}:{host?:SessionHost}={}) {
   async function open(command:'open_project'|'new_scratchpad',options?:{replace?:boolean}) {
     setBusy(true);setError('');
     try {
-      if(command==='new_scratchpad') {const next=await invoke<Project>(command);if(hostRef.current){hostRef.current.onOpen(next,options);return;}adopt(next);setJob(null);}
+      if(command==='new_scratchpad') {const next=await invoke<Project>(command);if(hostRef.current){hostRef.current.onOpen(next,options);return;}adopt(next);assignJob(next.workspace_id,null);}
       else {
         const result=await invoke<{cancelled?:boolean;project:Project;job:Job}>(command);
         if(result.cancelled)return;
         if(hostRef.current){hostRef.current.onOpen(result.project,{replace:true});return;}
-        adopt(result.project);setJob(result.job);
+        adopt(result.project);assignJob(result.project.workspace_id,result.job);
       }
       setSelection(null);setExternal(null);setNotice('');
     }catch(e){setError(message(e));}finally{setBusy(false);}
@@ -1887,7 +2014,7 @@ export function App({host}:{host?:SessionHost}={}) {
       const created=await invoke<Project&{cancelled?:boolean}>('save_project',{workspace:draft.workspace_id,revision:draft.revision,saveAs:true});
       if(created.cancelled)return;
       if(hostRef.current){hostRef.current.onOpen(created,{replace:true});return;}
-      adopt(created);setJob(null);setSelection(null);setExternal(null);setNotice('');
+      adopt(created);assignJob(created.workspace_id,null);setSelection(null);setExternal(null);setNotice('');
     }catch(error){setError(message(error));}finally{setBusy(false);}
   }
   async function cleanCache(){
@@ -1977,7 +2104,7 @@ export function App({host}:{host?:SessionHost}={}) {
   async function reloadExternal(automatic=false,overrideObserved?:NonNullable<typeof externalScan>){
     const current=currentProject.current,observed=overrideObserved??externalNow.current;
     if(!current||!observed?.changed||observed.workspace!==activeWorkspace.current||observed.workspace!==current.workspace_id||observed.revision!==current.revision||observed.savedRevision!==current.saved_revision||mutationBusy.current)return;
-    if(liveJob.current&&['queued','running'].includes(liveJob.current.state))return;
+    if(jobRunning(current.workspace_id))return;
     if(automatic&&(observed.conflicts?.length||hostRef.current?.openingModel))return;
     const workspace=current.workspace_id;
     externalReloadAttempt.current=JSON.stringify([workspace,observed.fingerprint]);
@@ -1988,7 +2115,7 @@ export function App({host}:{host?:SessionHost}={}) {
         const next=await invoke<Job>('reload_project',{workspace,revision:current.revision,fingerprint:observed.fingerprint,resolutions:automatic?{}:externalResolutions});
         if(activeWorkspace.current!==workspace)return;
         externalReloadJobId.current=next.id;
-        liveJob.current=next;setJob(next);
+        assignJob(workspace,next);
         if(next.state==='succeeded'){
           const refreshed=await invoke<Project>('project',{workspace});
           if(activeWorkspace.current===workspace)adopt(refreshed);
@@ -2013,7 +2140,7 @@ export function App({host}:{host?:SessionHost}={}) {
   async function retryBuild(){
     const current=currentProject.current;
     if(!current||mutationBusy.current)return;
-    if(liveJob.current&&['queued','running'].includes(liveJob.current.state)){
+    if(jobRunning(current.workspace_id)){
       setError('Wait for the current build to finish before changing the model.');
       return;
     }
@@ -2229,7 +2356,7 @@ export function App({host}:{host?:SessionHost}={}) {
   const exportMessage=exportStatus?.workspace===project?.workspace_id?exportStatus?.message:undefined;
   const resolveStatusSignal=(targetProject:Project|null,targetJob:Job|null|undefined,targetExport:string|undefined,includeView:boolean):{tone:'working'|'error'|'warn'|'ready';label:string;detail?:string}|null=>{
     if(targetExport)return {tone:'working',label:targetExport};
-    if(cloudGenerating)return {tone:'working',label:'Generating model…'};
+    if(cloudGenerating)return {tone:'working',label:cloudCancelling?'Canceling generation…':'Generating model…'};
     if(targetJob&&['queued','running'].includes(targetJob.state))return {tone:'working',label:targetJob.kind==='repair_display'?'Restoring display…':'Building model…'};
     if(agentWorking||agentSending)return {tone:'working',label:agentActivity||'Assistant working…'};
     if(busy)return {tone:'working',label:'Working…'};
@@ -2280,15 +2407,13 @@ export function App({host}:{host?:SessionHost}={}) {
 
 </div>);
   const imagePanel=(<ImageToModel signedIn={cloudSettings?cloudSettings.configured:null} signingIn={signingInCloud}
-    image={cloudImage} guidance={cloudGuidance} generating={cloudGenerating}
-    versions={cloudVersions&&cloudVersions.workspace===(focusProject??project)?.workspace_id?cloudVersions.versions.map((version,index)=>({label:index===0?'Best match':`Option ${index+1}`,title:version.model||version.member||undefined})):[]}
-    staged={cloudVersions?.staged??0} disabled={!project||working}
-    history={cloudHistory}
+    image={cloudImage} guidance={cloudGuidance} generating={cloudGenerating} cancelling={cloudCancelling}
+    history={cloudHistory} historyLoading={cloudHistoryLoading} historyError={cloudHistoryError}
     onSignIn={()=>void signInCloud()} onChoose={()=>void pickImageForCad(false)}
     onFile={file=>void readModelImage(file).then(image=>{setCloudImage(image);setError('');}).catch(e=>setError(message(e)))}
     onClear={()=>setCloudImage(null)} onGuidance={setCloudGuidance}
-    onGenerate={()=>{if(cloudImage)void generateFromImage(cloudImage,cloudGuidance);}}
-    onVersion={index=>void chooseCloudVersion(index)} onDismissVersions={()=>setCloudVersions(null)}/>);
+    onGenerate={()=>{if(cloudImage)void generateFromImage(cloudImage,cloudGuidance);}} onCancel={()=>void cancelCloudGeneration()}
+    onSelectHistory={item=>void openCloudHistory(item)}/>);
   // Requirements belong to the project: the shared sidebar shows them for every model.
   const requirementModels=useProjectModels(host?.chrome||!host?project?.workspace_id:undefined,host?.chrome||!host?project?.revision:undefined);
   function resolveModelForFile(path:string){
@@ -2530,7 +2655,7 @@ export function App({host}:{host?:SessionHost}={}) {
                   {showQuestion&&askingRequirement&&<QuestionFlow info={askingRequirement} questions={questionsOf(askingRequirement)} agentBusy={agentWorking||agentSending} mentionItems={mentionItems} mentionWorkspace={mentionWorkspace} openModels={openMentionModels} onSend={(prompt,display)=>{if(questionClosed&&chatId!=='new')setQuestionChatId(chatId);return askAboutRequirement(prompt,mentionedModels(askingRequirement.text),display);}}/>}
                 </div>
               </ConversationScroll></ChatLinks.Provider>
-              <form className="prompt-form" onSubmit={event=>{event.preventDefault();setPanel('assistant');void sendPrompt(undefined,chatId==='new'?undefined:chatId);}}><div className="composer">{activePane&&selectionNotice&&<div className="composer-notice" role="status">{selectionNotice}<button type="button" className="icon-button" aria-label="Dismiss selection notice" onClick={()=>setSelectionNotice('')}><Icon name="close" size={12}/></button></div>}{activePane&&!!composerReferences.length&&<ul className="composer-references" aria-label="Selected geometry sent with your message">{referenceChips().map(chip=><li key={`${chip.workspace}:${entityKey(chip.entity)}`} className={`reference-chip${chip.omitted?' is-omitted':''}`} title={`${chip.part} · ${chip.entity_id}${chip.file?` · ${chip.file}:${chip.line}`:chip.modelLabel?` · ${chip.modelLabel}`:''}${chip.omitted?' — left out of the next message':''}`}>{chip.letter&&<b className="reference-letter">{chip.letter}</b>}<span className="reference-part">{chip.part}</span><span className="reference-detail">{chip.label}{chip.file?<> · <code>{chip.file}</code></>:chip.modelLabel&&<> · <code>{chip.modelLabel}</code></>}</span><button type="button" className="reference-remove" aria-label={chip.omitted?`Include ${chip.part} ${chip.label}`:`Leave ${chip.part} ${chip.label} out of the message`} onClick={chip.toggleOmitted}>{chip.omitted?'↺':<Icon name="close" size={11}/>}</button></li>)}</ul>}{activePane&&!!visibleFolders.length&&<ul className="composer-references composer-folder-references" aria-label="Folders sent with your message">{visibleFolders.map(path=><li key={path} className="reference-chip folder-chip" title={path}><Icon name="folder" size={12}/><span className="reference-part">{path}</span><button type="button" className="reference-remove" aria-label={`Remove folder ${path}`} onClick={()=>removeFolderReference(path)}><Icon name="close" size={11}/></button></li>)}</ul>}{activePane&&attachedImage&&<div className="composer-image" aria-label="Attached reference image"><img src={attachedImage.preview} alt=""/><span title={attachedImage.name}>{attachedImage.name}</span><button type="button" className="composer-image-action" title="Generate an editable model from this image with Cadpad Cloud. Your message is sent as guidance." disabled={!project||working} onClick={()=>void attachedImageToCad(chatId)}><Icon name="sparkles" size={12}/>{cloudGenerating?'Generating…':'Turn into model'}</button><button type="button" className="reference-remove" aria-label="Remove attached image" onClick={()=>setAttachedImage(null)}><Icon name="close" size={11}/></button></div>}<MentionTextarea id={activePane?'model-prompt':undefined} aria-label="Describe your model" placeholder={activePane&&composerReferences.length?(composerReferences.length>1?'Ask about A, B…  Type @ to add files or folders':'Ask about this selection…  Type @ to add files or folders'):activePane&&attachedImage?'Ask about this image…  Type @ to add files or folders':activePane&&visibleFolders.length?(visibleFolders.length>1?'Ask about these folders…  Type @ to add more':'Ask about this folder…  Type @ to add more'):'Ask for a part or a change…  Type @ to add files or folders'} value={draft} items={mentionItems} commands={chatCommands} workspace={mentionWorkspace} openModels={openMentionModels} onValueChange={value=>setDraft(chatId,value)} onPaste={event=>{
+              <form className="prompt-form" onSubmit={event=>{event.preventDefault();setPanel('assistant');void sendPrompt(undefined,chatId==='new'?undefined:chatId);}}><div className="composer">{activePane&&selectionNotice&&<div className="composer-notice" role="status">{selectionNotice}<button type="button" className="icon-button" aria-label="Dismiss selection notice" onClick={()=>setSelectionNotice('')}><Icon name="close" size={12}/></button></div>}{activePane&&!!composerReferences.length&&<ul className="composer-references" aria-label="Selected geometry sent with your message">{referenceChips().map(chip=><li key={`${chip.workspace}:${entityKey(chip.entity)}`} className={`reference-chip${chip.omitted?' is-omitted':''}`} title={`${chip.part} · ${chip.entity_id}${chip.file?` · ${chip.file}:${chip.line}`:chip.modelLabel?` · ${chip.modelLabel}`:''}${chip.omitted?' — left out of the next message':''}`}>{chip.letter&&<b className="reference-letter">{chip.letter}</b>}<span className="reference-part">{chip.part}</span><span className="reference-detail">{chip.label}{chip.file?<> · <code>{chip.file}</code></>:chip.modelLabel&&<> · <code>{chip.modelLabel}</code></>}</span><button type="button" className="reference-remove" aria-label={chip.omitted?`Include ${chip.part} ${chip.label}`:`Leave ${chip.part} ${chip.label} out of the message`} onClick={chip.toggleOmitted}>{chip.omitted?'↺':<Icon name="close" size={11}/>}</button></li>)}</ul>}{activePane&&!!visibleFolders.length&&<ul className="composer-references composer-folder-references" aria-label="Folders sent with your message">{visibleFolders.map(path=><li key={path} className="reference-chip folder-chip" title={path}><Icon name="folder" size={12}/><span className="reference-part">{path}</span><button type="button" className="reference-remove" aria-label={`Remove folder ${path}`} onClick={()=>removeFolderReference(path)}><Icon name="close" size={11}/></button></li>)}</ul>}{activePane&&attachedImage&&<div className="composer-image" aria-label="Attached reference image"><img src={attachedImage.preview} alt=""/><span title={attachedImage.name}>{attachedImage.name}</span><button type="button" className="composer-image-action" title="Generate an editable model from this image with Cadpad Cloud. Your message is sent as guidance." disabled={cloudGenerating} onClick={()=>void attachedImageToCad(chatId)}><Icon name="sparkles" size={12}/>{cloudGenerating?'Generating…':'Turn into model'}</button><button type="button" className="reference-remove" aria-label="Remove attached image" onClick={()=>setAttachedImage(null)}><Icon name="close" size={11}/></button></div>}<MentionTextarea id={activePane?'model-prompt':undefined} aria-label="Describe your model" placeholder={activePane&&composerReferences.length?(composerReferences.length>1?'Ask about A, B…  Type @ to add files or folders':'Ask about this selection…  Type @ to add files or folders'):activePane&&attachedImage?'Ask about this image…  Type @ to add files or folders':activePane&&visibleFolders.length?(visibleFolders.length>1?'Ask about these folders…  Type @ to add more':'Ask about this folder…  Type @ to add more'):'Ask for a part or a change…  Type @ to add files or folders'} value={draft} items={mentionItems} commands={chatCommands} workspace={mentionWorkspace} openModels={openMentionModels} onValueChange={value=>setDraft(chatId,value)} onPaste={event=>{
                 const text=event.clipboardData.getData('text/plain');
                 const pasted=[...event.clipboardData.files].find(item=>item.type.startsWith('image/'));
                 if(!text&&pasted){event.preventDefault();void encodeReferenceImage(pasted).then(image=>{setAttachedImage(image);setError('');}).catch(error=>setError(message(error)));}
@@ -2641,7 +2766,7 @@ export function App({host}:{host?:SessionHost}={}) {
         setMigrationState(null);
         setPanel('assistant');
         if(hostRef.current){hostRef.current.onOpen(prepared.target_project,{replace:true});}
-        else{adopt(prepared.target_project);setJob(null);}
+        else{adopt(prepared.target_project);assignJob(prepared.target_project.workspace_id,null);}
       }else{
         const prompt=buildMigrationPrompt({
           scan,
@@ -2665,6 +2790,7 @@ export function App({host}:{host?:SessionHost}={}) {
     ||(revertConflict&&<ConfirmDialog title="Changes overlap" message={`${revertConflict.text} Restore the whole model to its state before this message instead? That also removes the later changes.`} confirmLabel={resolvingConflict?'Restoring…':'Restore everything'} busy={resolvingConflict} onConfirm={()=>void confirmRevertConflict()} onCancel={()=>{if(!resolvingConflict)setRevertConflict(null);}}/>);
   const exportCurrent=host?.focusModelEntry??host?.modelEntry??project?.model_entry??undefined;
   const exportDialog=project?<ExportDialog open={exportOpen} workspace={project.workspace_id} revision={project.revision} currentEntry={exportCurrent?.entry} currentBuilder={exportCurrent?.builder} initialFormat={exportPreset} busy={exportBusy} cancelling={exportCancelling} status={exportStatusText} progress={exportProgress} failure={exportFailure} loadParts={loadExportParts} onClose={()=>{if(!exportBusy){setExportFailure('');setExportOpen(false);}}} onCancelExport={requestExportCancel} onExport={(models,format,plates)=>{void exportSelection(models,format,plates);}}/>:null;
+  const cloudDialog=cloudChoice?<CloudVariantsDialog key={cloudChoice.token} image={cloudChoice.image} preparing={cloudChoice.preparing} variants={cloudChoice.variants} failure={cloudChoice.failure} projectName={project?.project_directory?(project.name||'this project'):undefined} folders={folderOptions} takenPaths={projectPaths} defaultName={cloudChoice.image?.name??'generated-model'} busy={cloudChoice.creating} onClose={()=>{if(!cloudChoice.creating)closeCloudChoice();}} onCreate={(variant,destination)=>void createFromCloudChoice(variant,destination)} onNone={noneFitCloudChoice}/>:null;
   const dialogs=(<>{error&&<AppAlert message={error} active={!host||host.active||host.chrome} onDismiss={()=>setError('')}/>}{(!host||host.active)&&(exportMessage?<Toast message={exportMessage}/>:notice&&<Toast message={notice} onDismiss={()=>setNotice('')}/>)}{project&&<QuickModelSelector open={quickModelOpen} workspace={project.workspace_id} revision={project.revision} historyWorkspace={host?.projectWorkspace} activeEntry={host?.modelEntry?.entry} activeBuilder={host?.modelEntry?.builder} busy={modelPickerBusy} onClose={()=>setQuickModelOpen(false)} onChoose={(entry,builder)=>void openModelEntry(entry,builder)}/>}</>);
   const migrationDialog=(migrationState&&<MigrationAssistant scan={migrationState.scan} initialStage={migrationState.stage} busy={migrationBusy} error={migrationError} onDismiss={dismissMigration} onStartMigration={options=>void startMigration(options)}/>);
   const providerDialog=(<SettingsDialog
@@ -2706,6 +2832,7 @@ export function App({host}:{host?:SessionHost}={}) {
     {host.chrome&&createPortal(imagePanel,host.tools.image,'image')}
     {host.chrome&&createPortal(assistantPanel,host.tools.assistant)}
     {host.chrome&&exportDialog}
+    {host.chrome&&cloudDialog}
     {host.chrome&&exportNote&&createPortal(<Toast message={exportNote} onDismiss={()=>setExportNote('')}/>,document.body)}
     {host.chrome&&host.status&&createPortal(statusIndicator,host.status)}
     {host.active&&host.visible&&host.status&&createPortal(modelStatus,host.status)}
@@ -2733,6 +2860,6 @@ export function App({host}:{host?:SessionHost}={}) {
       {assistantPanel}
     </main>
     <StatusBar>{statusIndicator}{modelStatus}</StatusBar>
-    {externalReview}{dialogs}{exportDialog}{exportNote&&<Toast message={exportNote} onDismiss={()=>setExportNote('')}/>}{restoreDialog}{providerDialog}{migrationDialog}
+    {externalReview}{dialogs}{exportDialog}{cloudDialog}{exportNote&&<Toast message={exportNote} onDismiss={()=>setExportNote('')}/>}{restoreDialog}{providerDialog}{migrationDialog}
   </div>;
 }

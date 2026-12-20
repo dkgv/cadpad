@@ -76,7 +76,7 @@ export function scrollExportList(pane:HTMLElement|null){
 }
 
 /** Folders that contain the open model. Empty when nothing is open, so the tree stays collapsed. */
-function openFolderPaths(entry?:string){
+export function openFolderPaths(entry?:string){
   const paths=new Set<string>();
   if(!entry)return paths;
   let path='';
