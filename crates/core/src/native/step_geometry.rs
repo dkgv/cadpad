@@ -7,7 +7,7 @@
 //! representation ([`GeometryDecoder::for_representation`]).
 //!
 //! Supported points and placements: `CARTESIAN_POINT`, `DIRECTION`, `VECTOR`,
-//! `AXIS1_PLACEMENT_3D`, `AXIS2_PLACEMENT_3D`.
+//! `AXIS1_PLACEMENT_3D`, `AXIS2_PLACEMENT_3D`, `AXIS2_PLACEMENT_2D`.
 //!
 //! Supported curves: `LINE`, `CIRCLE`, `ELLIPSE`, `POLYLINE`,
 //! `TRIMMED_CURVE`, `B_SPLINE_CURVE_WITH_KNOTS` (simple and rational complex
@@ -147,7 +147,8 @@ impl Vector {
     }
 }
 
-/// A right-handed placed coordinate system (`AXIS1`/`AXIS2_PLACEMENT_3D`).
+/// A right-handed placed coordinate system (`AXIS1`/`AXIS2_PLACEMENT_3D` or a
+/// 2D `AXIS2_PLACEMENT_2D` lifted into the XY plane).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Placement {
     pub location: Point3,
@@ -1846,11 +1847,12 @@ impl<'a> GeometryDecoder<'a> {
 
     pub fn decode_placement(&self, id: u64) -> Result<Placement, StepError> {
         let instance = self.lookup(id)?;
-        let record = if step_units::find_record(instance, "AXIS2_PLACEMENT_3D").is_some() {
-            self.require_record(instance, "AXIS2_PLACEMENT_3D")?
-        } else {
-            self.require_record(instance, "AXIS1_PLACEMENT_3D")?
-        };
+        let record = ["AXIS2_PLACEMENT_3D", "AXIS1_PLACEMENT_3D", "AXIS2_PLACEMENT_2D"]
+            .iter()
+            .find_map(|name| step_units::find_record(instance, name))
+            .ok_or_else(|| {
+                unsupported(instance, "expected AXIS2_PLACEMENT_3D, AXIS1_PLACEMENT_3D or AXIS2_PLACEMENT_2D record")
+            })?;
         self.parse_placement(instance, record)
     }
 
@@ -2184,23 +2186,37 @@ impl<'a> GeometryDecoder<'a> {
         instance: &Instance,
         record: &Record,
     ) -> Result<Placement, StepError> {
-        let is_axis2 = record.name == "AXIS2_PLACEMENT_3D";
-        let attrs = if is_axis2 {
+        let is_2d = record.name == "AXIS2_PLACEMENT_2D";
+        let attrs = if record.name == "AXIS2_PLACEMENT_3D" {
             self.attrs(instance, record, 3)?
+        } else if is_2d {
+            // PLACEMENT.location plus optional ref_direction; the 2D frame is
+            // lifted into the XY plane with +Z as its normal.
+            self.attrs_range(instance, record, 1, 2)?
         } else {
             self.attrs_range(instance, record, 2, 3)?
         };
         let location_id = self.reference(&attrs[0], instance, "placement location")?;
         let location = self.decode_point(location_id)?;
-        let axis = if attrs.len() >= 2 {
-            self.optional_direction(&attrs[1], instance, "placement axis")?
+        let (axis, reference) = if is_2d {
+            let reference = if attrs.len() >= 2 {
+                self.optional_direction(&attrs[1], instance, "placement reference direction")?
+            } else {
+                None
+            };
+            (Some([0.0, 0.0, 1.0]), reference)
         } else {
-            None
-        };
-        let reference = if attrs.len() >= 3 {
-            self.optional_direction(&attrs[2], instance, "placement reference direction")?
-        } else {
-            None
+            let axis = if attrs.len() >= 2 {
+                self.optional_direction(&attrs[1], instance, "placement axis")?
+            } else {
+                None
+            };
+            let reference = if attrs.len() >= 3 {
+                self.optional_direction(&attrs[2], instance, "placement reference direction")?
+            } else {
+                None
+            };
+            (axis, reference)
         };
         Placement::new(location, axis, reference).ok_or_else(|| {
             self.invalid(
@@ -3249,6 +3265,11 @@ END-ISO-10303-21;\n"
 #106 = AXIS1_PLACEMENT_3D('',#104,#105);
 #107 = DIRECTION('',(0.,1.,0.));
 #108 = AXIS2_PLACEMENT_3D('',#104,#105,#107);
+#109 = CARTESIAN_POINT('',(4.,5.));
+#110 = DIRECTION('',(0.,1.));
+#111 = AXIS2_PLACEMENT_2D('',#109,#110);
+#112 = AXIS2_PLACEMENT_2D('',#109,$);
+#113 = CIRCLE('',#111,2.);
 ",
         );
         let decoder = fixture.decoder();
@@ -3279,6 +3300,20 @@ END-ISO-10303-21;\n"
             [-1.0, 3.0, 6.0],
             "axis2 local point",
         );
+
+        let placement_2d = decoder.decode_placement(111).unwrap();
+        assert_point(placement_2d.location, [4.0, 5.0, 0.0], "2d location");
+        assert_point(placement_2d.x_axis, [0.0, 1.0, 0.0], "2d x");
+        assert_point(placement_2d.y_axis, [-1.0, 0.0, 0.0], "2d y");
+        assert_point(placement_2d.z_axis, [0.0, 0.0, 1.0], "2d z");
+        let default_2d = decoder.decode_placement(112).unwrap();
+        assert_point(default_2d.x_axis, [1.0, 0.0, 0.0], "2d default x");
+        assert_point(default_2d.y_axis, [0.0, 1.0, 0.0], "2d default y");
+        let Curve::Circle(circle) = decoder.decode_curve(113).unwrap() else {
+            panic!("expected circle");
+        };
+        assert_point(circle.center, [4.0, 5.0, 0.0], "2d circle center");
+        assert_point(circle.point_at(0.0), [4.0, 7.0, 0.0], "2d circle point");
     }
 
     #[test]

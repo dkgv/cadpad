@@ -1041,17 +1041,22 @@ impl Topology {
     }
 
     /// Evaluate the pcurve of an edge on a face at the edge's natural curve
-    /// parameter `t`.
+    /// parameter `t`. Explicit pcurves have their own parameterization, so the
+    /// point is matched geometrically instead of reusing the 3D curve parameter.
     pub fn pcurve_uv(&self, edge: EdgeId, face: FaceId, t: f64) -> Option<[f64; 2]> {
         let pcurve = self.pcurve(edge, face)?;
+        let edge = self.edges.get(edge)?;
+        let face = self.faces.get(face)?;
+        let point = edge.curve.point_at(t);
+        let target = project_point_to_surface(&face.surface, point)?;
         match &pcurve.data {
-            PcurveData::Explicit(explicit) => Some(explicit.parameter_at(t)),
-            PcurveData::Projected { .. } => {
-                let edge = self.edges.get(edge)?;
-                let face = self.faces.get(face)?;
-                let point = edge.curve.point_at(t);
-                project_point_to_surface(&face.surface, point)
+            PcurveData::Explicit(explicit) => {
+                let (periodic_u, _) = surface_periodicity(&face.surface);
+                let parameter =
+                    nearest_curve_parameter(&explicit.reference_curve, target, periodic_u)?;
+                Some(explicit.parameter_at(parameter))
             }
+            PcurveData::Projected { .. } => Some(target),
         }
     }
 
@@ -2354,6 +2359,143 @@ fn surface_periodicity(surface: &Surface) -> (bool, bool) {
         Surface::Revolution(_) => (false, true),
         Surface::RectangularTrimmed(trimmed) => surface_periodicity(&trimmed.basis),
     }
+}
+
+/// Parameter on a parameter-space curve nearest to `target`. A pcurve's
+/// reference curve has its own parameterization, so its parameter at an edge
+/// sample is found from the projected UV point rather than reused from the 3D
+/// curve. Periodic `u` surfaces allow the target and curve to differ by whole
+/// turns.
+fn nearest_curve_parameter(curve: &Curve, target: [f64; 2], periodic_u: bool) -> Option<f64> {
+    let distance = |t: f64| -> f64 {
+        let point = curve.point_at(t);
+        let mut du = point[0] - target[0];
+        if periodic_u {
+            du -= (du / TAU).round() * TAU;
+        }
+        let dv = point[1] - target[1];
+        (du * du + dv * dv).sqrt()
+    };
+    let best_shifted = |center_u: f64, fit: &mut dyn FnMut([f64; 2]) -> Option<f64>| -> Option<f64> {
+        let base_shift = if periodic_u {
+            ((center_u - target[0]) / TAU).round() as i64
+        } else {
+            0
+        };
+        let mut best: Option<(f64, f64)> = None;
+        for offset in -1..=1 {
+            if !periodic_u && offset != 0 {
+                continue;
+            }
+            let shift = (base_shift + offset) as f64 * TAU;
+            let Some(t) = fit([target[0] + shift, target[1]]) else {
+                continue;
+            };
+            let value = distance(t);
+            if best.is_none_or(|(_, current)| value < current) {
+                best = Some((t, value));
+            }
+        }
+        best.map(|(t, _)| t)
+    };
+    match curve {
+        Curve::Line(line) => {
+            let direction = [line.direction[0], line.direction[1]];
+            let denominator = direction[0] * direction[0] + direction[1] * direction[1];
+            if !(denominator > 1e-30) {
+                return None;
+            }
+            let origin = [line.origin[0], line.origin[1]];
+            return best_shifted(origin[0], &mut |point| {
+                let dx = point[0] - origin[0];
+                let dy = point[1] - origin[1];
+                Some((dx * direction[0] + dy * direction[1]) / denominator)
+            });
+        }
+        Curve::Circle(circle) => {
+            if !(circle.radius > 0.0) {
+                return None;
+            }
+            let center = [circle.center[0], circle.center[1]];
+            let x_axis = [circle.x_axis[0], circle.x_axis[1]];
+            let y_axis = [circle.y_axis[0], circle.y_axis[1]];
+            return best_shifted(center[0], &mut |point| {
+                let dx = point[0] - center[0];
+                let dy = point[1] - center[1];
+                let x = dx * x_axis[0] + dy * x_axis[1];
+                let y = dx * y_axis[0] + dy * y_axis[1];
+                if x == 0.0 && y == 0.0 {
+                    return Some(0.0);
+                }
+                let mut angle = y.atan2(x);
+                if angle < 0.0 {
+                    angle += TAU;
+                }
+                Some(angle)
+            });
+        }
+        Curve::Ellipse(ellipse) => {
+            if !(ellipse.semi_axis_1 > 0.0 && ellipse.semi_axis_2 > 0.0) {
+                return None;
+            }
+            let center = [ellipse.center[0], ellipse.center[1]];
+            let x_axis = [ellipse.x_axis[0], ellipse.x_axis[1]];
+            let y_axis = [ellipse.y_axis[0], ellipse.y_axis[1]];
+            return best_shifted(center[0], &mut |point| {
+                let dx = point[0] - center[0];
+                let dy = point[1] - center[1];
+                let x = (dx * x_axis[0] + dy * x_axis[1]) / ellipse.semi_axis_1;
+                let y = (dx * y_axis[0] + dy * y_axis[1]) / ellipse.semi_axis_2;
+                if x == 0.0 && y == 0.0 {
+                    return Some(0.0);
+                }
+                let mut angle = y.atan2(x);
+                if angle < 0.0 {
+                    angle += TAU;
+                }
+                Some(angle)
+            });
+        }
+        _ => {}
+    }
+    let (start, end) = curve.domain();
+    if !(start.is_finite() && end.is_finite() && end > start) {
+        return None;
+    }
+    const SAMPLES: usize = 64;
+    let step = (end - start) / SAMPLES as f64;
+    let mut best_index = 0usize;
+    let mut best_distance = f64::INFINITY;
+    for index in 0..=SAMPLES {
+        let value = distance(start + step * index as f64);
+        if value < best_distance {
+            best_distance = value;
+            best_index = index;
+        }
+    }
+    let mut low = (start + step * (best_index as f64 - 1.0)).max(start);
+    let mut high = (start + step * (best_index as f64 + 1.0)).min(end);
+    let ratio = 0.5 * (5.0_f64.sqrt() - 1.0);
+    let mut left = high - ratio * (high - low);
+    let mut right = low + ratio * (high - low);
+    let mut left_distance = distance(left);
+    let mut right_distance = distance(right);
+    for _ in 0..40 {
+        if left_distance < right_distance {
+            high = right;
+            right = left;
+            right_distance = left_distance;
+            left = high - ratio * (high - low);
+            left_distance = distance(left);
+        } else {
+            low = left;
+            left = right;
+            left_distance = right_distance;
+            right = low + ratio * (high - low);
+            right_distance = distance(right);
+        }
+    }
+    Some(0.5 * (low + high))
 }
 
 fn project_point_to_surface(surface: &Surface, point: Point3) -> Option<[f64; 2]> {
@@ -3706,6 +3848,97 @@ END-ISO-10303-21;\n"
         assert_eq!(topology.faces.len(), 1);
         topology.validate().expect("open sheet face is valid");
         assert_close(topology.face_area(0), 12.0, 1e-9, "sheet area");
+    }
+
+    #[test]
+    fn explicit_pcurve_parameterization_matches_3d_curve_geometrically() {
+        // OCCT can parameterize a pcurve independently from its 3D curve
+        // (routed circles, rational B-spline circles). The same circle shifted
+        // by a quarter turn must still be accepted.
+        let topology = fixture_topology(
+            "\
+#1 = CARTESIAN_POINT('',(0.,0.,0.));
+#2 = DIRECTION('',(0.,0.,1.));
+#3 = DIRECTION('',(1.,0.,0.));
+#4 = AXIS2_PLACEMENT_3D('',#1,#2,#3);
+#5 = PLANE('',#4);
+#6 = CARTESIAN_POINT('',(0.,0.,0.));
+#7 = AXIS2_PLACEMENT_3D('',#6,#2,#3);
+#8 = CIRCLE('',#7,2.);
+#9 = CARTESIAN_POINT('',(0.,0.));
+#10 = DIRECTION('',(0.,1.));
+#11 = AXIS2_PLACEMENT_2D('',#9,#10);
+#12 = CIRCLE('',#11,2.);
+#13 = PCURVE('',#5,#12);
+#14 = SURFACE_CURVE('',#8,(#13,#5),.PCURVE_S1.);
+#15 = CARTESIAN_POINT('',(2.,0.,0.));
+#16 = VERTEX_POINT('',#15);
+#17 = EDGE_CURVE('',#16,#16,#14,.T.);
+#18 = ORIENTED_EDGE('',*,*,#17,.T.);
+#19 = EDGE_LOOP('',(#18));
+#20 = FACE_BOUND('',#19,.T.);
+#21 = ADVANCED_FACE('',(#20),#5,.T.);
+#22 = OPEN_SHELL('',(#21));
+",
+        );
+        assert_eq!(topology.edges.len(), 1);
+        assert_eq!(topology.pcurves.len(), 1);
+        assert!(matches!(topology.pcurves[0].data, PcurveData::Explicit(_)));
+        topology
+            .validate()
+            .expect("parameter-shifted explicit pcurve matches its 3D curve");
+    }
+
+    #[test]
+    fn nearest_pcurve_parameter_handles_rational_bspline_circle() {
+        use crate::native::step_geometry::{BSplineCurve, Curve};
+        let radius = 2.0_f64;
+        let three = 3.0_f64.sqrt();
+        let control_points = vec![
+            [radius, 0.0, 0.0],
+            [radius, radius * three, 0.0],
+            [-radius / 2.0, radius * three / 2.0, 0.0],
+            [-2.0 * radius, 0.0, 0.0],
+            [-radius / 2.0, -radius * three / 2.0, 0.0],
+            [radius, -radius * three, 0.0],
+            [radius, 0.0, 0.0],
+        ];
+        let knots = vec![
+            -PI * 2.0 / 3.0,
+            0.0,
+            0.0,
+            PI * 2.0 / 3.0,
+            PI * 2.0 / 3.0,
+            PI * 4.0 / 3.0,
+            PI * 4.0 / 3.0,
+            TAU,
+            TAU,
+            TAU + PI * 2.0 / 3.0,
+        ];
+        let curve = Curve::BSplineCurve(
+            BSplineCurve::new(
+                2,
+                knots,
+                control_points,
+                Some(vec![1.0, 0.5, 1.0, 0.5, 1.0, 0.5, 1.0]),
+            )
+            .expect("rational quadratic circle"),
+        );
+        for angle in [0.4_f64, 2.1, 4.3, 5.9] {
+            let target = [radius * angle.cos(), radius * angle.sin()];
+            let parameter =
+                nearest_curve_parameter(&curve, target, false).expect("nearest parameter");
+            let point = curve.point_at(parameter);
+            let error = ((point[0] - target[0]).powi(2) + (point[1] - target[1]).powi(2)).sqrt();
+            assert!(error < 1e-6, "angle {angle}: off by {error}");
+        }
+        let target = [radius * 2.1_f64.cos() - TAU, radius * 2.1_f64.sin()];
+        let parameter = nearest_curve_parameter(&curve, target, true).expect("periodic parameter");
+        let point = curve.point_at(parameter);
+        let mut du = point[0] - target[0];
+        du -= (du / TAU).round() * TAU;
+        let error = (du * du + (point[1] - target[1]).powi(2)).sqrt();
+        assert!(error < 1e-6, "periodic target off by {error}");
     }
 
     #[test]
