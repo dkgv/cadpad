@@ -1975,6 +1975,88 @@ test('Cadpad Cloud history does not touch the focused model view',async()=>{
   assert.equal(harness.calls.some(([name])=>name==='cloud_import_variant'),false,'nothing is imported into the focused model view');
 });
 
+test('Cadpad Cloud variant dialog ranks multiple options in presented order and reports preview failures',async()=>{
+  const original=harness.invoke.bind(harness);
+  harness.invoke=async(command,args)=>{
+    if(command==='cloud_settings')return {base_url:'https://api.cadpad.app',configured:true,credential_storage:'system_keychain'};
+    if(command==='cloud_history')return [{id:'job-multi',prompt:'multi option',status:'succeeded',created_at:'2026-12-17T13:25:24Z'}];
+    if(command==='cloud_job')return {job_id:'job-multi',option_id:'opt_0',format:'cadquery',geometry_format:'step',entry_point:'model.py',source:'',assets:[],alternates:[{option_id:'opt_1',format:'cadquery',geometry_format:'step',entry_point:'model.py',source:'',assets:[]},{option_id:'opt_2',format:'cadquery',geometry_format:'stl',entry_point:'model.py',source:'',assets:[]}],presented_order:['opt_2','opt_0','opt_1'],presentation_policy:'randomized',experiment_cohort:'evaluation'};
+    if(command==='cloud_prepare_variants'){
+      harness.calls.push([command,args]);
+      return [{option_id:'opt_2',label:'Option 1',workspace:'w-2'},{option_id:'opt_0',label:'Option 2',workspace:'w-0'},{option_id:'opt_1',label:'Option 3',error:"Couldn't import this option"}];
+    }
+    if(command==='project'&&args?.workspace==='w-2'){const project=fixture();project.workspace_id='w-2';project.name='Option 1';return structuredClone(project);}
+    if(command==='cloud_rate_generation'){harness.calls.push([command,args]);return {};}
+    if(command==='forget_workspace')return {};
+    return original(command,args);
+  };
+  await mountWorkbench();await flush(20);
+  await click(document.getElementById('tab-image'));await flush(30);
+  await click(document.querySelector('.image-model-history-heading button'));await flush(10);
+  await click(document.querySelector('.image-model-history-item'));await flush(30);
+  const dialog=document.querySelector('.cloud-variants-dialog');
+  assert.ok(dialog,'variant dialog opens');
+  assert.doesNotMatch(dialog.textContent,/Best match|gencad|trellis|CADCODER/i,'no model identity or quality badge in the picker');
+  const cards=[...dialog.querySelectorAll('.cloud-variant-card:not(.cloud-variant-none-card)')];
+  assert.equal(cards.length,3);
+  assert.match(cards[2].textContent,/Preview unavailable/,'preview failure is visible and neutral');
+  assert.equal(cards[2].disabled,true);
+  await click(cards[0]);await click(cards[1]);
+  assert.match(cards[0].textContent,/Rank 1/);
+  assert.match(cards[1].textContent,/Rank 2/);
+  await click([...dialog.querySelectorAll('button')].find(button=>button.textContent==='Continue'));
+  const create=[...dialog.querySelectorAll('button')].find(button=>button.textContent.includes('Create model'));
+  await click(create);await flush(30);
+  const rated=harness.calls.find(([name])=>name==='cloud_rate_generation');
+  assert.ok(rated,'ranking is submitted after creation');
+  assert.deepEqual(rated[1].ranking,['opt_2','opt_0'],'partial multi-option ranking preserves click order');
+  assert.deepEqual(rated[1].presentedOrder,['opt_2','opt_0','opt_1'],'presented order comes from the backend result');
+  assert.deepEqual(rated[1].previewFailures,['opt_1'],'local preview failures are reported separately');
+  assert.deepEqual(rated[1].unavailableOptions,[]);
+});
+
+test('Cadpad Cloud variant dialog supports keyboard selection and none-fit with skipped options',async()=>{
+  const original=harness.invoke.bind(harness);
+  harness.invoke=async(command,args)=>{
+    if(command==='cloud_settings')return {base_url:'https://api.cadpad.app',configured:true,credential_storage:'system_keychain'};
+    if(command==='cloud_history')return [{id:'job-none',prompt:'none fit',status:'succeeded',created_at:'2026-12-17T13:25:24Z'}];
+    if(command==='cloud_job')return {job_id:'job-none',option_id:'opt_0',format:'cadquery',entry_point:'model.py',source:'',assets:[],alternates:[{option_id:'opt_1',format:'cadquery',entry_point:'model.py',source:'',assets:[]}],presented_order:['opt_0','opt_1'],presentation_policy:'ranked'};
+    if(command==='cloud_prepare_variants')return [{option_id:'opt_0',label:'Option 1',error:"Couldn't import this option"},{option_id:'opt_1',label:'Option 2'},{option_id:'opt_2',label:'Option 3',workspace:'w-2'}];
+    if(command==='cloud_rate_generation'){harness.calls.push([command,args]);return {};}
+    if(command==='forget_workspace')return {};
+    return original(command,args);
+  };
+  await mountWorkbench();await flush(20);
+  await click(document.getElementById('tab-image'));await flush(30);
+  await click(document.querySelector('.image-model-history-heading button'));await flush(10);
+  await click(document.querySelector('.image-model-history-item'));await flush(30);
+  const dialog=document.querySelector('.cloud-variants-dialog');
+  assert.ok(dialog);
+  const cards=[...dialog.querySelectorAll('.cloud-variant-card:not(.cloud-variant-none-card)')];
+  assert.equal(cards.length,3);
+  assert.equal(cards[0].disabled,true,'preview failure is not selectable');
+  assert.match(cards[0].textContent,/Preview unavailable/);
+  assert.equal(cards[1].disabled,true,'unavailable option is not selectable');
+  assert.match(cards[1].textContent,/Unavailable/);
+  assert.equal(document.activeElement,cards[2],'first usable option receives focus');
+  await act(async()=>{cards[2].dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'ArrowLeft',bubbles:true}));});
+  // Only usable option remains focused when there is no other selectable card.
+  assert.equal(document.activeElement,cards[2]);
+  await click([...dialog.querySelectorAll('.cloud-variant-none-card')][0]);
+  const textarea=dialog.querySelector('textarea');
+  await setValue(textarea,'holes were missing');
+  await click([...dialog.querySelectorAll('button')].find(button=>button.textContent==='Send feedback'));
+  await flush(30);
+  const rated=harness.calls.find(([name])=>name==='cloud_rate_generation');
+  assert.ok(rated);
+  assert.deepEqual(rated[1].ranking,[]);
+  assert.equal(rated[1].noneFit,true);
+  assert.deepEqual(rated[1].presentedOrder,['opt_0','opt_1']);
+  assert.deepEqual(rated[1].previewFailures,['opt_0']);
+  assert.deepEqual(rated[1].unavailableOptions,['opt_1']);
+  assert.equal(rated[1].comment,'holes were missing');
+});
+
 test('an expired Cadpad Cloud key clears the session and prompts a fresh sign-in',async()=>{
   const originalInvoke=harness.invoke.bind(harness);
   let signedIn=true;

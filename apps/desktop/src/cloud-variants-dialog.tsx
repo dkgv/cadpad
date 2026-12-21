@@ -6,8 +6,9 @@ import {StlThumbnail} from './stl-thumbnail';
 import type {ModelImage} from './image-to-model';
 
 /** One staged generation option. `workspace` is its hidden scratch model; `error` marks an option that did not import. */
-export type CloudVariant={option_id:string;label:string;member?:string|null;model?:string|null;workspace?:string;error?:string};
+export type CloudVariant={option_id:string;label:string;workspace?:string;error?:string};
 export type CloudDestination={kind:'scratch'}|{kind:'project';folder:string;name:string};
+export type CloudFeedback={ranking:string[];preview_failures:string[];unavailable_options:string[]};
 
 /** Preview key of the single model inside a staged scratch workspace. */
 const SCRATCH_PREVIEW=thumbnailPath('model.cadpad','$file');
@@ -42,8 +43,8 @@ function FolderRows({parent,folders,selected,open,toggle,onSelect}:{parent:strin
 }
 
 function VariantPreview({variant,preparing,pixels}:{variant:CloudVariant;preparing:boolean;pixels:number}){
-  if(variant.error)return <p className="cloud-variant-failed" role="alert">Couldn't import this option</p>;
-  if(!variant.workspace)return preparing?<span className="model-opening-spinner" role="status" aria-label="Preparing preview"/>:<Icon name="cube" size={42}/>;
+  if(variant.error)return <p className="cloud-variant-failed" role="status">Preview unavailable — this option could not be imported</p>;
+  if(!variant.workspace)return preparing?<span className="model-opening-spinner" role="status" aria-label="Preparing preview"/>:<p className="cloud-variant-failed" role="status">Option unavailable</p>;
   return <StlThumbnail workspace={variant.workspace} path={SCRATCH_PREVIEW} pixels={pixels} fallback={<Icon name="cube" size={42}/>} loading={<span className="model-opening-spinner"/>}/>;
 }
 
@@ -52,10 +53,10 @@ export function CloudVariantsDialog({image,preparing,variants,failure,projectNam
   image?:ModelImage|null;preparing:boolean;variants:CloudVariant[];failure?:string;
   /** Name of the open saved project; absent when none is open. */
   projectName?:string;folders:string[];takenPaths:string[];defaultName:string;busy:boolean;
-  onClose:()=>void;onCreate:(variant:CloudVariant,destination:CloudDestination)=>void;onNone:(comment:string)=>void;
+  onClose:()=>void;onCreate:(variant:CloudVariant,destination:CloudDestination,feedback:CloudFeedback)=>void;onNone:(comment:string,feedback:CloudFeedback)=>void;
 }){
   const [step,setStep]=useState<'choose'|'destination'>('choose');
-  const [selected,setSelected]=useState('');
+  const [ranking,setRanking]=useState<string[]>([]);
   const [none,setNone]=useState(false);
   const [comment,setComment]=useState('');
   const [target,setTarget]=useState<'scratch'|'project'>('scratch');
@@ -63,7 +64,14 @@ export function CloudVariantsDialog({image,preparing,variants,failure,projectNam
   const [openFolders,setOpenFolders]=useState<Set<string>>(()=>new Set());
   const [name,setName]=useState(()=>modelFileStem(defaultName));
   const titleId=useId();
+  const grid=useRef<HTMLDivElement>(null);
+  const cards=useRef<Record<string,HTMLButtonElement|null>>({});
   const close=useRef(onClose);close.current=onClose;
+  const ready=variants.filter(variant=>!variant.error&&!!variant.workspace);
+  const previewFailures=variants.filter(variant=>!!variant.error).map(variant=>variant.option_id);
+  const unavailableOptions=variants.filter(variant=>!variant.error&&!variant.workspace&&!preparing).map(variant=>variant.option_id);
+  const feedback=():CloudFeedback=>({ranking:[...ranking],preview_failures:[...previewFailures],unavailable_options:[...unavailableOptions]});
+  const chosen=ranking.map(id=>ready.find(variant=>variant.option_id===id)).find(Boolean);
   useEffect(()=>{
     const escape=(event:KeyboardEvent)=>{
       if(event.key!=='Escape')return;
@@ -73,16 +81,38 @@ export function CloudVariantsDialog({image,preparing,variants,failure,projectNam
     document.addEventListener('keydown',escape,true);
     return()=>document.removeEventListener('keydown',escape,true);
   },[busy]);
-  const chosen=variants.find(variant=>variant.option_id===selected&&!variant.error&&variant.workspace);
+  useEffect(()=>{
+    if(step!=='choose'||busy||preparing||!ready.length)return;
+    if(grid.current?.contains(document.activeElement))return;
+    const first=variants.find(variant=>!variant.error&&variant.workspace);
+    if(first)cards.current[first.option_id]?.focus();
+  },[step,busy,preparing,variants]);
   const cleanName=name.trim().replace(/\.cadpad$/i,'');
   const nameError=!cleanName?'Enter a file name':/[\\/]/.test(cleanName)||cleanName==='.'||cleanName==='..'?'Use a file name without slashes':'';
   const path=useMemo(()=>uniqueModelPath(folder,cleanName,takenPaths),[folder,cleanName,takenPaths]);
   const renamed=!nameError&&path!==(folder?`${folder}/${cleanName}.cadpad`:`${cleanName}.cadpad`);
   const toggleFolder=(value:string)=>setOpenFolders(current=>{const next=new Set(current);if(next.has(value))next.delete(value);else next.add(value);return next;});
   const canCreate=!!chosen&&!busy&&(target==='scratch'||(!!projectName&&!nameError));
+  function toggleRank(optionId:string){
+    if(busy)return;
+    setNone(false);
+    setRanking(current=>current.includes(optionId)?current.filter(id=>id!==optionId):[...current,optionId]);
+  }
+  function chooseNone(){
+    if(busy)return;
+    setRanking([]);
+    setNone(true);
+  }
+  function moveFocus(optionId:string,direction:number){
+    const ids=variants.filter(variant=>!variant.error&&!!variant.workspace).map(variant=>variant.option_id);
+    const index=ids.indexOf(optionId);
+    if(index<0||!ids.length)return;
+    const next=ids[(index+direction+ids.length)%ids.length];
+    cards.current[next]?.focus();
+  }
   function create(){
     if(!chosen||!canCreate)return;
-    onCreate(chosen,target==='project'?{kind:'project',folder,name:path.split('/').pop()!.replace(/\.cadpad$/,'')}:{kind:'scratch'});
+    onCreate(chosen,target==='project'?{kind:'project',folder,name:path.split('/').pop()!.replace(/\.cadpad$/,'')}:{kind:'scratch'},feedback());
   }
   return createPortal(<div className="export-dialog-backdrop" role="presentation" onMouseDown={event=>{if(!busy&&event.target===event.currentTarget)onClose();}}>
     <div className="export-dialog cloud-variants-dialog" role="dialog" aria-modal="true" aria-labelledby={titleId}>
@@ -93,19 +123,29 @@ export function CloudVariantsDialog({image,preparing,variants,failure,projectNam
       {step==='choose'?<div className="cloud-variants-body">
         <div className="cloud-variants-intro">
           {image&&<img className="cloud-variants-source" src={`data:${image.mime};base64,${image.data}`} alt={`Source image ${image.name}`}/>}
-          <p className="muted">Pick the model closest to your image. It is created as a new model; nothing in your project changes.</p>
+          <p className="muted">Select one or more models closest to your image, closest first. The first choice is used when you continue; nothing in your project changes.</p>
         </div>
         {failure&&<p className="cloud-variant-failed" role="alert">{failure}</p>}
         {preparing&&!variants.length?<div className="cloud-variants-loading" role="status"><span className="model-opening-spinner" aria-hidden="true"/><span>Preparing previews…</span></div>
-        :<div className="cloud-variant-grid" role="radiogroup" aria-label="Generated models">
-          {variants.map((variant,index)=>{
-            const unavailable=!!variant.error||(!variant.workspace&&!preparing);
-            return <button key={variant.option_id} type="button" role="radio" aria-checked={selected===variant.option_id} disabled={unavailable||busy} className={`cloud-variant-card${selected===variant.option_id?' is-selected':''}`} onClick={()=>setSelected(variant.option_id)} onDoubleClick={()=>{if(!unavailable){setSelected(variant.option_id);setStep('destination');}}}>
+        :<div ref={grid} className="cloud-variant-grid" role="group" aria-label="Generated models">
+          {variants.map(variant=>{
+            const rank=ranking.indexOf(variant.option_id);
+            const unavailable=!!variant.error||!variant.workspace&&!preparing;
+            const selected=rank>=0;
+            return <button key={variant.option_id} ref={element=>{cards.current[variant.option_id]=element;}} type="button" role="checkbox" aria-checked={selected} aria-label={`${variant.label}${selected?`, rank ${rank+1}`:''}${unavailable?', unavailable':''}`} disabled={unavailable||busy} className={`cloud-variant-card${selected?' is-selected':''}`} onClick={()=>toggleRank(variant.option_id)} onKeyDown={event=>{
+              if(event.key==='ArrowRight'||event.key==='ArrowDown'){event.preventDefault();moveFocus(variant.option_id,1);}
+              else if(event.key==='ArrowLeft'||event.key==='ArrowUp'){event.preventDefault();moveFocus(variant.option_id,-1);}
+            }}>
               <span className="cloud-variant-stage"><VariantPreview variant={variant} preparing={preparing} pixels={512}/></span>
-              <strong>{variant.label}{index===0&&<small className="cloud-variant-badge">Best match</small>}</strong>
-              {(variant.model||variant.member)&&<small>{variant.model||variant.member}</small>}
+              <strong>{variant.label}{selected&&<small className="cloud-variant-badge">Rank {rank+1}</small>}</strong>
+              {variant.error?<small className="cloud-variant-state">Preview unavailable</small>:!variant.workspace&&!preparing?<small className="cloud-variant-state">Unavailable</small>:null}
             </button>;
           })}
+          <button type="button" role="checkbox" aria-checked={none} disabled={busy} className={`cloud-variant-card cloud-variant-none-card${none?' is-selected':''}`} onClick={chooseNone}>
+            <span className="cloud-variant-stage"><Icon name="thumbsDown" size={42}/></span>
+            <strong>None of these fit</strong>
+            <small>Tell us what was missing</small>
+          </button>
         </div>}
         {none&&<div className="cloud-variant-none">
           <label><span>What was missing? <small>optional</small></span><textarea value={comment} disabled={busy} autoFocus placeholder="e.g. proportions are off, missing the holes" onChange={event=>setComment(event.target.value)}/></label>
@@ -130,18 +170,18 @@ export function CloudVariantsDialog({image,preparing,variants,failure,projectNam
           </>}
         </section>
         <aside className="export-preview" aria-label="Chosen model">
-          {chosen&&<><div className="export-preview-stage"><VariantPreview variant={chosen} preparing={false} pixels={256}/></div><strong>{chosen.label}</strong>{(chosen.model||chosen.member)&&<small>{chosen.model||chosen.member}</small>}</>}
+          {chosen&&<><div className="export-preview-stage"><VariantPreview variant={chosen} preparing={false} pixels={256}/></div><strong>{chosen.label}</strong><small>{ranking.length>1?`Top choice of ${ranking.length} ranked`:'Top choice'}</small></>}
         </aside>
       </div>}
       <footer>
         {step==='choose'
-          ?<div className="export-formats"><button type="button" disabled={busy||preparing&&!variants.length} aria-expanded={none} onClick={()=>setNone(open=>!open)}>None of these fit</button></div>
+          ?null
           :<div className="export-formats"><button type="button" disabled={busy} onClick={()=>setStep('choose')}>Back</button></div>}
         <div className="export-actions">
           {failure&&step==='destination'&&!busy&&<span className="export-status export-failure" role="alert" title={failure}>{failure}</span>}
           {busy&&<span className="export-status" role="status">Creating…</span>}
           {step==='choose'
-            ?<>{none&&<button type="button" disabled={busy} onClick={()=>onNone(comment)}>Send feedback</button>}<button type="button" className="primary-button" disabled={!chosen||busy} onClick={()=>setStep('destination')}>Continue</button></>
+            ?<button type="button" className="primary-button" disabled={busy||(!none&&!chosen)} onClick={()=>{if(none)onNone(comment,feedback());else setStep('destination');}}>{none?'Send feedback':'Continue'}</button>
             :<button type="button" className="primary-button" disabled={!canCreate} onClick={create}><Icon name="sparkles" size={14}/>Create model</button>}
         </div>
       </footer>

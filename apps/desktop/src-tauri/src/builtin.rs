@@ -239,11 +239,21 @@ pub async fn cloud_rate_generation(
     job_id: String,
     ranking: Vec<String>,
     presented_order: Vec<String>,
+    preview_failures: Option<Vec<String>>,
+    unavailable_options: Option<Vec<String>>,
     comment: Option<String>,
     none_fit: Option<bool>,
 ) -> Result<(), Value> {
     cloud
-        .rate_image_job(&job_id, ranking, presented_order, comment, none_fit.unwrap_or(false))
+        .rate_image_job_detailed(
+            &job_id,
+            ranking,
+            presented_order,
+            preview_failures.unwrap_or_default(),
+            unavailable_options.unwrap_or_default(),
+            comment,
+            none_fit.unwrap_or(false),
+        )
         .await
         .map(|_| ())
         .map_err(error)
@@ -361,7 +371,8 @@ async fn stage_variant(
     Ok(())
 }
 
-/// The winner followed by up to two alternates, each a self-contained generation variant.
+/// The generated variants in the backend's stable presented order (or ranked
+/// order for older jobs without `presented_order`).
 fn generation_variants(generation: &Value) -> Vec<Value> {
     let mut winner = generation.clone();
     let alternates = winner
@@ -372,7 +383,37 @@ fn generation_variants(generation: &Value) -> Vec<Value> {
         variants.extend(alternates);
     }
     variants.truncate(3);
-    variants
+    for (index, variant) in variants.iter_mut().enumerate() {
+        if variant.get("option_id").and_then(Value::as_str).is_none() {
+            if let Some(map) = variant.as_object_mut() {
+                map.insert("option_id".into(), json!(format!("opt_{index}")));
+            }
+        }
+    }
+    let presented: Vec<String> = generation
+        .get("presented_order")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if presented.is_empty() {
+        return variants;
+    }
+    let mut ordered = Vec::with_capacity(variants.len());
+    for option_id in presented {
+        if let Some(index) = variants.iter().position(|variant| {
+            variant.get("option_id").and_then(Value::as_str) == Some(option_id.as_str())
+        }) {
+            ordered.push(variants.remove(index));
+        }
+    }
+    ordered.extend(variants);
+    ordered
 }
 
 fn variant_option_id(variant: &Value, index: usize) -> String {
@@ -409,8 +450,6 @@ pub async fn cloud_prepare_variants(
         let meta = json!({
             "option_id": variant_option_id(&variant, index),
             "label": format!("Option {}", index + 1),
-            "member": variant.get("member").cloned().unwrap_or(Value::Null),
-            "model": variant.get("model").cloned().unwrap_or(Value::Null),
         });
         let label = format!("{short}-{}", index + 1);
         let core = core.clone();

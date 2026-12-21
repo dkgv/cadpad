@@ -43,7 +43,7 @@ import type {SlashCommand} from './slash-commands';
 import {resetSourceCatalogCache} from './source-catalog';
 import {QuickModelSelector} from './quick-model';
 import {ExportDialog,type ExportChoice,type ExportFormat,type PlatePart} from './export-dialog';
-import {CloudVariantsDialog,modelFileStem,uniqueModelPath,type CloudDestination,type CloudVariant} from './cloud-variants-dialog';
+import {CloudVariantsDialog,modelFileStem,uniqueModelPath,type CloudDestination,type CloudFeedback,type CloudVariant} from './cloud-variants-dialog';
 import {MigrationAssistant,buildMigrationPrompt,type LegacyProjectScan,type MigrationDestination,type MigrationStage} from './migration-assistant';
 import {LiveReply,FinishedReply,Markdown,ChatLinks,type AgentStep} from './agent-steps';
 import {useDockDrag} from './dock-drag';
@@ -141,8 +141,8 @@ function rewrap(wrapped:string|undefined,display:string|undefined,next:string):{
 }
 const MAX_FOLDERS=8;
 /** A cloud image→CAD result (the winner or an `alternates[]` entry); only its geometry assets are used. */
-type CloudVersion={option_id?:string;member?:string;model?:string|null;format?:string;entry_point?:string;source?:string;assets?:unknown[]};
-type CloudGeneration=CloudVersion&{job_id:string;alternates?:CloudVersion[]};
+type CloudVersion={option_id?:string;format?:string;geometry_format?:string;entry_point?:string;source?:string;assets?:unknown[]};
+type CloudGeneration=CloudVersion&{job_id:string;alternates?:CloudVersion[];presented_order?:string[];presentation_policy?:string;experiment_cohort?:string};
 type CloudGenerateResult={cancelled:true}|CloudGeneration;
 /** A finished generation waiting for the user's pick; each variant is staged in a hidden scratch model for its preview. */
 type CloudChoice={token:number;generation:CloudGeneration;image:ModelImage|null;preparing:boolean;variants:CloudVariant[];failure?:string;creating:boolean};
@@ -211,6 +211,7 @@ export function App({host}:{host?:SessionHost}={}) {
   // Versions from the last image→CAD generation; `staged` indexes the one in the model.
   const [cloudChoice,setCloudChoice]=useState<CloudChoice|null>(null);
   const cloudChoiceToken=useRef(0);
+  const cloudChoiceSubmitting=useRef(false);
   const cloudChoiceRef=useRef<CloudChoice|null>(null);cloudChoiceRef.current=cloudChoice;
   const [cloudGenerating,setCloudGenerating]=useState(false);
   const [cloudCancelling,setCloudCancelling]=useState(false);
@@ -1730,10 +1731,14 @@ export function App({host}:{host?:SessionHost}={}) {
       return false;
     }finally{setCloudGenerating(false);setCloudCancelling(false);}
   }
-  /** Winner followed by alternates (at most three), as the backend and the dialog order them. */
+  /** Generated options in stable presented order (winner + alternates fallback). */
   function cloudVariantsOf(generation:CloudGeneration){
     const {alternates=[],...winner}=generation;
-    return [winner as CloudVersion,...alternates].slice(0,3).map((version,index)=>({...version,option_id:version.option_id??`opt_${index}`}));
+    const variants=[winner as CloudVersion,...alternates].slice(0,3).map((version,index)=>({...version,option_id:version.option_id??`opt_${index}`}));
+    const order=Array.isArray(generation.presented_order)?generation.presented_order:[];
+    if(!order.length)return variants;
+    const rank=new Map(order.map((id,index)=>[id,index]));
+    return [...variants].sort((a,b)=>(rank.get(a.option_id!)??99)-(rank.get(b.option_id!)??99));
   }
   function discardVariants(variants:CloudVariant[],keep?:string){
     for(const variant of variants)if(variant.workspace&&variant.workspace!==keep)void invoke('forget_workspace',{workspace:variant.workspace}).catch(()=>{});
@@ -1741,6 +1746,7 @@ export function App({host}:{host?:SessionHost}={}) {
   /** Open the choice dialog and stage every variant in a hidden scratch model for its preview. */
   async function openCloudChoice(generation:CloudGeneration,image:ModelImage|null){
     discardVariants(cloudChoiceRef.current?.variants??[]);
+    cloudChoiceSubmitting.current=false;
     const token=++cloudChoiceToken.current;
     setCloudChoice({token,generation,image,preparing:true,variants:[],creating:false});
     try{
@@ -1758,13 +1764,14 @@ export function App({host}:{host?:SessionHost}={}) {
     setCloudChoice(null);
   }
   /** Fire-and-forget: a rating failure never blocks creating a model. */
-  function rateCloudChoice(choice:CloudChoice,ranking:string[],comment?:string,noneFit=false){
-    const presentedOrder=cloudVariantsOf(choice.generation).map(version=>version.option_id);
-    void invoke('cloud_rate_generation',{jobId:choice.generation.job_id,ranking,presentedOrder,comment:comment?.trim()||null,noneFit}).catch(()=>{});
+  function rateCloudChoice(choice:CloudChoice,ranking:string[],comment?:string,noneFit=false,previewFailures:string[]=[],unavailableOptions:string[]=[]){
+    const presentedOrder=cloudVariantsOf(choice.generation).map(version=>version.option_id!);
+    void invoke('cloud_rate_generation',{jobId:choice.generation.job_id,ranking,presentedOrder,previewFailures,unavailableOptions,comment:comment?.trim()||null,noneFit}).catch(()=>{});
   }
-  function noneFitCloudChoice(comment:string){
-    const choice=cloudChoiceRef.current;if(!choice||choice.creating)return;
-    rateCloudChoice(choice,[],comment,true);
+  function noneFitCloudChoice(comment:string,feedback:CloudFeedback){
+    const choice=cloudChoiceRef.current;if(!choice||choice.creating||cloudChoiceSubmitting.current)return;
+    cloudChoiceSubmitting.current=true;
+    rateCloudChoice(choice,[],comment,true,feedback.preview_failures,feedback.unavailable_options);
     closeCloudChoice();
     setNotice('Thanks for the feedback.');
   }
@@ -1809,9 +1816,10 @@ export function App({host}:{host?:SessionHost}={}) {
     await invoke('cloud_import_variant',{workspace,...args});
     adopt(await invoke<Project>('project',{workspace}));assignJob(workspace,null);
   }
-  async function createFromCloudChoice(variant:CloudVariant,destination:CloudDestination){
+  async function createFromCloudChoice(variant:CloudVariant,destination:CloudDestination,feedback:CloudFeedback){
     const choice=cloudChoiceRef.current;
-    if(!choice||choice.creating||!variant.workspace)return;
+    if(!choice||choice.creating||!variant.workspace||cloudChoiceSubmitting.current)return;
+    cloudChoiceSubmitting.current=true;
     setCloudChoice({...choice,creating:true,failure:undefined});
     try{
       if(destination.kind==='scratch'){
@@ -1820,9 +1828,10 @@ export function App({host}:{host?:SessionHost}={}) {
         if(hostRef.current)hostRef.current.onOpen(next);
         else{adopt(next);assignJob(next.workspace_id,null);setSelection(null);setExternal(null);}
       }else await createCloudModelInProject(choice,variant,destination);
-      rateCloudChoice(choice,[variant.option_id]);
+      rateCloudChoice(choice,feedback.ranking,undefined,false,feedback.preview_failures,feedback.unavailable_options);
       closeCloudChoice(destination.kind==='scratch'?variant.workspace:undefined);
     }catch(e){
+      cloudChoiceSubmitting.current=false;
       setCloudChoice(current=>current?.token===choice.token?{...current,creating:false,failure:message(e)}:current);
     }
   }
@@ -2790,7 +2799,7 @@ export function App({host}:{host?:SessionHost}={}) {
     ||(revertConflict&&<ConfirmDialog title="Changes overlap" message={`${revertConflict.text} Restore the whole model to its state before this message instead? That also removes the later changes.`} confirmLabel={resolvingConflict?'Restoring…':'Restore everything'} busy={resolvingConflict} onConfirm={()=>void confirmRevertConflict()} onCancel={()=>{if(!resolvingConflict)setRevertConflict(null);}}/>);
   const exportCurrent=host?.focusModelEntry??host?.modelEntry??project?.model_entry??undefined;
   const exportDialog=project?<ExportDialog open={exportOpen} workspace={project.workspace_id} revision={project.revision} currentEntry={exportCurrent?.entry} currentBuilder={exportCurrent?.builder} initialFormat={exportPreset} busy={exportBusy} cancelling={exportCancelling} status={exportStatusText} progress={exportProgress} failure={exportFailure} loadParts={loadExportParts} onClose={()=>{if(!exportBusy){setExportFailure('');setExportOpen(false);}}} onCancelExport={requestExportCancel} onExport={(models,format,plates)=>{void exportSelection(models,format,plates);}}/>:null;
-  const cloudDialog=cloudChoice?<CloudVariantsDialog key={cloudChoice.token} image={cloudChoice.image} preparing={cloudChoice.preparing} variants={cloudChoice.variants} failure={cloudChoice.failure} projectName={project?.project_directory?(project.name||'this project'):undefined} folders={folderOptions} takenPaths={projectPaths} defaultName={cloudChoice.image?.name??'generated-model'} busy={cloudChoice.creating} onClose={()=>{if(!cloudChoice.creating)closeCloudChoice();}} onCreate={(variant,destination)=>void createFromCloudChoice(variant,destination)} onNone={noneFitCloudChoice}/>:null;
+  const cloudDialog=cloudChoice?<CloudVariantsDialog key={cloudChoice.token} image={cloudChoice.image} preparing={cloudChoice.preparing} variants={cloudChoice.variants} failure={cloudChoice.failure} projectName={project?.project_directory?(project.name||'this project'):undefined} folders={folderOptions} takenPaths={projectPaths} defaultName={cloudChoice.image?.name??'generated-model'} busy={cloudChoice.creating} onClose={()=>{if(!cloudChoice.creating)closeCloudChoice();}} onCreate={(variant,destination,feedback)=>void createFromCloudChoice(variant,destination,feedback)} onNone={noneFitCloudChoice}/>:null;
   const dialogs=(<>{error&&<AppAlert message={error} active={!host||host.active||host.chrome} onDismiss={()=>setError('')}/>}{(!host||host.active)&&(exportMessage?<Toast message={exportMessage}/>:notice&&<Toast message={notice} onDismiss={()=>setNotice('')}/>)}{project&&<QuickModelSelector open={quickModelOpen} workspace={project.workspace_id} revision={project.revision} historyWorkspace={host?.projectWorkspace} activeEntry={host?.modelEntry?.entry} activeBuilder={host?.modelEntry?.builder} busy={modelPickerBusy} onClose={()=>setQuickModelOpen(false)} onChoose={(entry,builder)=>void openModelEntry(entry,builder)}/>}</>);
   const migrationDialog=(migrationState&&<MigrationAssistant scan={migrationState.scan} initialStage={migrationState.stage} busy={migrationBusy} error={migrationError} onDismiss={dismissMigration} onStartMigration={options=>void startMigration(options)}/>);
   const providerDialog=(<SettingsDialog

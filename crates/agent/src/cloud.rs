@@ -71,9 +71,12 @@ pub struct GenerationAsset {
 /// `source` wrapper is ignored by the app; only the geometry assets matter.
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct GenerationAlternate {
-    pub member: String,
+    #[serde(default)]
+    pub member: Option<String>,
     #[serde(default)]
     pub format: String,
+    #[serde(default)]
+    pub geometry_format: Option<String>,
     #[serde(default)]
     pub entry_point: String,
     #[serde(default)]
@@ -97,6 +100,8 @@ pub struct GenerationResult {
     #[serde(default)]
     pub format: String,
     #[serde(default)]
+    pub geometry_format: Option<String>,
+    #[serde(default)]
     pub entry_point: String,
     #[serde(default)]
     pub source: String,
@@ -104,6 +109,14 @@ pub struct GenerationResult {
     pub assets: Vec<GenerationAsset>,
     #[serde(default)]
     pub alternates: Vec<GenerationAlternate>,
+    #[serde(default)]
+    pub presented_order: Vec<String>,
+    #[serde(default)]
+    pub presentation_policy: Option<String>,
+    #[serde(default)]
+    pub experiment_cohort: Option<String>,
+    #[serde(default)]
+    pub presentation_version: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Debug)]
@@ -455,11 +468,41 @@ impl CloudService {
         comment: Option<String>,
         none_fit: bool,
     ) -> Result<Value> {
+        self.rate_image_job_detailed(
+            job_id,
+            ranking,
+            presented_order,
+            Vec::new(),
+            Vec::new(),
+            comment,
+            none_fit,
+        )
+        .await
+    }
+
+    /// Record ranking plus client-local preview/unavailability reports. Preview
+    /// failures are not treated as negative model judgments.
+    pub async fn rate_image_job_detailed(
+        &self,
+        job_id: &str,
+        ranking: Vec<String>,
+        presented_order: Vec<String>,
+        preview_failures: Vec<String>,
+        unavailable_options: Vec<String>,
+        comment: Option<String>,
+        none_fit: bool,
+    ) -> Result<Value> {
         let api_key = self.api_key().await?;
         let mut body = json!({
             "ranking": ranking,
             "presented_order": presented_order,
         });
+        if !preview_failures.is_empty() {
+            body["preview_failures"] = json!(preview_failures);
+        }
+        if !unavailable_options.is_empty() {
+            body["unavailable_options"] = json!(unavailable_options);
+        }
         if none_fit {
             body["none_fit"] = Value::Bool(true);
         }
