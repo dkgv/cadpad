@@ -365,7 +365,7 @@ impl Provider for SlowNative {
                 "edit_native",
                 json!({"workspace_id":ws,"revision":base,"edit":{"kind":"add_feature","part":"part:body",
                 "feature":{"id":"feat:many","kind":"hole_pattern","params":{
-                    "diameter":0.4,"at":[1,1],"columns":64,"rows":64,"spacing_x":1.5,"spacing_y":1.5
+                    "diameter":0.4,"at":[1,1],"columns":30,"rows":30,"spacing_x":1.5,"spacing_y":1.5
                 }}}}),
             )
         } else {

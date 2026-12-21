@@ -143,9 +143,10 @@ pub(crate) struct Progress {
     finished: Vec<(ActiveStage, u64)>,
 }
 impl Progress {
-    /// Most recent stage that has started without a matching `done`.
+    /// The unfinished stage that has run longest. Parts build in parallel, so
+    /// several can be open; the longest-running one is holding the build up.
     pub(crate) fn current(&self) -> Option<&ActiveStage> {
-        self.open.last()
+        self.open.first()
     }
     /// Drain finished stages as readable timing lines.
     pub(crate) fn take_timings(&mut self) -> String {
@@ -577,25 +578,25 @@ impl Worker {
             };
         }
         let seconds = limit_ms.div_ceil(1000);
-        let message = match &stage {
-            Some(stage) => {
-                let feature = stage.feature.strip_prefix("feat:").unwrap_or(&stage.feature);
-                let part = if stage.part.is_empty() {
-                    &stage.part_id
-                } else {
-                    &stage.part
-                };
-                match (part.is_empty(), feature.is_empty()) {
-                    (false, false) => {
-                        format!("Building {part} \u{2192} {feature} exceeded {seconds} seconds.")
-                    }
-                    (false, true) => format!("Building {part} exceeded {seconds} seconds."),
-                    (true, false) => format!("Building {feature} exceeded {seconds} seconds."),
-                    (true, true) => format!("Building the model exceeded {seconds} seconds."),
-                }
+        let unit = if seconds == 1 { "second" } else { "seconds" };
+        let mut message = format!("The model build exceeded {seconds} {unit}.");
+        if let Some(stage) = &stage {
+            let feature = stage.feature.strip_prefix("feat:").unwrap_or(&stage.feature);
+            let part = if stage.part.is_empty() {
+                &stage.part_id
+            } else {
+                &stage.part
+            };
+            let active = match (part.is_empty(), feature.is_empty()) {
+                (false, false) => format!("{part} → {feature}"),
+                (false, true) => part.clone(),
+                (true, false) => feature.to_owned(),
+                (true, true) => String::new(),
+            };
+            if !active.is_empty() {
+                message.push_str(&format!(" It was processing {active} when time ran out."));
             }
-            None => format!("Building the model exceeded {seconds} seconds."),
-        };
+        }
         let details = match &stage {
             Some(stage) => json!({"resource":"operation_time_ms","kind":"build_timeout","limit":limit_ms,"limit_ms":limit_ms,"elapsed_ms":elapsed_ms,
                 "part":stage.part,"part_id":stage.part_id,"feature":stage.feature.strip_prefix("feat:").unwrap_or(&stage.feature),
@@ -957,7 +958,7 @@ mod framing_tests {
         format!("CADPAD_PROGRESS {value}")
     }
     #[test]
-    fn progress_tracks_the_latest_unfinished_stage_and_hides_progress_lines() {
+    fn progress_tracks_the_longest_running_stage_and_hides_progress_lines() {
         let mut progress = Progress::default();
         assert!(progress.apply_line(progress_line("start", "crank", "feat:fillet", None).as_bytes()));
         assert!(progress.apply_line(progress_line("done", "crank", "feat:fillet", Some(12)).as_bytes()));
@@ -965,6 +966,9 @@ mod framing_tests {
         assert!(!progress.apply_line(b"ordinary diagnostic"));
         let current = progress.current().unwrap();
         assert_eq!((current.part.as_str(), current.feature.as_str()), ("crank", "feat:thread"));
+        // A stage of another part opened later does not hide it.
+        assert!(progress.apply_line(progress_line("start", "arm", "feat:bore", None).as_bytes()));
+        assert_eq!(progress.current().unwrap().part, "crank");
         assert!(progress.take_timings().contains("crank \u{2192} fillet (thread): 12 ms"));
         // Malformed progress is swallowed, not shown as stderr.
         assert!(progress.apply_line(b"CADPAD_PROGRESS {not json"));
@@ -997,7 +1001,7 @@ mod framing_tests {
         .unwrap_err();
         assert_eq!(error.code(), "RESOURCE_LIMIT");
         let value = crate::error_value(&error);
-        assert_eq!(value["message"], "Building crank \u{2192} thread exceeded 1 seconds.");
+        assert_eq!(value["message"], "The model build exceeded 1 second. It was processing crank → thread when time ran out.");
         assert_eq!(value["details"]["kind"], "build_timeout");
         assert_eq!(value["details"]["part"], "crank");
         assert_eq!(value["details"]["feature"], "thread");
@@ -1018,7 +1022,7 @@ mod framing_tests {
             .unwrap_err();
         assert_eq!(
             crate::error_value(&error)["message"],
-            "Building the model exceeded 1 seconds."
+            "The model build exceeded 1 second."
         );
     }
 }

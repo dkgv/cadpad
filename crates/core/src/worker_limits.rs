@@ -14,7 +14,12 @@ pub struct Limits {
 }
 /// Environment override for [`Limits::build_timeout_ms`], in milliseconds.
 pub const BUILD_TIMEOUT_ENV: &str = "CADPAD_BUILD_TIMEOUT_MS";
-pub const DEFAULT_BUILD_TIMEOUT_MS: u64 = 60_000;
+const DEFAULT_OPERATION_TIMEOUT_MS: u64 = 300_000;
+/// A build request covers the complete assembly, including all its parts.
+pub const DEFAULT_BUILD_TIMEOUT_MS: u64 = DEFAULT_OPERATION_TIMEOUT_MS;
+/// The native worker builds up to eight parts at once, so CPU time runs up to
+/// eight times faster than the clock; 15 minutes on every one of those threads.
+const DEFAULT_CPU_TIME_MS: u64 = 8 * 900_000;
 fn configured_build_timeout_ms() -> u64 {
     std::env::var(BUILD_TIMEOUT_ENV)
         .ok()
@@ -25,9 +30,9 @@ fn configured_build_timeout_ms() -> u64 {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            operation_timeout_ms: 300_000,
+            operation_timeout_ms: DEFAULT_OPERATION_TIMEOUT_MS,
             build_timeout_ms: configured_build_timeout_ms(),
-            cpu_time_ms: 900_000,
+            cpu_time_ms: DEFAULT_CPU_TIME_MS,
             memory_bytes: 8 * 1024 * 1024 * 1024,
         }
     }
@@ -257,6 +262,20 @@ fn cpu_millis(user: u64, system: u64, numerator: u32, denominator: u32) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn assembly_builds_use_the_operation_budget_unless_configured_lower() {
+        let mut limits = Limits {
+            build_timeout_ms: DEFAULT_BUILD_TIMEOUT_MS,
+            ..Limits::default()
+        };
+        assert_eq!(limits.budget_ms("build"), 300_000);
+        limits.build_timeout_ms = 45_000;
+        assert_eq!(limits.budget_ms("build"), 45_000);
+        assert_eq!(limits.budget_ms("export"), 300_000);
+        limits.operation_timeout_ms = 30_000;
+        assert_eq!(limits.budget_ms("build"), 30_000);
+    }
+
     #[test]
     fn mach_cpu_units_use_the_timebase_and_sum_user_and_system_without_overflow() {
         assert_eq!(cpu_millis(12_000_000, 12_000_000, 125, 3), Some(1000));

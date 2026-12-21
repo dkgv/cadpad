@@ -3249,8 +3249,8 @@ async fn native_build_cancellation_leaves_the_committed_revision_untouched() {
             "params": {
                 "diameter": 0.4,
                 "at": [1, 1],
-                "columns": 64,
-                "rows": 64,
+                "columns": 30,
+                "rows": 30,
                 "spacing_x": 1.5,
                 "spacing_y": 1.5
             }
