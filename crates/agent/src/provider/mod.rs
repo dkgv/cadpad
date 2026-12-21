@@ -1,3 +1,4 @@
+mod incremental;
 mod openrouter;
 pub use openrouter::OpenRouter;
 
@@ -55,7 +56,7 @@ impl OutputClock {
         }
     }
 }
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     User,
@@ -221,6 +222,32 @@ pub struct ProviderReply {
 }
 #[async_trait]
 pub trait Provider: Send + Sync {
+    fn context_limit(&self, configured: usize) -> usize {
+        configured
+    }
+
+    async fn expanded_limit(
+        &self,
+        configured: usize,
+        _bytes: usize,
+        _cancel: &mut watch::Receiver<bool>,
+    ) -> Result<usize> {
+        Ok(self.context_limit(configured))
+    }
+
+    fn request_bytes(&self, request: &ProviderRequest) -> Result<usize> {
+        Ok(request.system.len()
+            + serde_json::to_vec(&request.messages)?.len()
+            + serde_json::to_vec(&request.tools)?.len())
+    }
+
+    /// Serialize the exact wire body once. Providers that can serialize can
+    /// compact, measure and send the same buffer; others return `None` and are
+    /// measured through `request_bytes`.
+    fn serialize_request(&self, _request: &ProviderRequest) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
     async fn respond(
         &self,
         request: ProviderRequest,
@@ -228,6 +255,25 @@ pub trait Provider: Send + Sync {
         emit: EmitText,
         activity: OutputClock,
     ) -> Result<ProviderReply>;
+
+    /// Send an already serialized request body without copying the request
+    /// again. Existing providers keep implementing `respond`; the default
+    /// clones only when the caller has no encoded body to reuse.
+    async fn respond_encoded(
+        &self,
+        request: &ProviderRequest,
+        encoded: Option<Vec<u8>>,
+        cancel: watch::Receiver<bool>,
+        emit: EmitText,
+        activity: OutputClock,
+    ) -> Result<ProviderReply> {
+        let _ = encoded;
+        self.respond(request.clone(), cancel, emit, activity).await
+    }
+
+    /// Release any per-turn transport resources (for example an incremental
+    /// upload session) after a turn succeeds, fails or is cancelled.
+    async fn finish_turn(&self) {}
 }
 
 pub struct Anthropic {
@@ -318,6 +364,14 @@ fn wire_block(block: &Block) -> Value {
 }
 #[async_trait]
 impl Provider for Anthropic {
+    fn request_bytes(&self, request: &ProviderRequest) -> Result<usize> {
+        Ok(serde_json::to_vec(&self.body(request))?.len())
+    }
+
+    fn serialize_request(&self, request: &ProviderRequest) -> Result<Option<Vec<u8>>> {
+        Ok(Some(serde_json::to_vec(&self.body(request))?))
+    }
+
     async fn respond(
         &self,
         request: ProviderRequest,
@@ -399,6 +453,7 @@ impl Provider for Anthropic {
 /// SSE framing is independent of TCP chunks, CRLF, and UTF-8 code-point splits.
 #[derive(Default)]
 pub struct EventDecoder {
+    done: bool,
     buffer: Vec<u8>,
 }
 impl EventDecoder {
@@ -442,7 +497,9 @@ impl EventDecoder {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            if !data.is_empty() && data != "[DONE]" {
+            if data == "[DONE]" {
+                self.done = true;
+            } else if !data.is_empty() && !self.done {
                 events.push(serde_json::from_str(&data).map_err(|_| {
                     Error::domain(
                         "LLM_PROTOCOL_ERROR",

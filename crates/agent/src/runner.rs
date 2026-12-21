@@ -1,8 +1,9 @@
 #[path = "assistant_tools.rs"]
 mod assistant_tools;
+#[path = "context.rs"]
+mod context;
 use crate::provider::{
-    Block, EmitText, Message, OutputClock, Provider, ProviderReply, ProviderRequest, Role,
-    StopReason, TokenUsage,
+    Block, EmitText, Message, OutputClock, Provider, ProviderRequest, Role, StopReason, TokenUsage,
 };
 use async_trait::async_trait;
 use cadpad_core::{Core, Error, Result, error_value, tools::ToolContext};
@@ -21,8 +22,11 @@ pub struct Limits {
     pub build_failures: u32,
     /// Total failed tool calls / failed builds across one turn before the turn stops.
     pub repair_attempts: u32,
-    /// Input+output token budget across one turn (0 disables the cap).
+    /// Uncached input plus output across one turn (0 disables the cap).
     pub token_budget: u64,
+    /// Estimated request context window in tokens (0 disables token compaction).
+    /// Output capacity (`reply_tokens`) is reserved before compacting input.
+    pub context_tokens: usize,
     pub context_bytes: usize,
     pub job_timeout: Duration,
     /// How long a turn may go without text or thinking before it is stopped.
@@ -38,7 +42,8 @@ impl Default for Limits {
             tool_calls: 64,
             build_failures: 3,
             repair_attempts: 4,
-            token_budget: 250_000,
+            token_budget: 1_000_000,
+            context_tokens: 200_000,
             context_bytes: 2 * 1024 * 1024,
             job_timeout: Duration::from_secs(180),
             turn_timeout: Duration::from_secs(600),
@@ -188,6 +193,10 @@ pub enum Step {
 }
 #[derive(Clone, Debug)]
 pub enum Progress {
+    RoundUsage {
+        round: u32,
+        usage: TokenUsage,
+    },
     Text(String),
     /// The current answer segment ended; later text starts a new paragraph.
     TextBreak,
@@ -263,8 +272,12 @@ fn pin_workspace(name: &str, mut args: Value, workspace: &str) -> Result<Value> 
             "Agent calls must target the workspace selected when this turn started",
         )
     };
-    let scoped = cadpad_core::tools::definition(cadpad_core::tools::canonical_name(name))
-        .map(|tool| tool.input_schema["properties"].get("workspace_id").is_some());
+    let scoped =
+        cadpad_core::tools::definition(cadpad_core::tools::canonical_name(name)).map(|tool| {
+            tool.input_schema["properties"]
+                .get("workspace_id")
+                .is_some()
+        });
     let Some(scoped) = scoped else {
         // Unknown to the shared catalog: keep the strict check.
         return if args["workspace_id"] == workspace {
@@ -347,6 +360,26 @@ async fn read_context(
         } => context,
     }
 }
+// A turn guard, independent of provider billing and the full context window.
+// Clamp cache credit per round so it can never offset output or other rounds.
+fn turn_cost(usage: TokenUsage) -> u64 {
+    usage
+        .input_tokens
+        .saturating_sub(usage.cached_input_tokens)
+        .saturating_add(usage.output_tokens)
+}
+
+// Reserve reply space against both the context window and the remaining turn.
+fn input_limit(limits: &Limits, remaining: u64, output: u32) -> Option<u64> {
+    let window = if limits.context_tokens == 0 {
+        u64::MAX
+    } else {
+        limits.context_tokens as u64
+    };
+    let available = remaining.min(window);
+    (available != u64::MAX).then(|| available.saturating_sub(output as u64))
+}
+
 pub async fn run(
     core: Core,
     input: RunInput,
@@ -414,6 +447,7 @@ pub async fn run(
             messages.last_mut().unwrap().content.push(Block::Native { value: json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":image}}) });
         }
     }
+    let mut prompt_index = messages.len();
     let attached_images: Vec<String> = if !attachment.images.is_empty() {
         attachment.images
     } else {
@@ -447,31 +481,67 @@ pub async fn run(
     let mut text = String::new();
     let mut artifacts = vec![];
     let mut usage = TokenUsage::default();
+    let mut spent = 0u64;
     let mut seen = HashSet::new();
     let mut catalog = assistant_tools::Catalog::default();
+    // The disposable request view: the full chat transcript lives in the
+    // service store, while compaction only mutates this per-turn view in place.
+    let mut request = ProviderRequest {
+        system: String::new(),
+        messages,
+        tools: vec![],
+        max_tokens: limits.reply_tokens,
+        conversation_id: Some(conversation_id.clone()),
+        turn_id: Some(turn_id.clone()),
+    };
+    let mut compactor = context::Compactor::new();
     for round in 1..=limits.rounds {
         core.ensure_actor_active(&actor)?;
         let mut system = SYSTEM.to_owned();
         if catalog.mesh() {
             system.push_str(MESH);
         }
-        let system_bytes = system.len();
-        let request = ProviderRequest {
-            system,
-            messages: messages.clone(),
-            tools: catalog.definitions(),
-            max_tokens: limits.reply_tokens,
-            conversation_id: Some(conversation_id.clone()),
-            turn_id: Some(turn_id.clone()),
+        request.system = system;
+        request.tools = catalog.definitions();
+        let remaining = if limits.token_budget == 0 {
+            u64::MAX
+        } else {
+            limits.token_budget.saturating_sub(spent)
         };
-        let request_bytes =
-            serde_json::to_vec(&messages)?.len() + serde_json::to_vec(&request.tools)?.len();
-        if request_bytes > limits.context_bytes {
+        if remaining == 0 {
             return Err(Error::domain(
                 "AGENT_LIMIT",
-                "Agent context reached its size limit; start a shorter request",
+                "Agent reached its token budget. The last committed model is preserved.",
             ));
         }
+        // Leave enough for a final answer before another expensive tool cycle.
+        // Assume a cold cache when planning. Only actual usage earns cache credit.
+        let final_answer = round > 1
+            && limits.token_budget > 0
+            && remaining <= (limits.token_budget / 4).min(60_000);
+        if final_answer {
+            request.tools.clear();
+            request.system.push_str("\nThis is the last available round. Answer from existing results without calling tools. State what was actually changed and verified, any unresolved failures, and the next useful step. Never claim an unverified edit succeeded.");
+        }
+        let reserve = if final_answer {
+            2048
+        } else {
+            limits.reply_tokens as u64
+        };
+        request.max_tokens = reserve
+            .min(limits.reply_tokens as u64)
+            .min((remaining / 4).max(1)) as u32;
+        let token_limit = input_limit(&limits, remaining, request.max_tokens);
+        if limits.token_budget > 0 {
+            context::compact_old_reads(
+                &mut request,
+                &compactor,
+                (limits.token_budget / 8).min(40_000),
+            );
+        }
+        request.conversation_id = Some(conversation_id.clone());
+        request.turn_id = Some(turn_id.clone());
+        let mut cancel_fit = core.actor_signal(&actor);
         let emit_text = emit.clone();
         let mark = activity.clone();
         let stream: EmitText = Arc::new(move |delta| {
@@ -480,22 +550,69 @@ pub async fn run(
             }
             emit_text(Progress::Text(delta));
         });
-        let reply: ProviderReply = provider
-            .respond(request, core.actor_signal(&actor), stream, activity.clone())
+        let mut budget = limits.context_bytes;
+        let (reply, estimated_input) = loop {
+            let outcome = context::fit(
+                &mut request,
+                &mut prompt_index,
+                provider.as_ref(),
+                budget,
+                token_limit,
+                &mut compactor,
+                &mut cancel_fit,
+            )
             .await?;
-        let round_usage = reply.usage.unwrap_or_else(|| {
+            let result = provider
+                .respond_encoded(
+                    &request,
+                    outcome.encoded,
+                    core.actor_signal(&actor),
+                    stream.clone(),
+                    activity.clone(),
+                )
+                .await;
+            match result {
+                Err(err) if err.code() == "LEGACY_BODY_LIMIT" && budget > 1 << 20 => {
+                    // A legacy-only manifest or a capability change before dispatch.
+                    budget = 1 << 20;
+                }
+                other => break (other?, outcome.token_estimate),
+            }
+        };
+        compactor.calibrate(&request, reply.usage.as_ref());
+        let mut round_usage = reply.usage.unwrap_or_default();
+        if round_usage.input_tokens == 0 {
+            // Use the image-aware context estimate. Base64 is transport overhead.
+            round_usage.input_tokens = estimated_input;
+        }
+        if reply.usage.is_none() {
             let out_chars = reply
                 .content
                 .iter()
                 .map(|block| serde_json::to_string(block).map(|s| s.len()).unwrap_or(0))
                 .sum();
-            TokenUsage::estimate(system_bytes + request_bytes, out_chars)
-        });
+            round_usage.output_tokens = TokenUsage::estimate(0, out_chars).output_tokens;
+        }
+        spent = spent.saturating_add(turn_cost(round_usage));
         usage.add(round_usage.as_request());
-        if limits.token_budget > 0 && usage.total() > limits.token_budget {
+        emit(Progress::RoundUsage { round, usage });
+        // Preserve a completed final answer if the provider counted more
+        // tokens than estimated. Never execute another tool beyond the cap.
+        let completed_summary = final_answer
+            && matches!(reply.stop, StopReason::EndTurn)
+            && !reply
+                .content
+                .iter()
+                .any(|b| matches!(b, Block::ToolUse { .. }));
+        if limits.token_budget > 0 && spent > limits.token_budget && !completed_summary {
             return Err(Error::domain(
                 "AGENT_LIMIT",
-                "Agent reached its token budget; the last committed model is preserved",
+                format!(
+                    "Agent reached its token budget after {round} rounds ({} uncached input + {} output, limit {}). The last committed model is preserved.",
+                    spent.saturating_sub(usage.output_tokens),
+                    usage.output_tokens,
+                    limits.token_budget
+                ),
             ));
         }
         core.ensure_actor_active(&actor)?;
@@ -510,7 +627,7 @@ pub async fn run(
                 }
                 // Drop the truncated reply (its tool inputs are incomplete) and
                 // ask for the same work in smaller pieces.
-                if let Some(last) = messages.last_mut() {
+                if let Some(last) = request.messages.last_mut() {
                     last.content.push(Block::Text {
                         text: CUTOFF_NOTE.to_owned(),
                     });
@@ -530,6 +647,12 @@ pub async fn run(
             .iter()
             .filter(|block| matches!(block, Block::ToolUse { .. }))
             .count() as u32;
+        if final_answer && tool_count > 0 {
+            return Err(Error::domain(
+                "AGENT_LIMIT",
+                "Agent reached its token budget. No further edits were executed.",
+            ));
+        }
         if calls + tool_count > limits.tool_calls {
             return Err(Error::domain(
                 "AGENT_LIMIT",
@@ -547,7 +670,7 @@ pub async fn run(
             }
         }
         let mut results = vec![];
-        messages.push(Message {
+        request.messages.push(Message {
             role: Role::Assistant,
             content: reply.content.clone(),
         });
@@ -745,7 +868,7 @@ pub async fn run(
             text.push_str("\n\n");
             emit(Progress::TextBreak);
         }
-        messages.push(Message {
+        request.messages.push(Message {
             role: Role::User,
             content: results,
         });
@@ -759,6 +882,47 @@ pub async fn run(
 #[cfg(test)]
 mod workspace_pin_tests {
     use super::*;
+
+    #[test]
+    fn preflight_reserves_output_and_uses_the_tighter_limit() {
+        let limits = Limits::default();
+        assert_eq!(input_limit(&limits, 30_000, 2048), Some(27_952));
+        assert_eq!(input_limit(&limits, 250_000, 16384), Some(183_616));
+        let unlimited = Limits {
+            context_tokens: 0,
+            ..limits
+        };
+        assert_eq!(input_limit(&unlimited, u64::MAX, 2048), None);
+        assert_eq!(input_limit(&unlimited, 9000, 2048), Some(6952));
+    }
+
+    #[test]
+    fn turn_budget_excludes_only_cached_input() {
+        let usage = TokenUsage {
+            input_tokens: 300_052,
+            cached_input_tokens: 98_816,
+            output_tokens: 26_259,
+            context_tokens: 76_503,
+            ..Default::default()
+        };
+        assert_eq!(turn_cost(usage), 227_495);
+        assert!(turn_cost(usage) < Limits::default().token_budget);
+        assert_eq!(usage.total(), 326_311);
+        assert_eq!(
+            turn_cost(TokenUsage {
+                cached_input_tokens: u64::MAX,
+                ..usage
+            }),
+            26_259
+        );
+        assert_eq!(
+            turn_cost(TokenUsage {
+                cached_input_tokens: 0,
+                ..usage
+            }),
+            usage.total()
+        );
+    }
 
     #[test]
     fn unscoped_tools_run_without_workspace() {

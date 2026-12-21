@@ -19,7 +19,8 @@
     "test:ui": "node --test apps/desktop/tests/*.test.mjs",
     "test:notices": "node --test scripts/tests/*.test.mjs",
     "native:types": "node scripts/generate_native_types.mjs",
-    "native:types:check": "node scripts/generate_native_types.mjs --check"
+    "native:types:check": "node scripts/generate_native_types.mjs --check",
+    "bench:assistant-transport": "node scripts/assistant_transport_bench.mjs"
   },
   "devDependencies": {
     "esbuild": "0.28.2",

@@ -1296,7 +1296,6 @@ impl AgentService {
                 state: None,
                 error: None,
             });
-            trim_history(&mut chat.messages);
             if history.is_empty() {
                 chat.title = chat_title(&chat.messages);
                 chat.origin = attachments.origin;
@@ -1374,6 +1373,10 @@ impl AgentService {
             return;
         };
         match progress {
+            Progress::RoundUsage { round, usage } => {
+                turn.rounds = round;
+                turn.usage = usage;
+            }
             Progress::Text(delta) => {
                 let room = 65536usize.saturating_sub(turn.text.len());
                 let mut end = delta.len().min(room);
@@ -1773,12 +1776,14 @@ impl AgentService {
                         history,
                         attachment,
                     },
-                    provider,
+                    provider.clone(),
                     limits,
                     emit,
                     activity.clone(),
                 )
-                .await
+                .await;
+                provider.finish_turn().await;
+                outcome
             }
         }
         .await;
@@ -1914,7 +1919,6 @@ impl AgentService {
                 state: (finished.state != TurnState::Succeeded).then_some(finished.state.clone()),
                 error,
             });
-            trim_history(messages);
             finished
         };
         if let Err(error) = self.persist_conversation(&turn.workspace_id).await
@@ -2202,17 +2206,6 @@ impl AgentService {
             },
         );
         result
-    }
-}
-fn trim_history(messages: &mut Vec<ChatMessage>) {
-    while messages.len() > 100
-        || messages
-            .iter()
-            .map(|message| message.text.len())
-            .sum::<usize>()
-            > 256 * 1024
-    {
-        messages.remove(0);
     }
 }
 const MAX_THINKING_BYTES: usize = 16 * 1024;

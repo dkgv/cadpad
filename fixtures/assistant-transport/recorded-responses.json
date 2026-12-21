@@ -1,0 +1,22 @@
+{
+  "schema": "cadpad.assistant-transport.recorded/1",
+  "note": "Deterministic recorded provider responses for transport tests; no live provider calls.",
+  "responses": [
+    {
+      "stop": "tool_calls",
+      "sse": "data: {\"choices\":[{\"delta\":{\"content\":\"Checking the current revision.\"},\"finish_reason\":null}]}",
+      "tool_call": {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+          "name": "inspect",
+          "arguments": "{\"workspace_id\":\"ws\",\"revision\":\"r1\",\"query\":\"volume\"}"
+        }
+      }
+    },
+    {
+      "stop": "stop",
+      "sse": "data: {\"choices\":[{\"delta\":{\"content\":\"The part is 50 mm wide.\"},\"finish_reason\":\"stop\"}]}"
+    }
+  ]
+}

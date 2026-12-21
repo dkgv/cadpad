@@ -1693,6 +1693,13 @@ impl Provider for HugeUsage {
 
 #[tokio::test]
 async fn k05_token_budget_stops_a_turn_and_preserves_the_last_valid_model() {
+    // A tiny cap stops before dispatch. A larger cap still catches an
+    // unexpectedly high provider count after dispatch.
+    assert_turn_limit(10_000).await;
+    assert_turn_limit(100_000).await;
+}
+
+async fn assert_turn_limit(token_budget: u64) {
     let temp = tempfile::tempdir().unwrap();
     let core = Core::open(temp.path().join("core"), config())
         .await
@@ -1704,7 +1711,7 @@ async fn k05_token_budget_stops_a_turn_and_preserves_the_last_valid_model() {
         Arc::new(MemoryCredentials::default()),
         Arc::new(Factory(Arc::new(HugeUsage))),
         Limits {
-            token_budget: 10_000,
+            token_budget,
             ..Limits::default()
         },
     )
@@ -1723,6 +1730,13 @@ async fn k05_token_budget_stops_a_turn_and_preserves_the_last_valid_model() {
     assert_eq!(finished.state, TurnState::Failed);
     let error = finished.error.unwrap();
     assert_eq!(error["code"], "AGENT_LIMIT");
+    if token_budget == 10_000 {
+        assert_eq!(finished.rounds, 0);
+        assert!(finished.usage.is_zero());
+        return;
+    }
+    assert_eq!(finished.rounds, 1);
+    assert_eq!(finished.usage.total(), 501_000);
     assert!(
         error["message"].as_str().unwrap().contains("token budget"),
         "{error}"
@@ -1871,4 +1885,89 @@ async fn saved_reply_cap_reaches_api_provider_requests() {
     let turn = service.start(workspace, "Hello".into()).await.unwrap();
     assert_eq!(terminal(&service, &turn).await.state, TurnState::Succeeded);
     assert_eq!(*provider.0.lock().unwrap(), vec![40_000]);
+}
+
+#[tokio::test]
+async fn missing_usage_counts_a_view_as_an_image_instead_of_base64_text() {
+    let temp = tempfile::tempdir().unwrap();
+    let core = Core::open(temp.path().join("core"), config()).await.unwrap();
+    let ws = core.create_workspace("user").await.unwrap();
+    let service = AgentService::open(
+        core,
+        temp.path().join("agent"),
+        Arc::new(MemoryCredentials::default()),
+        Arc::new(Factory(Arc::new(ChatHistoryProvider(Mutex::new(vec![]), None)))),
+        Limits { token_budget: 50_000, ..Limits::default() },
+    ).await.unwrap();
+    service.configure("anthropic_api".into(), "test-model".into(), Some("private-api-key".into())).await.unwrap();
+    let turn = service.start_with(ws, "Inspect".into(), cadpad_agent::references::Attachments {
+        image: Some("A".repeat(900_000)),
+        ..Default::default()
+    }).await.unwrap();
+    let finished = terminal(&service, &turn).await;
+    assert_eq!(finished.state, TurnState::Succeeded, "{:?}", finished.error);
+    assert!((1200..50_000).contains(&finished.usage.input_tokens));
+}
+
+struct NearTurnLimit;
+
+#[async_trait]
+impl Provider for NearTurnLimit {
+    async fn respond(
+        &self,
+        request: ProviderRequest,
+        _: watch::Receiver<bool>,
+        _: EmitText,
+        _: OutputClock,
+    ) -> Result<ProviderReply> {
+        if request.messages.len() == 2 {
+            assert!(!request.tools.is_empty());
+            return Ok(ProviderReply {
+                content: vec![Block::ToolUse {
+                    id: "read".into(),
+                    name: "get_project".into(),
+                    input: json!({}),
+                }],
+                stop: StopReason::ToolUse,
+                usage: Some(TokenUsage {
+                    input_tokens: 110_000,
+                    output_tokens: 2000,
+                    ..Default::default()
+                }),
+            });
+        }
+        assert!(request.tools.is_empty());
+        assert_eq!(request.max_tokens, 2048);
+        assert!(request.system.contains("without calling tools"));
+        Ok(ProviderReply {
+            content: vec![Block::Text { text: "No changes made.".into() }],
+            stop: StopReason::EndTurn,
+            usage: Some(TokenUsage {
+                input_tokens: 15_000,
+                output_tokens: 100,
+                ..Default::default()
+            }),
+        })
+    }
+}
+
+#[tokio::test]
+async fn agent_reserves_a_tool_free_answer_near_the_turn_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    let core = Core::open(temp.path().join("core"), config()).await.unwrap();
+    let ws = core.create_workspace("user").await.unwrap();
+    let service = AgentService::open(
+        core,
+        temp.path().join("agent"),
+        Arc::new(MemoryCredentials::default()),
+        Arc::new(Factory(Arc::new(NearTurnLimit))),
+        Limits { token_budget: 140_000, ..Limits::default() },
+    ).await.unwrap();
+    service.configure("anthropic_api".into(), "test-model".into(), Some("private-api-key".into())).await.unwrap();
+    let turn = service.start(ws, "Check the project".into()).await.unwrap();
+    let finished = terminal(&service, &turn).await;
+    assert_eq!(finished.state, TurnState::Succeeded, "{:?}", finished.error);
+    assert_eq!(finished.rounds, 2);
+    assert_eq!(finished.text, "No changes made.");
+    assert_eq!(finished.usage.total(), 127_100);
 }

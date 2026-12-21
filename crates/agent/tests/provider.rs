@@ -382,6 +382,7 @@ async fn openrouter_fragmented_stream_keeps_reasoning_text_and_tool_calls() {
         json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","type":"function","function":{"name":"get_project","arguments":"{\"workspace_id\":"}}]}}]}),
         json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"w\"}"}}]}}]}),
         json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        json!({"choices":[],"usage":{"prompt_tokens":4200,"completion_tokens":120,"prompt_tokens_details":{"cached_tokens":3000}}}),
     ];
     let mut body = events.into_iter().map(openrouter_frame).collect::<String>();
     body.push_str("data: [DONE]\n\n");
@@ -404,6 +405,15 @@ async fn openrouter_fragmented_stream_keeps_reasoning_text_and_tool_calls() {
         )
         .await
         .unwrap();
+    let usage = reply.usage.unwrap();
+    assert_eq!(
+        (
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cached_input_tokens
+        ),
+        (4200, 120, 3000)
+    );
     assert_eq!(*text.lock().unwrap(), "A plate — 50 mm");
     assert!(matches!(reply.stop, StopReason::ToolUse));
     assert!(
@@ -477,4 +487,72 @@ async fn openrouter_errors_and_incomplete_streams_never_return_executable_calls_
         )
         .is_err()
     );
+}
+
+#[tokio::test]
+async fn openrouter_accepts_empty_trailers_but_never_executes_incomplete_edits() {
+    for (finish, trailer, expected) in [
+        (
+            "tool_calls",
+            json!({"delta":{"content":null},"finish_reason":"tool_calls"}),
+            "tool",
+        ),
+        (
+            "tool_calls",
+            json!({"delta":{},"finish_reason":null}),
+            "tool",
+        ),
+        (
+            "tool_calls",
+            json!({"delta":{"content":"unexpected"}}),
+            "error",
+        ),
+        (
+            "tool_calls",
+            json!({"delta":{},"finish_reason":"length"}),
+            "error",
+        ),
+        (
+            "length",
+            json!({"delta":{},"finish_reason":"length"}),
+            "cutoff",
+        ),
+    ] {
+        let args = if finish == "length" {
+            "{\"changes\":"
+        } else {
+            "{}"
+        };
+        let events = [
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","type":"function","function":{"name":"update_source","arguments":args}}]},"finish_reason":finish}]}),
+            json!({"choices":[trailer],"usage":{"prompt_tokens":800,"completion_tokens":120}}),
+        ];
+        let body =
+            events.into_iter().map(openrouter_frame).collect::<String>() + "data: [DONE]\n\n";
+        let (url, server) = openrouter_server(body.into_bytes(), "200 OK").await;
+        let provider = OpenRouter::with_endpoint(
+            &url,
+            "test-model".into(),
+            Secret::new("test-secret".into()).unwrap(),
+        )
+        .unwrap();
+        let (_send, cancel) = tokio::sync::watch::channel(false);
+        let result = provider
+            .respond(request(), cancel, Arc::new(|_| {}), OutputClock::new())
+            .await;
+        server.await.unwrap();
+        if expected == "error" {
+            assert_eq!(result.unwrap_err().code(), "LLM_PROTOCOL_ERROR");
+            continue;
+        }
+        let reply = result.unwrap();
+        assert_eq!(reply.usage.unwrap().input_tokens, 800);
+        if expected == "cutoff" {
+            assert!(matches!(reply.stop, StopReason::MaxTokens));
+            assert!(reply.content.is_empty());
+        } else {
+            assert!(matches!(reply.stop, StopReason::ToolUse));
+            assert_eq!(reply.content.len(), 1);
+        }
+    }
 }

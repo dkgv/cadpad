@@ -16,6 +16,9 @@ async-trait = "0.1"
 futures-util = "0.3"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls", "multipart"] }
 zeroize = "1"
+base64 = "0.22"
+sha2.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }

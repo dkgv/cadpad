@@ -1,0 +1,534 @@
+{
+  "schema": "cadpad.assistant-transport.benchmark/1",
+  "generated_at": "2026-12-20T16:49:35.276Z",
+  "methodology": "Local deterministic benchmark on sanitized fixtures. Network/provider timings are local fixture simulations; staging measurements are tracked in ASSISTANT-TRANSPORT-TODO.md.",
+  "capabilities": {
+    "version": 1,
+    "incremental": true,
+    "max_body_bytes": 1048576,
+    "max_chunk_bytes": 786432,
+    "max_part_bytes": 16777216,
+    "max_assembled_bytes": 16777216,
+    "max_parts": 256,
+    "max_manifest_bytes": 524288,
+    "ttl_seconds": 900,
+    "supported_encodings": [
+      "binary",
+      "base64"
+    ],
+    "image_processing": true
+  },
+  "results": [
+    {
+      "name": "short_text",
+      "description": "Small text-only turn; must stay on the legacy single POST path.",
+      "rounds": 1,
+      "unique_images": 0,
+      "component_bytes_last_round": {
+        "serialized_bytes": 4783,
+        "system_bytes": 32,
+        "schema_bytes": 4527,
+        "text_bytes": 78,
+        "reasoning_bytes": 0,
+        "tool_argument_bytes": 0,
+        "image_base64_bytes": 0,
+        "raw_message_json_bytes": 4666,
+        "json_escaping_overhead": 117
+      },
+      "bytes": {
+        "original": 4783,
+        "compaction": 4783,
+        "incremental": 4783,
+        "backend_to_provider": 4783,
+        "streamed_response": 239,
+        "archive_growth": 5022,
+        "savings_incremental_vs_compaction_pct": 0,
+        "savings_incremental_vs_original_pct": 0
+      },
+      "accounting": {
+        "estimated_provider_input_tokens": 1152,
+        "estimated_cached_prefix_tokens": 0,
+        "credit_transactions": 1,
+        "duplicate_credit_transactions": 0,
+        "nominal_retries": 0,
+        "total_requests_with_retries": {
+          "original": 1,
+          "compaction": 1,
+          "incremental": 1
+        }
+      },
+      "max_body_bytes": {
+        "original": 4783,
+        "compaction": 4783,
+        "incremental": 4783
+      },
+      "request_counts": {
+        "original": 1,
+        "compaction": 1,
+        "incremental": 1
+      },
+      "small_text_extra_requests": 0,
+      "within_negotiated_limits": true
+    },
+    {
+      "name": "image_only_reference",
+      "description": "A single user screenshot reference with no accompanying text.",
+      "rounds": 1,
+      "unique_images": 1,
+      "component_bytes_last_round": {
+        "serialized_bytes": 164838,
+        "system_bytes": 32,
+        "schema_bytes": 4527,
+        "text_bytes": 160073,
+        "reasoning_bytes": 0,
+        "tool_argument_bytes": 0,
+        "image_base64_bytes": 160032,
+        "raw_message_json_bytes": 164721,
+        "json_escaping_overhead": 0
+      },
+      "bytes": {
+        "original": 164838,
+        "compaction": 164838,
+        "incremental": 126220,
+        "backend_to_provider": 164838,
+        "streamed_response": 239,
+        "archive_growth": 165077,
+        "savings_incremental_vs_compaction_pct": 23.4,
+        "savings_incremental_vs_original_pct": 23.4
+      },
+      "accounting": {
+        "estimated_provider_input_tokens": 42351,
+        "estimated_cached_prefix_tokens": 0,
+        "credit_transactions": 1,
+        "duplicate_credit_transactions": 0,
+        "nominal_retries": 0,
+        "total_requests_with_retries": {
+          "original": 1,
+          "compaction": 1,
+          "incremental": 5
+        }
+      },
+      "max_body_bytes": {
+        "original": 164838,
+        "compaction": 164838,
+        "incremental": 120000
+      },
+      "request_counts": {
+        "original": 1,
+        "compaction": 1,
+        "incremental": 5
+      },
+      "small_text_extra_requests": 0,
+      "within_negotiated_limits": true
+    },
+    {
+      "name": "repeated_captures",
+      "description": "Eight capture rounds reusing the same four preset views (repeated-image workload).",
+      "rounds": 8,
+      "unique_images": 4,
+      "component_bytes_last_round": {
+        "serialized_bytes": 436612,
+        "system_bytes": 32,
+        "schema_bytes": 4527,
+        "text_bytes": 428476,
+        "reasoning_bytes": 0,
+        "tool_argument_bytes": 528,
+        "image_base64_bytes": 426800,
+        "raw_message_json_bytes": 436495,
+        "json_escaping_overhead": 0
+      },
+      "bytes": {
+        "original": 15429212,
+        "compaction": 3475452,
+        "incremental": 385516,
+        "backend_to_provider": 3475452,
+        "streamed_response": 1324,
+        "archive_growth": 3476776,
+        "savings_incremental_vs_compaction_pct": 88.9,
+        "savings_incremental_vs_original_pct": 97.5
+      },
+      "accounting": {
+        "estimated_provider_input_tokens": 902940,
+        "estimated_cached_prefix_tokens": 4332,
+        "credit_transactions": 8,
+        "duplicate_credit_transactions": 0,
+        "nominal_retries": 0,
+        "total_requests_with_retries": {
+          "original": 8,
+          "compaction": 8,
+          "incremental": 12
+        }
+      },
+      "max_body_bytes": {
+        "original": 3425052,
+        "compaction": 436612,
+        "incremental": 80000
+      },
+      "request_counts": {
+        "original": 8,
+        "compaction": 8,
+        "incremental": 12
+      },
+      "small_text_extra_requests": 0,
+      "within_negotiated_limits": true
+    },
+    {
+      "name": "unique_captures",
+      "description": "Eight capture rounds with unique views each round (unique-image workload).",
+      "rounds": 8,
+      "unique_images": 8,
+      "component_bytes_last_round": {
+        "serialized_bytes": 128635,
+        "system_bytes": 32,
+        "schema_bytes": 4527,
+        "text_bytes": 121096,
+        "reasoning_bytes": 0,
+        "tool_argument_bytes": 528,
+        "image_base64_bytes": 120032,
+        "raw_message_json_bytes": 128518,
+        "json_escaping_overhead": 0
+      },
+      "bytes": {
+        "original": 4377320,
+        "compaction": 1015556,
+        "incremental": 777652,
+        "backend_to_provider": 1015556,
+        "streamed_response": 1324,
+        "archive_growth": 1016880,
+        "savings_incremental_vs_compaction_pct": 23.4,
+        "savings_incremental_vs_original_pct": 82.2
+      },
+      "accounting": {
+        "estimated_provider_input_tokens": 259940,
+        "estimated_cached_prefix_tokens": 3609,
+        "credit_transactions": 8,
+        "duplicate_credit_transactions": 0,
+        "nominal_retries": 0,
+        "total_requests_with_retries": {
+          "original": 8,
+          "compaction": 8,
+          "incremental": 13
+        }
+      },
+      "max_body_bytes": {
+        "original": 969076,
+        "compaction": 128635,
+        "incremental": 90000
+      },
+      "request_counts": {
+        "original": 8,
+        "compaction": 8,
+        "incremental": 13
+      },
+      "small_text_extra_requests": 0,
+      "within_negotiated_limits": true
+    },
+    {
+      "name": "before_after_comparison",
+      "description": "Paired before/after comparison labels preserved in one result group.",
+      "rounds": 1,
+      "unique_images": 2,
+      "component_bytes_last_round": {
+        "serialized_bytes": 258773,
+        "system_bytes": 32,
+        "schema_bytes": 4527,
+        "text_bytes": 253596,
+        "reasoning_bytes": 0,
+        "tool_argument_bytes": 90,
+        "image_base64_bytes": 253400,
+        "raw_message_json_bytes": 258656,
+        "json_escaping_overhead": 0
+      },
+      "bytes": {
+        "original": 258773,
+        "compaction": 258773,
+        "incremental": 196875,
+        "backend_to_provider": 258773,
+        "streamed_response": 239,
+        "archive_growth": 259012,
+        "savings_incremental_vs_compaction_pct": 23.9,
+        "savings_incremental_vs_original_pct": 23.9
+      },
+      "accounting": {
+        "estimated_provider_input_tokens": 66931,
+        "estimated_cached_prefix_tokens": 0,
+        "credit_transactions": 1,
+        "duplicate_credit_transactions": 0,
+        "nominal_retries": 0,
+        "total_requests_with_retries": {
+          "original": 1,
+          "compaction": 1,
+          "incremental": 5
+        }
+      },
+      "max_body_bytes": {
+        "original": 258773,
+        "compaction": 258773,
+        "incremental": 95000
+      },
+      "request_counts": {
+        "original": 1,
+        "compaction": 1,
+        "incremental": 5
+      },
+      "small_text_extra_requests": 0,
+      "within_negotiated_limits": true
+    },
+    {
+      "name": "large_native_graph",
+      "description": "Large read-only native graph result requiring bounded projection/pagination.",
+      "rounds": 1,
+      "unique_images": 0,
+      "component_bytes_last_round": {
+        "serialized_bytes": 372915,
+        "system_bytes": 32,
+        "schema_bytes": 4527,
+        "text_bytes": 358402,
+        "reasoning_bytes": 0,
+        "tool_argument_bytes": 4,
+        "image_base64_bytes": 0,
+        "raw_message_json_bytes": 372798,
+        "json_escaping_overhead": 117
+      },
+      "bytes": {
+        "original": 372915,
+        "compaction": 372915,
+        "incremental": 374241,
+        "backend_to_provider": 372915,
+        "streamed_response": 239,
+        "archive_growth": 373154,
+        "savings_incremental_vs_compaction_pct": -0.4,
+        "savings_incremental_vs_original_pct": -0.4
+      },
+      "accounting": {
+        "estimated_provider_input_tokens": 90733,
+        "estimated_cached_prefix_tokens": 0,
+        "credit_transactions": 1,
+        "duplicate_credit_transactions": 0,
+        "nominal_retries": 0,
+        "total_requests_with_retries": {
+          "original": 1,
+          "compaction": 1,
+          "incremental": 3
+        }
+      },
+      "max_body_bytes": {
+        "original": 372915,
+        "compaction": 372915,
+        "incremental": 372961
+      },
+      "request_counts": {
+        "original": 1,
+        "compaction": 1,
+        "incremental": 3
+      },
+      "small_text_extra_requests": 0,
+      "within_negotiated_limits": true
+    },
+    {
+      "name": "mesh_edit",
+      "description": "Mesh edit outcome with change reading and verification fields.",
+      "rounds": 1,
+      "unique_images": 1,
+      "component_bytes_last_round": {
+        "serialized_bytes": 98738,
+        "system_bytes": 32,
+        "schema_bytes": 4527,
+        "text_bytes": 93639,
+        "reasoning_bytes": 0,
+        "tool_argument_bytes": 86,
+        "image_base64_bytes": 93368,
+        "raw_message_json_bytes": 98621,
+        "json_escaping_overhead": 0
+      },
+      "bytes": {
+        "original": 98738,
+        "compaction": 98738,
+        "incremental": 76784,
+        "backend_to_provider": 98738,
+        "streamed_response": 239,
+        "archive_growth": 98977,
+        "savings_incremental_vs_compaction_pct": 22.2,
+        "savings_incremental_vs_original_pct": 22.2
+      },
+      "accounting": {
+        "estimated_provider_input_tokens": 25742,
+        "estimated_cached_prefix_tokens": 0,
+        "credit_transactions": 1,
+        "duplicate_credit_transactions": 0,
+        "nominal_retries": 0,
+        "total_requests_with_retries": {
+          "original": 1,
+          "compaction": 1,
+          "incremental": 5
+        }
+      },
+      "max_body_bytes": {
+        "original": 98738,
+        "compaction": 98738,
+        "incremental": 70000
+      },
+      "request_counts": {
+        "original": 1,
+        "compaction": 1,
+        "incremental": 5
+      },
+      "small_text_extra_requests": 0,
+      "within_negotiated_limits": true
+    },
+    {
+      "name": "long_history",
+      "description": "Forty history exchanges; compaction keeps the newest complete exchange groups.",
+      "rounds": 1,
+      "unique_images": 0,
+      "component_bytes_last_round": {
+        "serialized_bytes": 32861,
+        "system_bytes": 32,
+        "schema_bytes": 4527,
+        "text_bytes": 25636,
+        "reasoning_bytes": 0,
+        "tool_argument_bytes": 0,
+        "image_base64_bytes": 0,
+        "raw_message_json_bytes": 32744,
+        "json_escaping_overhead": 117
+      },
+      "bytes": {
+        "original": 32861,
+        "compaction": 32861,
+        "incremental": 32861,
+        "backend_to_provider": 32861,
+        "streamed_response": 239,
+        "archive_growth": 33100,
+        "savings_incremental_vs_compaction_pct": 0,
+        "savings_incremental_vs_original_pct": 0
+      },
+      "accounting": {
+        "estimated_provider_input_tokens": 7541,
+        "estimated_cached_prefix_tokens": 0,
+        "credit_transactions": 1,
+        "duplicate_credit_transactions": 0,
+        "nominal_retries": 0,
+        "total_requests_with_retries": {
+          "original": 1,
+          "compaction": 1,
+          "incremental": 1
+        }
+      },
+      "max_body_bytes": {
+        "original": 32861,
+        "compaction": 32861,
+        "incremental": 32861
+      },
+      "request_counts": {
+        "original": 1,
+        "compaction": 1,
+        "incremental": 1
+      },
+      "small_text_extra_requests": 0,
+      "within_negotiated_limits": true
+    },
+    {
+      "name": "sixteen_rounds",
+      "description": "The default 16-round turn cap with tool calls, results, reasoning and captures.",
+      "rounds": 16,
+      "unique_images": 4,
+      "component_bytes_last_round": {
+        "serialized_bytes": 96855,
+        "system_bytes": 32,
+        "schema_bytes": 4527,
+        "text_bytes": 81746,
+        "reasoning_bytes": 4552,
+        "tool_argument_bytes": 1094,
+        "image_base64_bytes": 80032,
+        "raw_message_json_bytes": 96738,
+        "json_escaping_overhead": 0
+      },
+      "bytes": {
+        "original": 11065605,
+        "compaction": 1458285,
+        "incremental": 421204,
+        "backend_to_provider": 1458285,
+        "streamed_response": 2648,
+        "archive_growth": 1460933,
+        "savings_incremental_vs_compaction_pct": 71.1,
+        "savings_incremental_vs_original_pct": 96.2
+      },
+      "accounting": {
+        "estimated_provider_input_tokens": 370643,
+        "estimated_cached_prefix_tokens": 22964,
+        "credit_transactions": 16,
+        "duplicate_credit_transactions": 0,
+        "nominal_retries": 0,
+        "total_requests_with_retries": {
+          "original": 16,
+          "compaction": 16,
+          "incremental": 20
+        }
+      },
+      "max_body_bytes": {
+        "original": 1297770,
+        "compaction": 96855,
+        "incremental": 60000
+      },
+      "request_counts": {
+        "original": 16,
+        "compaction": 16,
+        "incremental": 20
+      },
+      "small_text_extra_requests": 0,
+      "within_negotiated_limits": true
+    }
+  ],
+  "timings_repeated_captures": {
+    "capture": {
+      "p50_ms": 0.154,
+      "p95_ms": 0.237,
+      "samples": 25
+    },
+    "encoding": {
+      "p50_ms": 0.012,
+      "p95_ms": 0.026,
+      "samples": 25
+    },
+    "compaction": {
+      "p50_ms": 2.183,
+      "p95_ms": 3.073,
+      "samples": 25
+    },
+    "upload": {
+      "p50_ms": 1.618,
+      "p95_ms": 1.821,
+      "samples": 25
+    },
+    "backend_assembly": {
+      "p50_ms": 0.228,
+      "p95_ms": 0.326,
+      "samples": 25
+    },
+    "archive_write": {
+      "p50_ms": 0.283,
+      "p95_ms": 0.458,
+      "samples": 25
+    },
+    "provider_headers": {
+      "p50_ms": 0.036,
+      "p95_ms": 0.052,
+      "samples": 25
+    },
+    "first_visible_token": {
+      "p50_ms": 0.003,
+      "p95_ms": 0.029,
+      "samples": 25
+    },
+    "tool_completion": {
+      "p50_ms": 0.001,
+      "p95_ms": 0.002,
+      "samples": 25
+    },
+    "whole_turn": {
+      "p50_ms": 0.025,
+      "p95_ms": 0.069,
+      "samples": 25
+    }
+  }
+}
