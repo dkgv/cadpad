@@ -1743,29 +1743,31 @@ impl AgentService {
                     usage,
                 })
             } else {
-                let credentials = credentials_for(&self.inner.credentials, settings.backend);
-                let read_key = tokio::task::spawn_blocking(move || credentials.get());
-                let mut cancelled = self.inner.core.actor_signal(&turn.actor);
-                let key = tokio::select! {
-                    key = read_key => key.map_err(|_| Error::domain("CREDENTIAL_UNAVAILABLE", "Could not access the system keychain"))??,
-                    _ = cancelled.changed() => return Err(Error::domain("CANCELLED", "Agent stopped while reading its credential")),
-                }
-                .ok_or_else(|| {
-                    Error::domain(
-                        "LLM_NOT_CONFIGURED",
-                        if settings.backend == Backend::CadpadCloud {
-                            "Sign in to Cadpad Cloud in Settings".to_string()
-                        } else {
-                            format!("Add your {} key in the agent settings", settings.backend.label())
-                        },
+                let key = self
+                    .read_credential(
+                        &turn,
+                        credentials_for(&self.inner.credentials, settings.backend),
                     )
-                })?;
+                    .await?
+                    .ok_or_else(|| {
+                        Error::domain(
+                            "LLM_NOT_CONFIGURED",
+                            if settings.backend == Backend::CadpadCloud {
+                                "Sign in to Cadpad Cloud in Settings".to_string()
+                            } else {
+                                format!(
+                                    "Add your {} key in the agent settings",
+                                    settings.backend.label()
+                                )
+                            },
+                        )
+                    })?;
                 self.inner.core.ensure_actor_active(&turn.actor)?;
                 let provider = self.inner.factory.create(&settings, key)?;
                 let service = self.clone();
                 let id = turn.id.clone();
                 let emit: EmitProgress = Arc::new(move |progress| service.progress(&id, progress));
-                runner::run(
+                let outcome = runner::run(
                     self.inner.core.clone(),
                     runner::RunInput {
                         workspace: model_workspace.clone(),
@@ -2071,6 +2073,56 @@ struct PendingReferences {
     images: Vec<String>,
 }
 impl AgentService {
+    /// Reads the backend key off the async runtime. A keychain read can block on
+    /// a macOS access prompt the user has not seen, so a slow read shows as a
+    /// step that points at the prompt, and a stuck one fails with what to do
+    /// instead of silently using up the turn's time limit.
+    async fn read_credential(
+        &self,
+        turn: &Turn,
+        credentials: Arc<dyn Credentials>,
+    ) -> Result<Option<Secret>> {
+        let mut read_key = tokio::task::spawn_blocking(move || credentials.get());
+        let mut cancelled = self.inner.core.actor_signal(&turn.actor);
+        let unavailable = |_| {
+            Error::domain(
+                "CREDENTIAL_UNAVAILABLE",
+                "Could not access the system keychain",
+            )
+        };
+        tokio::select! {
+            key = &mut read_key => return key.map_err(unavailable)?,
+            _ = cancelled.changed() => return Err(Error::domain("CANCELLED", "Agent stopped while reading its credential")),
+            _ = tokio::time::sleep(KEYCHAIN_PROMPT_HINT) => {}
+        }
+        self.progress(
+            &turn.id,
+            Progress::ToolStarted {
+                id: Some("credentials".into()),
+                name: "credentials".into(),
+                label: None,
+                detail: None,
+            },
+        );
+        let result = tokio::select! {
+            key = &mut read_key => key.map_err(unavailable).and_then(|key| key),
+            _ = cancelled.changed() => Err(Error::domain("CANCELLED", "Agent stopped while reading its credential")),
+            _ = tokio::time::sleep(KEYCHAIN_PROMPT_WAIT) => Err(Error::domain(
+                "CREDENTIAL_UNAVAILABLE",
+                "macOS is asking whether Cadpad may read its key from the keychain. Choose Always Allow in that prompt, then send again",
+            )),
+        };
+        self.progress(
+            &turn.id,
+            Progress::ToolFinished {
+                id: Some("credentials".into()),
+                name: "credentials".into(),
+                error: result.is_err(),
+                message: result.as_ref().err().map(|error| error.to_string()),
+            },
+        );
+        result
+    }
     async fn resolve_references(
         &self,
         turn: &Turn,
@@ -2208,6 +2260,10 @@ impl AgentService {
         result
     }
 }
+/// A keychain read slower than this is likely waiting on an access prompt.
+const KEYCHAIN_PROMPT_HINT: Duration = Duration::from_secs(1);
+/// How long a turn waits for the user to answer a keychain prompt.
+const KEYCHAIN_PROMPT_WAIT: Duration = Duration::from_secs(120);
 const MAX_THINKING_BYTES: usize = 16 * 1024;
 const MAX_STEPS: usize = 300;
 
@@ -2267,6 +2323,7 @@ fn activity(tool: &str) -> String {
         "inspect" => "Measuring geometry",
         "get_selection" => "Looking at your selection",
         "references" => "Reading your selection",
+        "credentials" => "Waiting for keychain access (check for a macOS prompt)",
         "capture_view" => "Looking at the view",
         "check_interference" => "Checking clearances",
         "set_parameter" => "Changing a parameter",

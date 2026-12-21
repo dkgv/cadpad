@@ -115,8 +115,25 @@ impl Credentials for CadpadCloudCredentials {
     }
 }
 
+/// Keys already read from the keychain in this process. Every keychain read can
+/// raise a macOS access prompt (always after an ad-hoc signed rebuild), and a
+/// prompt hidden behind the window stalls the turn, so each key is read once.
+#[cfg(target_os = "macos")]
+fn keychain_cache()
+-> std::sync::MutexGuard<'static, std::collections::HashMap<String, Zeroizing<String>>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Zeroizing<String>>>,
+    > = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 #[cfg(target_os = "macos")]
 fn keychain_get(account: &str) -> Result<Option<Secret>> {
+    if let Some(value) = keychain_cache().get(account) {
+        return Ok(Some(Secret::new(value.to_string())?));
+    }
     let entry = keyring::Entry::new("app.cadpad.desktop", account).map_err(|_| {
         Error::domain(
             "CREDENTIAL_UNAVAILABLE",
@@ -124,7 +141,14 @@ fn keychain_get(account: &str) -> Result<Option<Secret>> {
         )
     })?;
     match entry.get_password() {
-        Ok(value) => Ok(Some(Secret::new(value)?)),
+        Ok(value) => {
+            let secret = Secret::new(value)?;
+            keychain_cache().insert(
+                account.to_string(),
+                Zeroizing::new(secret.expose().to_string()),
+            );
+            Ok(Some(secret))
+        }
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(_) => Err(Error::domain(
             "CREDENTIAL_UNAVAILABLE",
@@ -134,6 +158,7 @@ fn keychain_get(account: &str) -> Result<Option<Secret>> {
 }
 #[cfg(target_os = "macos")]
 fn keychain_set(account: &str, secret: Secret) -> Result<()> {
+    keychain_cache().remove(account);
     keyring::Entry::new("app.cadpad.desktop", account)
         .and_then(|entry| entry.set_password(secret.expose()))
         .map_err(|_| {
@@ -141,10 +166,16 @@ fn keychain_set(account: &str, secret: Secret) -> Result<()> {
                 "CREDENTIAL_UNAVAILABLE",
                 "Could not store the API key in the system keychain",
             )
-        })
+        })?;
+    keychain_cache().insert(
+        account.to_string(),
+        Zeroizing::new(secret.expose().to_string()),
+    );
+    Ok(())
 }
 #[cfg(target_os = "macos")]
 fn keychain_delete(account: &str) -> Result<()> {
+    keychain_cache().remove(account);
     match keyring::Entry::new("app.cadpad.desktop", account)
         .and_then(|entry| entry.delete_credential())
     {
