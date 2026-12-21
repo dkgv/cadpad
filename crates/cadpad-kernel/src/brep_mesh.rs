@@ -98,6 +98,45 @@ pub fn mesh_topology(
     root: Shape,
     deflection: Deflection,
 ) -> Result<TopologyMesh, BrepMeshError> {
+    let mut refine: BTreeMap<ShapeId, u32> = BTreeMap::new();
+    loop {
+        let result = mesh_with_refined_edges(topology, root, deflection, &refine);
+        let Err(BrepMeshError::BadTrim { face, .. }) = &result else {
+            return result;
+        };
+        // A chord can cross a nearby trim even within display deflection.
+        // Refine the failing face's circular edges in the shared edge table
+        // so both adjacent faces still use identical boundary vertices; each
+        // retry halves their angular step, for trims that run micrometres
+        // from an arc.
+        let mut edges = Vec::new();
+        collect(topology, Shape::new(*face, Orientation::Forward, Transform3::IDENTITY),
+            &mut Vec::new(), &mut edges);
+        let mut changed = false;
+        for edge in edges {
+            if matches!(edge_curve_geom(topology, edge), Some(CurveGeom::Circle(_))) {
+                let level = refine.entry(edge.id()).or_insert(0);
+                if *level < MAX_EDGE_REFINE_LEVEL {
+                    *level += 1;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return result;
+        }
+    }
+}
+
+/// Halvings of a refined edge's angular step, from 0.005 rad.
+const MAX_EDGE_REFINE_LEVEL: u32 = 6;
+
+fn mesh_with_refined_edges(
+    topology: &Topology,
+    root: Shape,
+    deflection: Deflection,
+    refine: &BTreeMap<ShapeId, u32>,
+) -> Result<TopologyMesh, BrepMeshError> {
     if topology.kind(root.id()).is_none() {
         return Err(BrepMeshError::Empty);
     }
@@ -119,7 +158,12 @@ pub fn mesh_topology(
     let mut table = EdgeTable::default();
     let mut mesh = Mesh::default();
     for (edge_index, edge) in edges.iter().enumerate() {
-        let points = sample_forward(topology, edge.id(), edge.placement(), deflection);
+        let mut sampling = deflection;
+        if let Some(&level) = refine.get(&edge.id()) {
+            let step = 0.005 / f64::from(1u32 << (level.saturating_sub(1)));
+            sampling.angular = sampling.angular.min(step);
+        }
+        let points = sample_forward(topology, edge.id(), edge.placement(), sampling);
         let verts: Vec<u32> = points.iter().map(|p| pool.add(*p)).collect();
         let mut polyline = verts.clone();
         if edge.orientation().is_reversed() {
@@ -1101,8 +1145,11 @@ fn is_ear(sc: &[Point2], poly: &[usize], prev: &[usize], next: &[usize], i: usiz
     let mut j = next[q];
     while j != p {
         let w = poly[j];
-        if w != a && w != b && w != c {
-            let pw = sc[w];
+        // A loop that touches itself at one point (a tangential contact)
+        // repeats that point under another index. A copy of a corner does
+        // not block the ear: it lies on the triangle, not inside it.
+        let pw = sc[w];
+        if w != a && w != b && w != c && pw != pa && pw != pb && pw != pc {
             if pw.x >= min_x
                 && pw.x <= max_x
                 && pw.y >= min_y

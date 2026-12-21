@@ -23,7 +23,7 @@ use crate::math::{Aabb3, Point2, Point3, Transform3, Vector3};
 use crate::predicates::{orient2d, point_in_polygon, PointLocation, Sign};
 use crate::spatial::Bvh;
 use crate::surfaces::{ParameterCurve, PCURVE_CONSISTENCY_SAMPLES};
-use crate::tolerance::CONFUSION_TOLERANCE_MM;
+use crate::tolerance::{CONFUSION_TOLERANCE_MM, FINE_CHORD_TOLERANCE, MIN_CHORD_TOLERANCE};
 use crate::topology::{
     Orientation, Shape, ShapeId, ShapeKind, Topology,
 };
@@ -447,6 +447,7 @@ impl<'a> ValidityChecker<'a> {
     fn face_occurrences(&self) -> Vec<Shape> {
         let mut occurrences = Vec::new();
         let mut seen = BTreeSet::new();
+        let mut seen_ids = BTreeSet::new();
         for shell_id in self.topology.ids_with_kind(ShapeKind::Shell) {
             let shell = Self::base_shape(shell_id);
             if let Some(faces) = self.topology.shell_faces(shell) {
@@ -454,15 +455,14 @@ impl<'a> ValidityChecker<'a> {
                     let key = (face.id(), orientation_key(face.orientation()));
                     if seen.insert(key) {
                         occurrences.push(*face);
+                        seen_ids.insert(face.id());
                     }
                 }
             }
         }
         for face_id in self.topology.ids_with_kind(ShapeKind::Face) {
             let key = (face_id, orientation_key(Orientation::Forward));
-            if !seen.contains(&key)
-                && !occurrences.iter().any(|face| face.id() == face_id)
-            {
+            if !seen.contains(&key) && !seen_ids.contains(&face_id) {
                 occurrences.push(Self::base_shape(face_id));
             }
         }
@@ -567,6 +567,7 @@ impl<'a> ValidityChecker<'a> {
             // uv loop; otherwise project ALL wires so the mutual-crossing
             // checks never compare incompatible coordinate systems.
             let uv_loops = self.face_loops_uv(&binding_index, face_id, &wires);
+            let from_pcurves = uv_loops.is_some();
             let loops: Vec<Vec<Point2>> = if let Some(uv_loops) = uv_loops {
                 uv_loops
             } else {
@@ -584,26 +585,31 @@ impl<'a> ValidityChecker<'a> {
                 }
                 projected_loops
             };
-            for loop_points in &loops {
-                if polyline_self_intersects(loop_points) {
-                    return Err(self.failure(
-                        ValidityCode::FaceSelfIntersection,
-                        vec![face_id],
-                        "face loop crosses itself",
-                    ));
+            let Some(mut message) = loops_crossing(&loops) else {
+                continue;
+            };
+            // Chords of a curved pcurve can cross a trim that runs within
+            // micrometres of the curve (rounded authored coordinates). Before
+            // failing, resample the curved pcurves until their chords lie
+            // within a fixed fine bound of the curves and check again.
+            if from_pcurves {
+                let fine = self.face_loops_uv_with(
+                    &binding_index,
+                    face_id,
+                    &wires,
+                    Some(FINE_CHORD_TOLERANCE),
+                );
+                match fine.as_deref().map(loops_crossing) {
+                    Some(None) => continue,
+                    Some(Some(fine_message)) => message = fine_message,
+                    None => {}
                 }
             }
-            for first in 0..loops.len() {
-                for second in (first + 1)..loops.len() {
-                    if polylines_intersect(&loops[first], &loops[second]) {
-                        return Err(self.failure(
-                            ValidityCode::FaceSelfIntersection,
-                            vec![face_id],
-                            "face loops intersect each other",
-                        ));
-                    }
-                }
-            }
+            return Err(self.failure(
+                ValidityCode::FaceSelfIntersection,
+                vec![face_id],
+                message,
+            ));
         }
         Ok(())
     }
@@ -930,6 +936,18 @@ impl<'a> ValidityChecker<'a> {
         face_id: ShapeId,
         wires: &[Shape],
     ) -> Option<Vec<Vec<Point2>>> {
+        self.face_loops_uv_with(index, face_id, wires, None)
+    }
+
+    /// [`Self::face_loops_uv`], with curved pcurves sampled until their
+    /// chords lie within `chord_tolerance` of the curve when one is given.
+    fn face_loops_uv_with(
+        &self,
+        index: &BTreeMap<(ShapeId, ShapeId), Vec<usize>>,
+        face_id: ShapeId,
+        wires: &[Shape],
+        chord_tolerance: Option<f64>,
+    ) -> Option<Vec<Vec<Point2>>> {
         if self.pcurves.is_empty() || wires.is_empty() {
             return None;
         }
@@ -949,7 +967,14 @@ impl<'a> ValidityChecker<'a> {
         wires
             .iter()
             .map(|wire| {
-                self.loop_points_uv(index, face_id, *wire, loop_sample_count(), periods)
+                self.loop_points_uv(
+                    index,
+                    face_id,
+                    *wire,
+                    loop_sample_count(),
+                    periods,
+                    chord_tolerance,
+                )
             })
             .collect()
     }
@@ -971,6 +996,7 @@ impl<'a> ValidityChecker<'a> {
         wire: Shape,
         samples: usize,
         periods: (Option<f64>, Option<f64>),
+        chord_tolerance: Option<f64>,
     ) -> Option<Vec<Point2>> {
         if self.pcurves.is_empty() {
             return None;
@@ -996,7 +1022,10 @@ impl<'a> ValidityChecker<'a> {
             // cannot appear to cross through chord sagitta.
             let edge_count = match binding.pcurve {
                 ParameterCurve::Line { .. } => 2,
-                _ => count.max(64),
+                _ => match chord_tolerance {
+                    Some(chord) => curved_pcurve_samples(&binding.pcurve, count.max(64), chord),
+                    None => count.max(64),
+                },
             };
             let mut edge_points: Vec<Point2> = (0..edge_count)
                 .map(|index| {
@@ -1144,6 +1173,44 @@ pub fn signed_shell_volume(topology: &Topology, shell: Shape) -> f64 {
 // ---------------------------------------------------------------------------
 // Geometry helpers
 // ---------------------------------------------------------------------------
+
+/// The first crossing among a face's sampled loops, as a failure message.
+fn loops_crossing(loops: &[Vec<Point2>]) -> Option<&'static str> {
+    if loops.iter().any(|points| polyline_self_intersects(points)) {
+        return Some("face loop crosses itself");
+    }
+    for first in 0..loops.len() {
+        for second in (first + 1)..loops.len() {
+            if polylines_intersect(&loops[first], &loops[second]) {
+                return Some("face loops intersect each other");
+            }
+        }
+    }
+    None
+}
+
+/// Samples for a curved pcurve: at least `base`, and enough that its chords
+/// stay within `chord_tolerance` of the curve. Chord sagitta falls with the
+/// square of the sample count; the count is capped for very long curves.
+fn curved_pcurve_samples(pcurve: &ParameterCurve, base: usize, chord_tolerance: f64) -> usize {
+    const MAX_SAMPLES: usize = 4096;
+    let target = chord_tolerance.max(MIN_CHORD_TOLERANCE);
+    let mut sagitta: f64 = 0.0;
+    let step = 1.0 / (base - 1) as f64;
+    let mut previous = pcurve.eval_normalized(0.0);
+    for index in 1..base {
+        let next = pcurve.eval_normalized(index as f64 * step);
+        let middle = pcurve.eval_normalized((index as f64 - 0.5) * step);
+        let chord_mid = Point2::new(0.5 * (previous.x + next.x), 0.5 * (previous.y + next.y));
+        sagitta = sagitta.max(middle.distance(chord_mid));
+        previous = next;
+    }
+    if !sagitta.is_finite() || sagitta <= target {
+        return base;
+    }
+    let scaled = (base as f64 * (sagitta / target).sqrt()).ceil();
+    (scaled as usize).clamp(base, MAX_SAMPLES)
+}
 
 const fn loop_sample_count() -> usize {
     8

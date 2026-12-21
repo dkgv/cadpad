@@ -1568,6 +1568,13 @@ pub fn intersect_plane_cone(
     let Some(x_axis) = direction_from_uv(x_axis_uv.0, x_axis_uv.1) else {
         return SurfaceSurfaceIntersection::Empty;
     };
+    // The quadratic describes both nappes. The hyperbola evaluator uses
+    // positive cosh, so direct its transverse axis toward the physical cone.
+    let x_axis = if x_axis.as_vector().dot(axis) < 0.0 {
+        -x_axis
+    } else {
+        x_axis
+    };
     SurfaceSurfaceIntersection::Curve(AnalyticCurve::Hyperbola(Hyperbola {
         center,
         normal: plane.normal,

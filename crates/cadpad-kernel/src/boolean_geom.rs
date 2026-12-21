@@ -842,7 +842,10 @@ pub(crate) fn curve_curve_points(
             }
             let ta = ta0 + (ta1 - ta0) * sa;
             let tb = tb0 + (tb1 - tb0) * sb;
-            if let Some((ra, rb)) = refine_curve_curve(a, ta, a0, a1, b, tb, b0, b1) {
+            let refined = refine_curve_curve(a, ta, a0, a1, b, tb, b0, b1).or_else(|| {
+                tangent_touch(a, (ta0, ta1), (a0, a1), b, (b0, b1))
+            });
+            if let Some((ra, rb)) = refined {
                 let pt = a.eval(ra);
                 if out.iter().any(|&(xa, _)| a.eval(xa).distance(pt) <= TOL * 4.0) {
                     continue;
@@ -852,6 +855,141 @@ pub(crate) fn curve_curve_points(
         }
     }
     out
+}
+
+/// An isolated tangential contact between two analytic curves: the point
+/// where they touch with parallel tangents and separate on both sides, as a
+/// line touching a circle does. Newton refinement cannot converge there
+/// (its Jacobian is singular), so minimise the distance along `a` within the
+/// sample segment `[s0, s1]` and its neighbours instead. Curves that run
+/// along each other are not touches and yield `None`.
+fn tangent_touch(
+    a: &WCurve,
+    (s0, s1): (f64, f64),
+    (a0, a1): (f64, f64),
+    b: &WCurve,
+    (b0, b1): (f64, f64),
+) -> Option<(f64, f64)> {
+    let analytic = |c: &WCurve| {
+        matches!(
+            c.geom,
+            CurveGeom::Segment { .. } | CurveGeom::Line(_) | CurveGeom::Circle(_) | CurveGeom::Arc(_)
+        )
+    };
+    // Two straight curves never touch tangentially without overlapping.
+    if !analytic(a) || !analytic(b) || (a.is_straight() && b.is_straight()) {
+        return None;
+    }
+    let (alo, ahi) = (a0.min(a1), a0.max(a1));
+    let width = (s1 - s0).abs();
+    if width <= 0.0 {
+        return None;
+    }
+    let mut lo = (s0.min(s1) - width).max(alo);
+    let mut hi = (s0.max(s1) + width).min(ahi);
+    let gap = |t: f64| b.closest_param(a.eval(t), b0, b1).1;
+    // Golden-section search; the distance is unimodal near a touch.
+    let ratio = 0.5 * (5.0_f64.sqrt() - 1.0);
+    let mut x1 = hi - ratio * (hi - lo);
+    let mut x2 = lo + ratio * (hi - lo);
+    let (mut f1, mut f2) = (gap(x1), gap(x2));
+    // Stop once the bracket spans well under the confusion tolerance.
+    let speed = a.d1(0.5 * (lo + hi)).length().max(f64::MIN_POSITIVE);
+    for _ in 0..100 {
+        if (hi - lo) * speed <= TOL * 0.01 {
+            break;
+        }
+        if f1 <= f2 {
+            hi = x2;
+            x2 = x1;
+            f2 = f1;
+            x1 = hi - ratio * (hi - lo);
+            f1 = gap(x1);
+        } else {
+            lo = x1;
+            x1 = x2;
+            f1 = f2;
+            x2 = lo + ratio * (hi - lo);
+            f2 = gap(x2);
+        }
+    }
+    let mut ta = 0.5 * (lo + hi);
+    let (_, distance) = b.closest_param(a.eval(ta), b0, b1);
+    if distance > TOL * 4.0 {
+        return None;
+    }
+    let probe = 0.25 * width;
+    // Distance is flat to second order at a touch, so its minimiser is only
+    // located to about the square root of the noise. The angle between the
+    // tangents changes linearly through the touch: bisect on it instead, so
+    // every sample pair near one touch reports the same point.
+    if let Some(t) = tangent_alignment_root(a, b, (b0, b1), ta, probe, (alo, ahi)) {
+        if b.closest_param(a.eval(t), b0, b1).1 <= TOL * 4.0 {
+            ta = t;
+        }
+    }
+    let (tb, _) = b.closest_param(a.eval(ta), b0, b1);
+    // Isolated: the curves must part again on every side that exists.
+    let mut sides = 0;
+    for t in [ta - probe, ta + probe] {
+        if t < alo || t > ahi {
+            continue;
+        }
+        if gap(t) <= TOL * 4.0 {
+            return None;
+        }
+        sides += 1;
+    }
+    (sides > 0).then_some((ta, tb))
+}
+
+/// The parameter on `a` near `ta` where `a`'s tangent turns through the
+/// direction of `b`'s tangent at the closest point, found by bisection.
+fn tangent_alignment_root(
+    a: &WCurve,
+    b: &WCurve,
+    (b0, b1): (f64, f64),
+    ta: f64,
+    reach: f64,
+    (alo, ahi): (f64, f64),
+) -> Option<f64> {
+    let unit = |v: Vector3| {
+        let length = v.length();
+        (length > 0.0).then(|| v * (1.0 / length))
+    };
+    let tb = b.closest_param(a.eval(ta), b0, b1).0;
+    let ub = unit(b.d1(tb))?;
+    // The bending direction of the curved operand, normal to the tangent.
+    let bend = if a.is_straight() { b.d2(tb) } else { a.d2(ta) };
+    let normal = unit(bend - ub * bend.dot(ub))?;
+    let misalignment = |t: f64| {
+        let ua = unit(a.d1(t))?;
+        let ub = unit(b.d1(b.closest_param(a.eval(t), b0, b1).0))?;
+        let ub = if ua.dot(ub) < 0.0 { ub * -1.0 } else { ub };
+        Some((ua - ub).dot(normal))
+    };
+    let (mut lo, mut hi) = ((ta - reach).max(alo), (ta + reach).min(ahi));
+    let (mut f_lo, f_hi) = (misalignment(lo)?, misalignment(hi)?);
+    if f_lo == 0.0 {
+        return Some(lo);
+    }
+    if f_lo.signum() == f_hi.signum() {
+        return None;
+    }
+    for _ in 0..80 {
+        let mid = 0.5 * (lo + hi);
+        let f_mid = misalignment(mid)?;
+        if f_mid == 0.0 {
+            return Some(mid);
+        }
+        if f_mid.signum() == f_lo.signum() {
+            lo = mid;
+            f_lo = f_mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(0.5 * (lo + hi))
 }
 
 #[allow(clippy::too_many_arguments)]

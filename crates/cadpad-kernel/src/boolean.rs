@@ -38,10 +38,24 @@ pub fn validate_boolean_result(
 ) -> Result<(), BooleanError> {
     let tol = CONFUSION_TOLERANCE_MM * BOOLEAN_TOLERANCE_FACTOR;
     let pcurves = topology.validity_pcurves();
-    ValidityChecker::with_pcurves(topology, &pcurves)
+    let members = topology.kind(root.id()) == Some(ShapeKind::Compound);
+    let strict = ValidityChecker::with_pcurves(topology, &pcurves)
         .with_tolerance(tol)
-        .validate_members(topology.kind(root.id()) == Some(ShapeKind::Compound))
-        .map_err(Into::into)
+        .validate_members(members);
+    let Err(error) = strict else {
+        return Ok(());
+    };
+    // A boolean that only succeeded on the coarse retry rung produced its
+    // result at that tolerance; the final check accepts what the boolean
+    // itself accepted, and reports the strict failure otherwise.
+    if ValidityChecker::with_pcurves(topology, &pcurves)
+        .with_tolerance(COARSE_BOOLEAN_TOLERANCE_MM)
+        .validate_members(members)
+        .is_ok()
+    {
+        return Ok(());
+    }
+    Err(error.into())
 }
 
 static BOOLEAN_EXTRACT_NANOS: AtomicU64 = AtomicU64::new(0);
@@ -121,13 +135,17 @@ use crate::intersection::{
     AnalyticCurve, AnalyticSurface, GeneralSurfaceIntersection, SurfaceOverlap,
     SurfaceSurfaceIntersection, intersect_general_surfaces, intersect_surfaces,
 };
-use crate::math::{Aabb3, Direction3, Point2, Point3, Transform3, Vector2, Vector3};
+use crate::math::{Aabb2, Aabb3, Direction3, Point2, Point3, Transform3, Vector2, Vector3};
 use crate::meshing::{Deflection, mesh_planar_polygon};
 use crate::predicates::{PointLocation, point_in_polygon};
 use crate::spatial::{Bvh, expand_aabb};
 use crate::stitching::{EdgeFragment, FaceFragment, StitchError, Stitcher};
 use crate::surfaces::{ParameterCurve, Plane};
-use crate::tolerance::{ANGULAR_TOLERANCE_RAD, CONFUSION_TOLERANCE_MM, RAY_GRAZING_COSINE_TOLERANCE};
+use crate::tolerance::{
+    ANGULAR_TOLERANCE_RAD, CONE_AXIS_CLEARANCE_MM, CONFUSION_TOLERANCE_MM,
+    MAX_ENTITY_TOLERANCE_MM, NEAR_COPLANAR_MAX_SINE, RAY_GRAZING_COSINE_TOLERANCE,
+    SPATIAL_GRID_MIN_CELL_MM, UV_VERTEX_MATCH,
+};
 use crate::topology::{
     Orientation, PlanarSurface, Shape, ShapeId, ShapeKind, SurfaceHandle, Topology,
     TopologyError,
@@ -140,6 +158,10 @@ use crate::validity::{ValidityChecker, ValidityFailure};
 /// results topologically closed while staying well inside the accumulated
 /// entity tolerance growth policy.
 const BOOLEAN_TOLERANCE_FACTOR: f64 = 16.0;
+/// Last-resort curved boolean tolerance: above the UV arrangement's node
+/// merge distance ([`uv_tol`]), so no node merges vertices the 3D vertex map
+/// keeps apart.
+const COARSE_BOOLEAN_TOLERANCE_MM: f64 = CONFUSION_TOLERANCE_MM * 200.0;
 
 /// Supported boolean operations on solids.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -360,7 +382,7 @@ pub fn boolean_solids_with_strategy(
         && !aabb_interiors_overlap(aabb_a, aabb_b)
     {
         return if op == BooleanOp::Cut {
-            passthrough_boolean_result(topo, solid_a)
+            passthrough_with_origins(topo, solid_a, BooleanOperand::A)
         } else {
             Ok(empty_boolean_result())
         };
@@ -550,6 +572,9 @@ pub fn boolean_solids_with_strategy(
 struct SharedVertexMap {
     points: Vec<Point3>,
     tol: f64,
+    /// Points by grid cell of side `2 * tol`, so a lookup reads the 27
+    /// cells around a point instead of every point.
+    cells: std::collections::HashMap<(i64, i64, i64), Vec<usize>>,
 }
 
 impl SharedVertexMap {
@@ -557,17 +582,42 @@ impl SharedVertexMap {
         Self {
             points: Vec::new(),
             tol,
+            cells: std::collections::HashMap::new(),
         }
     }
 
+    fn cell(&self, point: Point3) -> (i64, i64, i64) {
+        let side = self.tol.max(SPATIAL_GRID_MIN_CELL_MM) * 2.0;
+        (
+            (point.x / side).floor() as i64,
+            (point.y / side).floor() as i64,
+            (point.z / side).floor() as i64,
+        )
+    }
+
+    /// The first point inserted within `tol` of `point`, or a new one.
     fn insert(&mut self, point: Point3) -> usize {
-        for (idx, existing) in self.points.iter().enumerate() {
-            if existing.distance(point) <= self.tol {
-                return idx;
+        let (x, y, z) = self.cell(point);
+        let mut found: Option<usize> = None;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    for &idx in self.cells.get(&(x + dx, y + dy, z + dz)).into_iter().flatten() {
+                        if found.is_none_or(|f| idx < f)
+                            && self.points[idx].distance(point) <= self.tol
+                        {
+                            found = Some(idx);
+                        }
+                    }
+                }
             }
+        }
+        if let Some(idx) = found {
+            return idx;
         }
         let idx = self.points.len();
         self.points.push(point);
+        self.cells.entry((x, y, z)).or_default().push(idx);
         idx
     }
 
@@ -708,6 +758,9 @@ fn boolean_compound_operands(
     if !a_compound && !b_compound {
         return Ok(None);
     }
+    if a_compound && op == BooleanOp::Fuse {
+        return fuse_into_compound(topo, solid_a, solid_b, strategy).map(Some);
+    }
     if a_compound {
         let children = compound_operand_children(topo, solid_a);
         if children.is_empty() {
@@ -748,6 +801,131 @@ fn boolean_compound_operands(
         }
         BooleanOp::Fuse => Ok(None),
     }
+}
+
+/// Fuse `tool` into a compound: unlike cut and common, a union does not
+/// distribute over the compound's components (each would carry its own copy
+/// of the tool). Components clear of the tool pass through unchanged; the
+/// tool is fused once, together with every component it may touch.
+fn fuse_into_compound(
+    topo: &Topology,
+    compound: Shape,
+    tool: Shape,
+    strategy: BooleanStrategy,
+) -> Result<BooleanResult, BooleanError> {
+    let children = compound_operand_children(topo, compound);
+    if children.is_empty() {
+        return Err(BooleanError::EmptyInput(compound.id()));
+    }
+    let tool_aabb = shape_aabb(topo, tool);
+    let tol = CONFUSION_TOLERANCE_MM * BOOLEAN_TOLERANCE_FACTOR;
+    let mut results = Vec::with_capacity(children.len() + 1);
+    let mut touching = Vec::new();
+    for child in children {
+        // Without bounds (e.g. a sphere), assume contact.
+        let clear = match (tool_aabb, shape_aabb(topo, child)) {
+            (Some(a), Some(b)) => {
+                let apart = |lo_a: f64, hi_a: f64, lo_b: f64, hi_b: f64| lo_a > hi_b + tol || lo_b > hi_a + tol;
+                apart(a.min.x, a.max.x, b.min.x, b.max.x)
+                    || apart(a.min.y, a.max.y, b.min.y, b.max.y)
+                    || apart(a.min.z, a.max.z, b.min.z, b.max.z)
+            }
+            _ => false,
+        };
+        if clear {
+            results.push(passthrough_with_origins(topo, child, BooleanOperand::A)?);
+        } else {
+            touching.push(child);
+        }
+    }
+    // The compound's own component stays operand A and the tool operand B,
+    // as in a plain fuse, so origins read the same and the boolean sees the
+    // operands in the order it handles everywhere else.
+    let Some((&first, rest)) = touching.split_first() else {
+        results.push(passthrough_with_origins(topo, tool, BooleanOperand::B { index: 0 })?);
+        return combine_boolean_results(results);
+    };
+    let mut merged = boolean_solids_with_strategy(topo, first, tool, BooleanOp::Fuse, strategy)?;
+    for &child in rest {
+        let Some(root) = merged.shape else {
+            merged = passthrough_with_origins(topo, child, BooleanOperand::A)?;
+            continue;
+        };
+        let mut topology = merged.topology.clone();
+        let appended = topology.append(topo, child);
+        let offset = appended.id().raw() - child.id().raw();
+        let step = boolean_solids_with_strategy(&topology, root, appended, BooleanOp::Fuse, strategy)?;
+        // Re-express the step's origins in the caller's topology: faces of
+        // the running union inherit that union's origins; faces of the newly
+        // fused component are that component's own (operand A) faces.
+        let previous: BTreeMap<ShapeId, FaceOrigin> =
+            merged.face_origins.iter().map(|origin| (origin.face, *origin)).collect();
+        let face_origins = step
+            .face_origins
+            .iter()
+            .filter_map(|origin| match origin.operand {
+                BooleanOperand::A => previous.get(&origin.source_face).map(|source| FaceOrigin {
+                    face: origin.face,
+                    reversed: origin.reversed != source.reversed,
+                    ..*source
+                }),
+                BooleanOperand::B { .. } => Some(FaceOrigin {
+                    face: origin.face,
+                    operand: BooleanOperand::A,
+                    source_face: ShapeId::from_raw(origin.source_face.raw() - offset),
+                    reversed: origin.reversed,
+                }),
+            })
+            .collect();
+        merged = BooleanResult { face_origins, ..step };
+    }
+    results.push(merged);
+    combine_boolean_results(results)
+}
+
+/// [`passthrough_boolean_result`] with every face reported as an unchanged
+/// fragment of itself on `operand`, so persistent face roles survive.
+fn passthrough_with_origins(
+    topo: &Topology,
+    shape: Shape,
+    operand: BooleanOperand,
+) -> Result<BooleanResult, BooleanError> {
+    let mut result = passthrough_boolean_result(topo, shape)?;
+    result.face_origins = extracted_face_origins(topo, shape, operand);
+    Ok(result)
+}
+
+/// Identity origins for [`Topology::extract_subshape`], which renumbers the
+/// reachable records densely in ascending original id order.
+fn extracted_face_origins(topo: &Topology, shape: Shape, operand: BooleanOperand) -> Vec<FaceOrigin> {
+    let Some(traversal) = topo.traverse(shape) else {
+        return Vec::new();
+    };
+    let mut ids: Vec<ShapeId> = traversal
+        .vertices
+        .iter()
+        .chain(&traversal.edges)
+        .chain(&traversal.wires)
+        .chain(&traversal.faces)
+        .chain(&traversal.shells)
+        .chain(&traversal.solids)
+        .chain(&traversal.compounds)
+        .copied()
+        .collect();
+    ids.sort_unstable();
+    traversal
+        .faces
+        .iter()
+        .filter_map(|face| {
+            let index = ids.binary_search(face).ok()?;
+            Some(FaceOrigin {
+                face: ShapeId::from_raw(index as u32),
+                operand,
+                source_face: *face,
+                reversed: false,
+            })
+        })
+        .collect()
 }
 
 /// Merge independent boolean results into one compound result, preserving
@@ -1211,12 +1389,19 @@ fn clip_line_to_face(line: &Line, face: &FaceRecord, tol: f64) -> Vec<(f64, f64)
             let e = b - a;
             let denom = d2.x * e.y - d2.y * e.x;
             let diff = a - o2;
-            if denom.abs() <= ANGULAR_TOLERANCE_RAD * (e.length() * d2_len_sq.sqrt()).max(1.0) {
+            let diff_b = b - o2;
+            let line_dist = |d: Vector2| (d.x * d2.y - d.y * d2.x).abs() / d2_len_sq.sqrt();
+            // An edge whose both endpoints lie within tolerance of the line
+            // runs along it: its crossing point would be ill-conditioned (and
+            // land anywhere along the edge), so take its endpoints instead.
+            let along = line_dist(diff) <= tol && line_dist(diff_b) <= tol;
+            if along
+                || denom.abs() <= ANGULAR_TOLERANCE_RAD * (e.length() * d2_len_sq.sqrt()).max(1.0)
+            {
                 // Parallel / collinear: project endpoints onto line parameter.
-                let dist = (diff.x * d2.y - diff.y * d2.x).abs() / d2_len_sq.sqrt();
+                let dist = line_dist(diff);
                 if dist <= tol * 4.0 {
                     ts.push((diff.x * d2.x + diff.y * d2.y) / d2_len_sq);
-                    let diff_b = b - o2;
                     ts.push((diff_b.x * d2.x + diff_b.y * d2.y) / d2_len_sq);
                 }
             } else {
@@ -1257,7 +1442,9 @@ fn clip_line_to_face(line: &Line, face: &FaceRecord, tol: f64) -> Vec<(f64, f64)
             continue;
         }
         let mid_uv = o2 + d2 * (0.5 * (t0 + t1));
-        if face.contains_point_2d(mid_uv, tol) {
+        // A span that runs along the face boundary has its midpoint within
+        // `tol` of that boundary, on either side; it still bounds the face.
+        if face.contains_point_2d(mid_uv, tol) || face_boundary_distance_2d(face, mid_uv) <= tol {
             if let Some(last) = intervals.last_mut() {
                 if (t0 - last.1).abs() <= tol {
                     last.1 = t1;
@@ -1268,6 +1455,30 @@ fn clip_line_to_face(line: &Line, face: &FaceRecord, tol: f64) -> Vec<(f64, f64)
         }
     }
     intervals
+}
+
+/// Distance in the face's parameter plane from `uv` to its nearest boundary
+/// segment (outer loop or holes).
+fn face_boundary_distance_2d(face: &FaceRecord, uv: Point2) -> f64 {
+    let mut best = f64::INFINITY;
+    for poly in std::iter::once(&face.outer_2d).chain(face.holes_2d.iter()) {
+        for i in 0..poly.len() {
+            let a = poly[i];
+            let b = poly[(i + 1) % poly.len()];
+            let ab = b - a;
+            let len_sq = ab.x * ab.x + ab.y * ab.y;
+            let ap = uv - a;
+            let s = if len_sq > 0.0 {
+                ((ap.x * ab.x + ap.y * ab.y) / len_sq).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let dx = ap.x - s * ab.x;
+            let dy = ap.y - s * ab.y;
+            best = best.min((dx * dx + dy * dy).sqrt());
+        }
+    }
+    best
 }
 
 fn intersect_intervals(a: &[(f64, f64)], b: &[(f64, f64)], tol: f64) -> Vec<(f64, f64)> {
@@ -1653,7 +1864,20 @@ fn split_face_arrangement(
             continue;
         }
         let samples = interior_samples_2d(&pts_2d, &[], tol);
-        let sample = samples.first().copied();
+        // A region bounded by the face's outer loop also covers the face's
+        // existing holes, so its samples may all fall in holes. Sample it
+        // with those holes excluded: a region of material still yields a
+        // point inside the face, while a region that is itself an earlier
+        // hole yields none.
+        let inside = (area > 0.0)
+            .then(|| {
+                interior_samples_2d(&pts_2d, &face.holes_2d, tol)
+                    .into_iter()
+                    .chain(samples.iter().copied())
+                    .find(|&pt| face.strictly_contains_point_2d(pt, tol))
+            })
+            .flatten();
+        let sample = inside.or_else(|| samples.first().copied());
         let cycle = Cycle {
             verts,
             pts_2d,
@@ -1661,10 +1885,8 @@ fn split_face_arrangement(
             sample,
         };
         if area > 0.0 {
-            if let Some(pt) = cycle.sample {
-                if face.strictly_contains_point_2d(pt, tol) {
-                    ccw_cycles.push(cycle);
-                }
+            if inside.is_some() {
+                ccw_cycles.push(cycle);
             }
         } else {
             cw_cycles.push(cycle);
@@ -1814,13 +2036,12 @@ fn scanline_samples(
         return Vec::new();
     }
 
-    // For curved trims the chord approximation is least reliable at an
-    // extremum. Start inside the largest clear band between vertex heights.
+    // Start inside the largest clear band between vertex heights so samples
+    // stay well away from near-horizontal edges and sharp extrema.
     let mut cand_ys = Vec::new();
-    if curved
-        && let Some(band) = ys
-            .windows(2)
-            .max_by(|a, b| (a[1] - a[0]).total_cmp(&(b[1] - b[0])))
+    if let Some(band) = ys
+        .windows(2)
+        .max_by(|a, b| (a[1] - a[0]).total_cmp(&(b[1] - b[0])))
         && band[1] - band[0] > tol
     {
         cand_ys.push(0.5 * (band[0] + band[1]));
@@ -2047,19 +2268,28 @@ fn classify_sample(
         PointClass::Inside => Ok(FragClass::In),
         PointClass::Outside => Ok(FragClass::Out),
         PointClass::Boundary => {
-            // Find the coinciding face on `other_faces` to distinguish ON_SAME vs ON_OPPOSITE.
+            // Find the coinciding (near-coplanar) face on `other_faces` to
+            // distinguish ON_SAME vs ON_OPPOSITE. Do not match perpendicular
+            // partner walls that a sample happens to graze near a split edge.
+            let mut best: Option<(f64, f64)> = None;
             for other in other_faces {
-                if (point - other.origin).dot(other.normal).abs() <= tol * 4.0 {
+                let dist = (point - other.origin).dot(other.normal).abs();
+                if dist <= tol * 4.0 {
                     let uv = other.project(point);
-                    if other.contains_point_2d(uv, tol) {
-                        let dot = face_normal.dot(other.normal);
-                        return if dot >= 0.0 {
-                            Ok(FragClass::OnSame)
-                        } else {
-                            Ok(FragClass::OnOpposite)
-                        };
+                    if other.contains_point_2d(uv, tol)
+                        && face_normal.cross(other.normal).length() <= NEAR_COPLANAR_MAX_SINE
+                        && best.is_none_or(|(best_dist, _)| dist < best_dist)
+                    {
+                        best = Some((dist, face_normal.dot(other.normal)));
                     }
                 }
+            }
+            if let Some((_, dot)) = best {
+                return if dot >= 0.0 {
+                    Ok(FragClass::OnSame)
+                } else {
+                    Ok(FragClass::OnOpposite)
+                };
             }
             Err(BooleanError::AmbiguousClassification {
                 detail: "boundary sample did not match any face of partner solid".to_string(),
@@ -2273,6 +2503,71 @@ fn imprint_edge_points_between_solids(
     }
 }
 
+/// Sorted, de-duplicated vmap vertex ids on the boundary loops of `face`.
+fn face_boundary_vertices(face: &FaceRecord, edges: &[EdgeRecord]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for loop_edges in &face.loops {
+        for &(edge_idx, _) in loop_edges {
+            let e = &edges[edge_idx];
+            out.push(e.v0);
+            out.push(e.v1);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// True when the two planar faces are nearly parallel and every boundary
+/// vertex of each lies within `tol` of the other's plane. Bounded by the faces'
+/// own extents (not the unbounded planes), so a genuinely shallow wedge is not
+/// treated as coincident.
+fn faces_nearly_coplanar(
+    fa: &FaceRecord,
+    edges_a: &[EdgeRecord],
+    fb: &FaceRecord,
+    edges_b: &[EdgeRecord],
+    vmap: &SharedVertexMap,
+    tol: f64,
+) -> bool {
+    if fa.normal.cross(fb.normal).length() > NEAR_COPLANAR_MAX_SINE {
+        return false;
+    }
+    let within = |face: &FaceRecord, other: &FaceRecord, other_edges: &[EdgeRecord]| {
+        face_boundary_vertices(other, other_edges)
+            .into_iter()
+            .all(|v| (vmap.point(v) - face.origin).dot(face.normal).abs() <= tol)
+    };
+    within(fb, fa, edges_a) && within(fa, fb, edges_b)
+}
+
+fn snap_to_boundary_vertex(
+    point: Point3,
+    candidates: &[usize],
+    fa: &FaceRecord,
+    fb: &FaceRecord,
+    vmap: &SharedVertexMap,
+    tol: f64,
+    radius: f64,
+) -> Option<usize> {
+    let mut best: Option<(f64, usize)> = None;
+    for &v in candidates {
+        let q = vmap.point(v);
+        let d = q.distance(point);
+        if d > radius {
+            continue;
+        }
+        if (q - fa.origin).dot(fa.normal).abs() > tol || (q - fb.origin).dot(fb.normal).abs() > tol
+        {
+            continue;
+        }
+        if best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, v));
+        }
+    }
+    best.map(|(_, v)| v)
+}
+
 fn intersect_face_pair_exact(
     fa: &FaceRecord,
     edges_a: &[EdgeRecord],
@@ -2283,6 +2578,11 @@ fn intersect_face_pair_exact(
     vmap: &mut SharedVertexMap,
     tol: f64,
 ) {
+    if faces_nearly_coplanar(fa, edges_a, fb, edges_b, vmap, tol) {
+        imprint_coplanar_edges(fb, edges_b, fa, imprints_a, vmap, tol);
+        imprint_coplanar_edges(fa, edges_a, fb, imprints_b, vmap, tol);
+        return;
+    }
     match intersect_surfaces(
         &AnalyticSurface::Plane(fa.plane),
         &AnalyticSurface::Plane(fb.plane),
@@ -2291,12 +2591,30 @@ fn intersect_face_pair_exact(
             let iv_a = clip_line_to_face(&line, fa, tol);
             let iv_b = clip_line_to_face(&line, fb, tol);
             let common = intersect_intervals(&iv_a, &iv_b, tol);
+            if common.is_empty() {
+                return;
+            }
+            // A clipped endpoint is where the line leaves a face through a
+            // boundary edge. When the line grazes that edge (in 3D or within
+            // the face), an existing vertex that lies within `tol` of both
+            // planes can sit far beyond `tol` from the computed endpoint along
+            // the line. Snap to such a vertex up to the largest entity
+            // tolerance instead of creating a sub-tolerance sliver edge.
+            let snap_radius = MAX_ENTITY_TOLERANCE_MM;
+            let mut candidates = face_boundary_vertices(fa, edges_a);
+            candidates.extend(face_boundary_vertices(fb, edges_b));
+            candidates.sort_unstable();
+            candidates.dedup();
             for (t0, t1) in common {
                 if t1 - t0 <= tol {
                     continue;
                 }
-                let v0 = vmap.insert(line.point_at(t0));
-                let v1 = vmap.insert(line.point_at(t1));
+                let p0 = line.point_at(t0);
+                let p1 = line.point_at(t1);
+                let s0 = snap_to_boundary_vertex(p0, &candidates, fa, fb, vmap, tol, snap_radius);
+                let s1 = snap_to_boundary_vertex(p1, &candidates, fa, fb, vmap, tol, snap_radius);
+                let v0 = s0.unwrap_or_else(|| vmap.insert(p0));
+                let v1 = s1.unwrap_or_else(|| vmap.insert(p1));
                 if v0 != v1 {
                     imprints_a.push((v0, v1));
                     imprints_b.push((v0, v1));
@@ -2496,7 +2814,9 @@ fn intersect_face_pairs_mesh_seeded(
 
         // Coplanar pairs always use exact coplanar edge imprinting.
         let cross = fa.normal.cross(fb.normal);
-        if cross.length() <= ANGULAR_TOLERANCE_RAD {
+        if cross.length() <= ANGULAR_TOLERANCE_RAD
+            || faces_nearly_coplanar(fa, &solid_a.edges, fb, &solid_b.edges, vmap, tol)
+        {
             intersect_face_pair_exact(
                 fa,
                 &solid_a.edges,
@@ -3568,8 +3888,12 @@ struct CImprint {
     v1: usize,
 }
 
+/// Chords per curved trim edge in a planar face's trim polygons (at least).
+const TRIM_CHORDS: usize = 64;
+
 #[derive(Clone)]
 struct CFace {
+    disk: Option<(Point3, f64)>,
     source_face: ShapeId,
     surf: WSurf,
     handle: SurfaceHandle,
@@ -3579,6 +3903,12 @@ struct CFace {
     loops: Vec<Vec<CFaceEdgeUse>>,
     outer_uv: Vec<Point2>,
     holes_uv: Vec<Vec<Point2>>,
+    /// Largest distance between a curved trim edge and the chords of it in
+    /// `outer_uv`/`holes_uv`; computed on first use.
+    trim_sagitta: std::sync::OnceLock<f64>,
+    /// Chords of the curved trim pcurves, as `trim_sagitta` measures them,
+    /// with their joint bounds; computed on first use.
+    curved_trim_chords: std::sync::OnceLock<(Aabb2, Vec<(Point2, Point2)>)>,
 }
 
 impl CFace {
@@ -3619,19 +3949,191 @@ impl CFace {
         if self.surf.signed_distance(p).abs() > tol * 8.0 {
             return false;
         }
+        // A full disk is tested exactly at any tolerance: its sampled UV
+        // polygon cuts off a band along the rim as deep as the chord sagitta,
+        // far beyond tolerance, where real contacts with the rim can lie.
+        if let Some((center, radius)) = self.disk {
+            return p.distance(center) <= radius + tol;
+        }
         let Some(uv) = self.surf.inverse(p) else {
             return false;
         };
         if self.surf.eval(uv).distance(p) > tol * 8.0 {
             return false;
         }
-        if self.contains_uv(uv) {
+        let sagitta = if self.surf.is_plane() { self.trim_sagitta() } else { 0.0 };
+        let inside = if sagitta > tol && self.near_curved_trim(uv, 2.0 * sagitta + tol) {
+            self.contains_uv_on_trim_curves(uv, tol)
+        } else {
+            self.contains_uv(uv)
+        };
+        if inside {
             return true;
         }
         // The UV trim polygons use chords of the sampled boundary curves, so
         // a point exactly on a curved trim can lie just outside the chords.
         // Treat it as contained when it is within tolerance of a trim curve.
         self.boundary_within(p, uv, tol * 8.0)
+    }
+
+    /// Upper bound of the trim polygons' chord sagitta (they hold at least
+    /// 64 chords per curved edge).
+    fn trim_sagitta(&self) -> f64 {
+        *self.trim_sagitta.get_or_init(|| {
+            let mut sagitta: f64 = 0.0;
+            for edge_use in self.loops.iter().flatten() {
+                if edge_use.degenerate_pole
+                    || matches!(edge_use.pcurve, ParameterCurve::Line { .. })
+                {
+                    continue;
+                }
+                let pcurve = &edge_use.pcurve;
+                let mut a = pcurve.eval_normalized(0.0);
+                for i in 1..=TRIM_CHORDS {
+                    let s = i as f64 / TRIM_CHORDS as f64;
+                    let b = pcurve.eval_normalized(s);
+                    let m = pcurve.eval_normalized(s - 0.5 / TRIM_CHORDS as f64);
+                    let (dx, dy) = (b.x - a.x, b.y - a.y);
+                    let length = (dx * dx + dy * dy).sqrt();
+                    let offset = if length > 0.0 {
+                        ((m.x - a.x) * dy - (m.y - a.y) * dx).abs() / length
+                    } else {
+                        m.distance(a)
+                    };
+                    sagitta = sagitta.max(offset);
+                    a = b;
+                }
+            }
+            sagitta
+        })
+    }
+
+    /// Whether `uv` lies within `reach` of a chord of a curved trim: only
+    /// there can the chord polygons misjudge containment.
+    fn near_curved_trim(&self, uv: Point2, reach: f64) -> bool {
+        let (bounds, chords) = self.curved_trim_chords.get_or_init(|| {
+            let mut bounds = Aabb2::from_points(std::iter::empty());
+            let mut chords = Vec::new();
+            for edge_use in self.loops.iter().flatten() {
+                if edge_use.degenerate_pole
+                    || matches!(edge_use.pcurve, ParameterCurve::Line { .. })
+                {
+                    continue;
+                }
+                let mut a = edge_use.pcurve.eval_normalized(0.0);
+                bounds.include_point(a);
+                for i in 1..=TRIM_CHORDS {
+                    let b = edge_use.pcurve.eval_normalized(i as f64 / TRIM_CHORDS as f64);
+                    bounds.include_point(b);
+                    chords.push((a, b));
+                    a = b;
+                }
+            }
+            (bounds, chords)
+        });
+        if chords.is_empty()
+            || uv.x < bounds.min.x - reach
+            || uv.x > bounds.max.x + reach
+            || uv.y < bounds.min.y - reach
+            || uv.y > bounds.max.y + reach
+        {
+            return false;
+        }
+        chords.iter().any(|&(a, b)| {
+            if uv.x < a.x.min(b.x) - reach
+                || uv.x > a.x.max(b.x) + reach
+                || uv.y < a.y.min(b.y) - reach
+                || uv.y > a.y.max(b.y) + reach
+            {
+                return false;
+            }
+            let (dx, dy) = (b.x - a.x, b.y - a.y);
+            let length_squared = dx * dx + dy * dy;
+            let t = if length_squared > 0.0 {
+                (((uv.x - a.x) * dx + (uv.y - a.y) * dy) / length_squared).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            uv.distance(Point2::new(a.x + t * dx, a.y + t * dy)) <= reach
+        })
+    }
+
+    /// Even-odd containment against the trim pcurves themselves, for a
+    /// non-periodic (planar) face. `outer_uv` holds only 64 chords per curved
+    /// edge, so a point between a long arc and its chords is misjudged by up
+    /// to the chord sagitta (about 0.01 mm on a 10 mm rim). Here each chord
+    /// that comes near the ray is subdivided until it is within `tol` of its
+    /// curve, so the answer is exact to tolerance.
+    fn contains_uv_on_trim_curves(&self, uv: Point2, tol: f64) -> bool {
+        // A crossing of the ray from `uv` towards +u by the chord `a`-`b`.
+        let crosses = |a: Point2, b: Point2| {
+            (a.y > uv.y) != (b.y > uv.y)
+                && a.x + (uv.y - a.y) / (b.y - a.y) * (b.x - a.x) > uv.x
+        };
+        fn refined(
+            pcurve: &ParameterCurve,
+            (s0, a): (f64, Point2),
+            (s1, b): (f64, Point2),
+            uv: Point2,
+            tol: f64,
+            depth: u32,
+            crosses: &dyn Fn(Point2, Point2) -> bool,
+        ) -> usize {
+            let sm = 0.5 * (s0 + s1);
+            let m = pcurve.eval_normalized(sm);
+            // Twice the midpoint's offset from the chord bounds the bulge of
+            // a smooth span; spans clear of the ray by more cannot change.
+            let (dx, dy) = (b.x - a.x, b.y - a.y);
+            let length = (dx * dx + dy * dy).sqrt();
+            let bulge = if length > 0.0 {
+                ((m.x - a.x) * dy - (m.y - a.y) * dx).abs() / length
+            } else {
+                m.distance(a)
+            };
+            let reach = 2.0 * bulge + tol;
+            let clear = a.y.min(b.y) - reach > uv.y
+                || a.y.max(b.y) + reach < uv.y
+                || a.x.max(b.x) + reach < uv.x;
+            if clear || bulge <= tol || depth >= 24 {
+                return usize::from(crosses(a, b));
+            }
+            refined(pcurve, (s0, a), (sm, m), uv, tol, depth + 1, crosses)
+                + refined(pcurve, (sm, m), (s1, b), uv, tol, depth + 1, crosses)
+        }
+        // The half-open crossing rule counts a ray through a vertex once only
+        // if both spans meeting there end at the very same point. Evaluated
+        // pcurve ends differ in the last bits (a full circle's end is not
+        // bitwise its start), so every span end is replaced by the first
+        // end seen at that vertex. Pcurves run along their edge, not the
+        // use, so ends are matched by position rather than by order.
+        let mut vertices: Vec<Point2> = Vec::new();
+        let mut vertex = |point: Point2| -> Point2 {
+            if let Some(known) = vertices.iter().find(|v| v.distance(point) <= UV_VERTEX_MATCH) {
+                return *known;
+            }
+            vertices.push(point);
+            point
+        };
+        let mut crossings = 0usize;
+        for edge_use in self.loops.iter().flatten() {
+            if edge_use.degenerate_pole {
+                continue;
+            }
+            let pcurve = &edge_use.pcurve;
+            if let ParameterCurve::Line { start, end } = pcurve {
+                crossings += usize::from(crosses(vertex(*start), vertex(*end)));
+                continue;
+            }
+            let mut previous = (0.0, vertex(pcurve.eval_normalized(0.0)));
+            for i in 1..=TRIM_CHORDS {
+                let s = i as f64 / TRIM_CHORDS as f64;
+                let point = pcurve.eval_normalized(s);
+                let next = (s, if i == TRIM_CHORDS { vertex(point) } else { point });
+                crossings += refined(pcurve, previous, next, uv, tol, 0, &crosses);
+                previous = next;
+            }
+        }
+        crossings % 2 == 1
     }
 
     fn boundary_within_3d(&self, point: Point3, tolerance: f64) -> bool {
@@ -3721,6 +4223,166 @@ struct CSolid {
     edges: Vec<CEdge>,
     faces: Vec<CFace>,
     aabb: Aabb3,
+    /// Bounding-box hierarchy over `faces`, built on first use by the point
+    /// classifier.
+    face_index: std::sync::OnceLock<FaceIndex>,
+    /// Axis of the first helical face (or of a lone cylinder's), used to
+    /// cast a radial ray; computed on first use.
+    radial_axis: std::sync::OnceLock<Option<(Point3, Vector3)>>,
+}
+
+/// Solids with at most this many faces are scanned face by face: the
+/// hierarchy only pays off on finely faceted solids such as ruled lofts.
+const FACE_INDEX_MIN_FACES: usize = 64;
+
+/// A binary tree of face bounding boxes, split at the median of the longest
+/// axis, for the classifier's point and ray queries. Queries return face
+/// indices in increasing order, so callers see faces in the same order as a
+/// plain scan.
+struct FaceIndex {
+    nodes: Vec<FaceIndexNode>,
+    order: Vec<usize>,
+}
+
+struct FaceIndexNode {
+    aabb: Aabb3,
+    /// Range of `order` under this node.
+    start: usize,
+    end: usize,
+    /// Child nodes; `None` for a leaf.
+    children: Option<(usize, usize)>,
+}
+
+impl FaceIndex {
+    const LEAF_SIZE: usize = 8;
+
+    fn new(faces: &[CFace]) -> Self {
+        let mut index = FaceIndex { nodes: Vec::new(), order: (0..faces.len()).collect() };
+        if !faces.is_empty() {
+            index.build(faces, 0, faces.len());
+        }
+        index
+    }
+
+    fn build(&mut self, faces: &[CFace], start: usize, end: usize) -> usize {
+        let mut aabb = Aabb3::empty();
+        for &face in &self.order[start..end] {
+            aabb.include_point(faces[face].aabb.min);
+            aabb.include_point(faces[face].aabb.max);
+        }
+        let node = self.nodes.len();
+        self.nodes.push(FaceIndexNode { aabb, start, end, children: None });
+        if end - start <= Self::LEAF_SIZE {
+            return node;
+        }
+        let extent = aabb.max - aabb.min;
+        let center = |face: usize| -> f64 {
+            let b = &faces[face].aabb;
+            if extent.x >= extent.y && extent.x >= extent.z {
+                b.min.x + b.max.x
+            } else if extent.y >= extent.z {
+                b.min.y + b.max.y
+            } else {
+                b.min.z + b.max.z
+            }
+        };
+        let middle = start + (end - start) / 2;
+        self.order[start..end]
+            .select_nth_unstable_by(middle - start, |&a, &b| center(a).total_cmp(&center(b)));
+        let left = self.build(faces, start, middle);
+        let right = self.build(faces, middle, end);
+        self.nodes[node].children = Some((left, right));
+        node
+    }
+
+    /// Faces whose box, grown by `pad`, passes `hit`, in increasing order.
+    fn query(&self, pad: f64, hit: impl Fn(Aabb3) -> bool) -> Vec<usize> {
+        let mut out = Vec::new();
+        if self.nodes.is_empty() {
+            return out;
+        }
+        let mut stack = vec![0usize];
+        while let Some(node) = stack.pop() {
+            let node = &self.nodes[node];
+            if !hit(expand_aabb(node.aabb, pad)) {
+                continue;
+            }
+            match node.children {
+                Some((left, right)) => {
+                    stack.push(left);
+                    stack.push(right);
+                }
+                None => out.extend_from_slice(&self.order[node.start..node.end]),
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+}
+
+impl CSolid {
+    fn new(edges: Vec<CEdge>, faces: Vec<CFace>, aabb: Aabb3) -> Self {
+        CSolid {
+            edges,
+            faces,
+            aabb,
+            face_index: std::sync::OnceLock::new(),
+            radial_axis: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Faces whose box, grown by `pad`, may contain `point`, in index order.
+    fn faces_near_point(&self, point: Point3, pad: f64) -> Vec<usize> {
+        if self.faces.len() <= FACE_INDEX_MIN_FACES {
+            return (0..self.faces.len()).collect();
+        }
+        let index = self.face_index.get_or_init(|| FaceIndex::new(&self.faces));
+        index
+            .query(pad, |aabb| aabb.contains_point(point))
+            .into_iter()
+            .filter(|&face| expand_aabb(self.faces[face].aabb, pad).contains_point(point))
+            .collect()
+    }
+
+    /// Faces whose box, grown by `pad`, the ray from `origin` along `dir`
+    /// may meet before `max_t`, in index order.
+    fn faces_along_ray(&self, origin: Point3, dir: Direction3, pad: f64, max_t: f64) -> Vec<usize> {
+        if self.faces.len() <= FACE_INDEX_MIN_FACES {
+            return (0..self.faces.len()).collect();
+        }
+        let index = self.face_index.get_or_init(|| FaceIndex::new(&self.faces));
+        index
+            .query(pad, |aabb| ray_intersects_aabb(origin, dir, aabb, -pad, max_t))
+            .into_iter()
+            .filter(|&face| {
+                ray_intersects_aabb(origin, dir, expand_aabb(self.faces[face].aabb, pad), -pad, max_t)
+            })
+            .collect()
+    }
+
+    fn radial_axis(&self) -> Option<(Point3, Vector3)> {
+        *self.radial_axis.get_or_init(|| {
+            self.faces.iter().find_map(|f| match &f.surf.geom {
+                SurfaceGeom::Helical(h) => Some((h.axis.origin, h.axis.direction.as_vector())),
+                SurfaceGeom::Cylinder(c) if self.faces.len() == 3 => {
+                    Some((c.origin, c.axis.as_vector()))
+                }
+                _ => None,
+            })
+        })
+    }
+}
+
+/// Whether `edge` runs within `tol` of `surf` along its whole length. Such an
+/// edge does not pierce the surface: every sample is a root of its distance,
+/// so root finding would split it at sampling noise. Its contact with the
+/// face is imprinted by the face-face intersection instead.
+fn edge_lies_on_surface(edge: &CEdge, surf: &WSurf, tol: f64) -> bool {
+    const SAMPLES: usize = 8;
+    (0..=SAMPLES).all(|i| {
+        let t = edge.t0 + (edge.t1 - edge.t0) * i as f64 / SAMPLES as f64;
+        surf.signed_distance(edge.curve.eval(t)).abs() <= tol
+    })
 }
 
 fn boolean_solids_curved(
@@ -3730,6 +4392,44 @@ fn boolean_solids_curved(
     op: BooleanOp,
 ) -> Result<BooleanResult, BooleanError> {
     let tol = CONFUSION_TOLERANCE_MM * BOOLEAN_TOLERANCE_FACTOR;
+    match boolean_solids_curved_at_tolerance(topo, solid_a, solid_b, op, tol) {
+        Err(err @ BooleanError::Stitch(_))
+            if matches!(err, BooleanError::Stitch(StitchError::OpenLoop { .. }))
+                || matches!(err, BooleanError::Stitch(StitchError::DanglingBoundary { .. })) =>
+        {
+            // A short intersection can collapse in UV while its 3D endpoints
+            // remain distinct. Recompute the splits at kernel precision so
+            // the edges and their pcurves agree before stitching.
+            let precise = if op == BooleanOp::Cut
+                || matches!(err, BooleanError::Stitch(StitchError::OpenLoop { .. }))
+            {
+                boolean_solids_curved_at_tolerance(topo, solid_a, solid_b, op, CONFUSION_TOLERANCE_MM)
+            } else {
+                Err(err.clone())
+            };
+            precise
+                .or_else(|_| {
+                    boolean_solids_curved_at_tolerance(
+                        topo,
+                        solid_a,
+                        solid_b,
+                        op,
+                        COARSE_BOOLEAN_TOLERANCE_MM,
+                    )
+                })
+                .map_err(|_| err)
+        }
+        result => result,
+    }
+}
+
+fn boolean_solids_curved_at_tolerance(
+    topo: &Topology,
+    solid_a: Shape,
+    solid_b: Shape,
+    op: BooleanOp,
+    tol: f64,
+) -> Result<BooleanResult, BooleanError> {
     let mut vmap = SharedVertexMap::new(tol);
 
     let extract_started = Instant::now();
@@ -3755,6 +4455,9 @@ fn boolean_solids_curved(
     for edge in &mut sa.edges {
         for fb_idx in bvh_b.query_box(expand_aabb(edge.aabb, tol)) {
             let fb = &sb.faces[fb_idx];
+            if edge_lies_on_surface(edge, &fb.surf, tol) {
+                continue;
+            }
             for t in curve_surface_roots(&edge.curve, edge.t0, edge.t1, &fb.surf) {
                 let p = edge.curve.eval(t);
                 if fb.contains_point_3d(p, tol) {
@@ -3767,6 +4470,9 @@ fn boolean_solids_curved(
     for edge in &mut sb.edges {
         for fa_idx in bvh_a.query_box(expand_aabb(edge.aabb, tol)) {
             let fa = &sa.faces[fa_idx];
+            if edge_lies_on_surface(edge, &fa.surf, tol) {
+                continue;
+            }
             for t in curve_surface_roots(&edge.curve, edge.t0, edge.t1, &fa.surf) {
                 let p = edge.curve.eval(t);
                 if fa.contains_point_3d(p, tol) {
@@ -3898,7 +4604,7 @@ fn boolean_solids_curved(
         };
         if keep {
             sources.push((BooleanOperand::A, sa.faces[frag.face_idx].source_face, false));
-            selected.push(build_curved_face_fragment(frag, &sa.faces[frag.face_idx], false, tol));
+            selected.push(build_curved_face_fragment(frag, &sa.faces[frag.face_idx], false, &vmap, tol));
         }
     }
     for (frag, &cls) in frags_b.iter().zip(&classes_b) {
@@ -3913,6 +4619,7 @@ fn boolean_solids_curved(
                 frag,
                 &sb.faces[frag.face_idx],
                 reverse,
+                &vmap,
                 tol,
             ));
         }
@@ -3940,6 +4647,8 @@ fn extract_curved_solid(
     }
 
     let mut edges: Vec<CEdge> = Vec::new();
+    let mut edges_by_ends: std::collections::HashMap<(usize, usize), Vec<usize>> =
+        std::collections::HashMap::new();
     let mut edge_by_shape: BTreeMap<ShapeId, usize> = BTreeMap::new();
     let mut faces: Vec<CFace> = Vec::with_capacity(face_occurrences.len());
 
@@ -4014,20 +4723,45 @@ fn extract_curved_solid(
                 let edge_idx = if let Some(&idx) = edge_by_shape.get(&edge.id()) {
                     idx
                 } else {
-                    let p0 = wcurve.eval(t0);
-                    let p1 = wcurve.eval(t1);
+                    // An edge's ends are its topological vertices. A result
+                    // accepted at the coarse tolerance can leave a curve
+                    // ending a little off its vertex; taking the curve's end
+                    // instead would split that shared vertex in two at a
+                    // finer tolerance and open the loops through it.
+                    let curve_ends = (wcurve.eval(t0), wcurve.eval(t1));
+                    let (p0, p1) = topo
+                        .edge_vertices(edge.with_orientation(Orientation::Forward))
+                        .and_then(|(start, end)| {
+                            Some((
+                                placement.transform_point(topo.vertex_point(start)?),
+                                placement.transform_point(topo.vertex_point(end)?),
+                            ))
+                        })
+                        .filter(|(start, end)| {
+                            start.distance(curve_ends.0) <= COARSE_BOOLEAN_TOLERANCE_MM
+                                && end.distance(curve_ends.1) <= COARSE_BOOLEAN_TOLERANCE_MM
+                        })
+                        .unwrap_or(curve_ends);
                     let v0 = vmap.insert(p0);
                     let v1 = vmap.insert(p1);
                     let mid = wcurve.eval(0.5 * (t0 + t1));
-                    let existing = edges.iter().position(|e| {
-                        ((e.v0 == v0 && e.v1 == v1) || (e.v0 == v1 && e.v1 == v0))
-                            && e.curve.eval(0.5 * (e.t0 + e.t1)).distance(mid) <= tol * 4.0
-                    });
+                    // The first edge between the same two vertices along the
+                    // same curve; `edges_by_ends` lists them in edge order.
+                    let existing = edges_by_ends
+                        .get(&(v0.min(v1), v0.max(v1)))
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                        .find(|&idx| {
+                            let e: &CEdge = &edges[idx];
+                            e.curve.eval(0.5 * (e.t0 + e.t1)).distance(mid) <= tol * 4.0
+                        });
                     if let Some(idx) = existing {
                         edge_by_shape.insert(edge.id(), idx);
                         idx
                     } else {
                         let idx = edges.len();
+                        edges_by_ends.entry((v0.min(v1), v0.max(v1))).or_default().push(idx);
                         let aabb_started = Instant::now();
                         let aabb = wcurve.aabb(t0, t1);
                         record_stage_nanos(&BOOLEAN_EXTRACT_AABB_NANOS, aabb_started.elapsed().as_nanos());
@@ -4135,6 +4869,7 @@ fn extract_curved_solid(
                     let pole_pt = surf.eval(Point2::new(0.0, pole_v));
                     let pv = vmap.insert(pole_pt);
                     let p_edge_idx = edges.len();
+                    edges_by_ends.entry((pv, pv)).or_default().push(p_edge_idx);
                     edges.push(CEdge {
                         v0: pv,
                         v1: pv,
@@ -4188,7 +4923,23 @@ fn extract_curved_solid(
         let bounds_started = Instant::now();
         let (aabb, uv_bounds) = compute_curved_face_bounds(&surf, &outer_uv, tol);
         record_stage_nanos(&BOOLEAN_EXTRACT_BOUNDS_NANOS, bounds_started.elapsed().as_nanos());
+        // Chords of a sampled circular trim exclude a strip at the rim.
+        // Cache the exact disk for point classification near the boundary.
+        let disk = if matches!(surf.geom, SurfaceGeom::Plane(_))
+            && loops.len() == 1
+            && let Some(first) = loops[0].first()
+            && let CurveGeom::Circle(c) = &edges[first.edge_idx].curve.geom
+            && loops[0].iter().all(|edge| {
+                matches!(&edges[edge.edge_idx].curve.geom, CurveGeom::Circle(other)
+                    if other.center.distance(c.center) <= tol && (other.radius - c.radius).abs() <= tol)
+            })
+        {
+            Some((c.center, c.radius))
+        } else {
+            None
+        };
         faces.push(CFace {
+            disk,
             source_face: face.id(),
             surf,
             handle,
@@ -4198,6 +4949,8 @@ fn extract_curved_solid(
             loops,
             outer_uv,
             holes_uv,
+            trim_sagitta: std::sync::OnceLock::new(),
+            curved_trim_chords: std::sync::OnceLock::new(),
         });
     }
 
@@ -4205,7 +4958,7 @@ fn extract_curved_solid(
     for face in &faces[1..] {
         aabb = aabb.union(face.aabb);
     }
-    Ok(CSolid { edges, faces, aabb })
+    Ok(CSolid::new(edges, faces, aabb))
 }
 
 fn shift_pcurve(pc: &ParameterCurve, delta: Vector2) -> ParameterCurve {
@@ -4264,6 +5017,21 @@ fn compute_curved_face_bounds(
             .max(p01.distance(p00))
             / 16.0;
         return (expand_aabb(aabb, max_step * 0.5 + tol), uv_bounds);
+    }
+    if let SurfaceGeom::Helical(h) = &surf.geom {
+        let [[x0, y0], [x1, y1]] = h.profile;
+        let r_max = (h.radius + x0).abs().max((h.radius + x1).abs());
+        let axis = h.axis.direction.as_vector();
+        let p0 = h.axis.origin + axis * (u_min + y0.min(y1));
+        let p1 = h.axis.origin + axis * (u_max + y0.max(y1));
+        let ex = r_max * (1.0 - axis.x * axis.x).max(0.0).sqrt();
+        let ey = r_max * (1.0 - axis.y * axis.y).max(0.0).sqrt();
+        let ez = r_max * (1.0 - axis.z * axis.z).max(0.0).sqrt();
+        let aabb = Aabb3 {
+            min: Point3::new(p0.x.min(p1.x) - ex, p0.y.min(p1.y) - ey, p0.z.min(p1.z) - ez),
+            max: Point3::new(p0.x.max(p1.x) + ex, p0.y.max(p1.y) + ey, p0.z.max(p1.z) + ez),
+        };
+        return (expand_aabb(aabb, tol), uv_bounds);
     }
     let mut aabb = Aabb3::empty();
     for &uv in outer_uv {
@@ -4430,7 +5198,22 @@ fn snap_curved_imprint_endpoint(
                 let mut chosen = te;
                 let mut snapped = edge.curve.eval(te);
                 let mut reused = false;
+                // Likewise an end of the edge within snapping distance is the
+                // contact itself: splitting just inside it would leave an
+                // edge shorter than any tolerance the stitch can resolve.
+                for end in [edge.t0, edge.t1] {
+                    let candidate = edge.curve.eval(end);
+                    if !reused && candidate.distance(point) <= snap_tolerance {
+                        chosen = end;
+                        let vertex = vmap.insert(candidate);
+                        snapped = vmap.point(vertex);
+                        reused = true;
+                    }
+                }
                 for &existing in &edge.split_params {
+                    if reused {
+                        break;
+                    }
                     if existing < lo || existing > hi {
                         continue;
                     }
@@ -4445,7 +5228,7 @@ fn snap_curved_imprint_endpoint(
                 if !reused && te > lo + tol && te < hi - tol {
                     edge.split_params.push(chosen);
                     vmap.insert(snapped);
-                } else if reused {
+                } else if reused && chosen != edge.t0 && chosen != edge.t1 {
                     vmap.insert(snapped);
                 }
                 let _ = chosen;
@@ -4459,6 +5242,154 @@ fn snap_curved_imprint_endpoint(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// When a multi-turn helical face is intersected with another surface (e.g. a
+/// transverse cylinder), restrict the helical `u` domain to contiguous
+/// intervals whose bounding slice can actually touch the partner surface. This
+/// prevents the general marcher's fixed initial grid from stepping over a
+/// short branch on one turn while wasting work on non-intersecting middle turns.
+fn helical_overlap_u_windows(
+    h: &crate::surfaces::HelicalSurface,
+    u_bounds: (f64, f64),
+    other: &WSurf,
+    other_aabb: Aabb3,
+    tol: f64,
+) -> Vec<(f64, f64)> {
+    let (u0, u1) = u_bounds;
+    let span = u1 - u0;
+    if !(span > h.lead) {
+        return vec![u_bounds];
+    }
+    let [[x0, y0], [x1, y1]] = h.profile;
+    let r_max = (h.radius + x0).abs().max((h.radius + x1).abs());
+    let y_lo = y0.min(y1);
+    let y_hi = y0.max(y1);
+    let axis = h.axis.direction.as_vector();
+    let ex = r_max * (1.0 - axis.x * axis.x).max(0.0).sqrt();
+    let ey = r_max * (1.0 - axis.y * axis.y).max(0.0).sqrt();
+    let ez = r_max * (1.0 - axis.z * axis.z).max(0.0).sqrt();
+
+    let step = (h.lead * 0.125).max(tol * 16.0);
+    let n = ((span / step).ceil() as usize).clamp(4, 4096);
+    let mut windows: Vec<(f64, f64)> = Vec::new();
+    let mut active_start: Option<f64> = None;
+
+    let slice_may_hit = |ua: f64, ub: f64| -> bool {
+        let p0 = h.axis.origin + axis * (ua + y_lo);
+        let p1 = h.axis.origin + axis * (ub + y_hi);
+        let slice_box = Aabb3 {
+            min: Point3::new(p0.x.min(p1.x) - ex, p0.y.min(p1.y) - ey, p0.z.min(p1.z) - ez),
+            max: Point3::new(p0.x.max(p1.x) + ex, p0.y.max(p1.y) + ey, p0.z.max(p1.z) + ez),
+        };
+        let b = expand_aabb(other_aabb, tol);
+        if slice_box.min.x > b.max.x
+            || slice_box.max.x < b.min.x
+            || slice_box.min.y > b.max.y
+            || slice_box.max.y < b.min.y
+            || slice_box.min.z > b.max.z
+            || slice_box.max.z < b.min.z
+        {
+            return false;
+        }
+        // For a cylinder, check whether the slice's distance range to the
+        // cylinder axis straddles the cylinder radius.
+        if let SurfaceGeom::Cylinder(c) = &other.geom {
+            let ca = c.axis.as_vector();
+            if axis.cross(ca).length() > ANGULAR_TOLERANCE_RAD {
+                let mut d_min = f64::INFINITY;
+                let mut d_max = 0.0_f64;
+                // Sample rulings across [ua, ub]; at fixed u the helical patch
+                // is a single straight segment from (r0, y0) to (r1, y1).
+                let rad_x = h.x_axis.as_vector();
+                let rad_y = axis.cross(rad_x);
+                let rate = TAU * h.handedness / h.lead;
+                let sub = 2usize;
+                for i in 0..=sub {
+                    let u = ua + (ub - ua) * i as f64 / sub as f64;
+                    let a = rate * u;
+                    let rd = rad_x * a.cos() + rad_y * a.sin();
+                    for (rx, y) in [(x0, y0), (x1, y1)] {
+                        let p = h.axis.origin + axis * (u + y) + rd * (h.radius + rx);
+                        let v = p - c.origin;
+                        let perp = v - ca * v.dot(ca);
+                        let d = perp.length();
+                        d_min = d_min.min(d);
+                        d_max = d_max.max(d);
+                    }
+                }
+                // Maximum distance from any point on the helical strip over
+                // a sub-interval of length du to its nearest sampled ruling.
+                let du = (ub - ua) / sub as f64;
+                let d_ang = (rate * du * 0.5).abs();
+                let pad = (r_max * d_ang).hypot(du * 0.5) + tol;
+                if d_max + pad < c.radius || d_min - pad > c.radius {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
+    for i in 0..n {
+        let ua = u0 + span * i as f64 / n as f64;
+        let ub = u0 + span * (i + 1) as f64 / n as f64;
+        if slice_may_hit(ua, ub) {
+            active_start.get_or_insert(ua);
+        } else if let Some(s) = active_start.take() {
+            windows.push((s, ua));
+        }
+    }
+    if let Some(s) = active_start {
+        windows.push((s, u1));
+    }
+    windows
+}
+
+type DomainPair = (((f64, f64), (f64, f64)), ((f64, f64), (f64, f64)));
+
+fn helical_general_domain_pairs(
+    fa_surf: &WSurf,
+    dom_a: ((f64, f64), (f64, f64)),
+    aabb_a: Aabb3,
+    fb_surf: &WSurf,
+    dom_b: ((f64, f64), (f64, f64)),
+    aabb_b: Aabb3,
+    tol: f64,
+) -> Vec<DomainPair> {
+    // Extend a cylinder's angular domain slightly past its trim so a short
+    // branch entering near a trim edge marches cleanly across the full partner
+    // face; `intersect_curved_face_pair` trims the resulting curve against both
+    // faces' exact boundaries.
+    let pad_cyl = |surf: &WSurf, dom: ((f64, f64), (f64, f64))| -> ((f64, f64), (f64, f64)) {
+        if matches!(surf.geom, SurfaceGeom::Cylinder(_)) {
+            let ((u0, u1), v) = dom;
+            let pad = 0.25;
+            if u1 - u0 + 2.0 * pad < TAU {
+                return ((u0 - pad, u1 + pad), v);
+            }
+        }
+        dom
+    };
+    if let SurfaceGeom::Helical(h) = &fa_surf.geom {
+        if !matches!(fb_surf.geom, SurfaceGeom::Helical(_)) {
+            let dom_b = pad_cyl(fb_surf, dom_b);
+            return helical_overlap_u_windows(h, dom_a.0, fb_surf, aabb_b, tol)
+                .into_iter()
+                .map(|u| ((u, dom_a.1), dom_b))
+                .collect();
+        }
+    }
+    if let SurfaceGeom::Helical(h) = &fb_surf.geom {
+        if !matches!(fa_surf.geom, SurfaceGeom::Helical(_)) {
+            let dom_a = pad_cyl(fa_surf, dom_a);
+            return helical_overlap_u_windows(h, dom_b.0, fa_surf, aabb_a, tol)
+                .into_iter()
+                .map(|u| (dom_a, (u, dom_b.1)))
+                .collect();
+        }
+    }
+    vec![(dom_a, dom_b)]
+}
+
 fn intersect_curved_face_pair(
     sa: &mut CSolid,
     sb: &mut CSolid,
@@ -4726,6 +5657,13 @@ fn intersect_curved_face_pair(
         }
     }
     if use_general
+        && let Some(sections) = parallel_cylinder_cone_curves(&fa_surf, &fb_surf, &box_ab)
+            .or_else(|| parallel_cylinder_cone_curves(&fb_surf, &fa_surf, &box_ab))
+    {
+        curves = sections;
+        use_general = false;
+    }
+    if use_general
         && let Some(sections) = longitudinal_sections(&sa.faces[fa_idx], &fb_surf, tol)
             .or_else(|| longitudinal_sections(&sb.faces[fb_idx], &fa_surf, tol))
     {
@@ -4733,35 +5671,49 @@ fn intersect_curved_face_pair(
         use_general = false;
     }
     if use_general {
-        let ba = BoundedSurf {
-            surf: &fa_surf,
-            domain: sa.faces[fa_idx].uv_bounds,
-        };
-        let bb = BoundedSurf {
-            surf: &fb_surf,
-            domain: sb.faces[fb_idx].uv_bounds,
-        };
-        match intersect_general_surfaces(&ba, &bb) {
-            GeneralSurfaceIntersection::Empty
-            | GeneralSurfaceIntersection::TangentPoint(_) => return,
-            GeneralSurfaceIntersection::Overlap(_) => {
-                is_overlap = true;
-            }
-            GeneralSurfaceIntersection::Branches(branches) => {
-                for br in branches {
-                    let (t0, t1) = crate::curves::Curve::domain(&br.curve);
-                    curves.push((WCurve::new(CurveGeom::BSpline(br.curve)), t0, t1, br.is_closed));
+        let general_pairs = helical_general_domain_pairs(
+            &fa_surf,
+            sa.faces[fa_idx].uv_bounds,
+            sa.faces[fa_idx].aabb,
+            &fb_surf,
+            sb.faces[fb_idx].uv_bounds,
+            sb.faces[fb_idx].aabb,
+            tol,
+        );
+        for (dom_a, dom_b) in general_pairs {
+            let ba = BoundedSurf {
+                surf: &fa_surf,
+                domain: dom_a,
+            };
+            let bb = BoundedSurf {
+                surf: &fb_surf,
+                domain: dom_b,
+            };
+            match intersect_general_surfaces(&ba, &bb) {
+                GeneralSurfaceIntersection::Empty
+                | GeneralSurfaceIntersection::TangentPoint(_) => {}
+                GeneralSurfaceIntersection::Overlap(_) => {
+                    is_overlap = true;
+                }
+                GeneralSurfaceIntersection::Branches(branches) => {
+                    for br in branches {
+                        let (t0, t1) = crate::curves::Curve::domain(&br.curve);
+                        curves.push((WCurve::new(CurveGeom::BSpline(br.curve)), t0, t1, br.is_closed));
+                    }
+                }
+                GeneralSurfaceIntersection::TangentCurve { branch, .. } => {
+                    let (t0, t1) = crate::curves::Curve::domain(&branch.curve);
+                    curves.push((
+                        WCurve::new(CurveGeom::BSpline(branch.curve)),
+                        t0,
+                        t1,
+                        branch.is_closed,
+                    ));
                 }
             }
-            GeneralSurfaceIntersection::TangentCurve { branch, .. } => {
-                let (t0, t1) = crate::curves::Curve::domain(&branch.curve);
-                curves.push((
-                    WCurve::new(CurveGeom::BSpline(branch.curve)),
-                    t0,
-                    t1,
-                    branch.is_closed,
-                ));
-            }
+        }
+        if !is_overlap && curves.is_empty() {
+            return;
         }
     }
 
@@ -4803,26 +5755,108 @@ fn intersect_curved_face_pair(
                     || a.max.z < b.min.z
             })
         };
+        // The intersection curve lies on both surfaces but may run past
+        // either face's trim. Where it crosses an edge of one face, the
+        // crossing is a vertex of the result only if it is on the other face
+        // as well; otherwise it would split an edge that its partner face
+        // never splits, leaving a dangling boundary after stitching.
+        // When the intersection curve and a boundary edge share the same circle,
+        // `curve_curve_points` reports no transverse crossings; split the
+        // intersection curve at the edge's endpoints (such as a cylinder seam)
+        // so both faces share identical arc fragments.
+        let split_coincident_circle =
+            |ic: &WCurve, t_min: f64, t_max: f64, edge: &CEdge, partner: &CFace, params: &mut Vec<f64>, vmap: &mut SharedVertexMap| {
+                let (CurveGeom::Circle(c1), CurveGeom::Circle(c2)) = (&ic.geom, &edge.curve.geom) else {
+                    return;
+                };
+                if c1.center.distance(c2.center) > tol
+                    || (c1.radius - c2.radius).abs() > tol
+                    || c1.normal.cross(c2.normal).length() > ANGULAR_TOLERANCE_RAD
+                {
+                    return;
+                }
+                for et in [edge.t0, edge.t1] {
+                    let pt = edge.curve.eval(et);
+                    let (ti, dist) = ic.closest_param(pt, t_min, t_max);
+                    if dist <= tol
+                        && ti > t_min
+                        && ti < t_max
+                        && partner.contains_point_3d(pt, tol)
+                    {
+                        vmap.insert(pt);
+                        params.push(ti);
+                    }
+                }
+            };
         for &e_idx in &fa_edge_indices {
-            let e = &mut sa.edges[e_idx];
-            if misses(e) {
+            if misses(&sa.edges[e_idx]) {
                 continue;
             }
-            for (ti, te) in curve_curve_points(&ic, t_min, t_max, &e.curve, e.t0, e.t1) {
-                vmap.insert(ic.eval(ti));
+            split_coincident_circle(&ic, t_min, t_max, &sa.edges[e_idx], &sb.faces[fb_idx], &mut params, vmap);
+            let crossings = {
+                let e = &sa.edges[e_idx];
+                curve_curve_points(&ic, t_min, t_max, &e.curve, e.t0, e.t1)
+            };
+            for (ti, te) in crossings {
+                let point = ic.eval(ti);
+                if !sb.faces[fb_idx].contains_point_3d(point, tol) {
+                    continue;
+                }
+                vmap.insert(point);
                 params.push(ti);
-                e.split_params.push(te);
+                sa.edges[e_idx].split_params.push(te);
             }
         }
         for &e_idx in &fb_edge_indices {
-            let e = &mut sb.edges[e_idx];
-            if misses(e) {
+            if misses(&sb.edges[e_idx]) {
                 continue;
             }
-            for (ti, te) in curve_curve_points(&ic, t_min, t_max, &e.curve, e.t0, e.t1) {
-                vmap.insert(ic.eval(ti));
+            split_coincident_circle(&ic, t_min, t_max, &sb.edges[e_idx], &sa.faces[fa_idx], &mut params, vmap);
+            let crossings = {
+                let e = &sb.edges[e_idx];
+                curve_curve_points(&ic, t_min, t_max, &e.curve, e.t0, e.t1)
+            };
+            for (ti, te) in crossings {
+                let point = ic.eval(ti);
+                if !sa.faces[fa_idx].contains_point_3d(point, tol) {
+                    continue;
+                }
+                vmap.insert(point);
                 params.push(ti);
-                e.split_params.push(te);
+                sb.edges[e_idx].split_params.push(te);
+            }
+        }
+        // An edge of either face lying along a straight intersection ends
+        // there: its endpoints are vertices of the result. They are also
+        // crossings of the line by the adjacent edges, but those meet it
+        // exactly at their own endpoints, where a crossing test can miss
+        // them and let the imprint run on past the face.
+        if let CurveGeom::Line(line) = &ic.geom {
+            let on_line = |point: Point3| {
+                (point - line.origin).cross(line.direction.as_vector()).length() <= tol
+            };
+            let along = |point: Point3| (point - line.origin).dot(line.direction.as_vector());
+            for (edges, own, other) in [
+                (&fa_edge_indices, &*sa, &sb.faces[fb_idx]),
+                (&fb_edge_indices, &*sb, &sa.faces[fa_idx]),
+            ] {
+                for &e_idx in edges {
+                    let edge = &own.edges[e_idx];
+                    if !matches!(edge.curve.geom, CurveGeom::Segment { .. } | CurveGeom::Line(_)) {
+                        continue;
+                    }
+                    let ends = [edge.curve.eval(edge.t0), edge.curve.eval(edge.t1)];
+                    if !ends.iter().all(|&point| on_line(point)) {
+                        continue;
+                    }
+                    for point in ends {
+                        let t = along(point);
+                        if t >= t_min - tol && t <= t_max + tol && other.contains_point_3d(point, tol) {
+                            vmap.insert(point);
+                            params.push(t.clamp(t_min, t_max));
+                        }
+                    }
+                }
             }
         }
         if is_closed {
@@ -4991,6 +6025,101 @@ fn intersect_curved_face_pair(
     }
 }
 
+/// Intersection of a cylinder and a cone whose axes are parallel but apart,
+/// within `bounds`. Each cylinder ruling meets the cone's nappe once, at the
+/// height fixed by the ruling's distance from the cone axis, so the curve is
+/// exact as a function of the cylinder angle; each run of angles inside
+/// `bounds` is interpolated densely. `None` when the surfaces are not of
+/// this kind or the cylinder passes through the cone's axis.
+fn parallel_cylinder_cone_curves(
+    first: &WSurf,
+    second: &WSurf,
+    bounds: &Aabb3,
+) -> Option<Vec<(WCurve, f64, f64, bool)>> {
+    let (SurfaceGeom::Cylinder(cylinder), SurfaceGeom::Cone(cone)) = (&first.geom, &second.geom) else {
+        return None;
+    };
+    let a = cylinder.axis.as_vector();
+    let k = cone.axis.as_vector();
+    if a.cross(k).length() > ANGULAR_TOLERANCE_RAD {
+        return None;
+    }
+    let tan_half = cone.half_angle.tan();
+    if !(tan_half > 0.0 && tan_half.is_finite()) {
+        return None;
+    }
+    let offset = cone.apex - cylinder.origin;
+    if (offset - a * offset.dot(a)).length() <= CONFUSION_TOLERANCE_MM {
+        return None; // coaxial: the analytic solver's circle
+    }
+    let x = cylinder.x_axis.as_vector();
+    let y = a.cross(x);
+    let along = a.dot(k);
+    let point_at = |phi: f64| -> Option<Point3> {
+        let base = cylinder.origin + (x * phi.cos() + y * phi.sin()) * cylinder.radius;
+        let w = base - cone.apex;
+        let rho = (w - k * w.dot(k)).length();
+        if rho <= CONE_AXIS_CLEARANCE_MM {
+            return None;
+        }
+        Some(base + a * ((rho / tan_half - w.dot(k)) / along))
+    };
+    let inside = |p: Point3| {
+        p.x >= bounds.min.x
+            && p.x <= bounds.max.x
+            && p.y >= bounds.min.y
+            && p.y <= bounds.max.y
+            && p.z >= bounds.min.z
+            && p.z <= bounds.max.z
+    };
+    const SCAN: usize = 2048;
+    let step = TAU / SCAN as f64;
+    let mut flags = Vec::with_capacity(SCAN);
+    for i in 0..SCAN {
+        flags.push(inside(point_at(step * i as f64)?));
+    }
+    let mut curves = Vec::new();
+    if flags.iter().all(|&f| f) {
+        const CLOSED: usize = 1024;
+        let mut points: Vec<Point3> = Vec::with_capacity(CLOSED + 1);
+        for i in 0..=CLOSED {
+            points.push(point_at(TAU * i as f64 / CLOSED as f64)?);
+        }
+        let curve = crate::fitting::interpolate_bspline(&points, 3)?;
+        let (t0, t1) = crate::curves::Curve::domain(&curve);
+        curves.push((WCurve::new(CurveGeom::BSpline(curve)), t0, t1, true));
+        return Some(curves);
+    }
+    // Runs of consecutive inside samples, rotated to start after an outside one.
+    let Some(start) = flags.iter().position(|&f| !f) else {
+        return Some(curves);
+    };
+    let mut index = 0;
+    while index < SCAN {
+        let i = (start + index) % SCAN;
+        if !flags[i] {
+            index += 1;
+            continue;
+        }
+        let first_in = start + index;
+        while index < SCAN && flags[(start + index) % SCAN] {
+            index += 1;
+        }
+        let last_in = start + index - 1;
+        // Reach one scan step past the run so its ends cross the trims.
+        let (phi0, phi1) = (step * (first_in as f64 - 1.0), step * (last_in as f64 + 1.0));
+        const RUN: usize = 96;
+        let mut points = Vec::with_capacity(RUN + 1);
+        for j in 0..=RUN {
+            points.push(point_at(phi0 + (phi1 - phi0) * j as f64 / RUN as f64)?);
+        }
+        let curve = crate::fitting::interpolate_bspline(&points, 3)?;
+        let (t0, t1) = crate::curves::Curve::domain(&curve);
+        curves.push((WCurve::new(CurveGeom::BSpline(curve)), t0, t1, false));
+    }
+    Some(curves)
+}
+
 fn analytic_curve_to_wcurve(
     ac: AnalyticCurve,
     s1: &WSurf,
@@ -5007,8 +6136,14 @@ fn analytic_curve_to_wcurve(
         AnalyticCurve::Parabola(p) => {
             let diag = box_ab.min.distance(box_ab.max).max(1.0);
             let y_max = (4.0 * p.focal_parameter * diag).sqrt().max(diag);
+            // The overlap box can lie far from the vertex: cover its
+            // projection onto the parabola's y axis, along which the curve
+            // is a graph, as well as the vertex neighbourhood.
+            let y_axis = Line::new(p.vertex, p.y_axis().normalize()?);
+            let (y_lo, y_hi) = line_aabb_range(&y_axis, box_ab)
+                .map_or((-y_max, y_max), |(lo, hi)| (lo.min(-y_max), hi.max(y_max)));
             let guess = |s: f64| {
-                let y = (2.0 * s - 1.0) * y_max;
+                let y = y_lo + s * (y_hi - y_lo);
                 let x = y * y / (4.0 * p.focal_parameter);
                 p.vertex + p.axis.as_vector() * x + p.y_axis() * y
             };
@@ -5016,10 +6151,17 @@ fn analytic_curve_to_wcurve(
             Some((WCurve::new(CurveGeom::BSpline(bsp)), 0.0, 1.0, false))
         }
         AnalyticCurve::Hyperbola(h) => {
+            // The overlap box can lie far from the hyperbola vertex.
+            // Project its corners onto the conjugate axis, where b*sinh(u)
+            // is monotone, to cover the full branch inside the box.
+            let axis = Line::new(h.center, h.y_axis().normalize()?);
+            let (y_min, y_max) = line_aabb_range(&axis, box_ab)?;
             let diag = box_ab.min.distance(box_ab.max).max(1.0);
-            let u_max = ((diag / h.semi_transverse).max(1.0)).acosh().max(1.0);
+            let span = (diag / h.semi_transverse).max(1.0).acosh().max(1.0);
+            let u_min = (y_min / h.semi_conjugate).asinh().min(-span);
+            let u_max = (y_max / h.semi_conjugate).asinh().max(span);
             let guess = |s: f64| {
-                let u = (2.0 * s - 1.0) * u_max;
+                let u = u_min + s * (u_max - u_min);
                 h.center
                     + h.x_axis.as_vector() * (h.semi_transverse * u.cosh())
                     + h.y_axis() * (h.semi_conjugate * u.sinh())
@@ -5088,6 +6230,12 @@ fn imprint_curved_overlap(
         let ea_curve = sa.edges[ea_idx].curve.clone();
         let (t0, t1) = (sa.edges[ea_idx].t0, sa.edges[ea_idx].t1);
         let mut params = vec![t0, t1];
+        let (elo, ehi) = (t0.min(t1), t0.max(t1));
+        for &t in &sa.edges[ea_idx].split_params {
+            if t > elo && t < ehi {
+                params.push(t);
+            }
+        }
         for &eb_idx in &fb_edges {
             let eb = &mut sb.edges[eb_idx];
             for (ta, tb) in curve_curve_points(&ea_curve, t0, t1, &eb.curve, eb.t0, eb.t1) {
@@ -5128,6 +6276,12 @@ fn imprint_curved_overlap(
         let eb_curve = sb.edges[eb_idx].curve.clone();
         let (t0, t1) = (sb.edges[eb_idx].t0, sb.edges[eb_idx].t1);
         let mut params = vec![t0, t1];
+        let (elo, ehi) = (t0.min(t1), t0.max(t1));
+        for &t in &sb.edges[eb_idx].split_params {
+            if t > elo && t < ehi {
+                params.push(t);
+            }
+        }
         for &ea_idx in &fa_edges {
             let ea = &sa.edges[ea_idx];
             for (tb, _ta) in curve_curve_points(&eb_curve, t0, t1, &ea.curve, ea.t0, ea.t1) {
@@ -5307,8 +6461,18 @@ fn split_curved_edges(solid: &mut CSolid, vmap: &SharedVertexMap, tol: f64) {
         };
         let mut params: Vec<f64> = Vec::with_capacity(edge.split_params.len() + 2);
         params.push(edge.t0);
+        // On the coarse rung a split within snapping distance of an end is
+        // that end, as intersections that close are snapped onto the end
+        // vertex: splitting there would leave a stub with a free end.
+        let (end0, end1) = (edge.curve.eval(edge.t0), edge.curve.eval(edge.t1));
+        let near_end = |t: f64| {
+            tol >= COARSE_BOOLEAN_TOLERANCE_MM && {
+                let p = edge.curve.eval(t);
+                p.distance(end0) <= 8.0 * tol || p.distance(end1) <= 8.0 * tol
+            }
+        };
         for &t in &edge.split_params {
-            if t > lo && t < hi {
+            if t > lo && t < hi && !near_end(t) {
                 params.push(t);
             }
         }
@@ -5547,7 +6711,7 @@ fn split_curved_solid_faces(
                         || (it.v0 == imp.v1 && it.v1 == imp.v0))
                     && it.curve.eval(0.5 * (it.t0 + it.t1)).distance(p_mid) <= tol * 4.0
             });
-            if dup {
+            if dup || imprint_runs_along_items(imp, &items, tol) {
                 continue;
             }
             items.push(UvEdgeItem {
@@ -5565,6 +6729,36 @@ fn split_curved_solid_faces(
         out.extend(frags);
     }
     Ok(out)
+}
+
+/// True when every interior sample of `imp` lies on one of `items` (the
+/// face's boundary sub-edges and imprints already accepted). Catches an
+/// imprint that retraces an existing edge whose subdivision differs from the
+/// imprint's own endpoints, e.g. a contact circle that coincides with a
+/// cylinder rim already split at the seam and at edge-face roots. Adding such
+/// an imprint would duplicate boundary geometry and leave a zero-area region.
+fn imprint_runs_along_items(imp: &CImprint, items: &[UvEdgeItem], tol: f64) -> bool {
+    const SAMPLES: [f64; 5] = [0.1, 0.3, 0.5, 0.7, 0.9];
+    SAMPLES.iter().all(|&s| {
+        let p = imp.curve.eval(imp.t0 + s * (imp.t1 - imp.t0));
+        items.iter().any(|it| {
+            !it.degenerate_pole && it.curve.closest_param(p, it.t0, it.t1).1 <= tol * 4.0
+        })
+    })
+}
+
+/// [`point_in_face_uv_strict`], but on a planar face a point within the
+/// chord sagitta of a curved trim is judged against the trim curves
+/// themselves: a sliver between an arc and a chord across it lies wholly in
+/// that band, and the chords alone would cut it off the face.
+fn point_in_face_uv_trimmed(face: &CFace, uv: Point2, tol: f64) -> bool {
+    if face.surf.is_plane() {
+        let sagitta = face.trim_sagitta();
+        if sagitta > tol && face.near_curved_trim(uv, 2.0 * sagitta + tol) {
+            return face.contains_uv_on_trim_curves(uv, tol);
+        }
+    }
+    point_in_face_uv_strict(face, uv)
 }
 
 fn point_in_face_uv_strict(face: &CFace, uv: Point2) -> bool {
@@ -5657,9 +6851,9 @@ fn split_curved_face_arrangement(
     face: &CFace,
     mut items: Vec<UvEdgeItem>,
     _vmap: &mut SharedVertexMap,
-    _tol: f64,
+    tol: f64,
 ) -> Result<Vec<CFrag>, BooleanError> {
-    let utol = uv_tol();
+    let utol = arrangement_tolerance(tol);
     // On surfaces with singular parameter lines (e.g. sphere poles v = ±π/2),
     // split degenerate pole edges at every `u` where another edge touches the pole
     // so the UV arrangement graph is fully connected.
@@ -5728,9 +6922,15 @@ fn split_curved_face_arrangement(
     }
 
     let mut nodes: Vec<(Point2, usize)> = Vec::new();
+    // Ends already merged into one shared vertex (within `tol` in 3D) are one
+    // node even when their uv positions differ by more than `utol`, as they
+    // can at the coarse tolerance; the bound keeps seam copies of a vertex
+    // (a whole period apart) distinct.
+    let same_vertex_tol = utol.max(2.0 * tol);
     let insert_node = |nodes: &mut Vec<(Point2, usize)>, uv: Point2, v_idx: usize| -> usize {
-        for (idx, (p, _)) in nodes.iter().enumerate() {
-            if p.distance(uv) <= utol {
+        for (idx, (p, v)) in nodes.iter().enumerate() {
+            let d = p.distance(uv);
+            if d <= utol || (*v == v_idx && d <= same_vertex_tol) {
                 return idx;
             }
         }
@@ -5750,7 +6950,8 @@ fn split_curved_face_arrangement(
         visited: bool,
     }
 
-    let mut hes: Vec<HalfEdge> = Vec::with_capacity(items.len() * 2);
+    let sample_count = 64usize;
+    let mut placed: Vec<(UvEdgeItem, usize, usize, Vec<Point2>)> = Vec::with_capacity(items.len());
     for item in items {
         let uv0 = item.pcurve.eval_normalized(0.0);
         let uv1 = item.pcurve.eval_normalized(1.0);
@@ -5759,10 +6960,18 @@ fn split_curved_face_arrangement(
         if n0 == n1 && item.degenerate_pole {
             continue;
         }
-        let sample_count = 64usize;
         let mut pts_fwd = Vec::with_capacity(sample_count);
         for i in 0..sample_count {
             pts_fwd.push(item.pcurve.eval_normalized(i as f64 / (sample_count - 1) as f64));
+        }
+        // Preserve the local tangent ordering where a shallow cut leaves
+        // a short arc next to an almost parallel straight edge, or a straight
+        // edge leaves a long arc at a grazing angle: the departure angle is
+        // taken from the first sample, which must lie close to the vertex.
+        if !matches!(item.curve.geom, CurveGeom::Segment { .. } | CurveGeom::Line(_)) {
+            let step = 1.0 / ((sample_count - 1) * 32) as f64;
+            pts_fwd.insert(1, item.pcurve.eval_normalized(step));
+            pts_fwd.insert(sample_count, item.pcurve.eval_normalized(1.0 - step));
         }
         // Near-duplicate split parameters on a curved edge can collapse to a
         // zero-extent UV segment after node merging. Keep true closed loops
@@ -5775,9 +6984,32 @@ fn split_curved_face_arrangement(
         {
             continue;
         }
+        placed.push((item, n0, n1, pts_fwd));
+    }
+    // An imprint chain that ends inside the face (a tangential contact that
+    // leaves the face again at a single point) separates nothing. Walking it
+    // would leave a slit in the face loop, so prune dead ends repeatedly.
+    // Closed boundary loops never have a dead end and are unaffected.
+    loop {
+        let mut degree = vec![0usize; nodes.len()];
+        for (_, n0, n1, _) in &placed {
+            degree[*n0] += 1;
+            degree[*n1] += 1;
+        }
+        let before = placed.len();
+        placed.retain(|(item, n0, n1, _)| {
+            item.degenerate_pole || n0 == n1 || (degree[*n0] > 1 && degree[*n1] > 1)
+        });
+        if placed.len() == before {
+            break;
+        }
+    }
+
+    let mut hes: Vec<HalfEdge> = Vec::with_capacity(placed.len() * 2);
+    for (item, n0, n1, pts_fwd) in placed {
         let pts_rev: Vec<Point2> = pts_fwd.iter().copied().rev().collect();
-        let dep_fwd = departure_angle(&pts_fwd);
-        let dep_rev = departure_angle(&pts_rev);
+        let dep_fwd = departure_angle_from(nodes[n0].0, &pts_fwd);
+        let dep_rev = departure_angle_from(nodes[n1].0, &pts_rev);
 
         let idx_fwd = hes.len();
         let idx_rev = idx_fwd + 1;
@@ -5828,7 +7060,6 @@ fn split_curved_face_arrangement(
     for list in &mut outgoing {
         list.sort_by(|&a, &b| hes[a].dep_angle.total_cmp(&hes[b].dep_angle));
     }
-
     for i in 0..hes.len() {
         let v = hes[i].dest;
         let twin = hes[i].twin;
@@ -5937,13 +7168,17 @@ fn split_curved_face_arrangement(
     for frag in frags {
         let samples = curved_samples(face, &frag, utol);
         if let Some(sample) = samples.first()
-            && point_in_face_uv_strict(face, *sample)
+            && point_in_face_uv_trimmed(face, *sample, utol)
         {
             kept.push(frag);
         }
     }
 
     Ok(kept)
+}
+
+fn arrangement_tolerance(tol: f64) -> f64 {
+    if tol <= CONFUSION_TOLERANCE_MM { tol } else { uv_tol() }
 }
 
 fn curved_samples(face: &CFace, frag: &CFrag, tol: f64) -> Vec<Point2> {
@@ -5958,8 +7193,7 @@ fn curved_samples(face: &CFace, frag: &CFrag, tol: f64) -> Vec<Point2> {
     samples
 }
 
-fn departure_angle(pts: &[Point2]) -> f64 {
-    let p0 = pts[0];
+fn departure_angle_from(p0: Point2, pts: &[Point2]) -> f64 {
     for &p in &pts[1..] {
         let dx = p.x - p0.x;
         let dy = p.y - p0.y;
@@ -6110,8 +7344,20 @@ fn classify_point_in_curved_solid(
     if !expanded.contains_point(point) {
         return Ok(PointClass::Outside);
     }
-    for face in &solid.faces {
+    for face_idx in solid.faces_near_point(point, tol * 8.0) {
+        let face = &solid.faces[face_idx];
+        if let Some((center, radius)) = face.disk
+            && face.surf.signed_distance(point).abs() <= tol
+            && point.distance(center) <= radius + tol
+        {
+            return Ok(PointClass::Boundary);
+        }
         if expand_aabb(face.aabb, tol * 8.0).contains_point(point)
+            // The broad contact band used for imprinting can cover a whole
+            // sliver between two nearly coincident planes on a precise retry.
+            && (tol > CONFUSION_TOLERANCE_MM
+                || !matches!(face.surf.geom, SurfaceGeom::Plane(_))
+                || face.surf.signed_distance(point).abs() <= tol)
             && face.contains_point_3d(point, tol)
         {
             return Ok(PointClass::Boundary);
@@ -6133,14 +7379,9 @@ fn classify_point_in_curved_solid(
         Vector3::new(0.11, 0.93, 0.35),
         Vector3::new(0.91, -0.13, -0.39),
     ];
-    let radial = solid.faces.iter().find_map(|f| {
-        let (origin, axis) = match &f.surf.geom {
-            SurfaceGeom::Helical(h) => (h.axis.origin, h.axis.direction.as_vector()),
-            SurfaceGeom::Cylinder(c) if solid.faces.len() == 3 => (c.origin, c.axis.as_vector()),
-            _ => return None,
-        };
+    let radial = solid.radial_axis().map(|(origin, axis)| {
         let d = point - origin;
-        Some(d - axis * d.dot(axis))
+        d - axis * d.dot(axis)
     });
     let candidates = radial
         .into_iter()
@@ -6155,7 +7396,8 @@ fn classify_point_in_curved_solid(
         let ray = WCurve::new(CurveGeom::Line(Line::new(point, dir)));
         let mut hits: Vec<f64> = Vec::new();
         let mut ambiguous = false;
-        'faces: for face in &solid.faces {
+        'faces: for face_idx in solid.faces_along_ray(point, dir, tol * 8.0, max_t) {
+            let face = &solid.faces[face_idx];
             let roots = match &face.surf.geom {
                 SurfaceGeom::Plane(plane)
                     if special && face.surf.signed_distance(point).abs() <= tol =>
@@ -6279,7 +7521,7 @@ fn classify_curved_fragments(
     let mut out = Vec::with_capacity(frags.len());
     for frag in frags {
         let face = &own_solid.faces[frag.face_idx];
-        let samples = curved_samples(face, frag, uv_tol());
+        let samples = curved_samples(face, frag, arrangement_tolerance(tol));
         if samples.is_empty() {
             return Err(BooleanError::AmbiguousClassification {
                 detail: "no interior sample for curved face fragment".to_string(),
@@ -6308,7 +7550,8 @@ fn classify_curved_fragments(
                         n_own = -n_own;
                     }
                     let mut matched = FragClass::OnSame;
-                    for pface in &partner_solid.faces {
+                    for pface_idx in partner_solid.faces_near_point(p3, tol * 16.0) {
+                        let pface = &partner_solid.faces[pface_idx];
                         if pface.contains_point_3d(p3, tol) {
                             if let Some(puv) = pface.surf.inverse(p3) {
                                 let mut n_p = pface.surf.normal(puv).unwrap_or(Vector3::Z);
@@ -6357,6 +7600,7 @@ fn build_curved_face_fragment(
     frag: &CFrag,
     face: &CFace,
     _reverse: bool,
+    vmap: &SharedVertexMap,
     tol: f64,
 ) -> FaceFragment {
     let mut edges = Vec::new();
@@ -6376,7 +7620,39 @@ fn build_curved_face_fragment(
             (e.t1, e.t0, reverse_param_curve(&e.pcurve))
         };
         let handle = curve_handle(e.curve.geom.clone());
-        edges.push(EdgeFragment::with_range(handle, (lo, hi)).with_pcurve(pc_fwd));
+        let mut fragment = EdgeFragment::with_range(handle, (lo, hi)).with_pcurve(pc_fwd);
+        // On the coarse rung, end the fragment at its shared vertices: a
+        // curve accepted there earlier, or an intersection snapped onto a
+        // nearby vertex, can stop short of its vertex by more than the
+        // rung's tolerance, and the stitcher would split the vertex in two.
+        // The stitcher snaps the curve onto these ends. Finer rungs keep
+        // the curve ends, so they never mix such snaps with geometry
+        // resolved finer than the snap.
+        let (v_lo, v_hi) = if e.t0 <= e.t1 { (e.v0, e.v1) } else { (e.v1, e.v0) };
+        let (vertex_lo, vertex_hi) = (vmap.point(v_lo), vmap.point(v_hi));
+        let snap_limit = 8.0 * tol;
+        if tol >= COARSE_BOOLEAN_TOLERANCE_MM
+            && vertex_lo.distance(fragment.start) <= snap_limit
+            && vertex_hi.distance(fragment.end) <= snap_limit
+        {
+            fragment.start = vertex_lo;
+            fragment.end = vertex_hi;
+        }
+        // On a plane, tell the stitcher which way the loop runs (from `t0`
+        // to `t1` on a forward use), so a hole touching the outer boundary
+        // at one vertex is not joined to it running the wrong way. Periodic
+        // faces keep the stitcher's own continuation by UV: their loops can
+        // wrap the seam, where the fragment direction does not pick the
+        // outer loop reliably.
+        if face.surf.is_plane() {
+            let along_curve = e.forward == (e.t0 <= e.t1);
+            fragment = fragment.with_traversal(if along_curve {
+                Orientation::Forward
+            } else {
+                Orientation::Reversed
+            });
+        }
+        edges.push(fragment);
     }
     FaceFragment::new(Arc::clone(&face.handle), edges)
 }

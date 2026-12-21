@@ -20,7 +20,7 @@
 //!   shared subshape identities and reference counts; the transform is stored
 //!   as a placement on the copied root occurrence.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
@@ -41,6 +41,11 @@ impl ShapeId {
     /// Raw stable identifier.
     pub const fn raw(self) -> u32 {
         self.0
+    }
+
+    /// Id of the record at a raw index (inverse of [`ShapeId::raw`]).
+    pub(crate) const fn from_raw(raw: u32) -> Self {
+        Self(raw)
     }
 }
 
@@ -674,6 +679,11 @@ impl FacePcurveBinding {
 pub struct Topology {
     records: Vec<ShapeRecord>,
     pcurves: Vec<FacePcurveBinding>,
+    /// Positions in `pcurves` by `(face, edge)`, ascending. Lookups are
+    /// constant-time, so solids with many thousands of edge uses stay linear.
+    pcurve_index: HashMap<(ShapeId, ShapeId), Vec<usize>>,
+    /// Positions in `pcurves` by face, ascending.
+    face_pcurve_index: HashMap<ShapeId, Vec<usize>>,
 }
 
 impl Default for Topology {
@@ -696,7 +706,23 @@ impl Topology {
         Self {
             records: Vec::new(),
             pcurves: Vec::new(),
+            pcurve_index: HashMap::new(),
+            face_pcurve_index: HashMap::new(),
         }
+    }
+
+    /// Record a pcurve binding and index it.
+    fn push_pcurve(&mut self, binding: FacePcurveBinding) {
+        let position = self.pcurves.len();
+        self.pcurve_index
+            .entry((binding.face, binding.edge))
+            .or_default()
+            .push(position);
+        self.face_pcurve_index
+            .entry(binding.face)
+            .or_default()
+            .push(position);
+        self.pcurves.push(binding);
     }
 
     /// Number of shape records in the arena.
@@ -814,7 +840,7 @@ impl Topology {
             let mut binding = binding.clone();
             binding.face = ShapeId(binding.face.0 + offset);
             binding.edge = ShapeId(binding.edge.0 + offset);
-            self.pcurves.push(binding);
+            self.push_pcurve(binding);
         }
         remap(root)
     }
@@ -887,7 +913,7 @@ impl Topology {
             if let (Some(&face), Some(&edge)) =
                 (mapping.get(&binding.face), mapping.get(&binding.edge))
             {
-                topology.pcurves.push(FacePcurveBinding {
+                topology.push_pcurve(FacePcurveBinding {
                     face,
                     edge,
                     orientation: binding.orientation,
@@ -1552,8 +1578,7 @@ impl Topology {
     ) -> Result<(), TopologyError> {
         self.require_kind(face, ShapeKind::Face)?;
         self.require_kind(edge, ShapeKind::Edge)?;
-        self.pcurves
-            .push(FacePcurveBinding::new(face, edge, pcurve));
+        self.push_pcurve(FacePcurveBinding::new(face, edge, pcurve));
         Ok(())
     }
 
@@ -1568,13 +1593,12 @@ impl Topology {
     ) -> Result<(), TopologyError> {
         self.require_kind(face, ShapeKind::Face)?;
         self.require_kind(edge, ShapeKind::Edge)?;
-        self.pcurves
-            .push(FacePcurveBinding::with_orientation(
-                face,
-                edge,
-                orientation,
-                pcurve,
-            ));
+        self.push_pcurve(FacePcurveBinding::with_orientation(
+            face,
+            edge,
+            orientation,
+            pcurve,
+        ));
         Ok(())
     }
 
@@ -1585,18 +1609,18 @@ impl Topology {
 
     /// Parameter-space curve bindings attached to `face`.
     pub fn face_pcurves(&self, face: ShapeId) -> Vec<&FacePcurveBinding> {
-        self.pcurves
-            .iter()
-            .filter(|binding| binding.face == face)
-            .collect()
+        self.face_pcurve_index
+            .get(&face)
+            .map(|positions| positions.iter().map(|&i| &self.pcurves[i]).collect())
+            .unwrap_or_default()
     }
 
     /// Parameter-space curve bindings attached to `(face, edge)`.
     pub fn edge_pcurves(&self, face: ShapeId, edge: ShapeId) -> Vec<&FacePcurveBinding> {
-        self.pcurves
-            .iter()
-            .filter(|binding| binding.face == face && binding.edge == edge)
-            .collect()
+        self.pcurve_index
+            .get(&(face, edge))
+            .map(|positions| positions.iter().map(|&i| &self.pcurves[i]).collect())
+            .unwrap_or_default()
     }
 
     /// Look up the parameter-space curve for `(face, edge, orientation)`,
@@ -1608,21 +1632,16 @@ impl Topology {
         edge: ShapeId,
         orientation: Orientation,
     ) -> Option<&ParameterCurve> {
-        self.pcurves
-            .iter()
-            .rev()
-            .find(|binding| {
-                binding.face == face
-                    && binding.edge == edge
-                    && binding.orientation == Some(orientation)
-            })
-            .or_else(|| {
-                self.pcurves.iter().rev().find(|binding| {
-                    binding.face == face
-                        && binding.edge == edge
-                        && binding.orientation.is_none()
-                })
-            })
+        let positions = self.pcurve_index.get(&(face, edge))?;
+        let latest = |wanted: Option<Orientation>| {
+            positions
+                .iter()
+                .rev()
+                .map(|&i| &self.pcurves[i])
+                .find(|binding| binding.orientation == wanted)
+        };
+        latest(Some(orientation))
+            .or_else(|| latest(None))
             .map(|binding| &binding.pcurve)
     }
 

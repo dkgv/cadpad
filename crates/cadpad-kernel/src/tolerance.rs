@@ -40,6 +40,35 @@ pub const ANGULAR_TOLERANCE_RAD: f64 = 1e-12;
 /// treated as grazing during curved-solid ray classification.
 pub const RAY_GRAZING_COSINE_TOLERANCE: f64 = 1.0e-4;
 
+/// Sine of the largest angle between two planar face normals that is still
+/// tested for bounded near-coplanarity in booleans. Pairs beyond it are
+/// never coincident; the vertex-distance test decides the rest.
+pub const NEAR_COPLANAR_MAX_SINE: f64 = 1e-3;
+
+/// Chordal deflection, relative to a shell's size, of the tessellation used
+/// to classify points against curved shells.
+pub const TESSELLATED_CLASSIFICATION_RELATIVE_DEFLECTION: f64 = 1e-3;
+
+/// Barycentric margin within which a classification ray counts as grazing a
+/// triangle's edge or vertex, so the ray is cast again in another direction.
+pub const RAY_BARYCENTRIC_EDGE_MARGIN: f64 = 1e-9;
+
+/// Smallest cell of the grids that index points by position.
+pub(crate) const SPATIAL_GRID_MIN_CELL_MM: f64 = 1e-9;
+/// Parameter-space distance within which trim ends are the same vertex.
+pub(crate) const UV_VERTEX_MATCH: f64 = 1e-9;
+/// Clearance from a cone's axis below which a ruling direction is undefined.
+pub(crate) const CONE_AXIS_CLEARANCE_MM: f64 = 1e-6;
+/// Finite-difference step, target residual and smallest usable determinant
+/// of the Newton iteration that moves a pcurve end onto its vertex.
+pub(crate) const UV_NEWTON_STEP: f64 = 1e-6;
+pub(crate) const UV_NEWTON_RESIDUAL_MM: f64 = 1e-12;
+pub(crate) const UV_NEWTON_MIN_DETERMINANT: f64 = 1e-18;
+/// Chord bound for the resampled self-intersection recheck, and the finest
+/// chord bound a pcurve is ever sampled to.
+pub(crate) const FINE_CHORD_TOLERANCE: f64 = 1e-7;
+pub(crate) const MIN_CHORD_TOLERANCE: f64 = 1e-9;
+
 /// Linear tolerance added per non-rigid reconstruction step of an entity.
 pub const OPERATION_TOLERANCE_GROWTH_MM: f64 = 1e-9;
 

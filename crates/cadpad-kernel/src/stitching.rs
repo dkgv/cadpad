@@ -9,7 +9,7 @@
 //!   periodic seams, and validate 32-sample pcurve consistency via
 //!   [`ValidityChecker`].
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
@@ -17,7 +17,10 @@ use crate::classification::{Classifier, PointClass};
 use crate::geom::{SurfaceGeom, face_surface_geom};
 use crate::math::{Point2, Point3, Transform3, Vector3};
 use crate::surfaces::ParameterCurve;
-use crate::tolerance::CONFUSION_TOLERANCE_MM;
+use crate::tolerance::{
+    CONFUSION_TOLERANCE_MM, SPATIAL_GRID_MIN_CELL_MM, UV_NEWTON_MIN_DETERMINANT,
+    UV_NEWTON_RESIDUAL_MM, UV_NEWTON_STEP,
+};
 use crate::topology::{
     CurveHandle, LineCurve, Orientation, Shape, ShapeId, ShapeKind, Surface, SurfaceHandle,
     Topology, TopologyError,
@@ -130,6 +133,12 @@ pub struct EdgeFragment {
     /// Optional second pcurve for a periodic seam edge traversed in the
     /// opposite direction on the same face.
     pub seam_pcurve: Option<ParameterCurve>,
+    /// Direction the face's loop runs along this fragment, relative to
+    /// `curve`, when the producer knows it. Loops are still oriented from
+    /// their signed area; this only settles how a loop continues at a
+    /// vertex it passes more than once, such as where a hole touches the
+    /// outer boundary.
+    pub traversal: Option<Orientation>,
 }
 
 impl EdgeFragment {
@@ -150,6 +159,7 @@ impl EdgeFragment {
             end,
             pcurve: None,
             seam_pcurve: None,
+            traversal: None,
         }
     }
 
@@ -163,7 +173,14 @@ impl EdgeFragment {
             end,
             pcurve: None,
             seam_pcurve: None,
+            traversal: None,
         }
+    }
+
+    /// Record the direction the face's loop runs along this fragment.
+    pub fn with_traversal(mut self, traversal: Orientation) -> Self {
+        self.traversal = Some(traversal);
+        self
     }
 
     /// Attach a parameter-space curve to this fragment.
@@ -237,10 +254,25 @@ impl crate::topology::Curve for SnappedCurve {
 
     fn geom(&self) -> Option<crate::geom::CurveGeom> {
         match self.inner.geom()? {
-            crate::geom::CurveGeom::Segment { .. } => Some(crate::geom::CurveGeom::Segment {
-                start: self.point_at(self.range.0),
-                end: self.point_at(self.range.1),
-            }),
+            crate::geom::CurveGeom::Segment { .. } => {
+                // The edge keeps `range`, which need not be [0, 1] (a piece
+                // of a longer segment). Return the segment whose own [0, 1]
+                // parameterisation passes through the snapped ends at the
+                // ends of `range`, so evaluating the edge's range on it gives
+                // this curve rather than a rescaled copy.
+                let (r0, r1) = self.range;
+                let (a, b) = (self.point_at(r0), self.point_at(r1));
+                let span = r1 - r0;
+                if span.abs() <= f64::EPSILON {
+                    return Some(crate::geom::CurveGeom::Segment { start: a, end: b });
+                }
+                let slope = (b - a) / span;
+                let start = a - slope * r0;
+                Some(crate::geom::CurveGeom::Segment {
+                    start,
+                    end: start + slope,
+                })
+            }
             crate::geom::CurveGeom::Line(line) => {
                 let span = self.range.1 - self.range.0;
                 if span.abs() <= f64::EPSILON {
@@ -331,6 +363,67 @@ fn swap_uv_pcurve(pcurve: &ParameterCurve) -> ParameterCurve {
     }
 }
 
+/// Lookup tables over the vertices and edges a stitch has created, so that
+/// finding the vertex within tolerance of a point, or the edge between two
+/// vertices, does not scan the whole topology. Both answer exactly what the
+/// scans would: the lowest-id match.
+struct StitchIndex {
+    cell: f64,
+    vertices: HashMap<(i64, i64, i64), Vec<(ShapeId, Point3)>>,
+    edges: HashMap<(ShapeId, ShapeId), Vec<ShapeId>>,
+}
+
+impl StitchIndex {
+    fn new(tolerance: f64) -> Self {
+        Self {
+            cell: tolerance.max(SPATIAL_GRID_MIN_CELL_MM) * 2.0,
+            vertices: HashMap::new(),
+            edges: HashMap::new(),
+        }
+    }
+
+    fn key(&self, point: Point3) -> (i64, i64, i64) {
+        (
+            (point.x / self.cell).floor() as i64,
+            (point.y / self.cell).floor() as i64,
+            (point.z / self.cell).floor() as i64,
+        )
+    }
+
+    fn find_vertex(&self, point: Point3, tolerance: f64) -> Option<ShapeId> {
+        let (x, y, z) = self.key(point);
+        let mut best: Option<ShapeId> = None;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    let Some(bucket) = self.vertices.get(&(x + dx, y + dy, z + dz)) else {
+                        continue;
+                    };
+                    for &(id, existing) in bucket {
+                        if existing.distance(point) <= tolerance && best.is_none_or(|b| id < b) {
+                            best = Some(id);
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    fn add_vertex(&mut self, id: ShapeId, point: Point3) {
+        let key = self.key(point);
+        self.vertices.entry(key).or_default().push((id, point));
+    }
+
+    fn edges_between(&self, a: ShapeId, b: ShapeId) -> &[ShapeId] {
+        self.edges.get(&(a.min(b), a.max(b))).map_or(&[], Vec::as_slice)
+    }
+
+    fn add_edge(&mut self, id: ShapeId, a: ShapeId, b: ShapeId) {
+        self.edges.entry((a.min(b), a.max(b))).or_default().push(id);
+    }
+}
+
 /// Tolerance-aware stitcher for T8 and G7.
 #[derive(Clone, Debug)]
 pub struct Stitcher {
@@ -365,7 +458,20 @@ impl Stitcher {
         self.tolerance
     }
 
-    fn find_or_add_vertex(&self, topo: &mut Topology, point: Point3) -> Shape {
+    fn find_or_add_vertex(
+        &self,
+        topo: &mut Topology,
+        point: Point3,
+        index: Option<&mut StitchIndex>,
+    ) -> Shape {
+        if let Some(index) = index {
+            if let Some(id) = index.find_vertex(point, self.tolerance) {
+                return Shape::new(id, Orientation::Forward, Transform3::IDENTITY);
+            }
+            let vertex = topo.add_vertex(point);
+            index.add_vertex(vertex.id(), point);
+            return vertex;
+        }
         for id in topo.ids_with_kind(ShapeKind::Vertex) {
             let candidate = Shape::new(id, Orientation::Forward, Transform3::IDENTITY);
             if let Some(existing) = topo.vertex_point(candidate) {
@@ -391,13 +497,19 @@ impl Stitcher {
         let Some(range) = topo.edge_parameter_range(edge) else {
             return false;
         };
+        // The fragment is compared as it would be stored: snapped onto its
+        // end points the way `find_or_add_edge` snaps a new edge's curve.
+        let start_offset = fragment.start - fragment.curve.point_at(fragment.parameter_range.0);
+        let end_offset = fragment.end - fragment.curve.point_at(fragment.parameter_range.1);
         for &s in &CURVE_MATCH_SAMPLES {
             let t_existing = range.0 + (range.1 - range.0) * s;
             let s_frag = if reversed { 1.0 - s } else { s };
             let t_frag = fragment.parameter_range.0
                 + (fragment.parameter_range.1 - fragment.parameter_range.0) * s_frag;
             let p_existing = curve.point_at(t_existing);
-            let p_frag = fragment.curve.point_at(t_frag);
+            let p_frag = fragment.curve.point_at(t_frag)
+                + start_offset * (1.0 - s_frag)
+                + end_offset * s_frag;
             if p_existing.distance(p_frag) > self.tolerance {
                 return false;
             }
@@ -409,9 +521,10 @@ impl Stitcher {
         &self,
         topo: &mut Topology,
         fragment: &EdgeFragment,
+        mut index: Option<&mut StitchIndex>,
     ) -> Result<(Shape, ShapeId, ShapeId, bool), StitchError> {
-        let v_start = self.find_or_add_vertex(topo, fragment.start);
-        let v_end = self.find_or_add_vertex(topo, fragment.end);
+        let v_start = self.find_or_add_vertex(topo, fragment.start, index.as_deref_mut());
+        let v_end = self.find_or_add_vertex(topo, fragment.end, index.as_deref_mut());
         let p_start = topo.vertex_point(v_start).unwrap_or(fragment.start);
         let p_end = topo.vertex_point(v_end).unwrap_or(fragment.end);
 
@@ -423,7 +536,11 @@ impl Stitcher {
             }
         }
 
-        for edge_id in topo.ids_with_kind(ShapeKind::Edge) {
+        let candidates = match index.as_deref() {
+            Some(index) => index.edges_between(v_start.id(), v_end.id()).to_vec(),
+            None => topo.ids_with_kind(ShapeKind::Edge),
+        };
+        for edge_id in candidates {
             let edge = Shape::new(edge_id, Orientation::Forward, Transform3::IDENTITY);
             let Some((e_start, e_end)) = topo.edge_vertices(edge) else {
                 continue;
@@ -459,6 +576,9 @@ impl Stitcher {
             Arc::clone(&fragment.curve)
         };
         let edge = topo.add_edge(curve, fragment.parameter_range, v_start, v_end)?;
+        if let Some(index) = index {
+            index.add_edge(edge.id(), v_start.id(), v_end.id());
+        }
         Ok((edge, v_start.id(), v_end.id(), false))
     }
 
@@ -467,10 +587,21 @@ impl Stitcher {
         topo: &mut Topology,
         fragments: &[EdgeFragment],
     ) -> Result<Vec<LoopEntry>, StitchError> {
+        self.build_loop_entries_indexed(topo, fragments, None)
+    }
+
+    /// [`Self::build_loop_entries`], looking vertices and edges up in `index`
+    /// when given. The index must hold every vertex and edge of `topo`.
+    fn build_loop_entries_indexed(
+        &self,
+        topo: &mut Topology,
+        fragments: &[EdgeFragment],
+        mut index: Option<&mut StitchIndex>,
+    ) -> Result<Vec<LoopEntry>, StitchError> {
         let mut entries = Vec::with_capacity(fragments.len());
         for fragment in fragments {
             let (edge, canon_start, canon_end, reversed_against_canon) =
-                self.find_or_add_edge(topo, fragment)?;
+                self.find_or_add_edge(topo, fragment, index.as_deref_mut())?;
             let normalize_pc = |pc: &ParameterCurve| {
                 if reversed_against_canon {
                     reverse_pcurve(pc)
@@ -478,11 +609,18 @@ impl Stitcher {
                     pc.clone()
                 }
             };
+            // The loop's direction along the canonical edge, when known.
+            let traversal = fragment.seam_pcurve.is_none().then_some(fragment.traversal).flatten().map(
+                |traversal| if reversed_against_canon { traversal.flip() } else { traversal },
+            );
+            let snap = self.vertex_snaps(topo, fragment, canon_start, canon_end, reversed_against_canon);
             entries.push(LoopEntry {
                 edge,
                 start_v: canon_start,
                 end_v: canon_end,
                 pcurve: fragment.pcurve.as_ref().map(normalize_pc),
+                snap,
+                traversal,
             });
             if let Some(seam_pc) = &fragment.seam_pcurve {
                 entries.push(LoopEntry {
@@ -490,10 +628,31 @@ impl Stitcher {
                     start_v: canon_start,
                     end_v: canon_end,
                     pcurve: Some(normalize_pc(seam_pc)),
+                    snap,
+                    traversal: None,
                 });
             }
         }
         Ok(entries)
+    }
+
+    /// How far the fragment's own curve ends lie from the vertices its edge
+    /// starts and ends at, in the canonical edge's direction.
+    fn vertex_snaps(
+        &self,
+        topo: &Topology,
+        fragment: &EdgeFragment,
+        start_v: ShapeId,
+        end_v: ShapeId,
+        reversed: bool,
+    ) -> (f64, f64) {
+        let (r0, r1) = fragment.parameter_range;
+        let (r0, r1) = if reversed { (r1, r0) } else { (r0, r1) };
+        let snap = |parameter: f64, id: ShapeId| {
+            topo.vertex_point(Shape::new(id, Orientation::Forward, Transform3::IDENTITY))
+                .map_or(0.0, |vertex| fragment.curve.point_at(parameter).distance(vertex))
+        };
+        (snap(r0, start_v), snap(r1, end_v))
     }
 
     fn assemble_loop_chains(
@@ -538,7 +697,7 @@ impl Stitcher {
             if used[seed_idx] {
                 continue;
             }
-            let start_v = entries[seed_idx].start_v;
+            let start_v = entries[seed_idx].departs_from().unwrap_or(entries[seed_idx].start_v);
             let mut stack: Vec<(ShapeId, Option<(usize, Orientation)>)> = vec![(start_v, None)];
             let mut circuit: Vec<(usize, Orientation)> = Vec::new();
 
@@ -586,6 +745,14 @@ impl Stitcher {
         incoming: Option<(usize, Orientation)>,
     ) -> Option<usize> {
         let candidates = adj.get(&vertex)?;
+        // Prefer leaving along an edge in its loop direction; with several
+        // loops through one vertex, any other choice can join them with one
+        // of them running backwards.
+        let rank = |idx: usize| match entries[idx].departs_from() {
+            Some(from) if from == vertex => 0u8,
+            None => 1,
+            Some(_) => 2,
+        };
         let prev_uv_end = incoming.and_then(|(prev_idx, prev_orient)| {
             entries[prev_idx].pcurve.as_ref().map(|pc| {
                 if prev_orient.is_reversed() {
@@ -596,9 +763,9 @@ impl Stitcher {
             })
         });
         let Some(prev_uv) = prev_uv_end else {
-            return candidates.iter().copied().find(|&idx| !used[idx]);
+            return candidates.iter().copied().filter(|&idx| !used[idx]).min_by_key(|&idx| rank(idx));
         };
-        let mut best: Option<(usize, f64)> = None;
+        let mut best: Option<(usize, u8, f64)> = None;
         for &idx in candidates {
             if used[idx] {
                 continue;
@@ -617,11 +784,12 @@ impl Stitcher {
             } else {
                 f64::INFINITY
             };
-            if best.map_or(true, |(_, best_dist)| dist < best_dist) {
-                best = Some((idx, dist));
+            let r = rank(idx);
+            if best.map_or(true, |(_, best_rank, best_dist)| (r, dist) < (best_rank, best_dist)) {
+                best = Some((idx, r, dist));
             }
         }
-        best.map(|(idx, _)| idx)
+        best.map(|(idx, _, _)| idx)
     }
 
     fn choose_self_loop_orientation(
@@ -682,7 +850,8 @@ impl Stitcher {
         if fragment.edges.is_empty() {
             return Err(StitchError::EmptyFace);
         }
-        let entries = self.build_loop_entries(topo, &fragment.edges)?;
+        let mut entries = self.build_loop_entries(topo, &fragment.edges)?;
+        snap_entry_pcurves(topo, &fragment.surface, &mut entries, self.tolerance);
         let chains = self.assemble_loop_chains(topo, &entries)?;
         let assembled = self.orient_face_loops(topo, &fragment.surface, &entries, chains)?;
         self.commit_face(topo, &fragment.surface, &assembled)
@@ -917,12 +1086,17 @@ impl Stitcher {
         }
         let assembly_started = Instant::now();
         let mut topo = Topology::new();
+        // The topology starts empty and only this loop adds vertices and
+        // edges to it, so the index stays complete.
+        let mut index = StitchIndex::new(self.tolerance);
         let mut assembled_faces = Vec::with_capacity(faces.len());
         for face in faces {
             if face.edges.is_empty() {
                 return Err(StitchError::EmptyFace);
             }
-            let entries = self.build_loop_entries(&mut topo, &face.edges)?;
+            let mut entries =
+                self.build_loop_entries_indexed(&mut topo, &face.edges, Some(&mut index))?;
+            snap_entry_pcurves(&topo, &face.surface, &mut entries, self.tolerance);
             let chains = self.assemble_loop_chains(&topo, &entries)?;
             let assembled = self.orient_face_loops(&topo, &face.surface, &entries, chains)?;
             assembled_faces.push((Arc::clone(&face.surface), assembled));
@@ -1046,11 +1220,151 @@ impl Stitcher {
     }
 }
 
+/// Move each entry's pcurve ends onto its (possibly snapped) vertices.
+/// [`SnappedCurve`] moves an edge's 3D ends onto merged vertices with a
+/// linear blend; the pcurve gets the matching blend in `(u, v)`, so the two
+/// still agree to tolerance. A pcurve end further from its vertex than the
+/// 3D end was, by more than `tolerance`, disagrees with its own curve; it is
+/// left alone for validation to report.
+fn snap_entry_pcurves(
+    topo: &Topology,
+    surface: &SurfaceHandle,
+    entries: &mut [LoopEntry],
+    tolerance: f64,
+) {
+    let vertex = |id: ShapeId| {
+        topo.vertex_point(Shape::new(id, Orientation::Forward, Transform3::IDENTITY))
+    };
+    for entry in entries {
+        let Some(pcurve) = &entry.pcurve else {
+            continue;
+        };
+        let (Some(p0), Some(p1)) = (vertex(entry.start_v), vertex(entry.end_v)) else {
+            continue;
+        };
+        let snapped_end = |s: f64, target: Point3, snap: f64| -> Option<Point2> {
+            let uv = pcurve.eval_normalized(s);
+            let gap = surface.point_at(uv.x, uv.y).distance(target);
+            if gap <= 0.1 * CONFUSION_TOLERANCE_MM || gap > snap + tolerance {
+                return None;
+            }
+            snap_uv_onto(surface, uv, target)
+        };
+        let (moved0, moved1) = (snapped_end(0.0, p0, entry.snap.0), snapped_end(1.0, p1, entry.snap.1));
+        if moved0.is_none() && moved1.is_none() {
+            continue;
+        }
+        let shift = |moved: Option<Point2>, s: f64| {
+            moved.map_or((0.0, 0.0), |uv| {
+                let old = pcurve.eval_normalized(s);
+                (uv.x - old.x, uv.y - old.y)
+            })
+        };
+        entry.pcurve = Some(add_linear_uv_offset(pcurve, shift(moved0, 0.0), shift(moved1, 1.0)));
+    }
+}
+
+/// `(u, v)` near `uv` where `surface` passes through `target`, by a few
+/// Gauss-Newton steps; `None` if they do not get closer.
+fn snap_uv_onto(surface: &SurfaceHandle, uv: Point2, target: Point3) -> Option<Point2> {
+    let start_gap = surface.point_at(uv.x, uv.y).distance(target);
+    let mut current = uv;
+    for _ in 0..4 {
+        let p = surface.point_at(current.x, current.y);
+        let r = target - p;
+        if r.length() <= UV_NEWTON_RESIDUAL_MM {
+            break;
+        }
+        let du = (surface.point_at(current.x + UV_NEWTON_STEP, current.y) - p) / UV_NEWTON_STEP;
+        let dv = (surface.point_at(current.x, current.y + UV_NEWTON_STEP) - p) / UV_NEWTON_STEP;
+        let (a, b, c) = (du.dot(du), du.dot(dv), dv.dot(dv));
+        let det = a * c - b * b;
+        if det.abs() <= UV_NEWTON_MIN_DETERMINANT {
+            return None;
+        }
+        let (ru, rv) = (du.dot(r), dv.dot(r));
+        current = Point2::new(
+            current.x + (c * ru - b * rv) / det,
+            current.y + (a * rv - b * ru) / det,
+        );
+    }
+    (surface.point_at(current.x, current.y).distance(target) < start_gap).then_some(current)
+}
+
+/// `pcurve` plus the offset that blends linearly from `d0` at its start to
+/// `d1` at its end. Exact for every kind: Bernstein and B-spline bases
+/// reproduce linear functions through their control points.
+fn add_linear_uv_offset(pcurve: &ParameterCurve, d0: (f64, f64), d1: (f64, f64)) -> ParameterCurve {
+    let at = |p: Point2, s: f64| {
+        Point2::new(p.x + d0.0 + (d1.0 - d0.0) * s, p.y + d0.1 + (d1.1 - d0.1) * s)
+    };
+    match pcurve {
+        ParameterCurve::Line { start, end } => ParameterCurve::Line {
+            start: at(*start, 0.0),
+            end: at(*end, 1.0),
+        },
+        ParameterCurve::Bezier { control_points } => {
+            let n = control_points.len().saturating_sub(1).max(1) as f64;
+            ParameterCurve::Bezier {
+                control_points: control_points
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| at(*p, i as f64 / n))
+                    .collect(),
+            }
+        }
+        ParameterCurve::BSpline {
+            degree,
+            knots,
+            control_points,
+        } => {
+            let (k_min, k_max) = (
+                knots.get(*degree).copied().unwrap_or(0.0),
+                knots
+                    .get(knots.len().saturating_sub(degree + 1))
+                    .copied()
+                    .unwrap_or(1.0),
+            );
+            let span = k_max - k_min;
+            let p = (*degree).max(1);
+            ParameterCurve::BSpline {
+                degree: *degree,
+                knots: knots.clone(),
+                control_points: control_points
+                    .iter()
+                    .enumerate()
+                    .map(|(i, point)| {
+                        // Greville abscissa of control point i.
+                        let greville = knots
+                            .get(i + 1..=i + p)
+                            .map_or(0.0, |k| k.iter().sum::<f64>() / p as f64);
+                        let s = if span > 0.0 { ((greville - k_min) / span).clamp(0.0, 1.0) } else { 0.0 };
+                        at(*point, s)
+                    })
+                    .collect(),
+            }
+        }
+    }
+}
+
 struct LoopEntry {
     edge: Shape,
     start_v: ShapeId,
     end_v: ShapeId,
     pcurve: Option<ParameterCurve>,
+    /// Distance each end of the producer's 3D curve was moved to its vertex.
+    snap: (f64, f64),
+    /// Loop direction along the canonical edge, when the producer gave it.
+    traversal: Option<Orientation>,
+}
+
+impl LoopEntry {
+    /// The vertex the face's loop leaves this edge from, when known.
+    fn departs_from(&self) -> Option<ShapeId> {
+        self.traversal.map(|traversal| {
+            if traversal.is_reversed() { self.end_v } else { self.start_v }
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -1381,6 +1695,85 @@ fn fast_single_shell_orientation(
     None
 }
 
+/// Point-in-shell test against a fine tessellation of `shell`: outside its
+/// bounds, or by the parity of ray crossings. Used for curved shells, which
+/// the exact classifier does not support; the points tested are vertices of
+/// other shells, well clear of the tessellation's chordal error.
+fn tessellated_point_class(
+    topo: &Topology,
+    shell: Shape,
+    point: Point3,
+    tolerance: f64,
+) -> Option<PointClass> {
+    let faces = topo.shell_faces(shell)?;
+    let mut size = 0.0_f64;
+    let mut first: Option<Point3> = None;
+    for &face in faces {
+        let outer = topo.face_outer_wire(face)?;
+        for &edge in topo.wire_edges(outer)? {
+            if let Some((start, end)) = topo.edge_endpoints(edge) {
+                let origin = *first.get_or_insert(start);
+                size = size.max(start.distance(origin)).max(end.distance(origin));
+            }
+        }
+    }
+    let deflection = (size * crate::tolerance::TESSELLATED_CLASSIFICATION_RELATIVE_DEFLECTION).max(tolerance * 16.0);
+    let tessellation = crate::brep_mesh::mesh_topology(
+        topo,
+        shell,
+        crate::meshing::Deflection::new(deflection, 0.1),
+    )
+    .ok()?;
+    let mesh = &tessellation.mesh;
+    let mut min = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let mut max = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for v in &mesh.vertices {
+        min = Point3::new(min.x.min(v.x), min.y.min(v.y), min.z.min(v.z));
+        max = Point3::new(max.x.max(v.x), max.y.max(v.y), max.z.max(v.z));
+    }
+    let pad = deflection * 2.0;
+    if point.x < min.x - pad || point.y < min.y - pad || point.z < min.z - pad
+        || point.x > max.x + pad || point.y > max.y + pad || point.z > max.z + pad
+    {
+        return Some(PointClass::Outside);
+    }
+    // Irrational-ish directions avoid running along axis-aligned edges; a ray
+    // that grazes an edge or vertex is retried along the next one.
+    let directions = [
+        Vector3::new(0.5773, 0.6201, 0.5311),
+        Vector3::new(-0.3119, 0.8174, -0.4844),
+        Vector3::new(0.7071, -0.1567, 0.6895),
+    ];
+    'direction: for direction in directions {
+        let mut crossings = 0usize;
+        for triangle in &mesh.triangles {
+            let [a, b, c] = triangle.map(|i| mesh.vertices[i as usize]);
+            let (e1, e2) = (b - a, c - a);
+            let p = direction.cross(e2);
+            let det = e1.dot(p);
+            if det.abs() <= crate::tolerance::ANGULAR_TOLERANCE_RAD * e1.length() * e2.length() {
+                continue;
+            }
+            let inv = 1.0 / det;
+            let s = point - a;
+            let u = s.dot(p) * inv;
+            let q = s.cross(e1);
+            let v = direction.dot(q) * inv;
+            let t = e2.dot(q) * inv;
+            let edge_margin = crate::tolerance::RAY_BARYCENTRIC_EDGE_MARGIN;
+            if u < -edge_margin || v < -edge_margin || u + v > 1.0 + edge_margin || t <= 0.0 {
+                continue;
+            }
+            if u < edge_margin || v < edge_margin || u + v > 1.0 - edge_margin {
+                continue 'direction;
+            }
+            crossings += 1;
+        }
+        return Some(if crossings % 2 == 1 { PointClass::Inside } else { PointClass::Outside });
+    }
+    None
+}
+
 fn plan_solid_classification(
     topo: &Topology,
     shells: &[Shape],
@@ -1419,9 +1812,13 @@ fn plan_solid_classification(
         })?;
         let mut containers = Vec::new();
         for &cand in &order[..pos] {
-            let class = classifier
-                .classify_point_in_solid(shells[cand], test_pt)
-                .map_err(|err| StitchError::Classification(err.to_string()))?;
+            let class = match classifier.classify_point_in_solid(shells[cand], test_pt) {
+                Ok(class) => class,
+                // The exact classifier handles planar shells only; classify
+                // against a tessellation of a curved shell instead.
+                Err(err) => tessellated_point_class(topo, shells[cand], test_pt, tolerance)
+                    .ok_or_else(|| StitchError::Classification(err.to_string()))?,
+            };
             if class == PointClass::Inside {
                 containers.push(cand);
             }
