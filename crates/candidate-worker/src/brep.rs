@@ -855,20 +855,35 @@ impl BrepShape {
     }
 
     fn cache(&self) -> &BrepCache {
-        self.cache.get_or_init(|| {
-            let roles = self
-                .faces
-                .iter()
-                .copied()
-                .zip(self.face_roles.iter().cloned())
-                .collect();
-            let materialized = BrepShape::new(&self.feature_id, self.topology.copy(), self.root, roles)
-                .unwrap_or_else(|error| panic!("deferred B-rep cache construction failed: {error:?}"));
-            materialized
-                .cache
-                .into_inner()
-                .expect("eager B-rep construction initializes its cache")
-        })
+        self.try_cache()
+            .unwrap_or_else(|error| panic!("deferred B-rep cache construction failed: {error:?}"))
+    }
+
+    /// Build the deferred cache (mass properties, tessellation, fingerprint)
+    /// if needed, reporting a failure instead of panicking.
+    fn try_cache(&self) -> Result<&BrepCache, WorkerError> {
+        if let Some(cache) = self.cache.get() {
+            return Ok(cache);
+        }
+        let roles = self
+            .faces
+            .iter()
+            .copied()
+            .zip(self.face_roles.iter().cloned())
+            .collect();
+        let materialized =
+            BrepShape::new(&self.feature_id, self.topology.copy(), self.root, roles)?;
+        let cache = materialized
+            .cache
+            .into_inner()
+            .expect("eager B-rep construction initializes its cache");
+        Ok(self.cache.get_or_init(|| cache))
+    }
+
+    /// Fingerprint, building the deferred cache first; the first caller to
+    /// touch a deferred B-rep should use this so a failure becomes an error.
+    pub fn try_fingerprint(&self) -> Result<String, WorkerError> {
+        Ok(self.try_cache()?.fingerprint.clone())
     }
 
     /// Replace the per-face roles (indexed like `faces`) and refresh the
@@ -1595,6 +1610,13 @@ pub fn brep_boolean(
     feature_id: &str,
 ) -> Result<crate::primitives::Shape, WorkerError> {
     let Some(a) = crate::brep_build::to_brep(existing) else {
+        if let crate::primitives::Shape::Compound(compound) = existing {
+            if !compound.cuts.is_empty() {
+                if let Some(cause) = crate::brep_build::explain_compound_cut_failure(compound) {
+                    return Err(cause);
+                }
+            }
+        }
         return Err(WorkerError::new(
             "UNSUPPORTED_OPERATION",
             format!(
@@ -1604,6 +1626,18 @@ pub fn brep_boolean(
         )
         .feature(feature_id));
     };
+    // A faceted loft or a straight extrude is rebuilt with corners that lie
+    // on the other solid's surfaces to within rounding placed exactly on them.
+    let healed = match tool {
+        crate::primitives::Shape::Loft(loft) => crate::brep_build::heal_loft_against(loft, &a)
+            .map(crate::primitives::Shape::Loft),
+        crate::primitives::Shape::Extrude(extrude) => {
+            crate::brep_build::heal_extrude_against(extrude, &a)
+                .map(crate::primitives::Shape::Extrude)
+        }
+        _ => None,
+    };
+    let tool = healed.as_ref().unwrap_or(tool);
     let Some(b) = crate::brep_build::to_brep(tool) else {
         return Err(WorkerError::new(
             "UNSUPPORTED_OPERATION",

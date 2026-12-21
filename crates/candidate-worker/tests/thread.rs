@@ -593,8 +593,20 @@ fn candidate_cylinder_bore_thread_cut_and_mixed_compound_stay_closed() {
     let mixed = find("mixed");
     assert_eq!(mixed["shape_kind"], "Solid", "{mixed}");
     assert_eq!(mixed["topology"]["loose_edges"], 0, "{mixed}");
-    assert!(mixed["volume"].as_f64().unwrap() > 0.0, "{mixed}");
-    assert!(mixed["face_count"].as_u64().unwrap() > 40, "{mixed}");
+    // Exact B-rep: core cylinder, flange less its bore, and the added ridge
+    // (1 mm radial by 1.44 mm axial, 8 turns about the 5.5 mm path radius).
+    let ridge = 1.0 * 1.44 * 2.0 * PI * 5.5 * 8.0;
+    let expected = PI * 25.0 * 30.0 + (256.0 - PI * 2.25 * 4.0) + ridge;
+    let volume = mixed["volume"].as_f64().unwrap();
+    assert!((volume - expected).abs() < 0.01 * ridge, "{volume} vs {expected}");
+    assert!(mixed["face_count"].as_u64().unwrap() > 10, "{mixed}");
+    // The display mesh must cover every published face, cut faces included.
+    for part in [nut, mixed] {
+        let handle = part["mesh"]["buffers"]["triangles_per_face"]["handle"].as_str().unwrap();
+        let spans = std::fs::read(cache.join(handle)).unwrap().len() / 4;
+        assert_eq!(spans, part["mesh"]["face_ids"].as_array().unwrap().len(), "{part}");
+        assert_eq!(spans as u64, part["face_count"].as_u64().unwrap(), "{part}");
+    }
     let _ = std::fs::remove_dir_all(cache);
 }
 
@@ -746,6 +758,146 @@ fn candidate_polygon_helix_sweep_cut_builds_nut_thread_in_bore() {
         "nut volume {volume} vs {}",
         blank - removed
     );
+    assert_watertight_stl(&mut worker, &cache);
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+#[test]
+fn candidate_threaded_cylinder_takes_a_later_chamfer_envelope_boolean() {
+    let cache = temp_dir("thread-envelope-cache");
+    let mut worker = Worker::new(cache.clone(), "gen-thread".into());
+    let thread = add_feature(
+        "feat:thread",
+        "thread",
+        "cut",
+        json!({
+            "diameter": 12.0,
+            "pitch": 2.0,
+            "length": 30.0,
+            "depth": 1.0,
+            "starts": 1,
+            "handedness": "right",
+            "at": [0.0, 0.0, 0.0],
+            "axis": "z"
+        }),
+    );
+    // Cone envelope whose radius drops below the thread crest near the top,
+    // chamfering the threaded end as a bolt-tip envelope would.
+    let envelope = add_feature(
+        "feat:head_chamfer_envelope",
+        "cone",
+        "intersect",
+        json!({
+            "bottom_diameter": 40.0,
+            "top_diameter": 10.0,
+            "height": 31.0,
+            "at": [0.0, 0.0, 0.0],
+            "axis": "z"
+        }),
+    );
+    let build = |worker: &mut Worker, features: Vec<Value>| {
+        let built = request(
+            worker,
+            "build",
+            json!({
+                "plan": plan(
+                    vec![part("part:bolt", features)],
+                    vec![json!({"id": "occ:bolt", "name": "bolt", "part": "part:bolt"})],
+                ),
+                "generate_mesh": true
+            }),
+        );
+        assert!(built.get("error").is_none(), "{built}");
+        built["result"]["parts"][0].clone()
+    };
+    let threaded = build(&mut worker, vec![cylinder(12.0, 30.0), thread.clone()]);
+    let chamfered = build(&mut worker, vec![cylinder(12.0, 30.0), thread, envelope]);
+    assert_eq!(chamfered["topology"]["loose_edges"], 0, "{chamfered}");
+    let full = threaded["volume"].as_f64().unwrap();
+    let trimmed = chamfered["volume"].as_f64().unwrap();
+    assert!(trimmed < full && trimmed > 0.9 * full, "trimmed {trimmed} vs threaded {full}");
+    let size = chamfered["bounds"]["size"].as_array().unwrap();
+    assert!((size[2].as_f64().unwrap() - 30.0).abs() < 1.0e-6, "{chamfered}");
+    assert_watertight_stl(&mut worker, &cache);
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+#[test]
+fn pull_rod_thread_envelope_and_print_flat_across_nose_chamfer() {
+    let cache = temp_dir("pull-rod");
+    let mut worker = Worker::new(cache.clone(), "gen-thread".into());
+    let features = vec![
+        cylinder(17.1, 16.0),
+        add_feature(
+            "feat:head_thread",
+            "sweep",
+            "add",
+            json!({
+                "profile": {"kind":"polygon","points":[[0,-1.1875],[1.95,-0.7],[1.95,0.7],[0,1.1875]]},
+                "path": {"kind":"helix","center":[0,0,-1.3],"radius":8.55,"pitch":4.0,
+                         "height":17.3,"axis":"z","handedness":"left","start_angle":0},
+                "frame":"radial"
+            }),
+        ),
+        add_feature(
+            "feat:head_chamfer_envelope",
+            "revolve",
+            "intersect",
+            json!({
+                "profile":{"kind":"polygon","points":[[0,0],[8.5,0],[10.5,0.8],[10.5,15.2],[8.5,16],[0,16]]},
+                "angle":360.0,"axis":"z","at":[0,0,0]
+            }),
+        ),
+        json!({"id":"feat:place_head","kind":"transform","version":1,"suppressed":false,"params":{"rotate": [0.0, 90.0, 0.0], "translate": [-92.8, 0.0, 96.0]}}),
+        add_feature(
+            "feat:rod",
+            "cylinder",
+            "add",
+            json!({"diameter": 8.4, "height": 82.93, "axis": "x", "at": [-76.81, 0.0, 96.0]}),
+        ),
+        add_feature(
+            "feat:nose_chamfer",
+            "cone",
+            "add",
+            json!({"bottom_diameter": 8.4, "top_diameter": 7.2, "height": 0.6, "axis": "x", "at": [6.12, 0.0, 96.0]}),
+        ),
+        add_feature(
+            "feat:hex_key",
+            "extrude",
+            "cut",
+            json!({"profile": {"kind": "polygon", "points": [[3.4641, 0.0], [1.7321, 3.0], [-1.7321, 3.0], [-3.4641, 0.0], [-1.7321, -3.0], [1.7321, -3.0]]}, "height": 4.01, "axis": "x", "at": [-92.81, 0.0, 96.0]}),
+        ),
+        add_feature(
+            "feat:fork_groove",
+            "cylinder",
+            "cut",
+            json!({"diameter": 9.4, "height": 6.4, "axis": "x", "at": [-14.2, 0.0, 96.0]}),
+        ),
+        add_feature(
+            "feat:fork_neck",
+            "cylinder",
+            "add",
+            json!({"diameter": 5.6, "height": 6.6, "axis": "x", "at": [-14.3, 0.0, 96.0]}),
+        ),
+        add_feature(
+            "feat:print_flat",
+            "box",
+            "cut",
+            json!({"size": [102.0, 11.1, 24.0], "at": [-94.0, -15.0, 84.0], "anchor": "corner"}),
+        ),
+    ];
+    let build_plan = plan(
+        vec![part("part:pull_rod", features)],
+        vec![json!({"id":"occ:rod","name":"rod","part":"part:pull_rod"})],
+    );
+    let built = request(
+        &mut worker,
+        "build",
+        json!({"plan":build_plan,"generate_mesh":true}),
+    );
+    assert!(built.get("error").is_none(), "{built}");
+    let head = &built["result"]["parts"][0];
+    assert_eq!(head["topology"]["loose_edges"], 0);
     assert_watertight_stl(&mut worker, &cache);
     let _ = std::fs::remove_dir_all(cache);
 }

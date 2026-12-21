@@ -600,6 +600,39 @@ fn edge_query_all_top_cap(selected: &[SelectedEdge], segment_count: usize, cap_f
     }
 }
 
+/// If `selected` consists of all edges of the start (bottom) cap, all edges of
+/// the end (top) cap, or both caps of a single-loop extrude, return
+/// `(do_bottom, do_top)`.
+fn edge_query_rim_caps(selected: &[SelectedEdge], segment_count: usize) -> Option<(bool, bool)> {
+    if selected.is_empty() || selected.iter().any(|edge| edge.index >= 2 * segment_count) {
+        return None;
+    }
+    let mut bottom = 0usize;
+    let mut top = 0usize;
+    for edge in selected {
+        if edge.index % 2 == 0 {
+            bottom += 1;
+        } else {
+            top += 1;
+        }
+    }
+    let do_bottom = bottom == segment_count;
+    let do_top = top == segment_count;
+    if (bottom == 0 || do_bottom) && (top == 0 || do_top) && (do_bottom || do_top) {
+        Some((do_bottom, do_top))
+    } else {
+        None
+    }
+}
+
+fn uniform_finish_value(selected: &[SelectedEdge], base_value: f64) -> Option<f64> {
+    let first = selected.first()?.override_value.unwrap_or(base_value);
+    selected
+        .iter()
+        .all(|edge| (edge.override_value.unwrap_or(base_value) - first).abs() <= TOL_MM)
+        .then_some(first)
+}
+
 pub fn apply_finish(
     existing: &Shape,
     kind: &str,
@@ -607,7 +640,8 @@ pub fn apply_finish(
     params: &Map<String, Value>,
 ) -> Result<Shape, WorkerError> {
     let supported = match (kind, existing) {
-        ("chamfer", Shape::Box(_)) => true,
+        ("chamfer", Shape::Extrude(base)) => circular_extrude_loops(base).is_some(),
+        ("chamfer", Shape::Box(_) | Shape::Cone(_)) => true,
         ("chamfer", Shape::BoxWithHoles(_)) => true,
         ("chamfer", Shape::ShellBox(_)) => true,
         ("fillet", Shape::Extrude(_)) => true,
@@ -628,6 +662,62 @@ pub fn apply_finish(
         "distance"
     };
     let selector_value = params.get("edges").filter(|value| !value.is_null());
+    // A shape the finishes cannot address directly (a compound whose cuts
+    // are still deferred, say) is finished as its B-rep solid when it has
+    // one, so selectors see the edges the cuts actually leave.
+    if !supported
+        && matches!(existing, Shape::Compound(_))
+        && let Some(brep) = crate::brep_build::to_brep(existing)
+    {
+        return apply_finish(&Shape::Brep(Box::new(brep)), kind, feature_id, params);
+    }
+    // Whole cap rim loops of a straight-polygon extrude are chamfered
+    // directly into an exact planar-bevel B-rep solid (works for both convex
+    // and concave polygon corners, and supports bottom, top, or both rims).
+    if kind == "chamfer"
+        && !supported
+        && let Shape::Extrude(base) = existing
+        && let Some(selector) = selector_value
+        && base.profile.holes.is_empty()
+        && base
+            .profile
+            .outer
+            .segments
+            .iter()
+            .all(|seg| matches!(seg, ProfileSegment::Line { .. }))
+    {
+        let selected = select_edges(existing, selector, feature_id, override_key)?;
+        let distance = parse_finish_length(params, override_key, feature_id, kind)?;
+        if let Some((do_bottom, do_top)) =
+            edge_query_rim_caps(&selected, base.profile.outer.segments.len())
+            && let Some(value) = uniform_finish_value(&selected, distance)
+            && let Some(brep) = crate::brep_build::build_polygon_rim_chamfer(
+                base, value, do_bottom, do_top, feature_id,
+            )
+        {
+            return Ok(Shape::Brep(Box::new(brep)));
+        }
+    }
+    // Whole cap rim loops of a B-rep (or of an extrude the circular-rim path
+    // cannot chamfer) are chamfered through an exact envelope cut.
+    if kind == "chamfer"
+        && !supported
+        && let Some(selector) = selector_value
+        && let Some(brep) = match existing {
+            Shape::Brep(brep) => Some((**brep).clone()),
+            Shape::Extrude(_) => crate::brep_build::to_brep(existing),
+            _ => None,
+        }
+    {
+        let brep_shape = Shape::Brep(Box::new(brep.clone()));
+        let selected = select_edges(&brep_shape, selector, feature_id, override_key)?;
+        let distance = parse_finish_length(params, override_key, feature_id, kind)?;
+        if let Some(result) =
+            crate::prism::cap_chamfer(&brep_shape, &brep, &selected, distance, feature_id)
+        {
+            return result;
+        }
+    }
     if !supported {
         if let Some(selector) = selector_value {
             let _ = select_edges(existing, selector, feature_id, override_key)?;
@@ -636,7 +726,7 @@ pub fn apply_finish(
             feature_id,
             kind,
             existing,
-            "the candidate kernel supports box chamfers, holed-box rim chamfers and concave extrude-profile fillets",
+            "the candidate kernel supports box chamfers, holed-box rim chamfers, rim chamfers on extrudes of circles and concave extrude-profile fillets",
         ));
     }
     // Preserve the legacy unsupported empty-parameter fillet response.
@@ -879,7 +969,15 @@ pub fn apply_finish(
                     .map(|shape| Shape::Filleted(Box::new(shape)));
             }
             Shape::Brep(brep) => {
-                return apply_fillet_brep(brep, existing, &selected, base_value, feature_id);
+                let result = apply_fillet_brep(brep, existing, &selected, base_value, feature_id);
+                if let Err(error) = &result
+                    && error.code == "UNSUPPORTED_OPERATION"
+                    && let Some(prism) =
+                        crate::prism::prism_fillet(brep, &selected, base_value, feature_id)
+                {
+                    return prism;
+                }
+                return result;
             }
             Shape::ProfiledBox(shape) => {
                 let ProfiledBoxKind::HolePattern {
@@ -961,6 +1059,38 @@ pub fn apply_finish(
                     return FilletedExtrudeShape::new(base, edge.index, value, feature_id)
                         .map(Shape::FilletedExtrude);
                 }
+                // Whole cap rim fillet (bottom, top, or both) on a straight-polygon extrude.
+                if base.profile.holes.is_empty()
+                    && base
+                        .profile
+                        .outer
+                        .segments
+                        .iter()
+                        .all(|seg| matches!(seg, ProfileSegment::Line { .. }))
+                    && let Some((do_bottom, do_top)) = edge_query_rim_caps(&selected, segment_count)
+                {
+                    let Some(radius) = uniform_finish_value(&selected, base_value) else {
+                        return Err(parameter_error(
+                            feature_id,
+                            "radius",
+                            "fillet radii on the rim edges must agree",
+                        ));
+                    };
+                    let brep = crate::brep_build::build_polygon_rim_fillet(
+                        base, radius, do_bottom, do_top, feature_id,
+                    )
+                    .ok_or_else(|| {
+                        WorkerError::new(
+                            "FILLET_RADIUS_TOO_LARGE",
+                            format!(
+                                "Feature `{feature_id}` (fillet) failed [params: radius={radius}]: fillet could not be built: radius={radius} mm does not fit the selected rim; no fillet radius was substituted"
+                            ),
+                        )
+                        .feature(feature_id)
+                        .with_param("radius")
+                    })?;
+                    return Ok(Shape::Brep(Box::new(brep)));
+                }
                 // Mixed inner concave edge + full end-cap rim fillet (F9).
                 let mut rim_radius: Option<f64> = None;
                 let mut inner_edge: Option<&SelectedEdge> = None;
@@ -1037,6 +1167,14 @@ pub fn apply_finish(
             }
             _ => {}
         }
+    }
+    if kind == "chamfer" && let Shape::Cone(cone) = existing {
+        return chamfer_cone(cone, &selected, base_value, feature_id);
+    }
+    if kind == "chamfer"
+        && let Shape::Extrude(base) = existing
+    {
+        return chamfer_circular_extrude(base, &selected, base_value, feature_id);
     }
     if kind == "chamfer"
         && matches!(
@@ -1369,6 +1507,191 @@ fn apply_fillet_brep(
         existing,
         "fillet is only supported on box or cylinder B-rep solids by the candidate kernel",
     ))
+}
+
+/// Equal setbacks are measured along the cap and the sloping generator.
+fn chamfer_cone(
+    cone: &ConeShape,
+    selected: &[SelectedEdge],
+    distance: f64,
+    feature_id: &str,
+) -> Result<Shape, WorkerError> {
+    let setback = |rim: Option<usize>| {
+        selected.iter().find(|edge| Some(edge.index) == rim)
+            .map_or(0.0, |edge| edge.override_value.unwrap_or(distance))
+    };
+    let bottom = setback(cone.bottom_edge());
+    let top = setback(cone.top_edge());
+    let (r0, r1, h) = (cone.bottom_radius, cone.top_radius, cone.height);
+    let slant = cone.slant();
+    if bottom + top >= slant - TOL_MM
+        || (bottom > 0.0 && bottom >= r0 - TOL_MM)
+        || (top > 0.0 && top >= r1 - TOL_MM)
+    {
+        return Err(WorkerError::new(
+            "CHAMFER_DISTANCE_TOO_LARGE",
+            format!("Feature `{feature_id}` chamfers leave no cap or conical wall"),
+        ).feature(feature_id).with_param("distance"));
+    }
+    let dr = (r1 - r0) / slant;
+    let dz = h / slant;
+    let mut points = vec![[0.0, 0.0]];
+    if r0 > 0.0 {
+        points.push([r0 - bottom, 0.0]);
+    }
+    if bottom > 0.0 {
+        points.push([r0 + bottom * dr, bottom * dz]);
+    }
+    if top > 0.0 {
+        points.push([r1 - top * dr, h - top * dz]);
+    }
+    if r1 > 0.0 {
+        points.push([r1 - top, h]);
+    }
+    points.push([0.0, h]);
+    let profile = Profile::parse(&json!({"kind":"polygon","points":points}), feature_id)?;
+    crate::profile::RevolveShape::new(profile, cone.base, cone.axis, feature_id).map(Shape::Revolve)
+}
+
+// ---------------------------------------------------------------------------
+// Rim chamfers on an extrude whose profile loops are all full circles
+// ---------------------------------------------------------------------------
+
+/// `(center, radius)` of every profile loop, outer first, when each loop is
+/// one full circle. Such an extrude has only rim edges: per loop, edge `2k`
+/// on the start cap and `2k + 1` on the end cap.
+fn circular_extrude_loops(base: &ExtrudeShape) -> Option<Vec<([f64; 2], f64)>> {
+    base.profile
+        .loops()
+        .map(|(loop_value, _)| match loop_value.segments.as_slice() {
+            [segment @ ProfileSegment::Arc { center, radius, .. }] if segment.is_full_circle() => {
+                Some((*center, *radius))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A chamfered rim is a solid of revolution about the circle's own axis:
+/// revolve the loop's (radius, height) section with its corners cut. The
+/// outer loop gives the body; each hole gives a flared tool to subtract, or
+/// for a single concentric hole the section is simply an annulus.
+fn chamfer_circular_extrude(
+    base: &ExtrudeShape,
+    selected: &[SelectedEdge],
+    base_value: f64,
+    feature_id: &str,
+) -> Result<Shape, WorkerError> {
+    let loops = circular_extrude_loops(base).ok_or_else(|| {
+        unsupported_finish(
+            feature_id,
+            "chamfer",
+            &Shape::Extrude(base.clone()),
+            "only extrudes of full circles support rim chamfers",
+        )
+    })?;
+    let mut distances = vec![[0.0_f64; 2]; loops.len()];
+    for edge in selected {
+        let (loop_index, cap) = (edge.index / 2, edge.index % 2);
+        let slot = distances.get_mut(loop_index).ok_or_else(|| {
+            parameter_error(feature_id, "edges", format!("edge {} is not a rim edge", edge.index))
+        })?;
+        slot[cap] = edge.override_value.unwrap_or(base_value);
+    }
+    let (s0, s1) = base.s_range();
+    let height = s1 - s0;
+    let too_large = |message: String| {
+        WorkerError::new(
+            "CHAMFER_DISTANCE_TOO_LARGE",
+            format!("Feature `{feature_id}` (chamfer) failed: {message}; no distance was substituted"),
+        )
+        .feature(feature_id)
+        .with_param("distance")
+    };
+    for (index, (&(_, radius), [start, end])) in loops.iter().zip(&distances).enumerate() {
+        if start + end >= height - TOL_MM {
+            return Err(too_large(format!(
+                "chamfers of {start} mm and {end} mm on loop {index} leave no straight wall in a {height} mm extrude"
+            )));
+        }
+        if index > 0 {
+            continue;
+        }
+        if start.max(*end) >= radius - TOL_MM {
+            return Err(too_large(format!(
+                "a {} mm chamfer does not fit the {radius} mm outer radius",
+                start.max(*end)
+            )));
+        }
+    }
+    let (outer_center, outer_radius) = loops[0];
+    let [outer_start, outer_end] = distances[0];
+    // Sections are (radius, height) polygons, counter-clockwise.
+    let wall = |r: f64, d0: f64, d1: f64, inward: f64| -> Vec<[f64; 2]> {
+        // Start cap corner then end cap corner of a wall at radius r; the
+        // chamfer moves the cap edge by `inward * d` radially.
+        let mut points = Vec::new();
+        if d0 > 0.0 {
+            points.push([r + inward * d0, s0]);
+            points.push([r, s0 + d0]);
+        } else {
+            points.push([r, s0]);
+        }
+        if d1 > 0.0 {
+            points.push([r, s1 - d1]);
+            points.push([r + inward * d1, s1]);
+        } else {
+            points.push([r, s1]);
+        }
+        points
+    };
+    let revolve = |points: Vec<[f64; 2]>, center: [f64; 2], id: &str| -> Result<Shape, WorkerError> {
+        let profile = Profile::parse(&json!({"kind": "polygon", "points": points}), feature_id)?;
+        let at = base.map_point(center, 0.0);
+        crate::profile::RevolveShape::new(profile, at, base.axis, id).map(Shape::Revolve)
+    };
+    let same_center = |c: [f64; 2]| (c[0] - outer_center[0]).hypot(c[1] - outer_center[1]) <= TOL_MM;
+    if loops.len() == 2 && same_center(loops[1].0) {
+        let (_, hole_radius) = loops[1];
+        let [hole_start, hole_end] = distances[1];
+        if hole_radius + hole_start.max(hole_end) >= outer_radius - outer_start.max(outer_end) - TOL_MM {
+            return Err(too_large(
+                "the hole and outer rim chamfers meet across the wall".to_owned(),
+            ));
+        }
+        // Counter-clockwise: outer wall upward, hole wall downward.
+        let mut points = wall(outer_radius, outer_start, outer_end, -1.0);
+        let mut hole = wall(hole_radius, hole_start, hole_end, 1.0);
+        hole.reverse();
+        points.extend(hole);
+        return revolve(points, outer_center, feature_id);
+    }
+    let mut points = vec![[0.0, s0]];
+    points.extend(wall(outer_radius, outer_start, outer_end, -1.0));
+    points.push([0.0, s1]);
+    let mut body = revolve(points, outer_center, feature_id)?;
+    for (index, (&(center, radius), &[start, end])) in loops.iter().zip(&distances).enumerate().skip(1) {
+        // The tool overshoots both caps so the cut leaves no coplanar
+        // slivers; a chamfer's 45 degree flare continues past its cap.
+        let margin = height.max(1.0);
+        let mut tool = vec![[0.0, s0 - margin]];
+        if start > 0.0 {
+            tool.push([radius + start + margin, s0 - margin]);
+            tool.push([radius, s0 + start]);
+        } else {
+            tool.push([radius, s0 - margin]);
+        }
+        if end > 0.0 {
+            tool.push([radius, s1 - end]);
+            tool.push([radius + end + margin, s1 + margin]);
+        } else {
+            tool.push([radius, s1 + margin]);
+        }
+        tool.push([0.0, s1 + margin]);
+        let tool = revolve(tool, center, &format!("{feature_id}/hole{index}"))?;
+        body = crate::brep::brep_boolean(&body, &tool, cadpad_kernel::boolean::BooleanOp::Cut, feature_id)?;
+    }
+    Ok(body)
 }
 
 // ---------------------------------------------------------------------------

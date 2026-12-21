@@ -236,21 +236,16 @@ fn box_cut_disjoint_from_the_cylinder_keeps_the_hole_exactly() {
 }
 
 #[test]
-fn box_cut_partially_overlapping_the_cylinder_fails_explicitly() {
+fn box_cut_partially_overlapping_the_cylinder_builds_exactly() {
     let cache = temp_cache("partial");
     let mut worker = Worker::new(cache.clone(), "gen-holed-cut".into());
-    let response = request(
-        &mut worker,
-        "build",
-        json!({"plan": plan([4.0, 4.0, 5.0], [9.0, 8.0, 0.0], Vec::new()), "generate_mesh": false}),
-    );
-    assert_eq!(
-        response["error"]["data"]["code"], "UNSUPPORTED_OPERATION",
-        "{response}"
-    );
-    assert_eq!(response["error"]["data"]["feature"], "feat:clear", "{response}");
-    let message = response["error"]["message"].as_str().unwrap_or_default();
-    assert!(message.contains("partially"), "{message}");
+    // The cut's y walls are tangent to the hole and its caps are flush with
+    // the plate faces carrying the hole's rim.
+    let part = build(&mut worker, plan([4.0, 4.0, 5.0], [9.0, 8.0, 0.0], Vec::new()));
+    let disk_right = std::f64::consts::PI * 4.0 - (4.0 * 0.5_f64.acos() - 3.0_f64.sqrt());
+    let expected = 20.0 * 20.0 * 5.0 - std::f64::consts::PI * 4.0 * 5.0 - (16.0 - disk_right) * 5.0;
+    assert_close(part["volume"].as_f64().unwrap(), expected, "partial cut volume");
+    assert_watertight(&mut worker, &cache);
     let _ = std::fs::remove_dir_all(cache);
 }
 

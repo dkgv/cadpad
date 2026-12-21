@@ -911,3 +911,410 @@ fn box_cut_on_accumulated_extrude_compound_trims_each_component() {
     assert!(exported.get("error").is_none(), "{exported}");
     let _ = std::fs::remove_dir_all(cache);
 }
+
+#[test]
+fn rounded_coordinate_taper_cuts_then_hex_and_bolt_cuts_build() {
+    let cache = temp_cache("rounded-taper");
+    let mut worker = Worker::new(cache.clone(), "gen-booleans".into());
+    let bolt = |id: &str, y: f64| {
+        json!({
+            "id": id, "kind": "cylinder", "operation": "cut", "suppressed": false, "version": 1,
+            "params": {"diameter": 8.5, "height": 25.5, "axis": "x", "at": [196.5, y, 16.0]},
+        })
+    };
+    let features = vec![
+        json!({
+            "id": "feat:spine_inner", "kind": "extrude", "operation": "add",
+            "suppressed": false, "version": 1,
+            "params": {
+                "profile": {"kind": "polygon", "points": [[15.0, -14.636364], [221.0, -24.0], [221.0, 24.0], [15.0, 14.636364]]},
+                "height": 16.0, "at": [0, 0, 0],
+            },
+        }),
+        json!({
+            "id": "feat:nose_flange", "kind": "box", "operation": "add",
+            "suppressed": false, "version": 1,
+            "params": {"size": [9.0, 48.0, 60.0], "at": [212.0, -24.0, 0], "anchor": "corner"},
+        }),
+        json!({
+            "id": "feat:taper_cut_neg", "kind": "extrude", "operation": "cut",
+            "suppressed": false, "version": 1,
+            "params": {
+                "profile": {"kind": "polygon", "points": [[45.0, -16.0], [45.0, -60.0], [222.0, -60.0], [222.0, -24.045455]]},
+                "height": 70.0, "at": [0, 0, -5.0],
+            },
+        }),
+        json!({
+            "id": "feat:taper_cut_pos", "kind": "extrude", "operation": "cut",
+            "suppressed": false, "version": 1,
+            "params": {
+                "profile": {"kind": "polygon", "points": [[45.0, 16.0], [222.0, 24.045455], [222.0, 60.0], [45.0, 60.0]]},
+                "height": 70.0, "at": [0, 0, -5.0],
+            },
+        }),
+        bolt("feat:fbolt_0", -9.0),
+        bolt("feat:fbolt_1", 9.0),
+        json!({
+            "id": "feat:low_nut_hex_0", "kind": "extrude", "operation": "cut",
+            "suppressed": false, "version": 1,
+            "params": {
+                "profile": {"kind": "polygon", "points": [[-16.0, -1.148], [-22.8, -5.074], [-22.8, -12.926], [-16.0, -16.852], [-9.2, -12.926], [-9.2, -5.074]]},
+                "height": 13.6, "axis": "x", "at": [198.4, 0, 0],
+            },
+        }),
+        json!({
+            "id": "feat:low_nut_chan_0", "kind": "box", "operation": "cut",
+            "suppressed": false, "version": 1,
+            "params": {"size": [13.6, 16.0, 13.6], "at": [198.4, -25.0, 9.2], "anchor": "corner"},
+        }),
+    ];
+    let part = build(&mut worker, plan(features));
+    assert!(part["volume"].as_f64().unwrap() > 0.0);
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+/// A keyhole slot: a box cut exactly as wide as a cylindrical bore, reaching
+/// from the edge to the bore's axis. Its walls are tangent to the bore and it
+/// overlaps the hole only partially, which the analytic holed-box shortcut
+/// cannot represent; it must fall back to the exact boolean.
+#[test]
+fn keyhole_slot_tangent_to_a_bore_builds_exactly() {
+    let cache = temp_cache("keyhole-slot");
+    let mut worker = Worker::new(cache.clone(), "gen-booleans".into());
+    let features = vec![
+        json!({
+            "id": "feat:plate", "kind": "box", "operation": "add", "suppressed": false, "version": 1,
+            "params": {"size": [6.0, 10.0, 12.7], "at": [-14.0, -5.0, 91.3], "anchor": "corner"},
+        }),
+        json!({
+            "id": "feat:rod_notch", "kind": "cylinder", "operation": "cut", "suppressed": false, "version": 1,
+            "params": {"diameter": 6.2, "height": 8.0, "axis": "x", "at": [-15.0, 0.0, 96.0]},
+        }),
+        json!({
+            "id": "feat:rod_entry", "kind": "box", "operation": "cut", "suppressed": false, "version": 1,
+            "params": {"size": [8.0, 6.2, 5.7], "at": [-15.0, -3.1, 90.3], "anchor": "corner"},
+        }),
+    ];
+    let part = build(&mut worker, plan(features));
+    let r: f64 = 3.1;
+    let bore = std::f64::consts::PI * r * r * 6.0;
+    let slot_below_axis = 6.0 * 6.2 * (96.0 - 91.3) - 0.5 * std::f64::consts::PI * r * r * 6.0;
+    let expected = 6.0 * 10.0 * 12.7 - bore - slot_below_axis;
+    let volume = part["volume"].as_f64().unwrap();
+    assert!((volume - expected).abs() < 1e-3 * expected, "volume {volume} vs {expected}");
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+fn raw_feature(id: &str, kind: &str, operation: &str, params: Value) -> Value {
+    json!({
+        "id": id,
+        "kind": kind,
+        "operation": operation,
+        "params": params,
+        "suppressed": false,
+        "version": 1,
+    })
+}
+
+/// A rounded-rectangle foot plate (r = 4 corners as 4-segment polylines)
+/// overlapping a ladder strip and a slot cut through it, as on a frame beam.
+fn foot(operation: &str) -> Value {
+    let points = json!([
+        [690.37, -18.0], [690.0655, -16.4693], [689.1984, -15.1716], [687.9007, -14.3045],
+        [686.37, -14.0], [654.37, -14.0], [652.8393, -14.3045], [651.5416, -15.1716],
+        [650.6745, -16.4693], [650.37, -18.0], [650.37, -66.0], [650.6745, -67.5307],
+        [651.5416, -68.8284], [652.8393, -69.6955], [654.37, -70.0], [686.37, -70.0],
+        [687.9007, -69.6955], [689.1984, -68.8284], [690.0655, -67.5307], [690.37, -66.0]
+    ]);
+    raw_feature(
+        "feat:foot",
+        "extrude",
+        operation,
+        json!({"profile": {"kind": "polygon", "points": points}, "height": 6.0, "at": [0, 0, 0]}),
+    )
+}
+
+fn ladder() -> Value {
+    raw_feature(
+        "feat:ladder",
+        "box",
+        "add",
+        json!({"size": [269.37, 48.0, 3.0], "at": [421.0, -24.0, 0], "anchor": "corner"}),
+    )
+}
+
+#[test]
+fn overlapping_adds_fuse_whatever_the_order_or_existing_kind() {
+    let cache = temp_cache("add-order");
+    let mut worker = Worker::new(cache.clone(), "gen-booleans".into());
+    // An add onto an analytic (non B-rep) shape used to append a separate,
+    // overlapping solid, so the overlap was counted twice.
+    let box_then_foot = build(&mut worker, plan(vec![ladder(), foot("add")]));
+    let foot_then_box = build(&mut worker, plan(vec![foot("add"), ladder()]));
+    let a = box_then_foot["volume"].as_f64().unwrap();
+    let b = foot_then_box["volume"].as_f64().unwrap();
+    assert_close(b, a, "foot then box volume");
+    assert_eq!(foot_then_box["solids"], 1, "{foot_then_box}");
+    // Ladder 269.37 x 48 x 3 plus the foot plate, less their 3 mm deep overlap.
+    let ladder_volume = 269.37 * 48.0 * 3.0;
+    assert!(a < ladder_volume + 13349.9 - 1000.0, "{a}");
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+#[test]
+fn curved_cut_does_not_split_edges_where_a_face_intersection_leaves_its_face() {
+    let cache = temp_cache("curved-trim");
+    let mut worker = Worker::new(cache.clone(), "gen-booleans".into());
+    let slot = raw_feature(
+        "feat:slot",
+        "extrude",
+        "cut",
+        json!({"profile": {"kind": "polygon", "points": [
+            [676.37, 10.0], [675.9894, 11.9134], [674.9055, 13.5355], [673.2834, 14.6194],
+            [671.37, 15.0], [632.6525, 15.0], [630.7391, 14.6194], [629.117, 13.5355],
+            [628.0331, 11.9134], [627.6525, 10.0], [627.6525, -10.0], [628.0331, -11.9134],
+            [629.117, -13.5355], [630.7391, -14.6194], [632.6525, -15.0], [671.37, -15.0],
+            [673.2834, -14.6194], [674.9055, -13.5355], [675.9894, -11.9134], [676.37, -10.0]
+        ]}, "height": 5.0, "at": [0, 0, -1]}),
+    );
+    let plate = raw_feature(
+        "feat:plate",
+        "box",
+        "add",
+        json!({"size": [6.0, 48.0, 60.0], "at": [421.0, -24.0, 0], "anchor": "corner"}),
+    );
+    // A bore far from the foot makes the solid curved, which routes the foot
+    // boolean through the curved pipeline. The slot's facet plane meets the
+    // foot wall 0.46 mm outside the facet; that line must not split the wall.
+    let bore = raw_feature(
+        "feat:bore",
+        "cylinder",
+        "cut",
+        json!({"diameter": 8.5, "height": 15.5, "axis": "x", "at": [420.0, 0.0, 46.0]}),
+    );
+    let flat = vec![ladder(), plate.clone(), slot.clone()];
+    let curved = vec![ladder(), plate, slot, bore];
+    let volume = |worker: &mut Worker, features: Vec<Value>| {
+        build(worker, plan(features))["volume"].as_f64().unwrap()
+    };
+    let flat_base = volume(&mut worker, flat.clone());
+    let curved_base = volume(&mut worker, curved.clone());
+    let flat_cut = volume(&mut worker, [flat.clone(), vec![foot("cut")]].concat());
+    let curved_cut = volume(&mut worker, [curved.clone(), vec![foot("cut")]].concat());
+    let curved_common = volume(&mut worker, [curved.clone(), vec![foot("intersect")]].concat());
+    let curved_fuse = volume(&mut worker, [curved, vec![foot("add")]].concat());
+    let removed = flat_base - flat_cut;
+    assert!(removed > 100.0, "{removed}");
+    assert_close(curved_base - curved_cut, removed, "curved cut removes the same overlap");
+    assert_close(curved_common, removed, "common equals the removed overlap");
+    assert_close(curved_fuse, curved_base + 13349.897287679982 - removed, "fuse inclusion-exclusion");
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+#[test]
+fn scalloped_knob_intersects_chamfer_near_rounded_vertices() {
+    let cache = temp_cache("scallop");
+    let mut worker = Worker::new(cache.clone(), "gen-booleans".into());
+    let round = |v: f64| (v * 10000.0).round() / 10000.0;
+    let points: Vec<_> = (0..200)
+        .map(|i| {
+            let t = i as f64 * std::f64::consts::PI / 100.0;
+            let r = 16.0 + 2.5 * (5.0 * t).cos();
+            [round(-r * t.sin()), round(r * t.cos())]
+        })
+        .collect();
+    let features = vec![
+        json!({"id":"feat:knob_scallop","kind":"extrude","operation":"add",
+            "version":1,"suppressed":false,"params":{"height":22,"axis":"z","at":[0,0,0],
+            "profile":{"kind":"polygon","points":points}}}),
+        json!({"id":"feat:knob_chamfer_envelope","kind":"revolve","operation":"intersect",
+            "version":1,"suppressed":false,"params":{"angle":360,"axis":"z","at":[0,0,0],
+            "profile":{"kind":"polygon","points":[[0,0],[16,0],[18.5,2.5],[18.5,19.5],[16,22],[0,22]]}}}),
+    ];
+    let knob = build(&mut worker, plan(features));
+    assert_eq!(knob["topology"]["loose_edges"], 0);
+    assert_export_watertight(&mut worker, &cache);
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+#[test]
+fn mirrored_crank_fuses_overlapping_circular_caps() {
+    for sign in [1.0, -1.0] {
+        let cache = temp_cache("crank");
+        let mut worker = Worker::new(cache.clone(), "gen-booleans".into());
+        let mut points = [
+            [-2.8622, sign * 33.0358],
+            [-16.1466, sign * 17.7769],
+            [-8.8534, sign * 10.2231],
+            [6.8622, sign * 22.9642],
+        ];
+        if sign < 0.0 {
+            points.reverse();
+        }
+        let mut features = vec![json!({
+            "id":"feat:lever", "kind":"extrude", "operation":"add",
+            "version":1, "suppressed":false,
+            "params":{"profile":{"kind":"polygon","points":points},
+                "axis":"z","at":[0,0,90],"height":6.8}
+        })];
+        for (id, x, diameter, height) in [
+            ("feat:crank_end_old", -12.5, 10.5, 6.8),
+            ("feat:crank_end_new", -12.1, 10.5, 6.8),
+            ("feat:crank_pin", -12.1, 9.8, 11.0),
+        ] {
+            features.push(json!({
+                "id":id, "kind":"cylinder", "operation":"add",
+                "version":1, "suppressed":false,
+                "params":{"diameter":diameter,"height":height,"axis":"z","at":[x,sign*14.0,90]}
+            }));
+        }
+        let crank = build(&mut worker, plan(features));
+        assert_eq!(crank["topology"]["loose_edges"], 0);
+        assert_export_watertight(&mut worker, &cache);
+        let _ = std::fs::remove_dir_all(cache);
+    }
+}
+
+#[test]
+fn buttress_fuses_across_chamfer_away_from_cone_axis() {
+    let cache = temp_cache("buttress");
+    let mut worker = Worker::new(cache.clone(), "gen-booleans".into());
+    let features = vec![
+        json!({
+            "id":"feat:orig_support", "kind":"extrude", "operation":"add",
+            "version":1, "suppressed":false, "params":{"profile": {"kind": "polygon", "points":
+                [[-14.0, 0.0],[16.0, 0.0],[16.0, -31.55],[-11.5, -31.55],[-11.5, -24.2554],[0.0, -18.3],[-14.0, -11.05]]}, "axis": "y", "at": [0.0, -7.0, 0.0], "height": 14.0}
+        }),
+        json!({
+            "id":"feat:foot_28", "kind":"cylinder", "operation":"add",
+            "version":1, "suppressed":false, "params":{"diameter": 28.0, "height": 11.05, "axis": "z", "at": [0.0, 0.0, 0.0]}
+        }),
+        json!({
+            "id":"feat:foot_36_chamfered", "kind":"revolve", "operation":"add",
+            "version":1, "suppressed":false, "params":{"profile": {"kind": "polygon", "points":
+                [[10.9, 0.0],[18.0, 0.0],[18.0, 6.4],[15.0, 9.4],[10.9, 9.4]]}, "angle": 360.0, "axis": "z", "at": [0.0, 0.0, 0.0]}
+        }),
+        json!({
+            "id":"feat:buttress", "kind":"extrude", "operation":"add",
+            "version":1, "suppressed":false, "params":{"profile": {"kind": "polygon", "points":
+                [[9.0, -0.0],[23.0, -0.0],[21.0578, -37.55],[9.0, -37.55]]}, "axis": "y", "at": [0.0, -9.0, 0.0], "height": 18.0}
+        }),
+    ];
+    let holder = build(&mut worker, plan(features));
+    assert_eq!(holder["topology"]["loose_edges"], 0);
+    assert_export_watertight(&mut worker, &cache);
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+/// Ruled loft through square sections that first rise straight, then twist:
+/// one band of planar quads and two bands of non-planar (twisted) quads.
+fn twisted_loft(operation: &str) -> Value {
+    let section = |z: f64, degrees: f64| {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let points: Vec<[f64; 2]> = [[2.0, -2.0], [2.0, 2.0], [-2.0, 2.0], [-2.0, -2.0]]
+            .iter()
+            .map(|[x, y]| [x * cos - y * sin, x * sin + y * cos])
+            .collect();
+        json!({"profile": {"kind": "polygon", "points": points}, "at": [0.0, 0.0, z]})
+    };
+    raw_feature(
+        "feat:ramp",
+        "loft",
+        operation,
+        json!({"sections": [section(1.0, 0.0), section(2.0, 0.0), section(3.0, 15.0), section(4.0, 30.0)], "ruled": true}),
+    )
+}
+
+#[test]
+fn polygon_section_loft_takes_part_in_booleans_as_planar_facets() {
+    let cache = temp_cache("loft");
+    let mut worker = Worker::new(cache.clone(), "gen-booleans".into());
+    let alone = build(&mut worker, plan(vec![twisted_loft("add")]));
+    let loft_volume = alone["volume"].as_f64().unwrap();
+    assert!(loft_volume > 40.0 && loft_volume < 64.0, "{loft_volume}");
+
+    // Fully contained cut: the box loses exactly the loft's volume.
+    let cut = build(
+        &mut worker,
+        plan(vec![feature("feat:block", None, [10.0, 10.0, 5.0], [-5.0, -5.0, 0.0]), twisted_loft("cut")]),
+    );
+    assert_close(cut["volume"].as_f64().unwrap(), 500.0 - loft_volume, "cut volume");
+    assert_eq!(cut["solids"], 1, "{cut}");
+    assert_export_watertight(&mut worker, &cache);
+
+    // Fuse onto a plate whose top face the loft's start cap sits on.
+    let fused = build(
+        &mut worker,
+        plan(vec![feature("feat:plate", None, [10.0, 10.0, 1.0], [-5.0, -5.0, 0.0]), twisted_loft("add")]),
+    );
+    assert_close(fused["volume"].as_f64().unwrap(), 100.0 + loft_volume, "fused volume");
+    assert_eq!(fused["solids"], 1, "{fused}");
+    assert_export_watertight(&mut worker, &cache);
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+/// A slot reaches through the chamfer cone of a bored disc, so its walls meet
+/// the cone in hyperbola and parabola arcs that span the whole chamfer.
+#[test]
+fn slotted_disc_takes_a_bottom_chamfer() {
+    let cache = temp_cache("slotted-disc");
+    let mut worker = Worker::new(cache.clone(), "gen-booleans".into());
+    let part = build(
+        &mut worker,
+        plan(vec![
+            cylinder("feat:disc", "add", 23.0, 3.0, [255.0, 0.0, 153.34], "z"),
+            cylinder("feat:bore", "cut", 9.1, 5.0, [255.0, 0.0, 152.34], "z"),
+            raw_feature(
+                "feat:slot",
+                "box",
+                "cut",
+                json!({"size": [6.6, 12.5, 5.0], "at": [251.7, 0.0, 152.34], "anchor": "corner"}),
+            ),
+            json!({
+                "id": "feat:chamfer",
+                "kind": "chamfer",
+                "params": {"distance": 0.6, "edges": "bottom"},
+            }),
+        ]),
+    );
+    assert_close(part["volume"].as_f64().unwrap(), 890.017327, "chamfered volume");
+    assert_eq!(part["solids"], 1, "{part}");
+    assert_export_watertight(&mut worker, &cache);
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+/// Corners authored to four decimals miss the rim they are meant to lie on by
+/// more than the boolean tolerance; they are taken as lying on it.
+#[test]
+fn rounded_profile_corners_on_a_cylinder_rim_fuse() {
+    let cache = temp_cache("rounded-rim");
+    let mut worker = Worker::new(cache.clone(), "gen-booleans".into());
+    let radius = 20.0_f64;
+    let round = |value: f64| (value * 1.0e4).round() / 1.0e4;
+    for (from, to) in [(10.0_f64, 55.0_f64), (23.7, 81.3), (101.1, 163.9)] {
+        let (a, b) = (from.to_radians(), to.to_radians());
+        let points = json!([
+            [0.0, 0.0],
+            [round(radius * a.cos()), round(radius * a.sin())],
+            [round(radius * b.cos()), round(radius * b.sin())],
+        ]);
+        let part = build(
+            &mut worker,
+            plan(vec![
+                cylinder("feat:disc", "add", 2.0 * radius, 5.0, [0.0, 0.0, 0.0], "z"),
+                raw_feature(
+                    "feat:wedge",
+                    "extrude",
+                    "add",
+                    json!({"profile": {"kind": "polygon", "points": points}, "height": 8.0, "at": [0.0, 0.0, 0.0]}),
+                ),
+            ]),
+        );
+        let wedge = 0.5 * radius * radius * (b - a).sin();
+        let expected = std::f64::consts::PI * radius * radius * 5.0 + 3.0 * wedge;
+        assert_close(part["volume"].as_f64().unwrap(), expected, "fused volume");
+        assert_eq!(part["solids"], 1, "{part}");
+        assert_export_watertight(&mut worker, &cache);
+    }
+    let _ = std::fs::remove_dir_all(cache);
+}

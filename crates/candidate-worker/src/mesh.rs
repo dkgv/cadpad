@@ -4419,6 +4419,16 @@ fn triangle_normal(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> Option<[f64; 3]> {
 /// Outward triangles for STL export in full world coordinates.
 pub fn world_triangles(shape: &Shape, pose: Pose) -> Vec<([f64; 3], [[f64; 3]; 3])> {
     let local = build_local_mesh(shape, DEFAULT_DEFLECTION);
+    // Kernel B-rep tessellation is wound outward per face by construction.
+    // Its vertices are shared across faces, so at a sharp corner the averaged
+    // vertex normal can point away from a correctly wound triangle (a thread
+    // flank meeting an end cap); re-orienting against it would flip it.
+    // transform_local_mesh already reverses winding for reflections.
+    let mut source = shape;
+    while let Shape::Transformed(transform) = source {
+        source = transform.inner.as_ref();
+    }
+    let trust_winding = matches!(source, Shape::Brep(_));
     let mut out = Vec::with_capacity(local.triangles.len() / 3);
     for triangle in local.triangles.chunks_exact(3) {
         let indices = [
@@ -4439,7 +4449,9 @@ pub fn world_triangles(shape: &Shape, pose: Pose) -> Vec<([f64; 3], [[f64; 3]; 3
             pose.rotation.mul_vec(local.normals[indices[2]]),
         ));
         let mut normal = triangle_normal(corners[0], corners[1], corners[2]);
-        if let Some(existing) = normal {
+        if let Some(existing) = normal
+            && !trust_winding
+        {
             if dot(existing, vertex_normal) < 0.0 {
                 corners.swap(1, 2);
                 normal = triangle_normal(corners[0], corners[1], corners[2]);

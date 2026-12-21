@@ -1634,3 +1634,62 @@ fn shell_m14_500_seed_v2_sweep_on_s1_s4_s6() {
     assert!(successes > 0 && collapses > 0, "expected both successes and collapses: {successes}/{collapses}");
     let _ = std::fs::remove_dir_all(cache);
 }
+
+/// Volume a 45 degree rim chamfer of size `d` removes from a circular wall of
+/// radius `r`: the corner triangle swept about the axis at its centroid.
+fn rim_chamfer_volume(r: f64, d: f64, outer: bool) -> f64 {
+    let centroid = if outer { r - d / 3.0 } else { r + d / 3.0 };
+    0.5 * d * d * 2.0 * PI * centroid
+}
+
+fn washer(hole_at: [f64; 2], axis: &str, edges: Value) -> Value {
+    plan(json!([
+        {"id": "feat:ring", "kind": "extrude", "operation": "add", "suppressed": false, "version": 1,
+         "params": {"profile": {"kind": "circle", "diameter": 51.8,
+                                "holes": [{"kind": "circle", "diameter": 8.4, "center": hole_at}]},
+                    "height": 11.2, "axis": axis, "at": [3.0, -2.0, 5.0]}},
+        {"id": "feat:chamfer", "kind": "chamfer", "suppressed": false, "version": 1,
+         "params": {"distance": 0.4, "edges": edges}},
+    ]))
+}
+
+#[test]
+fn circular_extrude_rim_chamfers_exact_volume_and_watertight() {
+    let (big, small, h, d) = (25.9, 4.2, 11.2, 0.4);
+    let plain = PI * (big * big - small * small) * h;
+    let all = plain - 2.0 * rim_chamfer_volume(big, d, true) - 2.0 * rim_chamfer_volume(small, d, false);
+    let cases = [
+        ("concentric, all edges, z", [0.0, 0.0], "z", json!("all"), all),
+        ("concentric, all edges, x", [0.0, 0.0], "x", json!("all"), all),
+        ("off-centre hole, all edges", [9.0, 4.0], "z", json!("all"), all),
+        ("concentric, top rims", [0.0, 0.0], "z", json!("top"),
+         plain - rim_chamfer_volume(big, d, true) - rim_chamfer_volume(small, d, false)),
+    ];
+    for (label, hole_at, axis, edges, expected) in cases {
+        let cache = temp_cache();
+        let mut worker = Worker::new(cache.clone(), "gen-finishes".into());
+        let part = build_part(&mut worker, washer(hole_at, axis, edges));
+        close(part["volume"].as_f64().unwrap(), expected, label);
+        // The removed hole pulls the centroid away from it, in the profile
+        // plane at the extrude's `at`.
+        let centroid_x = part["centroid"][0].as_f64().unwrap();
+        if hole_at[0] != 0.0 {
+            assert!(centroid_x < 3.0 - 1.0e-3, "{label}: centroid x {centroid_x}");
+        } else if axis == "z" {
+            close(centroid_x, 3.0, label);
+        }
+        assert_export_watertight(&mut worker, &cache);
+        let _ = std::fs::remove_dir_all(cache);
+    }
+}
+
+#[test]
+fn circular_extrude_chamfer_too_large_is_reported() {
+    let cache = temp_cache();
+    let mut worker = Worker::new(cache.clone(), "gen-finishes".into());
+    let mut too_big = washer([0.0, 0.0], "z", json!("all"));
+    too_big["parts"][0]["features"][1]["params"]["distance"] = json!(6.0);
+    let response = request(&mut worker, "build", json!({"plan": too_big, "generate_mesh": false}));
+    assert_eq!(response["error"]["data"]["code"], "CHAMFER_DISTANCE_TOO_LARGE", "{response}");
+    let _ = std::fs::remove_dir_all(cache);
+}

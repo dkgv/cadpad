@@ -21,7 +21,7 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -33,6 +33,39 @@ const MAX_MESH_BUFFER_BYTES: u64 = 16 * 1024 * 1024;
 struct CachedSolid {
     shape: Shape,
     last_used: u64,
+}
+
+/// True when the open interiors of two bounding boxes intersect; faces that
+/// merely touch do not count.
+fn bounds_interiors_overlap(a: &crate::geometry::Bounds, b: &crate::geometry::Bounds) -> bool {
+    (0..3).all(|axis| a.min[axis] < b.max[axis] - 1.0e-9 && b.min[axis] < a.max[axis] - 1.0e-9)
+}
+
+/// Add `added` to `existing`. A compound of separate solids is only correct
+/// while its solids do not overlap (its volume, area and mass are sums over
+/// children), so an added solid whose bounds reach into any existing solid is
+/// fused exactly by the B-rep kernel. Disjoint or face-touching solids, and
+/// any fuse the kernel cannot perform, accumulate as before.
+fn add_or_fuse(existing: &Shape, added: Shape, feature_id: &str) -> Shape {
+    let added_bounds = added.bounds();
+    let overlaps = match existing {
+        Shape::Compound(compound) => compound
+            .shapes
+            .iter()
+            .any(|child| bounds_interiors_overlap(&child.bounds(), &added_bounds)),
+        other => bounds_interiors_overlap(&other.bounds(), &added_bounds),
+    };
+    if overlaps
+        && let Ok(fused) = crate::brep::brep_boolean(
+            existing,
+            &added,
+            cadpad_kernel::boolean::BooleanOp::Fuse,
+            feature_id,
+        )
+    {
+        return fused;
+    }
+    crate::compound::CompoundShape::accumulate_add(existing.clone(), added)
 }
 
 fn shape_metadata_matches(fresh: &Shape, cached: &Shape) -> bool {
@@ -125,6 +158,16 @@ fn disk_solid_cached(directory: &Path, fingerprint: &str) -> bool {
         && meta.get("format").and_then(Value::as_str) == Some(FINGERPRINT_FORMAT)
 }
 
+/// True when converting the shape to a B-rep runs helical booleans.
+fn has_analytic_thread(shape: &Shape) -> bool {
+    match shape {
+        Shape::ThreadedCylinder(_) => true,
+        Shape::Transformed(transform) => has_analytic_thread(&transform.inner),
+        Shape::Compound(compound) => compound.shapes.iter().any(has_analytic_thread),
+        _ => false,
+    }
+}
+
 fn write_disk_solid(directory: &Path, fingerprint: &str, shape: &Shape) {
     let Some(path) = disk_solid_path(directory, fingerprint) else {
         return;
@@ -135,7 +178,11 @@ fn write_disk_solid(directory: &Path, fingerprint: &str, shape: &Shape) {
     if std::fs::create_dir_all(directory).is_err() {
         return;
     }
-    let cpdb_bytes = crate::cpdb::encode_shape_cpdb(shape);
+    // The stored B-rep is optional; converting a thread for it alone would
+    // cost far more than building the part.
+    let cpdb_bytes = (!has_analytic_thread(shape))
+        .then(|| crate::cpdb::encode_shape_cpdb(shape))
+        .flatten();
     let meta = json!({
         "fingerprint": fingerprint,
         "producer": PRODUCER,
@@ -413,6 +460,18 @@ struct BuildProfile {
     publication_ns: u128,
 }
 
+impl BuildProfile {
+    fn add(&mut self, other: &Self) {
+        self.feature_ns += other.feature_ns;
+        self.conversion_ns += other.conversion_ns;
+        self.final_validation_ns += other.final_validation_ns;
+        self.fingerprint_ns += other.fingerprint_ns;
+        self.mass_properties_ns += other.mass_properties_ns;
+        self.tessellation_ns += other.tessellation_ns;
+        self.publication_ns += other.publication_ns;
+    }
+}
+
 pub struct WorkerState {
     pub cache: PathBuf,
     pub generation: String,
@@ -559,151 +618,18 @@ impl WorkerState {
         let solid_cache_directory = solid_cache_directory(params);
         let mut solid_hits = 0usize;
         let mut solid_misses = 0usize;
-        for part in plan_parts {
-            let part_object = part
-                .as_object()
-                .ok_or_else(|| WorkerError::simple("Plan part must be an object"))?;
-            let part_id = part_object
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-                .ok_or_else(|| WorkerError::simple("Plan part is missing an id"))?
-                .to_owned();
-            let part_name = part_object
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or(&part_id)
-                .to_owned();
-            let features = part_object
-                .get("features")
-                .and_then(Value::as_array)
-                .ok_or_else(|| {
-                    WorkerError::simple(format!("Part `{part_name}` has no features array"))
-                })?;
-            let mut shape: Option<Shape> = None;
-            let mut step_imports = Map::new();
-            for feature in features {
-                let feature_object = feature
-                    .as_object()
-                    .ok_or_else(|| WorkerError::simple("Plan feature must be an object"))?;
-                if feature_object
-                    .get("suppressed")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                {
-                    continue;
-                }
-                let feature_id = feature_object
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("?")
-                    .to_owned();
-                let kind = feature_object
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let started = Instant::now();
-                emit_progress(&part_name, &part_id, &feature_id, &kind, "start", None);
-                let processed = if kind == "step_import" {
-                    let imported = crate::step_import::import_feature(
-                        feature,
-                        &feature_id,
-                        &source_root,
-                    )
-                    .and_then(|(imported, metadata)| {
-                        if shape.is_some() {
-                            Err(WorkerError::new(
-                                "UNSUPPORTED_OPERATION",
-                                format!(
-                                    "Feature `{feature_id}` step_import needs an empty part; imports cannot be added to existing geometry"
-                                ),
-                            )
-                            .feature(&feature_id))
-                        } else {
-                            step_imports.insert(feature_id.clone(), metadata);
-                            Ok(Some(imported))
-                        }
-                    });
-                    imported
-                } else {
-                    process_feature(feature, &shape)
-                };
-                build_profile.feature_ns = build_profile
-                    .feature_ns
-                    .saturating_add(started.elapsed().as_nanos());
-                let milliseconds = started.elapsed().as_secs_f64() * 1000.0;
-                emit_progress(
-                    &part_name,
-                    &part_id,
-                    &feature_id,
-                    &kind,
-                    "done",
-                    Some(milliseconds),
-                );
-                logs.push_str(&format!(
-                    "feature {part_name}/{feature_id} {kind} {milliseconds:.1} ms\n"
-                ));
-                let next = processed?;
-                if next.is_some() {
-                    shape = next;
-                }
-            }
-            let shape = shape.ok_or_else(|| {
-                WorkerError::simple(format!(
-                    "Part `{part_name}` failed: Part has no active features"
-                ))
-            })?;
-            // Deferred compound cuts must become exact B-rep subtraction before
-            // publication so display meshes and STEP/STL exports agree with the
-            // reported volume and topology. Conversion covers the whole
-            // compound, applying each overlapping cut to every additive child.
-            let conversion_started = Instant::now();
-            let shape = if matches!(&shape, Shape::Compound(compound) if !compound.cuts.is_empty()) {
-                match crate::brep_build::to_brep(&shape) {
-                    Some(brep) => Shape::Brep(Box::new(brep)),
-                    None => shape,
-                }
-            } else {
-                shape
-            };
-            build_profile.conversion_ns += conversion_started.elapsed().as_nanos();
-            if let Shape::CircularBlades(blades) = &shape {
-                return Err(WorkerError::new(
-                    "UNSUPPORTED_OPERATION",
-                    format!(
-                        "Part `{part_name}` has a circular blade pattern without a coaxial hub cylinder; the candidate kernel requires the hub and bore features"
-                    ),
-                )
-                .feature(&blades.pattern_feature_id));
-            }
-            // The immutable topology can be checked while its derived cache
-            // is built. Neither the cache nor the fingerprint may be published
-            // until validation succeeds.
-            let validate = || {
-                let started = Instant::now();
-                (validate_published_shape(&shape), started.elapsed().as_nanos())
-            };
-            let fingerprint = || {
-                let started = Instant::now();
-                (shape.fingerprint(), started.elapsed().as_nanos())
-            };
-            let (fingerprint, fingerprint_ns) = if matches!(&shape, Shape::Brep(b) if b.faces.len() >= 64) {
-                std::thread::scope(|scope| {
-                    let pending = scope.spawn(fingerprint);
-                    let (valid, elapsed) = validate();
-                    build_profile.final_validation_ns += elapsed;
-                    let result = pending.join();
-                    valid?;
-                    Ok::<_, WorkerError>(result.unwrap())
-                })?
-            } else {
-                let (valid, elapsed) = validate();
-                build_profile.final_validation_ns += elapsed;
-                valid?;
-                fingerprint()
-            };
-            build_profile.fingerprint_ns += fingerprint_ns;
+        for (part, prepared) in plan_parts.iter().zip(prepare_parts(plan_parts, &source_root)?) {
+            let PreparedPart {
+                id: part_id,
+                name: part_name,
+                shape,
+                fingerprint,
+                step_imports,
+                logs: part_logs,
+                profile,
+            } = prepared;
+            logs.push_str(&part_logs);
+            build_profile.add(&profile);
             let prior = self.solid_cache.remove(&fingerprint);
             let disk_hit = prior.is_none()
                 && solid_cache_directory
@@ -1746,6 +1672,251 @@ fn number_equals_one(value: Option<&Value>) -> bool {
     }
 }
 
+/// A part's finished shape, before it is matched against the solid caches.
+struct PreparedPart {
+    id: String,
+    name: String,
+    shape: Shape,
+    fingerprint: String,
+    step_imports: Map<String, Value>,
+    logs: String,
+    profile: BuildProfile,
+}
+
+/// Most parts built at once. Each holds its own geometry in memory.
+const MAX_PARALLEL_PARTS: usize = 8;
+
+/// Stack of a part-building thread; deep recursion that fits the main thread
+/// must fit here too.
+const PART_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
+
+/// Build every plan part, several at a time, in plan order. Parts do not
+/// depend on each other. One core is left for the application. On failure the
+/// error is that of the first failing part in plan order, as if they had been
+/// built one by one.
+fn prepare_parts(parts: &[Value], source_root: &str) -> Result<Vec<PreparedPart>, WorkerError> {
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let threads = cores.saturating_sub(1).clamp(1, MAX_PARALLEL_PARTS).min(parts.len());
+    if threads <= 1 {
+        return parts.iter().map(|part| prepare_part(part, source_root)).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    // Parts are claimed in order, so every part before a failed one has been
+    // claimed and is finished before the threads stop.
+    let work = || {
+        let mut done = Vec::new();
+        while !failed.load(Ordering::Relaxed) {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(part) = parts.get(index) else { break };
+            let prepared = prepare_part(part, source_root);
+            if prepared.is_err() {
+                failed.store(true, Ordering::Relaxed);
+            }
+            done.push((index, prepared));
+        }
+        done
+    };
+    let mut prepared = std::thread::scope(|scope| {
+        let handles = (0..threads)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(PART_THREAD_STACK_BYTES)
+                    .spawn_scoped(scope, work)
+                    .map_err(|error| {
+                        failed.store(true, Ordering::Relaxed);
+                        WorkerError::simple(format!("Could not start a part build thread: {error}"))
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut all = Vec::with_capacity(parts.len());
+        for handle in handles {
+            match handle.join() {
+                Ok(done) => all.extend(done),
+                Err(panic) => {
+                    failed.store(true, Ordering::Relaxed);
+                    std::panic::resume_unwind(panic)
+                }
+            }
+        }
+        Ok::<_, WorkerError>(all)
+    })?;
+    prepared.sort_by_key(|(index, _)| *index);
+    prepared.into_iter().map(|(_, part)| part).collect()
+}
+
+/// Run one plan part's features and validate and fingerprint the result.
+fn prepare_part(part: &Value, source_root: &str) -> Result<PreparedPart, WorkerError> {
+    let mut logs = String::new();
+    let mut build_profile = BuildProfile::default();
+    let part_object = part
+        .as_object()
+        .ok_or_else(|| WorkerError::simple("Plan part must be an object"))?;
+    let part_id = part_object
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| WorkerError::simple("Plan part is missing an id"))?
+        .to_owned();
+    let part_name = part_object
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or(&part_id)
+        .to_owned();
+    let features = part_object
+        .get("features")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            WorkerError::simple(format!("Part `{part_name}` has no features array"))
+        })?;
+    let mut shape: Option<Shape> = None;
+    let mut step_imports = Map::new();
+    let features = heal_profile_corners(features);
+    for feature in &features {
+        let feature_object = feature
+            .as_object()
+            .ok_or_else(|| WorkerError::simple("Plan feature must be an object"))?;
+        if feature_object
+            .get("suppressed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let feature_id = feature_object
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+            .to_owned();
+        let kind = feature_object
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let started = Instant::now();
+        emit_progress(&part_name, &part_id, &feature_id, &kind, "start", None);
+        let processed = if kind == "step_import" {
+            let imported = crate::step_import::import_feature(
+                feature,
+                &feature_id,
+                source_root,
+            )
+            .and_then(|(imported, metadata)| {
+                if shape.is_some() {
+                    Err(WorkerError::new(
+                        "UNSUPPORTED_OPERATION",
+                        format!(
+                            "Feature `{feature_id}` step_import needs an empty part; imports cannot be added to existing geometry"
+                        ),
+                    )
+                    .feature(&feature_id))
+                } else {
+                    step_imports.insert(feature_id.clone(), metadata);
+                    Ok(Some(imported))
+                }
+            });
+            imported
+        } else {
+            process_feature(feature, &shape)
+        };
+        build_profile.feature_ns = build_profile
+            .feature_ns
+            .saturating_add(started.elapsed().as_nanos());
+        let milliseconds = started.elapsed().as_secs_f64() * 1000.0;
+        emit_progress(
+            &part_name,
+            &part_id,
+            &feature_id,
+            &kind,
+            "done",
+            Some(milliseconds),
+        );
+        logs.push_str(&format!(
+            "feature {part_name}/{feature_id} {kind} {milliseconds:.1} ms\n"
+        ));
+        let next = processed?;
+        if next.is_some() {
+            shape = next;
+        }
+    }
+    let shape = shape.ok_or_else(|| {
+        WorkerError::simple(format!(
+            "Part `{part_name}` failed: Part has no active features"
+        ))
+    })?;
+    // Deferred compound cuts must become exact B-rep subtraction before
+    // publication so display meshes and STEP/STL exports agree with the
+    // reported volume and topology. Conversion covers the whole
+    // compound, applying each overlapping cut to every additive child.
+    let conversion_started = Instant::now();
+    let shape = match &shape {
+        Shape::Compound(compound) if !compound.cuts.is_empty() => {
+            match crate::brep_build::to_brep(&shape) {
+                Some(brep) => Shape::Brep(Box::new(brep)),
+                // Publishing the compound as is would show and export
+                // the part without its cuts. Cut the children each
+                // tool overlaps instead, or fail with the reason.
+                None => crate::brep_build::apply_compound_cuts_per_child(compound)?,
+            }
+        }
+        _ => shape,
+    };
+    build_profile.conversion_ns += conversion_started.elapsed().as_nanos();
+    if let Shape::CircularBlades(blades) = &shape {
+        return Err(WorkerError::new(
+            "UNSUPPORTED_OPERATION",
+            format!(
+                "Part `{part_name}` has a circular blade pattern without a coaxial hub cylinder; the candidate kernel requires the hub and bore features"
+            ),
+        )
+        .feature(&blades.pattern_feature_id));
+    }
+    // The immutable topology can be checked while its derived cache
+    // is built. Neither the cache nor the fingerprint may be published
+    // until validation succeeds.
+    let validate = || {
+        let started = Instant::now();
+        (validate_published_shape(&shape), started.elapsed().as_nanos())
+    };
+    // The first fingerprint of a deferred B-rep materializes its cache
+    // (mass properties, tessellation); report a failure there as a
+    // build error rather than panicking the worker.
+    let fingerprint = || {
+        let started = Instant::now();
+        let fingerprint = match &shape {
+            Shape::Brep(brep) => brep.try_fingerprint(),
+            other => Ok(other.fingerprint()),
+        };
+        (fingerprint, started.elapsed().as_nanos())
+    };
+    let (fingerprint, fingerprint_ns) = if matches!(&shape, Shape::Brep(b) if b.faces.len() >= 64) {
+        std::thread::scope(|scope| {
+            let pending = scope.spawn(fingerprint);
+            let (valid, elapsed) = validate();
+            build_profile.final_validation_ns += elapsed;
+            let result = pending.join();
+            valid?;
+            Ok::<_, WorkerError>(result.unwrap())
+        })?
+    } else {
+        let (valid, elapsed) = validate();
+        build_profile.final_validation_ns += elapsed;
+        valid?;
+        fingerprint()
+    };
+    let fingerprint = fingerprint?;
+    build_profile.fingerprint_ns += fingerprint_ns;
+    Ok(PreparedPart {
+        id: part_id,
+        name: part_name,
+        shape,
+        fingerprint,
+        step_imports,
+        logs,
+        profile: build_profile,
+    })
+}
+
 fn emit_progress(
     part_name: &str,
     part_id: &str,
@@ -1818,32 +1989,16 @@ fn apply_box_cut_to_holed_box(
         let result = boolean.apply(tool, "cut", feature_id)?;
         return Ok(Shape::BooleanBox(result));
     }
-    if distance < hole.radius - eps {
-        return Err(WorkerError::new(
-            "UNSUPPORTED_OPERATION",
-            format!(
-                "Feature `{feature_id}` box cut overlaps the holed box cylinder only partially; a cut on a holed box must remove the whole hole or stay clear of it"
-            ),
-        )
-        .feature(feature_id));
-    }
-    if distance < hole.radius + 1.0e-7 {
-        return Err(WorkerError::new(
-            "UNSUPPORTED_OPERATION",
-            format!(
-                "Feature `{feature_id}` box cut is tangent to the holed box cylinder; tangencies are not supported by the candidate kernel"
-            ),
-        )
-        .feature(feature_id));
-    }
-    if !axial_contains {
-        return Err(WorkerError::new(
-            "UNSUPPORTED_OPERATION",
-            format!(
-                "Feature `{feature_id}` box cut leaves the holed box cylinder standing but does not pass through the full box thickness"
-            ),
-        )
-        .feature(feature_id));
+    // The analytic profiled-box result only covers a through cut that stays
+    // clear of the hole. Partial overlaps, tangency and partial-depth cuts
+    // are exact B-rep subtractions.
+    if distance < hole.radius + 1.0e-7 || !axial_contains {
+        return crate::brep::brep_boolean(
+            &Shape::BoxWithHoles(holed.clone()),
+            &Shape::Box(tool.clone()),
+            cadpad_kernel::boolean::BooleanOp::Cut,
+            feature_id,
+        );
     }
     crate::finish::ProfiledBoxShape::box_cut(base, hole, tool, feature_id)
         .map(Shape::ProfiledBox)
@@ -2539,10 +2694,7 @@ fn process_feature(
                 .map(Some);
             }
             if operation == "add" {
-                return Ok(Some(crate::compound::CompoundShape::accumulate_add(
-                    existing.clone(),
-                    Shape::Cylinder(cylinder),
-                )));
+                return Ok(Some(add_or_fuse(existing, Shape::Cylinder(cylinder), &feature_id)));
             }
         }
     }
@@ -2645,19 +2797,19 @@ fn process_feature(
         };
         // A B-rep bounds query populates its entire display and mass cache.
         // Defer it until overlap actually decides whether to fuse.
+        // An accumulated compound is tested child by child: its overall
+        // bounds span gaps between disjoint solids.
         let overlaps = || {
-            let existing_bounds = existing.bounds();
             let added_bounds = added.bounds();
-            (0..3).all(|axis| {
-                existing_bounds.min[axis] < added_bounds.max[axis] - 1.0e-9
-                    && added_bounds.min[axis] < existing_bounds.max[axis] - 1.0e-9
-            })
+            match existing {
+                Shape::Compound(compound) => compound
+                    .shapes
+                    .iter()
+                    .any(|child| bounds_interiors_overlap(&child.bounds(), &added_bounds)),
+                other => bounds_interiors_overlap(&other.bounds(), &added_bounds),
+            }
         };
-        let existing_is_accumulated_compound = matches!(existing, Shape::Compound(_));
-        if matches!(existing, Shape::Brep(_))
-            || operation == "fuse"
-            || (!existing_is_accumulated_compound && overlaps())
-        {
+        if matches!(existing, Shape::Brep(_)) || operation == "fuse" || overlaps() {
             match crate::brep::brep_boolean(
                 existing,
                 &added,
@@ -2792,10 +2944,7 @@ fn process_feature(
         if !matches!(existing, Shape::Box(_) | Shape::BooleanBox(_))
             && matches!(operation, "add" | "fuse")
         {
-            return Ok(Some(crate::compound::CompoundShape::accumulate_add(
-                existing.clone(),
-                Shape::Box(tool),
-            )));
+            return Ok(Some(add_or_fuse(existing, Shape::Box(tool), &feature_id)));
         }
         let boolean = match existing {
             Shape::Box(base) => BooleanBoxShape::from_box(base),
@@ -4953,6 +5102,115 @@ fn parse_transform(
         translate[2] + about[2] - rotated_about[2],
     ];
     Ok((rotation, translation))
+}
+
+/// Largest distance a polygon extrude corner is moved onto the circle of a
+/// cylinder feature of the same part. Profiles authored to four decimals
+/// put corners meant to lie on a circle up to a few 1e-5 mm off it, and the
+/// booleans then meet slivers and stub edges far below any tolerance they
+/// can resolve.
+const PROFILE_HEAL_TOLERANCE: f64 = 1.0e-4;
+
+/// The part's features with every polygon extrude corner that lies within
+/// [`PROFILE_HEAL_TOLERANCE`] of the circle of a cylinder feature about a
+/// parallel axis, where the two overlap or touch along that axis, moved
+/// exactly onto the circle (the nearest such circle). Corners already on a
+/// circle and everything else are unchanged; features that do not parse are
+/// left for the build to report.
+fn heal_profile_corners(features: &[Value]) -> Vec<Value> {
+    fn direction(axis: crate::primitives::Axis) -> [f64; 3] {
+        use crate::primitives::Axis;
+        match axis {
+            Axis::X => [1.0, 0.0, 0.0],
+            Axis::NegX => [-1.0, 0.0, 0.0],
+            Axis::Y => [0.0, 1.0, 0.0],
+            Axis::NegY => [0.0, -1.0, 0.0],
+            Axis::Z => [0.0, 0.0, 1.0],
+            Axis::NegZ => [0.0, 0.0, -1.0],
+        }
+    }
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let active = |feature: &Value| {
+        !feature.get("suppressed").and_then(Value::as_bool).unwrap_or(false)
+    };
+    let params_of = |feature: &Value| feature.get("params").and_then(Value::as_object).cloned();
+    // Circles as (axis direction, base centre, radius, height).
+    let circles: Vec<([f64; 3], [f64; 3], f64, f64)> = features
+        .iter()
+        .filter(|feature| active(feature))
+        .filter(|feature| feature.get("kind").and_then(Value::as_str) == Some("cylinder"))
+        .filter_map(|feature| parse_cylinder(&params_of(feature)?, "heal").ok())
+        .map(|cylinder| (direction(cylinder.axis), cylinder.base, cylinder.radius, cylinder.height))
+        .collect();
+    if circles.is_empty() {
+        return features.to_vec();
+    }
+    features
+        .iter()
+        .map(|feature| {
+            let mut feature = feature.clone();
+            if !active(&feature)
+                || feature.get("kind").and_then(Value::as_str) != Some("extrude")
+                || feature.pointer("/params/profile/kind").and_then(Value::as_str) != Some("polygon")
+            {
+                return feature;
+            }
+            let Some(extrude) = params_of(&feature).and_then(|params| parse_extrude(&params, "heal").ok())
+            else {
+                return feature;
+            };
+            let (u, v, d) = extrude.frame();
+            let (s0, s1) = extrude.s_range();
+            let base_s = dot(extrude.at, d);
+            let (lo, hi) = (base_s + s0.min(s1), base_s + s0.max(s1));
+            let near: Vec<([f64; 2], f64)> = circles
+                .iter()
+                .filter(|(axis, ..)| dot(*axis, d).abs() >= 1.0 - 1.0e-12)
+                .filter(|(axis, base, _, height)| {
+                    let a = dot(*base, d);
+                    let b = a + height * dot(*axis, d);
+                    a.min(b) <= hi + PROFILE_HEAL_TOLERANCE && a.max(b) >= lo - PROFILE_HEAL_TOLERANCE
+                })
+                .map(|(_, base, radius, _)| {
+                    let offset = [base[0] - extrude.at[0], base[1] - extrude.at[1], base[2] - extrude.at[2]];
+                    ([dot(offset, u), dot(offset, v)], *radius)
+                })
+                .collect();
+            if near.is_empty() {
+                return feature;
+            }
+            let Some(points) = feature
+                .pointer_mut("/params/profile/points")
+                .and_then(Value::as_array_mut)
+            else {
+                return feature;
+            };
+            for point in points {
+                let Some(pair) = point.as_array() else { continue };
+                let (Some(x), Some(y)) = (
+                    pair.first().and_then(Value::as_f64),
+                    pair.get(1).and_then(Value::as_f64),
+                ) else {
+                    continue;
+                };
+                let best = near
+                    .iter()
+                    .filter_map(|(center, radius)| {
+                        let (dx, dy) = (x - center[0], y - center[1]);
+                        let length = (dx * dx + dy * dy).sqrt();
+                        let off = (length - radius).abs();
+                        (length > 0.0 && off > 0.0 && off <= PROFILE_HEAL_TOLERANCE).then(|| {
+                            (off, [center[0] + dx * radius / length, center[1] + dy * radius / length])
+                        })
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0));
+                if let Some((_, [hx, hy])) = best {
+                    *point = serde_json::json!([hx, hy]);
+                }
+            }
+            feature
+        })
+        .collect()
 }
 
 fn parse_extrude(

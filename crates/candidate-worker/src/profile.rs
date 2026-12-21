@@ -986,7 +986,9 @@ fn arc_sweep(center: [f64; 2], start: [f64; 2], mid: [f64; 2], end: [f64; 2]) ->
         }
         let mid_sweep = normalized(m - a);
         if mid_sweep > sweep {
-            sweep = TAU - sweep;
+            // The mid point is not on the counter-clockwise arc: the arc runs
+            // clockwise the other way round.
+            sweep -= TAU;
         }
     } else {
         sweep = -normalized(a - b);

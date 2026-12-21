@@ -2530,6 +2530,9 @@ impl LoftShape {
                 .feature(feature_id));
             }
         }
+        let base_rings: Vec<Vec<[f64; 3]>> = if let Some(rings) = vertex_matched_rings(sections) {
+            rings
+        } else {
         // Collect every section vertex breakpoint so corners stay exact and
         // all rings share one correspondence parameterization.
         let mut breaks = vec![0.0, 1.0];
@@ -2584,10 +2587,11 @@ impl LoftShape {
             .feature(feature_id));
         }
 
-        let base_rings: Vec<Vec<[f64; 3]>> = sections
+        sections
             .iter()
             .map(|section| build_profile_ring(section, &parameters))
-            .collect::<Vec<_>>();
+            .collect::<Vec<_>>()
+        };
 
         let mut rings: Vec<Vec<[f64; 3]>> = Vec::new();
         if let Some(guide) = guide {
@@ -2653,6 +2657,21 @@ impl LoftShape {
             sections: Vec::new(),
             feature_id: feature_id.to_owned(),
             general: Some(section_loft),
+        })
+    }
+
+    /// The same general loft through replacement rings (same count and
+    /// sample layout), e.g. after healing them against another solid.
+    pub(crate) fn from_rings(
+        loft: &Self,
+        rings: Vec<Vec<[f64; 3]>>,
+    ) -> Result<Self, WorkerError> {
+        Ok(Self {
+            base: loft.base,
+            axis: loft.axis,
+            sections: loft.sections.clone(),
+            feature_id: loft.feature_id.clone(),
+            general: Some(build_section_loft(rings, &loft.feature_id)?),
         })
     }
 
@@ -3021,6 +3040,51 @@ impl LoftShape {
         }
         roles
     }
+}
+
+/// Samples per profile edge in a section ring.
+const LOFT_EDGE_SAMPLES: usize = 32;
+
+/// Rings for sections that are all polygons with the same number of edges:
+/// vertex `k` of every section corresponds, as in a CAD ruled loft through
+/// matching polylines, and each edge is sampled uniformly. Arc-length
+/// correspondence would instead tie a corner of one section to the middle of
+/// an edge of the next, twisting every face. `None` when sections differ in
+/// edge count or have curved edges; those keep arc-length correspondence.
+fn vertex_matched_rings(sections: &[LoftProfileSection]) -> Option<Vec<Vec<[f64; 3]>>> {
+    let edges = sections.first()?.profile.outer.segments.len();
+    let matched = edges >= 3
+        && sections.iter().all(|section| {
+            let segments = &section.profile.outer.segments;
+            segments.len() == edges
+                && segments
+                    .iter()
+                    .all(|segment| matches!(segment, crate::profile::ProfileSegment::Line { .. }))
+                && segments.iter().map(|segment| segment.length()).sum::<f64>() > 1.0e-12
+        });
+    if !matched {
+        return None;
+    }
+    let rings = sections
+        .iter()
+        .map(|section| {
+            let segments = &section.profile.outer.segments;
+            let total: f64 = segments.iter().map(|segment| segment.length()).sum();
+            let mut cumulative = 0.0;
+            let mut parameters = Vec::with_capacity(edges * LOFT_EDGE_SAMPLES);
+            for segment in segments {
+                let length = segment.length();
+                for step in 0..LOFT_EDGE_SAMPLES {
+                    parameters.push(
+                        (cumulative + length * step as f64 / LOFT_EDGE_SAMPLES as f64) / total,
+                    );
+                }
+                cumulative += length;
+            }
+            build_profile_ring(section, &parameters)
+        })
+        .collect();
+    Some(rings)
 }
 
 fn build_profile_ring(section: &LoftProfileSection, parameters: &[f64]) -> Vec<[f64; 3]> {

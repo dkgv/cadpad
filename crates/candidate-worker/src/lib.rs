@@ -21,6 +21,7 @@ pub mod mesh;
 pub mod model;
 pub mod plan;
 pub mod primitives;
+pub mod prism;
 pub mod profile;
 pub mod protocol;
 pub mod rotor;
