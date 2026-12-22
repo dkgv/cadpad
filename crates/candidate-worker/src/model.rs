@@ -964,6 +964,7 @@ impl WorkerState {
                 })
                 .ok_or_else(|| WorkerError::simple(format!("Unknown instance {instance_id}")))?;
             let labels = semantic_labels(occurrence, entity_id);
+            let position = occurrence.pose.translation;
             if entity_id.starts_with("part:")
                 || entity_id == occurrence.name
                 || entity_id == occurrence.occurrence_id
@@ -972,7 +973,7 @@ impl WorkerState {
             {
                 let bounds = occurrence.shape.rotated_bounds(occurrence.rotation);
                 let mut item =
-                    base_inspect_item(reference, bounds, [0.0, 0.0, 0.0], labels, "part");
+                    base_inspect_item(reference, bounds, [0.0, 0.0, 0.0], labels, "part", position);
                 item["volume"] = occurrence.part["volume"].clone();
                 item["area"] = occurrence.part["area"].clone();
                 item["face_count"] = occurrence.part["face_count"].clone();
@@ -997,7 +998,7 @@ impl WorkerState {
                     .shape
                     .face_rotated_bounds(index, occurrence.rotation);
                 let center = occurrence.rotation.mul_vec(info.center);
-                let mut item = base_inspect_item(reference, bounds, center, labels, "face");
+                let mut item = base_inspect_item(reference, bounds, center, labels, "face", position);
                 item["surface_type"] = json!(info.surface_type);
                 item["area"] = json!(info.area);
                 if let Some(normal) = info.normal {
@@ -1027,7 +1028,7 @@ impl WorkerState {
                     .shape
                     .edge_rotated_bounds(index, occurrence.rotation);
                 let center = occurrence.rotation.mul_vec(info.center);
-                let mut item = base_inspect_item(reference, bounds, center, labels, "edge");
+                let mut item = base_inspect_item(reference, bounds, center, labels, "edge", position);
                 item["curve_type"] = json!(info.curve_type);
                 item["length"] = json!(info.length);
                 if let Some(radius) = info.radius {
@@ -8001,14 +8002,15 @@ fn base_inspect_item(
     center: [f64; 3],
     semantic_labels: Vec<String>,
     kind: &str,
+    position: [f64; 3],
 ) -> Value {
     json!({
         "reference": reference,
         "bounds": bounds.json(),
         "center": center,
         "coordinate_space": "part_local",
-        "world_bounds": bounds.json(),
-        "world_center": center,
+        "world_bounds": bounds.translated(position).json(),
+        "world_center": std::array::from_fn::<f64, 3, _>(|axis| center[axis] + position[axis]),
         "semantic_labels": semantic_labels,
         "kind": kind,
     })
