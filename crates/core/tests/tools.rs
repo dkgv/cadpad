@@ -238,7 +238,6 @@ async fn get_project_sections_and_null_omission_reduce_payload_and_match_schema(
     // Optional null fields are omitted from the top-level Project envelope.
     for key in [
         "display_error",
-        "model_entry",
         "project_directory",
         "saved_revision",
     ] {
@@ -247,6 +246,11 @@ async fn get_project_sections_and_null_omission_reduce_payload_and_match_schema(
             "expected null field {key} to be omitted"
         );
     }
+    // A new workspace starts as a native document.
+    assert_eq!(
+        full["model_entry"],
+        json!({"entry": full["entry_point"], "builder": "$native"})
+    );
     assert!(full.get("model").is_some());
     assert!(full.get("activity").is_some());
 
@@ -752,7 +756,7 @@ async fn k04_inspect_bounds_entity_count() {
 #[test]
 fn k07_followups_cover_required_prompts_and_trust_rules() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../scripts/procedural-eval/followups.jsonl");
+        .join("tests/fixtures/native-followups.jsonl");
     let body = std::fs::read_to_string(&path).unwrap();
     let cases: Vec<Value> = body
         .lines()
@@ -823,7 +827,7 @@ fn k07_followup_edits_touch_only_allowed_fixture_owners() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/procedural");
     let followups: Vec<Value> = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../scripts/procedural-eval/followups.jsonl"),
+            .join("tests/fixtures/native-followups.jsonl"),
     )
     .unwrap()
     .lines()

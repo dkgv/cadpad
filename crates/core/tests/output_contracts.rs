@@ -267,33 +267,46 @@ async fn source_contracts_cover_revision_draft_cumulative_edits_and_persistence(
         .await
         .unwrap();
     assert!(read.is_valid(&original));
+    // Native documents change through edit_native only.
+    let refused = core
+        .update_source(
+            &ws,
+            revision,
+            None,
+            BTreeMap::from([(path.to_string(), "{}".to_string())]),
+            "user",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), "INVALID_REQUEST");
+    let notes = "notes.py";
     let source = "# café ⚙\n";
     let draft = core
         .update_source(
             &ws,
             revision,
             None,
-            BTreeMap::from([(path.to_string(), source.to_string())]),
+            BTreeMap::from([(notes.to_string(), source.to_string())]),
             "user",
         )
         .await
         .unwrap();
-    let edited = core
+    let added = core
         .dispatch(
             &actor,
             "read_source",
-            json!({"workspace_id":ws,"version":draft.id,"path":path}),
+            json!({"workspace_id":ws,"version":draft.id,"path":notes}),
         )
         .await
         .unwrap();
-    assert!(read.is_valid(&edited));
-    assert_eq!(edited["source"], source);
-    assert_ne!(edited["hash"], original["hash"]);
+    assert!(read.is_valid(&added));
+    assert_eq!(added["source"], source);
+    assert_ne!(added["hash"], original["hash"]);
     let hits = core
         .dispatch(
             &actor,
             "search_source",
-            json!({"workspace_id":ws,"version":draft.id,"path":path,"query":"café"}),
+            json!({"workspace_id":ws,"version":draft.id,"path":notes,"query":"café"}),
         )
         .await
         .unwrap();
@@ -310,22 +323,20 @@ async fn source_contracts_cover_revision_draft_cumulative_edits_and_persistence(
         .await
         .unwrap();
     assert!(cumulative.inputs.files.contains_key("helper.py"));
-    assert_eq!(cumulative.inputs.files[path], source);
-    let reverted = core
+    assert_eq!(cumulative.inputs.files[notes], source);
+    let edited = core
         .update_source(
             &ws,
             revision,
             Some(&draft.id),
-            BTreeMap::from([(
-                path.to_string(),
-                original["source"].as_str().unwrap().to_string(),
-            )]),
+            BTreeMap::from([(notes.to_string(), "# plain\n".to_string())]),
             "user",
         )
         .await
         .unwrap();
-    assert_eq!(reverted.inputs.files[path], original["source"]);
-    assert_eq!(reverted.inputs.files["helper.py"], "value = 42\n");
+    assert_eq!(edited.inputs.files[notes], "# plain\n");
+    assert_eq!(edited.inputs.files["helper.py"], "value = 42\n");
+    assert_eq!(edited.inputs.files[path], original["source"]);
     let mut broken = original.clone();
     broken.as_object_mut().unwrap().remove("source");
     assert!(!read.is_valid(&broken));
