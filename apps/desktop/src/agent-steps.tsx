@@ -58,10 +58,12 @@ function ChatLink({ label, href, link }: { label: string; href: string; link?: M
 
 function inline(text: string, key: string, link?: ModelLinkProps): React.ReactNode[] {
   // `code`, **bold**, *em* / _em_, [label](url). Only `cadpad:` targets act; other links render as their label.
-  const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\s][^*\n]*\*|_[^_\s][^_\n]*_|\[[^\]\n]+\]\([^)\s]+\))/g;
+  const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\s][^*\n]*\*|_[^_\s][^_\n]*_(?!\w)|\[[^\]\n]+\]\([^)\s]+\))/g;
   const out: React.ReactNode[] = [];
   let last = 0, match: RegExpExecArray | null, index = 0;
   while ((match = pattern.exec(text))) {
+    // An underscore inside a name (toe_low_neg) is not emphasis.
+    if (match[0][0] === '_' && match.index > 0 && /\w/.test(text[match.index - 1])) { pattern.lastIndex = match.index + 1; continue; }
     if (match.index > last) out.push(text.slice(last, match.index));
     const token = match[0], k = `${key}-${index++}`;
     if (token.startsWith('`')) {
