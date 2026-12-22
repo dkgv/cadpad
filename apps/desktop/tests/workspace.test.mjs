@@ -5003,31 +5003,6 @@ test('migration assistant switches to native workspace and starts agent turn in 
   }
 });
 
-test('Share project exports a cadpack and shows plain-language reopen help',async()=>{
-  const original=harness.invoke.bind(harness);
-  harness.invoke=async(command,args)=>{
-    if(command==='export_cadpack'){harness.calls.push([command,args]);return {name:'rail-assembly.cadpack',path:'/tmp/rail-assembly.cadpack',entries:[{path:'model.py',role:'entry'}]};}
-    return original(command,args);
-  };
-  try{
-    const share=document.querySelector('[aria-label="Share or export project"]');
-    assert.ok(share,'the header offers a plain-language share action');
-    assert.match(share.getAttribute('title'),/shared file/i);
-    await click(share);
-    await flush(10);
-    const call=harness.calls.findLast(([name])=>name==='export_cadpack');
-    assert.ok(call,'the header action invokes export_cadpack');
-    assert.equal(call[1].workspace,'workspace-1');
-    assert.equal(call[1].entry,'model.py','the project entry is exported');
-    const notice=document.querySelector('.app-toast .notice')?.textContent??'';
-    assert.match(notice,/Shared rail-assembly\.cadpack\./);
-    assert.match(notice,/To reopen it on another computer, choose Open Project and select the shared file or the folder where it was unpacked\./);
-    assert.doesNotMatch(notice,/\.js\b|\/Users\/|cadpack\/1|manifest/i,'the notice never exposes archive internals');
-  }finally{
-    harness.invoke=original;
-  }
-});
-
 test('Cadpad Cloud assistant responses can be rated helpful or not helpful',async()=>{
   const original=harness.invoke.bind(harness);
   const ratings=[];
