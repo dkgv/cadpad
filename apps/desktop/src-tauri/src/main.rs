@@ -7,8 +7,9 @@ mod menus;
 use builtin::{
     agent_chat, agent_conversation, agent_models, agent_rate_message, agent_revert_chat,
     agent_settings, agent_start, agent_stop, agent_turn, cloud_account, cloud_cancel_generate,
-    cloud_generate, cloud_history, cloud_import_variant, cloud_job, cloud_prepare_variants,
-    cloud_rate_generation, cloud_settings, cloud_sign_in,
+    cloud_devices, cloud_generate, cloud_history, cloud_import_variant, cloud_job,
+    cloud_prepare_variants, cloud_rate_generation, cloud_revoke_device, cloud_settings,
+    cloud_sign_in,
     configure_agent, connect_agent, forget_agent_key, forget_cloud_key, set_agent_max_reply_tokens,
     set_agent_turn_timeout,
 };
@@ -303,9 +304,10 @@ async fn start_services(app: &AppHandle) -> Result<(), Box<dyn std::error::Error
         }),
     )
     .await?;
-    let cloud = cadpad_agent::cloud::CloudService::open(std::sync::Arc::new(
-        cadpad_agent::credentials::CadpadCloudCredentials,
-    ))
+    let cloud = cadpad_agent::cloud::CloudService::open_with_data_dir(
+        std::sync::Arc::new(cadpad_agent::credentials::CadpadCloudCredentials),
+        app_data.join("cloud"),
+    )
     .await?;
     app.manage(agent);
     app.manage(cloud);
@@ -440,6 +442,8 @@ fn main() {
             connect_agent,
             cloud_settings,
             cloud_account,
+            cloud_devices,
+            cloud_revoke_device,
             cloud_history,
             forget_cloud_key,
             cloud_sign_in,

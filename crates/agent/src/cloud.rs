@@ -158,6 +158,7 @@ pub struct CloudService {
     endpoints: Endpoints,
     credentials: Arc<dyn Credentials>,
     http: reqwest::Client,
+    device_id: String,
 }
 
 pub(crate) const SESSION_EXPIRED_MESSAGE: &str =
@@ -176,6 +177,25 @@ async fn wait_cancel(cancel: &mut tokio::sync::watch::Receiver<bool>) {
 
 impl CloudService {
     pub async fn open(credentials: Arc<dyn Credentials>) -> Result<Self> {
+        Self::open_with_optional_dir(credentials, default_device_dir()).await
+    }
+
+    pub async fn open_with_data_dir(
+        credentials: Arc<dyn Credentials>,
+        data_dir: std::path::PathBuf,
+    ) -> Result<Self> {
+        Self::open_with_optional_dir(credentials, Some(data_dir)).await
+    }
+
+    async fn open_with_optional_dir(
+        credentials: Arc<dyn Credentials>,
+        data_dir: Option<std::path::PathBuf>,
+    ) -> Result<Self> {
+        let device_id = tokio::task::spawn_blocking(move || {
+            load_or_create_device_id(data_dir.as_deref())
+        })
+        .await
+        .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string());
         Ok(Self {
             endpoints: Endpoints::resolve(),
             credentials,
@@ -183,6 +203,7 @@ impl CloudService {
                 .timeout(Duration::from_secs(30))
                 .build()
                 .map_err(|error| Error::domain("NETWORK_ERROR", error.to_string()))?,
+            device_id,
         })
     }
 
@@ -226,9 +247,16 @@ impl CloudService {
             base_url,
             auth_frontend_url,
         } = self.endpoints.clone();
+        let device_payload = json!({
+            "device_id": self.device_id,
+            "device_name": device_name(),
+            "platform": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+            "app_version": env!("CARGO_PKG_VERSION"),
+        });
         let response = self
             .http
             .post(format!("{base_url}/v1/auth/device"))
+            .json(&device_payload)
             .send()
             .await
             .map_err(network)?;
@@ -361,6 +389,56 @@ impl CloudService {
                 format!("Invalid account response: {error}"),
             )
         })
+    }
+
+    /// Signed-in devices for the current account from `GET /v1/account/devices`.
+    pub async fn devices(&self) -> Result<Value> {
+        let api_key = self.api_key().await?;
+        let response = self
+            .http
+            .get(format!("{}/v1/account/devices", self.endpoints.base_url))
+            .header("Authorization", format!("Bearer {}", api_key.expose()))
+            .send()
+            .await
+            .map_err(network)?;
+        let status = response.status();
+        let body = response.bytes().await.map_err(network)?;
+        if !status.is_success() {
+            return Err(self.response_error(status.as_u16(), &body).await);
+        }
+        serde_json::from_slice(&body).map_err(|error| {
+            Error::domain(
+                "NETWORK_ERROR",
+                format!("Invalid devices response: {error}"),
+            )
+        })
+    }
+
+    /// Revoke one signed-in device via `DELETE /v1/account/devices/{id}`.
+    pub async fn revoke_device(&self, id: &str) -> Result<()> {
+        let id = id.trim();
+        if id.is_empty()
+            || id.contains('/')
+            || id.contains('?')
+            || id.contains('#')
+            || id.chars().any(char::is_control)
+        {
+            return Err(Error::domain("INVALID_PARAMETER", "Invalid device ID"));
+        }
+        let api_key = self.api_key().await?;
+        let response = self
+            .http
+            .delete(format!("{}/v1/account/devices/{id}", self.endpoints.base_url))
+            .header("Authorization", format!("Bearer {}", api_key.expose()))
+            .send()
+            .await
+            .map_err(network)?;
+        let status = response.status();
+        let body = response.bytes().await.map_err(network)?;
+        if !status.is_success() {
+            return Err(self.response_error(status.as_u16(), &body).await);
+        }
+        Ok(())
     }
 
     /// Recent image→CAD jobs for the signed-in key, newest first.
@@ -717,13 +795,80 @@ impl CloudService {
     /// credential so the app returns to its signed-out state and can mint a
     /// fresh key through browser sign-in.
     async fn response_error(&self, status: u16, body: &[u8]) -> Error {
-        if status == 401 {
+        if status == 401
+            && serde_json::from_slice::<Value>(body).is_ok_and(|value| {
+                value.pointer("/error/code").and_then(Value::as_str) == Some("unauthorized")
+            })
+        {
             let credentials = self.credentials.clone();
             let _ = tokio::task::spawn_blocking(move || credentials.delete()).await;
             return Error::domain("LLM_NOT_CONFIGURED", SESSION_EXPIRED_MESSAGE);
         }
         api_error(status, body)
     }
+}
+
+fn default_device_dir() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .map(|home| home.join("Library/Application Support/cadpad/cloud"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA")
+            .map(std::path::PathBuf::from)
+            .map(|root| root.join("cadpad/cloud"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config")))
+            .map(|root| root.join("cadpad/cloud"))
+    }
+}
+
+fn load_or_create_device_id(dir: Option<&std::path::Path>) -> String {
+    let Some(dir) = dir else {
+        return uuid::Uuid::new_v4().to_string();
+    };
+    let path = dir.join("device_id");
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let trimmed = existing.trim();
+        if uuid::Uuid::parse_str(trimmed).is_ok() {
+            return trimmed.to_string();
+        }
+    }
+    let generated = uuid::Uuid::new_v4().to_string();
+    if std::fs::create_dir_all(dir).is_ok() {
+        let _ = std::fs::write(&path, &generated);
+    }
+    generated
+}
+
+fn device_name() -> String {
+    let from_env = std::env::var("HOSTNAME")
+        .ok()
+        .or_else(|| std::env::var("COMPUTERNAME").ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let raw = from_env
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+                .and_then(|output| String::from_utf8(output.stdout).ok())
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or_else(|| std::env::consts::OS.to_string());
+    raw.chars()
+        .filter(|ch| !ch.is_control())
+        .take(128)
+        .collect()
 }
 
 fn open_browser(url: &str) -> Result<()> {
@@ -847,6 +992,7 @@ mod tests {
             },
             credentials: Arc::new(TestCredentials("cpd_test".into())),
             http: reqwest::Client::new(),
+            device_id: "00000000-0000-4000-8000-000000000001".into(),
         };
         let result = cloud
             .rate_chat_response("conv-1", "turn-1", -1)
@@ -910,6 +1056,7 @@ mod tests {
             },
             credentials: Arc::new(TestCredentials("cpd_test".into())),
             http: reqwest::Client::new(),
+            device_id: "00000000-0000-4000-8000-000000000001".into(),
         };
         cloud
             .rate_image_job(
@@ -1007,6 +1154,7 @@ mod tests {
             },
             credentials: credentials.clone(),
             http: reqwest::Client::new(),
+            device_id: "00000000-0000-4000-8000-000000000001".into(),
         };
         let error = cloud.account().await.unwrap_err();
         assert_eq!(error.code(), "LLM_NOT_CONFIGURED");
@@ -1094,6 +1242,7 @@ mod tests {
             },
             credentials: Arc::new(TestCredentials("cpd_test".into())),
             http: reqwest::Client::new(),
+            device_id: "00000000-0000-4000-8000-000000000001".into(),
         };
         let (sender, receive) = tokio::sync::watch::channel(false);
         let generation = tokio::spawn(async move {
@@ -1146,6 +1295,7 @@ mod tests {
             },
             credentials: credentials.clone(),
             http: reqwest::Client::new(),
+            device_id: "00000000-0000-4000-8000-000000000001".into(),
         };
         let error = cloud
             .generate_from_image(
@@ -1200,6 +1350,7 @@ mod tests {
             },
             credentials: Arc::new(TestCredentials("cpd_test".into())),
             http: reqwest::Client::new(),
+            device_id: "00000000-0000-4000-8000-000000000001".into(),
         };
         let history = cloud.image_history().await.unwrap();
         assert_eq!(history[0]["id"], "job_1");

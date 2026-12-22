@@ -50,7 +50,7 @@ import {useDockDrag} from './dock-drag';
 import {ViewCube,type ViewCubeDirection} from './view-cube';
 import {AccountBadge,type CloudAccount} from './account-badge';
 import {ImageToModel,readModelImage,type CloudHistoryItem,type ModelImage} from './image-to-model';
-import {SettingsDialog,providerDefaultLabel,type AgentSettings,type CloudSettings,type McpSettings,type ModelChoice} from './settings-dialog';
+import {SettingsDialog,providerDefaultLabel,type AgentSettings,type CloudDevice,type CloudDevicesResponse,type CloudSettings,type McpSettings,type ModelChoice} from './settings-dialog';
 import {SearchableModelSelect,type ModelOption} from './model-select';
 
 const ConversationScroll=React.forwardRef<HTMLDivElement,React.PropsWithChildren<{scrollTrigger?:number}>>(function ConversationScroll({children,scrollTrigger},forwardedRef){
@@ -530,6 +530,10 @@ export function App({host}:{host?:SessionHost}={}) {
   const [modelId,setModelId]=useState(''),[apiKey,setApiKey]=useState(''),[savingProvider,setSavingProvider]=useState(false);
   const [cloudSettings,setCloudSettings]=useState<CloudSettings|null>(null);
   const [cloudAccount,setCloudAccount]=useState<CloudAccount|null>(null);
+  const [cloudDevices,setCloudDevices]=useState<CloudDevicesResponse|null>(null);
+  const [cloudDevicesLoading,setCloudDevicesLoading]=useState(false);
+  const [revokingDeviceId,setRevokingDeviceId]=useState<string|null>(null);
+  const [cloudReauthMessage,setCloudReauthMessage]=useState('');
   const [signingInCloud,setSigningInCloud]=useState(false);
   const agentConfigPending=useRef(false);
   const assistantVisible=host?host.chrome&&host.visibleTools.includes('assistant'):assistantOpen;
@@ -541,6 +545,7 @@ export function App({host}:{host?:SessionHost}={}) {
     input.focus();
   },[assistantVisible,activeChatId,visibleChatIds.join('\0')]);
   const savedBackend=providerSettings?.backend||providerSettings?.provider;
+  const savedBackendRef=useRef(savedBackend);savedBackendRef.current=savedBackend;
   const savedModel=providerSettings?.model||'';
   const catalogBackend=providerOpen?agentBackend:assistantVisible?savedBackend:undefined;
   const agentModels=agentCatalog?.backend===agentBackend?agentCatalog.models:null;
@@ -881,6 +886,7 @@ export function App({host}:{host?:SessionHost}={}) {
       :referenceImage?[referenceImage]:attached.length?selectedNow.captureAll():[];
     const image=images[0]??null;
     const folders=queued?queued.folders:edit?edit.folders??[]:submission===undefined?[...new Set([...folderReferences,...mentionedFolders(submitted)])].slice(0,MAX_FOLDERS):[];
+    const hadConversation=((!targetChat||targetChat===activeChatId?chat:chatMessages[targetChat]||[]).length)>0;
     // Show the outbound message immediately; refreshChat reconciles with the server.
     // Only composer sends carry the attached folders; programmatic prompts start without them.
     if(chatScope()===workspace){
@@ -922,7 +928,22 @@ export function App({host}:{host?:SessionHost}={}) {
         if(chatScope()===workspace){if(!queued&&!edit)restoreDraft(targetChat,submitted);void refreshChat(workspace).catch(()=>{});}
         return false;
       }
-      if(chatScope()===workspace){const failure=error as {code?:string};if(failure.code==='LLM_NOT_CONFIGURED')setProviderOpen(true);setError(message(error));if(!queued&&!edit)restoreDraft(targetChat,submitted);void refreshChat(workspace).catch(()=>{});}
+      if(chatScope()===workspace){
+        const failure=error as {code?:string};
+        if(failure.code==='LLM_NOT_CONFIGURED'){
+          if(savedBackendRef.current==='cadpad_cloud'&&hadConversation){
+            cloudSignedOut();
+            setCloudReauthMessage(message(error));
+          }else{
+            setProviderOpen(true);
+            setError(message(error));
+          }
+        }else{
+          setError(message(error));
+        }
+        if(!queued&&!edit)restoreDraft(targetChat,submitted);
+        void refreshChat(workspace).catch(()=>{});
+      }
       return false;
     }
     finally{if(pendingAgentStarts.current.get(workspace)===pending){pendingAgentStarts.current.delete(workspace);starting(workspace);}}
@@ -1052,6 +1073,7 @@ export function App({host}:{host?:SessionHost}={}) {
       const result=await invoke<{configured?:boolean}>('cloud_sign_in');
       const settings=await invoke<CloudSettings>('cloud_settings');
       setCloudSettings(settings);
+      if(result.configured||settings.configured)setCloudReauthMessage('');
       window.dispatchEvent(new CustomEvent('cadpad-cloud-auth'));
       setNotice(result.configured||settings.configured?'Signed in to Cadpad Cloud.':'Browser sign-in finished without a key.');
     }
@@ -1254,6 +1276,14 @@ export function App({host}:{host?:SessionHost}={}) {
       if((e as {code?:string})?.code==='LLM_NOT_CONFIGURED')cloudSignedOut();
     });
   }
+  function refreshCloudDevices(){
+    setCloudDevicesLoading(true);
+    invoke<CloudDevicesResponse|CloudDevice[]>('cloud_devices').then(payload=>{
+      setCloudDevices(Array.isArray(payload)?{devices:payload}:payload);
+    }).catch(e=>{
+      if((e as {code?:string})?.code==='LLM_NOT_CONFIGURED')cloudSignedOut();
+    }).finally(()=>setCloudDevicesLoading(false));
+  }
   function refreshCloudHistory(){
     setCloudHistoryLoading(true);setCloudHistoryError(undefined);
     return invoke<CloudHistoryItem[]>('cloud_history').then(items=>{
@@ -1270,6 +1300,10 @@ export function App({host}:{host?:SessionHost}={}) {
     else if(!cloudSettings?.configured)setCloudAccount(null);
   },[cloudSettings?.configured,ownsRail,providerOpen]);
   useEffect(()=>{
+    if(cloudSettings?.configured&&providerOpen)refreshCloudDevices();
+    else if(!cloudSettings?.configured){setCloudDevices(null);setCloudDevicesLoading(false);}
+  },[cloudSettings?.configured,providerOpen]);
+  useEffect(()=>{
     if(cloudSettings?.configured&&(ownsRail||imageToolShown))void refreshCloudHistory();
     else if(!cloudSettings?.configured){setCloudHistory([]);setCloudHistoryError(undefined);}
   },[cloudSettings?.configured,ownsRail,imageToolShown]);
@@ -1277,6 +1311,7 @@ export function App({host}:{host?:SessionHost}={}) {
   useEffect(()=>{
     const reload=()=>invoke<CloudSettings>('cloud_settings').then(settings=>{
       setCloudSettings(settings);
+      if(settings.configured)setCloudReauthMessage('');
       setProviderSettings(current=>(current?.backend||current?.provider)==='cadpad_cloud'&&current
         ?{...current,configured:settings.configured}:current);
     }).catch(()=>{});
@@ -1287,9 +1322,28 @@ export function App({host}:{host?:SessionHost}={}) {
   function cloudSignedOut(){
     setCloudSettings(current=>current?{...current,configured:false}:current);
     setCloudAccount(null);
+    setCloudDevices(null);setCloudDevicesLoading(false);
     setCloudHistory([]);setCloudHistoryError(undefined);setCloudHistoryLoading(false);
     setProviderSettings(current=>(current?.backend||current?.provider)==='cadpad_cloud'&&current?{...current,configured:false}:current);
     window.dispatchEvent(new CustomEvent('cadpad-cloud-auth'));
+  }
+  async function revokeCloudDevice(device:CloudDevice){
+    if(revokingDeviceId)return;
+    setRevokingDeviceId(device.id);setError('');
+    try{
+      await invoke('cloud_revoke_device',{id:device.id});
+      if(device.current){
+        await invoke('forget_cloud_key').catch(()=>{});
+        cloudSignedOut();
+      }else{
+        refreshCloudDevices();
+      }
+    }catch(e){
+      if((e as {code?:string})?.code==='LLM_NOT_CONFIGURED')cloudSignedOut();
+      else setError(message(e));
+    }finally{
+      setRevokingDeviceId(null);
+    }
   }
   async function signOutCloud(){
     try{await invoke('forget_cloud_key');cloudSignedOut();}
@@ -1339,7 +1393,14 @@ export function App({host}:{host?:SessionHost}={}) {
       }else if(event.turn){if(liveTurn.current&&liveTurn.current.id!==event.turn.id&&event.kind!=='turn_started')return;showTurn(event.turn);}
       if(event.kind==='turn_started'||event.kind==='turn_finished')refreshChat(workspace).catch(e=>setError(message(e)));
       if(event.kind==='turn_finished')void invoke<Project>('project',{workspace}).then(next=>{if(activeWorkspace.current===workspace)adopt(next);}).catch(error=>setError(message(error)));
-      if(event.kind==='turn_finished'&&event.turn?.error?.code==='LLM_NOT_CONFIGURED')setProviderOpen(true);
+      if(event.kind==='turn_finished'&&event.turn?.error?.code==='LLM_NOT_CONFIGURED'){
+        if(savedBackendRef.current==='cadpad_cloud'){
+          cloudSignedOut();
+          setCloudReauthMessage(event.turn.error.message||'Your Cadpad Cloud session expired. Sign in again.');
+        }else{
+          setProviderOpen(true);
+        }
+      }
     };
     return connectNativeStream('connect_agent',channel,e=>setError(message(e)));
   },[]);
@@ -2664,6 +2725,7 @@ export function App({host}:{host?:SessionHost}={}) {
                   {showQuestion&&askingRequirement&&<QuestionFlow info={askingRequirement} questions={questionsOf(askingRequirement)} agentBusy={agentWorking||agentSending} mentionItems={mentionItems} mentionWorkspace={mentionWorkspace} openModels={openMentionModels} onSend={(prompt,display)=>{if(questionClosed&&chatId!=='new')setQuestionChatId(chatId);return askAboutRequirement(prompt,mentionedModels(askingRequirement.text),display);}}/>}
                 </div>
               </ConversationScroll></ChatLinks.Provider>
+              {activePane&&cloudReauthMessage&&<div className="error-banner cloud-reauth-banner" role="alert"><div><strong>Sign in to Cadpad Cloud</strong><p>{cloudReauthMessage}</p></div><div className="cloud-reauth-actions"><button type="button" className="primary-button" disabled={signingInCloud} onClick={()=>void signInCloud()}>{signingInCloud?'Waiting for browser…':'Sign in again'}</button><button type="button" className="icon-button" aria-label="Dismiss sign-in notice" onClick={()=>setCloudReauthMessage('')}><Icon name="close" size={14}/></button></div></div>}
               <form className="prompt-form" onSubmit={event=>{event.preventDefault();setPanel('assistant');void sendPrompt(undefined,chatId==='new'?undefined:chatId);}}><div className="composer">{activePane&&selectionNotice&&<div className="composer-notice" role="status">{selectionNotice}<button type="button" className="icon-button" aria-label="Dismiss selection notice" onClick={()=>setSelectionNotice('')}><Icon name="close" size={12}/></button></div>}{activePane&&!!composerReferences.length&&<ul className="composer-references" aria-label="Selected geometry sent with your message">{referenceChips().map(chip=><li key={`${chip.workspace}:${entityKey(chip.entity)}`} className={`reference-chip${chip.omitted?' is-omitted':''}`} title={`${chip.part} · ${chip.entity_id}${chip.file?` · ${chip.file}:${chip.line}`:chip.modelLabel?` · ${chip.modelLabel}`:''}${chip.omitted?' — left out of the next message':''}`}>{chip.letter&&<b className="reference-letter">{chip.letter}</b>}<span className="reference-part">{chip.part}</span><span className="reference-detail">{chip.label}{chip.file?<> · <code>{chip.file}</code></>:chip.modelLabel&&<> · <code>{chip.modelLabel}</code></>}</span><button type="button" className="reference-remove" aria-label={chip.omitted?`Include ${chip.part} ${chip.label}`:`Leave ${chip.part} ${chip.label} out of the message`} onClick={chip.toggleOmitted}>{chip.omitted?'↺':<Icon name="close" size={11}/>}</button></li>)}</ul>}{activePane&&!!visibleFolders.length&&<ul className="composer-references composer-folder-references" aria-label="Folders sent with your message">{visibleFolders.map(path=><li key={path} className="reference-chip folder-chip" title={path}><Icon name="folder" size={12}/><span className="reference-part">{path}</span><button type="button" className="reference-remove" aria-label={`Remove folder ${path}`} onClick={()=>removeFolderReference(path)}><Icon name="close" size={11}/></button></li>)}</ul>}{activePane&&attachedImage&&<div className="composer-image" aria-label="Attached reference image"><img src={attachedImage.preview} alt=""/><span title={attachedImage.name}>{attachedImage.name}</span><button type="button" className="composer-image-action" title="Generate an editable model from this image with Cadpad Cloud. Your message is sent as guidance." disabled={cloudGenerating} onClick={()=>void attachedImageToCad(chatId)}><Icon name="sparkles" size={12}/>{cloudGenerating?'Generating…':'Turn into model'}</button><button type="button" className="reference-remove" aria-label="Remove attached image" onClick={()=>setAttachedImage(null)}><Icon name="close" size={11}/></button></div>}<MentionTextarea id={activePane?'model-prompt':undefined} aria-label="Describe your model" placeholder={activePane&&composerReferences.length?(composerReferences.length>1?'Ask about A, B…  Type @ to add files or folders':'Ask about this selection…  Type @ to add files or folders'):activePane&&attachedImage?'Ask about this image…  Type @ to add files or folders':activePane&&visibleFolders.length?(visibleFolders.length>1?'Ask about these folders…  Type @ to add more':'Ask about this folder…  Type @ to add more'):'Ask for a part or a change…  Type @ to add files or folders'} value={draft} items={mentionItems} commands={chatCommands} workspace={mentionWorkspace} openModels={openMentionModels} onValueChange={value=>setDraft(chatId,value)} onPaste={event=>{
                 const text=event.clipboardData.getData('text/plain');
                 const pasted=[...event.clipboardData.files].find(item=>item.type.startsWith('image/'));
@@ -2813,6 +2875,9 @@ export function App({host}:{host?:SessionHost}={}) {
       providerSettings={providerSettings}
       cloudSettings={cloudSettings}
       cloudAccount={cloudAccount}
+      cloudDevices={cloudDevices}
+      cloudDevicesLoading={cloudDevicesLoading}
+      revokingDeviceId={revokingDeviceId}
       signingInCloud={signingInCloud}
       mcpSettings={mcpSettings}
       models={agentModels}
@@ -2826,6 +2891,7 @@ export function App({host}:{host?:SessionHost}={}) {
       onForgetKey={()=>invoke('forget_agent_key').then(()=>{if(providerSettings)setProviderSettings({...providerSettings,configured:false});setApiKey('');}).catch(e=>setError(message(e)))}
       onSignInCloud={()=>void signInCloud()}
       onForgetCloudKey={()=>void signOutCloud()}
+      onRevokeDevice={device=>void revokeCloudDevice(device)}
       onRecheck={()=>invoke<AgentSettings>('agent_settings').then(setProviderSettings).catch(error=>setError(message(error)))}
       onCleanCache={()=>void cleanCache()}
       onExternalOpen={setSettingsOpen}

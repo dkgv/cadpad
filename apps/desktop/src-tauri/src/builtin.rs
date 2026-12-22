@@ -220,6 +220,19 @@ pub async fn cloud_account(cloud: State<'_, CloudService>) -> Result<Value, Valu
 }
 
 #[tauri::command]
+pub async fn cloud_devices(cloud: State<'_, CloudService>) -> Result<Value, Value> {
+    cloud.devices().await.map_err(error)
+}
+
+#[tauri::command]
+pub async fn cloud_revoke_device(
+    cloud: State<'_, CloudService>,
+    id: String,
+) -> Result<(), Value> {
+    cloud.revoke_device(&id).await.map_err(error)
+}
+
+#[tauri::command]
 pub async fn cloud_history(cloud: State<'_, CloudService>) -> Result<Value, Value> {
     cloud.image_history().await.map_err(error)
 }

@@ -639,6 +639,21 @@ details.step-summary[open]>.agent-steps{margin-top:6px;clear:both}
 .settings-account-stats>div{display:flex;flex-direction:column;gap:3px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
 .settings-account-stats span{font-size:10.5px;color:var(--muted)}
 .settings-account-stats strong{font-size:13px;font-weight:600;color:var(--text-strong);font-variant-numeric:tabular-nums}
+.settings-devices{margin:0 0 12px;padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+.settings-devices-header{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+.settings-devices-header strong{font-size:12px;font-weight:600;color:var(--text-strong)}
+.settings-device-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+.settings-device-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding-top:8px;border-top:1px solid var(--line)}
+.settings-device-row:first-child{padding-top:0;border-top:0}
+.settings-device-meta{min-width:0;flex:1;display:flex;flex-direction:column;gap:2px}
+.settings-device-title{display:flex;align-items:center;gap:6px;min-width:0}
+.settings-device-title strong{font-size:12px;font-weight:600;color:var(--text-strong);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.settings-device-meta small{font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cloud-reauth-banner{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 12px 8px;flex:none}
+.cloud-reauth-banner>div:first-child{min-width:0;flex:1}
+.cloud-reauth-banner p{margin:2px 0 0;font-size:11.5px;overflow-wrap:anywhere}
+.cloud-reauth-actions{display:flex;align-items:center;gap:4px;flex:none}
+.cloud-reauth-actions .primary-button{font-size:11px;min-height:28px;padding:4px 10px;white-space:nowrap}
 .settings-inline-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:4px}
 .settings-inline-actions button,.settings-panel button,.settings-code-heading button{font-size:11px;min-height:28px;padding:4px 10px}
 .danger-button{color:var(--danger-text);border-color:var(--danger-border);background:var(--danger-bg)}

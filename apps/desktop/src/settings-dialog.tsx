@@ -7,6 +7,8 @@ import {accountInitials,accountPlanLabel,type CloudAccount} from './account-badg
 export type CliDetection={backend:string;installed:boolean;authenticated:boolean;path?:string;detail:string};
 export type AgentSettings={provider:string;backend?:string;model:string;turn_timeout_minutes:number;max_reply_tokens?:number;configured:boolean;credential_storage:string;cli?:CliDetection[];bridge_available?:boolean};
 export type CloudSettings={base_url:string;configured:boolean;credential_storage:string};
+export type CloudDevice={id:string;device_id?:string;device_name?:string;name?:string;platform?:string;app_version?:string;last_used?:string;last_used_at?:string;current?:boolean};
+export type CloudDevicesResponse={devices?:CloudDevice[];max_devices?:number};
 export type ModelChoice={id:string;label:string};
 export type McpSettings={config:unknown;bridge_installed:boolean;sessions:{id:string;client_name:string;connected:boolean;calls:number}[]};
 
@@ -40,6 +42,18 @@ function StatusChip({tone,children}:{tone:'ok'|'warn'|'bad'|'neutral';children:R
   return <span className={`settings-chip is-${tone}`}>{children}</span>;
 }
 
+function formatDeviceLastUsed(raw?:string){
+  if(!raw)return '';
+  const date=new Date(raw);
+  if(Number.isNaN(date.getTime()))return raw;
+  const diffSeconds=Math.floor((Date.now()-date.getTime())/1000);
+  if(diffSeconds<60)return 'just now';
+  if(diffSeconds<3600)return `${Math.floor(diffSeconds/60)}m ago`;
+  if(diffSeconds<86400)return `${Math.floor(diffSeconds/3600)}h ago`;
+  if(diffSeconds<86400*30)return `${Math.floor(diffSeconds/86400)}d ago`;
+  return date.toLocaleDateString(undefined,{month:'short',day:'numeric',year:'numeric'});
+}
+
 function cliTone(item?:CliDetection):'ok'|'warn'|'bad'|'neutral'{
   if(!item)return 'neutral';
   if(!item.installed)return 'bad';
@@ -65,6 +79,9 @@ type Props={
   providerSettings:AgentSettings|null;
   cloudSettings:CloudSettings|null;
   cloudAccount:CloudAccount|null;
+  cloudDevices?:CloudDevicesResponse|null;
+  cloudDevicesLoading?:boolean;
+  revokingDeviceId?:string|null;
   signingInCloud:boolean;
   mcpSettings:McpSettings|null;
   models:ModelChoice[]|null;
@@ -78,6 +95,7 @@ type Props={
   onForgetKey:()=>void;
   onSignInCloud:()=>void;
   onForgetCloudKey:()=>void;
+  onRevokeDevice?:(device:CloudDevice)=>void;
   onRecheck:()=>void;
   onCleanCache:()=>void;
   onExternalOpen:(open:boolean)=>void;
@@ -86,8 +104,8 @@ type Props={
 };
 
 export function SettingsDialog({
-  open,dialogRef,agentBackend,modelId,apiKey,savingProvider,cleaningCache,providerSettings,cloudSettings,cloudAccount,signingInCloud,mcpSettings,models,
-  onClose,onBackend,onModel,onApiKey,onSave,onSaveTurnTimeout,onSaveMaxReplyTokens,onForgetKey,onSignInCloud,onForgetCloudKey,onRecheck,onCleanCache,onExternalOpen,onDisconnect,onError,
+  open,dialogRef,agentBackend,modelId,apiKey,savingProvider,cleaningCache,providerSettings,cloudSettings,cloudAccount,cloudDevices=null,cloudDevicesLoading=false,revokingDeviceId=null,signingInCloud,mcpSettings,models,
+  onClose,onBackend,onModel,onApiKey,onSave,onSaveTurnTimeout,onSaveMaxReplyTokens,onForgetKey,onSignInCloud,onForgetCloudKey,onRevokeDevice,onRecheck,onCleanCache,onExternalOpen,onDisconnect,onError,
 }:Props){
   const [copied,setCopied]=useState(false);
   const [customModel,setCustomModel]=useState(false);
@@ -325,6 +343,32 @@ export function SettingsDialog({
                 {typeof cloudAccount.remaining==='number'&&<div><span>Credits remaining</span><strong>{cloudAccount.remaining.toLocaleString()}</strong></div>}
                 {typeof cloudAccount.generation_cost==='number'&&<div><span>Credits per generation</span><strong>{cloudAccount.generation_cost.toLocaleString()}</strong></div>}
               </div>}
+              {(()=>{
+                const deviceList=Array.isArray(cloudDevices?.devices)?cloudDevices.devices:[];
+                return <div className="settings-devices">
+                  <div className="settings-devices-header">
+                    <strong>Signed-in devices</strong>
+                    {typeof cloudDevices?.max_devices==='number'&&<span className="muted">{deviceList.length} / {cloudDevices.max_devices} devices</span>}
+                  </div>
+                  {cloudDevicesLoading&&!cloudDevices?<p className="muted">Loading devices…</p>:deviceList.length?<ul className="settings-device-list">
+                    {deviceList.map(device=>{
+                      const label=device.device_name||device.name||'Unnamed device';
+                      const seen=formatDeviceLastUsed(device.last_used||device.last_used_at);
+                      const revoking=revokingDeviceId===device.id;
+                      return <li key={device.id} className="settings-device-row">
+                        <div className="settings-device-meta">
+                          <div className="settings-device-title">
+                            <strong>{label}</strong>
+                            {device.current&&<StatusChip tone="ok">This device</StatusChip>}
+                          </div>
+                          <small>{[device.platform,seen?`Last used ${seen}`:''].filter(Boolean).join(' · ')}</small>
+                        </div>
+                        {onRevokeDevice&&<button type="button" className="danger-button" disabled={Boolean(revokingDeviceId)} onClick={()=>onRevokeDevice(device)}>{revoking?'Revoking…':'Revoke'}</button>}
+                      </li>;
+                    })}
+                  </ul>:<p className="muted">No active devices found.</p>}
+                </div>;
+              })()}
               <div className="settings-inline-actions">
                 <button type="button" className="danger-button" disabled={signingInCloud} onClick={onForgetCloudKey}>Sign out</button>
               </div>
