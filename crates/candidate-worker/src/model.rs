@@ -8,7 +8,7 @@ use crate::geometry::{
     display_policy_for, distance, dot, normalize, scale, segment_plane_intersection, sha256_hex,
     sha256_hex_str, stl_binary, sub, validate_deflection, world_triangles,
 };
-use crate::mesh::edge_polyline;
+use crate::mesh::{LocalMesh, build_local_mesh, edge_polyline, place_mesh};
 use crate::profile::{ExtrudeShape, Profile, ProfileSegment, RevolveShape};
 use crate::shell::{ShellBoxShape, ShellPrismBaseKind, ShellPrismShape};
 use crate::sweep_loft::{
@@ -671,9 +671,8 @@ impl WorkerState {
             );
         }
 
-        let mut occurrences = Vec::with_capacity(plan_occurrences.len());
-        let mut parts = Vec::with_capacity(plan_occurrences.len());
-        for occurrence in &plan_occurrences {
+        let published = try_map_parallel(&plan_occurrences, |occurrence| {
+            let mut profile = BuildProfile::default();
             let occurrence_object = occurrence
                 .as_object()
                 .ok_or_else(|| WorkerError::simple("Plan occurrence must be an object"))?;
@@ -691,10 +690,7 @@ impl WorkerState {
                 definition,
                 occurrence,
                 pose,
-                &self.cache,
-                generate_mesh,
-                deflection,
-                &mut build_profile,
+                &mut profile,
             )?;
             let occurrence_id = occurrence_object
                 .get("id")
@@ -715,7 +711,7 @@ impl WorkerState {
                 .and_then(Value::as_str)
                 .filter(|parent| !parent.is_empty())
                 .map(str::to_owned);
-            occurrences.push(BuiltOccurrence {
+            let built = BuiltOccurrence {
                 occurrence_id,
                 name,
                 plan_part_id: definition.id.clone(),
@@ -725,10 +721,28 @@ impl WorkerState {
                 rotation: pose.rotation,
                 pose,
                 visible,
-                part: publication.clone(),
-            });
-            parts.push(publication);
+                part: publication,
+            };
+            Ok((built, profile))
+        })?;
+        let mut occurrences = Vec::with_capacity(published.len());
+        for (occurrence, profile) in published {
+            build_profile.add(&profile);
+            occurrences.push(occurrence);
         }
+        if generate_mesh {
+            let started = Instant::now();
+            let targets = occurrences.iter().collect::<Vec<_>>();
+            let meshes = occurrence_meshes(&self.cache, &targets, deflection)?;
+            for (occurrence, mesh) in occurrences.iter_mut().zip(meshes) {
+                occurrence.part["mesh"] = mesh;
+            }
+            build_profile.tessellation_ns += started.elapsed().as_nanos();
+        }
+        let parts = occurrences
+            .iter()
+            .map(|occurrence| occurrence.part.clone())
+            .collect::<Vec<_>>();
 
         let parameters = plan
             .get("parameters")
@@ -817,7 +831,10 @@ impl WorkerState {
         let mut hits = 0usize;
         let mut misses = 0usize;
         let mut transforms = 0usize;
-        for (part, occurrence) in parts.iter_mut().zip(model.occurrences.iter()) {
+        let mut pending = Vec::new();
+        for (index, (part, occurrence)) in
+            parts.iter_mut().zip(model.occurrences.iter()).enumerate()
+        {
             let fingerprint = part["geometry_fingerprint"]
                 .get("sha256")
                 .and_then(Value::as_str)
@@ -879,10 +896,19 @@ impl WorkerState {
                 }
             }
             if !reused {
-                let mesh = mesh_json(&cache, &occurrence.shape, occurrence.rotation, deflection)?;
-                part["mesh"] = mesh;
+                pending.push(index);
                 misses += 1;
             }
+        }
+        let targets = pending
+            .iter()
+            .map(|&index| &model.occurrences[index])
+            .collect::<Vec<_>>();
+        for (index, mesh) in pending
+            .iter()
+            .zip(occurrence_meshes(&cache, &targets, deflection)?)
+        {
+            parts[*index]["mesh"] = mesh;
         }
         model.result = result.clone();
         Ok(Outcome {
@@ -1691,45 +1717,53 @@ const MAX_PARALLEL_PARTS: usize = 8;
 const PART_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 /// Build every plan part, several at a time, in plan order. Parts do not
-/// depend on each other. One core is left for the application. On failure the
-/// error is that of the first failing part in plan order, as if they had been
-/// built one by one.
+/// depend on each other.
 fn prepare_parts(parts: &[Value], source_root: &str) -> Result<Vec<PreparedPart>, WorkerError> {
+    try_map_parallel(parts, |part| prepare_part(part, source_root))
+}
+
+/// Apply `work` to every item, several at a time, keeping item order. One core
+/// is left for the application. On failure the error is that of the first
+/// failing item in order, as if they had been handled one by one.
+fn try_map_parallel<T: Sync, R: Send>(
+    items: &[T],
+    work: impl Fn(&T) -> Result<R, WorkerError> + Sync,
+) -> Result<Vec<R>, WorkerError> {
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
-    let threads = cores.saturating_sub(1).clamp(1, MAX_PARALLEL_PARTS).min(parts.len());
+    let threads = cores.saturating_sub(1).clamp(1, MAX_PARALLEL_PARTS).min(items.len());
     if threads <= 1 {
-        return parts.iter().map(|part| prepare_part(part, source_root)).collect();
+        return items.iter().map(work).collect();
     }
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
-    // Parts are claimed in order, so every part before a failed one has been
+    // Items are claimed in order, so every item before a failed one has been
     // claimed and is finished before the threads stop.
-    let work = || {
+    let run = || {
         let mut done = Vec::new();
         while !failed.load(Ordering::Relaxed) {
             let index = next.fetch_add(1, Ordering::Relaxed);
-            let Some(part) = parts.get(index) else { break };
-            let prepared = prepare_part(part, source_root);
-            if prepared.is_err() {
+            let Some(item) = items.get(index) else { break };
+            let result = work(item);
+            if result.is_err() {
                 failed.store(true, Ordering::Relaxed);
             }
-            done.push((index, prepared));
+            done.push((index, result));
         }
         done
     };
-    let mut prepared = std::thread::scope(|scope| {
+    let mut results = std::thread::scope(|scope| {
         let handles = (0..threads)
             .map(|_| {
                 std::thread::Builder::new()
                     .stack_size(PART_THREAD_STACK_BYTES)
-                    .spawn_scoped(scope, work)
+                    .spawn_scoped(scope, run)
                     .map_err(|error| {
                         failed.store(true, Ordering::Relaxed);
                         WorkerError::simple(format!("Could not start a part build thread: {error}"))
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let mut all = Vec::with_capacity(parts.len());
+        let mut all = Vec::with_capacity(items.len());
         for handle in handles {
             match handle.join() {
                 Ok(done) => all.extend(done),
@@ -1741,8 +1775,39 @@ fn prepare_parts(parts: &[Value], source_root: &str) -> Result<Vec<PreparedPart>
         }
         Ok::<_, WorkerError>(all)
     })?;
-    prepared.sort_by_key(|(index, _)| *index);
-    prepared.into_iter().map(|(_, part)| part).collect()
+    results.sort_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
+/// Display meshes of the given occurrences, in order. Each distinct part is
+/// tessellated once, however many occurrences place it.
+fn occurrence_meshes(
+    cache: &Path,
+    occurrences: &[&BuiltOccurrence],
+    deflection: f64,
+) -> Result<Vec<Value>, WorkerError> {
+    let shapes = occurrences
+        .iter()
+        .map(|occurrence| (occurrence.plan_part_id.as_str(), &occurrence.shape))
+        .collect::<BTreeMap<_, _>>();
+    // Largest first, so the longest tessellation does not start last.
+    let mut shapes = shapes.into_iter().collect::<Vec<_>>();
+    shapes.sort_by_key(|(_, shape)| std::cmp::Reverse(shape.face_count()));
+    let meshes = try_map_parallel(&shapes, |(_, shape)| Ok(build_local_mesh(shape, deflection)))?;
+    let meshes = shapes
+        .iter()
+        .map(|(part, _)| *part)
+        .zip(&meshes)
+        .collect::<BTreeMap<_, _>>();
+    try_map_parallel(occurrences, |occurrence| {
+        mesh_json(
+            cache,
+            &occurrence.shape,
+            meshes[occurrence.plan_part_id.as_str()],
+            occurrence.rotation,
+            deflection,
+        )
+    })
 }
 
 /// Run one plan part's features and validate and fingerprint the result.
@@ -7033,9 +7098,6 @@ fn publish_part(
     definition: &PartDef,
     occurrence: &Value,
     pose: Pose,
-    cache: &Path,
-    generate_mesh: bool,
-    deflection: f64,
     profile: &mut BuildProfile,
 ) -> Result<Value, WorkerError> {
     let publish_started = Instant::now();
@@ -7784,22 +7846,10 @@ fn publish_part(
     {
         part["fastener"] = fastener.clone();
     }
-    let mut tessellation_elapsed = std::time::Duration::ZERO;
-    if generate_mesh {
-        let tessellation_started = Instant::now();
-        part["mesh"] = mesh_json(cache, shape, pose.rotation, deflection)?;
-        tessellation_elapsed = tessellation_started.elapsed();
-    }
-    let publication_elapsed = publish_started
-        .elapsed()
-        .saturating_sub(mass_elapsed)
-        .saturating_sub(tessellation_elapsed);
+    let publication_elapsed = publish_started.elapsed().saturating_sub(mass_elapsed);
     profile.mass_properties_ns = profile
         .mass_properties_ns
         .saturating_add(mass_elapsed.as_nanos());
-    profile.tessellation_ns = profile
-        .tessellation_ns
-        .saturating_add(tessellation_elapsed.as_nanos());
     profile.publication_ns = profile
         .publication_ns
         .saturating_add(publication_elapsed.as_nanos());
@@ -7856,10 +7906,11 @@ fn write_buffer(cache: &Path, bytes: &[u8]) -> Result<Value, WorkerError> {
 fn mesh_json(
     cache: &Path,
     shape: &Shape,
+    local: &LocalMesh,
     rotation: Mat3,
     deflection: f64,
 ) -> Result<Value, WorkerError> {
-    let data = build_mesh_data(shape, rotation, deflection);
+    let data = place_mesh(local, rotation);
     let vertices = write_buffer(cache, &f32_bytes(&data.vertices))?;
     let normals = write_buffer(cache, &f32_bytes(&data.normals))?;
     let triangles = write_buffer(cache, &u32_bytes(&data.triangles))?;

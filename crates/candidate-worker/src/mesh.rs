@@ -52,7 +52,7 @@ pub fn circle_segments(radius: f64, deflection: f64) -> usize {
     segments
 }
 
-struct LocalMesh {
+pub(crate) struct LocalMesh {
     vertices: Vec<[f64; 3]>,
     normals: Vec<[f64; 3]>,
     triangles: Vec<u32>,
@@ -4196,7 +4196,9 @@ fn build_filleted_local(
     }
 }
 
-fn build_local_mesh(shape: &Shape, deflection: f64) -> LocalMesh {
+/// Tessellation of a shape in its own frame. Placements of one shape share it
+/// through [`place_mesh`].
+pub(crate) fn build_local_mesh(shape: &Shape, deflection: f64) -> LocalMesh {
     match shape {
         Shape::Box(shape) => build_box_local(shape),
         Shape::BooleanBox(shape) => build_boolean_box_local(shape),
@@ -4362,7 +4364,11 @@ fn build_imported_local(shape: &crate::imported::ImportedShape) -> LocalMesh {
 
 /// Build the display mesh buffers in the placed (rotation-only) frame.
 pub fn build_mesh_data(shape: &Shape, rotation: Mat3, deflection: f64) -> MeshData {
-    let local = build_local_mesh(shape, deflection);
+    place_mesh(&build_local_mesh(shape, deflection), rotation)
+}
+
+/// Display buffers of a local tessellation turned by `rotation`.
+pub(crate) fn place_mesh(local: &LocalMesh, rotation: Mat3) -> MeshData {
     let opposite = rotation.det() < 0.0;
     let mut vertices = Vec::with_capacity(local.vertices.len() * 3);
     for point in &local.vertices {
@@ -4399,11 +4405,11 @@ pub fn build_mesh_data(shape: &Shape, rotation: Mat3, deflection: f64) -> MeshDa
         vertices,
         normals,
         triangles,
-        triangles_per_face: local.triangles_per_face,
-        face_types: local.face_types,
+        triangles_per_face: local.triangles_per_face.clone(),
+        face_types: local.face_types.clone(),
         edges,
-        segments_per_edge: local.segments_per_edge,
-        edge_types: local.edge_types,
+        segments_per_edge: local.segments_per_edge.clone(),
+        edge_types: local.edge_types.clone(),
     }
 }
 
