@@ -1737,6 +1737,12 @@ export function App({host}:{host?:SessionHost}={}) {
   // A running assistant only updates the status line. Explorer, parameters, history
   // and menus stay usable; an in-flight mutation or build is what locks those.
   const working = busy || !!job && ['queued','running'].includes(job.state);
+  // A rebuild keeps the previous revision on screen. Tint that model so the canvas
+  // itself says it is a preview while the next revision is on its way.
+  const modelRebuilding=!!project?.model.parts.length&&(
+    (!!job&&['queued','running'].includes(job.state)&&(liveJobWorkspace.current??project.workspace_id)===project.workspace_id)
+    ||busy&&mutationBusy.current);
+  useEffect(()=>{viewer.current?.setRebuilding(modelRebuilding);},[modelRebuilding,project?.workspace_id,project?.revision,viewportAttempt]);
   const modelPickerBusy=host?busy&&!externalReloadTask.current:working;
   const [importCandidates,setImportCandidates]=useState<string[]>([]);
   const [importChoice,setImportChoice]=useState('');
