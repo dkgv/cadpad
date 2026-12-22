@@ -1741,14 +1741,26 @@ pub(crate) fn heal_loft_against(
     let general = loft.general()?;
     let mut surfaces = Vec::new();
     placed_analytic_surfaces(&target.topology, target.root, Transform3::IDENTITY, &mut surfaces);
+    let surfaces = surfaces
+        .into_iter()
+        .map(|(placement, surface)| (placement, placement.inverse(), surface))
+        .collect::<Vec<_>>();
     let snap = |point: [f64; 3]| -> Option<[f64; 3]> {
         let mut current = p3(point);
         let mut moved = false;
         // Two passes settle a corner on the meeting line of two surfaces,
         // such as a cylinder and the plane of its rim.
         for _ in 0..2 {
-            for (placement, surface) in &surfaces {
-                let local = placement.inverse().transform_point(current);
+            for (placement, inverse, surface) in &surfaces {
+                let local = inverse.transform_point(current);
+                // Most faces are planes far from the corner; their distance
+                // rules them out without finding the foot.
+                if let SurfaceGeom::Plane(plane) = surface
+                    && (local - plane.origin).dot(plane.normal.as_vector()).abs()
+                        > 2.0 * LOFT_HEAL_TOLERANCE
+                {
+                    continue;
+                }
                 let Some((u, v)) = surface.inverse(local) else {
                     continue;
                 };
