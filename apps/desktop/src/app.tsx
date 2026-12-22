@@ -2266,6 +2266,16 @@ export function App({host}:{host?:SessionHost}={}) {
     return()=>window.clearTimeout(timer);
   },[project?.workspace_id,project?.revision,external?.changed,external?.fingerprint,external?.conflicts?.length,working,agentSending,agentWorking,trackExternal,host?.openingModel]);
   useEffect(()=>{if(job?.state==='failed'&&external?.changed)setExternalReloadFailed(true);},[job?.state,external?.changed]);
+  // A model restored while nobody was looking at it can lack display files. Regenerate them once when it is shown;
+  // if that fails, the "Restore display" button stays.
+  const displayRepairTried=useRef('');
+  useEffect(()=>{
+    if(!project||host&&!host.visible||project.display_error?.code!=='DISPLAY_CACHE_MISSING'||working||agentWorking||mutationBusy.current)return;
+    const {workspace_id:workspace,revision}=project,key=JSON.stringify([workspace,revision]);
+    if(displayRepairTried.current===key)return;
+    displayRepairTried.current=key;
+    void invoke<Job>('repair_display',{workspace,revision}).then(next=>{if(activeWorkspace.current===workspace)assignJob(workspace,next);}).catch(error=>{if(activeWorkspace.current===workspace)setError(message(error));});
+  },[project?.workspace_id,project?.revision,project?.display_error?.code,host?.visible,working,agentWorking]);
   /** Ask the assistant to save a requirement for a project model, which need not be open. */
   /** Requirement requests start one after another: each new one needs its own chat, and only one chat change runs at a time. */
   const requirementStarts=useRef<Promise<unknown>>(Promise.resolve());

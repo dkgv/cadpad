@@ -176,6 +176,11 @@ pub struct Draft {
     pub restore_revision: Option<String>,
     #[serde(default)]
     pub fresh_build: bool,
+    /// Commit an earlier result of the same inputs even when its display files
+    /// were cleaned up. For models nobody is looking at: the display is
+    /// regenerated when one is opened.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub display_optional: bool,
 }
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -776,6 +781,7 @@ impl Core {
                 external_fingerprint: None,
                 restore_revision: None,
                 fresh_build: false,
+                display_optional: false,
             }
         };
         // Running builds own clones, so later edits never mutate running inputs.
@@ -831,6 +837,7 @@ impl Core {
                 external_fingerprint: None,
                 restore_revision: None,
                 fresh_build: true,
+                display_optional: false,
             };
             portable::validate_inputs(&draft.inputs)?;
             let mut next = ws.stored.clone();
@@ -875,10 +882,7 @@ impl Core {
                 ws.stored.project_directory(),
                 workspace_id,
             );
-            crate::projects::require_native_generator_approval(
-                &draft.inputs,
-                &approval_directory,
-            )?;
+            crate::projects::require_native_generator_approval(&draft.inputs, &approval_directory)?;
             // An identical build (same base, inputs and actor) already queued or
             // running is shared: a second worker would repeat the same work.
             if kind == JobKind::Build {
@@ -903,8 +907,7 @@ impl Core {
                         continue;
                     }
                     let snapshot = ws.stored.job_snapshots.load(snapshot_id).await?;
-                    if snapshot.base_revision == base && snapshot.fresh_build == draft.fresh_build
-                    {
+                    if snapshot.base_revision == base && snapshot.fresh_build == draft.fresh_build {
                         return Ok(existing.clone());
                     }
                 }
@@ -1395,6 +1398,9 @@ impl Core {
         let mut next = ws.stored.clone();
         let mut candidate = None;
         let mut candidate_motion = None;
+        // Set when an earlier revision's result was reused: the live worker
+        // still holds the replaced geometry and does not check revisions.
+        let mut stale_worker = false;
         // What this build was asked to produce, to tell a build overtaken by
         // another build of the same inputs from a real conflict.
         let draft_digest = portable::fingerprint(&draft.inputs).ok();
@@ -1472,6 +1478,13 @@ impl Core {
                         binding.saved_revision = revision_id.clone();
                     }
                 }
+                stale_worker = !result["authoritative_reuse"].is_null()
+                    && result["authoritative_reuse"]["annotation_only"] != true
+                    && next
+                        .revisions
+                        .header(&next.current)
+                        .map(|base| &base.input_fingerprint)
+                        != draft_digest.as_ref();
                 next.current = revision_id.clone();
                 candidate = worker;
                 candidate_motion = Some(motion);
@@ -1556,7 +1569,7 @@ impl Core {
                     ws.worker_binary = worker.binary().cloned();
                     ws.worker = Some(Arc::new(Mutex::new(worker)));
                     ws.worker_last_used = self.worker_cache.next_use();
-                } else if stl_model::is_mesh(&ws.stored.current_revision().model) {
+                } else if stale_worker || stl_model::is_mesh(&ws.stored.current_revision().model) {
                     ws.motion = candidate_motion;
                     ws.worker = None;
                     ws.worker_binary = None;
@@ -1591,7 +1604,8 @@ impl Core {
         if committed {
             // A native model view saves its own file on every committed build,
             // whether or not a canvas is showing it.
-            self.save_native_view_after_build(workspace_id, job_id).await;
+            self.save_native_view_after_build(workspace_id, job_id)
+                .await;
         }
         if let Some(revision) = built_revision {
             self.schedule_requirement_status_refresh(
@@ -1848,6 +1862,7 @@ impl Core {
                 external_fingerprint: None,
                 restore_revision: None,
                 fresh_build: false,
+                display_optional: false,
             };
             let mut next = ws.stored.clone();
             next.drafts.insert(draft.id.clone(), draft.clone());
@@ -1862,6 +1877,7 @@ impl Core {
         workspace: &str,
         expected: &str,
         target: &str,
+        display_optional: bool,
     ) -> Result<Job> {
         let _memory = self.pin_workspace(workspace).await?;
         let draft = {
@@ -1878,6 +1894,7 @@ impl Core {
             let revision = ws.stored.revisions.load(target).await?;
             let mut draft = Self::input_draft(revision.inputs.clone(), expected, "local-user");
             draft.restore_revision = Some(target.into());
+            draft.display_optional = display_optional;
             let mut next = ws.stored.clone();
             next.drafts.insert(draft.id.clone(), draft.clone());
             self.persist(&next).await?;
@@ -1946,6 +1963,7 @@ impl Core {
                 external_fingerprint: None,
                 restore_revision: Some(restore_revision),
                 fresh_build: false,
+                display_optional: false,
             };
             let mut next = ws.stored.clone();
             next.drafts.insert(draft.id.clone(), draft.clone());
@@ -2015,6 +2033,7 @@ impl Core {
                 external_fingerprint: None,
                 restore_revision: Some(target.into()),
                 fresh_build: false,
+                display_optional: false,
             };
             let mut next = ws.stored.clone();
             next.drafts.insert(draft.id.clone(), draft.clone());

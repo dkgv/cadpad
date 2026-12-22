@@ -398,36 +398,57 @@ impl Core {
                     "Revision changed before authoritative reuse",
                 ));
             }
-            let candidate = ws
+            let displayed = |id: &str, prior: &crate::snapshots::Summary| {
+                let folder = self.root.join("artifacts").join(workspace).join(id);
+                prior
+                    .mesh_handles
+                    .iter()
+                    .all(|handle| folder.join(handle).is_file())
+            };
+            // A build fills in parameters and dependencies, so a revision's
+            // inputs can differ from the ones it was asked to build. Going back
+            // to a model as it was opened, or reloading it from disk, asks for
+            // the latter again.
+            let requested = ws
                 .stored
-                .revisions
-                .headers()
-                .find(|(id, prior)| {
-                    prior.input_fingerprint == digest
-                        && !ws.recovery_drifted.contains(*id)
-                        && !prior.protected
-                        && prior.part_count > 0
-                        && !prior.mesh_handles.is_empty()
-                        && prior.mesh_handles.iter().all(|handle| {
-                            self.root
-                                .join("artifacts")
-                                .join(workspace)
-                                .join(id)
-                                .join(handle)
-                                .is_file()
-                        })
+                .jobs
+                .values()
+                .filter(|job| {
+                    job.kind == crate::JobKind::Build
+                        && job
+                            .snapshot_id
+                            .as_deref()
+                            .and_then(|id| ws.stored.job_snapshots.header(id))
+                            .is_some_and(|asked| asked.input_fingerprint == digest)
                 })
-                .map(|(id, _)| id.clone());
-            if let Some(id) = candidate {
-                Some((
-                    id.clone(),
-                    ws.stored.revisions.load(&id).await?.model.clone(),
-                ))
+                .filter_map(|job| job.resulting_revision.as_deref())
+                .collect::<std::collections::HashSet<_>>();
+            let mut candidate = None;
+            for (id, prior) in ws.stored.revisions.headers() {
+                if (prior.input_fingerprint != digest && !requested.contains(id.as_str()))
+                    || ws.recovery_drifted.contains(id)
+                    || prior.protected
+                    || prior.part_count == 0
+                    || prior.mesh_handles.is_empty()
+                {
+                    continue;
+                }
+                if displayed(id, prior) {
+                    candidate = Some((id.clone(), true));
+                    break;
+                }
+                if draft.display_optional {
+                    candidate = Some((id.clone(), false));
+                }
+            }
+            if let Some((id, displayed)) = candidate {
+                let model = ws.stored.revisions.load(&id).await?.model.clone();
+                Some((id, displayed, model))
             } else {
                 None
             }
         };
-        let Some((source_revision, mut model)) = matched else {
+        let Some((source_revision, displayed, mut model)) = matched else {
             return Ok(None);
         };
         if source_revision == revision {
@@ -459,6 +480,9 @@ impl Core {
         let copy_cancel = cancel.clone();
         let copied = tokio::task::spawn_blocking(move || {
             let _publication = publication;
+            if !displayed {
+                return Ok(false);
+            }
             let scope = display_reuse::Scope {
                 root: &root,
                 workspace: &workspace_name,
@@ -490,7 +514,7 @@ impl Core {
         })
         .await
         .map_err(|_| Error::domain("WORKER_UNAVAILABLE", "Authoritative reuse task failed"))??;
-        if !copied {
+        if !copied && !draft.display_optional {
             return Ok(None);
         }
         if *cancel.borrow() {

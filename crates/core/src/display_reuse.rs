@@ -44,7 +44,8 @@ fn write_candidate(
         let result = (|| -> Result<()> {
             let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
             file.write_all(data)?;
-            file.sync_all()?;
+            // Not flushed to disk: hundreds of small files would each wait for the
+            // drive. Readers verify the digest, and lost bytes can be regenerated.
             drop(file);
             if unsafe {
                 libc::renameat(

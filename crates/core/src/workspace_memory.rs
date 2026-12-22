@@ -13,6 +13,37 @@ use std::{
 };
 use tokio::sync::{Mutex, MutexGuard};
 
+/// Distinct earlier models per workspace whose display is kept, so that undo,
+/// restore and chat reverts reuse a finished result instead of rebuilding it.
+/// The display budget evicts these before any current display.
+const RETAINED_HISTORY: usize = 8;
+
+/// The nearest ancestors of the current revision that a build can reuse, one
+/// per distinct input content.
+fn reusable_history(stored: &StoredWorkspace) -> Vec<(String, HashSet<String>)> {
+    let Some(current) = stored.revisions.header(&stored.current) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::from([current.input_fingerprint.as_str()]);
+    let mut kept = Vec::new();
+    let mut cursor = current.parent.as_deref();
+    while let Some((id, header)) =
+        cursor.and_then(|id| stored.revisions.header(id).map(|header| (id, header)))
+    {
+        if kept.len() == RETAINED_HISTORY {
+            break;
+        }
+        if !header.protected
+            && !header.mesh_handles.is_empty()
+            && seen.insert(&header.input_fingerprint)
+        {
+            kept.push((id.to_owned(), header.mesh_handles.clone()));
+        }
+        cursor = header.parent.as_deref();
+    }
+    kept
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Catalog {
     pub has_content: bool,
@@ -67,6 +98,12 @@ impl Catalog {
                     .into_iter()
                     .collect();
                 meshes.push((revision, handles));
+            }
+        }
+        for (revision, handles) in reusable_history(stored) {
+            match meshes.iter_mut().find(|(id, _)| *id == revision) {
+                Some((_, kept)) => kept.extend(handles),
+                None => meshes.push((revision, handles)),
             }
         }
         Self {

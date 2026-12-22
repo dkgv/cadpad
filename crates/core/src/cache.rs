@@ -114,6 +114,8 @@ pub fn managed_disk_usage(root: &Path, quota_bytes: u64) -> Result<DiskUsage> {
     })
 }
 type DisplayRanks = HashMap<(String, String), u64>;
+/// Added to the access rank of current revisions, above any access count.
+const CURRENT_DISPLAY_RANK: u64 = 1 << 63;
 #[derive(Default)]
 struct UsageClock {
     tick: u64,
@@ -931,16 +933,22 @@ impl Core {
                     protected.insert((id.clone(), ws.stored.current.clone()));
                 }
             }
-            let ranks = self.display_use.ranks(&meshes);
+            let mut ranks = self.display_use.ranks(&meshes);
+            // Earlier revisions are only kept to make undo fast: evict all of
+            // them before the display of any model as it is now.
+            for (id, ws) in workspaces.iter() {
+                let rank = ranks
+                    .entry((id.clone(), ws.stored.current.clone()))
+                    .or_default();
+                *rank = rank.saturating_add(CURRENT_DISPLAY_RANK);
+            }
             (hashes, current, meshes, ranks, protected)
         };
         let root = self.root.clone();
         let workspaces = self.workspaces.clone();
         let activity = self.activity.clone();
         let process_lock = self._process_lock.clone();
-        let shape_target = self
-            .disk_quota_bytes
-            .min(DEFAULT_SHAPE_CACHE_BYTES);
+        let shape_target = self.disk_quota_bytes.min(DEFAULT_SHAPE_CACHE_BYTES);
         let (mut report, candidates, temporaries, _scan_guards) =
             tokio::task::spawn_blocking(move || -> Result<_> {
                 let guards = (collector, publication, display, process_lock);

@@ -77,6 +77,7 @@ before(async()=>{
          export {MOUNT_COLORS} from ${JSON.stringify(path.join(repo,'packages/viewer/src/mount-overlay.ts'))};
          export class CadViewport{constructor(container,onSelect,onAnnotation,onGraphics){const host=globalThis.__cadpadUiHarness;host.constructions=(host.constructions||0)+1;(host.viewports??=[]).push(this);if(host.startupFailures){host.startupFailures--;throw new Error('Synthetic WebGL initialization failure');}globalThis.__cadpadUiHarness.graphics=state=>{if(state==='lost'){this.presented=null;this.cancelLoad();}onGraphics(state);};this.onSelect=onSelect;this.hidden=new Set();this.selection=null;globalThis.__cadpadUiHarness.viewport=this;globalThis.__cadpadUiHarness.select=entity=>{this.selection=entity;onSelect(entity);};globalThis.__cadpadUiHarness.annotation=onAnnotation;}
            async load(...args){const sequence=this.sequence=(this.sequence||0)+1;this.call('load',...args);await globalThis.__cadpadUiHarness.load?.(...args);if(sequence===this.sequence){if(!args[0].parts.length||!this.sceneState(args[3],args[1])){this.hidden.clear();this.selection=null;this.onSelect(null,'replacement');}this.logical=args[0].parts.length?{workspace:args[3],revision:args[1]}:null;this.presented=this.logical;}}
+           setRebuilding(){}
            hasScene(workspace,revision){return this.presented?.workspace===workspace&&this.presented?.revision===revision;} sceneState(workspace,revision){return this.logical?.workspace===workspace&&this.logical?.revision===revision?{hidden:[...this.hidden],selection:this.selection}:null;} cancelLoad(){this.sequence=(this.sequence||0)+1;} suspend(){this.cancelLoad();this.presented=null;this.call('suspend');} call(name,...args){globalThis.__cadpadUiHarness.viewer.push([name,...args]);}
            setStatusContainer(...a){this.call('statusContainer',...a);} setLengthUnit(...a){this.call('lengthUnit',...a);} setGrid(...a){this.call('grid',...a);} setDimensions(...a){this.call('dimensions',...a);} setRuler(...a){this.call('ruler',...a);} dismissRuler(){return false;} setTransparent(...a){this.call('transparent',...a);} redraw(){this.call('redraw');} setMotion(...a){} setSelectionMode(...a){this.call('selectionMode',...a);} setFillSelection(...a){this.call('fillSelection',...a);} setManipulation(...a){this.call('manipulation',...a);} setReview(diff){this.review=diff;this.call('review',diff);} dispose(){this.cancelLoad();this.presented=null;this.logical=null;this.call('dispose');}
            beginFacePicking(faces,pick,mode='face'){this.facePickMode=mode;this.faceBadges=faces;const click=(entity,keepPicking=false)=>{const picked=pick(entity,keepPicking);if(this.pickFace===click)this.faceBadges=picked;};this.pickFace=click;return ()=>{this.pickFace=null;this.faceBadges=[];};}
@@ -1168,7 +1169,7 @@ test('native Model commands share inspector visibility and publish current menu 
   assert.equal(document.getElementById('panel-motion').hidden,false);
 });
 
-test('a cache lost after metadata was read exposes Restore display without executing a build',async()=>{
+test('a cache lost after metadata was read is restored once without rebuilding the model',async()=>{
   const first=fixture();first.workspace_id='workspace-2';first.revision='r2';first.display_generation='display-a';first.motion={...first.motion,workspace_id:first.workspace_id,revision:first.revision};
   const missing={...first,display_error:{code:'DISPLAY_CACHE_MISSING',message:'Display data is missing. Restore display to regenerate it.'}};
   const invoke=harness.invoke.bind(harness);
@@ -1180,7 +1181,7 @@ test('a cache lost after metadata was read exposes Restore display without execu
   harness.load=async(model,_revision,_artifact,workspace)=>{if(workspace==='workspace-2'&&model.parts.length)throw new Error('Missing display file');};
   await act(async()=>{harness.menu.onmessage('new');await new Promise(resolve=>setTimeout(resolve,30));});await flush();
   assert.ok(button('Restore display'));
-  assert.equal(harness.calls.some(([name])=>name==='rebuild'||name==='repair_display'),false,'Refreshing a read must not execute source automatically');
+  assert.equal(harness.calls.filter(([name])=>name==='repair_display').length,1,'Missing display files are regenerated once');assert.equal(harness.calls.some(([name])=>name==='rebuild'),false,'The model source is never rebuilt automatically');
   assert.equal(harness.calls.filter(([name,args])=>name==='project'&&args.workspace==='workspace-2').length,1);
 });
 
@@ -1315,7 +1316,7 @@ test('graphics restoration loads the newly focused document and exposes retry if
   harness.load=null;await click(button('Retry view'));assert.equal(harness.viewport.presented.workspace,other.workspace_id);assert.equal(document.querySelector('.view-recovery'),null);
 });
 
-test('missing display cache after graphics loss preserves logical intent until explicit restoration',async()=>{
+test('missing display cache after graphics loss preserves logical intent until it is restored',async()=>{
   await click(button('rail'));await click(document.querySelector('[aria-label="Hide carriage"]'));
   await act(async()=>harness.graphics('lost'));const loads=harness.viewer.filter(([name])=>name==='load').length;
   harness.project.display_error={code:'DISPLAY_CACHE_MISSING',message:'Restore the display cache'};
@@ -1324,7 +1325,7 @@ test('missing display cache after graphics loss preserves logical intent until e
   assert.equal(harness.viewer.filter(([name])=>name==='load').length,loads,'An empty scene must not erase retained camera and selection intent');assert.ok(button('Restore display'));
   assert.equal(harness.viewport.presented,null);assert.equal(document.querySelector('.part-select[aria-pressed="true"] .explorer-part-caption > span').textContent.trim(),'rail');assert.ok(document.querySelector('[aria-label="Show carriage"]'));
   await act(async()=>harness.menu.onmessage('front'));
-  assert.equal(harness.calls.some(([name])=>name==='repair_display'||name==='rebuild'),false);
+  assert.equal(harness.calls.filter(([name])=>name==='repair_display').length,1,'Missing display files are regenerated once');assert.equal(harness.calls.some(([name])=>name==='rebuild'),false,'The model source is never rebuilt automatically');
   delete harness.project.display_error;harness.project.display_generation='restored-display';
   await act(async()=>{harness.menu.onmessage('save');await new Promise(resolve=>setTimeout(resolve,10));});await flush();
   assert.equal(harness.viewer.filter(([name])=>name==='load').length,loads+1);assert.equal(harness.viewport.selection.instance_id,'rail');assert.ok(document.querySelector('[aria-label="Show carriage"]'));assert.equal(document.querySelector('.view-recovery'),null);assert.ok(harness.viewer.some(([name,direction])=>name==='view'&&direction==='front'));
@@ -1365,7 +1366,7 @@ test('cache cleanup explains display eviction and retains a matching presented s
   await act(async()=>harness.menu.onmessage('settings'));await click(document.querySelector('[data-settings-tab="storage"]'));await click(button('Clean cache'));await click(document.querySelector('[aria-label="Close settings"]'));
   assert.match(document.querySelector('.notice').textContent,/Display data for 2 workspace/);assert.match(document.querySelector('.notice').textContent,/above the cache target/);
   const loads=harness.viewer.filter(([name])=>name==='load').length;harness.project.display_error={code:'DISPLAY_CACHE_MISSING',message:'Restore display data'};harness.project.display_generation='evicted';
-  await act(async()=>harness.activity.onmessage({workspace_id:'workspace-1',kind:'refresh'}));await flush();assert.equal(harness.viewer.filter(([name])=>name==='load').length,loads);assert.ok(button('Restore display'));assert.equal(harness.calls.some(([name])=>name==='rebuild'||name==='repair_display'),false);
+  await act(async()=>harness.activity.onmessage({workspace_id:'workspace-1',kind:'refresh'}));await flush();assert.equal(harness.viewer.filter(([name])=>name==='load').length,loads);assert.ok(button('Restore display'));assert.equal(harness.calls.filter(([name])=>name==='repair_display').length,1,'Missing display files are regenerated once');assert.equal(harness.calls.some(([name])=>name==='rebuild'),false,'The model source is never rebuilt automatically');
 });
 
 

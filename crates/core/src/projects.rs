@@ -142,6 +142,7 @@ impl Core {
             external_fingerprint: None,
             restore_revision: None,
             fresh_build: false,
+            display_optional: false,
         }
     }
     /// Opening stages source; execution is an explicit subsequent build command.

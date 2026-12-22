@@ -517,6 +517,7 @@ impl Core {
                 external_fingerprint: None,
                 restore_revision: None,
                 fresh_build: false,
+                display_optional: false,
             }
         };
         draft.inputs.mechanism = serde_json::to_value(definition)?;
