@@ -1431,7 +1431,7 @@ export class CadViewport {
     }
   }
 
-  /** Show a geometry diff over the presented scene; null leaves review mode. The diff must be computed against this scene. */
+  /** Show a geometry diff over the presented scene; null leaves review mode. The camera stays where the user left it. The diff must be computed against this scene. */
   setReview(diff:ReviewDiff|null){
     this.clearReview();
     if(!diff||(!diff.added.length&&!diff.removed.length)||!this.presented||this.disposed)return;
@@ -1455,7 +1455,6 @@ export class CadViewport {
     this.reviewGroup.position.fromArray(this.meshOrigin);
     this.viewer.setTransparent(true,false);
     this.viewer.scene.add(this.reviewGroup);
-    this.frameBox(new THREE.Box3().setFromObject(this.reviewGroup));
     this.viewer.update(true);
   }
   get reviewing(){return !!this.reviewGroup.parent;}
