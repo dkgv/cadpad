@@ -36,7 +36,8 @@ pub struct SelectedPart {
     pub source: Option<SourceLocation>,
     pub bounds: Bounds,
     pub volume: Option<f64>,
-    pub features: BTreeMap<String, Vec<String>>,
+    /// Published features on this part; list them with `list_feature_faces`.
+    pub feature_count: usize,
     pub units: Units,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]

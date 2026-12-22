@@ -18,6 +18,7 @@ const INITIAL: &[&str] = &[
     "edit_native",
     "get_job",
     "inspect",
+    "list_feature_faces",
     "capture_views",
 ];
 

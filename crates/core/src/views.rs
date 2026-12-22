@@ -78,9 +78,9 @@ pub struct CapturePart {
     pub bounds: crate::geometry::Bounds,
     pub volume: Option<f64>,
     pub coordinate_space: crate::geometry::CoordinateSpace,
-    /// Feature provenance published for the part (feature name to entity labels).
+    /// Published features on this part; list them with `list_feature_faces`.
     #[serde(default)]
-    pub features: std::collections::BTreeMap<String, Vec<String>>,
+    pub feature_count: usize,
 }
 /// MCP keeps the PNG in a content block; all numeric metadata stays structured.
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -538,7 +538,7 @@ impl Core {
             .map(|part| {
                 serde_json::from_value::<crate::geometry::SelectedPart>(json!({
                     "instance_id":part["instance_id"],"source":part["source"],"bounds":part["bounds"],
-                    "volume":part["volume"],"features":part["features"],"units":"mm"
+                    "volume":part["volume"],"feature_count":part["features"].as_object().map_or(0, |features| features.len()),"units":"mm"
                 }))
             })
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -691,7 +691,7 @@ impl Core {
                 serde_json::from_value::<CapturePart>(json!({
                     "instance_id":part["instance_id"],"bounds":part["bounds"],
                     "volume":part["volume"],"coordinate_space":"part_local",
-                    "features":part.get("features").cloned().unwrap_or_else(|| json!({}))
+                    "feature_count":part["features"].as_object().map_or(0, |features| features.len())
                 }))
             })
             .collect::<std::result::Result<Vec<_>, _>>()?;

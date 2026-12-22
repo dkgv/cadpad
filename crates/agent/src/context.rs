@@ -1195,6 +1195,7 @@ fn is_read_only_tool(tool: &str) -> bool {
         "get_project"
             | "get_selection"
             | "inspect"
+            | "list_feature_faces"
             | "native_graph"
             | "get_native_document"
             | "native_schema"
@@ -1394,7 +1395,7 @@ fn remedy_for(component: &str) -> &'static str {
         "conversation history" => {
             "start a new chat to clear older history while keeping the workspace state"
         }
-        "workspace context" => "select fewer entities or request a narrower project section",
+        "workspace context" => "open the specific model you want to change instead of the whole assembly",
         "tool schemas" => "load fewer optional tools for this turn",
         "system prompt" => "start a new chat or reduce attached instructions",
         _ => "reduce attached images and selected entities",

@@ -27,7 +27,69 @@ pub(super) fn strip_derived_part_data(project: &mut Value) {
         for field in DERIVED_PART_FIELDS {
             part.remove(field);
         }
+        // One dense part can publish tens of thousands of face ids.
+        if let Some(features) = part.remove("features") {
+            let count = features.as_object().map_or(0, |features| features.len());
+            part.insert("feature_count".into(), json!(count));
+        }
     }
+}
+
+/// One page of a part's feature names, or of one feature's entity ids.
+pub(super) fn feature_faces_page(
+    part: &Value,
+    args: ListFeatureFaces,
+    offset: usize,
+    limit: usize,
+) -> Result<FeatureFacesReply> {
+    let published = part["features"].as_object();
+    let (total, features, entities) = match &args.feature {
+        Some(name) => {
+            let ids = published
+                .and_then(|features| features.get(name))
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    Error::domain(
+                        "INVALID_REQUEST",
+                        "Unknown feature on this part; omit feature to list the published names",
+                    )
+                })?;
+            let page = ids
+                .iter()
+                .skip(offset)
+                .take(limit)
+                .filter_map(|id| id.as_str().map(str::to_owned))
+                .collect();
+            (ids.len(), None, Some(page))
+        }
+        None => {
+            let page = published
+                .into_iter()
+                .flatten()
+                .skip(offset)
+                .take(limit)
+                .map(|(name, ids)| FeatureSummary {
+                    feature: name.clone(),
+                    entity_count: ids.as_array().map_or(0, Vec::len),
+                })
+                .collect();
+            (
+                published.map_or(0, |features| features.len()),
+                Some(page),
+                None,
+            )
+        }
+    };
+    let next = offset.saturating_add(limit);
+    Ok(FeatureFacesReply {
+        revision: args.revision,
+        instance_id: args.instance_id,
+        feature: args.feature,
+        total,
+        next_offset: (next < total).then_some(next),
+        features,
+        entities,
+    })
 }
 
 impl Core {
@@ -932,6 +994,27 @@ impl Core {
                     .await?,
                 )?;
                 Ok(json!(reply))
+            }
+            "list_feature_faces" => {
+                let args: ListFeatureFaces = parse(arguments)?;
+                let offset = args.offset.unwrap_or(0);
+                let limit = source_limit(args.limit, 100, 500, "limit")?;
+                let _memory = self.pin_workspace(&args.workspace_id).await?;
+                let workspaces = self.workspace(&args.workspace_id).await?;
+                let current = workspaces[&args.workspace_id].stored.current_revision();
+                if current.id != args.revision {
+                    return Err(Error::domain(
+                        "STALE_ENTITY",
+                        "Feature faces require the current revision",
+                    ));
+                }
+                let part = current.model["parts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|part| part["instance_id"] == args.instance_id)
+                    .ok_or_else(|| Error::domain("STALE_ENTITY", "Unknown part instance"))?;
+                Ok(json!(feature_faces_page(part, args, offset, limit)?))
             }
             "trace_part_source" => {
                 let args: TracePartSource = parse(arguments)?;

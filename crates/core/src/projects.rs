@@ -1462,7 +1462,7 @@ impl Core {
     ) -> Result<Value> {
         let (_, compiled, _, _) = self.native_snapshot(workspace_id, revision).await?;
         let included = included_node_ids(&compiled, filter);
-        let face_roles = {
+        let mut face_roles = {
             let all = self.workspace(workspace_id).await?;
             let workspace = all
                 .get(workspace_id)
@@ -1472,6 +1472,7 @@ impl Core {
                 included.as_ref(),
             )
         };
+        let truncated_face_roles = truncate_face_roles(&mut face_roles);
         let visible: Vec<&crate::native::doc::Node> = compiled
             .nodes
             .iter()
@@ -1527,6 +1528,9 @@ impl Core {
             "plan_version": crate::native::doc::PLAN_VERSION,
             "capabilities": crate::native::capabilities(),
         });
+        if !truncated_face_roles.is_empty() {
+            reply["truncated_face_roles"] = json!(truncated_face_roles);
+        }
         if included.is_some() {
             reply["filtered_by"] = filter.summary();
         }
@@ -2608,6 +2612,29 @@ impl NativeReadFilter {
         }
         Value::Object(summary)
     }
+}
+
+/// Edge queries use role names, so a few ids per role are enough here; a dense
+/// role can own tens of thousands of faces. `list_feature_faces` pages the rest.
+const FACE_ROLE_IDS: usize = 16;
+
+/// Cut long face lists short and return the full counts of those cut.
+fn truncate_face_roles(
+    roles: &mut BTreeMap<String, BTreeMap<String, Vec<String>>>,
+) -> BTreeMap<String, BTreeMap<String, usize>> {
+    let mut truncated: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    for (part, part_roles) in roles {
+        for (role, faces) in part_roles {
+            if faces.len() > FACE_ROLE_IDS {
+                truncated
+                    .entry(part.clone())
+                    .or_default()
+                    .insert(role.clone(), faces.len());
+                faces.truncate(FACE_ROLE_IDS);
+            }
+        }
+    }
+    truncated
 }
 
 /// Published queryable face roles from the built model's feature map, keyed

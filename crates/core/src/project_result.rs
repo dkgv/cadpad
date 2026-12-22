@@ -13,6 +13,18 @@ pub(crate) fn validate_publication(model: &Value) -> crate::Result<()> {
             format!("Publication metadata does not match the project contract: {error}"),
         )
     })?;
+    // Agent replies replace the map with a count, but a stored model needs it.
+    if model["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|part| !part["features"].is_object())
+    {
+        return Err(crate::Error::domain(
+            "INVALID_GEOMETRY",
+            "Publication metadata does not match the project contract: missing field `features`",
+        ));
+    }
     Ok(())
 }
 
@@ -168,7 +180,13 @@ pub struct Part {
     pub shape_kind: String,
     pub face_count: u64,
     pub edge_count: u64,
-    pub features: BTreeMap<String, Vec<String>>,
+    /// Face lists in the stored model only; agent replies carry `feature_count`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub features: Option<BTreeMap<String, Vec<String>>>,
+    /// Published features on this part; list them with `list_feature_faces`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_count: Option<usize>,
     pub accuracy: geometry::Accuracy,
     pub units: geometry::Units,
     // Legacy revisions can lack a verified fingerprint and report display_error.

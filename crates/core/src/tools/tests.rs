@@ -1,5 +1,5 @@
 use super::*;
-use super::exec::{section_measurements, strip_derived_part_data, stl_face_triangles};
+use super::exec::{feature_faces_page, section_measurements, stl_face_triangles, strip_derived_part_data};
 use crate::{Core, Job, worker::WorkerConfig};
 
 #[test]
@@ -36,8 +36,53 @@ fn get_project_projection_drops_bulky_lineage_and_face_rollups() {
     }
     assert_eq!(part["instance_id"], json!("thrust_frame"));
     assert_eq!(part["volume"], json!(12.0));
-    assert_eq!(part["features"]["feat:base/top"], json!(["face:0"]));
+    assert!(part.get("features").is_none());
+    assert_eq!(part["feature_count"], json!(1));
     assert_eq!(part["dimensions"], json!([]));
+}
+
+#[test]
+fn feature_faces_are_listed_in_pages_on_demand() {
+    let faces = (0..250).map(|n| format!("face:{n}")).collect::<Vec<_>>();
+    let part = json!({"features": {"feat:cam/side": faces, "feat:cam/top": ["face:250"]}});
+    let page = |feature: Option<&str>, offset, limit| {
+        let args = ListFeatureFaces {
+            workspace_id: "ws".into(),
+            revision: "rev".into(),
+            instance_id: "cam".into(),
+            feature: feature.map(str::to_owned),
+            offset: None,
+            limit: None,
+        };
+        feature_faces_page(&part, args, offset, limit).map(|reply| json!(reply))
+    };
+    let names = page(None, 0, 100).unwrap();
+    assert_eq!(names["total"], 2);
+    assert_eq!(
+        names["features"][0],
+        json!({"feature": "feat:cam/side", "entity_count": 250})
+    );
+    assert!(names.get("next_offset").is_none());
+    let first = page(Some("feat:cam/side"), 0, 100).unwrap();
+    assert_eq!(first["entities"].as_array().unwrap().len(), 100);
+    assert_eq!(first["next_offset"], 100);
+    let last = page(Some("feat:cam/side"), 200, 100).unwrap();
+    assert_eq!(last["entities"].as_array().unwrap().len(), 50);
+    assert_eq!(last["entities"][49], "face:249");
+    assert!(last.get("next_offset").is_none());
+    assert_eq!(
+        page(Some("feat:nope"), 0, 100).unwrap_err().code(),
+        "INVALID_REQUEST"
+    );
+    let validator = jsonschema::validator_for(
+        definition("list_feature_faces")
+            .unwrap()
+            .output_schema
+            .as_ref()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(validator.is_valid(&names) && validator.is_valid(&first));
 }
 
 #[test]

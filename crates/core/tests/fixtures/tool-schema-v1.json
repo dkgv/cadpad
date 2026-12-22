@@ -1451,14 +1451,14 @@
                   }
                 ]
               },
-              "features": {
-                "additionalProperties": {
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
-                },
-                "type": "object"
+              "feature_count": {
+                "description": "Published features on this part; list them with `list_feature_faces`.",
+                "format": "uint",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
               },
               "geometry_fingerprint": {
                 "anyOf": [
@@ -1529,7 +1529,6 @@
               "shape_kind",
               "face_count",
               "edge_count",
-              "features",
               "accuracy",
               "units",
               "dimensions"
@@ -3394,14 +3393,11 @@
               "bounds": {
                 "$ref": "#/$defs/Bounds"
               },
-              "features": {
-                "additionalProperties": {
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
-                },
-                "type": "object"
+              "feature_count": {
+                "description": "Published features on this part; list them with `list_feature_faces`.",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
               },
               "instance_id": {
                 "type": "string"
@@ -3431,7 +3427,7 @@
               "instance_id",
               "bounds",
               "volume",
-              "features",
+              "feature_count",
               "units"
             ],
             "type": "object"
@@ -4030,16 +4026,12 @@
               "coordinate_space": {
                 "$ref": "#/$defs/CoordinateSpace"
               },
-              "features": {
-                "additionalProperties": {
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
-                },
-                "default": {},
-                "description": "Feature provenance published for the part (feature name to entity labels).",
-                "type": "object"
+              "feature_count": {
+                "default": 0,
+                "description": "Published features on this part; list them with `list_feature_faces`.",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
               },
               "instance_id": {
                 "type": "string"
@@ -4057,7 +4049,7 @@
               "bounds",
               "volume",
               "coordinate_space",
-              "features"
+              "feature_count"
             ],
             "type": "object"
           },
@@ -4564,16 +4556,12 @@
               "coordinate_space": {
                 "$ref": "#/$defs/CoordinateSpace"
               },
-              "features": {
-                "additionalProperties": {
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
-                },
-                "default": {},
-                "description": "Feature provenance published for the part (feature name to entity labels).",
-                "type": "object"
+              "feature_count": {
+                "default": 0,
+                "description": "Published features on this part; list them with `list_feature_faces`.",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
               },
               "instance_id": {
                 "type": "string"
@@ -4591,7 +4579,7 @@
               "bounds",
               "volume",
               "coordinate_space",
-              "features"
+              "feature_count"
             ],
             "type": "object"
           },
@@ -5237,16 +5225,12 @@
               "coordinate_space": {
                 "$ref": "#/$defs/CoordinateSpace"
               },
-              "features": {
-                "additionalProperties": {
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
-                },
-                "default": {},
-                "description": "Feature provenance published for the part (feature name to entity labels).",
-                "type": "object"
+              "feature_count": {
+                "default": 0,
+                "description": "Published features on this part; list them with `list_feature_faces`.",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
               },
               "instance_id": {
                 "type": "string"
@@ -5264,7 +5248,7 @@
               "bounds",
               "volume",
               "coordinate_space",
-              "features"
+              "feature_count"
             ],
             "type": "object"
           },
@@ -5746,16 +5730,12 @@
               "coordinate_space": {
                 "$ref": "#/$defs/CoordinateSpace"
               },
-              "features": {
-                "additionalProperties": {
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
-                },
-                "default": {},
-                "description": "Feature provenance published for the part (feature name to entity labels).",
-                "type": "object"
+              "feature_count": {
+                "default": 0,
+                "description": "Published features on this part; list them with `list_feature_faces`.",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
               },
               "instance_id": {
                 "type": "string"
@@ -5773,7 +5753,7 @@
               "bounds",
               "volume",
               "coordinate_space",
-              "features"
+              "feature_count"
             ],
             "type": "object"
           },
@@ -7251,7 +7231,7 @@
       }
     },
     {
-      "description": "Read a paginated slice of the native evaluation graph for one revision. Nodes carry immutable IDs, operation kinds, normalized keys, direct dependencies and affected_instances; reverse_dependencies answers downstream impact. Restrict the slice with parameter, feature, occurrence or selection to read only relevant owners, dependencies and affected instances, and pass diagnostics=true for generated-feature provenance, suppressed steps and references. Use offset and next_offset to page large graphs, then native_schema for available operations and get_native_document for typed parameters and feature definitions. Its face_roles map lists each part's published queryable face roles (feat:<id>/<role>) and their face ids, so edge queries for fillet and chamfer can be written without guessing.",
+      "description": "Read a paginated slice of the native evaluation graph for one revision. Nodes carry immutable IDs, operation kinds, normalized keys, direct dependencies and affected_instances; reverse_dependencies answers downstream impact. Restrict the slice with parameter, feature, occurrence or selection to read only relevant owners, dependencies and affected instances, and pass diagnostics=true for generated-feature provenance, suppressed steps and references. Use offset and next_offset to page large graphs, then native_schema for available operations and get_native_document for typed parameters and feature definitions. Its face_roles map lists each part's published queryable face roles (feat:<id>/<role>) and their first face ids, so edge queries for fillet and chamfer can be written without guessing; truncated_face_roles gives full counts where ids were cut short, and list_feature_faces pages them.",
       "examples": [
         {
           "arguments": {
@@ -7416,7 +7396,7 @@
                   },
                   "type": "object"
                 },
-                "description": "Published face roles per part id (`feat:<id>/<role>`) and their face ids, for edge queries.",
+                "description": "Published face roles per part id (`feat:<id>/<role>`) and their first face ids, for edge queries.",
                 "type": "object"
               },
               "filtered_by": true,
@@ -7464,6 +7444,21 @@
                 "format": "uint",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "truncated_face_roles": {
+                "additionalProperties": {
+                  "additionalProperties": {
+                    "format": "uint",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "type": "object"
+                },
+                "description": "Full face counts for the roles whose face ids were cut short; page them with list_feature_faces.",
+                "type": [
+                  "object",
+                  "null"
+                ]
               },
               "workspace_id": {
                 "type": "string"
@@ -11454,6 +11449,164 @@
         "anyOf": [
           {
             "$ref": "#/$defs/InspectionReply"
+          },
+          {
+            "$ref": "#/$defs/ToolFailure"
+          }
+        ],
+        "description": "MCP keeps isError outside structuredContent; both structured variants must\nsatisfy outputSchema. Native dispatch still returns Result, without wrapping.",
+        "title": "StructuredResult",
+        "type": "object"
+      }
+    },
+    {
+      "description": "List one part's published features and their faces. Without feature, returns feature names (feat:<id>/<role>) with entity counts; with feature, returns its entity ids, usable with inspect and capture_views. Paged: pass next_offset as offset. Other replies carry only feature_count. Requires the current revision.",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "feature": {
+            "description": "Exact feature name, such as `feat:base/top`. Omit to list names.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "instance_id": {
+            "description": "Part instance_id from get_project or get_selection.",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Maximum items to return. Defaults to 100, at most 500.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "offset": {
+            "description": "Zero-based offset. Defaults to 0; continue with next_offset.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "revision": {
+            "type": "string"
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "revision",
+          "instance_id"
+        ],
+        "title": "ListFeatureFaces",
+        "type": "object"
+      },
+      "name": "list_feature_faces",
+      "output_schema": {
+        "$defs": {
+          "FeatureFacesReply": {
+            "properties": {
+              "entities": {
+                "description": "Entity ids of the requested feature, usable as entity_id with inspect.",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "feature": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "features": {
+                "description": "Present when no feature was requested.",
+                "items": {
+                  "$ref": "#/$defs/FeatureSummary"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "instance_id": {
+                "type": "string"
+              },
+              "next_offset": {
+                "format": "uint",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "revision": {
+                "type": "string"
+              },
+              "total": {
+                "description": "Feature names on the part, or entities on the requested feature.",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "revision",
+              "instance_id",
+              "total"
+            ],
+            "type": "object"
+          },
+          "FeatureSummary": {
+            "properties": {
+              "entity_count": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "feature": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "feature",
+              "entity_count"
+            ],
+            "type": "object"
+          },
+          "ToolFailure": {
+            "description": "Machine-readable execution failure. Non-domain errors omit details.",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "details": true,
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/FeatureFacesReply"
           },
           {
             "$ref": "#/$defs/ToolFailure"

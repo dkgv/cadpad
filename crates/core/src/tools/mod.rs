@@ -262,8 +262,12 @@ struct NativeGraphReply {
     nodes: Vec<Value>,
     reverse_dependencies: std::collections::BTreeMap<String, Vec<String>>,
     parameters: Value,
-    /// Published face roles per part id (`feat:<id>/<role>`) and their face ids, for edge queries.
+    /// Published face roles per part id (`feat:<id>/<role>`) and their first face ids, for edge queries.
     face_roles: std::collections::BTreeMap<String, std::collections::BTreeMap<String, Vec<String>>>,
+    /// Full face counts for the roles whose face ids were cut short; page them with list_feature_faces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    truncated_face_roles:
+        Option<std::collections::BTreeMap<String, std::collections::BTreeMap<String, usize>>>,
     plan_version: u32,
     capabilities: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -449,6 +453,45 @@ struct TraceMeshEdges {
     revision: String,
     /// One to sixteen selected STL edges, in selection order.
     entities: Vec<Entity>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ListFeatureFaces {
+    workspace_id: String,
+    revision: String,
+    /// Part instance_id from get_project or get_selection.
+    instance_id: String,
+    /// Exact feature name, such as `feat:base/top`. Omit to list names.
+    feature: Option<String>,
+    /// Zero-based offset. Defaults to 0; continue with next_offset.
+    offset: Option<usize>,
+    /// Maximum items to return. Defaults to 100, at most 500.
+    limit: Option<usize>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct FeatureSummary {
+    feature: String,
+    entity_count: usize,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct FeatureFacesReply {
+    revision: String,
+    instance_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    feature: Option<String>,
+    /// Feature names on the part, or entities on the requested feature.
+    total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_offset: Option<usize>,
+    /// Present when no feature was requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    features: Option<Vec<FeatureSummary>>,
+    /// Entity ids of the requested feature, usable as entity_id with inspect.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entities: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -783,7 +826,7 @@ fn build_definitions() -> Vec<ToolSpec> {
         ),
         spec::<NativeGraphArgs>(
             "native_graph",
-            "Read a paginated slice of the native evaluation graph for one revision. Nodes carry immutable IDs, operation kinds, normalized keys, direct dependencies and affected_instances; reverse_dependencies answers downstream impact. Restrict the slice with parameter, feature, occurrence or selection to read only relevant owners, dependencies and affected instances, and pass diagnostics=true for generated-feature provenance, suppressed steps and references. Use offset and next_offset to page large graphs, then native_schema for available operations and get_native_document for typed parameters and feature definitions. Its face_roles map lists each part's published queryable face roles (feat:<id>/<role>) and their face ids, so edge queries for fillet and chamfer can be written without guessing.",
+            "Read a paginated slice of the native evaluation graph for one revision. Nodes carry immutable IDs, operation kinds, normalized keys, direct dependencies and affected_instances; reverse_dependencies answers downstream impact. Restrict the slice with parameter, feature, occurrence or selection to read only relevant owners, dependencies and affected instances, and pass diagnostics=true for generated-feature provenance, suppressed steps and references. Use offset and next_offset to page large graphs, then native_schema for available operations and get_native_document for typed parameters and feature definitions. Its face_roles map lists each part's published queryable face roles (feat:<id>/<role>) and their first face ids, so edge queries for fillet and chamfer can be written without guessing; truncated_face_roles gives full counts where ids were cut short, and list_feature_faces pages them.",
         ),
         spec::<CreateNativeModelArgs>(
             "create_native_model",
@@ -844,6 +887,10 @@ fn build_definitions() -> Vec<ToolSpec> {
         spec::<Inspect>(
             "inspect",
             "Query CAD or STL mesh properties and distances between revision-scoped entities. Set local_context=true with multiple picks to retain pick order and report resolved face readings, fitted_round when a flat pick interrupts a cylinder, parallel-plane separations, and a riser relationship whose signed_separation_mm is the step height (picks[0] is the riser, picks[1] is the plane). A mesh face reports reading, planarity_error_mm, and section when it is a planar cut through a round section. Every reply carries units, revision, pose, accuracy and tolerance_mm so a measured failure is distinguishable from an unmeasured hypothesis; query=\"section\" adds bounded section_measurements with exact planar face areas/bounds and clearly labelled envelope projections, never an invented cross-section. Coordinates and lengths are millimetres; quaternions use xyzw.",
+        ),
+        spec::<ListFeatureFaces>(
+            "list_feature_faces",
+            "List one part's published features and their faces. Without feature, returns feature names (feat:<id>/<role>) with entity counts; with feature, returns its entity ids, usable with inspect and capture_views. Paged: pass next_offset as offset. Other replies carry only feature_count. Requires the current revision.",
         ),
         spec::<TraceMeshEdges>(
             "trace_mesh_edges",
@@ -1100,6 +1147,7 @@ fn build_definitions() -> Vec<ToolSpec> {
             "trace_mesh_edges" => Some(result_schema::<crate::stl_model::EdgeTraceReply>()),
             "trace_cad_edge" => Some(result_schema::<CadEdgeTraceReply>()),
             "match_mesh_edge" => Some(result_schema::<MeshEdgeMatchResult>()),
+            "list_feature_faces" => Some(result_schema::<FeatureFacesReply>()),
             "trace_part_source" => Some(result_schema::<PartSourceTrace>()),
             "replace_model" => Some(result_schema::<ReplaceModelReply>()),
             "stage_mesh_edit" => {

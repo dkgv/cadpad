@@ -2312,6 +2312,7 @@ fn activity(tool: &str) -> String {
         "match_mesh_edge" => "Matching mesh edges to CAD",
         "trace_cad_edge" => "Tracing native CAD edges",
         "trace_mesh_edges" => "Tracing mesh edges",
+        "list_feature_faces" => "Listing the part's faces",
         "trace_part_source" => "Tracing the part to its source",
         "search_source" => "Searching the source",
         "read_source_lines" | "read_source" => "Reading the source",
