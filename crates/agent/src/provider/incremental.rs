@@ -1188,7 +1188,8 @@ pub(super) async fn response_error(response: Response) -> Error {
         "insufficient_credits" | "credit_charge_failed" => "INSUFFICIENT_CREDITS",
         "turn_token_budget" => "AGENT_LIMIT",
         "llm_rate_limited" => "LLM_RATE_LIMITED",
-        "account_missing" | "unauthorized" => "LLM_AUTHENTICATION_FAILED",
+        "unauthorized" if status == StatusCode::UNAUTHORIZED => "LLM_AUTHENTICATION_FAILED",
+        "account_missing" => "LLM_FORBIDDEN",
         "payload_too_large" | "context_too_large" | "manifest_too_large" | "turn_storage_limit" => {
             "AGENT_LIMIT"
         }
@@ -1204,7 +1205,8 @@ pub(super) async fn response_error(response: Response) -> Error {
 
 fn error_code_for_status(status: StatusCode) -> &'static str {
     match status {
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => "LLM_AUTHENTICATION_FAILED",
+        StatusCode::FORBIDDEN => "LLM_FORBIDDEN",
+        StatusCode::UNAUTHORIZED => "LLM_UNAVAILABLE",
         StatusCode::PAYMENT_REQUIRED => "INSUFFICIENT_CREDITS",
         StatusCode::TOO_MANY_REQUESTS => "LLM_RATE_LIMITED",
         StatusCode::PAYLOAD_TOO_LARGE => "AGENT_LIMIT",

@@ -717,10 +717,17 @@ impl Provider for OpenRouter {
             response=builder.header(reqwest::header::CONTENT_TYPE, "application/json").body(payload).send()=>response.map_err(|_|Error::domain("LLM_UNAVAILABLE","Provider connection failed or timed out"))?,
             _=cancel.changed()=>return Err(Error::domain("CANCELLED","Agent stopped")),
         };
-        if self.managed && response.status().as_u16() == 422 {
-            return Err(incremental::response_error(response).await);
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            if self.managed && status == 422 {
+                return Err(incremental::response_error(response).await);
+            }
+            if self.managed {
+                let body = read_bounded_body(response, 16 * 1024).await;
+                return Err(self.status_error(status, Some(&body)));
+            }
+            return Err(self.status_error(status, None));
         }
-        self.check_response_status(response.status().as_u16())?;
         if !response
             .headers()
             .get("content-type")
@@ -750,29 +757,72 @@ impl Provider for OpenRouter {
 }
 
 impl OpenRouter {
+    #[cfg(test)]
     fn check_response_status(&self, status: u16) -> Result<()> {
         if (200..300).contains(&status) {
             return Ok(());
         }
+        Err(self.status_error(status, None))
+    }
+
+    fn status_error(&self, status: u16, body: Option<&[u8]>) -> Error {
         if status == 413 {
-            return Err(Error::domain(
+            return Error::domain(
                 "AGENT_LIMIT",
                 "The server rejected the assistant request as too large. Try fewer images or a smaller selection.",
-            ));
+            );
         }
-        if self.managed && status == 402 {
-            return Err(Error::domain(
-                "INSUFFICIENT_CREDITS",
-                "Cadpad Cloud credits are exhausted",
-            ));
+        let parsed = body.and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
+        let error_code = parsed
+            .as_ref()
+            .and_then(|value| value.pointer("/error/code"))
+            .and_then(Value::as_str);
+        let server_message = parsed
+            .as_ref()
+            .and_then(|value| value.pointer("/error/message"))
+            .and_then(Value::as_str)
+            .filter(|message| !message.is_empty());
+        if self.managed {
+            return match status {
+                402 => Error::domain(
+                    "INSUFFICIENT_CREDITS",
+                    server_message.unwrap_or("Cadpad Cloud credits are exhausted"),
+                ),
+                401 if error_code == Some("unauthorized") => Error::domain(
+                    "LLM_AUTHENTICATION_FAILED",
+                    server_message.unwrap_or("Cadpad Cloud authentication failed. Sign in again."),
+                ),
+                401 => Error::domain(
+                    "LLM_UNAVAILABLE",
+                    server_message
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("Provider returned HTTP {status}. Please try again.")),
+                ),
+                403 => Error::domain(
+                    "LLM_FORBIDDEN",
+                    server_message
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("Provider returned HTTP {status}. Access denied.")),
+                ),
+                503 => Error::domain(
+                    "LLM_UNAVAILABLE",
+                    server_message.unwrap_or("Cadpad Cloud assistant is disabled on this server"),
+                ),
+                429 => Error::domain(
+                    "LLM_RATE_LIMITED",
+                    server_message.map(str::to_string).unwrap_or_else(|| {
+                        format!("Provider returned HTTP {status}. Check the API key, model access and account limits.")
+                    }),
+                ),
+                _ => Error::domain(
+                    "LLM_UNAVAILABLE",
+                    server_message.map(str::to_string).unwrap_or_else(|| {
+                        format!("Provider returned HTTP {status}. Check the API key, model access and account limits.")
+                    }),
+                ),
+            };
         }
-        if self.managed && status == 503 {
-            return Err(Error::domain(
-                "LLM_UNAVAILABLE",
-                "Cadpad Cloud assistant is disabled on this server",
-            ));
-        }
-        Err(Error::domain(
+        Error::domain(
             if matches!(status, 401 | 403) {
                 "LLM_AUTHENTICATION_FAILED"
             } else if status == 429 {
@@ -783,7 +833,7 @@ impl OpenRouter {
             format!(
                 "Provider returned HTTP {status}. Check the API key, model access and account limits."
             ),
-        ))
+        )
     }
 
     async fn stream_reply(
@@ -1716,6 +1766,23 @@ mod tests {
         let direct = OpenRouter::connect(endpoint, "some/model".into(), key(), false).unwrap();
         assert_eq!(direct.body(&request)["max_tokens"], 65536);
     }
+}
+
+async fn read_bounded_body(response: reqwest::Response, limit: usize) -> Vec<u8> {
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(Ok(chunk)) = stream.next().await {
+        let remaining = limit.saturating_sub(body.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        body.extend_from_slice(&chunk[..take]);
+        if body.len() >= limit {
+            break;
+        }
+    }
+    body
 }
 
 fn protocol(reason: &str) -> Error {
