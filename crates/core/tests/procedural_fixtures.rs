@@ -497,6 +497,15 @@ mod threads {
         );
         assert!(built.part("thrust_frame")["volume"].as_f64().unwrap() > 0.0);
         assert!(built.part("thrust_frame")["face_count"].as_u64().unwrap() > 0);
+        // Later planar cuts must not erase which faces earlier features own.
+        let roles = built.part("thrust_frame")["features"].as_object().unwrap();
+        for feature in ["feat:side_pos", "feat:saddle_pocket", "feat:keyed_shoe", "feat:shoe_hollow"] {
+            assert!(
+                roles.keys().any(|key| key.starts_with(&format!("{feature}/"))),
+                "{feature} lost its faces: {:?}",
+                roles.keys().collect::<Vec<_>>()
+            );
+        }
     }
 
     #[tokio::test]

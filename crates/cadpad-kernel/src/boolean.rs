@@ -530,6 +530,7 @@ pub fn boolean_solids_with_strategy(
 
     // M5.6: Apply boolean selection table.
     let mut selected: Vec<FaceFragment> = Vec::new();
+    let mut sources = Vec::new();
     for (frag, &cls) in frags_a.iter().zip(&classes_a) {
         let keep = match op {
             BooleanOp::Fuse => matches!(cls, FragClass::Out | FragClass::OnSame),
@@ -537,6 +538,7 @@ pub fn boolean_solids_with_strategy(
             BooleanOp::Common => matches!(cls, FragClass::In | FragClass::OnSame),
         };
         if keep {
+            sources.push((BooleanOperand::A, solid_a_data.faces[frag.face_idx].source_face, false));
             selected.push(build_face_fragment(
                 frag,
                 &solid_a_data.faces[frag.face_idx],
@@ -552,6 +554,11 @@ pub fn boolean_solids_with_strategy(
             BooleanOp::Common => (matches!(cls, FragClass::In), false),
         };
         if keep {
+            sources.push((
+                BooleanOperand::B { index: 0 },
+                solid_b_data.faces[frag.face_idx].source_face,
+                reverse,
+            ));
             selected.push(build_face_fragment(
                 frag,
                 &solid_b_data.faces[frag.face_idx],
@@ -561,7 +568,7 @@ pub fn boolean_solids_with_strategy(
         }
     }
 
-    stitch_and_validate_selected(selected, tol)
+    stitch_with_sources(selected, tol, &sources)
 }
 
 // ---------------------------------------------------------------------------
@@ -640,6 +647,8 @@ struct EdgeRecord {
 
 #[derive(Clone, Debug)]
 struct FaceRecord {
+    /// Face record in the input topology.
+    source_face: ShapeId,
     origin: Point3,
     u_axis: Vector3,
     v_axis: Vector3,
@@ -1213,6 +1222,7 @@ fn extract_solid_data(
         }
 
         faces.push(FaceRecord {
+            source_face: face.id(),
             origin,
             u_axis,
             v_axis,
@@ -2406,13 +2416,6 @@ fn build_world_solid_for_classifier(
 // Shared helpers for strategy dispatch (M5.9 / P10 / P11) & batching (M5.8 / P6)
 // ---------------------------------------------------------------------------
 
-fn stitch_and_validate_selected(
-    selected: Vec<FaceFragment>,
-    tol: f64,
-) -> Result<BooleanResult, BooleanError> {
-    stitch_with_sources(selected, tol, &[])
-}
-
 fn stitch_with_sources(
     selected: Vec<FaceFragment>,
     tol: f64,
@@ -3272,7 +3275,9 @@ pub fn boolean_batch_cut_with_policy(
                 build_face_fragment(&frag, face, false, &vmap)
             })
             .collect();
-        return stitch_and_validate_selected(frags, tol);
+        let sources: Vec<_> =
+            data.faces.iter().map(|face| (BooleanOperand::A, face.source_face, false)).collect();
+        return stitch_with_sources(frags, tol, &sources);
     }
 
     if tools.len() == 1 {
@@ -3283,7 +3288,8 @@ pub fn boolean_batch_cut_with_policy(
     // sequential folding is exact: (A \ T0) \ T1 = A \ (T0 ∪ T1)).
     if tools.len() < policy.crossover_threshold && op != BooleanOp::Common {
         let mut acc = boolean_solids(topo, target_solid, tools[0], op)?;
-        for &tool in &tools[1..] {
+        for (index, &tool) in tools.iter().enumerate().skip(1) {
+            let operand = BooleanOperand::B { index };
             let Some(acc_shape) = acc.shape else {
                 if op == BooleanOp::Cut {
                     return Ok(acc);
@@ -3293,13 +3299,20 @@ pub fn boolean_batch_cut_with_policy(
                 let t_data = extract_solid_data(topo, tool, &mut vmap, tol)?;
                 let (t_topo, t_shape) = build_world_solid_for_classifier(&t_data, &vmap)?;
                 acc = boolean_batch_cut_with_policy(&t_topo, t_shape, &[], op, policy)?;
+                let origins = rebuilt_face_origins(&t_topo, t_shape, &t_data, operand);
+                acc.face_origins = chain_face_origins(&acc.face_origins, &origins, &BTreeMap::new());
                 continue;
             };
+            let previous: BTreeMap<ShapeId, FaceOrigin> =
+                acc.face_origins.iter().map(|origin| (origin.face, *origin)).collect();
             let mut merged_topo = acc.topology;
             let mut vmap = SharedVertexMap::new(tol);
             let tool_data = extract_solid_data(topo, tool, &mut vmap, tol)?;
             let tool_shape_in_merged = add_solid_data_to_topology(&mut merged_topo, &tool_data, &vmap)?;
+            let tool_origins =
+                rebuilt_face_origins(&merged_topo, tool_shape_in_merged, &tool_data, operand);
             acc = boolean_solids(&merged_topo, acc_shape, tool_shape_in_merged, op)?;
+            acc.face_origins = chain_face_origins(&acc.face_origins, &previous, &tool_origins);
         }
         return Ok(acc);
     }
@@ -3312,9 +3325,9 @@ pub fn boolean_batch_cut_with_policy(
     let mut active_tools: Vec<SolidData> = Vec::with_capacity(tools.len());
     let mut active_tool_aabbs: Vec<Aabb3> = Vec::with_capacity(tools.len());
     let mut active_tool_shapes: Vec<Shape> = Vec::with_capacity(tools.len());
-    let mut skipped_fuse_frags: Vec<FaceFragment> = Vec::new();
+    let mut active_tool_indices: Vec<usize> = Vec::with_capacity(tools.len());
 
-    for &tool in tools {
+    for (tool_index, &tool) in tools.iter().enumerate() {
         let t_data = extract_solid_data(topo, tool, &mut vmap, tol)?;
         let t_aabb = solid_aabb(&t_data);
         if !crate::spatial::aabb_overlap(expand_aabb(target_aabb, tol), expand_aabb(t_aabb, tol)) {
@@ -3323,6 +3336,7 @@ pub fn boolean_batch_cut_with_policy(
                 active_tools.push(t_data);
                 active_tool_aabbs.push(t_aabb);
                 active_tool_shapes.push(tool);
+                active_tool_indices.push(tool_index);
             }
             // For Cut and Common, a tool disjoint from target cannot affect the result.
             continue;
@@ -3330,6 +3344,7 @@ pub fn boolean_batch_cut_with_policy(
         active_tools.push(t_data);
         active_tool_aabbs.push(t_aabb);
         active_tool_shapes.push(tool);
+        active_tool_indices.push(tool_index);
     }
 
     if active_tools.is_empty() {
@@ -3461,7 +3476,7 @@ pub fn boolean_batch_cut_with_policy(
 
     // 5) Classify target fragments against the union of cutters (via BVH lookup).
     let mut selected: Vec<FaceFragment> = Vec::new();
-    selected.append(&mut skipped_fuse_frags);
+    let mut sources = Vec::new();
 
     let target_comps = build_fragment_components(&frags_target);
     for comp in target_comps {
@@ -3484,6 +3499,7 @@ pub fn boolean_batch_cut_with_policy(
         if keep {
             for f_idx in comp {
                 let frag = &frags_target[f_idx];
+                sources.push((BooleanOperand::A, target_data.faces[frag.face_idx].source_face, false));
                 selected.push(build_face_fragment(
                     frag,
                     &target_data.faces[frag.face_idx],
@@ -3526,6 +3542,11 @@ pub fn boolean_batch_cut_with_policy(
             if keep {
                 for f_idx in comp {
                     let frag = &frags_t[f_idx];
+                    sources.push((
+                        BooleanOperand::B { index: active_tool_indices[t_idx] },
+                        active_tools[t_idx].faces[frag.face_idx].source_face,
+                        reverse,
+                    ));
                     selected.push(build_face_fragment(
                         frag,
                         &active_tools[t_idx].faces[frag.face_idx],
@@ -3537,7 +3558,48 @@ pub fn boolean_batch_cut_with_policy(
         }
     }
 
-    stitch_and_validate_selected(selected, tol)
+    stitch_with_sources(selected, tol, &sources)
+}
+
+/// Origins of a solid rebuilt from `data`, whose faces are added in order.
+fn rebuilt_face_origins(
+    topo: &Topology,
+    shape: Shape,
+    data: &SolidData,
+    operand: BooleanOperand,
+) -> BTreeMap<ShapeId, FaceOrigin> {
+    let mut faces = Vec::with_capacity(data.faces.len());
+    collect_faces_with_placement(topo, shape, Transform3::IDENTITY, Orientation::Forward, &mut faces);
+    faces
+        .iter()
+        .zip(&data.faces)
+        .map(|(face, record)| {
+            let face = face.id();
+            (face, FaceOrigin { face, operand, source_face: record.source_face, reversed: false })
+        })
+        .collect()
+}
+
+/// Re-express one step's origins in the caller's topology through the origins
+/// of that step's own operands.
+fn chain_face_origins(
+    step: &[FaceOrigin],
+    a: &BTreeMap<ShapeId, FaceOrigin>,
+    b: &BTreeMap<ShapeId, FaceOrigin>,
+) -> Vec<FaceOrigin> {
+    step.iter()
+        .filter_map(|origin| {
+            let source = match origin.operand {
+                BooleanOperand::A => a.get(&origin.source_face),
+                BooleanOperand::B { .. } => b.get(&origin.source_face),
+            }?;
+            Some(FaceOrigin {
+                face: origin.face,
+                reversed: origin.reversed != source.reversed,
+                ..*source
+            })
+        })
+        .collect()
 }
 
 fn solid_aabb(solid: &SolidData) -> Aabb3 {

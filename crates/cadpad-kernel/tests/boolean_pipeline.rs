@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use cadpad_kernel::boolean::{
-    BatchPolicy, BooleanOp, BooleanResult, BooleanStrategy, boolean_batch_cut,
+    BatchPolicy, BooleanOp, BooleanOperand, BooleanResult, BooleanStrategy, boolean_batch_cut,
     boolean_batch_cut_with_policy, boolean_solids, boolean_solids_with_strategy,
 };
 use cadpad_kernel::curves::Circle;
@@ -13,6 +13,63 @@ use cadpad_kernel::stitching::{EdgeFragment, FaceFragment, Stitcher};
 use cadpad_kernel::surfaces::{Cylinder, ParameterCurve, Sphere};
 use cadpad_kernel::topology::{Orientation, PlanarSurface, Shape, SurfaceHandle, Topology};
 use cadpad_kernel::validity::{ValidityChecker, signed_shell_volume};
+
+/// Every reachable output face has one origin, on the plane of its source face.
+fn assert_planar_origins(topo: &Topology, tools: &[Shape], result: &BooleanResult) {
+    let on_plane = |topo: &Topology, face| {
+        let shape = Shape::new(face, Orientation::Forward, Transform3::IDENTITY);
+        let wire = topo.face_outer_wire(shape).unwrap();
+        topo.wire_edges(wire)
+            .unwrap()
+            .iter()
+            .flat_map(|&edge| <[Shape; 2]>::from(topo.edge_vertices(edge).unwrap()))
+            .map(|vertex| topo.vertex_point(vertex).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let mut faces = result.topology.traverse(result.shape.unwrap()).unwrap().faces;
+    let mut named: Vec<_> = result.face_origins.iter().map(|origin| origin.face).collect();
+    faces.sort_unstable();
+    named.sort_unstable();
+    assert_eq!(faces, named);
+    for origin in &result.face_origins {
+        if let BooleanOperand::B { index } = origin.operand {
+            assert!(topo.traverse(tools[index]).unwrap().faces.contains(&origin.source_face));
+        }
+        let source = on_plane(topo, origin.source_face);
+        let output = on_plane(&result.topology, origin.face);
+        let shared = |axis: fn(&Point3) -> f64| {
+            let value = axis(&source[0]);
+            source.iter().chain(&output).all(|point| (axis(point) - value).abs() < 1.0e-6)
+        };
+        assert!(shared(|p| p.x) || shared(|p| p.y) || shared(|p| p.z), "{origin:?}");
+    }
+}
+
+#[test]
+fn planar_booleans_report_the_origin_of_every_face() {
+    let mut topo = Topology::new();
+    let plate =
+        make_box_solid(&mut topo, Point3::new(0.0, 0.0, 0.0), Point3::new(60.0, 30.0, 10.0));
+    let tools: Vec<Shape> = [5.0, 25.0, 45.0]
+        .iter()
+        .map(|&x| {
+            make_box_solid(&mut topo, Point3::new(x, 10.0, 4.0), Point3::new(x + 8.0, 20.0, 15.0))
+        })
+        .collect();
+    for op in [BooleanOp::Cut, BooleanOp::Fuse, BooleanOp::Common] {
+        let result = boolean_solids(&topo, plate, tools[0], op).unwrap();
+        assert_planar_origins(&topo, &tools[..1], &result);
+    }
+    for policy in [BatchPolicy::SEQUENTIAL, BatchPolicy { crossover_threshold: 0, ..BatchPolicy::default() }] {
+        for op in [BooleanOp::Cut, BooleanOp::Fuse] {
+            let result = boolean_batch_cut_with_policy(&topo, plate, &tools, op, policy).unwrap();
+            assert_planar_origins(&topo, &tools, &result);
+            let used: std::collections::BTreeSet<_> =
+                result.face_origins.iter().map(|origin| origin.operand).collect();
+            assert_eq!(used.len(), 4, "the target and all three tools");
+        }
+    }
+}
 
 fn make_box_solid(topo: &mut Topology, min: Point3, max: Point3) -> Shape {
     let p000 = Point3::new(min.x, min.y, min.z);
