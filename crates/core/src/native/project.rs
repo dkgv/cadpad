@@ -428,6 +428,25 @@ fn expand_groups(
     Ok(())
 }
 
+/// The worker publishes occurrences only, so a part brought in by a whole-file
+/// link that nothing places (hidden occurrences still place) is not sent to it.
+/// `aliases` are the linking part ids that `expand_groups` prefixed onto those
+/// parts. Parts of the entry document always stay, so their errors still show.
+fn drop_unplaced_linked_parts<T>(plan: &mut Plan, aliases: &BTreeMap<String, T>) {
+    let placed = plan
+        .occurrences
+        .iter()
+        .map(|occurrence| occurrence.part.as_str())
+        .collect::<BTreeSet<_>>();
+    plan.parts.retain(|part| {
+        placed.contains(part.id.as_str())
+            || !part
+                .id
+                .split_once('/')
+                .is_some_and(|(alias, _)| aliases.contains_key(alias))
+    });
+}
+
 /// Compiled build parameters shared by every native worker request.
 pub fn build_params(inputs: &Inputs) -> Result<Option<Value>> {
     let Some(mut document) = document_from_inputs(inputs)? else {
@@ -454,8 +473,10 @@ pub fn build_params(inputs: &Inputs) -> Result<Option<Value>> {
             }
         }
     }
+    let mut plan = compiled.plan;
+    drop_unplaced_linked_parts(&mut plan, &compiled.source_placements);
     Ok(Some(json!({
-        "plan": compiled.plan,
+        "plan": plan,
         "parameters": compiled.parameters,
         "document_digest": compiled.digest,
         "input_digest": crate::portable::fingerprint(inputs)?,

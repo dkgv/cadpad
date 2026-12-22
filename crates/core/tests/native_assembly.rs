@@ -470,3 +470,41 @@ fn native_assembly_parts_list_and_exchange_metadata_state_what_is_shared() {
         );
     }
 }
+
+#[test]
+fn the_worker_plan_omits_only_unplaced_linked_parts() {
+    let part = |id: &str| {
+        json!({"id": id, "name": id, "features": [
+            {"id": "feat:box", "kind": "box", "params": {"size": [1, 1, 1]}}
+        ]})
+    };
+    let library = json!({
+        "schema": "cadpad.native/1", "version": 1, "name": "Library", "units": "mm",
+        "parts": [part("part:used"), part("part:hidden"), part("part:spare")],
+        "occurrences": [
+            {"id": "occ:used", "name": "used", "part": "part:used"},
+            {"id": "occ:hidden", "name": "hidden", "part": "part:hidden", "visible": false}
+        ]
+    });
+    let entry = json!({
+        "schema": "cadpad.native/1", "version": 1, "name": "Entry", "units": "mm",
+        "parts": [{"id": "part:lib", "name": "lib", "link": {"path": "library.cadpad"}}, part("part:own")],
+        "occurrences": [{"id": "occ:lib", "name": "lib", "part": "part:lib"}]
+    });
+    let files = BTreeMap::from([
+        ("library.cadpad".to_owned(), library.to_string()),
+        ("entry.cadpad".to_owned(), entry.to_string()),
+    ]);
+    let plan = plan("entry.cadpad", &files);
+    let mut ids: Vec<&str> = plan["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|part| part["id"].as_str().unwrap())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        ["part:lib/part:hidden", "part:lib/part:used", "part:own"]
+    );
+}
