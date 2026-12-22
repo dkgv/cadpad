@@ -143,6 +143,10 @@ pub struct ChatMessage {
     /// The edited model's starting revision when the chat belongs to its parent project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_checkpoint_revision: Option<String>,
+    /// Component models the turn changed, on its user message, so undoing the
+    /// message reverts them too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub component_changes: Vec<ComponentChange>,
     pub role: String,
     pub text: String,
     /// The user's own words when `text` wraps them in app instructions; the chat shows this instead.
@@ -163,6 +167,60 @@ pub struct ChatMessage {
     /// Failure details when the turn failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<Value>,
+    /// On an assistant message: what the turn saved, one line per file, however
+    /// it ended. `None` in chats stored before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<Vec<String>>,
+}
+impl ChatMessage {
+    /// What a later turn must know about this turn beyond its text. A turn that
+    /// ended early has no summary of its own, so without this its request looks
+    /// untouched and a relative change ("extend by 30 mm") gets applied twice.
+    pub fn outcome_note(&self) -> Option<String> {
+        if self.role != "assistant" {
+            return None;
+        }
+        let saved = self.saved.as_ref().map(|lines| lines.join("; "));
+        if self.state.is_none() {
+            return saved
+                .filter(|saved| !saved.is_empty())
+                .map(|saved| format!("[Cadpad record: the previous turn saved {saved}.]"));
+        }
+        let saved = match saved {
+            Some(saved) if saved.is_empty() => "It saved no model changes.".to_owned(),
+            Some(saved) => format!(
+                "Before that it saved {saved}. Those changes are already in the model, so the request above may be partly or fully done."
+            ),
+            None => "It may have saved changes before that; check the current model.".to_owned(),
+        };
+        Some(format!(
+            "[Cadpad record: the previous turn ended before it could report. {saved} Do not repeat a relative change (extend, move or offset by an amount) from an earlier request unless the current model shows it is missing. Work on the latest user message.]"
+        ))
+    }
+}
+/// Drops internal record notes a model copied into its reply. A note is one
+/// line, so everything from its marker to the end of that line goes.
+pub(crate) fn strip_records(text: &str) -> String {
+    const MARKER: &str = "[Cadpad record:";
+    if !text.contains(MARKER) {
+        return text.to_owned();
+    }
+    text.lines()
+        .map(|line| match line.find(MARKER) {
+            Some(at) => line[..at].trim_end(),
+            None => line,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim_end()
+        .to_owned()
+}
+/// Record notes for the model, worded so they do not read as its own reply.
+pub(crate) fn record_preface(notes: &[String]) -> String {
+    format!(
+        "From Cadpad, not the user. Never repeat this in a reply:\n{}",
+        notes.join("\n")
+    )
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -561,15 +619,26 @@ pub async fn run(
             context, selection
         ),
     )];
-    for message in history
-        .into_iter()
-        .rev()
-        .take(20)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-    {
-        let mut text = message.text;
+    let mut notes = Vec::<String>::new();
+    let (history, omitted) = resent_history(&history);
+    if omitted > 0 {
+        messages[0].content.push(Block::Text {
+            text: omitted_note(omitted),
+        });
+    }
+    for message in history {
+        let note = message.outcome_note();
+        let mut text = if message.role == "assistant" {
+            strip_records(&message.text)
+        } else if notes.is_empty() {
+            message.text
+        } else {
+            // The note about a reply travels with the user message after it, so
+            // the model does not learn to write such notes itself.
+            let preface = record_preface(&std::mem::take(&mut notes));
+            format!("{preface}\n\n{}", message.text)
+        };
+        notes.extend(note);
         if !message.references.is_empty() {
             text.push('\n');
             text.push_str(&crate::references::history_note(&message.references));
@@ -601,10 +670,15 @@ pub async fn run(
     } else {
         attachment.image.into_iter().collect()
     };
-    if attachment.text.is_empty() && attached_images.is_empty() {
+    if notes.is_empty() && attachment.text.is_empty() && attached_images.is_empty() {
         messages.push(Message::text(Role::User, prompt));
     } else {
         let mut content = Vec::new();
+        if !notes.is_empty() {
+            content.push(Block::Text {
+                text: record_preface(&notes),
+            });
+        }
         if !attachment.text.is_empty() {
             content.push(Block::Text {
                 text: attachment.text,
@@ -625,7 +699,9 @@ pub async fn run(
     let mut failures = 0;
     let mut repairs = 0;
     let mut cutoffs = 0;
-    let mut native_edits = NativeEditChain::default();
+    // One draft chain per workspace, so editing a component and then the
+    // assembly does not drop either one's staged edits.
+    let mut native_edits = HashMap::<String, NativeEditChain>::new();
     let mut text = String::new();
     let mut artifacts = vec![];
     let mut usage = TokenUsage::default();
@@ -1064,6 +1140,27 @@ mod workspace_pin_tests {
     use super::*;
 
     #[test]
+    fn long_chats_keep_the_users_words_before_old_replies() {
+        let message = |role: &str, size: usize| -> ChatMessage {
+            serde_json::from_value(json!({"role": role, "text": "x".repeat(size), "image": "img"}))
+                .unwrap()
+        };
+        let chat = |pairs: usize, reply: usize| -> Vec<ChatMessage> {
+            (0..pairs)
+                .flat_map(|_| [message("user", 100), message("assistant", reply)])
+                .collect()
+        };
+        let (kept, omitted) = resent_history(&chat(30, 500));
+        assert_eq!((kept.len(), omitted), (60, 0));
+        assert!(kept[..40].iter().all(|message| message.image.is_none()));
+        assert!(kept[40..].iter().all(|message| message.image.is_some()));
+
+        let (kept, omitted) = resent_history(&chat(30, 50_000));
+        assert_eq!(kept.iter().filter(|m| m.role == "user").count(), 30);
+        assert_eq!((kept.len(), omitted), (42, 18));
+        assert_eq!(resent_history(&chat(10, 200_000)).1, 0);
+    }
+    #[test]
     fn preflight_reserves_output_and_uses_the_tighter_limit() {
         let limits = Limits::default();
         assert_eq!(input_limit(&limits, 30_000, 2048), Some(27_952));
@@ -1105,22 +1202,85 @@ mod workspace_pin_tests {
     }
 
     #[test]
+    fn only_a_saved_build_resets_the_repair_count() {
+        assert!(build_saved(
+            "edit_native",
+            &json!({"job":{"state":"succeeded"}})
+        ));
+        assert!(build_saved(
+            "build",
+            &json!({"observed_job":{"state":"succeeded"}})
+        ));
+        assert!(build_saved("get_job", &json!({"state":"succeeded"})));
+        assert!(!build_saved(
+            "edit_native",
+            &json!({"job":{"state":"failed"}})
+        ));
+        assert!(!build_saved("edit_native", &json!({"draft_id":"draft"})));
+        assert!(!build_saved("get_project", &json!({"revision":"r1"})));
+    }
+
+    #[test]
     fn unscoped_tools_run_without_workspace() {
-        let args = pin_workspace("native_schema", json!({"operation":"box"}), "ws").unwrap();
+        let none = BTreeMap::new();
+        let args = pin_workspace("native_schema", json!({"operation":"box"}), "ws", &none).unwrap();
         assert_eq!(args, json!({"operation":"box"}));
-        let args = pin_workspace("native_schema", json!({"workspace_id":"ws"}), "ws").unwrap();
+        let args =
+            pin_workspace("native_schema", json!({"workspace_id":"ws"}), "ws", &none).unwrap();
         assert_eq!(args, json!({}));
-        assert!(pin_workspace("native_schema", json!({"workspace_id":"other"}), "ws").is_err());
+        assert!(
+            pin_workspace(
+                "native_schema",
+                json!({"workspace_id":"other"}),
+                "ws",
+                &none
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn scoped_tools_stay_on_the_turn_workspace() {
-        let args = pin_workspace("get_selection", json!({}), "ws").unwrap();
+        let none = BTreeMap::new();
+        let args = pin_workspace("get_selection", json!({}), "ws", &none).unwrap();
         assert_eq!(args["workspace_id"], "ws");
-        let args = pin_workspace("get_selection", json!({"workspace_id":"ws"}), "ws").unwrap();
+        let args =
+            pin_workspace("get_selection", json!({"workspace_id":"ws"}), "ws", &none).unwrap();
         assert_eq!(args["workspace_id"], "ws");
-        assert!(pin_workspace("get_selection", json!({"workspace_id":"other"}), "ws").is_err());
-        assert!(pin_workspace("not_a_tool", json!({}), "ws").is_err());
+        assert!(
+            pin_workspace(
+                "get_selection",
+                json!({"workspace_id":"other"}),
+                "ws",
+                &none
+            )
+            .is_err()
+        );
+        assert!(pin_workspace("not_a_tool", json!({}), "ws", &none).is_err());
+    }
+
+    #[test]
+    fn opened_component_workspaces_are_accepted_but_not_the_default() {
+        let opened = BTreeMap::from([("component".to_owned(), "revision".to_owned())]);
+        let args = pin_workspace(
+            "get_selection",
+            json!({"workspace_id":"component"}),
+            "ws",
+            &opened,
+        )
+        .unwrap();
+        assert_eq!(args["workspace_id"], "component");
+        let args = pin_workspace("get_selection", json!({}), "ws", &opened).unwrap();
+        assert_eq!(args["workspace_id"], "ws");
+        let error = pin_workspace(
+            "get_selection",
+            json!({"workspace_id":"other"}),
+            "ws",
+            &opened,
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "WORKSPACE_MISMATCH");
+        assert!(error.to_string().contains("open_native_model"));
     }
 }
 #[cfg(test)]

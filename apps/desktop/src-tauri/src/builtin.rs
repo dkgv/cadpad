@@ -169,6 +169,28 @@ pub async fn agent_revert_chat(
         .map_err(error)
 }
 #[tauri::command]
+pub async fn agent_restore_chat(
+    agent: State<'_, AgentService>,
+    workspace: String,
+    chat_id: String,
+    index: usize,
+    model: String,
+    revision: String,
+    target: Option<String>,
+) -> Result<(), Value> {
+    agent
+        .restore_chat(
+            &workspace,
+            &chat_id,
+            index,
+            &model,
+            &revision,
+            target.as_deref(),
+        )
+        .await
+        .map_err(error)
+}
+#[tauri::command]
 pub async fn agent_rate_message(
     agent: State<'_, AgentService>,
     cloud: State<'_, CloudService>,

@@ -5,9 +5,9 @@ mod builtin;
 mod frontend_assets;
 mod menus;
 use builtin::{
-    agent_chat, agent_conversation, agent_models, agent_rate_message, agent_revert_chat,
-    agent_settings, agent_start, agent_stop, agent_turn, cloud_account, cloud_cancel_generate,
-    cloud_devices, cloud_generate, cloud_history, cloud_import_variant, cloud_job,
+    agent_chat, agent_conversation, agent_models, agent_rate_message, agent_restore_chat,
+    agent_revert_chat, agent_settings, agent_start, agent_stop, agent_turn, cloud_account,
+    cloud_cancel_generate, cloud_devices, cloud_generate, cloud_history, cloud_import_variant, cloud_job,
     cloud_prepare_variants, cloud_rate_generation, cloud_revoke_device, cloud_settings,
     cloud_sign_in,
     configure_agent, connect_agent, forget_agent_key, forget_cloud_key, set_agent_max_reply_tokens,
@@ -135,7 +135,7 @@ async fn restore_checkpoint(
     revision: String,
     target: String,
 ) -> Result<Value, Value> {
-    core.restore_checkpoint(&workspace, &revision, &target)
+    core.restore_checkpoint(&workspace, &revision, &target, false)
         .await
         .map(|job| json!(job))
         .map_err(error)
@@ -439,6 +439,7 @@ fn main() {
             agent_chat,
             agent_rate_message,
             agent_revert_chat,
+            agent_restore_chat,
             connect_agent,
             cloud_settings,
             cloud_account,

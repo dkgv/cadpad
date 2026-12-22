@@ -157,7 +157,8 @@ function MarkdownTable({ header, spec, rows, link, id }: { header: string[]; spe
 
 export function Markdown({ text, resolveModel, onOpenModel }: { text: string } & ModelLinkProps) {
   const link = resolveModel && onOpenModel ? { resolveModel, onOpenModel } : undefined;
-  const lines = text.replace(/\r\n?/g, '\n').split('\n');
+  // Older replies may contain internal record notes the model copied; never show them.
+  const lines = text.replace(/\r\n?/g, '\n').replace(/\[Cadpad record:.*/g, '').split('\n');
   const blocks: React.ReactNode[] = [];
   let i = 0, key = 0;
   while (i < lines.length) {

@@ -176,19 +176,28 @@ fn merge_value(base: &Value, ours: &Value, theirs: &Value) -> Option<Value> {
     Some(Value::Object(merged))
 }
 
+/// A revert that has been checked for conflicts and not yet applied.
+#[derive(Clone)]
+pub struct RevertPlan {
+    workspace: String,
+    expected: String,
+    inputs: Inputs,
+}
+
 impl Core {
-    /// Undo every change the given actors made to `workspace`, keeping other
-    /// actors' changes. Returns `None` when they changed nothing that is still
-    /// there. Fails with `REVERT_CONFLICT` when another actor edited the same
-    /// lines or values afterwards.
-    pub async fn revert_actors(
+    /// Work out how to undo every change the given actors made to `workspace`,
+    /// keeping other actors' changes, without changing anything. Returns `None`
+    /// when they changed nothing that is still there. Fails with
+    /// `REVERT_CONFLICT` when another actor edited the same lines or values
+    /// afterwards.
+    pub async fn plan_revert(
         &self,
         workspace: &str,
         expected: &str,
         actors: &HashSet<String>,
-    ) -> Result<Option<Job>> {
+    ) -> Result<Option<RevertPlan>> {
         let _memory = self.pin_workspace(workspace).await?;
-        let draft = {
+        {
             let mut all = self.workspace(workspace).await?;
             let ws = all
                 .get_mut(workspace)
@@ -243,16 +252,101 @@ impl Core {
             if inputs == current {
                 return Ok(None);
             }
-            let draft = Self::input_draft(inputs, expected, "local-user");
+            Ok(Some(RevertPlan {
+                workspace: workspace.to_owned(),
+                expected: expected.to_owned(),
+                inputs,
+            }))
+        }
+    }
+
+    /// Build a planned revert. Refused if the model moved on since planning.
+    /// With `display_optional`, an earlier result of the same content is
+    /// committed at once even when its display files were cleaned up.
+    pub async fn apply_revert(&self, plan: RevertPlan, display_optional: bool) -> Result<Job> {
+        let RevertPlan {
+            workspace,
+            expected,
+            inputs,
+        } = plan;
+        let _memory = self.pin_workspace(&workspace).await?;
+        let draft = {
+            let mut all = self.workspace(&workspace).await?;
+            let ws = all
+                .get_mut(&workspace)
+                .ok_or_else(|| Error::domain("APP_UNAVAILABLE", "Unknown workspace"))?;
+            if ws.stored.current != expected {
+                return Err(Error::domain(
+                    "REVISION_CONFLICT",
+                    "The model changed. Try again.",
+                ));
+            }
+            let mut draft = Self::input_draft(inputs, &expected, "local-user");
+            draft.display_optional = display_optional;
             let mut next = ws.stored.clone();
             next.drafts.insert(draft.id.clone(), draft.clone());
             self.persist(&next).await?;
             ws.stored = next;
             draft
         };
-        self.build(workspace, expected, &draft.id, "local-user")
+        self.build(&workspace, &expected, &draft.id, "local-user")
+            .await
+    }
+
+    /// Bring the model `workspace` in step with component files that were just
+    /// put back in `components`, as one build however many files changed.
+    /// Returns its job without waiting, or `None` when it uses none of them or
+    /// holds conflicting unsaved edits, which stay for the user to resolve.
+    pub async fn follow_components(
+        &self,
+        workspace: &str,
+        components: &[String],
+    ) -> Result<Option<Job>> {
+        // A build reports success before its file is written.
+        for component in components {
+            self.save_native_view(component).await?;
+        }
+        if !self.is_native_view(workspace).await? {
+            return Ok(None);
+        }
+        let scan = self.scan_external_changes(workspace).await?;
+        if scan["changed"] != true
+            || scan["conflicts"].as_array().is_some_and(|c| !c.is_empty())
+        {
+            return Ok(None);
+        }
+        let revision = scan["revision"].as_str().unwrap_or_default();
+        let draft = self
+            .stage_external_changes(
+                workspace,
+                revision,
+                scan["fingerprint"].as_str().unwrap_or_default(),
+                "local-user",
+            )
+            .await?;
+        self.build(workspace, revision, &draft.id, "local-user")
             .await
             .map(Some)
+    }
+
+    /// Check that `workspace` can be restored to `target` without changing it.
+    /// Returns the current revision, or `None` when it already holds the
+    /// target's content.
+    pub async fn check_restore(&self, workspace: &str, target: &str) -> Result<Option<String>> {
+        let _memory = self.pin_workspace(workspace).await?;
+        let all = self.workspace(workspace).await?;
+        let ws = all
+            .get(workspace)
+            .ok_or_else(|| Error::domain("APP_UNAVAILABLE", "Unknown workspace"))?;
+        let revisions = &ws.stored.revisions;
+        let target = revisions
+            .header(target)
+            .ok_or_else(|| Error::domain("INVALID_REQUEST", "Missing model history"))?;
+        let current = revisions
+            .header(&ws.stored.current)
+            .ok_or_else(|| Error::domain("INVALID_REQUEST", "Missing model history"))?;
+        Ok((current.input_fingerprint != target.input_fingerprint)
+            .then(|| ws.stored.current.clone()))
     }
 }
 

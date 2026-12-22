@@ -13,7 +13,7 @@ use cadpad_core::{Core, Error, JobState, Result, error_value};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     num::NonZeroU16,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -812,72 +812,323 @@ impl AgentService {
     /// one chat, keeping changes from other chats and the user. The chat
     /// itself is unchanged; rewind it afterwards.
     pub async fn revert_chat(&self, workspace: &str, chat_id: &str, index: usize) -> Result<()> {
-        valid_workspace(workspace)?;
-        let groups = {
-            let state = self.inner.state.lock().unwrap();
-            if state.changing_chats.contains(workspace)
-                || state
-                    .active
-                    .values()
-                    .filter_map(|id| state.turns.get(id))
-                    .any(|turn| turn.workspace_id == workspace)
-            {
+        let messages = self.messages_from(workspace, chat_id, index)?;
+        let mut groups: HashMap<String, HashSet<String>> = HashMap::new();
+        // Changed component models, by workspace.
+        let mut components = BTreeMap::<String, String>::new();
+        for (at, message) in messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.role == "user")
+        {
+            let Some(actor) = message.actor.clone() else {
+                if self
+                    .untracked_turn_unchanged(workspace, &messages[at..])
+                    .await?
+                {
+                    continue;
+                }
                 return Err(Error::domain(
-                    "AGENT_BUSY",
-                    "Wait for the assistant to finish or stop it first",
+                    "REVERT_CONFLICT",
+                    "This chat has messages from before Cadpad recorded what each one changed, so their changes cannot be undone on their own.",
                 ));
+            };
+            let target = message.model_workspace.as_deref().unwrap_or(workspace);
+            for change in &message.component_changes {
+                components.insert(change.workspace.clone(), change.path.clone());
+                groups
+                    .entry(change.workspace.clone())
+                    .or_default()
+                    .insert(actor.clone());
             }
-            let chat = state
-                .conversations
-                .get(workspace)
-                .and_then(|book| {
-                    book.chats
-                        .iter()
-                        .find(|chat| chat.id == chat_id && !chat.archived)
-                })
-                .ok_or_else(|| Error::domain("INVALID_REQUEST", "Unknown chat"))?;
-            if !chat
-                .messages
-                .get(index)
-                .is_some_and(|message| message.role == "user")
-            {
-                return Err(Error::domain("INVALID_REQUEST", "Choose a user message"));
-            }
-            let mut groups: HashMap<String, HashSet<String>> = HashMap::new();
-            for message in chat.messages[index..].iter().filter(|m| m.role == "user") {
-                let actor = message.actor.clone().ok_or_else(|| {
-                    Error::domain(
-                        "UNSUPPORTED_OPERATION",
-                        "This chat predates per-chat undo; restore the checkpoint instead",
-                    )
-                })?;
-                let target = message.model_workspace.as_deref().unwrap_or(workspace);
-                groups.entry(target.to_owned()).or_default().insert(actor);
-            }
-            groups
-        };
+            groups.entry(target.to_owned()).or_default().insert(actor);
+        }
         let core = &self.inner.core;
-        for (target, actors) in groups {
+        // Components first. Every target is checked before any is changed.
+        let mut targets: Vec<_> = groups.into_iter().collect();
+        targets.sort_by_key(|(target, _)| (!components.contains_key(target), target.clone()));
+        let mut plans = Vec::new();
+        let mut conflicts = Vec::new();
+        let mut conflict_names = Vec::new();
+        for (target, actors) in targets {
+            let name = components
+                .get(&target)
+                .cloned()
+                .unwrap_or_else(|| "the open model".into());
             if !core.has_workspace(&target).await {
+                if components.contains_key(&target) {
+                    return Err(Error::domain(
+                        "APP_UNAVAILABLE",
+                        format!("The history of {name} is gone. Nothing was changed."),
+                    ));
+                }
                 continue;
             }
             let expected = core.get_project(&target).await?["revision"]
                 .as_str()
                 .unwrap_or_default()
                 .to_owned();
-            let Some(mut job) = core.revert_actors(&target, &expected, &actors).await? else {
-                continue;
-            };
-            while matches!(job.state, JobState::Queued | JobState::Running) {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                job = core.get_job(&target, &job.id).await?;
+            match core.plan_revert(&target, &expected, &actors).await {
+                Ok(Some(plan)) => plans.push((target, name, plan)),
+                Ok(None) => {}
+                Err(Error::Domain {
+                    code,
+                    message,
+                    details,
+                }) if code == "REVERT_CONFLICT" => {
+                    conflicts.push(if components.is_empty() {
+                        message
+                    } else {
+                        format!("In {name}: {message}")
+                    });
+                    conflict_names
+                        .extend(details["conflicts"].as_array().cloned().unwrap_or_default());
+                }
+                Err(error) => return Err(error),
             }
-            if job.state != JobState::Succeeded {
-                return Err(Error::domain(
-                    "BUILD_FAILED",
-                    "The model without this chat's changes did not build. Nothing was changed.",
+        }
+        if !conflicts.is_empty() {
+            return Err(Error::Domain {
+                code: "REVERT_CONFLICT".into(),
+                message: conflicts.join(" "),
+                details: json!({ "conflicts": conflict_names }),
+            });
+        }
+        let views = open_views(workspace, &messages);
+        let changes = plans
+            .into_iter()
+            .map(|(id, name, plan)| PutBack {
+                hidden: components.contains_key(&id) && !views.contains(&id),
+                id,
+                name,
+                change: Change::Revert(plan),
+            })
+            .collect();
+        self.put_back("revert", changes, views).await
+    }
+
+    /// Whether the first of `messages`, saved before turns recorded their
+    /// actor, left its model alone: the revision is the same at the next message.
+    async fn untracked_turn_unchanged(
+        &self,
+        workspace: &str,
+        messages: &[ChatMessage],
+    ) -> Result<bool> {
+        let target = |m: &ChatMessage| m.model_workspace.clone().unwrap_or(workspace.to_owned());
+        let checkpoint = |m: &ChatMessage| {
+            if m.model_workspace.is_some() {
+                m.model_checkpoint_revision.clone()
+            } else {
+                m.checkpoint_revision.clone()
+            }
+        };
+        let (message, model) = (&messages[0], target(&messages[0]));
+        let next = messages[1..]
+            .iter()
+            .find(|m| m.role == "user" && target(m) == model);
+        let after = match next {
+            Some(next) => checkpoint(next),
+            None if self.inner.core.has_workspace(&model).await => {
+                self.inner.core.get_project(&model).await?["revision"]
+                    .as_str()
+                    .map(str::to_owned)
+            }
+            None => None,
+        };
+        Ok(after.is_some() && after == checkpoint(message))
+    }
+
+    /// Return the models to their state before user message `index`: each
+    /// component changed from that message on goes to its earliest earlier
+    /// revision, and `model` (at `revision`) to `target` when given. Unlike
+    /// `revert_chat` this also removes later edits.
+    pub async fn restore_chat(
+        &self,
+        workspace: &str,
+        chat_id: &str,
+        index: usize,
+        model: &str,
+        revision: &str,
+        target: Option<&str>,
+    ) -> Result<()> {
+        let messages = self.messages_from(workspace, chat_id, index)?;
+        let mut targets: Vec<(String, String, String)> = Vec::new();
+        for change in messages.iter().flat_map(|m| &m.component_changes) {
+            if !targets.iter().any(|(id, ..)| *id == change.workspace) {
+                targets.push((
+                    change.workspace.clone(),
+                    change.path.clone(),
+                    change.before.clone(),
                 ));
             }
+        }
+        // A component's own earlier revision wins over the chat checkpoint.
+        if let Some(target) = target
+            && !targets.iter().any(|(id, ..)| id == model)
+        {
+            targets.push((model.into(), "the open model".into(), target.into()));
+        }
+        let core = &self.inner.core;
+        let mut plans = Vec::new();
+        for (id, name, before) in targets {
+            let current = core.check_restore(&id, &before).await.map_err(|error| {
+                Error::domain(
+                    error.code(),
+                    format!("Could not restore {name}: {error}. Nothing was changed."),
+                )
+            })?;
+            let Some(current) = current else { continue };
+            if id == model && current != revision {
+                return Err(Error::domain(
+                    "REVISION_CONFLICT",
+                    "The model changed. Try reverting again. Nothing was changed.",
+                ));
+            }
+            plans.push((id, name, current, before));
+        }
+        let mut views = open_views(workspace, &messages);
+        views.insert(model.to_owned());
+        let changes = plans
+            .into_iter()
+            .map(|(id, name, current, before)| PutBack {
+                hidden: !views.contains(&id),
+                id,
+                name,
+                change: Change::Restore { current, before },
+            })
+            .collect();
+        self.put_back("restore", changes, views).await
+    }
+
+    /// Apply checked changes. All are started before any is waited for, so the
+    /// open model does not rebuild from a half-restored project in between.
+    async fn put_back(
+        &self,
+        verb: &str,
+        changes: Vec<PutBack>,
+        views: BTreeSet<String>,
+    ) -> Result<()> {
+        let core = &self.inner.core;
+        let mut running = VecDeque::<(String, String, cadpad_core::Job)>::new();
+        let (mut done, mut saved) = (Vec::<String>::new(), Vec::<String>::new());
+        let mut failure: Option<(Error, String)> = None;
+        for change in changes {
+            let started = loop {
+                let started = match &change.change {
+                    Change::Revert(plan) => core.apply_revert(plan.clone(), change.hidden).await,
+                    Change::Restore { current, before } => {
+                        core.restore_checkpoint(&change.id, current, before, change.hidden)
+                            .await
+                    }
+                };
+                match started {
+                    // Too many unfinished builds: let the oldest one finish.
+                    Err(error) if error.code() == "RESOURCE_LIMIT" && !running.is_empty() => {
+                        let (id, name, job) = running.pop_front().unwrap();
+                        match self.settle_job(&id, job).await {
+                            Ok(()) => {
+                                done.push(name);
+                                saved.push(id);
+                            }
+                            Err(error) => {
+                                failure = Some((error, name));
+                                break None;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        failure = Some((error, change.name.clone()));
+                        break None;
+                    }
+                    Ok(job) => break Some(job),
+                }
+            };
+            let Some(job) = started else { break };
+            running.push_back((change.id, change.name, job));
+        }
+        for (id, name, job) in running {
+            match self.settle_job(&id, job).await {
+                Ok(()) => {
+                    done.push(name);
+                    saved.push(id);
+                }
+                Err(error) => {
+                    failure.get_or_insert((error, name));
+                }
+            }
+        }
+        if let Some((error, name)) = failure {
+            return Err(partial_failure(error, verb, &name, &done));
+        }
+        if saved.is_empty() {
+            return Ok(());
+        }
+        // The files are back; a view that cannot follow now is reloaded by the
+        // app's own file watching, so this never fails the restore.
+        for view in views.iter().filter(|view| !saved.contains(view)) {
+            if !core.has_workspace(view).await {
+                continue;
+            }
+            match core.follow_components(view, &saved).await {
+                Ok(Some(job)) => {
+                    // An earlier result is there in a moment; do not hold the
+                    // chat for a real rebuild.
+                    let _ = tokio::time::timeout(FOLLOW_WAIT, self.settle_job(view, job)).await;
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!("cadpad: {view} did not follow the {verb}: {error}"),
+            }
+        }
+        Ok(())
+    }
+
+    /// The chat's messages from user message `index` on, while the project is idle.
+    fn messages_from(
+        &self,
+        workspace: &str,
+        chat_id: &str,
+        index: usize,
+    ) -> Result<Vec<ChatMessage>> {
+        valid_workspace(workspace)?;
+        let state = self.inner.state.lock().unwrap();
+        if state.changing_chats.contains(workspace)
+            || state
+                .active
+                .values()
+                .filter_map(|id| state.turns.get(id))
+                .any(|turn| turn.workspace_id == workspace)
+        {
+            return Err(Error::domain(
+                "AGENT_BUSY",
+                "Wait for the assistant to finish or stop it first",
+            ));
+        }
+        let chat = state
+            .conversations
+            .get(workspace)
+            .and_then(|book| {
+                book.chats
+                    .iter()
+                    .find(|chat| chat.id == chat_id && !chat.archived)
+            })
+            .ok_or_else(|| Error::domain("INVALID_REQUEST", "Unknown chat"))?;
+        if !chat
+            .messages
+            .get(index)
+            .is_some_and(|message| message.role == "user")
+        {
+            return Err(Error::domain("INVALID_REQUEST", "Choose a user message"));
+        }
+        Ok(chat.messages[index..].to_vec())
+    }
+
+    async fn settle_job(&self, workspace: &str, mut job: cadpad_core::Job) -> Result<()> {
+        while matches!(job.state, JobState::Queued | JobState::Running) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            job = self.inner.core.get_job(workspace, &job.id).await?;
+        }
+        if job.state != JobState::Succeeded {
+            return Err(Error::domain("BUILD_FAILED", "The model did not build"));
         }
         Ok(())
     }
@@ -1277,6 +1528,7 @@ impl AgentService {
                 actor: Some(turn.actor.clone()),
                 model_workspace: (model_workspace != workspace).then(|| model_workspace.clone()),
                 model_checkpoint_revision: model_checkpoint,
+                component_changes: vec![],
                 image: all_images.first().cloned(),
                 images: if all_images.len() > 1 {
                     all_images.clone()
@@ -1295,6 +1547,7 @@ impl AgentService {
                 steps: vec![],
                 state: None,
                 error: None,
+                saved: None,
             });
             if history.is_empty() {
                 chat.title = chat_title(&chat.messages);
@@ -1842,6 +2095,23 @@ impl AgentService {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        // Recorded however the turn ended: a failed turn may have saved a
+        // component before it stopped.
+        let admitted = opened.lock().unwrap().clone();
+        let mut component_changes = Vec::new();
+        for (workspace, since) in admitted {
+            if let Some(change) = self
+                .inner
+                .core
+                .component_change(&workspace, &turn.actor, &since)
+                .await
+            {
+                component_changes.push(change);
+            }
+        }
+        component_changes.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut saved = component_changes.iter().map(saved_line).collect::<Vec<_>>();
+        saved.extend(self.open_model_change(&turn, &model_workspace).await);
         let finished = {
             let mut state = self.inner.state.lock().unwrap();
             let stored = state.turns.get_mut(&turn.id).unwrap();
@@ -1877,6 +2147,12 @@ impl AgentService {
             }
             // Nothing is still running once the turn is terminal.
             close_thinking(stored);
+            stored.text = runner::strip_records(&stored.text);
+            for step in &mut stored.steps {
+                if let Step::Text { text } = step {
+                    *text = runner::strip_records(text);
+                }
+            }
             for step in &mut stored.steps {
                 if let Step::Tool {
                     state, finished_at, ..
@@ -1905,6 +2181,13 @@ impl AgentService {
             chat.usage.add(finished.usage);
             chat.last_turn = Some(finished.clone());
             let messages = &mut chat.messages;
+            if let Some(message) = messages
+                .iter_mut()
+                .rev()
+                .find(|message| message.actor.as_deref() == Some(turn.actor.as_str()))
+            {
+                message.component_changes = component_changes;
+            }
             let error = if finished.state == TurnState::Failed {
                 Some(finished.error.clone().unwrap_or_else(|| {
                     json!({
@@ -1931,6 +2214,7 @@ impl AgentService {
                 actor: None,
                 model_workspace: None,
                 model_checkpoint_revision: None,
+                component_changes: vec![],
                 image: None,
                 images: vec![],
                 role: "assistant".into(),
@@ -1941,6 +2225,7 @@ impl AgentService {
                 steps: history_steps(&finished.steps),
                 state: (finished.state != TurnState::Succeeded).then_some(finished.state.clone()),
                 error,
+                saved: Some(saved),
             });
             finished
         };
@@ -1952,6 +2237,37 @@ impl AgentService {
         self.inner.state.lock().unwrap().active.remove(&turn.id);
         let finished = self.turn(&finished.id).unwrap_or(finished);
         self.emit(&finished, "turn_finished", None);
+    }
+    /// What the turn saved in the model it was started on, which is not one of
+    /// the component models it opened.
+    async fn open_model_change(&self, turn: &Turn, workspace: &str) -> Option<String> {
+        let since = {
+            let state = self.inner.state.lock().unwrap();
+            let chat = state
+                .conversations
+                .get(&turn.workspace_id)?
+                .chats
+                .iter()
+                .find(|chat| chat.id == turn.chat_id)?;
+            let message = chat
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.actor.as_deref() == Some(turn.actor.as_str()))?;
+            if message.model_workspace.is_some() {
+                message.model_checkpoint_revision.clone()
+            } else {
+                message.checkpoint_revision.clone()
+            }?
+        };
+        let core = &self.inner.core;
+        if let Some(change) = core.component_change(workspace, &turn.actor, &since).await {
+            return Some(saved_line(&change));
+        }
+        // Mesh and STEP models have no document to compare.
+        let project = core.get_project(workspace).await.ok()?;
+        let current = project["revision"].as_str()?;
+        (current != since).then(|| format!("the open model (revision {since} is now {current})"))
     }
     async fn persist_conversation(&self, workspace: &str) -> Result<()> {
         let _guard = self.inner.storage.lock().await;
@@ -1994,6 +2310,52 @@ impl AgentService {
         self.inner.core.revoke_actor(&turn.actor).await;
         Ok(turn)
     }
+}
+/// One file a turn saved, for the note later turns read.
+fn saved_line(change: &cadpad_core::native::component::ComponentChange) -> String {
+    if change.summary.is_empty() {
+        format!("{} (rebuilt; its own document is unchanged)", change.path)
+    } else {
+        format!("{} ({})", change.path, change.summary.join(", "))
+    }
+}
+/// Name what failed and what had already changed when it did.
+/// How long a restore waits for the open model to follow its components.
+const FOLLOW_WAIT: Duration = Duration::from_secs(2);
+enum Change {
+    Revert(cadpad_core::revert::RevertPlan),
+    Restore { current: String, before: String },
+}
+/// One model a restore changes. `hidden` models are not the one in view.
+struct PutBack {
+    id: String,
+    name: String,
+    hidden: bool,
+    change: Change,
+}
+/// The models the user was looking at when sending `messages`.
+fn open_views(workspace: &str, messages: &[ChatMessage]) -> BTreeSet<String> {
+    messages
+        .iter()
+        .filter(|message| message.role == "user")
+        .map(|message| message.model_workspace.as_deref().unwrap_or(workspace).to_owned())
+        .collect()
+}
+fn partial_failure(error: Error, verb: &str, name: &str, done: &[String]) -> Error {
+    let done = if done.is_empty() {
+        "Nothing was changed.".to_owned()
+    } else {
+        let past = if verb == "revert" {
+            "reverted"
+        } else {
+            "restored"
+        };
+        format!("Already {past}: {}.", done.join(", "))
+    };
+    Error::domain(
+        error.code(),
+        format!("Could not {verb} {name}: {error}. {done}"),
+    )
 }
 /// What a CLI agent is told about the images attached to the message.
 fn cli_attachment_note(id: &str, count: usize) -> String {
@@ -2256,6 +2618,7 @@ impl AgentService {
                     core: self.inner.core.clone(),
                     workspace: ws.clone(),
                     actor: turn.actor.clone(),
+                    opened: Default::default(),
                 };
                 let resolved = references::resolve(
                     &tools,
