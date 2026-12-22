@@ -824,9 +824,9 @@ export function NativeAuthoring({workspace,revision,disabled,failedFeature,failu
     const open=!collapsedGroups.has(key);
     const current=!!group.part&&group.part===selectedPartId;
     return <section key={key} className={`parameter-group${current?' selected':''}`} data-parameter-group={group.part??'shared'} aria-label={`${label} parameters`}>
-      <div className="parameter-group-header">
-        <button type="button" className="export-toggle" aria-expanded={open} aria-label={`${open?'Hide':'Show'} ${label} parameters`}
-          onClick={()=>toggleGroup(key)}><Icon name="chevron" size={12}/></button>
+      {/* The whole row toggles; the button's own clicks and key presses bubble here. */}
+      <div className="parameter-group-header" onClick={()=>toggleGroup(key)}>
+        <button type="button" className="export-toggle" aria-expanded={open} aria-label={`${open?'Hide':'Show'} ${label} parameters`}><Icon name="chevron" size={12}/></button>
         <span className="parameter-group-name">{label}</span>
         <small>{group.names.length}</small>
       </div>

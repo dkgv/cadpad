@@ -1150,9 +1150,9 @@ textarea,
 .native-parameters-host h4:first-child{margin-top:0}
 .native-parameters-host .muted{margin:6px 4px;font-size:11px}
 .parameter-group{margin:0 0 4px}
-.parameter-group-header{display:flex;align-items:center;gap:4px;min-height:24px;padding:0 4px 0 0;border-radius:4px;color:var(--muted)}
+.parameter-group-header{cursor:pointer;user-select:none;display:flex;align-items:center;gap:4px;min-height:24px;padding:0 4px 0 0;border-radius:4px;color:var(--muted)}
 .parameter-group-header:hover{background:var(--hover)}
-.parameter-group-header .export-toggle{flex:none;display:grid;place-items:center;width:18px;height:22px;min-height:0;padding:0;border:0;border-radius:4px;background:transparent;color:var(--muted)}
+.parameter-group-header .export-toggle{cursor:inherit;flex:none;display:grid;place-items:center;width:18px;height:22px;min-height:0;padding:0;border:0;border-radius:4px;background:transparent;color:var(--muted)}
 .parameter-group-header .export-toggle:hover:not(:disabled){background:transparent}
 .parameter-group-header .export-toggle svg{transition:transform .12s}
 .parameter-group-header .export-toggle[aria-expanded=true] svg{transform:rotate(90deg)}
