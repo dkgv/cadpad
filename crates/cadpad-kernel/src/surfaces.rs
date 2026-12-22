@@ -1806,3 +1806,70 @@ pub fn pcurve_consistent_with_tolerance<S: Surface, C: Curve>(
     check_pcurve_consistency_with_tolerance(surface, pcurve, curve, tolerance_mm).is_ok()
 }
 
+
+crate::snapshot_struct!(Plane { origin, normal, x_axis });
+crate::snapshot_struct!(Cylinder { origin, axis, x_axis, radius });
+crate::snapshot_struct!(Cone { apex, axis, x_axis, half_angle });
+crate::snapshot_struct!(Sphere { center, axis, x_axis, radius });
+crate::snapshot_struct!(Torus { center, axis, x_axis, major_radius, minor_radius });
+crate::snapshot_struct!(NurbsSurface {
+    degree_u,
+    degree_v,
+    knots_u,
+    knots_v,
+    control_points,
+    weights,
+});
+crate::snapshot_struct!(HelicalSurface {
+    axis,
+    x_axis,
+    radius,
+    lead,
+    handedness,
+    height,
+    profile,
+});
+
+impl crate::snapshot::Snapshot for ParameterCurve {
+    fn write(&self, out: &mut Vec<u8>) -> Option<()> {
+        match self {
+            Self::Line { start, end } => {
+                out.push(0);
+                start.write(out)?;
+                end.write(out)
+            }
+            Self::Bezier { control_points } => {
+                out.push(1);
+                control_points.write(out)
+            }
+            Self::BSpline {
+                degree,
+                knots,
+                control_points,
+            } => {
+                out.push(2);
+                degree.write(out)?;
+                knots.write(out)?;
+                control_points.write(out)
+            }
+        }
+    }
+    fn read(input: &mut crate::snapshot::Reader<'_>) -> Option<Self> {
+        use crate::snapshot::Snapshot;
+        Some(match u8::read(input)? {
+            0 => Self::Line {
+                start: Snapshot::read(input)?,
+                end: Snapshot::read(input)?,
+            },
+            1 => Self::Bezier {
+                control_points: Snapshot::read(input)?,
+            },
+            2 => Self::BSpline {
+                degree: Snapshot::read(input)?,
+                knots: Snapshot::read(input)?,
+                control_points: Snapshot::read(input)?,
+            },
+            _ => return None,
+        })
+    }
+}

@@ -25,6 +25,7 @@ use cadpad_kernel::curves::Curve as GeomCurve;
 use cadpad_kernel::geom::{CurveGeom, SurfaceGeom, edge_curve_geom, face_surface_geom};
 use cadpad_kernel::math::{Direction3, Point3, Transform3, Vector3};
 use cadpad_kernel::meshing::Deflection;
+use cadpad_kernel::snapshot::{Reader, Snapshot};
 use cadpad_kernel::surfaces::Surface as GeomSurface;
 use cadpad_kernel::topology::{
     Orientation, Shape as KShape, ShapeId, ShapeKind, Topology,
@@ -1859,6 +1860,152 @@ pub fn brep_split_by_plane(
         ),
     ));
     brep_split_by_tool(existing, &half_space, feature_id)
+}
+
+/// Surface and curve type names that a snapshot may contain.
+const TYPE_NAMES: [&str; 9] = [
+    "PLANE", "CYLINDER", "CONE", "SPHERE", "TORUS", "BSPLINE", "LINE", "CIRCLE", "ELLIPSE",
+];
+
+fn write_type_name(name: &str, out: &mut Vec<u8>) -> Option<()> {
+    let index = TYPE_NAMES.iter().position(|known| *known == name)?;
+    out.push(u8::try_from(index).ok()?);
+    Some(())
+}
+
+fn read_type_name(input: &mut Reader<'_>) -> Option<&'static str> {
+    TYPE_NAMES.get(usize::from(u8::read(input)?)).copied()
+}
+
+impl Snapshot for FaceInfo {
+    fn write(&self, out: &mut Vec<u8>) -> Option<()> {
+        let Self {
+            surface_type,
+            type_code,
+            area,
+            perimeter,
+            curved_perimeter,
+            center,
+            normal,
+            radius,
+            bottom_radius,
+            top_radius,
+        } = self;
+        write_type_name(surface_type, out)?;
+        type_code.write(out)?;
+        area.write(out)?;
+        perimeter.write(out)?;
+        curved_perimeter.write(out)?;
+        center.write(out)?;
+        normal.write(out)?;
+        radius.write(out)?;
+        bottom_radius.write(out)?;
+        top_radius.write(out)
+    }
+    fn read(input: &mut Reader<'_>) -> Option<Self> {
+        Some(Self {
+            surface_type: read_type_name(input)?,
+            type_code: Snapshot::read(input)?,
+            area: Snapshot::read(input)?,
+            perimeter: Snapshot::read(input)?,
+            curved_perimeter: Snapshot::read(input)?,
+            center: Snapshot::read(input)?,
+            normal: Snapshot::read(input)?,
+            radius: Snapshot::read(input)?,
+            bottom_radius: Snapshot::read(input)?,
+            top_radius: Snapshot::read(input)?,
+        })
+    }
+}
+
+impl Snapshot for EdgeInfo {
+    fn write(&self, out: &mut Vec<u8>) -> Option<()> {
+        let Self {
+            curve_type,
+            type_code,
+            length,
+            center,
+            radius,
+        } = self;
+        write_type_name(curve_type, out)?;
+        type_code.write(out)?;
+        length.write(out)?;
+        center.write(out)?;
+        radius.write(out)
+    }
+    fn read(input: &mut Reader<'_>) -> Option<Self> {
+        Some(Self {
+            curve_type: read_type_name(input)?,
+            type_code: Snapshot::read(input)?,
+            length: Snapshot::read(input)?,
+            center: Snapshot::read(input)?,
+            radius: Snapshot::read(input)?,
+        })
+    }
+}
+
+cadpad_kernel::snapshot_struct!(MassProperties {
+    volume,
+    area,
+    centroid,
+    inertia,
+});
+cadpad_kernel::snapshot_struct!(EdgeCache {
+    occurrence,
+    curve,
+    range,
+    start,
+    end,
+    info,
+});
+cadpad_kernel::snapshot_struct!(FaceCache {
+    surface,
+    edges,
+    points,
+    triangles,
+    info,
+});
+cadpad_kernel::snapshot_struct!(BrepCache {
+    mass,
+    faces,
+    edges,
+    fingerprint,
+    solids,
+    shells,
+});
+
+/// Stores the exact properties with the solid, so a reused part skips
+/// integration and tessellation too.
+impl Snapshot for BrepShape {
+    fn write(&self, out: &mut Vec<u8>) -> Option<()> {
+        let Self {
+            feature_id,
+            topology,
+            root,
+            faces,
+            edges,
+            face_roles,
+            cache,
+        } = self;
+        feature_id.write(out)?;
+        topology.write(out)?;
+        root.write(out)?;
+        faces.write(out)?;
+        edges.write(out)?;
+        face_roles.write(out)?;
+        cache.get()?.write(out)
+    }
+    fn read(input: &mut Reader<'_>) -> Option<Self> {
+        Some(Self {
+            feature_id: Snapshot::read(input)?,
+            topology: Snapshot::read(input)?,
+            root: Snapshot::read(input)?,
+            faces: Snapshot::read(input)?,
+            edges: Snapshot::read(input)?,
+            face_roles: Snapshot::read(input)?,
+            cache: OnceLock::from(BrepCache::read(input)?),
+        })
+    }
 }
 
 #[cfg(test)]

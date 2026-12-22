@@ -33,6 +33,7 @@ pub mod meshing;
 pub mod offset;
 pub mod predicates;
 pub mod save_format;
+pub mod snapshot;
 pub mod spatial;
 pub mod stitching;
 pub mod surfaces;

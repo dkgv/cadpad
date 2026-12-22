@@ -14,6 +14,10 @@ pub(crate) struct DisplayCheck {
 }
 pub(crate) fn contract(model: &Value) -> Value {
     let mut result = model.clone();
+    // Counts of reused work differ between builds of the same geometry.
+    if let Some(result) = result.as_object_mut() {
+        result.remove("cache");
+    }
     if let Some(parts) = result["parts"].as_array_mut() {
         for part in parts {
             if let Some(part) = part.as_object_mut() {
@@ -357,7 +361,14 @@ impl Core {
         };
         let mut params = json!({"source_root":source,"entry_point":inputs.entry_point,"parameters":inputs.parameters,"annotations":inputs.annotations,"collision":inputs.mechanism.get("collision"),"expected_dependencies":inputs.dependencies,"allow_empty":inputs.files.get(&inputs.entry_point).is_some_and(|source| crate::portable::is_starter_source(source))&&inputs.parameters==json!({}),"generate_mesh":false,"input_digest":input_digest,"geometry_cache":offered});
         crate::native::augment_build_params(&mut params, &inputs)?;
+        let parts = self
+            .offer_parts(
+                &self.root.join("artifacts").join(workspace).join(revision),
+                &mut params,
+            )
+            .await;
         let built = worker.request(revision, "build", params, cancel).await;
+        self.collect_parts(parts).await;
         let share_worker = match built.and_then(|result| {
             let model = &result["data"];
             if is_mesh {

@@ -25,6 +25,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::math::{Point3, Transform3, Vector3};
+use crate::snapshot::{Reader, Snapshot};
 use crate::surfaces::ParameterCurve;
 use crate::tolerance::CONFUSION_TOLERANCE_MM;
 
@@ -196,6 +197,12 @@ pub trait Curve: Send + Sync {
     fn geom(&self) -> Option<crate::geom::CurveGeom> {
         None
     }
+
+    /// Append the exact concrete type behind this handle to a snapshot.
+    /// `None` when it has no exact binary form.
+    fn write_snapshot(&self, _out: &mut Vec<u8>) -> Option<()> {
+        None
+    }
 }
 
 /// Straight segment from `start` to `end`, parameterized over `[0, 1]`.
@@ -232,6 +239,11 @@ impl Curve for LineCurve {
             start: self.start,
             end: self.end,
         })
+    }
+
+    fn write_snapshot(&self, out: &mut Vec<u8>) -> Option<()> {
+        out.push(crate::snapshot::HANDLE_PLAIN);
+        crate::snapshot::Snapshot::write(self, out)
     }
 }
 
@@ -297,6 +309,12 @@ pub trait Surface: Send + Sync {
     /// exact surface types. The parameterization of the returned geometry is
     /// identical to [`Surface::point_at`] on this handle.
     fn geom(&self) -> Option<crate::geom::SurfaceGeom> {
+        None
+    }
+
+    /// Append the exact concrete type behind this handle to a snapshot.
+    /// `None` when it has no exact binary form.
+    fn write_snapshot(&self, _out: &mut Vec<u8>) -> Option<()> {
         None
     }
 }
@@ -397,6 +415,11 @@ impl Surface for PlanarSurface {
         let x_axis = self.u_axis.normalize()?;
         let plane = crate::surfaces::Plane::with_x_axis(self.origin, normal, x_axis)?;
         Some(crate::geom::SurfaceGeom::Plane(plane))
+    }
+
+    fn write_snapshot(&self, out: &mut Vec<u8>) -> Option<()> {
+        out.push(crate::snapshot::HANDLE_PLAIN);
+        crate::snapshot::Snapshot::write(self, out)
     }
 }
 
@@ -1753,4 +1776,123 @@ fn validate_polygon(points: &[Point3]) -> Result<(Vec<Point3>, PlanarSurface), T
         }
     }
     Ok((clean, surface))
+}
+
+impl Snapshot for ShapeId {
+    fn write(&self, out: &mut Vec<u8>) -> Option<()> {
+        self.0.write(out)
+    }
+    fn read(input: &mut Reader<'_>) -> Option<Self> {
+        u32::read(input).map(Self)
+    }
+}
+
+impl Snapshot for Orientation {
+    fn write(&self, out: &mut Vec<u8>) -> Option<()> {
+        out.push(match self {
+            Self::Forward => 0,
+            Self::Reversed => 1,
+            Self::Internal => 2,
+            Self::External => 3,
+        });
+        Some(())
+    }
+    fn read(input: &mut Reader<'_>) -> Option<Self> {
+        Some(match u8::read(input)? {
+            0 => Self::Forward,
+            1 => Self::Reversed,
+            2 => Self::Internal,
+            3 => Self::External,
+            _ => return None,
+        })
+    }
+}
+
+crate::snapshot_struct!(Shape {
+    id,
+    orientation,
+    placement,
+});
+crate::snapshot_struct!(LineCurve { start, end });
+crate::snapshot_struct!(PlanarSurface {
+    origin,
+    u_axis,
+    v_axis,
+});
+crate::snapshot_struct!(FacePcurveBinding {
+    face,
+    edge,
+    orientation,
+    pcurve,
+});
+crate::snapshot_struct!(VertexData { point });
+crate::snapshot_struct!(EdgeData {
+    curve,
+    parameter_range,
+    start,
+    end,
+});
+crate::snapshot_struct!(WireData { edges, closed });
+crate::snapshot_struct!(FaceData {
+    outer_wire,
+    inner_wires,
+    surface,
+});
+crate::snapshot_struct!(ShellData { faces });
+crate::snapshot_struct!(SolidData { shells });
+crate::snapshot_struct!(CompoundData { children });
+
+impl Snapshot for ShapeRecord {
+    fn write(&self, out: &mut Vec<u8>) -> Option<()> {
+        out.push(self.kind.rank());
+        self.ref_count.write(out)?;
+        match &self.body {
+            ShapeBody::Vertex(data) => data.write(out),
+            ShapeBody::Edge(data) => data.write(out),
+            ShapeBody::Wire(data) => data.write(out),
+            ShapeBody::Face(data) => data.write(out),
+            ShapeBody::Shell(data) => data.write(out),
+            ShapeBody::Solid(data) => data.write(out),
+            ShapeBody::Compound(data) => data.write(out),
+        }
+    }
+    fn read(input: &mut Reader<'_>) -> Option<Self> {
+        let rank = u8::read(input)?;
+        let ref_count = u32::read(input)?;
+        let (kind, body) = match rank {
+            0 => (ShapeKind::Vertex, ShapeBody::Vertex(Snapshot::read(input)?)),
+            1 => (ShapeKind::Edge, ShapeBody::Edge(Snapshot::read(input)?)),
+            2 => (ShapeKind::Wire, ShapeBody::Wire(Snapshot::read(input)?)),
+            3 => (ShapeKind::Face, ShapeBody::Face(Snapshot::read(input)?)),
+            4 => (ShapeKind::Shell, ShapeBody::Shell(Snapshot::read(input)?)),
+            5 => (ShapeKind::Solid, ShapeBody::Solid(Snapshot::read(input)?)),
+            6 => (
+                ShapeKind::Compound,
+                ShapeBody::Compound(Snapshot::read(input)?),
+            ),
+            _ => return None,
+        };
+        Some(Self {
+            kind,
+            body,
+            ref_count,
+        })
+    }
+}
+
+impl Snapshot for Topology {
+    fn write(&self, out: &mut Vec<u8>) -> Option<()> {
+        self.records.write(out)?;
+        self.pcurves.write(out)
+    }
+    fn read(input: &mut Reader<'_>) -> Option<Self> {
+        let mut topology = Self {
+            records: Snapshot::read(input)?,
+            ..Self::new()
+        };
+        for binding in Vec::<FacePcurveBinding>::read(input)? {
+            topology.push_pcurve(binding);
+        }
+        Some(topology)
+    }
 }

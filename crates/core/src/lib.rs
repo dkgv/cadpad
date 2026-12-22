@@ -41,6 +41,7 @@ pub mod native_admission;
 mod native_views;
 pub mod obj;
 pub mod origins;
+mod part_cache;
 pub mod paths;
 pub mod placements;
 pub mod playback;
@@ -1206,6 +1207,7 @@ impl Core {
             }
             build_params["solid_cache"] = json!(solid_cache.to_string_lossy());
             crate::native::augment_build_params(&mut build_params, &draft.inputs)?;
+            let parts = self.offer_parts(&native_cache, &mut build_params).await;
             let result = self
                 .build_display_candidate(
                     &mut worker,
@@ -1216,6 +1218,7 @@ impl Core {
                     cancel.clone(),
                 )
                 .await;
+            self.collect_parts(parts).await;
             match result {
                 Ok(mut result) => {
                     if let Err(error) = crate::native::publication::validate_exact(&result["data"])

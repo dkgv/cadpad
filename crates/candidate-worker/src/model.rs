@@ -1,5 +1,6 @@
 //! Plan evaluation, publication, inspection, reference resolution and export
 //! for the Stage 1 box vertical slice.
+use crate::part_cache::PartCache;
 use crate::booleans::BooleanBoxShape;
 use crate::features::{FeatureBoxKind, FeatureBoxShape};
 use crate::geometry::{
@@ -618,7 +619,11 @@ impl WorkerState {
         let solid_cache_directory = solid_cache_directory(params);
         let mut solid_hits = 0usize;
         let mut solid_misses = 0usize;
-        for (part, prepared) in plan_parts.iter().zip(prepare_parts(plan_parts, &source_root)?) {
+        for (part, prepared) in plan_parts.iter().zip(prepare_parts(
+            plan_parts,
+            &source_root,
+            PartCache::from_params(params).as_ref(),
+        )?) {
             let PreparedPart {
                 id: part_id,
                 name: part_name,
@@ -627,15 +632,17 @@ impl WorkerState {
                 step_imports,
                 logs: part_logs,
                 profile,
+                reused,
             } = prepared;
             logs.push_str(&part_logs);
             build_profile.add(&profile);
             let prior = self.solid_cache.remove(&fingerprint);
             let disk_hit = prior.is_none()
+                && !reused
                 && solid_cache_directory
                     .as_deref()
                     .is_some_and(|directory| disk_solid_cached(directory, &fingerprint));
-            let (shape, hit) = if prior.is_some() || disk_hit {
+            let (shape, hit) = if reused || prior.is_some() || disk_hit {
                 solid_hits += 1;
                 let shape = match prior {
                     Some(entry) if shape_metadata_matches(&shape, &entry.shape) => entry.shape,
@@ -648,7 +655,7 @@ impl WorkerState {
             };
             self.remember_solid(fingerprint.clone(), shape.clone());
             if let Some(directory) = solid_cache_directory.as_deref() {
-                if hit && disk_hit {
+                if reused || hit && disk_hit {
                     // The verified on-disk entry is already present.
                 } else if hit {
                     let path = disk_solid_path(directory, &fingerprint);
@@ -1707,6 +1714,8 @@ struct PreparedPart {
     step_imports: Map<String, Value>,
     logs: String,
     profile: BuildProfile,
+    /// Taken from an earlier build instead of being built.
+    reused: bool,
 }
 
 /// Most parts built at once. Each holds its own geometry in memory.
@@ -1718,8 +1727,12 @@ const PART_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 /// Build every plan part, several at a time, in plan order. Parts do not
 /// depend on each other.
-fn prepare_parts(parts: &[Value], source_root: &str) -> Result<Vec<PreparedPart>, WorkerError> {
-    try_map_parallel(parts, |part| prepare_part(part, source_root))
+fn prepare_parts(
+    parts: &[Value],
+    source_root: &str,
+    cache: Option<&PartCache>,
+) -> Result<Vec<PreparedPart>, WorkerError> {
+    try_map_parallel(parts, |part| prepare_part(part, source_root, cache))
 }
 
 /// Apply `work` to every item, several at a time, keeping item order. One core
@@ -1811,7 +1824,11 @@ fn occurrence_meshes(
 }
 
 /// Run one plan part's features and validate and fingerprint the result.
-fn prepare_part(part: &Value, source_root: &str) -> Result<PreparedPart, WorkerError> {
+fn prepare_part(
+    part: &Value,
+    source_root: &str,
+    cache: Option<&PartCache>,
+) -> Result<PreparedPart, WorkerError> {
     let mut logs = String::new();
     let mut build_profile = BuildProfile::default();
     let part_object = part
@@ -1834,6 +1851,18 @@ fn prepare_part(part: &Value, source_root: &str) -> Result<PreparedPart, WorkerE
         .ok_or_else(|| {
             WorkerError::simple(format!("Part `{part_name}` has no features array"))
         })?;
+    if let Some(shape) = cache.and_then(|cache| cache.load(&part_id)) {
+        return Ok(PreparedPart {
+            fingerprint: shape.fingerprint(),
+            logs: format!("part {part_name} reused from an earlier build\n"),
+            id: part_id,
+            name: part_name,
+            shape,
+            step_imports: Map::new(),
+            profile: build_profile,
+            reused: true,
+        });
+    }
     let mut shape: Option<Shape> = None;
     let mut step_imports = Map::new();
     let features = heal_profile_corners(features);
@@ -1971,6 +2000,9 @@ fn prepare_part(part: &Value, source_root: &str) -> Result<PreparedPart, WorkerE
     };
     let fingerprint = fingerprint?;
     build_profile.fingerprint_ns += fingerprint_ns;
+    if let Some(cache) = cache {
+        cache.store(&part_id, &shape);
+    }
     Ok(PreparedPart {
         id: part_id,
         name: part_name,
@@ -1979,6 +2011,7 @@ fn prepare_part(part: &Value, source_root: &str) -> Result<PreparedPart, WorkerE
         step_imports,
         logs,
         profile: build_profile,
+        reused: false,
     })
 }
 

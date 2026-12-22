@@ -19,6 +19,7 @@ pub mod imported;
 pub mod intersections;
 pub mod mesh;
 pub mod model;
+pub mod part_cache;
 pub mod plan;
 pub mod primitives;
 pub mod prism;

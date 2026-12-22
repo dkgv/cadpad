@@ -722,3 +722,58 @@ fn solid_cache_writes_and_roundtrips_cpdb_and_rebuilds_on_invalid_cpdb() {
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn a_finished_part_is_loaded_exactly_and_a_damaged_one_is_rebuilt() {
+    let root = temp_cache("cache-parts");
+    let directory = root.join("parts");
+    std::fs::create_dir_all(&directory).unwrap();
+    // Crossing bores need the general kernel, so the part is a B-rep.
+    let mut plan = one_box_plan([40.0, 30.0, 20.0], json!({}));
+    let features = plan["parts"][0]["features"].as_array_mut().unwrap();
+    for (id, axis, at, diameter) in [
+        ("feat:z", "z", [20.0, 15.0, -5.0], 10.0),
+        ("feat:x", "x", [-5.0, 5.0, 9.0], 8.0),
+    ] {
+        features.push(json!({
+            "id": id, "kind": "cylinder", "operation": "cut",
+            "params": {"diameter": diameter, "height": 60.0, "at": at, "axis": axis},
+            "suppressed": false, "version": 1,
+        }));
+    }
+    let key = "a".repeat(64);
+    let build = |name: &str| {
+        let cache = root.join(name);
+        std::fs::create_dir_all(&cache).unwrap();
+        let mut worker = Worker::new(cache, "gen-cache-reuse".into());
+        let mut reply = request_at(
+            &mut worker,
+            "build",
+            "rev",
+            json!({"plan": plan, "generate_mesh": true, "part_cache":
+                {"directory": directory, "keys": {"part:body": key}}}),
+        );
+        assert!(reply["error"].is_null(), "{reply}");
+        let cache = reply["result"]["cache"].take();
+        (reply["result"].take(), cache, reply["logs"].to_string())
+    };
+    let (built, cache, _) = build("first");
+    assert_eq!(cache, json!({"solid_hits": 0, "solid_misses": 1}));
+    let entry = directory.join(format!("{key}.part"));
+    let stored = std::fs::read(&entry).expect("the finished part was stored");
+
+    let (reused, cache, logs) = build("second");
+    assert_eq!(cache, json!({"solid_hits": 1, "solid_misses": 0}));
+    assert!(logs.contains("reused from an earlier build"), "{logs}");
+    assert_eq!(reused, built);
+
+    let mut damaged = stored.clone();
+    let middle = damaged.len() / 2;
+    damaged[middle] ^= 1;
+    std::fs::write(&entry, damaged).unwrap();
+    let (rebuilt, cache, _) = build("third");
+    assert_eq!(cache, json!({"solid_hits": 0, "solid_misses": 1}));
+    assert_eq!(rebuilt, built);
+    assert_eq!(std::fs::read(&entry).unwrap(), stored);
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -1394,3 +1394,32 @@ impl Aabb3 {
         transform.transform_aabb(&self)
     }
 }
+
+crate::snapshot_struct!(Point2 { x, y });
+crate::snapshot_struct!(Point3 { x, y, z });
+crate::snapshot_struct!(Vector3 { x, y, z });
+crate::snapshot_struct!(Direction3 { vector });
+crate::snapshot_struct!(Axis3 { origin, direction });
+crate::snapshot_struct!(Quaternion { w, x, y, z });
+
+impl crate::snapshot::Snapshot for Transform3 {
+    fn write(&self, out: &mut Vec<u8>) -> Option<()> {
+        // Nearly every placement is the identity.
+        let identity = *self == Self::IDENTITY;
+        identity.write(out)?;
+        if !identity {
+            self.rotation.write(out)?;
+            self.translation.write(out)?;
+        }
+        Some(())
+    }
+    fn read(input: &mut crate::snapshot::Reader<'_>) -> Option<Self> {
+        if bool::read(input)? {
+            return Some(Self::IDENTITY);
+        }
+        Some(Self {
+            rotation: Quaternion::read(input)?,
+            translation: Vector3::read(input)?,
+        })
+    }
+}

@@ -226,6 +226,11 @@ macro_rules! topo_surface {
             fn geom(&self) -> Option<SurfaceGeom> {
                 Some(SurfaceGeom::$variant(self.clone()))
             }
+
+            fn write_snapshot(&self, out: &mut Vec<u8>) -> Option<()> {
+                out.push(crate::snapshot::HANDLE_GEOM);
+                crate::snapshot::Snapshot::write(&SurfaceGeom::$variant(self.clone()), out)
+            }
         }
     };
 }
@@ -251,6 +256,11 @@ macro_rules! topo_curve {
 
             fn geom(&self) -> Option<CurveGeom> {
                 Some(CurveGeom::$variant(self.clone()))
+            }
+
+            fn write_snapshot(&self, out: &mut Vec<u8>) -> Option<()> {
+                out.push(crate::snapshot::HANDLE_GEOM);
+                crate::snapshot::Snapshot::write(&CurveGeom::$variant(self.clone()), out)
             }
         }
     };

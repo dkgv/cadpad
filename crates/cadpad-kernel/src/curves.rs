@@ -1188,3 +1188,11 @@ impl Curve for Helix {
 }
 
 
+
+crate::snapshot_struct!(Line { origin, direction });
+crate::snapshot_struct!(Circle { center, normal, x_axis, radius });
+crate::snapshot_struct!(Arc { circle, start_angle, sweep_angle });
+crate::snapshot_struct!(Ellipse { center, normal, x_axis, semi_major, semi_minor });
+crate::snapshot_struct!(BezierCurve { control_points, weights });
+crate::snapshot_struct!(BSplineCurve { degree, knots, control_points, weights });
+crate::snapshot_struct!(Helix { axis, x_axis, radius, pitch });

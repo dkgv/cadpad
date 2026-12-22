@@ -242,11 +242,11 @@ pub struct StitchResult {
 
 /// Curve wrapper that linearly blends endpoint offsets within `Stitcher`'s
 /// tolerance so `Topology::add_edge` sees exact vertex coincidence.
-struct SnappedCurve {
-    inner: CurveHandle,
-    range: (f64, f64),
-    start_offset: Vector3,
-    end_offset: Vector3,
+pub(crate) struct SnappedCurve {
+    pub(crate) inner: CurveHandle,
+    pub(crate) range: (f64, f64),
+    pub(crate) start_offset: Vector3,
+    pub(crate) end_offset: Vector3,
 }
 
 impl crate::topology::Curve for SnappedCurve {
@@ -302,12 +302,25 @@ impl crate::topology::Curve for SnappedCurve {
             other => Some(other),
         }
     }
+
+    fn write_snapshot(&self, out: &mut Vec<u8>) -> Option<()> {
+        out.push(crate::snapshot::HANDLE_WRAPPED);
+        crate::snapshot::Snapshot::write(self, out)
+    }
 }
+
+crate::snapshot_struct!(SnappedCurve {
+    inner,
+    range,
+    start_offset,
+    end_offset,
+});
+crate::snapshot_struct!(FlippedSurface { inner });
 
 /// Surface wrapper that swaps `(u, v)` and negates the normal so a flipped face
 /// keeps CCW outer loops in both 2D parameter space and 3D.
-struct FlippedSurface {
-    inner: SurfaceHandle,
+pub(crate) struct FlippedSurface {
+    pub(crate) inner: SurfaceHandle,
 }
 
 impl Surface for FlippedSurface {
@@ -317,6 +330,11 @@ impl Surface for FlippedSurface {
 
     fn normal_at(&self, u: f64, v: f64) -> Option<Vector3> {
         self.inner.normal_at(v, u).map(|normal| -normal)
+    }
+
+    fn write_snapshot(&self, out: &mut Vec<u8>) -> Option<()> {
+        out.push(crate::snapshot::HANDLE_WRAPPED);
+        crate::snapshot::Snapshot::write(self, out)
     }
 }
 
