@@ -14,6 +14,7 @@
 //! and parameter domains are preserved exactly.
 
 use std::f64::consts::TAU;
+use std::ops::IndexMut;
 
 use crate::math::{Axis3, Direction3, Point3, Transform3, Vector3};
 
@@ -158,14 +159,38 @@ pub(crate) fn basis_derivatives(
 ) -> Vec<Vec<f64>> {
     let p = degree;
     let mut ders = vec![vec![0.0; p + 1]; order + 1];
-    if p == 0 {
-        ders[0][0] = 1.0;
-        return ders;
-    }
-
     let mut ndu = vec![vec![0.0; p + 1]; p + 1];
+    let mut a = vec![vec![0.0; order.min(p) + 1]; 2];
     let mut left = vec![0.0; p + 1];
     let mut right = vec![0.0; p + 1];
+    fill_basis_derivatives(
+        p, knots, span, u, order, &mut ders, &mut ndu, &mut a, &mut left, &mut right,
+    );
+    ders
+}
+
+/// Highest degree whose basis is evaluated in stack buffers.
+const STACK_DEGREE: usize = 7;
+
+/// [`basis_derivatives`] into zeroed caller-owned rows of at least
+/// `degree + 1` entries (`order.min(degree) + 1` for the two rows of `a`).
+#[allow(clippy::too_many_arguments)]
+fn fill_basis_derivatives<R: IndexMut<usize, Output = f64>>(
+    p: usize,
+    knots: &[f64],
+    span: usize,
+    u: f64,
+    order: usize,
+    ders: &mut [R],
+    ndu: &mut [R],
+    a: &mut [R],
+    left: &mut R,
+    right: &mut R,
+) {
+    if p == 0 {
+        ders[0][0] = 1.0;
+        return;
+    }
 
     ndu[0][0] = 1.0;
     for j in 1..=p {
@@ -186,20 +211,19 @@ pub(crate) fn basis_derivatives(
         ndu[j][j] = saved;
     }
 
-    for (r, row) in ders[0].iter_mut().enumerate() {
-        *row = ndu[r][p];
+    for r in 0..=p {
+        ders[0][r] = ndu[r][p];
     }
 
     let effective_order = order.min(p);
     if effective_order == 0 {
-        return ders;
+        return;
     }
 
-    let mut a = vec![vec![0.0; effective_order + 1]; 2];
     for r in 0..=p {
         for row in a.iter_mut() {
-            for value in row.iter_mut() {
-                *value = 0.0;
+            for j in 0..=effective_order {
+                row[j] = 0.0;
             }
         }
         let mut s1 = 0usize;
@@ -265,12 +289,11 @@ pub(crate) fn basis_derivatives(
         .take(effective_order + 1)
         .skip(1)
     {
-        for value in row {
-            *value *= factor;
+        for r in 0..=p {
+            row[r] *= factor;
         }
         factor *= (p - k) as f64;
     }
-    ders
 }
 
 /// Convert homogeneous derivatives `[A_x, A_y, A_z, W]` into rational
@@ -916,18 +939,51 @@ impl BSplineCurve {
         }
     }
 
-    fn homogeneous_derivative_values(&self, t: f64, order: usize) -> Vec<[f64; 4]> {
+    /// Rows `0..=order` of the homogeneous derivatives, `order <= 2`.
+    fn homogeneous_derivative_values(&self, t: f64, order: usize) -> [[f64; 4]; 3] {
         let (start, end) = self.domain();
         let u = t.clamp(start, end);
         let p = self.degree;
         let n = self.control_points.len() - 1;
         let span = find_span(n, p, u, &self.knots);
-        let ders = basis_derivatives(p, &self.knots, span, u, order);
+        if p > STACK_DEGREE {
+            let ders = basis_derivatives(p, &self.knots, span, u, order);
+            return self.blend(span, order, &ders);
+        }
+        let mut ders = [[0.0; STACK_DEGREE + 1]; 3];
+        let mut ndu = [[0.0; STACK_DEGREE + 1]; STACK_DEGREE + 1];
+        let mut a = [[0.0; STACK_DEGREE + 1]; 2];
+        let mut left = [0.0; STACK_DEGREE + 1];
+        let mut right = [0.0; STACK_DEGREE + 1];
+        fill_basis_derivatives(
+            p,
+            &self.knots,
+            span,
+            u,
+            order,
+            &mut ders,
+            &mut ndu,
+            &mut a,
+            &mut left,
+            &mut right,
+        );
+        self.blend(span, order, &ders)
+    }
+
+    /// Weighted control-point sums for each derivative row of the basis.
+    fn blend<R: std::ops::Index<usize, Output = f64>>(
+        &self,
+        span: usize,
+        order: usize,
+        ders: &[R],
+    ) -> [[f64; 4]; 3] {
+        let p = self.degree;
         let first = span - p;
-        let mut out = vec![[0.0; 4]; order + 1];
+        let mut out = [[0.0; 4]; 3];
         for k in 0..=order.min(p) {
             let mut sum = [0.0; 4];
-            for (r, &coefficient) in ders[k].iter().enumerate() {
+            for r in 0..=p {
+                let coefficient = ders[k][r];
                 let index = first + r;
                 let weight = self
                     .weights

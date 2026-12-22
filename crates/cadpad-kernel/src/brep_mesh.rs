@@ -30,7 +30,7 @@
 //! 5. Triangles are wound by the surface normal and the face orientation.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f64::consts::{PI, TAU};
 
 use crate::analysis::sample_curve_with_policy;
@@ -484,19 +484,23 @@ fn refine_handle(
 
 struct Pool {
     points: Vec<Point3>,
-    cells: BTreeMap<(i64, i64, i64), Vec<u32>>,
+    cells: HashMap<(i64, i64, i64), Vec<u32>>,
 }
+
+/// Pool cell size in weld distances. Few points lie within a weld distance of
+/// a cell wall, so nearly every lookup reads a single cell.
+const POOL_CELL_WELDS: f64 = 64.0;
 
 impl Pool {
     fn new() -> Self {
         Self {
             points: Vec::new(),
-            cells: BTreeMap::new(),
+            cells: HashMap::new(),
         }
     }
 
     fn key(p: Point3) -> (i64, i64, i64) {
-        let scale = CONFUSION_TOLERANCE_MM;
+        let scale = CONFUSION_TOLERANCE_MM * POOL_CELL_WELDS;
         (
             (p.x / scale).floor() as i64,
             (p.y / scale).floor() as i64,
@@ -507,12 +511,16 @@ impl Pool {
     /// Add a point, welding it to the lowest-index existing point within the
     /// confusion tolerance.
     fn add(&mut self, p: Point3) -> u32 {
-        let (cx, cy, cz) = Self::key(p);
+        let key = Self::key(p);
+        // Slightly over the weld distance, so rounding cannot hide a cell.
+        let reach = Vector3::new(1.0, 1.0, 1.0) * (CONFUSION_TOLERANCE_MM * 1.5);
+        let low = Self::key(p - reach);
+        let high = Self::key(p + reach);
         let mut best: Option<u32> = None;
-        for dx in -1..=1i64 {
-            for dy in -1..=1i64 {
-                for dz in -1..=1i64 {
-                    if let Some(indices) = self.cells.get(&(cx + dx, cy + dy, cz + dz)) {
+        for x in low.0..=high.0 {
+            for y in low.1..=high.1 {
+                for z in low.2..=high.2 {
+                    if let Some(indices) = self.cells.get(&(x, y, z)) {
                         for &index in indices {
                             if self.points[index as usize].distance(p) <= CONFUSION_TOLERANCE_MM
                                 && best.map_or(true, |current| index < current)
@@ -529,7 +537,7 @@ impl Pool {
         }
         let index = self.points.len() as u32;
         self.points.push(p);
-        self.cells.entry((cx, cy, cz)).or_default().push(index);
+        self.cells.entry(key).or_default().push(index);
         index
     }
 

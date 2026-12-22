@@ -39,6 +39,7 @@ pub enum SurfaceGeom {
 
 impl SurfaceGeom {
     /// Evaluate the surface at `(u, v)`.
+    #[inline]
     pub fn eval(&self, u: f64, v: f64) -> Point3 {
         match self {
             Self::Plane(s) => s.eval(u, v),

@@ -154,6 +154,7 @@ impl Plane {
     }
 
     /// The in-plane unit direction `normal x x_axis`.
+    #[inline]
     pub fn y_axis(&self) -> Vector3 {
         self.normal.cross(self.x_axis)
     }
@@ -172,12 +173,14 @@ impl Surface for Plane {
         )
     }
 
+    #[inline]
     fn eval(&self, u: f64, v: f64) -> Point3 {
         let x = self.x_axis.as_vector();
         let y = self.y_axis();
         self.origin + x * u + y * v
     }
 
+    #[inline]
     fn first_derivatives(&self, _u: f64, _v: f64) -> (Vector3, Vector3) {
         (self.x_axis.as_vector(), self.y_axis())
     }
@@ -256,6 +259,7 @@ impl Cylinder {
 
     /// The circumferential unit direction 90 degrees counter-clockwise from
     /// `x_axis` around the axis.
+    #[inline]
     pub fn y_axis(&self) -> Vector3 {
         self.axis.cross(self.x_axis)
     }
@@ -266,6 +270,7 @@ impl Surface for Cylinder {
         ((0.0, TAU), (f64::NEG_INFINITY, f64::INFINITY))
     }
 
+    #[inline]
     fn eval(&self, u: f64, v: f64) -> Point3 {
         let (sin, cos) = u.sin_cos();
         let x = self.x_axis.as_vector();
@@ -275,6 +280,7 @@ impl Surface for Cylinder {
             + self.axis.as_vector() * v
     }
 
+    #[inline]
     fn first_derivatives(&self, u: f64, _v: f64) -> (Vector3, Vector3) {
         let (sin, cos) = u.sin_cos();
         let x = self.x_axis.as_vector();

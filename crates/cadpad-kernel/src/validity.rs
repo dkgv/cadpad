@@ -16,7 +16,7 @@
 //! [`Topology`] does not store parameter-space curves, so callers that have
 //! pcurves attach them with [`PcurveBinding`] and [`ValidityChecker::with_pcurves`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use crate::math::{Aabb3, Point2, Point3, Transform3, Vector3};
@@ -368,6 +368,10 @@ impl<'a> ValidityChecker<'a> {
             }
         }
 
+        let mut by_use: HashMap<(ShapeId, ShapeId), Vec<usize>> = HashMap::new();
+        for (index, binding) in self.pcurves.iter().enumerate() {
+            by_use.entry((binding.face, binding.edge)).or_default().push(index);
+        }
         let area_tolerance = self.tolerance * self.tolerance;
         for face_occ in self.face_occurrences() {
             let face_id = face_occ.id();
@@ -395,7 +399,7 @@ impl<'a> ValidityChecker<'a> {
                         "face loop wire is not closed",
                     ));
                 }
-                let area = if let Some(uv) = self.loop_uv_points(face_id, wire) {
+                let area = if let Some(uv) = self.loop_uv_points(face_id, wire, &by_use) {
                     let raw = signed_area_2d(&uv);
                     let sign = orientation_sign(face_occ.orientation());
                     raw * sign
@@ -849,7 +853,12 @@ impl<'a> ValidityChecker<'a> {
     // Shared loop geometry helpers
     // -----------------------------------------------------------------
 
-    fn loop_uv_points(&self, face_id: ShapeId, wire: Shape) -> Option<Vec<Point2>> {
+    fn loop_uv_points(
+        &self,
+        face_id: ShapeId,
+        wire: Shape,
+        by_use: &HashMap<(ShapeId, ShapeId), Vec<usize>>,
+    ) -> Option<Vec<Point2>> {
         if self.pcurves.is_empty() {
             return None;
         }
@@ -861,12 +870,8 @@ impl<'a> ValidityChecker<'a> {
             // opposite orientations (u = 0 and u = 2π); pick the one for this
             // use, or both uses collapse onto one line and the loop has zero
             // area.
-            let candidates = || {
-                self.pcurves
-                    .iter()
-                    .rev()
-                    .filter(|binding| binding.face == face_id && binding.edge == edge.id())
-            };
+            let positions = by_use.get(&(face_id, edge.id()))?;
+            let candidates = || positions.iter().rev().map(|&index| &self.pcurves[index]);
             let pcurve = candidates()
                 .find(|binding| binding.orientation == Some(effective_orientation))
                 .or_else(|| candidates().find(|binding| binding.orientation.is_none()))

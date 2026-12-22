@@ -387,6 +387,10 @@ pub fn point_in_polygon(polygon: &[Point2], point: Point2) -> PointLocation {
     for index in 0..polygon.len() {
         let a = polygon[index];
         let b = polygon[(index + 1) % polygon.len()];
+        // An edge wholly above or below the point neither holds nor winds it.
+        if (a.y > point.y && b.y > point.y) || (a.y < point.y && b.y < point.y) {
+            continue;
+        }
         if point_on_segment(a, b, point) {
             return PointLocation::OnBoundary;
         }

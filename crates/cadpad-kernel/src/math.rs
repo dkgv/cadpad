@@ -160,6 +160,7 @@ impl Point3 {
     }
 
     /// Convert the position vector from the origin to this point.
+    #[inline]
     pub const fn to_vector(self) -> Vector3 {
         Vector3 {
             x: self.x,
@@ -174,6 +175,7 @@ impl Point3 {
     }
 
     /// Euclidean distance between two points.
+    #[inline]
     pub fn distance(self, other: Self) -> f64 {
         (self - other).length()
     }
@@ -188,11 +190,13 @@ impl Point3 {
     }
 
     /// Translate the point by a vector.
+    #[inline]
     pub const fn translated(self, offset: Vector3) -> Self {
         Self::new(self.x + offset.x, self.y + offset.y, self.z + offset.z)
     }
 
     /// Return the point as `[x, y, z]`.
+    #[inline]
     pub const fn to_array(self) -> [f64; 3] {
         [self.x, self.y, self.z]
     }
@@ -252,11 +256,13 @@ impl Vector3 {
     }
 
     /// Dot product.
+    #[inline]
     pub fn dot(self, other: Self) -> f64 {
         self.x * other.x + self.y * other.y + self.z * other.z
     }
 
     /// Cross product.
+    #[inline]
     pub fn cross(self, other: Self) -> Self {
         Self::new(
             self.y * other.z - self.z * other.y,
@@ -266,11 +272,13 @@ impl Vector3 {
     }
 
     /// Squared Euclidean length.
+    #[inline]
     pub fn length_squared(self) -> f64 {
         self.dot(self)
     }
 
     /// Euclidean length, using `hypot` to avoid overflow and underflow.
+    #[inline]
     pub fn length(self) -> f64 {
         self.x.hypot(self.y).hypot(self.z)
     }
@@ -362,6 +370,7 @@ impl Sub<Vector2> for Point2 {
 
 impl Neg for Vector3 {
     type Output = Self;
+    #[inline]
     fn neg(self) -> Self {
         Self::new(-self.x, -self.y, -self.z)
     }
@@ -369,12 +378,14 @@ impl Neg for Vector3 {
 
 impl Add for Vector3 {
     type Output = Self;
+    #[inline]
     fn add(self, rhs: Self) -> Self {
         Self::new(self.x + rhs.x, self.y + rhs.y, self.z + rhs.z)
     }
 }
 
 impl AddAssign for Vector3 {
+    #[inline]
     fn add_assign(&mut self, rhs: Self) {
         *self = *self + rhs;
     }
@@ -382,12 +393,14 @@ impl AddAssign for Vector3 {
 
 impl Sub for Vector3 {
     type Output = Self;
+    #[inline]
     fn sub(self, rhs: Self) -> Self {
         Self::new(self.x - rhs.x, self.y - rhs.y, self.z - rhs.z)
     }
 }
 
 impl SubAssign for Vector3 {
+    #[inline]
     fn sub_assign(&mut self, rhs: Self) {
         *self = *self - rhs;
     }
@@ -395,6 +408,7 @@ impl SubAssign for Vector3 {
 
 impl Mul<f64> for Vector3 {
     type Output = Self;
+    #[inline]
     fn mul(self, rhs: f64) -> Self {
         Self::new(self.x * rhs, self.y * rhs, self.z * rhs)
     }
@@ -402,6 +416,7 @@ impl Mul<f64> for Vector3 {
 
 impl Mul<Vector3> for f64 {
     type Output = Vector3;
+    #[inline]
     fn mul(self, rhs: Vector3) -> Vector3 {
         rhs * self
     }
@@ -409,6 +424,7 @@ impl Mul<Vector3> for f64 {
 
 impl std::ops::Div<f64> for Vector3 {
     type Output = Self;
+    #[inline]
     fn div(self, rhs: f64) -> Self {
         Self::new(self.x / rhs, self.y / rhs, self.z / rhs)
     }
@@ -416,6 +432,7 @@ impl std::ops::Div<f64> for Vector3 {
 
 impl Sub for Point3 {
     type Output = Vector3;
+    #[inline]
     fn sub(self, rhs: Self) -> Vector3 {
         Vector3::new(self.x - rhs.x, self.y - rhs.y, self.z - rhs.z)
     }
@@ -423,6 +440,7 @@ impl Sub for Point3 {
 
 impl Add<Vector3> for Point3 {
     type Output = Self;
+    #[inline]
     fn add(self, rhs: Vector3) -> Self {
         Self::new(self.x + rhs.x, self.y + rhs.y, self.z + rhs.z)
     }
@@ -430,6 +448,7 @@ impl Add<Vector3> for Point3 {
 
 impl Sub<Vector3> for Point3 {
     type Output = Self;
+    #[inline]
     fn sub(self, rhs: Vector3) -> Self {
         Self::new(self.x - rhs.x, self.y - rhs.y, self.z - rhs.z)
     }
@@ -543,16 +562,19 @@ impl Direction3 {
     }
 
     /// The underlying unit vector.
+    #[inline]
     pub const fn as_vector(self) -> Vector3 {
         self.vector
     }
 
     /// Dot product with another direction.
+    #[inline]
     pub fn dot(self, other: Self) -> f64 {
         self.vector.dot(other.vector)
     }
 
     /// Cross product with another direction (not necessarily unit).
+    #[inline]
     pub fn cross(self, other: Self) -> Vector3 {
         self.vector.cross(other.vector)
     }
@@ -744,6 +766,7 @@ impl Quaternion {
     }
 
     /// Rotate a vector by this rotation.
+    #[inline]
     pub fn rotate_vector(self, v: Vector3) -> Vector3 {
         let q = Vector3::new(self.x, self.y, self.z);
         let t = q.cross(v) * 2.0;
@@ -849,11 +872,13 @@ impl Transform3 {
     }
 
     /// Image of a point.
+    #[inline]
     pub fn transform_point(self, point: Point3) -> Point3 {
         (self.rotation.rotate_vector(point.to_vector()) + self.translation).to_point()
     }
 
     /// Image of a free vector (translation does not apply).
+    #[inline]
     pub fn transform_vector(self, vector: Vector3) -> Vector3 {
         self.rotation.rotate_vector(vector)
     }
