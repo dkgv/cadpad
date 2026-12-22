@@ -43,6 +43,7 @@ import {MentionTextarea,projectFileMentions,projectFiles,projectFolders,projectM
 import type {SlashCommand} from './slash-commands';
 import {resetSourceCatalogCache} from './source-catalog';
 import {QuickModelSelector} from './quick-model';
+import {PART_FOCUS_EVENT,requestPartFocus,takePartFocus} from './part-focus';
 import {ExportDialog,type ExportChoice,type ExportFormat,type PlatePart} from './export-dialog';
 import {CloudVariantsDialog,modelFileStem,uniqueModelPath,type CloudDestination,type CloudFeedback,type CloudVariant} from './cloud-variants-dialog';
 import {MigrationAssistant,buildMigrationPrompt,type LegacyProjectScan,type MigrationDestination,type MigrationStage} from './migration-assistant';
@@ -2083,14 +2084,30 @@ export function App({host}:{host?:SessionHost}={}) {
   }
   const [quickModelOpen,setQuickModelOpen]=useState(false);
   useEffect(()=>{if(!project)setQuickModelOpen(false);},[project?.workspace_id]);
+  // The session that owns Explorer also owns quick open: both then read the project's
+  // index, not a separate one for each model tab's private workspace.
   useEffect(()=>{
-    if(host&&!host.active)return;
+    if(host&&!host.chrome)return;
     const openQuickModel=(event:KeyboardEvent)=>{
       if(!(event.metaKey||event.ctrlKey)||!event.shiftKey||event.altKey||event.code!=='KeyO'||!currentProject.current)return;
       event.preventDefault();setQuickModelOpen(true);
     };
     window.addEventListener('keydown',openQuickModel);return()=>window.removeEventListener('keydown',openQuickModel);
-  },[host?.active]);
+  },[host?.chrome]);
+  // Runs after the effect that resets the selection for a new revision.
+  useEffect(()=>{
+    if(!project||(host&&!host.active))return;
+    const entry=(host?host.modelEntry:project.model_entry)?.entry;
+    if(!entry)return;
+    const focusPart=()=>{
+      const instance=takePartFocus(host?.projectWorkspace||project.workspace_id,entry,project.model.parts);
+      if(!instance)return;
+      if(viewer.current?.hasScene(project.workspace_id,project.revision))viewer.current.select(instance);
+      setSelection({revision:project.revision,instance_id:instance,entity_id:'part:0'},true);
+    };
+    focusPart();
+    window.addEventListener(PART_FOCUS_EVENT,focusPart);return()=>window.removeEventListener(PART_FOCUS_EVENT,focusPart);
+  },[host?.active,host?.projectWorkspace,host?.modelEntry?.entry,project?.workspace_id,project?.revision,project?.model.parts]);
   async function open(command:'open_project'|'new_scratchpad',options?:{replace?:boolean}) {
     setBusy(true);setError('');
     try {
@@ -2953,7 +2970,7 @@ export function App({host}:{host?:SessionHost}={}) {
     {host.chrome&&exportNote&&createPortal(<Toast message={exportNote} onDismiss={()=>setExportNote('')}/>,document.body)}
     {host.chrome&&host.status&&createPortal(statusIndicator,host.status)}
     {host.active&&host.visible&&host.status&&createPortal(modelStatus,host.status)}
-    {canvasPanel}{host.chrome&&createPortal(externalReview,host.changes)}{host.active&&dialogs}{host.active&&importSetup&&createPortal(importSetup,document.body)}
+    {canvasPanel}{host.chrome&&createPortal(externalReview,host.changes)}{host.active&&dialogs}{host.chrome&&quickModel}{host.active&&importSetup&&createPortal(importSetup,document.body)}
     {/* Shared chrome can outlive the canvas tab that owns its settings. */}
     {(host.active||host.chrome)&&createPortal(restoreDialog,document.body)}
     {(host.active||host.chrome)&&createPortal(providerDialog,document.body)}
@@ -2977,6 +2994,6 @@ export function App({host}:{host?:SessionHost}={}) {
       {assistantPanel}
     </main>
     <StatusBar>{statusIndicator}{modelStatus}</StatusBar>
-    {externalReview}{dialogs}{exportDialog}{cloudDialog}{exportNote&&<Toast message={exportNote} onDismiss={()=>setExportNote('')}/>}{restoreDialog}{providerDialog}{migrationDialog}
+    {externalReview}{dialogs}{quickModel}{exportDialog}{cloudDialog}{exportNote&&<Toast message={exportNote} onDismiss={()=>setExportNote('')}/>}{restoreDialog}{providerDialog}{migrationDialog}
   </div>;
 }

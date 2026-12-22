@@ -742,6 +742,7 @@ details.step-summary{border-color:var(--line)}
 }
 
 .library-part-link>svg{flex:none}
+.library-part-match{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px;font-weight:400;color:var(--muted)}
 .library-part-link>.library-source-file{flex:none;min-width:0;max-width:52%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px;font-weight:400;color:var(--muted);opacity:.8}
 .source-catalog li:has(>.export-toggle){position:relative}
 .source-catalog .export-toggle{position:absolute;right:4px;top:2px;display:grid;place-items:center;width:20px;height:20px;min-height:0;padding:0;border:0;border-radius:3px;background:transparent;color:var(--muted)}.source-catalog .export-toggle:hover{background:var(--selected)}.source-catalog .export-toggle svg{transition:transform .12s}.source-catalog .export-toggle[aria-expanded=true] svg{transform:rotate(90deg)}

@@ -128,6 +128,40 @@ test('live Explorer renders named outputs, folders, exports, legacy migration, s
   }
 });
 
+test('quick open indexes before it is opened and finds parts inside models',async()=>{
+  resetSourceCatalogCache();
+  let requests=0;
+  const drone={path:'cad/drone.cadpad',description:'Native CAD model',diagnostic:null,recommended:'$native',
+    builders:[{id:'$native',kind:'model_file',label:'Drone',available:true,reason:'',line:1}],
+    native:{title:'Drone',name:'Drone',file_name:'drone.cadpad',available:true,outputs:[{id:'out:drone',name:'Drone'}],
+      part_list:[{id:'part:bolt',name:'Bolt'},{id:'part:bracket',name:'Bracket'}],
+      occurrences:[{id:'occ:b1',name:'Bolt 1',part:'part:bolt'},{id:'occ:b2',name:'Bolt 2',part:'part:bolt'},{id:'occ:left',name:'Left mount',part:'part:bracket'}]}};
+  globalThis.__nativeLiveInvoke=async command=>{
+    if(command==='project_source_index'){requests+=1;return {files:[drone],directories:['cad']};}
+    return {};
+  };
+  const root=createRoot(document.getElementById('root')),chosen=[];
+  const show=open=>act(async()=>root.render(React.createElement(QuickModelSelector,{open,workspace:'parts-ws',revision:'r1',onClose:()=>{},onChoose:(...args)=>chosen.push(args)})));
+  const names=()=>[...document.querySelectorAll('.quick-model-row strong')].map(node=>node.textContent);
+  try{
+    await show(false);
+    assert.equal(requests,1,'the index loads while quick open is closed');
+    await show(true);
+    assert.equal(requests,1,'opening reuses it');
+    assert.ok(!names().includes('Bolt'),'parts stay out of the unfiltered list');
+    const input=document.querySelector('[role="combobox"]');
+    await typeInto(input,'bolt');
+    assert.deepEqual(names(),['Bolt'],'numbered copies share one row');
+    await click(document.querySelector('.quick-model-row'));
+    assert.deepEqual(chosen.at(-1).slice(0,2),['cad/drone.cadpad','$native']);
+    assert.ok(chosen.at(-1)[2].includes('Bolt 1'),'the part to select is passed along');
+    await typeInto(input,'left mount');
+    assert.deepEqual(names(),['Left mount'],'a renamed copy is found by its own name');
+  }finally{
+    await act(async()=>root.unmount());
+  }
+});
+
 test('live quick open searches folders, files, named outputs and exports and opens a native model',async()=>{
   resetSourceCatalogCache();
   globalThis.__nativeLiveInvoke=async(command)=>{

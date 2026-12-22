@@ -36,7 +36,7 @@ export function rememberRecentModel(workspace:string,entry:string,builder:string
 }
 
 export function QuickModelSelector({open,workspace,revision,historyWorkspace=workspace,activeEntry,activeBuilder,busy,onClose,onChoose}:{
-  open:boolean;workspace:string;revision:string;historyWorkspace?:string;activeEntry?:string;activeBuilder?:string;busy?:boolean;onClose:()=>void;onChoose:(path:string,builder:string)=>void;
+  open:boolean;workspace:string;revision:string;historyWorkspace?:string;activeEntry?:string;activeBuilder?:string;busy?:boolean;onClose:()=>void;/** `part` lists the instance names to select once the model is open. */onChoose:(path:string,builder:string,part?:string[])=>void;
 }){
   const [query,setQuery]=useState(''),[highlight,setHighlight]=useState(0),[loading,setLoading]=useState(false),[error,setError]=useState('');
   const [models,setModels]=useState<IndexedModel[]>([]);
@@ -63,15 +63,18 @@ export function QuickModelSelector({open,workspace,revision,historyWorkspace=wor
     }
     return ranked.sort((a,b)=>a.score-b.score).map(({model})=>model);
   },[models,search,recentRanks]);
-  const nativeRows=useMemo<NativeQuickOpenRow[]>(()=>{
-    if(!nativeCatalog)return [];
-    return rankNativeQuickOpen(nativeQuickOpenRows(buildNativeCatalog(nativeCatalog)),query).slice(0,60);
-  },[nativeCatalog,query]);
+  const nativeCandidates=useMemo(()=>open&&nativeCatalog?nativeQuickOpenRows(buildNativeCatalog(nativeCatalog)):[],[open,nativeCatalog]);
+  const nativeRows=useMemo(()=>rankNativeQuickOpen(nativeCandidates,query).slice(0,60),[nativeCandidates,query]);
+  useEffect(()=>{if(open){setQuery('');setHighlight(0);}},[open,workspace]);
+  // Index while closed too, so the first open is instant. The cache is shared with
+  // Explorer, and results stay up while a newer index loads.
+  const indexed=useRef('');
   useEffect(()=>{
-    if(!open)return;
-    let active=true;setQuery('');setHighlight(0);setLoading(true);setError('');setModels([]);setNativeCatalog(null);
+    let active=true;setError('');
+    if(indexed.current!==workspace){indexed.current='';setLoading(true);setModels([]);setNativeCatalog(null);}
     loadSourceIndex(undefined,workspace,revision).then(result=>{
       if(!active)return;
+      indexed.current=workspace;
       const catalog=nativeCatalogFromIndex({project:{id:workspace,name:workspace},files:result.files,directories:result.directories});
       setNativeCatalog(catalog);
       setModels(catalog?[]:indexedModels(result.files));
@@ -94,10 +97,11 @@ export function QuickModelSelector({open,workspace,revision,historyWorkspace=wor
     option?.scrollIntoView?.({block:'nearest'});
   },[highlight,open,query,matches.length,nativeRows.length]);
   function select(path:string,builder:string){if(busy)return;choose.current(path,builder);close.current();}
-  const opensNative=(row:NativeQuickOpenRow)=>row.kind==='model'||row.kind==='output'||row.kind==='modelFile';
+  const opensNative=(row:NativeQuickOpenRow)=>row.kind==='model'||row.kind==='output'||row.kind==='modelFile'||row.kind==='part';
   const chooseNative=(row:NativeQuickOpenRow|undefined)=>{
     if(!row||busy||!opensNative(row))return;
-    choose.current(row.file,'$native');
+    if(row.instances)choose.current(row.file,'$native',row.instances);
+    else choose.current(row.file,'$native');
     close.current();
   };
   const optionCount=nativeCatalog?nativeRows.length:matches.length;
@@ -112,12 +116,12 @@ export function QuickModelSelector({open,workspace,revision,historyWorkspace=wor
         else{const match=matches[highlight];if(match)select(match.file.path,match.builder.id);}
       }
     }}>
-      <div className="quick-model-search"><Icon name="search" size={18}/><input ref={input} type="search" autoCorrect="off" autoComplete="off" autoCapitalize="off" spellCheck={false} aria-label={nativeCatalog?'Search native project':'Search models'} placeholder={nativeCatalog?'Go to model, output or folder…':'Go to model…'} value={query} onChange={event=>setQuery(event.target.value)} role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls={`${id}-results`} aria-activedescendant={optionCount?`${id}-option-${highlight}`:undefined}/></div>
+      <div className="quick-model-search"><Icon name="search" size={18}/><input ref={input} type="search" autoCorrect="off" autoComplete="off" autoCapitalize="off" spellCheck={false} aria-label={nativeCatalog?'Search native project':'Search models'} placeholder={nativeCatalog?'Go to model, part or folder…':'Go to model…'} value={query} onChange={event=>setQuery(event.target.value)} role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls={`${id}-results`} aria-activedescendant={optionCount?`${id}-option-${highlight}`:undefined}/></div>
       <div className="quick-model-results" role="listbox" id={`${id}-results`} aria-label={nativeCatalog?'Native project entries':'Project models'} aria-busy={loading||!!busy}>
         {loading&&<p className="quick-model-empty" role="status">Indexing project models…</p>}
         {error&&<p className="quick-model-empty" role="alert">{error}</p>}
         {!loading&&!error&&nativeCatalog&&nativeRows.map((row,index)=>{
-          const current=activeEntry===row.file&&(activeBuilder===row.entry||(row.entry==='$native'&&activeBuilder==='$native'));
+          const current=row.kind!=='part'&&activeEntry===row.file&&(activeBuilder===row.entry||(row.entry==='$native'&&activeBuilder==='$native'));
           const kindLabel=row.kind==='folder'?'folder':row.kind==='modelFile'?'model file':row.kind;
           return <button key={row.id} id={`${id}-option-${index}`} data-result-index={index} type="button" role="option" aria-selected={current} disabled={busy||!opensNative(row)} className={`quick-model-row ${index===highlight?'highlighted':''}`} title={`${row.detail} · ${kindLabel}`} onPointerMove={()=>setHighlight(index)} onClick={()=>chooseNative(row)}>
             <span className="quick-model-copy"><strong>{row.label}</strong><small>{row.detail}</small></span>

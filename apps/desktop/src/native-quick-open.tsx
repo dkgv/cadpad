@@ -8,10 +8,10 @@ import {Icon} from './ui';
 import {buildNativeCatalog,nativeQuickOpenRows,rankNativeQuickOpen,type NativeCatalogMock,type NativeQuickOpenRow} from './native-catalog';
 
 const KIND_LABEL:Record<NativeQuickOpenRow['kind'],string>={
-  folder:'folder',modelFile:'model file',model:'model',output:'output',export:'exported',import:'imported',legacy:'legacy Python model',
+  folder:'folder',modelFile:'model file',model:'model',part:'part',output:'output',export:'exported',import:'imported',legacy:'legacy Python model',
 };
 
-const opensModel=(row:NativeQuickOpenRow)=>row.kind==='model'||row.kind==='output'||row.kind==='modelFile';
+const opensModel=(row:NativeQuickOpenRow)=>row.kind==='model'||row.kind==='output'||row.kind==='modelFile'||row.kind==='part';
 
 export function NativeQuickOpen({mock,open,disabled,active,onClose,onOpen,onReveal}:{
   mock:NativeCatalogMock;open:boolean;disabled?:boolean;active?:{file:string;entry:string}|null;
@@ -38,7 +38,7 @@ export function NativeQuickOpen({mock,open,disabled,active,onClose,onOpen,onReve
   function choose(row:NativeQuickOpenRow|undefined){
     if(!row||disabled)return;
     if(opensModel(row)&&row.kind!=='modelFile')onOpen(row.file,row.entry);
-    onReveal(row.id);
+    onReveal(row.owner??row.id);
     close.current();
   }
   if(!open)return null;
@@ -60,7 +60,7 @@ export function NativeQuickOpen({mock,open,disabled,active,onClose,onOpen,onReve
       </div>
       <div className="quick-model-results" role="listbox" id={`${id}-results`} aria-label="Native project entries" aria-busy={!!disabled}>
         {matches.map((row,index)=>{
-          const current=!!active&&active.file===row.file&&active.entry===row.entry;
+          const current=row.kind!=='part'&&!!active&&active.file===row.file&&active.entry===row.entry;
           return <button key={row.id} id={`${id}-option-${index}`} data-result-index={index} type="button" role="option" aria-selected={current}
             disabled={disabled} className={`quick-model-row ${index===highlight?'highlighted':''}`} title={`${row.detail} · ${KIND_LABEL[row.kind]}`}
             onPointerMove={()=>setHighlight(index)} onClick={()=>choose(row)}>

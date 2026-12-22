@@ -7,7 +7,9 @@
 import {fuzzyMatch,fuzzyScoreBest} from './fuzzy-match';
 
 export type NativeOutput={id:string;name:string;kind?:'model'|'output'};
-export type NativeModelRow={path:string;outputs:NativeOutput[];readOnlyReason?:string};
+/** A part inside a model file, with the names it is placed under. Searchable, but not a tree row. */
+export type NativePartEntry={id:string;name:string;instances:string[]};
+export type NativeModelRow={path:string;outputs:NativeOutput[];parts?:NativePartEntry[];readOnlyReason?:string};
 export type NativeExportRow={path:string;format:'step'|'stl';origin?:{file:string;output:string};stale?:boolean;missing?:boolean};
 export type NativeAssetRow={path:string;format:'step'|'stl';missing?:boolean;note?:string};
 export type NativeLegacyRow={path:string;migrated?:boolean};
@@ -37,6 +39,8 @@ export type NativeCatalogNode={
   stale?:boolean;
   missing?:boolean;
   readOnlyReason?:string;
+  /** Parts inside this model file. */
+  parts?:NativePartEntry[];
   children:NativeCatalogNode[];
 };
 
@@ -158,6 +162,7 @@ export function buildNativeCatalog(mock:NativeCatalogMock):NativeCatalogNode[]{
     }
     // A `.cadpad` file holds one model: show the model itself, and keep a file row only when it also has named outputs.
     const shownNode=fileNode.children.length===1&&fileNode.children[0].kind==='model'?fileNode.children[0]:fileNode;
+    if(model.parts?.length)shownNode.parts=model.parts;
     modelFiles.set(path,shownNode);
     container(parentFolder(path)).push(shownNode);
   }
@@ -214,18 +219,22 @@ export type NativeSearchResult={
   /** Folders that must open so every match is visible. */
   expand:Set<string>;
   matches:NativeCatalogNode[];
+  /** Row id to the names of the parts inside it that matched. */
+  parts:Map<string,string[]>;
 };
 
 const rowText=(row:NativeCatalogNode)=>`${row.label} ${row.path} ${row.badge??''} ${row.note??''} ${row.format??''}`;
 
-/** Fuzzy search over filename, folder, model and output names. Clearing it restores the tree. */
+/** Fuzzy search over filename, folder, model, output and contained part names. Clearing it restores the tree. */
 export function searchNativeCatalog(roots:NativeCatalogNode[],query:string):NativeSearchResult{
   const search=query.trim().toLocaleLowerCase();
-  const keep=new Set<string>(),expand=new Set<string>(),matches:NativeCatalogNode[]=[];
-  if(!search)return {keep,expand,matches};
+  const keep=new Set<string>(),expand=new Set<string>(),matches:NativeCatalogNode[]=[],parts=new Map<string,string[]>();
+  if(!search)return {keep,expand,matches,parts};
   const walk=(nodes:NativeCatalogNode[],ancestors:NativeCatalogNode[])=>{
     for(const row of nodes){
-      if(fuzzyMatch(search,rowText(row))||fuzzyMatch(search,baseName(row.path))){
+      const inside=(row.parts??[]).filter(part=>fuzzyMatch(search,part.name)).map(part=>part.name);
+      if(inside.length)parts.set(row.id,inside);
+      if(inside.length||fuzzyMatch(search,rowText(row))||fuzzyMatch(search,baseName(row.path))){
         matches.push(row);
         keep.add(row.id);
         for(const ancestor of ancestors){keep.add(ancestor.id);expand.add(ancestor.id);}
@@ -234,14 +243,16 @@ export function searchNativeCatalog(roots:NativeCatalogNode[],query:string):Nati
     }
   };
   walk(roots,[]);
-  return {keep,expand,matches};
+  return {keep,expand,matches,parts};
 }
 
 export type NativeQuickOpenRow={
-  id:string;label:string;detail:string;kind:NativeCatalogKind;file:string;entry:string;path:string;search:string;
+  id:string;label:string;detail:string;kind:NativeCatalogKind|'part';file:string;entry:string;path:string;search:string;
+  /** Parts only: the tree row that contains it, and the instances to select. */
+  owner?:string;instances?:string[];
 };
 
-/** Quick open candidates: model files, named models/outputs, exports, imports, folders and legacy models. */
+/** Quick open candidates: model files, named models/outputs, the parts inside them, exports, imports, folders and legacy models. */
 export function nativeQuickOpenRows(roots:NativeCatalogNode[],out:NativeQuickOpenRow[]=[]){
   for(const row of roots){
     out.push({
@@ -250,15 +261,19 @@ export function nativeQuickOpenRows(roots:NativeCatalogNode[],out:NativeQuickOpe
       kind:row.kind,file:row.file,entry:row.entry,path:row.path,
       search:`${rowText(row)} ${row.path}`,
     });
+    for(const part of row.parts??[])out.push({
+      id:`${row.id}/${part.id}`,label:part.name,detail:row.file,kind:'part',file:row.file,entry:'$native',path:row.path,
+      search:`${part.name} ${row.label} ${row.path}`,owner:row.id,instances:part.instances,
+    });
     nativeQuickOpenRows(row.children,out);
   }
   return out;
 }
 
-/** Rank quick-open rows for `query`; an empty query keeps tree order. */
+/** Rank quick-open rows for `query`; an empty query keeps tree order and leaves out parts. */
 export function rankNativeQuickOpen(rows:NativeQuickOpenRow[],query:string){
   const search=query.trim();
-  if(!search)return rows;
+  if(!search)return rows.filter(row=>row.kind!=='part');
   return rows
     .map((row,index)=>({row,index,score:fuzzyScoreBest(search,[row.label,row.detail,row.search])}))
     .filter(item=>item.score!==null)
@@ -314,6 +329,41 @@ export function nativeOutputLabel(id:string,name?:string){
   if(name?.trim())return name.trim();
   const stem=id.split(/[:/]/).pop()||id;
   return stem.replace(/[_-]/g,' ').replace(/^./,letter=>letter.toLocaleUpperCase());
+}
+
+/** `Bolt 3` and `bolt_12` are placements of `bolt`. */
+const placedName=(name:string)=>name.trim().replace(/[\s_:.#-]+\d+$/,'')||name;
+
+/**
+ * Searchable parts of a native file. A part placed under an unrelated name
+ * (`Left bracket` of part `Bracket`) is listed under that name too; numbered
+ * copies share one entry.
+ */
+function nativePartsFromFile(meta:NativeFileMeta|undefined,outputs:NativeOutput[]):NativePartEntry[]{
+  // Without declared outputs the parts are already listed as the file's outputs.
+  if(!meta?.outputs?.length)return [];
+  const list=meta.part_list??[],entries:NativePartEntry[]=[];
+  for(const part of list){
+    const own=nativeOutputLabel(part.id,part.name),ownKey=placedName(own).toLocaleLowerCase();
+    const base:NativePartEntry={id:part.id,name:own,instances:[]};
+    const aliases=new Map<string,NativePartEntry>();
+    for(const occurrence of meta.occurrences??[]){
+      if(occurrence.part!==part.id)continue;
+      const name=occurrence.name?.trim()||occurrence.id;
+      const key=placedName(name).toLocaleLowerCase();
+      if(key===ownKey||!occurrence.name?.trim()){base.instances.push(name,occurrence.id);continue;}
+      const alias=aliases.get(key);
+      if(alias){alias.name=placedName(name);alias.instances.push(name,occurrence.id);}
+      else aliases.set(key,{id:`${part.id}@${occurrence.id}`,name,instances:[name,occurrence.id]});
+    }
+    // The part's own name still selects something when every copy is renamed.
+    if(!base.instances.length)base.instances=[...aliases.values()].flatMap(alias=>alias.instances);
+    base.instances.push(own,part.id);
+    entries.push(base,...aliases.values());
+  }
+  // A single part named after its model adds nothing to the model's own row.
+  if(entries.length===1&&outputs.some(output=>output.name.toLocaleLowerCase()===entries[0].name.toLocaleLowerCase()))return [];
+  return entries;
 }
 
 function nativeOutputsFromFile(file:SourceFileLike,path:string):NativeOutput[]{
@@ -376,7 +426,8 @@ export function nativeCatalogFromSource(input:{project:{id:string;name:string};f
       const readOnlyReason=meta?.available===false||(!file.builders.length&&diagnostic)
         ?diagnostic||'This model could not be read.'
         :undefined;
-      models.push({path,outputs,...(readOnlyReason?{readOnlyReason}:{})});
+      const parts=nativePartsFromFile(meta,outputs);
+      models.push({path,outputs,...(parts.length?{parts}:{}),...(readOnlyReason?{readOnlyReason}:{})});
       continue;
     }
     const builders=file.builders.filter(builder=>builder.available!==false&&MODEL_KINDS.has(builder.kind??''));

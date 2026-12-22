@@ -347,6 +347,7 @@ export function NativeModelsTree({
         <Icon name={KIND_ICON(row)} size={row.kind==='folder'?14:13}/>
         <span className={row.kind==='folder'?'tree-label':'library-model-name'}>{row.label}</span>
         {(row.kind==='model'||row.kind==='output')&&!busy&&<small className="library-source-file">{baseName(row.file)}</small>}
+        {search.parts.has(row.id)&&<small className="library-part-match" title={`Contains ${search.parts.get(row.id)!.join(', ')}`}>{search.parts.get(row.id)!.slice(0,2).join(', ')}{search.parts.get(row.id)!.length>2?` +${search.parts.get(row.id)!.length-2}`:''}</small>}
         {busy&&<span className="tree-loading"><span className="tree-spinner" aria-hidden="true"/><span>Opening…</span></span>}
         {row.badge&&<small className="export-hint">{row.badge}</small>}
         {row.stale&&<small className="export-stale" role="img" aria-label="Out of date: the source or the exported file changed">stale</small>}

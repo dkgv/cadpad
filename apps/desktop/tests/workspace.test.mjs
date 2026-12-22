@@ -3926,6 +3926,52 @@ test('Cmd+Shift+O opens a quick model selector from the current project',async()
   assert.deepEqual([...document.querySelectorAll('.quick-model-row strong')].map(node=>node.textContent),['Pin','Wheel','Axle']);
 });
 
+test('quick open shares the boot index across model tabs and selects a part inside the chosen model',async()=>{
+  const original=harness.invoke.bind(harness),views=new Map();
+  const file=(name,parts)=>({path:`cad/${name}.cadpad`,description:'Native CAD model',diagnostic:null,recommended:'$native',
+    builders:[{id:'$native',label:name,kind:'model_file',available:true,reason:'',line:1}],
+    native:{name,available:true,outputs:[{id:'main',name}],part_list:parts.map(part=>({id:part,name:part})),occurrences:parts.map(part=>({id:'occ-'+part,name:part+' 1',part}))}});
+  const files=[file('drone',['bolt','bracket']),file('frame',['rail','plate'])];
+  let indexed=0;
+  harness.invoke=async(command,args)=>{
+    if(command==='native_document')return {workspace_id:args.workspace,revision:args.revision,document:{name:'Model',parts:[],occurrences:[]},parameters:{},parts_list:[],pending_approvals:[]};
+    if(command==='project_source_index'){if(!args.fingerprint)indexed+=1;return args.fingerprint?{unchanged:true,fingerprint:args.fingerprint}:{files,fingerprint:'f1'};}
+    if(command==='open_project_model'){
+      const name=args.entry.split('/').pop().replace('.cadpad','');
+      const project=fixture();project.workspace_id='view-'+name;project.model_entry={entry:args.entry,builder:args.builder};project.revision=name+'-r';project.saved_revision='r1';project.model_parent='workspace-1';project.model_source_dirty=false;
+      project.motion={...project.motion,workspace_id:project.workspace_id,revision:project.revision};
+      const parts=files.find(item=>item.path===args.entry).native.occurrences;
+      project.model.parts=parts.map(part=>({...project.model.parts[0],id:part.id,instance_id:part.name,name:part.name}));
+      project.activity=[{id:'build-'+name,state:'succeeded',diagnostics:{}}];
+      views.set(project.workspace_id,project);
+      return {project:structuredClone(project),job:project.activity[0]};
+    }
+    if(command==='project'&&views.has(args.workspace))return structuredClone(views.get(args.workspace));
+    return original(command,args);
+  };
+  const selected=[];
+  const onSelected=event=>{if(event.detail.entity)selected.push([event.detail.workspace,event.detail.entity.instance_id]);};
+  window.addEventListener('cadpad-canvas-selection-changed',onSelected);
+  const pick=async(query,label)=>{
+    await act(async()=>window.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'O',code:'KeyO',metaKey:true,shiftKey:true,bubbles:true})));await flush();
+    assert.equal(document.querySelectorAll('[aria-label="Quick model selector"]').length,1);
+    const input=document.querySelector('[aria-label="Search native project"]');
+    await act(async()=>{Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype,'value').set.call(input,query);input.dispatchEvent(new dom.window.Event('input',{bubbles:true}));});
+    await click([...document.querySelectorAll('.quick-model-row')].find(row=>row.querySelector('strong').textContent===label&&row.querySelector('.quick-model-kind').textContent==='part'));await flush(40);
+  };
+  try{
+    await mountWorkbench();await flush(20);
+    assert.equal(indexed,1,'the project is indexed at boot');
+    await pick('bracket','bracket');
+    assert.deepEqual(selected.at(-1),['view-drone','bracket 1'],'a newly opened model lands on the part');
+    await pick('plate','plate');
+    assert.deepEqual(selected.at(-1),['view-frame','plate 1'],'quick open works from a focused model tab');
+    await pick('bolt','bolt');
+    assert.deepEqual(selected.at(-1),['view-drone','bolt 1'],'an already open model lands on the part');
+    assert.equal(indexed,1,'model tabs reuse the boot index');
+  }finally{window.removeEventListener('cadpad-canvas-selection-changed',onSelected);}
+});
+
 test('requirement picking explains that the canvas model is still loading',async()=>{
   const original=harness.invoke.bind(harness);
   let accept;
