@@ -89,12 +89,12 @@
 
 .chat-message{margin:10px 0;font-size:13px;line-height:1.5;color:#2c3138}
 .chat-message>strong{letter-spacing:0;text-transform:none;font-size:11px;color:var(--muted)}
-.chat-message.user{padding:5px 9px 6px}
+.chat-message.user{position:relative;padding:7px 9px}
 .chat-message.user>p{margin:0;line-height:1.35}
-.user-message-head{display:flex;align-items:center;justify-content:space-between;gap:6px 8px;min-width:0}
-.user-message-head>strong{font-size:10px;line-height:1.2;font-weight:600}
-.user-message-actions{display:flex;align-items:center;gap:1px;margin-left:auto;flex:none}
-.chat-message.user .user-message-actions .message-revert{margin:0;min-height:18px;height:18px;padding:0 5px;gap:3px;font-size:11px}
+/* Sits under the message box, tucked into the gap before the reply. */
+.user-message-actions{display:flex;align-items:center;justify-content:flex-end;gap:1px;margin:-7px 0 10px}
+.user-message-actions .message-revert{min-height:20px;height:20px;padding:0 5px;gap:3px;font-size:11px;border-color:transparent;background:transparent;color:var(--muted);border-radius:4px}
+.user-message-actions .message-revert:hover:not(:disabled){background:var(--hover);color:var(--text)}
 .empty{inset:56px 24px 72px}
 .empty h1{font-size:22px;font-weight:650;letter-spacing:-.4px;margin:0 0 8px;line-height:1.25}
 .empty p{margin:0 0 16px;font-size:13px;line-height:1.45;color:var(--muted)}
@@ -474,7 +474,6 @@ details.step-summary[open]>.agent-steps{margin-top:6px;clear:both}
 /* Keep orientation and fit at opposite canvas corners. */
 .camera-controls{left:14px;right:14px;justify-content:space-between;padding:0;pointer-events:none}.camera-controls>.view-cube,.camera-controls>.camera-fit{pointer-events:auto}
 
-.chat-message .message-revert{font-size:11px;min-height:25px;padding:3px 6px;margin-top:6px;border-color:transparent;background:transparent;color:var(--muted);border-radius:4px}.chat-message .message-revert:hover:not(:disabled){background:#dce6f2;color:#303b4b}
 
 .native-feature-tree{list-style:none;margin:0 0 8px;padding:0}.native-feature-tree>li{margin:0 0 8px}.native-feature-part{margin:0 0 4px;font-size:11px;font-weight:650}.native-feature-rename{all:unset;cursor:pointer;font:inherit}.native-feature-tree ul{list-style:none;margin:0;padding:0}.native-feature-tree ul>li{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:28px;padding:0 4px 0 12px;font-size:11px;flex-wrap:wrap}.native-feature-tree ul>li.is-suppressed{opacity:.55}.native-feature-tree ul>li.is-failed{outline:1px solid var(--danger,#c45)}.native-feature-failure{margin:0 0 8px;font-size:11px;color:var(--danger,#c45)}.native-feature-occurrence{opacity:.8}.native-feature-actions{display:flex;flex-wrap:wrap;gap:4px;align-items:center;justify-content:flex-end}.native-feature-impact{flex:1 1 100%;font-size:10px;color:var(--muted)}.native-feature-tree button{min-height:24px;font-size:10px;padding:3px 7px}
 .project-explorer .explorer-part-caption{display:flex;flex-direction:column;align-items:flex-start;gap:3px;min-width:0;padding:4px 0}.explorer-part-caption>span{max-width:100%;overflow:hidden;text-overflow:ellipsis}.explorer-part-caption>small{font-size:10px;font-weight:400;color:var(--muted);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -490,6 +489,8 @@ details.step-summary[open]>.agent-steps{margin-top:6px;clear:both}
 .composer-notice{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;background:var(--warn-bg);color:var(--warn-text);font-size:11px;border-bottom:1px solid var(--warn-border);border-radius:8px 8px 0 0}.composer-notice .icon-button{width:22px;min-width:22px;height:22px;min-height:22px;padding:4px}
 
 .message-image-trigger{display:block;width:fit-content;max-width:100%;min-height:0;margin:4px 0;padding:0;border:0;border-radius:5px;background:transparent;cursor:zoom-in}
+/* Snapshots are transparent, so the shared button hover fill would show through them. */
+.message-image-trigger:hover:not(:disabled){background:transparent;box-shadow:0 0 0 1px color-mix(in srgb,var(--text) 28%,transparent)}
 .message-image{display:block;max-width:min(160px,100%);max-height:96px;object-fit:contain;border-radius:inherit}
 .message-image-preview{max-width:calc(100vw - 32px);max-height:calc(100dvh - 32px);padding:8px;border:1px solid var(--border);border-radius:12px;background:var(--surface);color:var(--text);box-shadow:var(--shadow)}
 .message-image-preview::backdrop{background:#121820a6}
@@ -695,7 +696,6 @@ details.step-summary[open]>.agent-steps{margin-top:6px;clear:both}
 .part-row.selected{background:var(--selected)}.part-row.selected .part-select{color:var(--selected-text)}
 .part-row:hover{background:var(--hover)}
 .chat-message.user{background:var(--selected);border-color:var(--selected-border);color:var(--text)}
-.chat-message.user .message-revert:hover:not(:disabled){background:#2a4666;color:var(--text)}
 .composer{border-color:var(--border);background:var(--surface)}.composer textarea,.composer .mention-editor{color:var(--text)}
 .send-prompt:disabled{background:var(--chrome-2);color:var(--muted)}
 .panel-empty,.panel-hint,.test-composer,.requirement{background:var(--surface-2);border-color:var(--line);color:var(--text)}
@@ -944,6 +944,11 @@ textarea,
 .review-error{color:var(--danger-text)}
 .chat-message .message-review{font-size:11px;min-height:25px;padding:3px 8px;margin-top:6px;border-radius:6px;color:var(--muted)}
 .chat-message .message-review:hover:not(:disabled){color:var(--text)}
+.message-components{display:flex;flex-direction:column;gap:5px;list-style:none;margin:6px 0 0;padding:0}
+.message-components li{display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-width:0}
+.message-components .reference-part{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chat-message .message-components .message-review{margin-top:0}
+.component-warning{color:var(--warn-text);font-size:11px}
 
 .app-toast{position:fixed;right:14px;bottom:14px;z-index:81;display:flex;align-items:center;gap:8px;width:max-content;max-width:min(360px,calc(100vw - 28px));padding:9px 10px 9px 13px;background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:9px;box-shadow:0 6px 22px #17203422;animation:app-toast-in .16s ease-out}
 .app-toast.is-busy{border-color:var(--selected-border);background:var(--selected);color:var(--selected-text);font-weight:550}
@@ -1252,3 +1257,40 @@ textarea,
 .cloud-folder-toggle[aria-expanded=true] svg{transform:rotate(90deg)}
 .cloud-file-name{display:grid;gap:4px;padding:8px 12px;font-size:12px}
 .cloud-file-field{display:flex;align-items:center;gap:4px}.cloud-file-field input{flex:1;min-width:0}.cloud-file-field em{font-style:normal;color:var(--muted)}
+
+/* Geometry and folder references: compact chips, grouped by part. */
+:is(.composer-references,.message-references){gap:4px;min-width:0}
+:is(.composer-references,.message-references) li{min-width:0;max-width:100%}
+.composer-geometry-references{flex:none;max-height:184px;overflow-y:auto;align-content:flex-start;padding-bottom:2px}
+:is(.composer-references,.message-references) .reference-chip{height:22px;gap:4px;border:1px solid transparent;background:color-mix(in srgb,var(--text) 7%,transparent);color:var(--text)}
+:is(.composer-references,.message-references) .reference-chip.is-link:hover{border-color:var(--selected-border);background:color-mix(in srgb,var(--text) 13%,transparent)}
+.composer-references .reference-chip.is-omitted{border:1px dashed var(--muted)}
+:is(.composer-references,.message-references) .reference-part{min-width:0;overflow:hidden;text-overflow:ellipsis}
+:is(.composer-references,.message-references) .reference-detail{color:var(--muted)}
+:is(.composer-references,.message-references) :is(.reference-part,.reference-detail){line-height:16px}
+.composer-references .reference-remove{color:var(--muted)}
+.composer-references .reference-remove:hover:not(:disabled){background:color-mix(in srgb,var(--text) 13%,transparent);color:var(--text)}
+.reference-group .reference-chip .reference-detail{color:var(--text)}
+.reference-group{flex:1 0 100%}
+.reference-group:not(:last-child){margin-bottom:4px}
+li:not(.reference-group)+.reference-group{margin-top:4px}
+.reference-group>ul{display:flex;flex-wrap:wrap;gap:4px;list-style:none;margin:0;padding:0}
+.reference-group-head{display:flex;align-items:baseline;gap:6px;min-width:0;margin-bottom:4px;font-size:11px;line-height:16px}
+.reference-group-title{display:flex;flex:0 1 auto;min-width:0;max-width:100%;min-height:0;padding:0;border:0;border-radius:4px;background:transparent;color:var(--text);font:inherit;text-align:left}
+button.reference-group-title.is-link{cursor:pointer}
+button.reference-group-title.is-link:hover .reference-group-part{text-decoration:underline}
+.reference-group-name{display:flex;min-width:0;white-space:nowrap}
+.reference-group-path,.reference-group-part,.reference-group-source{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.reference-group-path{flex:0 1000 auto;color:var(--muted)}
+.reference-group-part{flex:0 1 auto;font-weight:600}
+.reference-group-source{flex:0 10 auto;color:var(--muted);font:10px ui-monospace,SFMono-Regular,monospace}
+.reference-group-count{flex:none;margin-left:auto;color:var(--muted);font-variant-numeric:tabular-nums}
+.reference-more{align-self:flex-start;min-height:0;margin:4px 0 0;padding:0;border:0;border-radius:4px;background:transparent;color:var(--muted);font-size:11px;cursor:pointer}
+.reference-more:hover:not(:disabled){background:transparent;color:var(--text);text-decoration:underline}
+:is(button.reference-group-title,.reference-more):focus-visible{outline:2px solid #1684f438;outline-offset:1px}
+
+/* Inside a user message: text, images and references stay apart. */
+.chat-message.user>p+.message-images,.chat-message.user>p+.message-image-trigger{margin:8px 0 0}
+.chat-message.user .message-images>.message-image-trigger{margin:0}
+.chat-message.user>.message-references{margin-top:8px;padding:8px 0 0;border-top:1px solid color-mix(in srgb,var(--text) 16%,transparent)}
+.chat-message.user>.message-references~.message-references{padding-top:0;border-top:0}

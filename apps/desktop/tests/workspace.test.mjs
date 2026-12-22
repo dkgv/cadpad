@@ -1836,7 +1836,7 @@ test('resending an edited chat message keeps its image and geometry references',
     return original(command,args);
   };
   await act(async()=>harness.agent.onmessage({kind:'refresh'}));await flush();
-  await click(document.querySelector('.chat-message.user .message-revert'));
+  await click(document.querySelector('.user-message-actions .message-revert'));
   await setValue(document.querySelector('.message-edit textarea'),'Use this reference for the bracket');
   await click(document.querySelector('.message-edit .primary-button'));await flush();
   const start=harness.calls.findLast(([name])=>name==='agent_start')?.[1];
@@ -4675,28 +4675,29 @@ test('pressing the revert button on a previous message shows a confirmation dial
   harness.invoke=async(command,args)=>{
     if(command==='agent_conversation'){harness.calls.push([command,args]);return {active_chat_id:'restore-chat',chats:[{id:'restore-chat',title:'Bracket',message_count:messages.length}],messages,turn:null};}
     if(command==='project'){harness.calls.push([command,args]);return {...structuredClone(harness.project),revision};}
-    if(command==='restore_checkpoint'){revision=args.target;return original(command,args);}
+    if(command==='agent_revert_chat'){harness.calls.push([command,args]);revision='r3';return {};}
     if(command==='agent_chat'&&args.action==='rewind:0'){harness.calls.push([command,args]);messages=[];return {active_chat_id:'restore-chat',chats:[{id:'restore-chat',title:'Bracket',message_count:0}],messages,turn:null};}
     return original(command,args);
   };
   await act(async()=>harness.agent.onmessage({kind:'refresh'}));await flush();
-  const restoreButton=[...document.querySelectorAll('.chat-message.user .message-revert')].find(button=>button.textContent.includes('Revert'));
+  const restoreButton=[...document.querySelectorAll('.user-message-actions .message-revert')].find(button=>button.textContent.includes('Revert'));
   assert.ok(restoreButton,'Revert button is rendered for message with checkpoint_revision');
   await click(restoreButton);await flush();
   let dialog=document.querySelector('.confirm-dialog');
   assert.ok(dialog&&dialog.open,'Confirmation dialog opens on Revert click');
-  assert.equal(harness.calls.some(([name])=>name==='restore_checkpoint'),false,'Does not revert before confirmation');
+  assert.equal(harness.calls.some(([name])=>name==='agent_revert_chat'),false,'Does not revert before confirmation');
   await click([...dialog.querySelectorAll('footer button')].find(button=>button.textContent==='Cancel'));await flush();
   assert.equal(document.querySelector('.confirm-dialog'),null,'Cancel closes the confirmation dialog');
-  assert.equal(harness.calls.some(([name])=>name==='restore_checkpoint'),false,'Cancel does not call restore_checkpoint');
+  assert.equal(harness.calls.some(([name])=>name==='agent_revert_chat'),false,'Cancel does not revert');
   await click(restoreButton);await flush();
   dialog=document.querySelector('.confirm-dialog');
   assert.ok(dialog&&dialog.open);
   await click(dialog.querySelector('footer .primary-button'));await flush();
   assert.equal(document.querySelector('.confirm-dialog'),null,'Confirm closes the confirmation dialog');
-  const call=harness.calls.find(([name])=>name==='restore_checkpoint');
-  assert.ok(call,'Confirm invokes restore_checkpoint');
-  assert.equal(call[1].target,'checkpoint-1');
+  const call=harness.calls.find(([name])=>name==='agent_revert_chat');
+  assert.ok(call,'Confirm undoes this chat\'s changes');
+  assert.deepEqual(call[1],{workspace:'workspace-1',chatId:'restore-chat',index:0});
+  assert.equal(harness.calls.some(([name])=>name==='restore_checkpoint'),false,'Reverting never rolls back the whole model');
   const rewind=harness.calls.find(([name,args])=>name==='agent_chat'&&args.action==='rewind:0');
   assert.ok(rewind,'Confirm rewinds chat history to before the restored message');
   assert.equal(document.querySelectorAll('.chat-message').length,0,'Rewound messages are removed from the chat');
@@ -4710,7 +4711,7 @@ test('revert confirmation dialog opens in hosted chrome even when the chrome ses
   harness.invoke=async(command,args)=>{
     if(command==='agent_conversation'){harness.calls.push([command,args]);return {active_chat_id:'restore-chat',chats:[{id:'restore-chat',title:'Bracket',message_count:messages.length}],messages,turn:null};}
     if(command==='project'){harness.calls.push([command,args]);return {...structuredClone(harness.project),revision};}
-    if(command==='restore_checkpoint'){revision=args.target;return original(command,args);}
+    if(command==='agent_revert_chat'){harness.calls.push([command,args]);revision='r3';return {};}
     if(command==='agent_chat'&&args.action==='rewind:0'){harness.calls.push([command,args]);messages=[];return {active_chat_id:'restore-chat',chats:[{id:'restore-chat',title:'Bracket',message_count:0}],messages,turn:null};}
     return original(command,args);
   };
@@ -4729,16 +4730,16 @@ test('revert confirmation dialog opens in hosted chrome even when the chrome ses
   await act(async()=>root.unmount());
   root=createRoot(document.getElementById('root'));
   await act(async()=>{root.render(React.createElement(App,{host}));});await flush();
-  const restoreButton=[...assistantHost.querySelectorAll('.chat-message.user .message-revert')].find(button=>button.textContent.includes('Revert'));
+  const restoreButton=[...assistantHost.querySelectorAll('.user-message-actions .message-revert')].find(button=>button.textContent.includes('Revert'));
   assert.ok(restoreButton);
   await click(restoreButton);await flush();
   const dialog=document.querySelector('.confirm-dialog');
   assert.ok(dialog&&dialog.open,'Confirmation dialog opens when host.chrome is true and host.active is false');
   await click(dialog.querySelector('footer .primary-button'));await flush();
   assert.equal(document.querySelector('.confirm-dialog'),null);
-  const call=harness.calls.find(([name])=>name==='restore_checkpoint');
-  assert.ok(call,'Confirm invokes restore_checkpoint from hosted chrome');
-  assert.equal(call[1].target,'checkpoint-2');
+  const call=harness.calls.find(([name])=>name==='agent_revert_chat');
+  assert.ok(call,'Confirm undoes the chat changes from hosted chrome');
+  assert.deepEqual(call[1],{workspace:'workspace-1',chatId:'restore-chat',index:0});
   const rewind=harness.calls.find(([name,args])=>name==='agent_chat'&&args.action==='rewind:0');
   assert.ok(rewind,'Confirm rewinds chat history from hosted chrome');
   assistantHost.remove();
