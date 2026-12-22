@@ -121,7 +121,26 @@ pub(crate) fn compile_entry(
     Resolver::default().compile(document, entry, inputs)
 }
 
-use super::doc::{MAX_DOCUMENT_BYTES, MAX_OCCURRENCES, MAX_PARTS, Plan, PlanOccurrence};
+/// The actual bytes digest when the link pins another `digest`.
+pub(crate) fn digest_pin_mismatch(link: &PartLink, bytes: &[u8]) -> Option<String> {
+    let expected = link.digest.as_ref()?;
+    let actual = crate::portable::bytes_hash(bytes);
+    (&actual != expected).then_some(actual)
+}
+
+/// The linked file's bytes digest when the pinned `revision` names neither it
+/// nor the linked document's digest.
+pub(crate) fn revision_pin_mismatch(
+    link: &PartLink,
+    document_digest: &str,
+    bytes: &[u8],
+) -> Option<String> {
+    let revision = link.revision.as_ref()?;
+    let bytes_digest = crate::portable::bytes_hash(bytes);
+    (revision != document_digest && revision != &bytes_digest).then_some(bytes_digest)
+}
+
+use super::doc::{MAX_DOCUMENT_BYTES, MAX_OCCURRENCES, MAX_PARTS, PartLink, Plan, PlanOccurrence};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -212,24 +231,21 @@ impl Resolver {
                     format!("Missing linked model `{}` in `{entry}`", link.path),
                 )
             })?;
-            if let Some(digest) = &link.digest {
-                let actual = crate::portable::bytes_hash(text.as_bytes());
-                if &actual != digest {
-                    return Err(Error::domain(
-                        "REVISION_CONFLICT",
-                        format!(
-                            "Linked model `{}` changed since it was pinned in `{}`",
-                            link.path, part.id
-                        ),
-                    )
-                    .with_details(json!({
-                        "part": part.id,
-                        "link": link.path,
-                        "expected_digest": digest,
-                        "actual_digest": actual,
-                        "safe_action": "relink"
-                    })));
-                }
+            if let Some(actual) = digest_pin_mismatch(link, text.as_bytes()) {
+                return Err(Error::domain(
+                    "REVISION_CONFLICT",
+                    format!(
+                        "Linked model `{}` changed since it was pinned in `{}`",
+                        link.path, part.id
+                    ),
+                )
+                .with_details(json!({
+                    "part": part.id,
+                    "link": link.path,
+                    "expected_digest": link.digest,
+                    "actual_digest": actual,
+                    "safe_action": "relink"
+                })));
             }
             if !self.plans.contains_key(&link.path) {
                 self.bytes += text.len();
@@ -249,8 +265,9 @@ impl Resolver {
                     .get(&link.path)
                     .map(String::as_str)
                     .unwrap_or_default();
-                let bytes_digest = crate::portable::bytes_hash(text.as_bytes());
-                if revision != document_digest && revision != &bytes_digest {
+                if let Some(bytes_digest) =
+                    revision_pin_mismatch(link, document_digest, text.as_bytes())
+                {
                     return Err(Error::domain(
                         "REVISION_CONFLICT",
                         format!(
@@ -1143,7 +1160,7 @@ mod version_tests {
 
     #[test]
     fn a_future_document_opens_read_only_with_its_bytes_intact() {
-        use super::super::doc::{open_document, version_report, VersionSupport};
+        use super::super::doc::{VersionSupport, open_document, version_report};
         let temp = tempfile::tempdir().unwrap();
         let (path, original) = create(temp.path(), "Future").unwrap();
         let mut future = serde_json::to_value(&original).unwrap();
@@ -1172,14 +1189,21 @@ mod version_tests {
         let current = open_document(&original.to_bytes().unwrap()).unwrap();
         assert!(current.is_editable());
         let report = version_report(1, 1, 1, crate::native::PROTOCOL);
-        assert!(report.iter().all(|verdict| verdict.support == VersionSupport::Current));
+        assert!(
+            report
+                .iter()
+                .all(|verdict| verdict.support == VersionSupport::Current)
+        );
         assert!(!report.iter().any(|verdict| verdict.read_only));
         let mixed = version_report(7, 1, 1, "cadpad-native-9");
         assert_eq!(mixed[0].support, VersionSupport::Future);
         assert!(mixed[0].read_only);
         assert_eq!(mixed[1].support, VersionSupport::Current);
         assert_eq!(mixed[3].support, VersionSupport::Future);
-        assert_eq!(super::super::doc::document_version(0).support, VersionSupport::Older);
+        assert_eq!(
+            super::super::doc::document_version(0).support,
+            VersionSupport::Older
+        );
     }
 
     #[test]

@@ -603,6 +603,16 @@ impl Core {
                     "affected_dimensions": affected_dimensions,
                 });
                 if let Some(job) = job {
+                    // A build that did not save leaves the file as it was.
+                    let unsaved = matches!(
+                        job.state,
+                        crate::JobState::Failed | crate::JobState::Cancelled
+                    );
+                    let content = (!unsaved).then(|| source.clone());
+                    if let Some(used_by) = self.component_used_by(&args.workspace_id, content).await
+                    {
+                        reply["used_by"] = json!(used_by);
+                    }
                     reply["job"] = json!(job);
                 }
                 if args.include_preview.unwrap_or(false) {
@@ -918,11 +928,12 @@ impl Core {
                     )
                     .filter(|_| stored.current == args.revision)
                 };
-                let tolerance_mm = if matches!(reply.context.accuracy, crate::geometry::Accuracy::Exact) {
-                    1.0e-6
-                } else {
-                    0.025
-                };
+                let tolerance_mm =
+                    if matches!(reply.context.accuracy, crate::geometry::Accuracy::Exact) {
+                        1.0e-6
+                    } else {
+                        0.025
+                    };
                 let mut value = serde_json::to_value(&reply)?;
                 value["tolerance_mm"] = json!(tolerance_mm);
                 value["measured"] = json!(true);
@@ -1058,12 +1069,17 @@ impl Core {
                         .as_ref()
                         .and_then(|binding| crate::mesh_source::lookup(&binding.directory, path))
                 });
+                drop(workspaces);
+                let component_source = self
+                    .component_source(&args.workspace_id, &args.revision, &args.instance_id, &[])
+                    .await?;
                 Ok(json!(PartSourceTrace {
                     revision: args.revision,
                     instance_id: args.instance_id,
                     publication,
                     asset_path,
                     produced_by,
+                    component_source,
                 }))
             }
             "set_parameter" => {
@@ -1218,8 +1234,7 @@ impl Core {
                     self.export_stl_files(parse(arguments)?, &context.actor)
                         .await?
                 );
-                value["exchange_metadata"] =
-                    crate::native::publication::exchange_metadata("STL");
+                value["exchange_metadata"] = crate::native::publication::exchange_metadata("STL");
                 Ok(value)
             }
             "undo" => {
@@ -1598,7 +1613,9 @@ impl Core {
             .ok_or_else(|| Error::domain("APP_UNAVAILABLE", "Missing model revision"))?
             .to_owned();
         let reply = self.native_document(&model_ws, &model_rev).await?;
+        let used_by = self.component_used_by(&model_ws, None).await;
         Ok(json!(CreateNativeModelReply {
+            used_by,
             path: path.to_owned(),
             workspace_id: model_ws,
             revision: model_rev,
@@ -1712,9 +1729,7 @@ fn edit_impact(
             for node in &compiled.nodes {
                 if (node.kind == "feature" || node.kind == "generator")
                     && (node.id.ends_with(&format!("/{feature_id}"))
-                        || node
-                            .id
-                            .contains(&format!("/{feature_id}__")))
+                        || node.id.contains(&format!("/{feature_id}__")))
                 {
                     seeds.push(node.id.clone());
                 }
@@ -1798,7 +1813,9 @@ fn edit_impact(
                 ] {
                     collect_expression_references(value, &mut references);
                 }
-                if references.iter().any(|name| changed.contains(name.as_str()))
+                if references
+                    .iter()
+                    .any(|name| changed.contains(name.as_str()))
                     && let Some(id) = occurrence["id"].as_str()
                 {
                     instances.insert(id.to_owned());
@@ -1812,7 +1829,10 @@ fn edit_impact(
     )
 }
 
-fn collect_expression_references(value: &Value, references: &mut std::collections::BTreeSet<String>) {
+fn collect_expression_references(
+    value: &Value,
+    references: &mut std::collections::BTreeSet<String>,
+) {
     match value {
         Value::String(text) => {
             references.extend(crate::native::ExprValue::Text(text.clone()).references());
@@ -1898,9 +1918,7 @@ fn enrich_inspection_entities(result: &mut Value, model: &Value, _revision: &str
                 object
                     .entry("position".to_string())
                     .or_insert_with(|| json!([0.0, 0.0, 0.0]));
-                object
-                    .entry("volume".to_string())
-                    .or_insert(Value::Null);
+                object.entry("volume".to_string()).or_insert(Value::Null);
                 object
                     .entry("area".to_string())
                     .or_insert_with(|| json!(0.0));

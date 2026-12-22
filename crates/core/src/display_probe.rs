@@ -10,6 +10,7 @@ use crate::requirements::placed::faces::FaceProbe;
 use crate::tools::Entity;
 use crate::{Core, stl_model};
 use glam::{DMat3, DVec3};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Shared triangle edges between displayed faces. Faces can have duplicated
@@ -274,7 +275,287 @@ fn cylinder_radius(corners: &[DVec3], normals: &[(DVec3, f64)]) -> Option<f64> {
         .then_some(radius)
 }
 
+/// Surface and curve names by the codes in the `face_types` and `edge_types`
+/// buffers, as the worker's `inspect` spells them.
+fn surface_name(code: Option<&u32>) -> &'static str {
+    match code {
+        Some(0) => "PLANE",
+        Some(1) => "CYLINDER",
+        Some(2) => "CONE",
+        Some(3) => "SPHERE",
+        Some(4) => "TORUS",
+        _ => "SURFACE",
+    }
+}
+fn curve_name(code: Option<&u32>) -> &'static str {
+    match code {
+        Some(0) => "LINE",
+        Some(1) => "CIRCLE",
+        _ => "CURVE",
+    }
+}
+
+/// The radius of the circle through a displayed arc or full circle, whose
+/// segment ends lie on it. `points` holds both ends of every segment.
+fn arc_radius(points: &[DVec3]) -> Option<f64> {
+    let count = points.len();
+    let (a, b, c) = (
+        *points.first()?,
+        *points.get(count / 3)?,
+        *points.get(count * 2 / 3)?,
+    );
+    let twice_area = (b - a).cross(c - a).length();
+    let sides = a.distance(b) * b.distance(c) * c.distance(a);
+    (twice_area > 1e-9).then(|| sides / (2.0 * twice_area))
+}
+
+/// One part's display buffers, decoded once for all its selected entities.
+struct DisplayPart<'a> {
+    part: &'a Value,
+    vertices: Vec<f64>,
+    triangles: Vec<u32>,
+    triangles_per_face: Vec<u32>,
+    face_types: Vec<u32>,
+    edges: Vec<f64>,
+    segments_per_edge: Vec<u32>,
+    edge_types: Vec<u32>,
+}
+
+fn bounds_json(points: &[DVec3], offset: DVec3) -> Option<Value> {
+    let first = *points.first()?;
+    let (min, max) = points
+        .iter()
+        .fold((first, first), |(min, max), p| (min.min(*p), max.max(*p)));
+    Some(json!({
+        "min": (min + offset).to_array(),
+        "max": (max + offset).to_array(),
+        "size": (max - min).to_array(),
+    }))
+}
+
+impl DisplayPart<'_> {
+    fn position(&self) -> Option<DVec3> {
+        serde_json::from_value::<[f64; 3]>(self.part["position"].clone())
+            .ok()
+            .map(DVec3::from_array)
+    }
+
+    fn labels(&self, entity_id: &str) -> Vec<&str> {
+        let mut labels: Vec<&str> = self.part["features"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, ids)| {
+                ids.as_array()
+                    .is_some_and(|ids| ids.iter().any(|id| id == entity_id))
+            })
+            .map(|(label, _)| label.as_str())
+            .collect();
+        labels.sort_unstable();
+        labels
+    }
+
+    /// Where `id` is in a display order, with the range of its triangles or segments.
+    fn span(&self, ids: &str, counts: &[u32], id: &str) -> Option<(usize, usize, usize)> {
+        let ids = self.part["mesh"][ids].as_array()?;
+        if ids.len() != counts.len() {
+            return None;
+        }
+        let index = ids.iter().position(|item| item == id)?;
+        let start = counts[..index].iter().map(|&n| n as usize).sum::<usize>();
+        Some((index, start, start + counts[index] as usize))
+    }
+
+    /// The `inspect` entry of one face, edge or whole part. `None` when the
+    /// published data does not hold it.
+    fn measure(&self, entity: &Entity) -> Option<Value> {
+        let id = entity.entity_id.as_str();
+        let position = self.position()?;
+        let mut item = json!({
+            "reference": entity,
+            "coordinate_space": "part_local",
+            "semantic_labels": self.labels(id),
+        });
+        let (points, center) = if id.starts_with("part:") {
+            let bounds: crate::geometry::Bounds =
+                serde_json::from_value(self.part["bounds"].clone()).ok()?;
+            item["kind"] = json!("part");
+            for key in ["volume", "area", "face_count", "edge_count", "centroid"] {
+                item[key] = self.part[key].clone();
+            }
+            let (min, max) = (DVec3::from_array(bounds.min), DVec3::from_array(bounds.max));
+            (vec![min, max], (min + max) / 2.0)
+        } else if id.starts_with("face:") {
+            let (index, start, end) = self.span("face_ids", &self.triangles_per_face, id)?;
+            let mut corners = Vec::with_capacity((end - start) * 3);
+            for &vertex in self.triangles.get(start * 3..end * 3)? {
+                let at = vertex as usize * 3;
+                corners.push(DVec3::from_slice(self.vertices.get(at..at + 3)?));
+            }
+            let mut area = 0.0;
+            let (mut center, mut normal) = (DVec3::ZERO, DVec3::ZERO);
+            let mut normals = Vec::with_capacity(end - start);
+            for t in corners.chunks_exact(3) {
+                let cross = (t[1] - t[0]).cross(t[2] - t[0]);
+                let twice = cross.length();
+                if twice > 0.0 {
+                    area += twice / 2.0;
+                    center += (t[0] + t[1] + t[2]) / 3.0 * (twice / 2.0);
+                    normal += cross / 2.0;
+                    normals.push((cross / twice, twice / 2.0));
+                }
+            }
+            if area <= 0.0 {
+                return None;
+            }
+            let surface = surface_name(self.face_types.get(index));
+            item["kind"] = json!("face");
+            item["surface_type"] = json!(surface);
+            // The build publishes the exact area of every face.
+            item["area"] = self.part["face_areas"]
+                .get(index)
+                .filter(|area| area.is_f64())
+                .cloned()
+                .unwrap_or_else(|| json!(area));
+            if surface == "PLANE" {
+                let normal = normal.normalize_or_zero().to_array();
+                item["normal"] = json!(normal);
+                item["world_normal"] = json!(normal);
+            } else if surface == "CYLINDER"
+                && let Some(radius) = cylinder_radius(&corners, &normals)
+            {
+                item["radius"] = json!(radius);
+            }
+            (corners, center / area)
+        } else if id.starts_with("edge:") {
+            let (index, start, end) = self.span("edge_ids", &self.segments_per_edge, id)?;
+            let points: Vec<DVec3> = self
+                .edges
+                .get(start * 6..end * 6)?
+                .chunks_exact(3)
+                .map(DVec3::from_slice)
+                .collect();
+            let length: f64 = points.chunks_exact(2).map(|s| s[0].distance(s[1])).sum();
+            if length <= 0.0 {
+                return None;
+            }
+            let center = points
+                .chunks_exact(2)
+                .map(|s| (s[0] + s[1]) / 2.0 * s[0].distance(s[1]))
+                .sum::<DVec3>()
+                / length;
+            item["kind"] = json!("edge");
+            let curve = curve_name(self.edge_types.get(index));
+            item["curve_type"] = json!(curve);
+            item["length"] = json!(length);
+            if curve == "CIRCLE"
+                && let Some(radius) = arc_radius(&points)
+            {
+                item["radius"] = json!(radius);
+                // The arc over each displayed chord.
+                let arc = |chord: f64| 2.0 * radius * (chord / (2.0 * radius)).min(1.0).asin();
+                item["length"] = json!(
+                    points
+                        .chunks_exact(2)
+                        .map(|s| arc(s[0].distance(s[1])))
+                        .sum::<f64>()
+                );
+            }
+            (points, center)
+        } else {
+            return None;
+        };
+        item["bounds"] = bounds_json(&points, DVec3::ZERO)?;
+        item["world_bounds"] = bounds_json(&points, position)?;
+        item["center"] = json!(center.to_array());
+        item["world_center"] = json!((center + position).to_array());
+        Some(item)
+    }
+}
+
 impl Core {
+    /// Measure selected entities of a native model from its published model and
+    /// display mesh, in the shape of an `inspect` reply. Exact inspection needs
+    /// a worker holding the built model; without one it rebuilds the whole
+    /// assembly first, which can take minutes. `None` when that worker is
+    /// ready (ask it instead), or when any entity cannot be read from disk.
+    pub async fn display_selection(
+        &self,
+        workspace: &str,
+        revision: &str,
+        entities: &[Entity],
+    ) -> Option<Value> {
+        let _memory = self.pin_workspace(workspace).await.ok()?;
+        self.retire_stale_worker(workspace).await;
+        let model = {
+            let workspaces = self.workspace(workspace).await.ok()?;
+            let ws = workspaces.get(workspace)?;
+            if ws.stored.current != revision
+                || ws.worker.as_ref().is_some_and(|w| w.try_lock().is_ok())
+            {
+                return None;
+            }
+            let current = ws.stored.current_revision();
+            if !crate::native::project::is_native_inputs(&current.inputs) {
+                return None;
+            }
+            current.model.clone()
+        };
+        let mut parts = BTreeMap::<&str, DisplayPart>::new();
+        let mut items = Vec::with_capacity(entities.len());
+        let mut tolerance = 0.0_f64;
+        for entity in entities {
+            let instance = entity.instance_id.as_str();
+            if entity.revision != revision {
+                return None;
+            }
+            if !parts.contains_key(instance) {
+                let part = model["parts"]
+                    .as_array()?
+                    .iter()
+                    .find(|part| part["instance_id"] == instance)?;
+                let mesh = &part["mesh"];
+                tolerance = tolerance.max(mesh["tolerance_mm"].as_f64()?);
+                let read = |name: &'static str| async move {
+                    let handle = mesh["buffers"][name]["handle"].as_str()?;
+                    self.read_revision_artifact(workspace, revision, handle)
+                        .await
+                        .ok()
+                };
+                let (vertices, triangles, per_face, face_types, edges, per_edge, edge_types) = tokio::join!(
+                    read("vertices"),
+                    read("triangles"),
+                    read("triangles_per_face"),
+                    read("face_types"),
+                    read("edges"),
+                    read("segments_per_edge"),
+                    read("edge_types"),
+                );
+                parts.insert(
+                    instance,
+                    DisplayPart {
+                        part,
+                        vertices: f32s(&vertices?).ok()?,
+                        triangles: u32s(&triangles?).ok()?,
+                        triangles_per_face: u32s(&per_face?).ok()?,
+                        face_types: u32s(&face_types?).ok()?,
+                        edges: f32s(&edges?).ok()?,
+                        segments_per_edge: u32s(&per_edge?).ok()?,
+                        edge_types: u32s(&edge_types?).ok()?,
+                    },
+                );
+            }
+            items.push(parts[instance].measure(entity)?);
+        }
+        Some(json!({
+            "entities": items,
+            "revision": revision,
+            "accuracy": "display",
+            "tolerance_mm": tolerance,
+            "units": "mm",
+        }))
+    }
+
     /// Read each selected STL instance's display artifacts once, then return
     /// exact shared-edge evidence for all selected faces in that instance.
     pub(crate) async fn display_face_adjacencies(

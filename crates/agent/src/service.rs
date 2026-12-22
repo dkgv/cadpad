@@ -1532,6 +1532,7 @@ impl AgentService {
             deadline_core.revoke_actor(&actor).await;
         });
         let model_workspace = pending.workspace.clone();
+        let opened = runner::OpenedWorkspaces::default();
         let result = async {
             self.inner.core.ensure_actor_active(&turn.actor)?;
             let attachment = self.resolve_references(&turn, pending, true).await?;
@@ -1724,7 +1725,13 @@ impl AgentService {
                 };
                 let new_session = captured.lock().unwrap().take();
                 if let Some(id) = new_session {
-                    remember_cli_session(self, &turn.workspace_id, &turn.chat_id, settings.backend, id);
+                    remember_cli_session(
+                        self,
+                        &turn.workspace_id,
+                        &turn.chat_id,
+                        settings.backend,
+                        id,
+                    );
                 }
                 drive_result?;
                 // Snapshot once. Mutex guards created in struct fields live
@@ -1777,6 +1784,7 @@ impl AgentService {
                         prompt,
                         history,
                         attachment,
+                        opened: opened.clone(),
                     },
                     provider.clone(),
                     limits,
@@ -1987,20 +1995,31 @@ fn cli_target_line(workspace: &str, revision: Option<&str>) -> String {
         .map(|revision| format!(", revision={revision}"))
         .unwrap_or_default();
     format!(
-        "Cadpad target for this message: workspace_id={workspace}{revision}. This replaces any workspace or revision named in earlier messages; use it for every Cadpad tool call and for the selection below.\n\n"
+        "Cadpad target for this message: workspace_id={workspace}{revision}. This replaces any workspace or revision named in earlier messages; use it for every Cadpad tool call and for the selection below, except on component models you open with open_native_model.\n\n"
     )
 }
 /// Prompt for one CLI turn. `resume` sends only the new message; otherwise the
-/// last 20 stored messages are prefixed so a fresh process still has context.
+/// stored conversation is prefixed so a fresh process still has context.
 fn cli_turn_prompt(history: &[ChatMessage], prompt: &str, resume: bool) -> String {
     if resume {
         return prompt.to_string();
     }
-    let mut context = history.iter().rev().take(20).collect::<Vec<_>>();
-    context.reverse();
-    let transcript = context
+    let (context, omitted) = runner::resent_history(history);
+    let transcript = (omitted > 0)
+        .then(|| runner::omitted_note(omitted))
         .into_iter()
-        .map(|message| format!("{}: {}", message.role, message.text))
+        .chain(context.into_iter().map(|message| {
+            let text = if message.role == "assistant" {
+                runner::strip_records(&message.text)
+            } else {
+                message.text.clone()
+            };
+            let note = message
+                .outcome_note()
+                .map(|note| format!("\n\n{}", runner::record_preface(&[note])))
+                .unwrap_or_default();
+            format!("{}: {text}{note}", message.role)
+        }))
         .collect::<Vec<_>>()
         .join("\n\n");
     if transcript.is_empty() {
@@ -2503,6 +2522,39 @@ mod cli_session_tests {
             "Add a hinge"
         );
         assert_eq!(cli_turn_prompt(&[], "Add a hinge", false), "Add a hinge");
+    }
+
+    #[test]
+    fn a_turn_that_ended_early_tells_the_next_one_what_it_saved() {
+        let mut stopped = message("assistant", "Agent stopped after the repair-attempt limit");
+        stopped.state = Some(super::TurnState::Failed);
+        stopped.saved = Some(vec![
+            "screw.cadpad (parameter length 141.0 -> 175.47 mm)".into(),
+        ]);
+        let history = vec![message("user", "Extend it by 34.47 mm"), stopped.clone()];
+        let fresh = cli_turn_prompt(&history, "Now add fasteners", false);
+        assert!(fresh.contains("parameter length 141.0 -> 175.47 mm"));
+        assert!(fresh.contains("already in the model"));
+        stopped.saved = Some(vec![]);
+        let note = stopped.outcome_note().unwrap();
+        assert!(note.contains("saved no model changes"));
+        stopped.saved = None;
+        let note = stopped.outcome_note().unwrap();
+        assert!(note.contains("check the current model"));
+        assert_eq!(message("assistant", "Done").outcome_note(), None);
+    }
+
+    #[test]
+    fn copied_record_notes_are_dropped_from_replies() {
+        use crate::runner::strip_records;
+        let copied = "Thinned it.\n\n[Cadpad record: this turn saved a.cadpad (added [x]).]";
+        assert_eq!(strip_records(copied), "Thinned it.");
+        assert_eq!(strip_records("Kept [a] as is.\n"), "Kept [a] as is.\n");
+        let mut reply = message("assistant", copied);
+        reply.saved = Some(vec!["a.cadpad (rebuilt)".into()]);
+        let fresh = cli_turn_prompt(&[reply], "Next", false);
+        assert!(fresh.contains("assistant: Thinned it.\n\nFrom Cadpad, not the user."));
+        assert_eq!(fresh.matches("[Cadpad record:").count(), 1);
     }
 
     #[test]

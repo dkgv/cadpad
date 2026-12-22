@@ -536,28 +536,38 @@ pub async fn resolve(tools: &dyn ToolExecutor, request: Request<'_>) -> Result<R
             }
         }
     }
-    // History names replay the build once per worker with tracing and tie each
-    // face/edge to the CadQuery call that created it. Tracing can be refused
-    // (mesh revisions, nondeterministic builds); plain properties still help.
-    let mut inspected = tools
-        .call(
-            "inspect",
-            json!({"workspace_id":workspace,"revision":revision,"entities":inspect_entities,"pose_version":pose_version,"history_names":true}),
-        )
-        .await;
     let mut trace_error = None;
-    if let Err(error) = &inspected {
-        trace_error = Some(error.to_string());
-        inspected = tools
+    // A native model has no history names to trace, so its published data
+    // answers when exact inspection would first rebuild the assembly.
+    let displayed = tools
+        .display_selection(workspace, revision, &inspect_entities)
+        .await;
+    let display = displayed.is_some();
+    let mut properties = if let Some(value) = displayed {
+        value
+    } else {
+        // History names replay the build once per worker with tracing and tie each
+        // face/edge to the CadQuery call that created it. Tracing can be refused
+        // (mesh revisions, nondeterministic builds); plain properties still help.
+        let mut inspected = tools
             .call(
                 "inspect",
-                json!({"workspace_id":workspace,"revision":revision,"entities":inspect_entities,"pose_version":pose_version}),
+                json!({"workspace_id":workspace,"revision":revision,"entities":inspect_entities,"pose_version":pose_version,"history_names":true}),
             )
             .await;
-    }
-    let mut properties = match inspected {
-        Ok(value) => value,
-        Err(error) => json!({"unavailable": error.to_string()}),
+        if let Err(error) = &inspected {
+            trace_error = Some(error.to_string());
+            inspected = tools
+                .call(
+                    "inspect",
+                    json!({"workspace_id":workspace,"revision":revision,"entities":inspect_entities,"pose_version":pose_version}),
+                )
+                .await;
+        }
+        match inspected {
+            Ok(value) => value,
+            Err(error) => json!({"unavailable": error.to_string()}),
+        }
     };
     let origins = chips
         .iter()
@@ -574,6 +584,29 @@ pub async fn resolve(tools: &dyn ToolExecutor, request: Request<'_>) -> Result<R
         .collect::<Vec<_>>();
     strip_history(&mut properties);
     aggregate_fill_properties(&mut properties, entities, fill_entities);
+    let mut components = Vec::with_capacity(chips.len());
+    for (index, chip) in chips.iter().enumerate() {
+        // A feature is named only if every selected face or edge lies on this
+        // part and the build records the same one for all of them.
+        let group = fill_entities.get(index).map_or(&[][..], Vec::as_slice);
+        let ids = if chip.entity_id.starts_with("part:")
+            || group
+                .iter()
+                .any(|extra| extra.instance_id != chip.instance_id)
+        {
+            vec![]
+        } else {
+            std::iter::once(chip.entity_id.as_str())
+                .chain(group.iter().map(|extra| extra.entity_id.as_str()))
+                .collect()
+        };
+        components.push(
+            tools
+                .component_source(workspace, revision, &chip.instance_id, &ids)
+                .await,
+        );
+    }
+    let linked = components.iter().any(Option::is_some);
     let references = chips
         .iter()
         .zip(&origins)
@@ -611,6 +644,9 @@ pub async fn resolve(tools: &dyn ToolExecutor, request: Request<'_>) -> Result<R
             if let Some(origin) = origin {
                 reference["created_by"] = origin.clone();
             }
+            if let Some(component) = &components[index] {
+                reference["component_source"] = json!(component);
+            }
             reference
         })
         .collect::<Vec<_>>();
@@ -624,9 +660,15 @@ pub async fn resolve(tools: &dyn ToolExecutor, request: Request<'_>) -> Result<R
     text.push_str(
         "The user selected this geometry in the viewport and attached it to the message below. \
 Letters match the badges in the user's viewport screenshot; with one reference the user may say \"this\". \
-Entity IDs are scoped to the stated revision and are already resolved: the properties below are exact, \
-so do not re-inspect them or ask the user which feature they meant. ",
+Entity IDs are scoped to the stated revision and are already resolved, \
+so do not ask the user which feature they meant. ",
     );
+    text.push_str(if display {
+        "The properties below are measured from the published display mesh: positions, normals, face areas and straight edges are reliable, \
+while bounds, centers and lengths of curved geometry are within `tolerance_mm`. Read exact dimensions from the native document; inspect only if you need an exact curved measurement. "
+    } else {
+        "The properties below are exact, so do not re-inspect them. "
+    });
     text.push_str(if mesh {
         "Properties are measured from the STL triangles. A reading above is that measurement. A selected surface may group adjacent coplanar triangles, and a selected edge may group the tangent segments of one curve.\n"
     } else if traced {
@@ -635,14 +677,19 @@ followed by the caller chain (outermost last). Explain the feature from that cod
 which is still exact for this revision. `published_by` is only where the part was shown.\n"
     } else {
         "`published_by` is where the part was shown; face/edge provenance could not be traced, \
-so match the exact properties (world_center, normal, size) to the code that produced them.\n"
+so match the properties (world_center, normal, size) to the code that produced them.\n"
     });
     if let Some(error) = trace_error.filter(|_| !mesh && !traced) {
         text.push_str(&format!("History tracing was unavailable: {error}\n"));
     }
+    if linked {
+        text.push_str("`component_source` is the file and part that define a linked component: open that path with open_native_model and edit it there, not in the assembly.\n");
+    }
     text.push_str("<references>\n");
     let mut context = json!({"workspace_id": workspace, "revision": revision, "pose_version": pose_version, "units": "mm", "references": references});
-    context[if mesh {
+    context[if display {
+        "display_properties"
+    } else if mesh {
         "mesh_properties"
     } else {
         "exact_properties"
@@ -1238,6 +1285,47 @@ mod tests {
         .await
         .unwrap();
         (resolved, tools.reads.into_inner().unwrap())
+    }
+
+    /// Measures from display data; any `inspect` call would be a rebuild.
+    struct Displayed;
+    #[async_trait::async_trait]
+    impl ToolExecutor for Displayed {
+        async fn call(&self, name: &str, _: Value) -> Result<Value> {
+            assert_ne!(name, "inspect");
+            Ok(json!({"source": ""}))
+        }
+        async fn display_selection(&self, _: &str, _: &str, picked: &[Entity]) -> Option<Value> {
+            Some(
+                json!({"accuracy": "display", "tolerance_mm": 0.1, "entities": [
+                    {"reference": picked[0], "kind": "face", "area": 12.5}
+                ]}),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn display_measurements_replace_inspection_and_state_their_accuracy() {
+        let entities = [entity("face:5")];
+        let chips = summarize(&project(), &entities).unwrap();
+        let resolved = resolve(
+            &Displayed,
+            Request {
+                workspace: "ws",
+                revision: "r1",
+                pose_version: 0,
+                entities: &entities,
+                fill_entities: &[],
+                chips: &chips,
+                image: None,
+                image_supported: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(resolved.text.contains("\"display_properties\""));
+        assert!(resolved.text.contains("12.5"));
+        assert!(!resolved.text.contains("properties below are exact"));
     }
 
     #[tokio::test]

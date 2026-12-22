@@ -2,6 +2,7 @@
 //! graph and edit transactions; the native worker only executes a typed plan.
 pub mod assembly;
 pub mod compat;
+pub mod component;
 pub mod doc;
 pub mod expr;
 pub mod generator;
@@ -10,13 +11,13 @@ pub mod publication;
 pub mod registry;
 pub mod session;
 pub mod step;
-pub mod step_units;
-pub mod step_geometry;
-pub mod step_topology;
-pub mod step_writer;
 pub mod step_assembly;
+pub mod step_geometry;
 pub mod step_heal;
 pub mod step_roundtrip;
+pub mod step_topology;
+pub mod step_units;
+pub mod step_writer;
 pub mod store;
 
 pub use doc::{Compiled, Document, Plan};
@@ -156,8 +157,11 @@ pub fn explain(error: &crate::Error, feature: Option<&str>) -> FailureExplanatio
             true,
             true,
         ),
-        "GENERATOR_OUTPUT" | "GENERATOR_KEY_COLLISION" | "GENERATOR_ERROR"
-        | "GENERATOR_SYNTAX" | "GENERATOR_INVALID_PARAMETER" => (
+        "GENERATOR_OUTPUT"
+        | "GENERATOR_KEY_COLLISION"
+        | "GENERATOR_ERROR"
+        | "GENERATOR_SYNTAX"
+        | "GENERATOR_INVALID_PARAMETER" => (
             "This feature's logic cannot produce a valid model.",
             "Undo the change, or describe a simpler version of this feature.",
             true,
@@ -222,13 +226,21 @@ pub fn filter_streamed_output(text: &str) -> String {
     let mut kept = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
-        let hidden = line.starts_with(' ') || line.starts_with('\t') || trimmed.is_empty()
-            || trimmed.starts_with("at ") || trimmed.starts_with("Error:")
-            || trimmed.starts_with("function ") || trimmed.starts_with("var ")
-            || trimmed.starts_with("let ") || trimmed.starts_with("const ")
-            || trimmed.starts_with("return ") || trimmed.contains(".cadpad/generators/")
-            || trimmed.contains("\\") || trimmed.contains("://")
-            || trimmed.starts_with('{' ) || trimmed.starts_with('[');
+        let hidden = line.starts_with(' ')
+            || line.starts_with('\t')
+            || trimmed.is_empty()
+            || trimmed.starts_with("at ")
+            || trimmed.starts_with("Error:")
+            || trimmed.starts_with("function ")
+            || trimmed.starts_with("var ")
+            || trimmed.starts_with("let ")
+            || trimmed.starts_with("const ")
+            || trimmed.starts_with("return ")
+            || trimmed.contains(".cadpad/generators/")
+            || trimmed.contains("\\")
+            || trimmed.contains("://")
+            || trimmed.starts_with('{')
+            || trimmed.starts_with('[');
         if !hidden {
             kept.push(line.to_owned());
         }
@@ -274,9 +286,16 @@ fn example_value(param: &registry::ParamSpec) -> serde_json::Value {
 pub fn capabilities() -> serde_json::Value {
     let mut capabilities = registry::capabilities();
     if let Some(object) = capabilities.as_object_mut() {
-        if let Some(operations) = object.get_mut("operations").and_then(serde_json::Value::as_array_mut) {
+        if let Some(operations) = object
+            .get_mut("operations")
+            .and_then(serde_json::Value::as_array_mut)
+        {
             for operation in operations {
-                let Some(kind) = operation.get("kind").and_then(serde_json::Value::as_str).map(str::to_owned) else {
+                let Some(kind) = operation
+                    .get("kind")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                else {
                     continue;
                 };
                 let params = operation
@@ -286,7 +305,10 @@ pub fn capabilities() -> serde_json::Value {
                     .unwrap_or_default();
                 let mut example = serde_json::Map::new();
                 for param in &params {
-                    if param.get("required").and_then(serde_json::Value::as_bool).unwrap_or(false)
+                    if param
+                        .get("required")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false)
                         && let Some(name) = param.get("name").and_then(serde_json::Value::as_str)
                     {
                         let sample = registry::operation(&kind)
@@ -305,9 +327,12 @@ pub fn capabilities() -> serde_json::Value {
                         "published_roles": map.get("roles").cloned().unwrap_or(serde_json::json!([])),
                         "error_codes": ["INVALID_PARAMETER","UNSUPPORTED_OPERATION","MISSING_PARAMETER","INVALID_EDIT"]
                     }));
-                    map.insert("examples".into(), serde_json::json!([
-                        {"params": serde_json::Value::Object(example)}
-                    ]));
+                    map.insert(
+                        "examples".into(),
+                        serde_json::json!([
+                            {"params": serde_json::Value::Object(example)}
+                        ]),
+                    );
                 }
             }
         }
@@ -316,35 +341,44 @@ pub fn capabilities() -> serde_json::Value {
         object.insert("runtime".into(), generator::runtime_decision());
         object.insert("reference_slots".into(), doc::reference_slots());
         object.insert("multi_body".into(), doc::multi_body_contract());
-        object.insert("storage".into(), serde_json::json!({
-            "managed_store": generator::MANAGED_DIRECTORY,
-            "naming": "<sha256>.js",
-            "rejects": ["inline_code", "arbitrary_path", "remote_source", "unknown_field"],
-            "approval": "bound to source digest and runtime; stored outside the document"
-        }));
-        object.insert("versions".into(), serde_json::json!({
-            "document": doc::VERSION,
-            "operation": registry::OP_VERSION,
-            "generator_api": generator::GENERATOR_API_VERSION,
-            "worker_protocol": PROTOCOL,
-            "plan": doc::PLAN_VERSION,
-            "kernel": doc::KERNEL_ID,
-            "runtime": generator::RUNTIME_ID
-        }));
-        object.insert("limits".into(), serde_json::json!({
-            "document_bytes": doc::MAX_DOCUMENT_BYTES,
-            "parts": doc::MAX_PARTS,
-            "features_per_part": doc::MAX_FEATURES,
-            "occurrences": doc::MAX_OCCURRENCES,
-            "parameters": expr::MAX_PARAMETERS,
-            "expression_bytes": expr::MAX_EXPRESSION_BYTES,
-            "expression_list_values": expr::MAX_LIST_LEN,
-            "expression_count": expr::MAX_COUNT,
-            "generator_source_bytes": generator::MAX_SOURCE_BYTES,
-            "generator_steps": generator::MAX_STEPS,
-            "generator_generated_features": generator::MAX_GENERATED_FEATURES,
-            "worker_metadata_bytes": crate::worker::MAX_METADATA_BYTES
-        }));
+        object.insert(
+            "storage".into(),
+            serde_json::json!({
+                "managed_store": generator::MANAGED_DIRECTORY,
+                "naming": "<sha256>.js",
+                "rejects": ["inline_code", "arbitrary_path", "remote_source", "unknown_field"],
+                "approval": "bound to source digest and runtime; stored outside the document"
+            }),
+        );
+        object.insert(
+            "versions".into(),
+            serde_json::json!({
+                "document": doc::VERSION,
+                "operation": registry::OP_VERSION,
+                "generator_api": generator::GENERATOR_API_VERSION,
+                "worker_protocol": PROTOCOL,
+                "plan": doc::PLAN_VERSION,
+                "kernel": doc::KERNEL_ID,
+                "runtime": generator::RUNTIME_ID
+            }),
+        );
+        object.insert(
+            "limits".into(),
+            serde_json::json!({
+                "document_bytes": doc::MAX_DOCUMENT_BYTES,
+                "parts": doc::MAX_PARTS,
+                "features_per_part": doc::MAX_FEATURES,
+                "occurrences": doc::MAX_OCCURRENCES,
+                "parameters": expr::MAX_PARAMETERS,
+                "expression_bytes": expr::MAX_EXPRESSION_BYTES,
+                "expression_list_values": expr::MAX_LIST_LEN,
+                "expression_count": expr::MAX_COUNT,
+                "generator_source_bytes": generator::MAX_SOURCE_BYTES,
+                "generator_steps": generator::MAX_STEPS,
+                "generator_generated_features": generator::MAX_GENERATED_FEATURES,
+                "worker_metadata_bytes": crate::worker::MAX_METADATA_BYTES
+            }),
+        );
         object.insert("execution_policy".into(), serde_json::json!({
             "native_documents_never_execute_python": true,
             "generated_logic": "bounded deterministic synchronous subset; no ambient capabilities",

@@ -41,10 +41,7 @@ const GENERATOR_ORIGIN: &str =
 
 /// Refuse a native build until every active generator feature has a local
 /// approval matching its source digest, API and runtime pin.
-pub(crate) fn require_native_generator_approval(
-    inputs: &Inputs,
-    directory: &Path,
-) -> Result<()> {
+pub(crate) fn require_native_generator_approval(inputs: &Inputs, directory: &Path) -> Result<()> {
     let Some(mut document) = crate::native::project::document_from_inputs(inputs)? else {
         return Ok(());
     };
@@ -597,8 +594,7 @@ impl Core {
         let changed = if native_entry.is_some() {
             !changes.is_empty() || model_file_changed
         } else {
-            (loaded.fingerprint != binding.fingerprint && !changes.is_empty())
-                || model_file_changed
+            (loaded.fingerprint != binding.fingerprint && !changes.is_empty()) || model_file_changed
         };
         let fingerprint = if model_file.is_some() {
             format!(
@@ -665,13 +661,9 @@ impl Core {
                     "Reload base is no longer current",
                 ));
             }
-            let binding = ws
-                .stored
-                .project
-                .as_ref()
-                .ok_or_else(|| {
-                    Error::domain("INVALID_REQUEST", "Workspace has no saved project folder")
-                })?;
+            let binding = ws.stored.project.as_ref().ok_or_else(|| {
+                Error::domain("INVALID_REQUEST", "Workspace has no saved project folder")
+            })?;
             let dir = binding.directory.clone();
             let saved_inputs = if binding.saved_revision != ws.stored.current {
                 ws.stored
@@ -1144,9 +1136,7 @@ impl Core {
                 }),
             )
         };
-        let job = self
-            .build(workspace_id, revision, &draft.id, actor)
-            .await?;
+        let job = self.build(workspace_id, revision, &draft.id, actor).await?;
         Ok(json!({
             "workspace_id": workspace_id,
             "revision": revision,
@@ -1211,12 +1201,8 @@ impl Core {
     }
 
     pub async fn native_document(&self, workspace_id: &str, revision: &str) -> Result<Value> {
-        self.native_document_targeted(
-            workspace_id,
-            revision,
-            &NativeReadFilter::default(),
-        )
-        .await
+        self.native_document_targeted(workspace_id, revision, &NativeReadFilter::default())
+            .await
     }
 
     /// Targeted native document read (K02). Without a filter this is the full
@@ -1236,8 +1222,11 @@ impl Core {
             .native_parts_list(workspace_id, revision, &compiled, included.as_ref(), filter)
             .await;
         let approval_dir = self.generator_approval_directory(workspace_id).await?;
-        let pending_approvals =
-            crate::native::generator::pending_approvals(&document, &inputs.files, Some(&approval_dir));
+        let pending_approvals = crate::native::generator::pending_approvals(
+            &document,
+            &inputs.files,
+            Some(&approval_dir),
+        );
         let approval_state: serde_json::Map<String, Value> = document
             .generators
             .iter()
@@ -1279,6 +1268,15 @@ impl Core {
             if let Some(diagnostics) = diagnostics {
                 reply["diagnostics"] = json!(diagnostics);
             }
+            let components = crate::native::component::component_sources(
+                &document,
+                &inputs.entry_point,
+                &inputs,
+                compiled.plan.parts.iter().map(|part| part.id.as_str()),
+            );
+            if !components.is_empty() {
+                reply["component_sources"] = json!(components);
+            }
             return Ok(reply);
         }
         let included = included.unwrap_or_default();
@@ -1318,7 +1316,9 @@ impl Core {
                 let fid = feature["id"].as_str().unwrap_or("");
                 let node = format!("feature:{id}/{fid}");
                 let generated = feature["generated"].is_object()
-                    && included.iter().any(|item| item.starts_with(&format!("{node}__")));
+                    && included
+                        .iter()
+                        .any(|item| item.starts_with(&format!("{node}__")));
                 if whole_part || included.contains(&node) || generated {
                     features.push(feature.clone());
                     if feature["kind"] == "generator"
@@ -1428,6 +1428,33 @@ impl Core {
         if let Some(diagnostics) = diagnostics {
             reply["diagnostics"] = json!(diagnostics);
         }
+        // A whole-file link has no plan nodes of its own, so its parts are
+        // found by the link's part ID or by an occurrence that places them.
+        let relevant = compiled.plan.parts.iter().filter(|part| {
+            part_ids.contains(&part.id)
+                || part
+                    .id
+                    .split_once('/')
+                    .is_some_and(|(alias, _)| part_ids.contains(alias))
+                || compiled.plan.occurrences.iter().any(|occurrence| {
+                    let root = occurrence.id.split(['/', '[']).next().unwrap_or_default();
+                    occurrence.part == part.id
+                        && (occurrence_ids.contains(root)
+                            || filter.occurrence.as_ref() == Some(&occurrence.id)
+                            || filter.selection.iter().any(|selected| {
+                                *selected == occurrence.id || *selected == occurrence.name
+                            }))
+                })
+        });
+        let components = crate::native::component::component_sources(
+            &document,
+            &inputs.entry_point,
+            &inputs,
+            relevant.map(|part| part.id.as_str()),
+        );
+        if !components.is_empty() {
+            reply["component_sources"] = json!(components);
+        }
         Ok(reply)
     }
 
@@ -1476,11 +1503,7 @@ impl Core {
         let visible: Vec<&crate::native::doc::Node> = compiled
             .nodes
             .iter()
-            .filter(|node| {
-                included
-                    .as_ref()
-                    .is_none_or(|set| set.contains(&node.id))
-            })
+            .filter(|node| included.as_ref().is_none_or(|set| set.contains(&node.id)))
             .collect();
         let total = visible.len();
         let offset = offset.min(total);
@@ -1490,29 +1513,27 @@ impl Core {
             .iter()
             .map(|node| describe_node(&compiled, node))
             .collect::<Vec<_>>();
-        let reverse_dependencies: std::collections::BTreeMap<String, Vec<String>> =
-            match &included {
-                None => compiled.reverse.clone(),
-                Some(set) => compiled
-                    .reverse
-                    .iter()
-                    .filter(|(id, dependents)| {
-                        set.contains(*id)
-                            && dependents.iter().any(|dependent| set.contains(dependent))
-                    })
-                    .map(|(id, dependents)| (id.clone(), dependents.clone()))
-                    .collect(),
-            };
-        let parameters: BTreeMap<String, crate::native::doc::ResolvedParameter> =
-            match &included {
-                None => compiled.parameters.clone(),
-                Some(set) => compiled
-                    .parameters
-                    .iter()
-                    .filter(|(name, _)| set.contains(&format!("parameter:{name}")))
-                    .map(|(name, value)| (name.clone(), value.clone()))
-                    .collect(),
-            };
+        let reverse_dependencies: std::collections::BTreeMap<String, Vec<String>> = match &included
+        {
+            None => compiled.reverse.clone(),
+            Some(set) => compiled
+                .reverse
+                .iter()
+                .filter(|(id, dependents)| {
+                    set.contains(*id) && dependents.iter().any(|dependent| set.contains(dependent))
+                })
+                .map(|(id, dependents)| (id.clone(), dependents.clone()))
+                .collect(),
+        };
+        let parameters: BTreeMap<String, crate::native::doc::ResolvedParameter> = match &included {
+            None => compiled.parameters.clone(),
+            Some(set) => compiled
+                .parameters
+                .iter()
+                .filter(|(name, _)| set.contains(&format!("parameter:{name}")))
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect(),
+        };
         let mut reply = json!({
             "workspace_id": workspace_id,
             "revision": revision,
@@ -1584,11 +1605,7 @@ impl Core {
                 })
             })
             .collect();
-        rows.sort_by(|a, b| {
-            a["instance_id"]
-                .as_str()
-                .cmp(&b["instance_id"].as_str())
-        });
+        rows.sort_by(|a, b| a["instance_id"].as_str().cmp(&b["instance_id"].as_str()));
         if let Some(set) = included {
             rows.retain(|row| {
                 row["part_id"]
@@ -1614,8 +1631,16 @@ impl Core {
         build: bool,
         actor: &str,
     ) -> Result<(Draft, crate::native::Preview, Option<crate::Job>)> {
-        self.edit_native_on(workspace_id, base, None, document_digest, edit, build, actor)
-            .await
+        self.edit_native_on(
+            workspace_id,
+            base,
+            None,
+            document_digest,
+            edit,
+            build,
+            actor,
+        )
+        .await
     }
     /// Like [`Self::edit_native`], applied on top of an unbuilt draft from an
     /// earlier edit when `draft_id` is given, so several edits can be staged
@@ -1680,7 +1705,8 @@ impl Core {
                     serde_json::json!({"expected":expected,"current":document.digest()?}),
                 ));
             }
-            let mut session = crate::native::Session::new_with_sources(document, (*inputs.files).clone())?;
+            let mut session =
+                crate::native::Session::new_with_sources(document, (*inputs.files).clone())?;
             let mut preview = session.commit(0, edit)?;
             preview.compiled = crate::native::project::compile_entry(
                 session.document(),
@@ -1791,10 +1817,17 @@ impl Core {
             let target_part = if attach || part.is_some() {
                 match part {
                     Some(requested) => {
-                        let found = document.parts.iter().find(|part| part.id == requested).ok_or_else(|| {
-                            Error::domain("UNKNOWN_REFERENCE", format!("Unknown part `{requested}`"))
+                        let found = document
+                            .parts
+                            .iter()
+                            .find(|part| part.id == requested)
+                            .ok_or_else(|| {
+                                Error::domain(
+                                    "UNKNOWN_REFERENCE",
+                                    format!("Unknown part `{requested}`"),
+                                )
                                 .with_details(json!({"part": requested}))
-                        })?;
+                            })?;
                         if found.link.is_some() {
                             return Err(Error::domain(
                                 "UNSUPPORTED_OPERATION",
@@ -1889,11 +1922,8 @@ impl Core {
             crate::portable::validate_inputs(&inputs)?;
             self.validate_asset_budget(&inputs).await?;
             let draft = Self::input_draft(inputs, base, actor);
-            let approval_dir = approval_directory(
-                &self.root,
-                ws.stored.project_directory(),
-                workspace_id,
-            );
+            let approval_dir =
+                approval_directory(&self.root, ws.stored.project_directory(), workspace_id);
             let definition = session
                 .document()
                 .generators
@@ -1972,16 +2002,14 @@ impl Core {
                     }))
                 })
                 .collect();
-            let feature_value = attached_feature
-                .as_ref()
-                .map(|(part, id)| {
-                    json!({
-                        "id": id,
-                        "part": part,
-                        "kind": "generator",
-                        "params": {"generator": name},
-                    })
-                });
+            let feature_value = attached_feature.as_ref().map(|(part, id)| {
+                json!({
+                    "id": id,
+                    "part": part,
+                    "kind": "generator",
+                    "params": {"generator": name},
+                })
+            });
             let reply = json!({
                 "draft_id": draft.id,
                 "revision": base,
@@ -2040,7 +2068,12 @@ impl Core {
         let directory = approval_directory(&self.root, ws.stored.project_directory(), workspace_id);
         let current = ws.stored.current.clone();
         let mut candidates = vec![ws.stored.current_revision().inputs.clone()];
-        let draft_ids: Vec<String> = ws.stored.drafts.headers().map(|(id, _)| id.clone()).collect();
+        let draft_ids: Vec<String> = ws
+            .stored
+            .drafts
+            .headers()
+            .map(|(id, _)| id.clone())
+            .collect();
         for id in draft_ids {
             if let Ok(draft) = ws.stored.drafts.load(&id).await
                 && draft.base_revision == current
@@ -2116,15 +2149,20 @@ impl Core {
     ) -> Result<Value> {
         let _memory = self.pin_workspace(workspace_id).await?;
         self.ensure_actor_active(actor)?;
-        let (document, inputs, directory) =
-            self.native_generator_context(workspace_id, generator_id).await?;
-        let generator = document.generators.get(generator_id).cloned().ok_or_else(|| {
-            Error::domain(
-                "UNKNOWN_REFERENCE",
-                format!("Unknown generator `{generator_id}`"),
-            )
-            .with_details(json!({"generator": generator_id}))
-        })?;
+        let (document, inputs, directory) = self
+            .native_generator_context(workspace_id, generator_id)
+            .await?;
+        let generator = document
+            .generators
+            .get(generator_id)
+            .cloned()
+            .ok_or_else(|| {
+                Error::domain(
+                    "UNKNOWN_REFERENCE",
+                    format!("Unknown generator `{generator_id}`"),
+                )
+                .with_details(json!({"generator": generator_id}))
+            })?;
         let approval = crate::native::generator::approve_generator(
             &directory,
             generator_id,
@@ -2137,11 +2175,8 @@ impl Core {
             &generator,
             &inputs.files,
         );
-        let pending = crate::native::generator::pending_approvals(
-            &document,
-            &inputs.files,
-            Some(&directory),
-        );
+        let pending =
+            crate::native::generator::pending_approvals(&document, &inputs.files, Some(&directory));
         Ok(json!({
             "workspace_id": workspace_id,
             "generator": generator_id,
@@ -2163,15 +2198,20 @@ impl Core {
     ) -> Result<Value> {
         let _memory = self.pin_workspace(workspace_id).await?;
         self.ensure_actor_active(actor)?;
-        let (document, inputs, directory) =
-            self.native_generator_context(workspace_id, generator_id).await?;
-        let generator = document.generators.get(generator_id).cloned().ok_or_else(|| {
-            Error::domain(
-                "UNKNOWN_REFERENCE",
-                format!("Unknown generator `{generator_id}`"),
-            )
-            .with_details(json!({"generator": generator_id}))
-        })?;
+        let (document, inputs, directory) = self
+            .native_generator_context(workspace_id, generator_id)
+            .await?;
+        let generator = document
+            .generators
+            .get(generator_id)
+            .cloned()
+            .ok_or_else(|| {
+                Error::domain(
+                    "UNKNOWN_REFERENCE",
+                    format!("Unknown generator `{generator_id}`"),
+                )
+                .with_details(json!({"generator": generator_id}))
+            })?;
         crate::native::generator::revoke_generator(&directory, generator_id)?;
         let state = crate::native::generator::execution_state(
             Some(&directory),
@@ -2179,11 +2219,8 @@ impl Core {
             &generator,
             &inputs.files,
         );
-        let pending = crate::native::generator::pending_approvals(
-            &document,
-            &inputs.files,
-            Some(&directory),
-        );
+        let pending =
+            crate::native::generator::pending_approvals(&document, &inputs.files, Some(&directory));
         Ok(json!({
             "workspace_id": workspace_id,
             "generator": generator_id,
@@ -2654,8 +2691,7 @@ fn published_face_roles(
         if part_id.is_empty() {
             continue;
         }
-        let part_included =
-            included.is_none_or(|set| set.contains(&format!("part:{part_id}")));
+        let part_included = included.is_none_or(|set| set.contains(&format!("part:{part_id}")));
         let Some(features) = part["features"].as_object() else {
             continue;
         };
@@ -2683,7 +2719,10 @@ fn published_face_roles(
             }
         }
         if !part_roles.is_empty() {
-            roles.entry(part_id.to_owned()).or_default().extend(part_roles);
+            roles
+                .entry(part_id.to_owned())
+                .or_default()
+                .extend(part_roles);
         }
     }
     roles
@@ -2761,9 +2800,7 @@ fn included_node_ids(
     }
     for selected in &filter.selection {
         for node in &compiled.nodes {
-            if node.kind == "occurrence"
-                && node.id == format!("occurrence:{selected}")
-            {
+            if node.kind == "occurrence" && node.id == format!("occurrence:{selected}") {
                 seeds.insert(node.id.clone());
             }
         }
@@ -2814,11 +2851,7 @@ fn native_assembly_summary(
     if !has_records && compiled.plan.assembly.is_none() {
         return None;
     }
-    let mut value = compiled
-        .plan
-        .assembly
-        .clone()
-        .unwrap_or_else(|| json!({}));
+    let mut value = compiled.plan.assembly.clone().unwrap_or_else(|| json!({}));
     if let Some(object) = value.as_object_mut() {
         object
             .entry("mates".to_string())

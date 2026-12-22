@@ -64,6 +64,9 @@ struct CreateNativeModelReply {
     revision: String,
     document_digest: String,
     document: Value,
+    /// Other models that depend on this file; omitted when none do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    used_by: Option<crate::native::component::UsedBy>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -197,6 +200,10 @@ struct EditNativeReply {
     plan: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     job: Option<crate::Job>,
+    /// With build=true, other models that depend on this file; omitted when
+    /// none do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    used_by: Option<crate::native::component::UsedBy>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -306,6 +313,10 @@ struct NativeDocumentReply {
     targeted: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     diagnostics: Option<Vec<Value>>,
+    /// Linked plan parts, by plan part ID, and the file and part that define them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    component_sources:
+        Option<std::collections::BTreeMap<String, crate::native::component::ComponentSource>>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -514,6 +525,9 @@ struct PartSourceTrace {
     /// no export recorded one. The file name is not a substitute.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     produced_by: Option<crate::mesh_source::MeshProducer>,
+    /// The `.cadpad` file and part that define a linked native part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    component_source: Option<crate::native::component::ComponentSource>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -906,7 +920,7 @@ fn build_definitions() -> Vec<ToolSpec> {
         ),
         spec::<TracePartSource>(
             "trace_part_source",
-            "Use when the user asks where a selected face, edge, or part comes from. Pass its instance_id and current revision from the message or get_selection. Returns a Python show() file and line when known, or the path of a linked STL or STEP asset. produced_by is the Python show() recorded by export_stl; when it is absent, no builder was recorded and the file name is not one. Use read_source with start_line around the publication line, then read_source at that line to inspect the builder. This traces the containing part. Individual face and edge creation history is unavailable.",
+            "Use when the user asks where a selected face, edge, or part comes from. Pass its instance_id and current revision from the message or get_selection. Returns a Python show() file and line when known, or the path of a linked STL or STEP asset. produced_by is the Python show() recorded by export_stl; when it is absent, no builder was recorded and the file name is not one. Use read_source with start_line around the publication line, then read_source at that line to inspect the builder. For a linked part of a native assembly it returns component_source: open that path with open_native_model and edit the part there. This traces the containing part. Individual face and edge creation history is unavailable.",
         ),
         spec::<SetParameter>(
             "set_parameter",
@@ -1150,9 +1164,7 @@ fn build_definitions() -> Vec<ToolSpec> {
             "list_feature_faces" => Some(result_schema::<FeatureFacesReply>()),
             "trace_part_source" => Some(result_schema::<PartSourceTrace>()),
             "replace_model" => Some(result_schema::<ReplaceModelReply>()),
-            "stage_mesh_edit" => {
-                Some(result_schema::<crate::mesh_ops::StagedMeshEdit>())
-            }
+            "stage_mesh_edit" => Some(result_schema::<crate::mesh_ops::StagedMeshEdit>()),
             "round_mesh_corner" | "make_mesh_flush" | "move_mesh_edge" | "remove_mesh_step"
             | "extend_mesh_face" | "repair_mesh_folds" => {
                 Some(result_schema::<crate::mesh_ops::StagedSelectionEdit>())
@@ -1215,10 +1227,7 @@ fn apply_native_metadata(tool: &mut ToolSpec) {
             "cancellation": "job"
         })
     };
-    let match_tool = |tool: &mut ToolSpec,
-                      policy: Value,
-                      limits: Value,
-                      examples: Vec<Value>| {
+    let match_tool = |tool: &mut ToolSpec, policy: Value, limits: Value, examples: Vec<Value>| {
         tool.execution_policy = Some(policy);
         tool.limits = Some(limits);
         tool.examples = Some(examples);
@@ -1247,7 +1256,10 @@ fn apply_native_metadata(tool: &mut ToolSpec) {
         ),
         "get_native_document" => match_tool(
             tool,
-            read_only(&["workspace_id", "revision"], "targeted_or_full_document_on_request"),
+            read_only(
+                &["workspace_id", "revision"],
+                "targeted_or_full_document_on_request",
+            ),
             json!({
                 "document_bytes": 8 * 1024 * 1024,
                 "targeted_filters": ["parameter", "feature", "occurrence", "selection"],
@@ -1261,7 +1273,7 @@ fn apply_native_metadata(tool: &mut ToolSpec) {
                 json!({
                     "arguments": {"workspace_id": "ws", "revision": "rev", "parameter": "blade_count", "diagnostics": true},
                     "reply_fields": ["targeted.parameters", "targeted.parts", "targeted.nodes"]
-                })
+                }),
             ],
         ),
         "native_graph" => match_tool(
@@ -1312,7 +1324,7 @@ fn apply_native_metadata(tool: &mut ToolSpec) {
                             {"kind": "make_independent", "occurrence": "occ:right", "new_part": "part:right", "new_name": "right"}
                         ]}
                     }
-                })
+                }),
             ],
         ),
         "author_generator" => match_tool(
@@ -1369,7 +1381,10 @@ fn apply_native_metadata(tool: &mut ToolSpec) {
         ),
         "inspect" => match_tool(
             tool,
-            read_only(&["workspace_id", "revision", "entities"], "selected_entities_only"),
+            read_only(
+                &["workspace_id", "revision", "entities"],
+                "selected_entities_only",
+            ),
             json!({
                 "entities_max": MAX_INSPECT_ENTITIES,
                 "plausible_tolerance_mm": 1.0e-6,
@@ -1386,7 +1401,9 @@ fn apply_native_metadata(tool: &mut ToolSpec) {
             tool,
             read_only(&["workspace_id"], "current_selection_only"),
             json!({"selection_entities": "bounded to the user's current selection"}),
-            vec![json!({"arguments": {"workspace_id": "ws"}, "reply_fields": ["revision", "entities", "parts"]})],
+            vec![
+                json!({"arguments": {"workspace_id": "ws"}, "reply_fields": ["revision", "entities", "parts"]}),
+            ],
         ),
         "capture_views" => match_tool(
             tool,
@@ -1399,16 +1416,20 @@ fn apply_native_metadata(tool: &mut ToolSpec) {
         ),
         "check_interference" => match_tool(
             tool,
-            read_only(&["workspace_id", "revision", "pairs"], "measured_pairs_only"),
+            read_only(
+                &["workspace_id", "revision", "pairs"],
+                "measured_pairs_only",
+            ),
             json!({"pairs_min": 1, "pairs_max": 64, "units": "mm", "kernel_tolerance_mm": 1.0e-6}),
-            vec![json!({"arguments": {"workspace_id": "ws", "revision": "rev", "pose_version": 0, "pairs": [["hub", "blade"]]}, "reply_fields": ["pairs", "kernel_tolerance_mm"]})],
+            vec![
+                json!({"arguments": {"workspace_id": "ws", "revision": "rev", "pose_version": 0, "pairs": [["hub", "blade"]]}, "reply_fields": ["pairs", "kernel_tolerance_mm"]}),
+            ],
         ),
         _ => {}
     }
 }
 
-static GENERATION_ENABLED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(true);
+static GENERATION_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// M06 capability switch: whether authored generators may be written or evaluated
 /// for new work. Native documents, source and the last valid revision stay readable
