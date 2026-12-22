@@ -3009,6 +3009,87 @@ async fn native_hole_families_pockets_and_offsets_build() {
     assert!(offset["volume"].as_f64().unwrap() > 1000.0);
 }
 
+/// Blind holes and several cuts in one part, from the document to the solid.
+#[tokio::test]
+async fn native_blind_holes_and_repeated_cuts_build() {
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let document = json!({
+        "schema":"cadpad.native/1","version":1,"name":"Cuts","units":"mm",
+        "parts":[
+            {"id":"part:plate","name":"plate","features":[
+                {"id":"feat:plate","kind":"box","params":{"size":[60,30,10]}},
+                {"id":"feat:hole","kind":"hole","params":{"diameter":6,"depth":4,"at":[15,15]}}
+            ]},
+            {"id":"part:grid","name":"grid","features":[
+                {"id":"feat:grid-base","kind":"box","params":{"size":[60,30,10]}},
+                {"id":"feat:grid","kind":"hole_pattern","params":{"diameter":6,"depth":4,"at":[15,15],
+                    "columns":2,"rows":1,"spacing_x":20}}
+            ]},
+            {"id":"part:post","name":"post","features":[
+                {"id":"feat:column","kind":"cylinder","params":{"diameter":26,"height":57,"at":[0,0,7]}},
+                {"id":"feat:bore","kind":"hole","params":{"diameter":24.3,"at":[0,0],"through":false,"depth":26.5}},
+                {"id":"feat:socket","kind":"pocket","params":{"size":[16.3,16.3],"depth":22,"at":[0,0]}}
+            ]},
+            {"id":"part:brake","name":"brake","features":[
+                {"id":"feat:body","kind":"box","params":{"size":[33,68,16],"at":[91,-34,16],"anchor":"corner"}},
+                {"id":"feat:mount-l","kind":"counterbore","params":{"diameter":8.5,"counterbore_diameter":14.6,
+                    "counterbore_depth":5,"at":[104.5,-25],"through":true}},
+                {"id":"feat:mount-r","kind":"counterbore","params":{"diameter":8.5,"counterbore_diameter":14.6,
+                    "counterbore_depth":5,"at":[104.5,25],"through":true}}
+            ]}
+        ],
+        "occurrences":[
+            {"id":"occ:plate","name":"plate","part":"part:plate"},
+            {"id":"occ:grid","name":"grid","part":"part:grid"},
+            {"id":"occ:post","name":"post","part":"part:post"},
+            {"id":"occ:brake","name":"brake","part":"part:brake"}
+        ],
+        "outputs":[{"id":"out:cuts","occurrences":["occ:plate","occ:grid","occ:post","occ:brake"]}]
+    });
+    let document = cadpad_core::native::Document::from_value(document).unwrap();
+    let path = temp.path().join("cuts.cadpad");
+    cadpad_core::native::project::save(&path, &document).unwrap();
+    let core = core(temp.path()).await;
+    let opened = core.open_native(&path, "test").await.unwrap();
+    build(
+        &core,
+        &opened.workspace_id,
+        &opened.base_revision,
+        &opened.draft.id,
+    )
+    .await;
+    let project = core.get_project(&opened.workspace_id).await.unwrap();
+    let parts = project["model"]["parts"].as_array().unwrap();
+    let pi = std::f64::consts::PI;
+    for (name, expected) in [
+        ("plate", 18000.0 - pi * 9.0 * 4.0),
+        ("grid", 18000.0 - pi * 9.0 * 8.0),
+        // The socket sits on the bore's floor, the surface under it.
+        (
+            "post",
+            pi * (169.0 * 57.0 - 12.15 * 12.15 * 26.5) - 16.3 * 16.3 * 22.0,
+        ),
+        (
+            "brake",
+            33.0 * 68.0 * 16.0 - 2.0 * pi * (4.25 * 4.25 * 11.0 + 7.3 * 7.3 * 5.0),
+        ),
+    ] {
+        let part = parts
+            .iter()
+            .find(|part| part["instance_id"] == name)
+            .unwrap();
+        let volume = part["volume"].as_f64().unwrap();
+        assert!(
+            (volume - expected).abs() < 1e-3,
+            "{name}: {volume} is not {expected}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn native_occurrence_patterns_and_mirrors_keep_stable_keys() {
     assert!(

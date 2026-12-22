@@ -844,3 +844,262 @@ fn matrix_empty_disconnected_and_invalid_compositions_report_expected_codes() {
 
     let _ = std::fs::remove_dir_all(cache);
 }
+
+/// A hole's wall keeps its published name when a later feature turns the body
+/// into a general solid, even where that feature never touches the hole.
+#[test]
+fn matrix_later_adds_keep_hole_wall_role() {
+    let cache = temp_cache("hole-wall");
+    let mut worker = Worker::new(cache.clone(), "gen-composition".into());
+    for anchor in ["corner", "center"] {
+        for (size, at) in [
+            ([100.0, 4.0, 2.0], [0.0, 0.0, 0.0]),
+            ([30.0, 4.0, 2.0], [1.0, 1.0, 1.0]),
+            ([30.0, 4.0, 9.0], [1.0, 1.0, 0.0]),
+        ] {
+            let part = build_part(
+                &mut worker,
+                plan(vec![
+                    json!({"id": "feat:base", "kind": "box", "operation": "add",
+                        "params": {"size": [100.0, 60.0, 5.0], "anchor": anchor}}),
+                    json!({"id": "feat:hole", "kind": "hole", "operation": "cut",
+                        "params": {"diameter": 10.0, "at": [20.0, 20.0]}}),
+                    json!({"id": "feat:bar", "kind": "box", "operation": "add",
+                        "params": {"size": size, "at": at, "anchor": anchor}}),
+                ]),
+            );
+            assert_eq!(
+                part["features"]["feat:hole/wall"].as_array().map(Vec::len),
+                Some(1),
+                "{anchor} {size:?}: {}",
+                part["features"]
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+/// Hole-like cuts publish the same role names on a general solid as they do
+/// on a plain box.
+#[test]
+fn matrix_machined_cuts_on_general_solid_publish_documented_roles() {
+    let cache = temp_cache("machined-roles");
+    let mut worker = Worker::new(cache.clone(), "gen-composition".into());
+    for (kind, params, expected) in [
+        ("hole", json!({"diameter": 6.0, "at": [15.0, 15.0]}), vec![("wall", 1)]),
+        (
+            "hole_pattern",
+            json!({"diameter": 4.0, "at": [10.0, 10.0], "columns": 2, "rows": 1,
+                "spacing_x": 10.0, "spacing_y": 10.0}),
+            vec![("wall", 2)],
+        ),
+        (
+            "counterbore",
+            json!({"diameter": 6.0, "at": [15.0, 15.0], "counterbore_diameter": 10.0,
+                "counterbore_depth": 3.0}),
+            vec![("wall", 1), ("counterbore_wall", 1)],
+        ),
+        (
+            "countersink",
+            json!({"diameter": 6.0, "at": [15.0, 15.0], "countersink_diameter": 10.0}),
+            vec![("wall", 1), ("countersink", 1)],
+        ),
+        (
+            "pocket",
+            json!({"size": [8.0, 6.0], "at": [15.0, 15.0], "depth": 3.0}),
+            vec![("wall", 4), ("floor", 1)],
+        ),
+    ] {
+        let part = build_part(
+            &mut worker,
+            plan(vec![
+                json!({"id": "feat:base", "kind": "box", "operation": "add",
+                    "params": {"size": [40.0, 30.0, 10.0], "anchor": "corner"}}),
+                json!({"id": "feat:lug", "kind": "cylinder", "operation": "add",
+                    "params": {"diameter": 8.0, "height": 10.0, "at": [32.0, 15.0, -5.0], "axis": "z"}}),
+                json!({"id": "feat:cut", "kind": kind, "operation": "cut", "params": params}),
+            ]),
+        );
+        for (role, count) in expected {
+            assert_eq!(
+                part["features"][format!("feat:cut/{role}")].as_array().map(Vec::len),
+                Some(count),
+                "{kind}/{role}: {}",
+                part["features"]
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+/// Counterbore, countersink and pocket depths start at the face under the tool,
+/// not at the highest point of the part.
+#[test]
+fn matrix_machined_cut_depth_starts_at_the_face_under_the_tool() {
+    let cache = temp_cache("cut-depth");
+    let mut worker = Worker::new(cache.clone(), "gen-composition".into());
+    // A 10 mm plate with a boss that stands 20 mm above it.
+    let body = |cut: Value| {
+        plan(vec![
+            json!({"id": "feat:base", "kind": "box", "operation": "add",
+                "params": {"size": [60.0, 30.0, 10.0], "anchor": "corner"}}),
+            json!({"id": "feat:boss", "kind": "cylinder", "operation": "add",
+                "params": {"diameter": 12.0, "height": 25.0, "at": [48.0, 15.0, 5.0], "axis": "z"}}),
+            cut,
+        ])
+    };
+    let solid = 60.0 * 30.0 * 10.0 + PI * 36.0 * 20.0;
+    let bore = PI * 9.0;
+    for (kind, params, removed) in [
+        (
+            "counterbore",
+            json!({"diameter": 6.0, "at": [15.0, 15.0], "counterbore_diameter": 10.0,
+                "counterbore_depth": 3.0}),
+            bore * 7.0 + PI * 25.0 * 3.0,
+        ),
+        (
+            // Over the boss the same depth starts at the boss top.
+            "counterbore",
+            json!({"diameter": 6.0, "at": [48.0, 15.0], "counterbore_diameter": 10.0,
+                "counterbore_depth": 3.0}),
+            bore * 27.0 + PI * 25.0 * 3.0,
+        ),
+        (
+            "countersink",
+            json!({"diameter": 6.0, "at": [15.0, 15.0], "countersink_diameter": 10.0,
+                "angle": 90.0}),
+            bore * 8.0 + PI * 2.0 / 3.0 * (9.0 + 15.0 + 25.0),
+        ),
+        (
+            "pocket",
+            json!({"size": [8.0, 6.0], "at": [15.0, 15.0], "depth": 3.0}),
+            8.0 * 6.0 * 3.0,
+        ),
+    ] {
+        let part = build_part(
+            &mut worker,
+            body(json!({"id": "feat:cut", "kind": kind, "operation": "cut", "params": params})),
+        );
+        assert_close(
+            part["volume"].as_f64().unwrap(),
+            solid - removed,
+            &format!("{kind} at {}", params["at"]),
+        );
+    }
+    // A cut beside the part is an error, not a cut that does nothing.
+    let error = build_error(
+        &mut worker,
+        body(json!({"id": "feat:cut", "kind": "pocket", "operation": "cut",
+            "params": {"size": [8.0, 6.0], "at": [100.0, 15.0], "depth": 3.0}})),
+    );
+    assert_eq!(error["data"]["feature"], "feat:cut", "{error}");
+    assert_eq!(error["data"]["param"], "at", "{error}");
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+/// A hole with a depth stops at that depth, whatever solid it is cut into and
+/// whichever side it opens on.
+#[test]
+fn matrix_blind_holes_stop_at_their_depth() {
+    let cache = temp_cache("blind-holes");
+    let mut worker = Worker::new(cache.clone(), "gen-composition".into());
+    let base = json!({"id": "feat:base", "kind": "box", "operation": "add",
+        "params": {"size": [60.0, 30.0, 10.0], "anchor": "corner"}});
+    let boss = json!({"id": "feat:boss", "kind": "cylinder", "operation": "add",
+        "params": {"diameter": 12.0, "height": 25.0, "at": [48.0, 15.0, 5.0], "axis": "z"}});
+    let post = json!({"id": "feat:base", "kind": "cylinder", "operation": "add",
+        "params": {"diameter": 26.0, "height": 57.0, "at": [0.0, 0.0, 7.0], "axis": "z"}});
+    let plate = 60.0 * 30.0 * 10.0;
+    let bossed = plate + PI * 36.0 * 20.0;
+    let bore = PI * 9.0;
+    for (label, solids, kind, params, volume, cut_middle) in [
+        ("depth alone", vec![&base], "hole",
+            json!({"diameter": 6.0, "depth": 4.0, "at": [15.0, 15.0]}), plate - bore * 4.0, 8.0),
+        ("beside a boss", vec![&base, &boss], "hole",
+            json!({"diameter": 6.0, "depth": 4.0, "through": false, "at": [15.0, 15.0]}),
+            bossed - bore * 4.0, 8.0),
+        ("from below", vec![&base, &boss], "hole",
+            json!({"diameter": 6.0, "depth": 4.0, "at": [15.0, 15.0], "axis": "-z"}),
+            bossed - bore * 4.0, 2.0),
+        ("into a cylinder", vec![&post], "hole",
+            json!({"diameter": 24.3, "depth": 26.5, "through": false, "at": [0.0, 0.0]}),
+            PI * (169.0 * 57.0 - 12.15 * 12.15 * 26.5), 50.75),
+        ("pattern", vec![&base], "hole_pattern",
+            json!({"diameter": 6.0, "depth": 4.0, "at": [10.0, 10.0], "columns": 3, "rows": 2,
+                "spacing_x": 10.0, "spacing_y": 10.0}), plate - bore * 24.0, 8.0),
+        ("pattern from below", vec![&base], "hole_pattern",
+            json!({"diameter": 6.0, "depth": 4.0, "at": [10.0, 10.0], "columns": 3, "rows": 2,
+                "spacing_x": 10.0, "spacing_y": 10.0, "axis": "-z"}), plate - bore * 24.0, 2.0),
+    ] {
+        // Volume and height moment of the uncut solid.
+        let (solid, moment) = match solids.as_slice() {
+            [_, _] => (bossed, plate * 5.0 + (bossed - plate) * 20.0),
+            [only] if **only == post => (PI * 169.0 * 57.0, PI * 169.0 * 57.0 * 35.5),
+            _ => (plate, plate * 5.0),
+        };
+        let mut features = solids.into_iter().cloned().collect::<Vec<_>>();
+        features.push(json!({"id": "feat:cut", "kind": kind, "operation": "cut", "params": params}));
+        let part = build_part(&mut worker, plan(features));
+        assert_close(part["volume"].as_f64().unwrap(), volume, label);
+        for role in ["feat:cut/wall", "feat:cut/floor"] {
+            assert!(
+                part["features"][role].as_array().is_some_and(|faces| !faces.is_empty()),
+                "{label}: {role} in {}", part["features"]
+            );
+        }
+        // The centroid tells which side the hole was cut from.
+        assert_close(
+            part["centroid"][2].as_f64().unwrap(),
+            (moment - (solid - volume) * cut_middle) / volume,
+            &format!("{label}: centroid"),
+        );
+    }
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+/// A box accepts any further cut after its first one.
+#[test]
+fn matrix_box_accepts_cuts_after_the_first() {
+    let cache = temp_cache("second-cuts");
+    let mut worker = Worker::new(cache.clone(), "gen-composition".into());
+    let bore = PI * 9.0 * 10.0;
+    let cuts = |x: f64| {
+        [
+            ("hole", json!({"diameter": 6.0, "at": [x, 15.0]}), bore),
+            ("hole", json!({"diameter": 6.0, "at": [x, 15.0], "depth": 4.0}), PI * 9.0 * 4.0),
+            ("counterbore", json!({"diameter": 6.0, "at": [x, 15.0],
+                "counterbore_diameter": 10.0, "counterbore_depth": 3.0}),
+                bore + PI * 16.0 * 3.0),
+            ("countersink", json!({"diameter": 6.0, "at": [x, 15.0],
+                "countersink_diameter": 10.0, "angle": 90.0}),
+                PI * 9.0 * 8.0 + PI * 2.0 / 3.0 * 49.0),
+            ("pocket", json!({"size": [8.0, 6.0], "at": [x, 15.0], "depth": 3.0}), 144.0),
+        ]
+    };
+    for (first, first_params, first_volume) in cuts(15.0) {
+        for (second, second_params, second_volume) in cuts(45.0) {
+            let part = build_part(
+                &mut worker,
+                plan(vec![
+                    json!({"id": "feat:base", "kind": "box", "operation": "add",
+                        "params": {"size": [60.0, 30.0, 10.0], "anchor": "corner"}}),
+                    json!({"id": "feat:a", "kind": first, "operation": "cut", "params": first_params}),
+                    json!({"id": "feat:b", "kind": second, "operation": "cut", "params": second_params}),
+                ]),
+            );
+            let label = format!("{first} then {second}");
+            assert_close(
+                part["volume"].as_f64().unwrap(),
+                18000.0 - first_volume - second_volume,
+                &label,
+            );
+            for role in ["feat:a/wall", "feat:b/wall"] {
+                assert!(
+                    part["features"][role].as_array().is_some_and(|faces| !faces.is_empty()),
+                    "{label}: {role} in {}", part["features"]
+                );
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(cache);
+}

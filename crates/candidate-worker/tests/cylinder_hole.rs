@@ -206,7 +206,7 @@ fn coaxial_through_hole_on_cylinder_is_exact() {
 }
 
 #[test]
-fn cylinder_hole_outside_overlap_and_blind_are_rejected() {
+fn cylinder_hole_outside_overlap_and_blind_without_depth_are_rejected() {
     let cache = temp_cache("errors");
     let mut worker = Worker::new(cache.clone(), "gen-cylinder-hole".into());
     let outside = request(
@@ -253,7 +253,8 @@ fn cylinder_hole_outside_overlap_and_blind_are_rejected() {
             "generate_mesh": false,
         }),
     );
-    assert_eq!(blind["error"]["data"]["code"], "UNSUPPORTED_OPERATION", "{blind}");
+    assert_eq!(blind["error"]["data"]["code"], "INVALID_PARAMETER", "{blind}");
+    assert_eq!(blind["error"]["data"]["param"], "depth", "{blind}");
     assert_eq!(blind["error"]["data"]["feature"], "feat:hole", "{blind}");
 
     let wrong_axis = request(

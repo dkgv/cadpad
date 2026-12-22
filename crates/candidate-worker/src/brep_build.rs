@@ -3194,12 +3194,50 @@ fn build_holed_box(holed: &crate::primitives::HoledBoxShape) -> Option<BrepShape
     let tool = CylinderShape::new(base_pt, holed.hole.radius, height, axis, &holed.hole.feature_id);
     let result = crate::brep::brep_boolean(
         &Shape::Box(holed.base.clone()),
-        &Shape::Cylinder(tool),
+        &crate::brep::machined_cut_tool(
+            Shape::Cylinder(tool),
+            &holed.hole.feature_id,
+            &[("side", "wall")],
+        ),
         cadpad_kernel::boolean::BooleanOp::Cut,
         &holed.hole.feature_id,
     )
     .ok()?;
     to_brep(&result)
+}
+
+/// Exact B-rep of a box with one counterbore, countersink or pocket: the same
+/// cut made on the plain box, so later features can work on the solid.
+fn build_feature_box(shape: &crate::features::FeatureBoxShape) -> Option<BrepShape> {
+    use crate::features::FeatureBoxKind;
+    let (kind, mut params) = match &shape.kind {
+        FeatureBoxKind::Counterbore { radius, depth } => (
+            "counterbore",
+            serde_json::json!({"counterbore_diameter": radius * 2.0, "counterbore_depth": depth}),
+        ),
+        FeatureBoxKind::Countersink { radius, angle_degrees, .. } => (
+            "countersink",
+            serde_json::json!({"countersink_diameter": radius * 2.0, "angle": angle_degrees}),
+        ),
+        FeatureBoxKind::Pocket { size, at, depth } => (
+            "pocket",
+            serde_json::json!({"size": size, "at": at, "depth": depth}),
+        ),
+        FeatureBoxKind::Offset { .. } => return None,
+    };
+    if let Some(hole) = &shape.hole {
+        params["diameter"] = serde_json::json!(hole.radius * 2.0);
+        params["at"] = serde_json::json!(hole.at);
+        params["axis"] = serde_json::json!(hole.axis.as_str());
+    }
+    let solid = crate::model::apply_machined_cut_brep(
+        &Shape::Box(shape.base.clone()),
+        kind,
+        params.as_object()?,
+        &shape.feature_id,
+    )
+    .ok()?;
+    to_brep(&solid)
 }
 
 /// Exact B-rep of a threaded cylinder: the base cylinder, minus its bore,
@@ -3329,6 +3367,9 @@ pub fn to_brep(shape: &Shape) -> Option<BrepShape> {
     }
     if let Shape::BoxWithHoles(holed) = shape {
         return build_holed_box(holed);
+    }
+    if let Shape::FeatureBox(featured) = shape {
+        return build_feature_box(featured);
     }
     if let Shape::ThreadedCylinder(threaded) = shape {
         return build_threaded_cylinder(threaded);

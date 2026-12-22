@@ -158,7 +158,7 @@ export interface sketch_constraint {
 
 export type NativeOperationKind = "box" | "cylinder" | "sphere" | "cone" | "hole" | "hole_pattern" | "step_import" | "extrude" | "revolve" | "sweep" | "loft" | "thread" | "pattern" | "transform" | "counterbore" | "countersink" | "pocket" | "fillet" | "chamfer" | "shell" | "offset";
 
-export type NativeCapabilities = {"angles": Array<"deg" | "rad">; "document_version": number; "execution_policy": {"approval": string; "export": string; "generated_geometry": string; "generated_logic": string; "native_documents_never_execute_python": boolean;}; "generator_examples": {"api_version": number; "compatibility": string; "examples": Array<{"description": string; "inputs": {"height": {"kind": "parameter"; "parameter": "height";}; "root": {"kind": "parameter"; "parameter": "root";}; "shank": {"kind": "parameter"; "parameter": "shank";}; "tip": {"kind": "parameter"; "parameter": "tip";}; "twist": {"kind": "parameter"; "parameter": "twist";};}; "name": "twisted_blade"; "outputs": Array<"blade" | "shank">; "source": string; "source_digest": "0164ebb5abbce992d88f984b08a7f2bc3099dc56fc3870838d077fab6b3f0fef"; "source_kind": "managed"; "source_path": string;}>; "runtime": "cadpad-bounded-js/1";}; "generators": {"api_version": number; "entry_point": string; "frames": string; "helpers": {"cad.<operation>(key, params, operation?)": string; "cad.emit(key, kind, params, operation?)": string; "cad.feature(key, kind, params, operation?)": string; "cad.lerp(a, b, t)": string; "cad.polar(radius, angle_deg, center?, z?)": string; "cad.rotate2d(point, center, angle_deg)": string; "cad.scale2d(point, center, factor)": string; "cad.vector(x, y, z)": string;}; "limits": {"array_length": number; "call_depth": number; "generated_features": number; "object_keys": number; "output_bytes": number; "source_bytes": number; "steps": number; "string_bytes": number; "wall_time_ms": number;}; "omitted_capabilities": Array<string>; "operations": Array<{"class": "primitive" | "cut" | "finish"; "kind": NativeOperationKind; "operations": Array<"add" | "cut" | "intersect" | "split">; "params": Array<{"default": null | Array<number> | "corner" | "z" | boolean | "auto" | number | "right" | "all" | "top"; "description": string; "maximum": null | number; "minimum": null | number; "name": string; "required": boolean; "type": "lengths3" | "anchor" | "length" | "axis" | "lengths" | "bool" | "count" | "text" | "profile" | "angle" | "path" | "sections" | "angles3" | "edge_selector";}>; "returns": string; "signature": string;}>; "return_contract": {"errors": Array<"GENERATOR_SYNTAX" | "GENERATOR_ERROR" | "GENERATOR_LIMIT" | "GENERATOR_OUTPUT" | "GENERATOR_KEY_COLLISION" | "GENERATOR_INVALID_PARAMETER" | "GENERATOR_SOURCE_MISSING" | "GENERATOR_STORE_CONFLICT" | "GENERATOR_CANCELLED" | "SOURCE_DIGEST_MISMATCH" | "GENERATOR_APPROVAL_REQUIRED" | "UNDECLARED_MEASUREMENT" | "UNSUPPORTED_GENERATOR_API">; "shape": string;}; "runtime": {"id": "cadpad-bounded-js/1"; "state": string;}; "storage": {"examples": string; "examples_version": number; "managed_store": ".cadpad/generators"; "naming": "<sha256>.js"; "rejected": Array<"inline_code" | "arbitrary_path" | "remote_source" | "unknown_field">; "source_contract": string;}; "supported_syntax": Array<string>; "units": {"angle": "deg"; "length": "mm"; "scalar": "unitless";}; "vectors": string;}; "limits": {"document_bytes": number; "expression_bytes": number; "expression_count": number; "expression_list_values": number; "features_per_part": number; "generator_generated_features": number; "generator_source_bytes": number; "generator_steps": number; "occurrences": number; "parameters": number; "parts": number; "worker_metadata_bytes": number;}; "multi_body": {"example": {"cutter_part": {"features": Array<{"id": "feat:profile"; "kind": NativeOperationKind; "params": {"diameter": number; "height": number;};}>; "id": "part:cutter";}; "name": string; "reference": {"expected": "one"; "feature": "feat:hole"; "id": "ref:cutter"; "role": "tool"; "slot": "tool";}; "use": {"kind": NativeOperationKind; "operation": "cut"; "params": {"at": Array<number>; "diameter": number;};};}; "frames": string; "operations": {"add": string; "cut": string; "intersect": string; "split": string;}; "result_selection": Array<"new" | "target" | "all" | "largest">; "tool_consumption": {"lifetime": string; "multi_body": string; "untouched": string;}; "units": {"angle": "deg"; "length": "mm"; "scalar": "unitless";};}; "op_version": number; "operations": Array<{"class": "primitive" | "cut" | "finish"; "description": string; "examples": Array<{"params": Record<string, unknown>;}>; "kind": NativeOperationKind; "operations": Array<"add" | "cut" | "intersect" | "split">; "params": Array<{"default": null | Array<number> | "corner" | "z" | boolean | "auto" | number | "right" | "all" | "top"; "description": string; "maximum": null | number; "minimum": null | number; "name": string; "required": boolean; "type": "lengths3" | "anchor" | "length" | "axis" | "lengths" | "bool" | "count" | "text" | "profile" | "angle" | "path" | "sections" | "angles3" | "edge_selector";}>; "policy": {"cancellation": boolean; "error_codes": Array<"INVALID_PARAMETER" | "UNSUPPORTED_OPERATION" | "MISSING_PARAMETER" | "INVALID_EDIT">; "execution": "isolated_native_worker"; "mutation": "revision_checked_draft"; "published_roles": Array<"top" | "bottom" | "x_min" | "x_max" | "y_min" | "y_max" | "side" | "surface" | "wall" | "body" | "start" | "end" | "inner" | "counterbore_wall" | "countersink" | "floor" | "outer">; "requires_valid_solid": boolean;}; "roles": Array<"top" | "bottom" | "x_min" | "x_max" | "y_min" | "y_max" | "side" | "surface" | "wall" | "body" | "start" | "end" | "inner" | "counterbore_wall" | "countersink" | "floor" | "outer">; "version": number;}>; "protocol": "cadpad-native-1"; "reference_slots": {"roles": {"body": Array<"body" | "side" | "top" | "bottom" | "wall" | "surface" | "inner" | "outer" | "floor" | "start" | "end" | "x_min" | "x_max" | "y_min" | "y_max" | "z_min" | "z_max">; "frame": Array<"frame" | "plane" | "axis" | "origin">; "measurement": Array<"measurement" | "measure" | "width" | "height" | "length" | "diameter" | "radius" | "thickness" | "volume" | "area" | "mass" | "bound">; "output": string; "path": Array<"path" | "guide" | "sweep_path" | "rail">; "profile": Array<"profile" | "section" | "sketch" | "loop">; "tool": Array<"tool" | "cutter" | "tool_body">;}; "rule": string; "slots": Array<"body" | "tool" | "profile" | "path" | "frame" | "measurement" | "output">;}; "runtime": {"alternatives": Array<{"evidence": string; "option": string; "outcome": string;}>; "api_version": number; "chosen": string; "limits": {"array_length": number; "call_depth": number; "generated_features": number; "object_keys": number; "output_bytes": number; "source_bytes": number; "steps": number; "string_bytes": number; "wall_time_ms": number;}; "runtime": "cadpad-bounded-js/1"; "second_engine": string;}; "sketch_constraint_evaluator": {"geometry_operations_may_run_solver": boolean; "scope": string; "status": "definition_only"; "supported": Array<"coincident" | "horizontal" | "vertical" | "distance" | "angle" | "radius" | "tangent" | "equal">;}; "storage": {"approval": string; "managed_store": ".cadpad/generators"; "naming": "<sha256>.js"; "rejects": Array<"inline_code" | "arbitrary_path" | "remote_source" | "unknown_field">;}; "thread_standards": {"compliance_claims": boolean; "note": string; "presets": Array<unknown>;}; "units": Array<"mm" | "cm" | "m" | "in">; "versions": {"document": number; "generator_api": number; "kernel": "cadpad-kernel-0.1"; "operation": number; "plan": number; "runtime": "cadpad-bounded-js/1"; "worker_protocol": "cadpad-native-1";};};
+export type NativeCapabilities = {"angles": Array<"deg" | "rad">; "document_version": number; "execution_policy": {"approval": string; "export": string; "generated_geometry": string; "generated_logic": string; "native_documents_never_execute_python": boolean;}; "generator_examples": {"api_version": number; "compatibility": string; "examples": Array<{"description": string; "inputs": {"height": {"kind": "parameter"; "parameter": "height";}; "root": {"kind": "parameter"; "parameter": "root";}; "shank": {"kind": "parameter"; "parameter": "shank";}; "tip": {"kind": "parameter"; "parameter": "tip";}; "twist": {"kind": "parameter"; "parameter": "twist";};}; "name": "twisted_blade"; "outputs": Array<"blade" | "shank">; "source": string; "source_digest": "0164ebb5abbce992d88f984b08a7f2bc3099dc56fc3870838d077fab6b3f0fef"; "source_kind": "managed"; "source_path": string;}>; "runtime": "cadpad-bounded-js/1";}; "generators": {"api_version": number; "entry_point": string; "frames": string; "helpers": {"cad.<operation>(key, params, operation?)": string; "cad.emit(key, kind, params, operation?)": string; "cad.feature(key, kind, params, operation?)": string; "cad.lerp(a, b, t)": string; "cad.polar(radius, angle_deg, center?, z?)": string; "cad.rotate2d(point, center, angle_deg)": string; "cad.scale2d(point, center, factor)": string; "cad.vector(x, y, z)": string;}; "limits": {"array_length": number; "call_depth": number; "generated_features": number; "object_keys": number; "output_bytes": number; "source_bytes": number; "steps": number; "string_bytes": number; "wall_time_ms": number;}; "omitted_capabilities": Array<string>; "operations": Array<{"class": "primitive" | "cut" | "finish"; "kind": NativeOperationKind; "operations": Array<"add" | "cut" | "intersect" | "split">; "params": Array<{"default": null | Array<number> | "corner" | "z" | boolean | "auto" | number | "right" | "all" | "top"; "description": string; "maximum": null | number; "minimum": null | number; "name": string; "required": boolean; "type": "lengths3" | "anchor" | "length" | "axis" | "lengths" | "bool" | "count" | "text" | "profile" | "angle" | "path" | "sections" | "angles3" | "edge_selector";}>; "returns": string; "signature": string;}>; "return_contract": {"errors": Array<"GENERATOR_SYNTAX" | "GENERATOR_ERROR" | "GENERATOR_LIMIT" | "GENERATOR_OUTPUT" | "GENERATOR_KEY_COLLISION" | "GENERATOR_INVALID_PARAMETER" | "GENERATOR_SOURCE_MISSING" | "GENERATOR_STORE_CONFLICT" | "GENERATOR_CANCELLED" | "SOURCE_DIGEST_MISMATCH" | "GENERATOR_APPROVAL_REQUIRED" | "UNDECLARED_MEASUREMENT" | "UNSUPPORTED_GENERATOR_API">; "shape": string;}; "runtime": {"id": "cadpad-bounded-js/1"; "state": string;}; "storage": {"examples": string; "examples_version": number; "managed_store": ".cadpad/generators"; "naming": "<sha256>.js"; "rejected": Array<"inline_code" | "arbitrary_path" | "remote_source" | "unknown_field">; "source_contract": string;}; "supported_syntax": Array<string>; "units": {"angle": "deg"; "length": "mm"; "scalar": "unitless";}; "vectors": string;}; "limits": {"document_bytes": number; "expression_bytes": number; "expression_count": number; "expression_list_values": number; "features_per_part": number; "generator_generated_features": number; "generator_source_bytes": number; "generator_steps": number; "occurrences": number; "parameters": number; "parts": number; "worker_metadata_bytes": number;}; "multi_body": {"example": {"cutter_part": {"features": Array<{"id": "feat:profile"; "kind": NativeOperationKind; "params": {"diameter": number; "height": number;};}>; "id": "part:cutter";}; "name": string; "reference": {"expected": "one"; "feature": "feat:hole"; "id": "ref:cutter"; "role": "tool"; "slot": "tool";}; "use": {"kind": NativeOperationKind; "operation": "cut"; "params": {"at": Array<number>; "diameter": number;};};}; "frames": string; "operations": {"add": string; "cut": string; "intersect": string; "split": string;}; "result_selection": Array<"new" | "target" | "all" | "largest">; "tool_consumption": {"lifetime": string; "multi_body": string; "untouched": string;}; "units": {"angle": "deg"; "length": "mm"; "scalar": "unitless";};}; "op_version": number; "operations": Array<{"class": "primitive" | "cut" | "finish"; "description": string; "examples": Array<{"params": Record<string, unknown>;}>; "kind": NativeOperationKind; "operations": Array<"add" | "cut" | "intersect" | "split">; "params": Array<{"default": null | Array<number> | "corner" | "z" | boolean | "auto" | number | "right" | "all" | "top"; "description": string; "maximum": null | number; "minimum": null | number; "name": string; "required": boolean; "type": "lengths3" | "anchor" | "length" | "axis" | "lengths" | "bool" | "count" | "text" | "profile" | "angle" | "path" | "sections" | "angles3" | "edge_selector";}>; "policy": {"cancellation": boolean; "error_codes": Array<"INVALID_PARAMETER" | "UNSUPPORTED_OPERATION" | "MISSING_PARAMETER" | "INVALID_EDIT">; "execution": "isolated_native_worker"; "mutation": "revision_checked_draft"; "published_roles": Array<"top" | "bottom" | "x_min" | "x_max" | "y_min" | "y_max" | "side" | "surface" | "wall" | "floor" | "body" | "start" | "end" | "inner" | "counterbore_wall" | "countersink" | "outer">; "requires_valid_solid": boolean;}; "roles": Array<"top" | "bottom" | "x_min" | "x_max" | "y_min" | "y_max" | "side" | "surface" | "wall" | "floor" | "body" | "start" | "end" | "inner" | "counterbore_wall" | "countersink" | "outer">; "version": number;}>; "protocol": "cadpad-native-1"; "reference_slots": {"roles": {"body": Array<"body" | "side" | "top" | "bottom" | "wall" | "surface" | "inner" | "outer" | "floor" | "start" | "end" | "x_min" | "x_max" | "y_min" | "y_max" | "z_min" | "z_max">; "frame": Array<"frame" | "plane" | "axis" | "origin">; "measurement": Array<"measurement" | "measure" | "width" | "height" | "length" | "diameter" | "radius" | "thickness" | "volume" | "area" | "mass" | "bound">; "output": string; "path": Array<"path" | "guide" | "sweep_path" | "rail">; "profile": Array<"profile" | "section" | "sketch" | "loop">; "tool": Array<"tool" | "cutter" | "tool_body">;}; "rule": string; "slots": Array<"body" | "tool" | "profile" | "path" | "frame" | "measurement" | "output">;}; "runtime": {"alternatives": Array<{"evidence": string; "option": string; "outcome": string;}>; "api_version": number; "chosen": string; "limits": {"array_length": number; "call_depth": number; "generated_features": number; "object_keys": number; "output_bytes": number; "source_bytes": number; "steps": number; "string_bytes": number; "wall_time_ms": number;}; "runtime": "cadpad-bounded-js/1"; "second_engine": string;}; "sketch_constraint_evaluator": {"geometry_operations_may_run_solver": boolean; "scope": string; "status": "definition_only"; "supported": Array<"coincident" | "horizontal" | "vertical" | "distance" | "angle" | "radius" | "tangent" | "equal">;}; "storage": {"approval": string; "managed_store": ".cadpad/generators"; "naming": "<sha256>.js"; "rejects": Array<"inline_code" | "arbitrary_path" | "remote_source" | "unknown_field">;}; "thread_standards": {"compliance_claims": boolean; "note": string; "presets": Array<unknown>;}; "units": Array<"mm" | "cm" | "m" | "in">; "versions": {"document": number; "generator_api": number; "kernel": "cadpad-kernel-0.1"; "operation": number; "plan": number; "runtime": "cadpad-bounded-js/1"; "worker_protocol": "cadpad-native-1";};};
 
 export const NATIVE_SCHEMA: Record<string, unknown> = {
   "$defs": {
@@ -1291,7 +1291,7 @@ export const NATIVE_SCHEMA: Record<string, unknown> = {
                       },
                       "axis": {
                         "default": "z",
-                        "description": "Hole axis",
+                        "description": "Hole axis; a blind hole opens on the side it points to (z top, -z bottom)",
                         "enum": [
                           "x",
                           "y",
@@ -1304,7 +1304,7 @@ export const NATIVE_SCHEMA: Record<string, unknown> = {
                       },
                       "depth": {
                         "$ref": "#/$defs/expression",
-                        "description": "Blind hole depth; omit for through",
+                        "description": "Blind hole depth from the surface under the hole; omit for through",
                         "maximum": 10000000,
                         "minimum": 0,
                         "x-cadpad-type": "Length"
@@ -1318,7 +1318,7 @@ export const NATIVE_SCHEMA: Record<string, unknown> = {
                       },
                       "through": {
                         "default": true,
-                        "description": "Cut entirely through the part",
+                        "description": "Cut entirely through the part; false when only depth is given",
                         "type": "boolean",
                         "x-cadpad-type": "Bool"
                       }
@@ -1370,7 +1370,7 @@ export const NATIVE_SCHEMA: Record<string, unknown> = {
                       },
                       "axis": {
                         "default": "z",
-                        "description": "Hole axis",
+                        "description": "Hole axis; blind holes open on the side it points to (z top, -z bottom)",
                         "enum": [
                           "x",
                           "y",
@@ -1390,7 +1390,7 @@ export const NATIVE_SCHEMA: Record<string, unknown> = {
                       },
                       "depth": {
                         "$ref": "#/$defs/expression",
-                        "description": "Blind depth for every hole",
+                        "description": "Blind depth of each hole from the surface under it; omit for through",
                         "maximum": 10000000,
                         "minimum": 0,
                         "x-cadpad-type": "Length"
@@ -1425,7 +1425,7 @@ export const NATIVE_SCHEMA: Record<string, unknown> = {
                       },
                       "through": {
                         "default": true,
-                        "description": "Cut every hole through the part",
+                        "description": "Cut every hole through the part; false when only depth is given",
                         "type": "boolean",
                         "x-cadpad-type": "Bool"
                       }
@@ -3921,7 +3921,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
           },
           {
             "default": null,
-            "description": "Blind hole depth; omit for through",
+            "description": "Blind hole depth from the surface under the hole; omit for through",
             "maximum": 10000000,
             "minimum": 0,
             "name": "depth",
@@ -3939,7 +3939,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
           },
           {
             "default": true,
-            "description": "Cut entirely through the part",
+            "description": "Cut entirely through the part; false when only depth is given",
             "maximum": null,
             "minimum": null,
             "name": "through",
@@ -3948,7 +3948,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
           },
           {
             "default": "z",
-            "description": "Hole axis",
+            "description": "Hole axis; a blind hole opens on the side it points to (z top, -z bottom)",
             "maximum": null,
             "minimum": null,
             "name": "axis",
@@ -4022,7 +4022,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
           },
           {
             "default": true,
-            "description": "Cut every hole through the part",
+            "description": "Cut every hole through the part; false when only depth is given",
             "maximum": null,
             "minimum": null,
             "name": "through",
@@ -4031,7 +4031,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
           },
           {
             "default": null,
-            "description": "Blind depth for every hole",
+            "description": "Blind depth of each hole from the surface under it; omit for through",
             "maximum": 10000000,
             "minimum": 0,
             "name": "depth",
@@ -4040,7 +4040,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
           },
           {
             "default": "z",
-            "description": "Hole axis",
+            "description": "Hole axis; blind holes open on the side it points to (z top, -z bottom)",
             "maximum": null,
             "minimum": null,
             "name": "axis",
@@ -5309,7 +5309,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
         },
         {
           "default": null,
-          "description": "Blind hole depth; omit for through",
+          "description": "Blind hole depth from the surface under the hole; omit for through",
           "maximum": 10000000,
           "minimum": 0,
           "name": "depth",
@@ -5327,7 +5327,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
         },
         {
           "default": true,
-          "description": "Cut entirely through the part",
+          "description": "Cut entirely through the part; false when only depth is given",
           "maximum": null,
           "minimum": null,
           "name": "through",
@@ -5336,7 +5336,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
         },
         {
           "default": "z",
-          "description": "Hole axis",
+          "description": "Hole axis; a blind hole opens on the side it points to (z top, -z bottom)",
           "maximum": null,
           "minimum": null,
           "name": "axis",
@@ -5356,6 +5356,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
         "mutation": "revision_checked_draft",
         "published_roles": [
           "wall",
+          "floor",
           "top",
           "bottom"
         ],
@@ -5363,6 +5364,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
       },
       "roles": [
         "wall",
+        "floor",
         "top",
         "bottom"
       ],
@@ -5445,7 +5447,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
         },
         {
           "default": true,
-          "description": "Cut every hole through the part",
+          "description": "Cut every hole through the part; false when only depth is given",
           "maximum": null,
           "minimum": null,
           "name": "through",
@@ -5454,7 +5456,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
         },
         {
           "default": null,
-          "description": "Blind depth for every hole",
+          "description": "Blind depth of each hole from the surface under it; omit for through",
           "maximum": 10000000,
           "minimum": 0,
           "name": "depth",
@@ -5463,7 +5465,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
         },
         {
           "default": "z",
-          "description": "Hole axis",
+          "description": "Hole axis; blind holes open on the side it points to (z top, -z bottom)",
           "maximum": null,
           "minimum": null,
           "name": "axis",
@@ -5483,6 +5485,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
         "mutation": "revision_checked_draft",
         "published_roles": [
           "wall",
+          "floor",
           "top",
           "bottom"
         ],
@@ -5490,6 +5493,7 @@ export const NATIVE_CAPABILITIES: NativeCapabilities = {
       },
       "roles": [
         "wall",
+        "floor",
         "top",
         "bottom"
       ],

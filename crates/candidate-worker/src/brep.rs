@@ -900,6 +900,19 @@ impl BrepShape {
         self
     }
 
+    /// Publish faces that carry the role `from` under the name `to` as well.
+    fn with_role_aliases(self, aliases: &[(String, String)]) -> Self {
+        let mut roles = self.face_roles.clone();
+        for names in &mut roles {
+            for (from, to) in aliases {
+                if names.contains(from) && !names.contains(to) {
+                    names.push(to.clone());
+                }
+            }
+        }
+        self.with_roles(roles)
+    }
+
     pub fn fingerprint(&self) -> String {
         self.cache().fingerprint.clone()
     }
@@ -1598,6 +1611,25 @@ pub fn roles_after_boolean(
 /// Tolerance used when comparing source and kernel face descriptions.
 pub(crate) const MATCH_TOLERANCE: f64 = if TOL_MM > 1.0e-6 { TOL_MM } else { 1.0e-6 };
 
+/// The tool of a hole-like cut. The faces it leaves behind are published under
+/// the feature's own role names (`wall`, `floor`, ...), as they are when the
+/// same cut is made analytically, so a reference keeps resolving whichever way
+/// the solid is built. The primitive's names stay for documents that use them.
+pub(crate) fn machined_cut_tool(
+    tool: crate::primitives::Shape,
+    feature_id: &str,
+    aliases: &[(&str, &str)],
+) -> crate::primitives::Shape {
+    let Some(brep) = crate::brep_build::to_brep(&tool) else {
+        return tool;
+    };
+    let aliases = aliases
+        .iter()
+        .map(|(from, to)| (format!("{feature_id}/{from}"), format!("{feature_id}/{to}")))
+        .collect::<Vec<_>>();
+    crate::primitives::Shape::Brep(Box::new(brep.with_role_aliases(&aliases)))
+}
+
 /// Execute a B-rep boolean operation between two shapes using `cadpad-kernel`.
 ///
 /// Converts both operands via [`crate::brep_build::to_brep`], merges them into
@@ -1670,6 +1702,53 @@ fn brep_boolean_from_breps(
     op: cadpad_kernel::boolean::BooleanOp,
     feature_id: &str,
 ) -> Result<BrepShape, WorkerError> {
+    try_brep_boolean(a, b, op, feature_id)?.ok_or_else(|| {
+        WorkerError::new(
+            "BUILD_FAILED",
+            format!(
+                "Feature `{feature_id}` boolean {} produced an empty solid",
+                op.name()
+            ),
+        )
+        .feature(feature_id)
+    })
+}
+
+/// Bounds of the part of `solid` that lies inside `region`, or `None` when
+/// they share no volume.
+pub(crate) fn bounds_inside(
+    solid: &crate::primitives::Shape,
+    region: &crate::primitives::Shape,
+    feature_id: &str,
+) -> Result<Option<Bounds>, WorkerError> {
+    let convert = |shape: &crate::primitives::Shape| {
+        crate::brep_build::to_brep(shape).ok_or_else(|| {
+            WorkerError::new(
+                "UNSUPPORTED_OPERATION",
+                format!(
+                    "Feature `{feature_id}` operates on a {}; it cannot be converted to a B-rep solid by the candidate kernel",
+                    shape.kind()
+                ),
+            )
+            .feature(feature_id)
+        })
+    };
+    let shared = try_brep_boolean(
+        &convert(solid)?,
+        &convert(region)?,
+        cadpad_kernel::boolean::BooleanOp::Common,
+        feature_id,
+    )?;
+    Ok(shared.map(|shared| crate::primitives::Shape::Brep(Box::new(shared)).bounds()))
+}
+
+/// Run a boolean on converted operands; `None` is an empty result.
+fn try_brep_boolean(
+    a: &BrepShape,
+    b: &BrepShape,
+    op: cadpad_kernel::boolean::BooleanOp,
+    feature_id: &str,
+) -> Result<Option<BrepShape>, WorkerError> {
     let combined = combined_operands(a, b);
     let _ = cadpad_kernel::boolean::take_boolean_stage_times();
     let started = Instant::now();
@@ -1711,16 +1790,9 @@ fn brep_boolean_from_breps(
     })?;
     let roles = roles_after_boolean(a, b, &combined, &result);
     let Some(root) = result.shape else {
-        return Err(WorkerError::new(
-            "BUILD_FAILED",
-            format!(
-                "Feature `{feature_id}` boolean {} produced an empty solid",
-                op.name()
-            ),
-        )
-        .feature(feature_id));
+        return Ok(None);
     };
-    BrepShape::new_intermediate(feature_id, result.topology, root, roles)
+    BrepShape::new_intermediate(feature_id, result.topology, root, roles).map(Some)
 }
 
 /// Split `existing` by `tool` into `Cut` (`A \ B`) and `Common` (`A ∩ B`)

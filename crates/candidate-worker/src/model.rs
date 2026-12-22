@@ -3153,15 +3153,19 @@ fn process_feature(
         };
         if kind == "hole_pattern" {
             return match existing {
-                Shape::Box(base) => parse_hole_pattern(base, params, &feature_id)
-                    .map(Shape::ProfiledBox)
-                    .map(Some),
+                Shape::Box(base) if parse_blind_depth(params, &feature_id)?.is_none() => {
+                    parse_hole_pattern(base, params, &feature_id)
+                        .map(Shape::ProfiledBox)
+                        .map(Some)
+                }
                 _ => apply_hole_pattern_brep(existing, params, &feature_id).map(Some),
             };
         }
         if kind == "hole" {
             let hole = parse_hole(params, &feature_id)?;
             return match existing {
+                // The analytic holed shapes below are all through-cut.
+                _ if !hole.through => cut_hole_brep(existing, &hole).map(Some),
                 Shape::Box(base) => {
                     validate_outer_circle(base, &hole, hole.radius, &feature_id)?;
                     Ok(Some(Shape::BoxWithHoles(HoledBoxShape {
@@ -3180,16 +3184,9 @@ fn process_feature(
                     let updated = rotor.with_bore(hole, &feature_id)?;
                     Ok(Some(Shape::Rotor(updated)))
                 }
-                Shape::BoxWithHoles(holed) => {
-                    if holed.hole.positive_axis() != Axis::Z || hole.positive_axis() != Axis::Z {
-                        return Err(WorkerError::new(
-                            "UNSUPPORTED_OPERATION",
-                            format!(
-                                "Feature `{feature_id}` adds a second hole; only z-axis through holes can accumulate on a box"
-                            ),
-                        )
-                        .feature(&feature_id));
-                    }
+                Shape::BoxWithHoles(holed)
+                    if holed.hole.positive_axis() == Axis::Z && hole.positive_axis() == Axis::Z =>
+                {
                     let holes = vec![
                         crate::finish::ProfiledHole {
                             feature_id: holed.hole.feature_id.clone(),
@@ -3206,25 +3203,16 @@ fn process_feature(
                         .map(Shape::ProfiledBox)
                         .map(Some)
                 }
-                Shape::ProfiledBox(profiled) => {
+                Shape::ProfiledBox(profiled)
+                    if hole.positive_axis() == Axis::Z
+                        && matches!(
+                            profiled.kind,
+                            crate::finish::ProfiledBoxKind::MultiHole { .. }
+                        ) =>
+                {
                     let crate::finish::ProfiledBoxKind::MultiHole { holes } = &profiled.kind else {
-                        return Err(WorkerError::new(
-                            "UNSUPPORTED_OPERATION",
-                            format!(
-                                "Feature `{feature_id}` cuts already-machined geometry; only one cut feature is supported by the candidate kernel"
-                            ),
-                        )
-                        .feature(&feature_id));
+                        unreachable!("guarded by the match arm")
                     };
-                    if hole.positive_axis() != Axis::Z {
-                        return Err(WorkerError::new(
-                            "UNSUPPORTED_OPERATION",
-                            format!(
-                                "Feature `{feature_id}` adds a hole; only z-axis through holes can accumulate on a box"
-                            ),
-                        )
-                        .feature(&feature_id));
-                    }
                     let mut holes = holes.clone();
                     holes.push(crate::finish::ProfiledHole {
                         feature_id: hole.feature_id.clone(),
@@ -3235,56 +3223,11 @@ fn process_feature(
                         .map(Shape::ProfiledBox)
                         .map(Some)
                 }
-                Shape::FeatureBox(_) => Err(WorkerError::new(
-                    "UNSUPPORTED_OPERATION",
-                    format!(
-                        "Feature `{feature_id}` cuts already-machined geometry; only one cut feature is supported by the candidate kernel"
-                    ),
-                )
-                .feature(&feature_id)),
-                _ => {
-                    let bounds = existing.bounds();
-                    let ai = hole.axis.index();
-                    let span = (bounds.max[ai] - bounds.min[ai]).abs().max(1.0) + 2.0;
-                    let mut base = hole.at;
-                    base[ai] = bounds.min[ai] - 1.0;
-                    let tool = CylinderShape::new(
-                        base,
-                        hole.radius,
-                        span,
-                        positive_axis(hole.axis),
-                        &feature_id,
-                    );
-                    crate::brep::brep_boolean(
-                        existing,
-                        &Shape::Cylinder(tool),
-                        cadpad_kernel::boolean::BooleanOp::Cut,
-                        &feature_id,
-                    )
-                    .map(Some)
-                }
+                _ => cut_hole_brep(existing, &hole).map(Some),
             };
         }
         let base = match existing {
             Shape::Box(base) => base.clone(),
-            Shape::BoxWithHoles(_) | Shape::ProfiledBox(_) => {
-                return Err(WorkerError::new(
-                    "UNSUPPORTED_OPERATION",
-                    format!(
-                        "Feature `{feature_id}` cuts already-machined geometry; only one cut feature is supported by the candidate kernel"
-                    ),
-                )
-                .feature(&feature_id));
-            }
-            Shape::FeatureBox(_) => {
-                return Err(WorkerError::new(
-                    "UNSUPPORTED_OPERATION",
-                    format!(
-                        "Feature `{feature_id}` cuts already-machined geometry; only one cut feature is supported by the candidate kernel"
-                    ),
-                )
-                .feature(&feature_id));
-            }
             _ => {
                 return apply_machined_cut_brep(existing, kind, params, &feature_id).map(Some);
             }
@@ -4670,33 +4613,104 @@ fn apply_hole_pattern_brep(
         )
         .feature(feature_id));
     }
-    let bounds = existing.bounds();
-    let ai = axis.index();
-    let span = (bounds.max[ai] - bounds.min[ai]).abs().max(1.0) + 2.0;
-    let pos_axis = positive_axis(axis);
-    let (u, v, _) = axis.basis();
-    let radius = diameter * 0.5;
+    let depth = parse_blind_depth(params, feature_id)?;
+    // The grid runs the same way whichever side the holes open on.
+    let (u, v, _) = if depth.is_some() { positive_axis(axis) } else { axis }.basis();
     let mut current = existing.clone();
     for row in 0..rows {
         for column in 0..columns {
-            let mut center = add(
-                add(at, scale(u, column as f64 * spacing_x)),
-                scale(v, row as f64 * spacing_y),
-            );
-            center[ai] = bounds.min[ai] - 1.0;
-            let tool = CylinderShape::new(center, radius, span, pos_axis, feature_id);
-            current = crate::brep::brep_boolean(
-                &current,
-                &Shape::Cylinder(tool),
-                cadpad_kernel::boolean::BooleanOp::Cut,
-                feature_id,
-            )?;
+            let hole = HoleSpec {
+                feature_id: feature_id.to_owned(),
+                at: add(
+                    add(at, scale(u, column as f64 * spacing_x)),
+                    scale(v, row as f64 * spacing_y),
+                ),
+                radius: diameter * 0.5,
+                axis,
+                through: depth.is_none(),
+                depth,
+            };
+            current = cut_hole_brep(&current, &hole)?;
         }
     }
     Ok(current)
 }
 
-fn apply_machined_cut_brep(
+/// Level of the face a tool enters through along the `ai` axis: the outermost
+/// material inside the tool's own footprint, on the high side or, with
+/// `from_low`, on the low side. The end of the whole body is not it when
+/// something taller stands elsewhere on the part.
+/// `column(low, height)` is the footprint swept over that range.
+fn entry_level(
+    existing: &Shape,
+    ai: usize,
+    from_low: bool,
+    feature_id: &str,
+    column: impl Fn(f64, f64) -> Shape,
+) -> Result<f64, WorkerError> {
+    let bounds = existing.bounds();
+    let height = bounds.max[ai] - bounds.min[ai] + 2.0;
+    let column = column(bounds.min[ai] - 1.0, height);
+    let Some(inside) = crate::brep::bounds_inside(existing, &column, feature_id)? else {
+        return Err(WorkerError::invalid_parameter(
+            "at",
+            format!("Feature `{feature_id}` does not meet the part at this position"),
+        )
+        .feature(feature_id));
+    };
+    let (found, end) = if from_low {
+        (inside.min[ai], bounds.min[ai])
+    } else {
+        (inside.max[ai], bounds.max[ai])
+    };
+    // The usual case is exactly the body's end; do not let rounding move it.
+    Ok(if (found - end).abs() <= TOL_MM { end } else { found })
+}
+
+/// Cut a round hole into any solid. A through hole spans the whole body. A
+/// blind one starts at the surface under it: on the high side for a positive
+/// axis and on the low side for a negative one.
+fn cut_hole_brep(existing: &Shape, hole: &HoleSpec) -> Result<Shape, WorkerError> {
+    let feature_id = hole.feature_id.as_str();
+    let ai = hole.axis_index();
+    let cylinder = |low: f64, height: f64| {
+        let mut base = hole.at;
+        base[ai] = low;
+        Shape::Cylinder(CylinderShape::new(
+            base,
+            hole.radius,
+            height,
+            hole.positive_axis(),
+            feature_id,
+        ))
+    };
+    let (tool, floor) = match hole.depth.filter(|_| !hole.through) {
+        None => {
+            let bounds = existing.bounds();
+            let span = (bounds.max[ai] - bounds.min[ai]).abs().max(1.0) + 2.0;
+            (cylinder(bounds.min[ai] - 1.0, span), None)
+        }
+        Some(depth) => {
+            let from_low = hole.axis != hole.positive_axis();
+            let entry = entry_level(existing, ai, from_low, feature_id, cylinder)?;
+            if from_low {
+                (cylinder(entry - 1.0, depth + 1.0), Some("top"))
+            } else {
+                (cylinder(entry - depth, depth + 1.0), Some("bottom"))
+            }
+        }
+    };
+    let mut aliases = vec![("side", "wall")];
+    aliases.extend(floor.map(|end| (end, "floor")));
+    crate::brep::brep_boolean(
+        existing,
+        &crate::brep::machined_cut_tool(tool, feature_id, &aliases),
+        cadpad_kernel::boolean::BooleanOp::Cut,
+        feature_id,
+    )
+}
+
+pub(crate) fn apply_machined_cut_brep(
     existing: &Shape,
     kind: &str,
     params: &Map<String, Value>,
@@ -4721,6 +4735,11 @@ fn apply_machined_cut_brep(
             }
             let ai = hole.axis.index();
             let pos_axis = positive_axis(hole.axis);
+            let entry = entry_level(existing, ai, false, feature_id, |low, height| {
+                let mut base = hole.at;
+                base[ai] = low;
+                Shape::Cylinder(CylinderShape::new(base, radius, height, pos_axis, feature_id))
+            })?;
             let span = (bounds.max[ai] - bounds.min[ai]).abs().max(1.0) + 2.0;
             let mut through_base = hole.at;
             through_base[ai] = bounds.min[ai] - 1.0;
@@ -4728,17 +4747,17 @@ fn apply_machined_cut_brep(
                 CylinderShape::new(through_base, hole.radius, span, pos_axis, feature_id);
             let after_hole = crate::brep::brep_boolean(
                 existing,
-                &Shape::Cylinder(through_tool),
+                &crate::brep::machined_cut_tool(Shape::Cylinder(through_tool), feature_id, &[("side", "wall")]),
                 cadpad_kernel::boolean::BooleanOp::Cut,
                 feature_id,
             )?;
             let mut cb_base = hole.at;
-            cb_base[ai] = bounds.max[ai] - depth;
+            cb_base[ai] = entry - depth;
             let cb_tool =
                 CylinderShape::new(cb_base, radius, depth + 1.0, pos_axis, feature_id);
             crate::brep::brep_boolean(
                 &after_hole,
-                &Shape::Cylinder(cb_tool),
+                &crate::brep::machined_cut_tool(Shape::Cylinder(cb_tool), feature_id, &[("side", "counterbore_wall")]),
                 cadpad_kernel::boolean::BooleanOp::Cut,
                 feature_id,
             )
@@ -4782,6 +4801,11 @@ fn apply_machined_cut_brep(
             }
             let ai = hole.axis.index();
             let pos_axis = positive_axis(hole.axis);
+            let entry = entry_level(existing, ai, false, feature_id, |low, height| {
+                let mut base = hole.at;
+                base[ai] = low;
+                Shape::Cylinder(CylinderShape::new(base, radius, height, pos_axis, feature_id))
+            })?;
             let span = (bounds.max[ai] - bounds.min[ai]).abs().max(1.0) + 2.0;
             let mut through_base = hole.at;
             through_base[ai] = bounds.min[ai] - 1.0;
@@ -4789,12 +4813,12 @@ fn apply_machined_cut_brep(
                 CylinderShape::new(through_base, hole.radius, span, pos_axis, feature_id);
             let after_hole = crate::brep::brep_boolean(
                 existing,
-                &Shape::Cylinder(through_tool),
+                &crate::brep::machined_cut_tool(Shape::Cylinder(through_tool), feature_id, &[("side", "wall")]),
                 cadpad_kernel::boolean::BooleanOp::Cut,
                 feature_id,
             )?;
             let mut cone_base = hole.at;
-            cone_base[ai] = bounds.max[ai] - depth;
+            cone_base[ai] = entry - depth;
             let cs_tool = ConeShape::new(
                 cone_base,
                 hole.radius,
@@ -4805,7 +4829,7 @@ fn apply_machined_cut_brep(
             );
             crate::brep::brep_boolean(
                 &after_hole,
-                &Shape::Cone(cs_tool),
+                &crate::brep::machined_cut_tool(Shape::Cone(cs_tool), feature_id, &[("side", "countersink")]),
                 cadpad_kernel::boolean::BooleanOp::Cut,
                 feature_id,
             )
@@ -4845,14 +4869,28 @@ fn apply_machined_cut_brep(
             let at = parse_at(params, feature_id)?;
             let half_x = size[0] * 0.5;
             let half_y = size[1] * 0.5;
-            let tool = BoxShape {
-                min: [at[0] - half_x, at[1] - half_y, bounds.max[2] - depth],
-                max: [at[0] + half_x, at[1] + half_y, bounds.max[2] + 1.0],
+            let prism = |low: f64, height: f64| BoxShape {
+                min: [at[0] - half_x, at[1] - half_y, low],
+                max: [at[0] + half_x, at[1] + half_y, low + height],
                 feature_id: feature_id.to_owned(),
             };
+            let entry = entry_level(existing, 2, false, feature_id, |low, height| {
+                Shape::Box(prism(low, height))
+            })?;
+            let tool = prism(entry - depth, depth + 1.0);
             crate::brep::brep_boolean(
                 existing,
-                &Shape::Box(tool),
+                &crate::brep::machined_cut_tool(
+                    Shape::Box(tool),
+                    feature_id,
+                    &[
+                        ("bottom", "floor"),
+                        ("x_min", "wall"),
+                        ("x_max", "wall"),
+                        ("y_min", "wall"),
+                        ("y_max", "wall"),
+                    ],
+                ),
                 cadpad_kernel::boolean::BooleanOp::Cut,
                 feature_id,
             )
@@ -6731,6 +6769,10 @@ fn parse_spacing(
     name: &str,
     feature_id: &str,
 ) -> Result<f64, WorkerError> {
+    // Not needed for a single row or column; callers check it when it is.
+    if params.get(name).is_none_or(Value::is_null) {
+        return Ok(0.0);
+    }
     params
         .get(name)
         .and_then(Value::as_f64)
@@ -6798,12 +6840,15 @@ fn parse_hole_pattern(
     crate::finish::ProfiledBoxShape::hole_pattern(base, diameter * 0.5, centers, feature_id)
 }
 
-fn parse_hole(params: &Map<String, Value>, feature_id: &str) -> Result<HoleSpec, WorkerError> {
-    let diameter = parse_length(params, "diameter", feature_id, false)?;
-    let at = parse_at(params, feature_id)?;
-    let axis = parse_axis(params, feature_id)?;
+/// Depth of a blind hole, or `None` for a through hole. A `depth` on its own
+/// makes the hole blind; an explicit `through` decides otherwise.
+fn parse_blind_depth(
+    params: &Map<String, Value>,
+    feature_id: &str,
+) -> Result<Option<f64>, WorkerError> {
+    let given = |name: &str| params.get(name).is_some_and(|value| !value.is_null());
     let through = match params.get("through") {
-        None | Some(Value::Null) => true,
+        None | Some(Value::Null) => !given("depth"),
         Some(Value::Bool(value)) => *value,
         Some(_) => {
             return Err(WorkerError::invalid_parameter(
@@ -6813,30 +6858,25 @@ fn parse_hole(params: &Map<String, Value>, feature_id: &str) -> Result<HoleSpec,
             .feature(feature_id));
         }
     };
-    let depth = match params.get("depth") {
-        None | Some(Value::Null) => None,
-        Some(value) => Some(
-            value
-                .as_f64()
-                .filter(|value| value.is_finite() && *value > 0.0)
-                .ok_or_else(|| {
-                    WorkerError::invalid_parameter(
-                        "depth",
-                        format!("Feature `{feature_id}` parameter `depth` must be positive"),
-                    )
-                    .feature(feature_id)
-                })?,
-        ),
-    };
-    if !through {
-        return Err(WorkerError::new(
-            "UNSUPPORTED_OPERATION",
-            format!(
-                "Feature `{feature_id}` is a blind hole; the candidate kernel supports through holes on boxes and cylinders"
-            ),
+    if through {
+        return Ok(None);
+    }
+    if !given("depth") {
+        return Err(WorkerError::invalid_parameter(
+            "depth",
+            format!("Feature `{feature_id}` is a blind hole and needs a positive `depth`"),
         )
         .feature(feature_id));
     }
+    parse_length(params, "depth", feature_id, false).map(Some)
+}
+
+fn parse_hole(params: &Map<String, Value>, feature_id: &str) -> Result<HoleSpec, WorkerError> {
+    let diameter = parse_length(params, "diameter", feature_id, false)?;
+    let at = parse_at(params, feature_id)?;
+    let axis = parse_axis(params, feature_id)?;
+    let depth = parse_blind_depth(params, feature_id)?;
+    let through = depth.is_none();
     Ok(HoleSpec {
         feature_id: feature_id.to_owned(),
         at,

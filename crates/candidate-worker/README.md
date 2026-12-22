@@ -69,8 +69,12 @@ Supported methods:
     box with exact volume/area, one cylindrical wall face per hole keyed to its
     own `<feature>/wall` role, `<feature>/top|bottom` roles and base
     `x_min|x_max|y_min|y_max|top|bottom` roles; feature insertion/reordering
-    keeps each feature's wall role bound to its feature id. Blind holes,
-    overlapping holes and second holes on non-z axes fail explicitly.
+    keeps each feature's wall role bound to its feature id. Overlapping
+    z-axis through holes fail explicitly. `params.depth` without `through`, or
+    with `through: false`, makes a blind hole on any solid: it starts at the
+    surface under the hole, on the high side for a positive axis and the low
+    side for a negative one, and adds a `<feature>/floor` role. Blind holes,
+    second holes on other axes and any cut after a machined one are B-rep cuts.
     A box `operation: "cut"` after that hole removes the cylindrical hole when
     the cut box contains the whole cylinder through the full thickness: the
     result is an exact box subtraction with base roles, `<cut>/surface` cut
@@ -149,7 +153,7 @@ Supported methods:
     `pi*(R^2 - r^2)*H`, cylinder bounds, faces
     `<cylinder>/side|top|bottom`, hoisted `top|bottom`, `<hole>/wall` and a
     watertight mesh; the wall face inspects as a `CYLINDER` of radius `r`.
-    Blind holes, differently oriented holes and holes not fully inside the
+    Differently oriented through holes and through holes not fully inside the
     cylinder cross-section (outside, overlapping or tangent to the outer wall)
     fail explicitly. `operation: "cut"` on a `cylinder` also accepts a
     coaxial through `cylinder` tool and produces the same exact annular

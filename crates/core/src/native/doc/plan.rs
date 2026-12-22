@@ -1116,7 +1116,14 @@ pub(super) fn resolve_feature_params(
             .params
             .get(param.name)
             .cloned()
-            .or_else(|| default_value(param));
+            .or_else(|| {
+                // A depth on its own asks for a blind hole; the `through`
+                // default must not override it.
+                let blind = param.name == "through"
+                    && matches!(feature.kind.as_str(), "hole" | "hole_pattern")
+                    && feature.params.get("depth").is_some_and(|depth| !depth.is_null());
+                if blind { Some(json!(false)) } else { default_value(param) }
+            });
         let Some(value) = value else {
             if param.required {
                 return Err(invalid(
