@@ -161,6 +161,11 @@ pub(crate) const INCIRCLE_FILTER_FACTOR: f64 =
 pub(crate) const HELIX_RESOLUTION_MM: f64 = 1e-12;
 /// Minimum radial clearance of a helical profile from its axis.
 pub(crate) const HELIX_AXIS_CLEARANCE_MM: f64 = 1e-9;
+/// Widening of a helical patch when intersecting it with a line; the caller
+/// applies the exact trim test.
+pub(crate) const HELIX_LINE_MARGIN_MM: f64 = 1e-3;
+/// Most turns one monotonic stretch of a line may cross.
+pub(crate) const HELIX_MAX_LINE_TURNS: f64 = 65_536.0;
 /// Relative tolerance for recognizing straight sides of a sampled UV strip.
 pub(crate) const STRIP_RELATIVE_TOLERANCE: f64 = 1e-9;
 /// Absolute and span-relative limits when joining sampled parameter curves.

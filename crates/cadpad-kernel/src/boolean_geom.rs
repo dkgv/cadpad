@@ -17,7 +17,7 @@ use crate::geom::{CurveGeom, SurfaceGeom};
 use crate::math::{Aabb3, Direction3, Point2, Point3, Transform3, Vector3};
 use crate::spatial::expand_aabb;
 use crate::surfaces::{ParameterCurve, Surface as GeomSurface};
-use crate::tolerance::{ANGULAR_TOLERANCE_RAD, CONFUSION_TOLERANCE_MM};
+use crate::tolerance::{ANGULAR_TOLERANCE_RAD, CONFUSION_TOLERANCE_MM, HELIX_LINE_MARGIN_MM};
 
 /// Linear coincidence tolerance of the general path.
 pub(crate) const TOL: f64 = CONFUSION_TOLERANCE_MM;
@@ -628,6 +628,18 @@ pub(crate) fn curve_surface_roots(c: &WCurve, t0: f64, t1: f64, s: &WSurf) -> Ve
     if gs.iter().all(|v| v.abs() <= TOL * 4.0) {
         return roots;
     }
+    if let (CurveGeom::Line(line), SurfaceGeom::Helical(h)) = (&c.geom, &s.geom) {
+        // Sampling skips turns of a long thread; solve for each one.
+        roots = h.line_parameters(
+            line.origin,
+            line.direction,
+            t0.min(t1),
+            t0.max(t1),
+            HELIX_LINE_MARGIN_MM,
+        );
+        roots.extend([t0, t1].into_iter().filter(|&t| g(t).abs() <= TOL));
+        return distinct_roots(c, roots);
+    }
     if gs[0].abs() <= TOL {
         roots.push(t0);
     }
@@ -660,6 +672,11 @@ pub(crate) fn curve_surface_roots(c: &WCurve, t0: f64, t1: f64, s: &WSurf) -> Ve
         }
     }
     roots.retain(|&t| g(t).abs() <= TOL * 4.0);
+    distinct_roots(c, roots)
+}
+
+/// Sort roots and drop repeats of the same point.
+fn distinct_roots(c: &WCurve, mut roots: Vec<f64>) -> Vec<f64> {
     roots.sort_by(|a, b| a.total_cmp(b));
     let mut out: Vec<f64> = Vec::with_capacity(roots.len());
     for t in roots {
@@ -1415,5 +1432,35 @@ impl GeomSurface for BoundedSurf<'_> {
             surf: self.surf,
             domain: self.domain,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::surfaces::HelicalSurface;
+
+    /// A ray near the axis of a long thread crosses one flank once per turn.
+    #[test]
+    fn a_ray_meets_every_turn_of_a_long_thread() {
+        let unit = |x, y, z| Direction3::new(Vector3::new(x, y, z)).unwrap();
+        let (turns, lead) = (72, 2.0);
+        let flank = HelicalSurface::new(
+            crate::math::Axis3::new(Point3::new(0.0, 0.0, 0.0), unit(1.0, 0.0, 0.0)),
+            unit(0.0, 1.0, 0.0),
+            5.2,
+            lead,
+            1.0,
+            f64::from(turns) * lead,
+            [[-0.3, 1.44], [2.8, 0.96]],
+        )
+        .unwrap();
+        let ray = WCurve::new(CurveGeom::Line(crate::curves::Line::new(
+            Point3::new(-10.0, 6.0, 0.5),
+            unit(1.0, 0.001, 0.0),
+        )));
+        let roots = curve_surface_roots(&ray, 0.0, 170.0, &WSurf::new(SurfaceGeom::Helical(flank)));
+        assert_eq!(roots.len(), turns as usize);
+        assert!(roots.windows(2).all(|w| (w[1] - w[0] - lead).abs() < 0.01));
     }
 }

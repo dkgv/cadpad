@@ -1939,3 +1939,80 @@ fn g6_4_coincident_and_tangent_surfaces() {
         }
     }
 }
+
+/// A line may cross a helical patch once per turn. Compare the isolated
+/// crossings with sign changes of the turn number sampled far below the lead.
+#[test]
+fn line_meets_every_turn_of_a_helical_surface() {
+    use cadpad_kernel::surfaces::HelicalSurface;
+    let mut state = 0x9e37_79b9_u64;
+    let mut random = |lo: f64, hi: f64| {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        lo + (hi - lo) * ((state >> 33) as f64 / (1u64 << 31) as f64)
+    };
+    let axis = Axis3::new(point3(3.0, -2.0, 1.0), direction(vec3(0.2, 0.3, 1.0)));
+    let (mut total, mut busiest) = (0, 0);
+    // Sloped both ways and radial flanks, left- and right-handed.
+    for (profile, hand) in [
+        ([[-0.3, 1.44], [2.5, 0.96]], 1.0),
+        ([[-0.3, 0.0], [2.5, 0.48]], -1.0),
+        ([[2.5, 0.4], [-0.3, 0.4]], 1.0),
+    ] {
+        let s = HelicalSurface::new(axis, direction(vec3(1.0, 0.0, 0.0)), 5.2, 2.0, hand, 145.0, profile)
+            .unwrap();
+        for case in 0..60 {
+            let from = axis.origin
+                + axis.direction.as_vector() * random(5.0, 140.0)
+                + vec3(random(-7.0, 7.0), random(-7.0, 7.0), 0.0);
+            // Every third line runs nearly along the axis and meets many turns.
+            let mut dir = vec3(random(-1.0, 1.0), random(-1.0, 1.0), random(-1.0, 1.0));
+            if case % 3 == 0 {
+                dir = axis.direction.as_vector() + dir * 0.05;
+            }
+            let dir = direction(dir);
+            let roots = s.line_parameters(from, dir, -200.0, 200.0, 0.0);
+            assert!(roots.windows(2).all(|w| w[0] < w[1]));
+            for &t in &roots {
+                let p = from + dir.as_vector() * t;
+                let (u, v) = s.inverse(p).unwrap();
+                assert!(s.eval(u, v).distance(p) < 1e-9, "root off the surface");
+                assert!((-1e-9..=1.0 + 1e-9).contains(&v) && (-1e-9..=145.0 + 1e-9).contains(&u));
+            }
+            // Signed axial gap to the nearest ruling, valid inside the band.
+            let gap = |t: f64| {
+                let p = from + dir.as_vector() * t;
+                let (u, v) = s.inverse(p)?;
+                let rel = p - axis.origin;
+                let z = rel.dot(axis.direction.as_vector());
+                let rho = (rel - axis.direction.as_vector() * z).length();
+                let w = (rho - 5.2 - profile[0][0]) / (profile[1][0] - profile[0][0]);
+                let ruling = profile[0][1] + (profile[1][1] - profile[0][1]) * w;
+                let g = z - u - ruling;
+                let g = g - (g / 2.0).round() * 2.0;
+                let on = (0.0..=1.0).contains(&w) && (0.0..=145.0).contains(&(z - g - ruling));
+                (on && v.is_finite()).then_some(g)
+            };
+            let steps = 400_000;
+            let mut count = 0;
+            let mut last = None;
+            for i in 0..=steps {
+                let now = gap(-200.0 + 400.0 * f64::from(i) / f64::from(steps));
+                if let (Some(a), Some(b)) = (last, now) {
+                    let (a, b): (f64, f64) = (a, b);
+                    if (a < 0.0) != (b < 0.0) && (a - b).abs() < 1.0 {
+                        count += 1;
+                    }
+                }
+                last = now;
+            }
+            assert!(
+                roots.len().abs_diff(count) <= 1,
+                "case {case}: {} roots, sampled {count}",
+                roots.len()
+            );
+            total += roots.len();
+            busiest = busiest.max(roots.len());
+        }
+    }
+    assert!(total > 500 && busiest > 20, "{total} crossings, at most {busiest}");
+}

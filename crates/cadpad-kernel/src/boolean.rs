@@ -3971,6 +3971,9 @@ struct CFace {
     /// Chords of the curved trim pcurves, as `trim_sagitta` measures them,
     /// with their joint bounds; computed on first use.
     curved_trim_chords: std::sync::OnceLock<(Aabb2, Vec<(Point2, Point2)>)>,
+    /// Shared start and end of every non-degenerate edge use's pcurve, in
+    /// loop order; computed on first use.
+    trim_ends: std::sync::OnceLock<Vec<(Point2, Point2)>>,
 }
 
 impl CFace {
@@ -4168,29 +4171,41 @@ impl CFace {
         // bitwise its start), so every span end is replaced by the first
         // end seen at that vertex. Pcurves run along their edge, not the
         // use, so ends are matched by position rather than by order.
-        let mut vertices: Vec<Point2> = Vec::new();
-        let mut vertex = |point: Point2| -> Point2 {
-            if let Some(known) = vertices.iter().find(|v| v.distance(point) <= UV_VERTEX_MATCH) {
-                return *known;
-            }
-            vertices.push(point);
-            point
-        };
+        let ends = self.trim_ends.get_or_init(|| {
+            let mut vertices: Vec<Point2> = Vec::new();
+            let mut vertex = |point: Point2| -> Point2 {
+                if let Some(known) = vertices.iter().find(|v| v.distance(point) <= UV_VERTEX_MATCH)
+                {
+                    return *known;
+                }
+                vertices.push(point);
+                point
+            };
+            self.loops
+                .iter()
+                .flatten()
+                .filter(|edge_use| !edge_use.degenerate_pole)
+                .map(|edge_use| match &edge_use.pcurve {
+                    ParameterCurve::Line { start, end } => (vertex(*start), vertex(*end)),
+                    pcurve => {
+                        let start = vertex(pcurve.eval_normalized(0.0));
+                        (start, vertex(pcurve.eval_normalized(1.0)))
+                    }
+                })
+                .collect()
+        });
         let mut crossings = 0usize;
-        for edge_use in self.loops.iter().flatten() {
-            if edge_use.degenerate_pole {
-                continue;
-            }
+        let uses = self.loops.iter().flatten().filter(|edge_use| !edge_use.degenerate_pole);
+        for (edge_use, &(start, end)) in uses.zip(ends) {
             let pcurve = &edge_use.pcurve;
-            if let ParameterCurve::Line { start, end } = pcurve {
-                crossings += usize::from(crosses(vertex(*start), vertex(*end)));
+            if matches!(pcurve, ParameterCurve::Line { .. }) {
+                crossings += usize::from(crosses(start, end));
                 continue;
             }
-            let mut previous = (0.0, vertex(pcurve.eval_normalized(0.0)));
+            let mut previous = (0.0, start);
             for i in 1..=TRIM_CHORDS {
                 let s = i as f64 / TRIM_CHORDS as f64;
-                let point = pcurve.eval_normalized(s);
-                let next = (s, if i == TRIM_CHORDS { vertex(point) } else { point });
+                let next = (s, if i == TRIM_CHORDS { end } else { pcurve.eval_normalized(s) });
                 crossings += refined(pcurve, previous, next, uv, tol, 0, &crosses);
                 previous = next;
             }
@@ -4214,6 +4229,14 @@ impl CFace {
             None => vec![0.0],
         };
         let distance_2d = |a: Point2, b: Point2| -> f64 { a.distance(b) };
+        // Plane parameters are distances, so a trim whose control points all
+        // lie farther than `tolerance` from the point cannot come within it.
+        // `uv` is the foot of `point`, never farther from the trim than the
+        // point itself. Doubling covers rounding.
+        // A cylinder's `v` is an axial distance, so that alone rules out too.
+        let isometric = self.surf.is_plane();
+        let axial = isometric || matches!(self.surf.geom, SurfaceGeom::Cylinder(_));
+        let reach = tolerance * 2.0;
         for uses in &self.loops {
             for edge_use in uses {
                 if edge_use.degenerate_pole {
@@ -4223,6 +4246,10 @@ impl CFace {
                 for &du in &u_shifts {
                     for &dv in &v_shifts {
                         let target = Point2::new(uv.x + du, uv.y + dv);
+                        let (du_gap, dv_gap) = control_box_gap(pc, target);
+                        if (isometric && du_gap > reach) || (axial && dv_gap > reach) {
+                            continue;
+                        }
                         let best_s = match pc {
                             ParameterCurve::Line { start, end } => {
                                 let dx = end.x - start.x;
@@ -5013,6 +5040,7 @@ fn extract_curved_solid(
             holes_uv,
             trim_sagitta: std::sync::OnceLock::new(),
             curved_trim_chords: std::sync::OnceLock::new(),
+            trim_ends: std::sync::OnceLock::new(),
         });
     }
 
@@ -5817,6 +5845,22 @@ fn intersect_curved_face_pair(
                     || a.max.z < b.min.z
             })
         };
+        // The curve lies on both surfaces, so an edge can only cross it where
+        // the edge meets the partner surface. A straight edge strictly on one
+        // side of a plane, or strictly inside a cylinder (convex), never does.
+        let clear_of = |edge: &CEdge, partner: &WSurf| {
+            let CurveGeom::Segment { .. } = &edge.curve.geom else {
+                return false;
+            };
+            let margin = tol * 64.0;
+            let d0 = partner.signed_distance(edge.curve.eval(edge.t0));
+            let d1 = partner.signed_distance(edge.curve.eval(edge.t1));
+            match &partner.geom {
+                SurfaceGeom::Plane(_) => d0.min(d1) > margin || d0.max(d1) < -margin,
+                SurfaceGeom::Cylinder(_) => d0.max(d1) < -margin,
+                _ => false,
+            }
+        };
         // The intersection curve lies on both surfaces but may run past
         // either face's trim. Where it crosses an edge of one face, the
         // crossing is a vertex of the result only if it is on the other face
@@ -5851,7 +5895,7 @@ fn intersect_curved_face_pair(
                 }
             };
         for &e_idx in &fa_edge_indices {
-            if misses(&sa.edges[e_idx]) {
+            if misses(&sa.edges[e_idx]) || clear_of(&sa.edges[e_idx], &fb_surf) {
                 continue;
             }
             split_coincident_circle(&ic, t_min, t_max, &sa.edges[e_idx], &sb.faces[fb_idx], &mut params, vmap);
@@ -5870,7 +5914,7 @@ fn intersect_curved_face_pair(
             }
         }
         for &e_idx in &fb_edge_indices {
-            if misses(&sb.edges[e_idx]) {
+            if misses(&sb.edges[e_idx]) || clear_of(&sb.edges[e_idx], &fa_surf) {
                 continue;
             }
             split_coincident_circle(&ic, t_min, t_max, &sb.edges[e_idx], &sa.faces[fa_idx], &mut params, vmap);
@@ -7570,6 +7614,27 @@ fn fragment_kept(cls: FragClass, op: BooleanOp, from_b: bool) -> bool {
             BooleanOp::Common => matches!(cls, FragClass::In | FragClass::OnSame),
         }
     }
+}
+
+/// Gaps in `u` and `v` from `target` to the bounding box of a parameter
+/// curve's control points, lower bounds of those to the curve itself (convex
+/// hull property).
+fn control_box_gap(curve: &ParameterCurve, target: Point2) -> (f64, f64) {
+    let points = match curve {
+        ParameterCurve::Line { start, end } => &[*start, *end][..],
+        ParameterCurve::Bezier { control_points }
+        | ParameterCurve::BSpline { control_points, .. } => control_points,
+    };
+    let mut min = [f64::INFINITY; 2];
+    let mut max = [f64::NEG_INFINITY; 2];
+    for point in points {
+        min = [min[0].min(point.x), min[1].min(point.y)];
+        max = [max[0].max(point.x), max[1].max(point.y)];
+    }
+    (
+        (min[0] - target.x).max(target.x - max[0]).max(0.0),
+        (min[1] - target.y).max(target.y - max[1]).max(0.0),
+    )
 }
 
 fn classify_curved_fragments(

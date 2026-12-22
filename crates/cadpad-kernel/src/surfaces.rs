@@ -997,6 +997,31 @@ impl Surface for NurbsSurface {
 // Ruled helical surface
 // ---------------------------------------------------------------------------
 
+/// Zero of a function monotonic on `[lo, hi]`, or `None` without a sign change.
+fn bisect_monotonic(f: &dyn Fn(f64) -> f64, mut lo: f64, mut hi: f64) -> Option<f64> {
+    let (f_lo, f_hi) = (f(lo), f(hi));
+    if f_lo == 0.0 {
+        return Some(lo);
+    }
+    if f_hi == 0.0 {
+        return Some(hi);
+    }
+    if (f_lo < 0.0) == (f_hi < 0.0) {
+        return None;
+    }
+    loop {
+        let mid = 0.5 * (lo + hi);
+        if mid <= lo || mid >= hi {
+            return Some(mid);
+        }
+        if (f(mid) < 0.0) == (f_lo < 0.0) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+}
+
 /// Exact radial-frame sweep of one straight profile edge along a circular helix.
 ///
 /// `u` is axial travel along the helix and `v` interpolates the profile edge.
@@ -1109,6 +1134,159 @@ impl HelicalSurface {
         // Nearest point of the ruling at `u` in the (radial, axial) plane.
         let v = (dx * (rho - self.radius - x0) + dy * (axial - u - y0)) / length_squared;
         Some((u, v))
+    }
+
+    /// Parameters in `[t0, t1]` where the line `origin + direction * t` meets
+    /// the patch, in increasing order. The patch is widened by `margin` on
+    /// every side so a caller can apply its own trim test.
+    ///
+    /// A line can cross every turn, so sampling it misses crossings once the
+    /// samples are sparser than the lead. Here the crossings are isolated
+    /// instead: on each side of the line's closest approach to the axis, the
+    /// (real-valued) turn number of the ruling through the line's point has at
+    /// most three extrema, found by nested bisection. Between them it is
+    /// monotonic and passes each whole turn exactly once.
+    pub fn line_parameters(
+        &self,
+        origin: Point3,
+        direction: Direction3,
+        t0: f64,
+        t1: f64,
+        margin: f64,
+    ) -> Vec<f64> {
+        let resolution = crate::tolerance::HELIX_RESOLUTION_MM;
+        let axis = self.axis.direction.as_vector();
+        let along = direction.as_vector();
+        let delta = origin - self.axis.origin;
+        let axial_rate = along.dot(axis);
+        let radial_origin = delta - axis * delta.dot(axis);
+        let radial_along = along - axis * axial_rate;
+        let mut speed = radial_along.length();
+        // `closest` is the parameter nearest the axis. `forward` is the unit
+        // radial direction of travel and `side` completes the frame, so the
+        // radial position is `side * distance + forward * (speed * s)`.
+        let (closest, forward) = match radial_along.normalize() {
+            Some(unit) if speed > crate::tolerance::ANGULAR_TOLERANCE_RAD => (
+                -radial_origin.dot(radial_along) / (speed * speed),
+                unit.as_vector(),
+            ),
+            _ => {
+                speed = 0.0;
+                let Some(unit) = radial_origin.normalize() else {
+                    return Vec::new();
+                };
+                (0.0, unit.as_vector().cross(axis))
+            }
+        };
+        let distance = radial_origin.dot(axis.cross(forward));
+        let base_angle = forward
+            .dot(self.y_axis())
+            .atan2(forward.dot(self.x_axis.as_vector()));
+        let axial_closest = delta.dot(axis) + axial_rate * closest;
+        let [[x0, y0], [x1, y1]] = self.profile;
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let per_radian = 1.0 / self.angular_rate();
+
+        let rho = |s: f64| distance.hypot(speed * s);
+        let ruling_start =
+            |s: f64| per_radian * (base_angle + distance.atan2(speed * s));
+        let axial = |s: f64| axial_closest + axial_rate * s - y0;
+
+        // Where the line is inside the radial band of the patch.
+        let r_min = (self.radius + x0.min(x1) - margin).max(0.0);
+        let r_max = self.radius + x0.max(x1) + margin;
+        if distance.abs() > r_max || (speed == 0.0 && distance.abs() < r_min) {
+            return Vec::new();
+        }
+        let reach = |r: f64| (r * r - distance * distance).max(0.0).sqrt() / speed;
+        let (s_lo, s_hi) = (t0 - closest, t1 - closest);
+        let bands = if speed == 0.0 {
+            vec![(s_lo, s_hi)]
+        } else {
+            let (near, far) = (reach(r_min), reach(r_max));
+            vec![(s_lo.max(-far), s_hi.min(-near)), (s_lo.max(near), s_hi.min(far))]
+        };
+
+        let mut found = Vec::new();
+        let mut accept = |s: f64, u: f64| {
+            if u >= -margin && u <= self.height + margin {
+                found.push(closest + s);
+            }
+        };
+        if dx.abs() <= resolution {
+            // The edge sweeps a helical band of a cylinder.
+            if speed > 0.0 && distance.abs() <= self.radius + x0 {
+                for s in [-reach(self.radius + x0), reach(self.radius + x0)] {
+                    if s < s_lo || s > s_hi {
+                        continue;
+                    }
+                    let start = ruling_start(s);
+                    let target = axial(s) - 0.5 * dy;
+                    let u = start + ((target - start) / self.lead).round() * self.lead;
+                    if (axial(s) - u - 0.5 * dy).abs() <= 0.5 * dy.abs() + margin {
+                        accept(s, u);
+                    }
+                }
+            }
+            found.sort_by(f64::total_cmp);
+            return found;
+        }
+
+        // On the ruled surface: dy * (rho - radius - x0) = dx * (axial - u).
+        // With `u = ruling_start + turn * lead` this gives the turn number.
+        let slope = dy / dx;
+        let turn = |s: f64| {
+            (axial(s) - ruling_start(s) - slope * (rho(s) - self.radius - x0)) / self.lead
+        };
+        // `lead * rho^2 * d(turn)/ds` and its two derivatives.
+        let speed2 = speed * speed;
+        let rate = |s: f64| {
+            let r = rho(s);
+            axial_rate * r * r + per_radian * distance * speed - slope * speed2 * s * r
+        };
+        let rate1 = |s: f64| {
+            let r = rho(s);
+            2.0 * axial_rate * speed2 * s - slope * speed2 * (r + speed2 * s * s / r)
+        };
+        let rate2 = |s: f64| {
+            let c = speed * s / rho(s);
+            2.0 * axial_rate * speed2 - slope * speed2 * speed * c * (3.0 - c * c)
+        };
+        for (lo, hi) in bands {
+            if hi <= lo {
+                continue;
+            }
+            // `rate2` is monotonic on one side of the closest approach, so
+            // each level splits the next into monotonic pieces.
+            let mut pieces = vec![lo, hi];
+            if speed > 0.0 {
+                for level in [&rate2 as &dyn Fn(f64) -> f64, &rate1, &rate] {
+                    let mut zeros: Vec<f64> = pieces
+                        .windows(2)
+                        .filter_map(|w| bisect_monotonic(level, w[0], w[1]))
+                        .collect();
+                    zeros.insert(0, lo);
+                    zeros.push(hi);
+                    pieces = zeros;
+                }
+            }
+            for w in pieces.windows(2) {
+                let (a, b) = (turn(w[0]), turn(w[1]));
+                let (first, last) = (a.min(b).ceil(), a.max(b).floor());
+                if last - first > crate::tolerance::HELIX_MAX_LINE_TURNS {
+                    continue;
+                }
+                let mut whole = first;
+                while whole <= last {
+                    if let Some(s) = bisect_monotonic(&|s| turn(s) - whole, w[0], w[1]) {
+                        accept(s, ruling_start(s) + whole * self.lead);
+                    }
+                    whole += 1.0;
+                }
+            }
+        }
+        found.sort_by(f64::total_cmp);
+        found
     }
 }
 
