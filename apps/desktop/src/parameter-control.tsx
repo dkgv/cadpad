@@ -13,6 +13,8 @@ export interface ParameterControlProps {
   expression?: string | null;
   /** Optional snap increment for direct slider/handle edits. */
   snapStep?: number | null;
+  /** Id of text that says what the parameter drives. */
+  describedBy?: string;
   onPreview?: (value: number) => void;
   onCancelPreview?: () => void;
   onCommit: (value: number) => void;
@@ -77,6 +79,7 @@ export function ParameterControl({
   disabled,
   expression,
   snapStep,
+  describedBy,
   onPreview,
   onCancelPreview,
   onCommit,
@@ -138,6 +141,7 @@ export function ParameterControl({
         <div className="parameter-value">
           <input
             id={`parameter:${name}`}
+            aria-describedby={describedBy}
             type={onCommitExpression ? 'text' : 'number'}
             value={draft}
             min={minimum ?? undefined}
@@ -169,6 +173,7 @@ export function ParameterControl({
         type="range"
         className="parameter-slider"
         aria-label={`${label} slider`}
+        aria-describedby={describedBy}
         min={min}
         max={max}
         step={activeStep}

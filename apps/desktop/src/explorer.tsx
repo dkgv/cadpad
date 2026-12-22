@@ -93,6 +93,7 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
   const [liveIndex,setLiveIndex]=useState<{files:SourceFile[];directories?:string[]}|null>(null);
   const [partsHost,setPartsHost]=useState<HTMLUListElement|null>(null);
   const [selectionHost,setSelectionHost]=useState<HTMLDivElement|null>(null);
+  const [parametersHost,setParametersHost]=useState<HTMLDivElement|null>(null);
   const [actionsHost,setActionsHost]=useState<HTMLSpanElement|null>(null);
   const [formsHost,setFormsHost]=useState<HTMLDivElement|null>(null);
   const [partsReveal,setPartsReveal]=useState(0);
@@ -100,7 +101,8 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
     setSections(current=>current.expanded.includes('components')?current:{...current,expanded:[...current.expanded,'components']});
     setPartsReveal(value=>value+1);
   },[]);
-  const nativeHosts=useMemo(()=>({parts:partsHost,selection:selectionHost,actions:actionsHost,forms:formsHost,revealParts}),[partsHost,selectionHost,actionsHost,formsHost,revealParts]);
+  const nativeOpening=!!openingModel;
+  const nativeHosts=useMemo(()=>({parts:partsHost,selection:selectionHost,parameters:parametersHost,actions:actionsHost,forms:formsHost,revealParts,opening:nativeOpening}),[partsHost,selectionHost,parametersHost,actionsHost,formsHost,revealParts,nativeOpening]);
   const [sourcePreview,setSourcePreview]=useState<{path:string;source?:string}|null>(null);
   const catalogEpoch=useSourceCatalogEpoch();
   const prefix=useId();
@@ -190,7 +192,7 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
       </li>;
     })}</ul>}
   </div>:<p className="explorer-section-empty">No parts in the active model.</p>);
-  if(React.Children.count(parameters))section('parameters','Parameters',parameters);
+  if(React.Children.count(parameters))section('parameters','Parameters',tree?<div ref={setParametersHost} className="native-parameters-host"/>:parameters);
   const [inspecting,setInspecting]=useState(false);
   const inspector=useRef<HTMLDivElement>(null);
   const inspectButton=useRef<HTMLButtonElement>(null);

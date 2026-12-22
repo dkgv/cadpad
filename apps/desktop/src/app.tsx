@@ -10,7 +10,7 @@ import type {SessionHost,ToolTab} from './session-host';
 import {MAX_REFERENCES,type FacePickCanvas,type RequirementFace} from './session-host';
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { invoke, Channel } from '@tauri-apps/api/core';
-import { CadViewport, diffSurfaces, type ReviewDiff, sceneEntity, sameEntity, referenceLetter, recordedFrameAt, type Inspection, type Entity, type SceneModel, type SelectionMode, type Scope, type MotionSnapshot } from '@cadpad/viewer';
+import { CadViewport, diffSurfaces, type ReviewDiff, sceneEntity, sameEntity, referenceLetter, recordedFrameAt, type Inspection, type Entity, type SceneModel, type SelectionMode, type Scope, type MotionSnapshot, type NativeParameterTarget } from '@cadpad/viewer';
 import './style.css';
 import {Icon,humanLabel,errorSummary,ModelOpening,PropertySummary,type IconName} from './ui';
 import {Requirements,useProjectModels} from './requirements';
@@ -304,6 +304,11 @@ export function App({host}:{host?:SessionHost}={}) {
       if(!isCurrentNativeEvent(detail))return;
       viewer.current?.setNativeHover?.(detail.featureId?{part:detail.partId||project.model.parts[0]?.instance_id,feature:detail.featureId}:null);
     };
+    const onNativeParameter=(event:Event)=>{
+      const detail=(event as CustomEvent<{workspace:string;revision:string;targets:NativeParameterTarget[]|null}>).detail;
+      if(!isCurrentNativeEvent(detail))return;
+      viewer.current?.setParameterHighlight?.(detail.targets?.map(target=>({...target,workspace:detail.workspace,revision:detail.revision}))??null);
+    };
     const onNativeCandidate=(event:Event)=>{
       const detail=(event as CustomEvent<{workspace:string;revision:string;candidate:{part:string;feature:string;role:string}|null}>).detail;
       if(!isCurrentNativeEvent(detail))return;
@@ -320,16 +325,19 @@ export function App({host}:{host?:SessionHost}={}) {
     window.addEventListener('cadpad-canvas-select',onSelect);
     window.addEventListener('cadpad-canvas-visibility',onVisibility);
     window.addEventListener('cadpad-native-hover',onNativeHover);
+    window.addEventListener('cadpad-native-parameter',onNativeParameter);
     window.addEventListener('cadpad-native-candidate-highlight',onNativeCandidate);
     window.addEventListener('cadpad-native-select',onNativeSelect);
     return()=>{
       window.removeEventListener('cadpad-canvas-select',onSelect);
       window.removeEventListener('cadpad-canvas-visibility',onVisibility);
       window.removeEventListener('cadpad-native-hover',onNativeHover);
+      window.removeEventListener('cadpad-native-parameter',onNativeParameter);
       window.removeEventListener('cadpad-native-candidate-highlight',onNativeCandidate);
       window.removeEventListener('cadpad-native-select',onNativeSelect);
       viewer.current?.setNativeHover?.(null);
       viewer.current?.setCandidateHighlight?.(null);
+      viewer.current?.setParameterHighlight?.(null);
     };
   },[host?.active,project?.workspace_id,project?.revision]);
   useEffect(()=>{

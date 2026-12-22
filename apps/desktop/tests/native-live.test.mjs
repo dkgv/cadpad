@@ -161,6 +161,7 @@ const baseReply=()=>({
   document:{name:'Rotor',parts:[
     {id:'part:blade',name:'Blade',features:[
       {id:'feat:extrude',kind:'extrude',params:{height:12,profile:{kind:'circle',diameter:20}}},
+      {id:'feat:tip',kind:'box',params:{size:[4,4,'height']}},
       {id:'feat:gen',kind:'generator',params:{generator:'gen:blades'}},
     ],references:[]},
     {id:'part:frame',name:'Frame',features:[{id:'feat:frame',kind:'box',params:{size:[40,20,5]}}],link:{path:'cad/frame.cadpad'}},
@@ -280,8 +281,8 @@ test('NativeAuthoring renders real parts, steps, assembly diagnostics, approvals
     assert.deepEqual(edits.at(-1).edit.params,{height:20,profile:{kind:'circle',diameter:20}},'the nested profile is preserved');
     assert.equal(edits.at(-1).document_digest,'digest:r1');
 
-    const parameterInput=document.getElementById('native-parameter:height');
-    assert.ok(parameterInput,'document parameters are typed inputs');
+    const parameterInput=document.getElementById('native-parameter:part:part:blade:height');
+    assert.ok(parameterInput,'the selected part shows its own parameters as typed inputs');
     await act(async()=>{
       Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype,'value').set.call(parameterInput,'15');
       parameterInput.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
@@ -304,7 +305,7 @@ test('NativeAuthoring renders real parts, steps, assembly diagnostics, approvals
     await act(async()=>{
       partParameterInput.dispatchEvent(new dom.window.Event('focusout',{bubbles:true}));
     });
-    assert.deepEqual(edits.at(-1).edit,{kind:'set_part_parameter',part:'part:blade',parameter:'height',value:18});
+    assert.deepEqual(parameters.at(-1),['height',18,'mm'],'a part parameter changes the model value');
     await chooseFromMenu(partRow('Blade 1'),'Make independent…');
     assert.match(document.querySelector('.native-occurrence-confirm').textContent,/1 other instance share this definition/);
     await click([...document.querySelectorAll('.native-occurrence-confirm button')].find(button=>button.textContent==='Make independent'));

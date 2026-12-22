@@ -22,12 +22,14 @@ export type NativeOccurrenceRow={id:string;name:string;definition:{file:string;e
 export type NativeSelection={kind:'part'|'step';id:string;instance?:string};
 /**
  * Explorer elements that native panels render into: `parts` is the list under the open
- * model in the Models tree, `selection` the Selection section (the selected part's
- * parameters). Without a provider (standalone use, tests) a panel renders in place.
+ * model in the Models tree, `selection` the selected part's properties, `parameters` the
+ * Parameters section (parameters grouped by the owning part, with shared ones under the model). Without a provider (standalone use, tests) a panel renders in place.
  */
-export const NativeExplorerHosts=createContext<{actions?:HTMLElement|null;forms?:HTMLElement|null;parts?:HTMLElement|null;selection?:HTMLElement|null;
+export const NativeExplorerHosts=createContext<{actions?:HTMLElement|null;forms?:HTMLElement|null;parts?:HTMLElement|null;selection?:HTMLElement|null;parameters?:HTMLElement|null;
   /** Expands the Models section and the open model's row so its parts list is on screen. */
-  revealParts?:()=>void}|null>(null);
+  revealParts?:()=>void;
+  /** The focused model is still opening; its parts are temporarily unavailable. */
+  opening?:boolean}|null>(null);
 
 /** How many other occurrences share this occurrence's definition. */
 export function sharedInstanceCount(occurrence:NativeOccurrenceRow,occurrences:NativeOccurrenceRow[]){

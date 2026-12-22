@@ -2,6 +2,8 @@ import React,{useContext,useEffect,useMemo,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
 import {invoke} from '@tauri-apps/api/core';
 import {NativeParts,NativeExplorerHosts,type NativeOccurrenceRow,type NativePartRow,type NativeSelection,type NativeStep,type NativeStepParameter} from './native-parts';
+import {ParameterControl} from './parameter-control';
+import {modelLevelParameters,parameterGroups,parameterScopes,parameterTargets,type ParameterGroup,type ParameterTarget} from './native-parameter-scope';
 import {
   assemblyConflictText,assemblySummary,partsKindText,partsListRows,partsQuantityText,readAssemblyReport,
   type AssemblyReport,type PartsListRow,
@@ -16,7 +18,7 @@ type Placement={position:number[];rotation:number[]};
 type SourcePlacement=Placement&{id:string;name:string};
 export type NativeOccurrence={placements?:Record<string,Placement>;id:string;name:string;part:string;parent?:string};
 export type NativePart={material?:string;link?:{path:string;part?:string};id:string;name:string;features:NativeFeature[];references?:NativeReference[];parameter_overrides?:Record<string,unknown>};
-export type NativeDocument={sourcePlacements?:Record<string,SourcePlacement[]>;name?:string;parts:NativePart[];occurrences?:NativeOccurrence[]};
+export type NativeDocument={[key:string]:unknown;sourcePlacements?:Record<string,SourcePlacement[]>;name?:string;parts:NativePart[];occurrences?:NativeOccurrence[]};
 export type NativeEdit=Record<string,unknown>;
 
 export function featureCaption(feature:NativeFeature){
@@ -507,8 +509,8 @@ function nativeOccurrenceRows(document:NativeDocument,listed:PartsListRow[]):Nat
   });
 }
 
-function NativeParameterRow({name,label,value,unit,minimum,maximum,description,disabled,onCommit}:{
-  name:string;label:string;value:number;unit:string;minimum:number|null;maximum:number|null;description:string;disabled?:boolean;onCommit:(value:number)=>void;
+function NativeParameterRow({name,label,value,unit,minimum,maximum,description,disabled,describedBy,onCommit}:{
+  name:string;label:string;value:number;unit:string;minimum:number|null;maximum:number|null;description:string;disabled?:boolean;describedBy?:string;onCommit:(value:number)=>void;
 }){
   const [draft,setDraft]=useState(String(value));
   useEffect(()=>{setDraft(String(value));},[value]);
@@ -526,7 +528,7 @@ function NativeParameterRow({name,label,value,unit,minimum,maximum,description,d
       <label htmlFor={`native-parameter:${name}`} title={description}>{label}</label>
       <div className="parameter-value">
         <input id={`native-parameter:${name}`} type="number" step="any" value={draft} disabled={disabled}
-          min={minimum??undefined} max={maximum??undefined} aria-label={label}
+          min={minimum??undefined} max={maximum??undefined} aria-label={label} aria-describedby={describedBy}
           onChange={event=>setDraft(event.target.value)} onBlur={commit}
           onKeyDown={event=>{
             if(event.key==='Enter'){event.preventDefault();event.currentTarget.blur();}
@@ -598,6 +600,7 @@ export function NativeAuthoring({workspace,revision,disabled,failedFeature,failu
     return()=>{
       active=false;
       window.dispatchEvent(new CustomEvent('cadpad-native-hover',{detail:{workspace,revision,featureId:null,partId:null}}));
+      window.dispatchEvent(new CustomEvent('cadpad-native-parameter',{detail:{workspace,revision,targets:null}}));
       window.dispatchEvent(new CustomEvent('cadpad-native-candidate-highlight',{detail:{workspace,revision,candidate:null}}));
     };
   },[workspace,revision]);
@@ -714,12 +717,40 @@ export function NativeAuthoring({workspace,revision,disabled,failedFeature,failu
     return document.parts.find(item=>item.id===occurrence?.part||item.id===selection.id||item.name===row?.name)?.id??null;
   },[document,selection,parts,stepPlan]);
   const selectedPart=document?.parts.find(part=>part.id===selectedPartId);
-  const overrideValue=(name:string)=>{
-    const raw=selectedPart?.parameter_overrides?.[name];
+  const scopedDocument=useMemo(()=>document?{...document,parameters:{...docState.parameters,...(document.parameters as object|undefined)}}:null,[document,docState.parameters]);
+  const scopes=useMemo(()=>scopedDocument?parameterScopes(scopedDocument):{},[scopedDocument]);
+  const overrideValue=(name:string,partId:string|null=selectedPartId)=>{
+    const raw=partId?document?.parts.find(part=>part.id===partId)?.parameter_overrides?.[name]:undefined;
     if(typeof raw==='number'&&Number.isFinite(raw))return raw;
     if(typeof raw==='string'&&raw.trim()&&Number.isFinite(Number(raw)))return Number(raw);
     return null;
   };
+  const targetMap=useMemo(()=>scopedDocument?parameterTargets(scopedDocument):{},[scopedDocument]);
+  const modelLevel=useMemo(()=>scopedDocument?modelLevelParameters(scopedDocument):new Set<string>(),[scopedDocument]);
+  const groups=useMemo(()=>scopedDocument?parameterGroups(scopedDocument):[],[scopedDocument]);
+  // The model value changes every part that has no override of its own; an override changes only its part.
+  const drivenBy=(name:string,contextPartId:string|null=selectedPartId)=>{
+    const all=targetMap[name]??[];
+    if(contextPartId&&overrideValue(name,contextPartId)!==null)return all.filter(target=>target.part===contextPartId&&target.overridden);
+    const model=all.filter(target=>!target.overridden);
+    return [...model.filter(target=>target.part===contextPartId),...model.filter(target=>target.part!==contextPartId)];
+  };
+  // Hover wins; focus keeps the geometry lit while typing or dragging the slider.
+  const [hoveredParameter,setHoveredParameter]=useState<string|null>(null);
+  const [focusedParameter,setFocusedParameter]=useState<string|null>(null);
+  const [collapsedGroups,setCollapsedGroups]=useState<Set<string>>(()=>new Set());
+  const activeParameter=hoveredParameter??focusedParameter;
+  useEffect(()=>{setHoveredParameter(null);setFocusedParameter(null);},[workspace,revision,selectedPartId]);
+  useEffect(()=>{setCollapsedGroups(new Set());},[workspace]);
+  useEffect(()=>{
+    if(!selectedPartId)return;
+    const key=`part:${selectedPartId}`;
+    setCollapsedGroups(current=>current.has(key)?new Set([...current].filter(item=>item!==key)):current);
+  },[selectedPartId]);
+  useEffect(()=>{
+    const targets=activeParameter&&docState.revision===revision&&sameWorkspace?drivenBy(activeParameter):null;
+    window.dispatchEvent(new CustomEvent('cadpad-native-parameter',{detail:{workspace,revision,targets}}));
+  },[workspace,revision,activeParameter,targetMap,selectedPartId]);
   if(!document)return null;
   const listedPart=partsList.find(row=>row.instance_id===selectedInstance);
   const material=listedPart?.material??selectedPart?.material;
@@ -728,40 +759,85 @@ export function NativeAuthoring({workspace,revision,disabled,failedFeature,failu
     {material&&<><dt>Part material</dt><dd>{material}</dd></>}
     {mass!=null&&<><dt>Part mass</dt><dd>{(mass*1000).toLocaleString(undefined,{maximumFractionDigits:3})} g</dd></>}
   </dl>;
-  const documentParameters=!!Object.keys(parameters).length&&(<section className="native-parameters" aria-label="Native parameters">
-      <h4>Parameters</h4>
-      {Object.entries(parameters).map(([name,parameter])=><NativeParameterRow
-        key={name}
-        name={name}
-        label={humanNativeName(name)}
-        value={parameter.value}
-        unit={parameter.unit??''}
-        minimum={parameter.minimum??null}
-        maximum={parameter.maximum??null}
-        description={parameter.description??''}
-        disabled={disabled}
-        onCommit={value=>{
-          if(onParameter)onParameter(name,value,parameter.unit??'mm');
-          else onEdit({document_digest:digest,edit:{kind:'set_parameter',name,value}});
-        }}
-      />)}
-    </section>);
-  const partParametersNode=selectedPartId&&!!Object.keys(parameters).length?(<section className="native-part-parameters" aria-label="Selected part parameters">
-      <h4>Part parameters</h4>
-      <p className="muted">Changes apply to every instance that shares this part.</p>
-      {Object.entries(parameters).map(([name,parameter])=><NativeParameterRow
-        key={`${selectedPartId}:${name}`}
-        name={`part:${selectedPartId}:${name}`}
-        label={humanNativeName(name)}
-        value={overrideValue(name)??parameter.value}
-        unit={parameter.unit??''}
-        minimum={parameter.minimum??null}
-        maximum={parameter.maximum??null}
-        description={parameter.description??''}
-        disabled={disabled}
-        onCommit={value=>onEdit({document_digest:digest,edit:{kind:'set_part_parameter',part:selectedPartId,parameter:name,value}})}
-      />)}
-    </section>):null;
+  const partName=(id:string)=>document.parts.find(part=>part.id===id)?.name??id;
+  const scopeOf=(name:string)=>scopes[name]??{parts:[],shared:true};
+  const parameterRow=(name:string,contextPartId:string|null)=>{
+    const parameter=parameters[name];
+    const partId=contextPartId??selectedPartId;
+    const override=overrideValue(name,partId);
+    const others=scopeOf(name).parts.filter(id=>id!==partId).map(partName);
+    const note=partId&&others.length?`Also changes ${others.join(', ')}.`:'';
+    const props={
+      name:partId?`part:${partId}:${name}`:name,
+      label:humanNativeName(name),
+      value:override??parameter.value,
+      unit:parameter.unit??'',
+      minimum:parameter.minimum??null,
+      maximum:parameter.maximum??null,
+      description:[parameter.description,note].filter(Boolean).join(' '),
+      disabled:!!disabled,
+      onCommit:(value:number)=>{
+        // A part that already overrides the model value keeps its own.
+        if(partId&&override!==null)onEdit({document_digest:digest,edit:{kind:'set_part_parameter',part:partId,parameter:name,value}});
+        else if(onParameter)onParameter(name,value,parameter.unit??'mm');
+        else onEdit({document_digest:digest,edit:{kind:'set_parameter',name,value}});
+      },
+    };
+    const key=`${revision}:${props.name}`;
+    const labels=[...new Set(drivenBy(name,partId).map(target=>describeTarget(target,partId)))];
+    const unused=modelLevel.has(name)?'Used by the assembly, not by a feature':targetMap[name]?.length?'Overridden by every part that uses it':'Not used by any active feature';
+    const drives=!labels.length?unused:labels.length>1?`${labels[0]} +${labels.length-1}`:labels[0];
+    const describedBy=`parameter-drives:${props.name}`;
+    return <div key={key} className="parameter-row" data-parameter={name}
+      onMouseEnter={()=>setHoveredParameter(name)} onMouseLeave={()=>setHoveredParameter(current=>current===name?null:current)}
+      onFocus={()=>setFocusedParameter(name)}
+      onBlur={event=>{if(!event.currentTarget.contains(event.relatedTarget as Node|null))setFocusedParameter(current=>current===name?null:current);}}>
+      {hosts?<ParameterControl {...props} describedBy={describedBy}/>:<NativeParameterRow {...props} describedBy={describedBy}/>}
+      <p id={describedBy} className="parameter-drives" title={labels.join('\n')||drives}>{drives}</p>
+    </div>;
+  };
+  // `Part · Feature · Property`, leaving out the context part and repeated words.
+  const describeTarget=(target:ParameterTarget,contextPartId:string|null)=>{
+    const part=document.parts.find(item=>item.id===target.part);
+    const owner=target.occurrence?document.occurrences?.find(item=>item.id===target.occurrence)?.name??partName(target.part):partName(target.part);
+    const feature=part?.features.find(item=>item.id===target.feature);
+    const featureName=feature?.id.replace(/^feat:/,'')??'';
+    const caption=!feature?null:humanNativeName(featureName.toLowerCase()===part!.name.toLowerCase()?feature.kind:featureName);
+    const property=humanNativeName(target.property??'');
+    return [
+      target.part===contextPartId&&(caption||property)?null:owner,
+      caption,
+      caption?.toLowerCase().endsWith(` ${property.toLowerCase()}`)?null:property,
+    ].filter(Boolean).join(' · ');
+  };
+  const parameterNames=Object.keys(parameters);
+  const ownNames=selectedPartId?parameterNames.filter(name=>!scopeOf(name).shared&&scopeOf(name).parts.includes(selectedPartId)):[];
+  const usedSharedNames=selectedPartId?parameterNames.filter(name=>scopeOf(name).shared&&scopeOf(name).parts.includes(selectedPartId)):[];
+  const toggleGroup=(key:string)=>setCollapsedGroups(current=>{
+    const next=new Set(current);
+    if(next.has(key))next.delete(key);else next.add(key);
+    return next;
+  });
+  const parameterGroup=(group:ParameterGroup)=>{
+    const key=group.part?`part:${group.part}`:'shared';
+    const label=group.part?partName(group.part):'Shared';
+    const open=!collapsedGroups.has(key);
+    const current=!!group.part&&group.part===selectedPartId;
+    return <section key={key} className={`parameter-group${current?' selected':''}`} data-parameter-group={group.part??'shared'} aria-label={`${label} parameters`}>
+      <div className="parameter-group-header">
+        <button type="button" className="export-toggle" aria-expanded={open} aria-label={`${open?'Hide':'Show'} ${label} parameters`}
+          onClick={()=>toggleGroup(key)}><Icon name="chevron" size={12}/></button>
+        <span className="parameter-group-name">{label}</span>
+        <small>{group.names.length}</small>
+      </div>
+      {open&&<div className="parameter-group-rows">{group.names.map(name=>parameterRow(name,group.part))}</div>}
+    </section>;
+  };
+  const parametersNode=!parameterNames.length?null:<section className="native-parameters" aria-label={selectedPart?'Selected part parameters':'Native parameters'}>
+      {!hosts&&<h4>Parameters</h4>}
+      {groups.map(parameterGroup)}
+      {selectedPart&&!ownNames.length&&!usedSharedNames.length&&<p className="muted">This part has no parameters.</p>}
+    </section>;
   const assemblyRow=assembly?<li className="native-row native-assembly">
     <details open={assembly.conflicts.length>0}>
       <summary className={assembly.conflicts.length?'has-conflicts':undefined}>
@@ -847,8 +923,8 @@ export function NativeAuthoring({workspace,revision,disabled,failedFeature,failu
       onRepairSelection={repairSelection}
     />
     {hosts?(hosts.forms&&createPortal(approvalPanel,hosts.forms)):approvalPanel}
-    {!hosts&&documentParameters}
-    {hosts?(hosts.selection&&createPortal(<>{partProperties}{partParametersNode}</>,hosts.selection)):partParametersNode}
+    {hosts?(hosts.parameters&&createPortal(parametersNode,hosts.parameters)):parametersNode}
+    {hosts&&(hosts.selection&&createPortal(partProperties,hosts.selection))}
     <NativeFeatureTree document={document} disabled={disabled} failedFeature={failedFeature} failureMessage={failureMessage} canRollback={canRollback} canUndo={canUndo}
       selectedFeatures={selectedFeatures} hoveredFeature={hoveredFeature} rollbackAt={rollbackAt} activePart={selectedPartId}
       onSelectFeatures={handleSelectFeatures} onHoverFeature={setHoveredFeature} onRollback={onRollback} onUndo={onUndo}
