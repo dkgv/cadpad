@@ -1277,8 +1277,10 @@ pub fn verify_blend_normal_continuity(
                 detail: "support normal undefined during normal continuity check".into(),
             }
         })?;
-        let dot = n_blend.as_vector().dot(n_sup.as_vector()).abs().clamp(0.0, 1.0);
-        Ok(dot.acos())
+        // acos cannot resolve angles below ~1.5e-8 rad near zero, which is
+        // coarser than the tolerance; atan2 keeps full precision there.
+        let (n_blend, n_sup) = (n_blend.as_vector(), n_sup.as_vector());
+        Ok(n_blend.cross(n_sup).length().atan2(n_blend.dot(n_sup).abs()))
     };
 
     for i in 0..count {

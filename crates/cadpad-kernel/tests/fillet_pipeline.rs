@@ -289,3 +289,13 @@ fn seeded_box_fillet_sweep() {
         assert_eq!(res.stitch.solids.len(), 1);
     }
 }
+
+#[test]
+fn rim_fillets_build_away_from_the_origin() {
+    for step in 0..100 {
+        let radius = 5.0 + 0.1 * step as f64;
+        let center = Point3::new(95.0, 0.0, 75.1);
+        fillet_cylinder_rim(center, Direction3::Z, radius, 31.0, true, true, 1.5)
+            .unwrap_or_else(|error| panic!("radius {radius}: {error:?}"));
+    }
+}
