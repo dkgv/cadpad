@@ -139,6 +139,10 @@ pub struct EdgeFragment {
     /// vertex it passes more than once, such as where a hole touches the
     /// outer boundary.
     pub traversal: Option<Orientation>,
+    /// Like `traversal`, for faces whose loops can wrap a seam: only settles
+    /// which edge continues the loop where several leave the same parameter
+    /// point, such as where two holes touch.
+    pub continuation: Option<Orientation>,
 }
 
 impl EdgeFragment {
@@ -160,6 +164,7 @@ impl EdgeFragment {
             pcurve: None,
             seam_pcurve: None,
             traversal: None,
+            continuation: None,
         }
     }
 
@@ -174,12 +179,19 @@ impl EdgeFragment {
             pcurve: None,
             seam_pcurve: None,
             traversal: None,
+            continuation: None,
         }
     }
 
     /// Record the direction the face's loop runs along this fragment.
     pub fn with_traversal(mut self, traversal: Orientation) -> Self {
         self.traversal = Some(traversal);
+        self
+    }
+
+    /// Record the loop direction as a tie-break only; see `continuation`.
+    pub fn with_continuation(mut self, continuation: Orientation) -> Self {
+        self.continuation = Some(continuation);
         self
     }
 
@@ -610,9 +622,13 @@ impl Stitcher {
                 }
             };
             // The loop's direction along the canonical edge, when known.
-            let traversal = fragment.seam_pcurve.is_none().then_some(fragment.traversal).flatten().map(
-                |traversal| if reversed_against_canon { traversal.flip() } else { traversal },
-            );
+            let along_canon = |direction: Option<Orientation>| {
+                direction.filter(|_| fragment.seam_pcurve.is_none()).map(|direction| {
+                    if reversed_against_canon { direction.flip() } else { direction }
+                })
+            };
+            let traversal = along_canon(fragment.traversal);
+            let continuation = along_canon(fragment.continuation);
             let snap = self.vertex_snaps(topo, fragment, canon_start, canon_end, reversed_against_canon);
             entries.push(LoopEntry {
                 edge,
@@ -621,6 +637,7 @@ impl Stitcher {
                 pcurve: fragment.pcurve.as_ref().map(normalize_pc),
                 snap,
                 traversal,
+                continuation,
             });
             if let Some(seam_pc) = &fragment.seam_pcurve {
                 entries.push(LoopEntry {
@@ -630,6 +647,7 @@ impl Stitcher {
                     pcurve: Some(normalize_pc(seam_pc)),
                     snap,
                     traversal: None,
+                    continuation: None,
                 });
             }
         }
@@ -765,6 +783,21 @@ impl Stitcher {
         let Some(prev_uv) = prev_uv_end else {
             return candidates.iter().copied().filter(|&idx| !used[idx]).min_by_key(|&idx| rank(idx));
         };
+        // True when leaving `vertex` along `idx` turns the loop around compared
+        // with how it ran along the previous edge.
+        let turns_back = |idx: usize| {
+            let Some((prev_idx, prev_orient)) = incoming else {
+                return false;
+            };
+            let (Some(prev), Some(next)) =
+                (entries[prev_idx].continuation, entries[idx].continuation)
+            else {
+                return false;
+            };
+            let entry = &entries[idx];
+            entry.start_v != entry.end_v
+                && (prev == prev_orient) != (next.is_reversed() == (entry.end_v == vertex))
+        };
         let mut best: Option<(usize, u8, f64)> = None;
         for &idx in candidates {
             if used[idx] {
@@ -785,7 +818,16 @@ impl Stitcher {
                 f64::INFINITY
             };
             let r = rank(idx);
-            if best.map_or(true, |(_, best_rank, best_dist)| (r, dist) < (best_rank, best_dist)) {
+            let better = best.is_none_or(|(best_idx, best_rank, best_dist)| {
+                if r == best_rank
+                    && (dist - best_dist).abs() <= self.tolerance
+                    && turns_back(idx) != turns_back(best_idx)
+                {
+                    return turns_back(best_idx);
+                }
+                (r, dist) < (best_rank, best_dist)
+            });
+            if better {
                 best = Some((idx, r, dist));
             }
         }
@@ -1356,6 +1398,8 @@ struct LoopEntry {
     snap: (f64, f64),
     /// Loop direction along the canonical edge, when the producer gave it.
     traversal: Option<Orientation>,
+    /// Loop direction to break ties by, when the producer gave it.
+    continuation: Option<Orientation>,
 }
 
 impl LoopEntry {

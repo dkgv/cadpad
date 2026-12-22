@@ -123,8 +123,8 @@ fn record_validation_nanos(nanos: u128) {
 }
 
 use crate::boolean_geom::{
-    BoundedSurf, WCurve, WSurf, curve_curve_points, curve_surface_roots, fit_pcurve,
-    refit_intersection_curve, uv_tol,
+    BoundedSurf, WCurve, WSurf, crossing_cylinder_curves, curve_curve_points, curve_surface_roots,
+    fit_pcurve, refit_intersection_curve, uv_tol,
 };
 use crate::classification::{ClassificationError, Classifier, PointClass};
 use crate::curves::Line;
@@ -5753,6 +5753,16 @@ fn intersect_curved_face_pair(
         curves = sections;
         use_general = false;
     }
+    if use_general && let Some(sections) = crossing_cylinder_curves(&fa_surf, &fb_surf) {
+        curves = sections
+            .into_iter()
+            .map(|curve| {
+                let (t0, t1) = crate::curves::Curve::domain(&curve);
+                (WCurve::new(CurveGeom::BSpline(curve)), t0, t1, true)
+            })
+            .collect();
+        use_general = false;
+    }
     if use_general
         && let Some(sections) = longitudinal_sections(&sa.faces[fa_idx], &fb_surf, tol)
             .or_else(|| longitudinal_sections(&sb.faces[fb_idx], &fa_surf, tol))
@@ -5974,6 +5984,19 @@ fn intersect_curved_face_pair(
                 }
                 *p = x;
             }
+            // A closed spline is not periodic: evaluating past `t_max` clamps
+            // to the end point. Always split at its closing point, so no
+            // piece wraps across it.
+            let clamped = matches!(ic.geom, CurveGeom::BSpline(_) | CurveGeom::Bezier(_));
+            if clamped {
+                params.push(t_min);
+                let point = ic.eval(t_min);
+                if sa.faces[fa_idx].contains_point_3d(point, tol)
+                    && sb.faces[fb_idx].contains_point_3d(point, tol)
+                {
+                    vmap.insert(point);
+                }
+            }
             params.sort_by(|a, b| a.total_cmp(b));
             let mut dedup: Vec<f64> = Vec::new();
             for t in params {
@@ -6021,6 +6044,9 @@ fn intersect_curved_face_pair(
                 let ta = dedup[i];
                 let tb = if i + 1 < dedup.len() {
                     dedup[i + 1]
+                } else if clamped {
+                    // `dedup[0]` is `t_min`; end exactly, free of rounding.
+                    t_max
                 } else {
                     dedup[0] + period
                 };
@@ -7770,15 +7796,17 @@ fn build_curved_face_fragment(
         // at one vertex is not joined to it running the wrong way. Periodic
         // faces keep the stitcher's own continuation by UV: their loops can
         // wrap the seam, where the fragment direction does not pick the
-        // outer loop reliably.
-        if face.surf.is_plane() {
-            let along_curve = e.forward == (e.t0 <= e.t1);
-            fragment = fragment.with_traversal(if along_curve {
-                Orientation::Forward
-            } else {
-                Orientation::Reversed
-            });
-        }
+        // outer loop reliably; there the direction only breaks ties.
+        let direction = if e.forward == (e.t0 <= e.t1) {
+            Orientation::Forward
+        } else {
+            Orientation::Reversed
+        };
+        fragment = if face.surf.is_plane() {
+            fragment.with_traversal(direction)
+        } else {
+            fragment.with_continuation(direction)
+        };
         edges.push(fragment);
     }
     FaceFragment::new(Arc::clone(&face.handle), edges)

@@ -40,6 +40,10 @@ pub const ANGULAR_TOLERANCE_RAD: f64 = 1e-12;
 /// treated as grazing during curved-solid ray classification.
 pub const RAY_GRAZING_COSINE_TOLERANCE: f64 = 1.0e-4;
 
+/// Half step (radians) of the central difference that gives the slope of an
+/// exact intersection curve, balancing truncation against rounding.
+pub const SECTION_SLOPE_STEP_RAD: f64 = 1e-5;
+
 /// Sine of the largest angle between two planar face normals that is still
 /// tested for bounded near-coplanarity in booleans. Pairs beyond it are
 /// never coincident; the vertex-distance test decides the rest.

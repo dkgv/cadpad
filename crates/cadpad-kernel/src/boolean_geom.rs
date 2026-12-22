@@ -17,7 +17,9 @@ use crate::geom::{CurveGeom, SurfaceGeom};
 use crate::math::{Aabb3, Direction3, Point2, Point3, Transform3, Vector3};
 use crate::spatial::expand_aabb;
 use crate::surfaces::{ParameterCurve, Surface as GeomSurface};
-use crate::tolerance::{ANGULAR_TOLERANCE_RAD, CONFUSION_TOLERANCE_MM, HELIX_LINE_MARGIN_MM};
+use crate::tolerance::{
+    ANGULAR_TOLERANCE_RAD, CONFUSION_TOLERANCE_MM, HELIX_LINE_MARGIN_MM, SECTION_SLOPE_STEP_RAD,
+};
 
 /// Linear coincidence tolerance of the general path.
 pub(crate) const TOL: f64 = CONFUSION_TOLERANCE_MM;
@@ -1273,8 +1275,14 @@ pub(crate) fn fit_pcurve(
         return Some(ParameterCurve::line(uv0, uv1));
     }
     let mut best: Option<ParameterCurve> = None;
+    // A curve fitted with many spans needs as many here to follow it.
+    let most = match &c.geom {
+        CurveGeom::BSpline(curve) => (curve.control_points().len() / 3).next_power_of_two(),
+        _ => 0,
+    }
+    .clamp(256, 1024);
     let mut n = 16usize;
-    while n <= 256 {
+    while n <= most {
         let pts = uv_samples(s, c, t0, t1, n, Some(uv0))?;
         let mut tangents = Vec::with_capacity(pts.len());
         for (i, uv) in pts.iter().enumerate() {
@@ -1400,6 +1408,152 @@ pub(crate) fn refit_intersection_curve(
     best
 }
 
+/// Fit a closed curve given by `point_at` over `[0, 2 pi]`, which must also be
+/// smooth a little beyond both ends. Samples are spread by arc length plus
+/// turning angle, so a tight bend gets its share of the parameter range.
+/// `None` when the fit does not reach the F2 tolerance on both surfaces.
+fn fit_closed_section(
+    point_at: &dyn Fn(f64) -> Point3,
+    s1: &WSurf,
+    s2: &WSurf,
+) -> Option<BSplineCurve> {
+    const GRID: usize = 16384;
+    let cell = TAU / GRID as f64;
+    let points: Vec<Point3> = (0..=GRID).map(|i| point_at(cell * i as f64)).collect();
+    let chords: Vec<Vector3> = points.windows(2).map(|w| w[1] - w[0]).collect();
+    let length: f64 = chords.iter().map(|chord| chord.length()).sum();
+    if !(length.is_finite() && length > 0.0) {
+        return None;
+    }
+    let turn = |a: Vector3, b: Vector3| a.cross(b).length().atan2(a.dot(b));
+    // Parameter density at the grid angles. The square root widens the dense
+    // zone around a bend, whose flanks are the hardest part to fit.
+    let density: Vec<f64> = (0..=GRID)
+        .map(|i| {
+            // The curve may have a corner where it closes: stay off it.
+            let i = i.clamp(1, GRID - 1);
+            let (before, after) = (chords[i - 1], chords[i]);
+            let run = (before.length() + after.length()) / (2.0 * length);
+            let bend = turn(before, after) / TAU;
+            (run + 0.3 * bend + 3.0 * (run * bend).sqrt()) / cell
+        })
+        .collect();
+    let mut reached = vec![0.0; GRID + 1];
+    for i in 0..GRID {
+        reached[i + 1] = reached[i] + 0.5 * (density[i] + density[i + 1]) * cell;
+    }
+    let total = reached[GRID];
+    let target = TOL * 0.5;
+    let mut n = 32usize;
+    while n <= 1024 {
+        let mut nodes = Vec::with_capacity(n + 1);
+        let mut tangents = Vec::with_capacity(n + 1);
+        for i in 0..=n {
+            let goal = total * i as f64 / n as f64;
+            let k = reached.partition_point(|&r| r <= goal).clamp(1, GRID) - 1;
+            let f = ((goal - reached[k]) / (reached[k + 1] - reached[k])).clamp(0.0, 1.0);
+            let angle = cell * (k as f64 + f);
+            let rate = total / (density[k] + (density[k + 1] - density[k]) * f);
+            nodes.push(point_at(angle));
+            let slope = (point_at(angle + SECTION_SLOPE_STEP_RAD) - point_at(angle - SECTION_SLOPE_STEP_RAD)) / (2.0 * SECTION_SLOPE_STEP_RAD);
+            tangents.push(slope * rate);
+        }
+        nodes[n] = nodes[0];
+        let curve = hermite_bspline_3d(&nodes, &tangents)?;
+        let fits = (0..n).all(|i| {
+            [0.25, 0.5, 0.75].iter().all(|f| {
+                let p = GeomCurve::eval(&curve, (i as f64 + f) / n as f64);
+                s1.signed_distance(p).abs() <= target && s2.signed_distance(p).abs() <= target
+            })
+        });
+        if fits {
+            return Some(curve);
+        }
+        n *= 2;
+    }
+    None
+}
+
+/// Closed intersection curves of two cylinders with crossing directions.
+///
+/// Along a ruling of the thinner cylinder, at angle `psi` from the common
+/// normal of the axes, the other cylinder is met where
+/// `root^2 = R^2 - (d + r cos psi)^2`, with `d` the distance between the axes.
+/// Factoring that expression keeps it exact where it vanishes, which is where
+/// marching along the curve breaks down:
+/// - the thinner cylinder passes right through: one loop per sign of `root`;
+/// - it leaves the other's side: a single loop turning where `root` is zero;
+/// - it touches the other's side from within: two loops sharing that point.
+///
+/// `None` leaves the pair to the general solver: other surfaces, nearly
+/// parallel axes, equal cylinders with meeting axes, outer contact, or a bend
+/// too tight to fit.
+pub(crate) fn crossing_cylinder_curves(first: &WSurf, second: &WSurf) -> Option<Vec<BSplineCurve>> {
+    const MIN_AXIS_SINE: f64 = 0.02;
+    let (SurfaceGeom::Cylinder(a), SurfaceGeom::Cylinder(b)) = (&first.geom, &second.geom) else {
+        return None;
+    };
+    let (thin, wide) = if a.radius <= b.radius { (a, b) } else { (b, a) };
+    let (axis, other) = (thin.axis.as_vector(), wide.axis.as_vector());
+    let cross = axis.cross(other);
+    let sine = cross.length();
+    if sine < MIN_AXIS_SINE {
+        return None;
+    }
+    let apart = thin.origin - wide.origin;
+    let mut normal = cross / sine;
+    if apart.dot(normal) < 0.0 {
+        normal = -normal;
+    }
+    let distance = apart.dot(normal);
+    let (r, big) = (thin.radius, wide.radius);
+    if distance > r + big + TOL {
+        return Some(Vec::new());
+    }
+    if distance > r + big - TOL || distance + big - r <= TOL {
+        return None;
+    }
+    let side = axis.cross(normal);
+    let along = normal.cross(other);
+    let along_axis = axis.dot(along);
+    let point = |psi: f64, root: f64| {
+        let base = thin.origin + (normal * psi.cos() + side * psi.sin()) * r;
+        base + axis * ((root - (base - wide.origin).dot(along)) / along_axis)
+    };
+    let high = (big - distance) / r;
+    let low = (-big - distance) / r;
+    let clearance = big - distance - r;
+    let mut curves = Vec::new();
+    if clearance.abs() <= TOL {
+        for sign in [1.0, -1.0] {
+            let at = |t: f64| {
+                let root = 2.0_f64.sqrt() * (0.5 * t).sin() * (t.cos() - low).max(0.0).sqrt();
+                point(t, sign * r * root)
+            };
+            curves.push(fit_closed_section(&at, first, second)?);
+        }
+    } else if clearance > 0.0 {
+        for sign in [1.0, -1.0] {
+            let at = |t: f64| {
+                let c = -t.cos();
+                point(PI + t, sign * r * ((high - c) * (c - low)).max(0.0).sqrt())
+            };
+            curves.push(fit_closed_section(&at, first, second)?);
+        }
+    } else {
+        let start = high.clamp(-1.0, 1.0).acos();
+        let half = PI - start;
+        let at = |t: f64| {
+            let (up, down) = ((0.5 * t).sin().powi(2), (0.5 * t).cos().powi(2));
+            let psi = start + 2.0 * half * up;
+            let turning = 2.0 * (half * up).sin() * (half * down).sin() * (psi.cos() - low);
+            point(psi, r * turning.max(0.0).sqrt() * t.sin().signum())
+        };
+        curves.push(fit_closed_section(&at, first, second)?);
+    }
+    Some(curves)
+}
+
 /// Surface view restricted to a parameter box (for the general marcher).
 pub(crate) struct BoundedSurf<'a> {
     pub surf: &'a WSurf,
@@ -1462,5 +1616,53 @@ mod tests {
         let roots = curve_surface_roots(&ray, 0.0, 170.0, &WSurf::new(SurfaceGeom::Helical(flank)));
         assert_eq!(roots.len(), turns as usize);
         assert!(roots.windows(2).all(|w| (w[1] - w[0] - lead).abs() < 0.01));
+    }
+}
+
+#[cfg(test)]
+mod crossing_cylinder_tests {
+    use super::*;
+    use crate::surfaces::Cylinder;
+
+    #[test]
+    fn crossing_cylinder_curves_lie_on_both_and_close() {
+        let cylinder = |origin: Point3, axis: Vector3, radius: f64| {
+            let axis = Direction3::new(axis).unwrap();
+            WSurf::new(SurfaceGeom::Cylinder(
+                Cylinder::new(origin, axis, radius).unwrap(),
+            ))
+        };
+        let wide = cylinder(Point3::ORIGIN, Vector3::Z, 5.0);
+        for axis in [Vector3::X, Vector3::new(1.0, 0.0, 0.7), Vector3::new(0.3, 0.0, -1.0)] {
+            for (radius, apart, loops) in [
+                (4.0, 0.0, 2),
+                (4.0, 0.95, 2),
+                (4.0, 1.0, 2),
+                (4.0, -1.05, 1),
+                (4.0, 6.0, 1),
+                (4.99, 0.0, 2),
+                (5.0, 0.5, 1),
+                (4.0, 9.5, 0),
+            ] {
+                let thin = cylinder(Point3::new(2.0, apart, -1.0), axis, radius);
+                for (first, second) in [(&thin, &wide), (&wide, &thin)] {
+                    let curves = crossing_cylinder_curves(first, second)
+                        .unwrap_or_else(|| panic!("radius {radius}, apart {apart}, axis {axis:?}"));
+                    assert_eq!(curves.len(), loops, "radius {radius}, apart {apart}");
+                    for curve in &curves {
+                        let at = |s: f64| GeomCurve::eval(curve, s);
+                        assert!(at(0.0).distance(at(1.0)) <= TOL);
+                        for i in 0..=3000 {
+                            let p = at(f64::from(i) / 3000.0);
+                            assert!(first.signed_distance(p).abs() <= TOL);
+                            assert!(second.signed_distance(p).abs() <= TOL);
+                        }
+                    }
+                }
+            }
+        }
+        // Left to the general solver.
+        assert!(crossing_cylinder_curves(&cylinder(Point3::ORIGIN, Vector3::X, 5.0), &wide).is_none());
+        assert!(crossing_cylinder_curves(&cylinder(Point3::ORIGIN, Vector3::Z, 4.0), &wide).is_none());
     }
 }
