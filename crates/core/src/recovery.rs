@@ -34,7 +34,9 @@ pub(crate) fn validate_publication(model: &Value) -> Result<()> {
         Error::domain("INVALID_GEOMETRY", "Worker publication has no parts array")
     })?;
     if parts.iter().any(|part| {
-        let format = part["geometry_fingerprint"]["format"].as_str().unwrap_or("");
+        let format = part["geometry_fingerprint"]["format"]
+            .as_str()
+            .unwrap_or("");
         let producer = part["geometry_fingerprint"]
             .get("producer")
             .and_then(Value::as_str);
@@ -133,8 +135,9 @@ fn verify(expected: &Value, actual: &Value) -> Result<()> {
     }
     align_derived_rows(&expected, &mut actual, "constants", "values");
     if let (Some(before), Some(after)) = (
-        expected["annotations"].as_array(),
-        actual["annotations"].as_array_mut(),
+        expected.get("annotations").and_then(Value::as_array),
+        // Mutable indexing would insert a missing key and cause a mismatch.
+        actual.get_mut("annotations").and_then(Value::as_array_mut),
     ) {
         for (before, after) in before.iter().zip(after) {
             for field in ["start", "end", "center", "vertex", "value"] {
@@ -146,7 +149,7 @@ fn verify(expected: &Value, actual: &Value) -> Result<()> {
         (expected["parts"].as_array(), actual["parts"].as_array_mut())
     {
         for (before, after) in before.iter().zip(after) {
-            for field in ["bounds", "volume", "area", "mass_kg"] {
+            for field in ["bounds", "volume", "area", "mass_kg", "centroid", "inertia"] {
                 align_derived_field(before, after, field);
             }
             align_derived_rows(before, after, "dimensions", "value");
@@ -167,10 +170,13 @@ enum WorkerPurpose {
 }
 
 impl Core {
-    /// Remember a recovery build that timed out or lost its worker. Cancellation
-    /// and verification mismatches are not transient crashes and are not kept.
+    /// Remember a recovery build that timed out, lost its worker or did not match
+    /// the committed model. Cancellation is not kept.
     pub(crate) fn record_recovery_failure(&self, workspace: &str, revision: &str, error: &Error) {
-        if !matches!(error.code(), "RESOURCE_LIMIT" | "WORKER_UNAVAILABLE") {
+        if !matches!(
+            error.code(),
+            "RESOURCE_LIMIT" | "WORKER_UNAVAILABLE" | "RECOVERY_GEOMETRY_CHANGED"
+        ) {
             return;
         }
         let (code, message, details) = match error {
@@ -182,13 +188,21 @@ impl Core {
             other => (other.code().to_owned(), other.to_string(), Value::Null),
         };
         if let Ok(mut failures) = self.recovery_failures.lock() {
-            failures.insert((workspace.to_owned(), revision.to_owned()), (code, message, details));
+            failures.insert(
+                (workspace.to_owned(), revision.to_owned()),
+                (code, message, details),
+            );
         }
     }
-    pub(crate) fn recorded_recovery_failure(&self, workspace: &str, revision: &str) -> Option<Error> {
+    pub(crate) fn recorded_recovery_failure(
+        &self,
+        workspace: &str,
+        revision: &str,
+    ) -> Option<Error> {
         let failures = self.recovery_failures.lock().ok()?;
-        let (code, message, details) =
-            failures.get(&(workspace.to_owned(), revision.to_owned()))?.clone();
+        let (code, message, details) = failures
+            .get(&(workspace.to_owned(), revision.to_owned()))?
+            .clone();
         Some(Error::Domain {
             code,
             message,
@@ -234,7 +248,8 @@ impl Core {
             let Some(ws) = workspaces.get_mut(workspace) else {
                 return;
             };
-            let current = crate::native::worker_config(&self.config).map(|config| config.executable);
+            let current =
+                crate::native::worker_config(&self.config).map(|config| config.executable);
             let stale = ws.worker_binary.as_ref().is_some_and(|binary| {
                 current
                     .as_deref()
@@ -312,10 +327,14 @@ impl Core {
                 )
             })?;
         }
-        // A build that timed out or crashed its worker is not retried by
-        // background callers (queries, display repair, requirement checks);
-        // only an explicit retry or a new revision clears this.
-        if let Some(error) = self.recorded_recovery_failure(workspace, revision) {
+        // A build that timed out, crashed its worker or did not match is not
+        // retried by background callers (queries, display repair, requirement
+        // checks); only an explicit retry or a new revision clears this.
+        // Requirement checks accept a changed rebuild, so a mismatch does not stop them.
+        if let Some(error) = self.recorded_recovery_failure(workspace, revision)
+            && (purpose == WorkerPurpose::CommittedGeometry
+                || error.code() != "RECOVERY_GEOMETRY_CHANGED")
+        {
             return Err(error);
         }
         let (admission, _slot) = self.native_construction(cancel.clone()).await?;
@@ -426,16 +445,14 @@ impl Core {
                 .get(workspace)
                 .ok_or_else(|| Error::domain("APP_UNAVAILABLE", "Unknown workspace"))?;
             let current = ws.stored.current_revision();
-            let warning = current.model["parts"]
-                .as_array()
-                .and_then(|parts| {
-                    parts.iter().find_map(|part| {
-                        part["mesh"]
-                            .is_null()
-                            .then(|| part["mesh_warning"].as_str().map(str::to_owned))
-                            .flatten()
-                    })
-                });
+            let warning = current.model["parts"].as_array().and_then(|parts| {
+                parts.iter().find_map(|part| {
+                    part["mesh"]
+                        .is_null()
+                        .then(|| part["mesh_warning"].as_str().map(str::to_owned))
+                        .flatten()
+                })
+            });
             (
                 ws.stored.current.clone(),
                 crate::artifacts::mesh_buffer_manifest(&current.model),
@@ -478,7 +495,10 @@ impl Core {
                 return Err(Error::domain("STALE_ENTITY", "Display revision changed"));
             }
             let current = ws.stored.current_revision();
-            (current.model.clone(), crate::native::is_native(&current.inputs))
+            (
+                current.model.clone(),
+                crate::native::is_native(&current.inputs),
+            )
         };
         if *cancel.borrow() {
             return Err(Error::domain("CANCELLED", "Display repair cancelled"));
@@ -506,7 +526,8 @@ impl Core {
             .await?;
         if is_native {
             let cache = self.root.join("artifacts").join(workspace).join(revision);
-            if let Err(err) = crate::native::publication::validate_display(&cache, &repaired["data"])
+            if let Err(err) =
+                crate::native::publication::validate_display(&cache, &repaired["data"])
             {
                 if err.code() != crate::native::publication::MESH_VALIDATION_FAILED {
                     return Err(err);
@@ -874,6 +895,53 @@ mod cancellation_tests {
             verify(&stored, &drifted).unwrap_err().code(),
             "RECOVERY_GEOMETRY_CHANGED"
         );
+    }
+
+    #[test]
+    fn verify_tolerates_centroid_and_inertia_ulp_drift() {
+        let sha = "a".repeat(64);
+        let model = |centroid: f64, inertia: f64| {
+            json!({
+                "parts": [{
+                    "instance_id": "model",
+                    "geometry_fingerprint": { "format": FORMAT, "sha256": sha },
+                    "centroid": [centroid, 0.0, 0.0],
+                    "inertia": [[inertia, 0.0, 0.0]]
+                }]
+            })
+        };
+        let next = |x: f64| f64::from_bits(x.to_bits() + 1);
+        let (centroid, inertia) = (1.0_f64, 2.1578523643909958e-10_f64);
+        let stored = model(centroid, inertia);
+        assert!(verify(&stored, &model(next(centroid), next(inertia))).is_ok());
+        assert_eq!(
+            verify(&stored, &model(1.1, inertia)).unwrap_err().code(),
+            "RECOVERY_GEOMETRY_CHANGED"
+        );
+    }
+
+    #[tokio::test]
+    async fn geometry_mismatch_is_remembered_until_cleared() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::open(
+            temp.path().join("app"),
+            crate::worker::WorkerConfig::bundled("unused".into()),
+        )
+        .await
+        .unwrap();
+        core.record_recovery_failure("ws", "rev", &Error::domain("CANCELLED", "cancelled"));
+        assert!(core.recorded_recovery_failure("ws", "rev").is_none());
+        core.record_recovery_failure(
+            "ws",
+            "rev",
+            &Error::domain("RECOVERY_GEOMETRY_CHANGED", "changed"),
+        );
+        assert_eq!(
+            core.recorded_recovery_failure("ws", "rev").unwrap().code(),
+            "RECOVERY_GEOMETRY_CHANGED"
+        );
+        core.clear_recovery_failure("ws");
+        assert!(core.recorded_recovery_failure("ws", "rev").is_none());
     }
 }
 

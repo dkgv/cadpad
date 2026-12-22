@@ -328,10 +328,11 @@ pub struct Core {
     construction_slots: Arc<tokio::sync::Semaphore>,
     worker_cache: Arc<worker_cache::WorkerCache>,
     native_admission_gate: Arc<Mutex<()>>,
-    /// Committed revisions whose last native recovery build timed out or
-    /// crashed the worker, by (workspace, revision). Further recoveries fail
-    /// fast with the same error instead of rebuilding in a loop; cleared by an
-    /// explicit retry (`clear_recovery_failure`, a queued build) or a new revision.
+    /// Committed revisions whose last native recovery build timed out, crashed
+    /// the worker or did not match, by (workspace, revision). Further recoveries
+    /// fail fast with the same error instead of rebuilding in a loop (requirement
+    /// checks still rebuild after a mismatch); cleared by an explicit retry
+    /// (`clear_recovery_failure`, a queued build) or a new revision.
     recovery_failures: Arc<std::sync::Mutex<HashMap<(String, String), (String, String, Value)>>>,
     requirement_runs: Arc<run_queue::Runs>,
     placement_searches: Arc<run_queue::Runs>,
