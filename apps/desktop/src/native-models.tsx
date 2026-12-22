@@ -340,19 +340,20 @@ export function NativeModelsTree({
 
   const renderRow=(row:NativeCatalogNode)=>{
     const open=openIds.has(row.id);
+    const current=selectionId===row.id?'true':undefined;
+    const busy=!!opening&&sameSelection({file:row.file,entry:row.entry},opening)||undefined;
     const label=(
       <>
         <Icon name={KIND_ICON(row)} size={row.kind==='folder'?14:13}/>
         <span className={row.kind==='folder'?'tree-label':'library-model-name'}>{row.label}</span>
-        {(row.kind==='model'||row.kind==='output')&&<small className="library-source-file">{baseName(row.file)}</small>}
+        {(row.kind==='model'||row.kind==='output')&&!busy&&<small className="library-source-file">{baseName(row.file)}</small>}
+        {busy&&<span className="tree-loading"><span className="tree-spinner" aria-hidden="true"/><span>Opening…</span></span>}
         {row.badge&&<small className="export-hint">{row.badge}</small>}
         {row.stale&&<small className="export-stale" role="img" aria-label="Out of date: the source or the exported file changed">stale</small>}
         {row.missing&&<small className="native-missing" role="img" aria-label="File missing">missing</small>}
         {isBroken(row)&&<small className="native-broken" role="img" aria-label="Can’t be built" title={row.readOnlyReason}>error</small>}
       </>
     );
-    const current=selectionId===row.id?'true':undefined;
-    const busy=!!opening&&sameSelection({file:row.file,entry:row.entry},opening)||undefined;
     const change=nativeRowGit(row,git);
     const mark=change?change==='added'||change==='untracked'?'git-new':`git-${change}`:'';
     const disclosure=expandable(row)||row.id===partsRowId?(
@@ -361,7 +362,7 @@ export function NativeModelsTree({
     ):null;
     const actions=rowActions(row);
     const rowButton=row.kind==='folder'||row.kind==='modelFile'
-      ?<button type="button" className={`library-file-link${mark?` ${mark}`:''}`} data-native-row={row.id} data-row-id={row.id} aria-label={change?nativeRowName(row)+', '+GIT_LABEL[change]:nativeRowName(row)} title={change?`${row.path} · ${GIT_LABEL[change]}`:row.path}
+      ?<button type="button" className={`library-file-link${mark?` ${mark}`:''}`} data-native-row={row.id} data-row-id={row.id} aria-label={change?nativeRowName(row)+', '+GIT_LABEL[change]:nativeRowName(row)} title={change?`${row.path} · ${GIT_LABEL[change]}`:row.path} aria-busy={busy||undefined}
         aria-expanded={open} aria-current={current} onClick={()=>setOpen(row,!open)}>{label}{mark?<i className="git-dot" aria-hidden="true"/>:null}</button>
       :<button type="button" className={`library-part-link${mark?` ${mark}`:''}`} data-native-row={row.id} data-row-id={row.id} aria-label={change?nativeRowName(row)+', '+GIT_LABEL[change]:nativeRowName(row)} title={change?`${row.path} · ${GIT_LABEL[change]}`:row.path} disabled={disabled&&!row.readOnlyReason}
         aria-current={current} aria-busy={busy||undefined} aria-pressed={preview===row.id?true:undefined}

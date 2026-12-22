@@ -80,6 +80,7 @@ export function NativeParts({
   const [lost,setLost]=useState<{selection:NativeSelection;revision:string}|null>(null);
   const menu=useContextMenu();
   const hosts=useContext(NativeExplorerHosts);
+  const loading=!!hosts?.opening;
   const exists=(selection:NativeSelection)=>
     selection.kind==='part'?parts.some(part=>part.instance_id===selection.id):steps.some(step=>step.id===selection.id);
   const previous=useRef<{revision:string;selection:NativeSelection|null;valid:boolean}>({revision,selection:selected,valid:selected?exists(selected):false});
@@ -144,6 +145,9 @@ export function NativeParts({
   };
 
   const rows:React.ReactNode[]=[];
+  if(loading)rows.push(<li key="$loading" className="native-row native-parts-loading" role="status">
+    <span className="tree-spinner" aria-hidden="true"/><span>Opening model…</span>
+  </li>);
   if(lost)rows.push(<li key="$lost" className="native-row native-selection-lost" role="alert">
     <span>The selection from revision {lost.revision} is no longer in this model.</span>
     {onRepairSelection&&<button type="button" disabled={disabled} onClick={()=>{onRepairSelection(lost.selection);setLost(null);}}>Repair selection</button>}
@@ -213,7 +217,7 @@ export function NativeParts({
     }
   }
   renderBranch(undefined,0);
-  if(!parts.length)rows.push(<li key="$empty" className="native-row native-parts-empty">No parts in this model.</li>);
+  if(!parts.length&&!loading)rows.push(<li key="$empty" className="native-row native-parts-empty">No parts in this model.</li>);
   if(hidden.size)rows.push(<li key="$hidden" className="native-row native-parts-hidden">
     <button type="button" className="explorer-show-all" disabled={disabled} onClick={onShowAll}>{hidden.size} hidden · Show all</button>
   </li>);

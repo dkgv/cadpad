@@ -751,9 +751,11 @@ details.step-summary{border-color:var(--line)}
 
 .model-opening{position:absolute;inset:0;z-index:8;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;background:var(--bg);color:var(--text);font-size:13px}
 .model-opening-spinner{display:block;flex:none;box-sizing:border-box;width:24px;height:24px;border:2px solid var(--line);border-top-color:var(--muted);border-radius:50%;animation:model-opening-spin .85s linear infinite}
+.tree-loading{flex:none;display:inline-flex;align-items:center;gap:4px;font-size:10px;line-height:1;color:var(--selected-text);white-space:nowrap}
+.tree-spinner{display:block;flex:none;box-sizing:border-box;width:11px;height:11px;border:1.5px solid var(--line);border-top-color:var(--selected-text);border-radius:50%;animation:model-opening-spin .85s linear infinite}
 @keyframes model-opening-spin{to{transform:rotate(360deg)}}
 .model-open-failure p{max-width:420px;margin:0 20px;text-align:center;color:var(--muted);line-height:1.6;overflow-wrap:anywhere}
-@media(prefers-reduced-motion:reduce){.model-opening-spinner{animation:none}}
+@media(prefers-reduced-motion:reduce){.model-opening-spinner,.tree-spinner{animation:none}}
 
 .catalog-compact .library-file-link[aria-current=true]{background:var(--selected);color:var(--selected-text)}
 .source-catalog summary>.tree-label{opacity:1;margin-left:0}
@@ -1052,7 +1054,7 @@ textarea,
 .native-models .library-part-link.git-deleted>.git-dot{background:var(--git-deleted)}
 .native-models .library-part-link.git-conflict>.git-dot{background:var(--git-conflict)}
 .native-models .library-part-link[aria-current=true],.native-models .library-part-link[aria-current=true]>svg{color:var(--selected-text)}
-.native-models .library-part-link[aria-busy=true]{opacity:.7}
+.native-models .library-part-link[aria-busy=true],.native-models .library-file-link[aria-busy=true]{opacity:1}
 .native-models .library-file-link:disabled,.native-models .library-part-link:disabled{opacity:1;cursor:default}
 .native-row.is-missing .library-part-link{color:var(--muted)}
 .native-missing{flex:none;font-size:10px;color:var(--danger-text)}
@@ -1103,6 +1105,7 @@ textarea,
 .native-selection-lost{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:2px 4px 4px 18px;padding:6px 8px;font-size:11px;border:1px solid var(--warn-border);background:var(--warn-bg);border-radius:6px}
 .native-selection-lost button{min-height:22px;padding:0 8px;font-size:11px;border-radius:5px}
 .native-parts-empty{padding:3px 4px 3px 22px;font-size:11px;color:var(--muted)}
+.native-parts-loading{display:flex;align-items:center;gap:6px;padding:3px 4px 3px 22px;font-size:11px;color:var(--muted)}
 .native-parts-hidden{padding-left:18px}
 .native-parts-hidden .explorer-show-all{min-height:0;height:22px;margin:0;padding:0 4px;border:0;border-radius:4px;background:transparent;box-shadow:none;font-size:11px;font-weight:400;color:var(--muted)}
 .native-parts-hidden .explorer-show-all:hover:not(:disabled){background:var(--hover);color:var(--text)}
