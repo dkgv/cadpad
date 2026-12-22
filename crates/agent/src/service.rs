@@ -1687,8 +1687,13 @@ impl AgentService {
                                 }
                             }
                             StreamEvent::Usage(usage) => {
-                                record_usage.lock().unwrap().add(usage);
-                                return;
+                                let mut recorded = record_usage.lock().unwrap();
+                                recorded.add(usage);
+                                // Kept on the turn too, so a failed or stopped one still counts.
+                                Progress::RoundUsage {
+                                    round: 1,
+                                    usage: *recorded,
+                                }
                             }
                             StreamEvent::Context { tokens, window } => {
                                 let mut recorded = record_usage.lock().unwrap();
@@ -1698,7 +1703,10 @@ impl AgentService {
                                 if window.is_some() {
                                     recorded.context_window = window;
                                 }
-                                return;
+                                Progress::RoundUsage {
+                                    round: 1,
+                                    usage: *recorded,
+                                }
                             }
                             StreamEvent::Done => return,
                         };
@@ -1879,6 +1887,11 @@ impl AgentService {
                     finished_at.get_or_insert_with(now);
                 }
             }
+            let last_text = match stored.steps.last() {
+                Some(Step::Text { text }) => text.as_str(),
+                _ => "",
+            };
+            stored.usage.finish_turn(&stored.text, last_text);
             let finished = stored.clone();
             let chat = state
                 .conversations

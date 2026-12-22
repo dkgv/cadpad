@@ -43,7 +43,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            rounds: 16,
+            rounds: 40,
             tool_calls: 64,
             build_failures: 3,
             repair_attempts: 4,
@@ -115,6 +115,12 @@ impl NativeEditChain {
         self.draft_id = None;
         self.document_digest = None;
     }
+}
+/// Whether a successful tool reply reports a build that was saved.
+fn build_saved(tool: &str, value: &Value) -> bool {
+    value["observed_job"]["state"] == "succeeded"
+        || value["job"]["state"] == "succeeded"
+        || tool == "get_job" && value["state"] == "succeeded"
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -738,6 +744,14 @@ pub async fn run(
         }
         spent = spent.saturating_add(turn_cost(round_usage));
         usage.add(round_usage.as_request());
+        if round == 1 {
+            // Tool results are not resent in later turns; this prompt plus the
+            // final reply is what the next message starts with.
+            usage.next_message_tokens = round_usage.input_tokens;
+            // The size this loop compacts requests to.
+            usage.context_window =
+                (limits.context_tokens > 0).then_some(limits.context_tokens as u64);
+        }
         emit(Progress::RoundUsage { round, usage });
         // Preserve a completed final answer if the provider counted more
         // tokens than estimated. Never execute another tool beyond the cap.
@@ -793,7 +807,11 @@ pub async fn run(
         if final_answer && tool_count > 0 {
             return Err(Error::domain(
                 "AGENT_LIMIT",
-                "Agent reached its token budget. No further edits were executed.",
+                if budget_spent {
+                    "Agent reached its token budget. No further edits were executed."
+                } else {
+                    "Agent reached its step limit for one message. Finished edits are saved; send another message to continue."
+                },
             ));
         }
         if calls + tool_count > limits.tool_calls {
@@ -843,8 +861,18 @@ pub async fn run(
                     {
                         obj.entry("wait_ms").or_insert_with(|| json!(0));
                     }
+                    // Job polling and verification follow the workspace the
+                    // call targets, which may be a component model.
+                    let target = call_input
+                        .get("workspace_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&workspace)
+                        .to_owned();
                     if name == "edit_native" {
-                        native_edits.apply(&mut call_input);
+                        native_edits
+                            .entry(target.clone())
+                            .or_default()
+                            .apply(&mut call_input);
                     }
                     let edit_revision = call_input
                         .get("revision")
@@ -1027,7 +1055,7 @@ pub async fn run(
     }
     Err(Error::domain(
         "AGENT_LIMIT",
-        "Agent reached its reasoning-round limit; the last committed model is preserved",
+        "Agent reached its step limit for one message. Finished edits are saved; send another message to continue.",
     ))
 }
 

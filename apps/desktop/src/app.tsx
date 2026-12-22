@@ -95,23 +95,33 @@ function nativeJobFailure(activity:Job[]){
     message:typeof diagnostics.message==='string'?diagnostics.message:null,
   };
 }
-/** `context_tokens`/`context_window` are levels (latest request); the rest are sums over the chat. */
-type TokenUsage = {input_tokens:number;output_tokens:number;cached_input_tokens?:number;context_tokens?:number;context_window?:number};
-/** Composer label and tooltip: how full the context is, with what the chat has processed in the tooltip. */
-function tokenGauge(usage?:TokenUsage){
+/** `context_tokens` (latest request), `next_message_tokens` (conversation the next message resends) and `context_window` are levels; the rest are sums over the chat. */
+type TokenUsage = {input_tokens:number;output_tokens:number;cached_input_tokens?:number;context_tokens?:number;next_message_tokens?:number;context_window?:number};
+/** Saved chat usage plus the latest turn's. Totals are saved when a turn ends, so only a live turn's are added. */
+function withTurnUsage(saved?:TokenUsage,turn?:TokenUsage,live=false):TokenUsage|undefined{
+  if(!turn)return saved;
+  const add=(key:'input_tokens'|'output_tokens'|'cached_input_tokens')=>(saved?.[key]??0)+(live?turn[key]??0:0);
+  return {
+    input_tokens:add('input_tokens'),output_tokens:add('output_tokens'),cached_input_tokens:add('cached_input_tokens'),
+    context_tokens:turn.context_tokens||saved?.context_tokens,next_message_tokens:(live?0:turn.next_message_tokens)||turn.context_tokens||saved?.next_message_tokens,context_window:turn.context_window??saved?.context_window,
+  };
+}
+/** Composer label and tooltip: how full the context is and what the chat has used, with the last message's share in the tooltip. */
+function tokenGauge(usage?:TokenUsage,turn?:TokenUsage){
   if(!usage)return null;
   const n=(value:number)=>value.toLocaleString();
-  const cached=usage.cached_input_tokens??0;
-  const spent=`This chat so far: ${n(usage.input_tokens)} input${cached?` (${n(cached)} from cache)`:''} · ${n(usage.output_tokens)} output tokens, summed over every model request`;
-  const context=usage.context_tokens??0,window=usage.context_window??0;
+  const sums=(value:TokenUsage)=>`${n(value.input_tokens)} input${value.cached_input_tokens?` (${n(value.cached_input_tokens)} from cache)`:''} · ${n(value.output_tokens)} output tokens`;
+  const total=usage.input_tokens+usage.output_tokens;
+  const last=turn&&turn.input_tokens+turn.output_tokens>0?`Last message: ${sums(turn)}\n`:'';
+  const spent=`${last}This chat: ${sums(usage)}\nEach message can take several model requests, and each one sends the context again.`;
+  const context=usage.next_message_tokens||usage.context_tokens||0,window=usage.context_window??0;
   if(!context){
-    const total=usage.input_tokens+usage.output_tokens;
-    return total>0?{label:`${formatTokenCount(total)} tok`,title:spent,level:''}:null;
+    return total>0?{label:`${formatTokenCount(total)} used`,title:spent,level:''}:null;
   }
   const share=window?context/window:0;
   return {
-    label:window?`${formatTokenCount(context)} / ${formatTokenCount(window)}`:`${formatTokenCount(context)} context`,
-    title:`Context: ${n(context)}${window?` of ${n(window)} tokens (${Math.round(share*100)}%)`:' tokens'} in the latest request\n${spent}`,
+    label:`${formatTokenCount(context)}${window?` / ${formatTokenCount(window)}`:' context'}${total>0?` · ${formatTokenCount(total)} used`:''}`,
+    title:`Context: about ${n(context)}${window?` of ${n(window)} tokens (${Math.round(share*100)}%)`:' tokens'}\n${spent}`,
     level:share>=0.9?' is-full':share>=0.7?' is-high':'',
   };
 }
@@ -2701,8 +2711,8 @@ export function App({host}:{host?:SessionHost}={}) {
             const live=!!((agentSending||agentWorking)&&(agentTurn?.chat_id?agentTurn.chat_id===chatId:chatId===(activeChatId||'new')));
             const draft=draftFor(chatId);
             const activePane=chatId===activeChatId||(!activeChatId&&chatId==='new');
-            const usage=chatUsage[chatId];
-            const gauge=tokenGauge(usage);
+            const usage=withTurnUsage(chatUsage[chatId],agentTurn?.chat_id===chatId?agentTurn.usage:undefined,agentWorking);
+            const gauge=tokenGauge(usage,agentTurn?.chat_id===chatId?agentTurn.usage:undefined);
             const queued=queuedPrompts.filter(item=>item.workspace===chatWorkspace&&(item.chatId?item.chatId===chatId:chatId===(activeChatId||'new')));
             // A requirement's questions stay in its own chat. If that chat was closed they move to a fresh one, never into an unrelated conversation.
             const questionClosed=!!questionChatId&&!openChatIds.includes(questionChatId);

@@ -5,7 +5,7 @@ import {DockArea,DockContent,group,groups,placeTabs,removeTab,updateGroup,type D
 import {DockDragProvider,type DockDragPayload,type DockTarget} from './dock-drag';
 
 export type ChatOrigin='assistant'|'requirement';
-export type ChatSummary={id:string;title:string;created_at:number;updated_at:number;message_count:number;/** Closed tabs stay in history until reopened. */archived?:boolean;/** Where the chat was started from. */origin?:ChatOrigin;usage?:{input_tokens:number;output_tokens:number;cached_input_tokens?:number;context_tokens?:number;context_window?:number}};
+export type ChatSummary={id:string;title:string;created_at:number;updated_at:number;message_count:number;/** Closed tabs stay in history until reopened. */archived?:boolean;/** Where the chat was started from. */origin?:ChatOrigin;usage?:{input_tokens:number;output_tokens:number;cached_input_tokens?:number;context_tokens?:number;next_message_tokens?:number;context_window?:number}};
 
 export function chatTabIds(chats:ChatSummary[],activeId:string|null){
   const ids=chats.filter(chat=>!chat.archived).map(chat=>chat.id);

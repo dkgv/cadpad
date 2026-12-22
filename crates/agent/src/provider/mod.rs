@@ -125,6 +125,10 @@ pub struct TokenUsage {
     /// Prompt size of the latest model request: how full the context is. Not summed.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub context_tokens: u64,
+    /// Prompt the next message starts with: the conversation so far as it will
+    /// be resent, without the message itself. Not summed.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub next_message_tokens: u64,
     /// The model's context window, when the backend reports it. Not summed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
@@ -146,6 +150,9 @@ impl TokenUsage {
         if other.context_tokens > 0 {
             self.context_tokens = other.context_tokens;
         }
+        if other.next_message_tokens > 0 {
+            self.next_message_tokens = other.next_message_tokens;
+        }
         if other.context_window.is_some() {
             self.context_window = other.context_window;
         }
@@ -154,6 +161,21 @@ impl TokenUsage {
     pub fn as_request(mut self) -> Self {
         self.context_tokens = self.input_tokens;
         self
+    }
+    /// Count the reply towards the next message's prompt. API turns resend the
+    /// conversation without tool results, so they start from the turn's first
+    /// prompt and add `reply`. CLI sessions keep everything, so they start from
+    /// the latest prompt, which only lacks the `last_text` written after it.
+    pub fn finish_turn(&mut self, reply: &str, last_text: &str) {
+        let (base, added) = if self.next_message_tokens > 0 {
+            (self.next_message_tokens, reply)
+        } else if self.context_tokens > 0 {
+            (self.context_tokens, last_text)
+        } else {
+            return;
+        };
+        self.next_message_tokens =
+            base.saturating_add(Self::estimate(0, added.len()).output_tokens);
     }
     pub fn is_zero(&self) -> bool {
         self.input_tokens == 0 && self.output_tokens == 0
