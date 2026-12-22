@@ -1743,6 +1743,100 @@ async fn assert_turn_limit(token_budget: u64) {
     );
 }
 
+/// Keeps calling tools for as long as it is offered any, or regardless.
+struct EndlessTools {
+    stubborn: bool,
+    calls: std::sync::atomic::AtomicU64,
+}
+#[async_trait]
+impl Provider for EndlessTools {
+    async fn respond(
+        &self,
+        request: ProviderRequest,
+        _: watch::Receiver<bool>,
+        _: EmitText,
+        _: OutputClock,
+    ) -> Result<ProviderReply> {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        assert_eq!(request.tools.is_empty(), call == 3, "round {call}");
+        if request.tools.is_empty() && !self.stubborn {
+            assert!(request.system.contains("last available round"));
+            return Ok(ProviderReply {
+                content: vec![Block::Text {
+                    text: "Two checks done; one is left.".into(),
+                }],
+                stop: StopReason::EndTurn,
+                usage: None,
+            });
+        }
+        Ok(ProviderReply {
+            content: vec![Block::ToolUse {
+                id: format!("endless-{call}"),
+                name: "get_project".into(),
+                input: json!({}),
+            }],
+            stop: StopReason::ToolUse,
+            usage: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn the_last_round_answers_instead_of_failing_the_turn() {
+    for stubborn in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::open(temp.path().join("core"), config())
+            .await
+            .unwrap();
+        let ws = core.create_workspace("user").await.unwrap();
+        let service = AgentService::open(
+            core,
+            temp.path().join("agent"),
+            Arc::new(MemoryCredentials::default()),
+            Arc::new(Factory(Arc::new(EndlessTools {
+                stubborn,
+                calls: Default::default(),
+            }))),
+            Limits {
+                rounds: 3,
+                ..Limits::default()
+            },
+        )
+        .await
+        .unwrap();
+        service
+            .configure(
+                "anthropic_api".into(),
+                "test-model".into(),
+                Some("private-api-key".into()),
+            )
+            .await
+            .unwrap();
+        let turn = service
+            .start(ws.clone(), "Keep checking".into())
+            .await
+            .unwrap();
+        let finished = terminal(&service, &turn).await;
+        if stubborn {
+            assert_eq!(finished.state, TurnState::Failed);
+            let error = finished.error.unwrap();
+            assert_eq!(error["code"], "AGENT_LIMIT");
+            assert!(
+                error["message"].as_str().unwrap().contains("step limit"),
+                "{error}"
+            );
+        } else {
+            assert_eq!(finished.state, TurnState::Succeeded, "{:?}", finished.error);
+            assert_eq!(finished.rounds, 3);
+            let conversation = service.conversation(&ws, None).unwrap();
+            assert_eq!(
+                conversation["messages"][1]["text"],
+                "Two checks done; one is left."
+            );
+        }
+    }
+}
+
 struct RepeatedToolError;
 #[async_trait]
 impl Provider for RepeatedToolError {
@@ -1890,20 +1984,44 @@ async fn saved_reply_cap_reaches_api_provider_requests() {
 #[tokio::test]
 async fn missing_usage_counts_a_view_as_an_image_instead_of_base64_text() {
     let temp = tempfile::tempdir().unwrap();
-    let core = Core::open(temp.path().join("core"), config()).await.unwrap();
+    let core = Core::open(temp.path().join("core"), config())
+        .await
+        .unwrap();
     let ws = core.create_workspace("user").await.unwrap();
     let service = AgentService::open(
         core,
         temp.path().join("agent"),
         Arc::new(MemoryCredentials::default()),
-        Arc::new(Factory(Arc::new(ChatHistoryProvider(Mutex::new(vec![]), None)))),
-        Limits { token_budget: 50_000, ..Limits::default() },
-    ).await.unwrap();
-    service.configure("anthropic_api".into(), "test-model".into(), Some("private-api-key".into())).await.unwrap();
-    let turn = service.start_with(ws, "Inspect".into(), cadpad_agent::references::Attachments {
-        image: Some("A".repeat(900_000)),
-        ..Default::default()
-    }).await.unwrap();
+        Arc::new(Factory(Arc::new(ChatHistoryProvider(
+            Mutex::new(vec![]),
+            None,
+        )))),
+        Limits {
+            token_budget: 50_000,
+            ..Limits::default()
+        },
+    )
+    .await
+    .unwrap();
+    service
+        .configure(
+            "anthropic_api".into(),
+            "test-model".into(),
+            Some("private-api-key".into()),
+        )
+        .await
+        .unwrap();
+    let turn = service
+        .start_with(
+            ws,
+            "Inspect".into(),
+            cadpad_agent::references::Attachments {
+                image: Some("A".repeat(900_000)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     let finished = terminal(&service, &turn).await;
     assert_eq!(finished.state, TurnState::Succeeded, "{:?}", finished.error);
     assert!((1200..50_000).contains(&finished.usage.input_tokens));
@@ -1940,7 +2058,9 @@ impl Provider for NearTurnLimit {
         assert_eq!(request.max_tokens, 2048);
         assert!(request.system.contains("without calling tools"));
         Ok(ProviderReply {
-            content: vec![Block::Text { text: "No changes made.".into() }],
+            content: vec![Block::Text {
+                text: "No changes made.".into(),
+            }],
             stop: StopReason::EndTurn,
             usage: Some(TokenUsage {
                 input_tokens: 15_000,
@@ -1951,19 +2071,423 @@ impl Provider for NearTurnLimit {
     }
 }
 
+/// A project whose assembly links `parts/pin.cadpad`, with the assembly open.
+struct LinkedAssembly {
+    directory: PathBuf,
+    project: String,
+    view: String,
+}
+async fn linked_assembly(core: &Core, root: &std::path::Path) -> LinkedAssembly {
+    let directory = root.join("linked");
+    std::fs::create_dir_all(directory.join("parts")).unwrap();
+    let component = |name: &str| {
+        json!({"schema": "cadpad.native/1", "version": 1, "name": name, "units": "mm",
+            "parts": [{"id": "part:pin", "name": "pin", "features": [
+                {"id": "feat:body", "kind": "box", "params": {"size": [10, 10, 20]}}
+            ]}],
+            "occurrences": [{"id": "occ:pin", "name": "pin", "part": "part:pin"}]})
+    };
+    let assembly = json!({"schema": "cadpad.native/1", "version": 1, "name": "Assembly", "units": "mm",
+        "parts": [{"id": "part:pin", "name": "pin",
+            "link": {"path": "parts/pin.cadpad", "part": "part:pin"}}],
+        "occurrences": [{"id": "occ:pin", "name": "pin", "part": "part:pin"}]});
+    for (path, document) in [
+        ("parts/pin.cadpad", component("Pin")),
+        ("parts/other.cadpad", component("Other")),
+        ("parts/spare.cadpad", component("Spare")),
+        ("assembly.cadpad", assembly),
+    ] {
+        let document = cadpad_core::native::Document::from_value(document).unwrap();
+        cadpad_core::native::project::save(&directory.join(path), &document).unwrap();
+    }
+    cadpad_core::portable::initialize_folder(&directory, "assembly.cadpad").unwrap();
+    let project = core
+        .open_project(directory.clone(), "user")
+        .await
+        .unwrap()
+        .workspace_id;
+    let view = open_file(core, &project, "assembly.cadpad").await;
+    LinkedAssembly {
+        directory,
+        project,
+        view,
+    }
+}
+async fn open_file(core: &Core, project: &str, path: &str) -> String {
+    let revision = core.get_project(project).await.unwrap()["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (view, job) = core
+        .open_project_model(project, &revision, path, "$native", "user")
+        .await
+        .unwrap();
+    let job = core
+        .wait_job(&view, &job.id, Duration::from_secs(60), "user")
+        .await
+        .unwrap();
+    assert_eq!(
+        job.state,
+        cadpad_core::JobState::Succeeded,
+        "{:?}",
+        job.diagnostics
+    );
+    view
+}
+/// Saving follows the job, so wait for the file to hold `height`.
+async fn saved_pin_height(directory: &std::path::Path, height: f64) {
+    let path = directory.join("parts/pin.cadpad");
+    let mut last = Value::Null;
+    for _ in 0..200 {
+        let document = cadpad_core::native::project::read(&path).unwrap();
+        last = document.parts[0].features[0].params["size"].clone();
+        if last[2].as_f64() == Some(height) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("pin was not saved with height {height}: {last}");
+}
+
+struct EditComponent {
+    unrelated: String,
+    unopened: String,
+    state: Mutex<(u32, Value)>,
+}
+#[async_trait]
+impl Provider for EditComponent {
+    async fn respond(
+        &self,
+        request: ProviderRequest,
+        _: watch::Receiver<bool>,
+        emit: EmitText,
+        _activity: OutputClock,
+    ) -> Result<ProviderReply> {
+        let question = request.messages.last().unwrap().content.iter().any(
+            |block| matches!(block, Block::Text { text } if text.contains("How tall is the pin?")),
+        );
+        if question {
+            return Ok(ProviderReply {
+                content: vec![Block::Text {
+                    text: "20 mm.".into(),
+                }],
+                stop: StopReason::EndTurn,
+                usage: None,
+            });
+        }
+        let mut state = self.state.lock().unwrap();
+        let (step, opened) = &mut *state;
+        let result = last_result(&request);
+        let call = match *step {
+            0 => ("open_native_model", json!({"path":"parts/pin.cadpad"})),
+            1 => {
+                assert_eq!(
+                    result["used_by"]["files"][0]["path"], "assembly.cadpad",
+                    "{result}"
+                );
+                *opened = result.clone();
+                (
+                    "edit_native",
+                    json!({"workspace_id":opened["workspace_id"],"revision":opened["revision"],
+                        "document_digest":opened["document_digest"],
+                        "edit":{"kind":"update_feature","part":"part:pin","feature":"feat:body",
+                            "params":{"size":[10,10,30]}}}),
+                )
+            }
+            2 => (
+                "build",
+                json!({"workspace_id":opened["workspace_id"],
+                    "expected_base_revision":opened["revision"],"draft_id":result["draft_id"]}),
+            ),
+            3 => {
+                assert_eq!(result["observed_job"]["state"], "succeeded", "{result}");
+                let volume = result["verification"]["entities"][0]["volume"]
+                    .as_f64()
+                    .unwrap();
+                assert!((volume - 3000.0).abs() < 1e-6, "{volume}");
+                ("get_project", json!({"workspace_id":self.unrelated}))
+            }
+            4 => {
+                assert_eq!(result["code"], "WORKSPACE_MISMATCH", "{result}");
+                ("get_project", json!({"workspace_id":self.unopened}))
+            }
+            5 => {
+                assert_eq!(result["code"], "WORKSPACE_MISMATCH", "{result}");
+                // Opened and left alone, so it is not recorded as changed.
+                ("open_native_model", json!({"path":"parts/spare.cadpad"}))
+            }
+            _ => {
+                assert_eq!(result["path"], "parts/spare.cadpad", "{result}");
+                let text = "Made the pin 30 mm tall in its own file.";
+                emit(text.into());
+                return Ok(ProviderReply {
+                    content: vec![Block::Text { text: text.into() }],
+                    stop: StopReason::EndTurn,
+                    usage: None,
+                });
+            }
+        };
+        *step += 1;
+        Ok(ProviderReply {
+            content: vec![Block::ToolUse {
+                id: format!("call-{step}"),
+                name: call.0.into(),
+                input: call.1,
+            }],
+            stop: StopReason::ToolUse,
+            usage: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn turn_edits_an_opened_component_and_can_undo_it() {
+    let Some(native) = native_config() else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let core = Core::open(temp.path().join("core"), native).await.unwrap();
+    let assembly = linked_assembly(&core, temp.path()).await;
+    let unopened = open_file(&core, &assembly.project, "parts/other.cadpad").await;
+    let unrelated = core.create_workspace("user").await.unwrap();
+    let service = AgentService::open(
+        core.clone(),
+        temp.path().join("agent"),
+        Arc::new(MemoryCredentials::default()),
+        Arc::new(Factory(Arc::new(EditComponent {
+            unrelated,
+            unopened,
+            state: Mutex::new((0, Value::Null)),
+        }))),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    service
+        .configure(
+            "anthropic_api".into(),
+            "test-model".into(),
+            Some("private-api-key".into()),
+        )
+        .await
+        .unwrap();
+    let question = service
+        .start(assembly.view.clone(), "How tall is the pin?".into())
+        .await
+        .unwrap();
+    let finished = terminal(&service, &question).await;
+    assert_eq!(finished.state, TurnState::Succeeded, "{:?}", finished.error);
+    let turn = service
+        .start(assembly.view.clone(), "Make the pin 30 mm tall".into())
+        .await
+        .unwrap();
+    let finished = terminal(&service, &turn).await;
+    assert_eq!(finished.state, TurnState::Succeeded, "{:?}", finished.error);
+    saved_pin_height(&assembly.directory, 30.0).await;
+
+    // The assembly reopened from disk uses the new component geometry.
+    let reopened = open_file(&core, &assembly.project, "assembly.cadpad").await;
+    let project = core.get_project(&reopened).await.unwrap();
+    let volume = project["model"]["parts"][0]["volume"].as_f64().unwrap();
+    assert!((volume - 3000.0).abs() < 1e-6, "{volume}");
+
+    let conversation = service.conversation(&assembly.view, None).unwrap();
+    let chat = conversation["active_chat_id"].as_str().unwrap();
+    let changes = &conversation["messages"][2]["component_changes"];
+    assert_eq!(changes.as_array().unwrap().len(), 1, "{changes}");
+    assert_eq!(changes[0]["path"], "parts/pin.cadpad");
+    assert_ne!(changes[0]["before"], changes[0]["after"]);
+    assert_eq!(changes[0]["used_by"]["files"][0]["path"], "assembly.cadpad");
+    assert_eq!(changes[0]["summary"], json!(["changed part:pin/feat:body"]));
+    // The next turn's history names what this one saved.
+    assert_eq!(
+        conversation["messages"][3]["saved"],
+        json!(["parts/pin.cadpad (changed part:pin/feat:body)"])
+    );
+    assert_eq!(conversation["messages"][1]["saved"], json!([]));
+    let pin = changes[0]["workspace"].as_str().unwrap();
+
+    // A last message that changed nothing leaves the model alone.
+    let question = service
+        .start(assembly.view.clone(), "How tall is the pin?".into())
+        .await
+        .unwrap();
+    let finished = terminal(&service, &question).await;
+    assert_eq!(finished.state, TurnState::Succeeded, "{:?}", finished.error);
+    let before = core.get_project(pin).await.unwrap()["revision"].clone();
+    service.revert_chat(&assembly.view, chat, 4).await.unwrap();
+    assert_eq!(core.get_project(pin).await.unwrap()["revision"], before);
+    saved_pin_height(&assembly.directory, 30.0).await;
+    // The open assembly shows the 30 mm pin, as it does after the turn.
+    let volume = async |id: &str| {
+        let project = core.get_project(id).await.unwrap();
+        project["model"]["parts"][0]["volume"].as_f64().unwrap()
+    };
+    let job = core.follow_components(&assembly.view, &[]).await.unwrap();
+    core.wait_job(&assembly.view, &job.unwrap().id, Duration::from_secs(60), "user")
+        .await
+        .unwrap();
+    assert!((volume(&assembly.view).await - 3000.0).abs() < 1e-6);
+    // The pin's earlier display files are gone, as after a cleanup.
+    let earlier = temp
+        .path()
+        .join("core/artifacts")
+        .join(pin)
+        .join(changes[0]["before"].as_str().unwrap());
+    let _ = std::fs::remove_dir_all(&earlier);
+    // The question changed nothing itself, but undoing from it on also undoes
+    // the later message's change. Neither model needs any geometry work.
+    service.revert_chat(&assembly.view, chat, 0).await.unwrap();
+    saved_pin_height(&assembly.directory, 20.0).await;
+    for id in [pin, assembly.view.as_str()] {
+        let project = core.get_project(id).await.unwrap();
+        let job = project["activity"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(job["state"], "succeeded", "{job}");
+        let job = core
+            .get_job(id, job["id"].as_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(job.diagnostics["logs"], "__source_skipped__\n", "{id}");
+        assert!((volume(id).await - 2000.0).abs() < 1e-6);
+    }
+    // Showing the pin again regenerates its display.
+    let project = core.get_project(pin).await.unwrap();
+    assert_eq!(project["display_error"]["code"], "DISPLAY_CACHE_MISSING", "{project}");
+    let repair = json!({"workspace_id":pin,"revision":project["revision"]});
+    let job = core
+        .repair_display("user", serde_json::from_value(repair).unwrap())
+        .await
+        .unwrap();
+    let job = core
+        .wait_job(pin, &job.id, Duration::from_secs(60), "user")
+        .await
+        .unwrap();
+    assert_eq!(job.state, cadpad_core::JobState::Succeeded, "{:?}", job.diagnostics);
+    assert!(core.get_project(pin).await.unwrap()["display_error"].is_null());
+
+    // A later edit of the same value: reverting conflicts and changes nothing,
+    // restoring everything puts the component file back.
+    let current = core.get_project(pin).await.unwrap();
+    let edit = serde_json::from_value(json!({"kind":"update_feature","part":"part:pin",
+        "feature":"feat:body","params":{"size":[10,10,40]}}))
+    .unwrap();
+    let (_, _, job) = core
+        .edit_native(
+            pin,
+            current["revision"].as_str().unwrap(),
+            None,
+            edit,
+            true,
+            "user",
+        )
+        .await
+        .unwrap();
+    core.wait_job(pin, &job.unwrap().id, Duration::from_secs(60), "user")
+        .await
+        .unwrap();
+    saved_pin_height(&assembly.directory, 40.0).await;
+    let error = service
+        .revert_chat(&assembly.view, chat, 0)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "REVERT_CONFLICT", "{error}");
+    assert!(error.to_string().contains("parts/pin.cadpad"), "{error}");
+    saved_pin_height(&assembly.directory, 40.0).await;
+    let view = core.get_project(&assembly.view).await.unwrap();
+    service
+        .restore_chat(
+            &assembly.view,
+            chat,
+            0,
+            &assembly.view,
+            view["revision"].as_str().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+    saved_pin_height(&assembly.directory, 20.0).await;
+}
+
+#[tokio::test]
+async fn selection_on_an_assembly_names_the_component_file_and_feature() {
+    let Some(native) = native_config() else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let core = Core::open(temp.path().join("core"), native).await.unwrap();
+    let assembly = linked_assembly(&core, temp.path()).await;
+    let project = core.get_project(&assembly.view).await.unwrap();
+    let revision = project["revision"].as_str().unwrap();
+    let face = project["model"]["parts"][0]["features"]["feat:body/top"][0]
+        .as_str()
+        .unwrap();
+    let tools = cadpad_agent::runner::CoreTools {
+        core: core.clone(),
+        workspace: assembly.view.clone(),
+        actor: "user".into(),
+        opened: Default::default(),
+    };
+    for (entity_id, has_feature) in [(face, true), ("part:0", false)] {
+        let entities = [cadpad_core::tools::Entity {
+            revision: revision.into(),
+            instance_id: "pin".into(),
+            entity_id: entity_id.into(),
+        }];
+        let chips = cadpad_agent::references::summarize(&project, &entities).unwrap();
+        let resolved = cadpad_agent::references::resolve(
+            &tools,
+            cadpad_agent::references::Request {
+                workspace: &assembly.view,
+                revision,
+                pose_version: project["motion"]["pose_version"].as_u64().unwrap_or(0),
+                entities: &entities,
+                fill_entities: &[],
+                chips: &chips,
+                image: None,
+                image_supported: false,
+            },
+        )
+        .await
+        .unwrap();
+        let text = resolved.text;
+        assert!(text.contains("\"path\": \"parts/pin.cadpad\""), "{text}");
+        assert!(text.contains("\"part\": \"part:pin\""), "{text}");
+        assert!(text.contains("open_native_model"), "{text}");
+        assert_eq!(
+            text.contains("\"feature\": \"feat:body\""),
+            has_feature,
+            "{text}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn agent_reserves_a_tool_free_answer_near_the_turn_limit() {
     let temp = tempfile::tempdir().unwrap();
-    let core = Core::open(temp.path().join("core"), config()).await.unwrap();
+    let core = Core::open(temp.path().join("core"), config())
+        .await
+        .unwrap();
     let ws = core.create_workspace("user").await.unwrap();
     let service = AgentService::open(
         core,
         temp.path().join("agent"),
         Arc::new(MemoryCredentials::default()),
         Arc::new(Factory(Arc::new(NearTurnLimit))),
-        Limits { token_budget: 140_000, ..Limits::default() },
-    ).await.unwrap();
-    service.configure("anthropic_api".into(), "test-model".into(), Some("private-api-key".into())).await.unwrap();
+        Limits {
+            token_budget: 140_000,
+            ..Limits::default()
+        },
+    )
+    .await
+    .unwrap();
+    service
+        .configure(
+            "anthropic_api".into(),
+            "test-model".into(),
+            Some("private-api-key".into()),
+        )
+        .await
+        .unwrap();
     let turn = service.start(ws, "Check the project".into()).await.unwrap();
     let finished = terminal(&service, &turn).await;
     assert_eq!(finished.state, TurnState::Succeeded, "{:?}", finished.error);
