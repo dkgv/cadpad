@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import type {Entity,Part} from '../src/index.ts';
-import {featureIdentitiesForEntity,resolveNativeFeatureTarget} from '../src/feature-identity.ts';
+import {featureIdentitiesForEntity,resolveNativeFeatureTarget,resolveNativeParameterTargets} from '../src/feature-identity.ts';
 import {retainSceneSelection} from '../src/entities.ts';
 import {PickGeometry,pickTopology} from '../src/picking.ts';
 
@@ -115,6 +115,27 @@ test('feature, role, reference and repair-candidate highlights resolve exact ide
       {revision:'r3',instance_id:'hub',entity_id:'face:1'},
     ]);
   }
+});
+
+test('parameter targets fall back from roles to the feature and never fill the whole part',()=>{
+  const at=(instance_id:string,entity_id:string)=>({revision:'r3',instance_id,entity_id});
+  assert.deepEqual(resolveNativeParameterTargets(model,'r3',[
+    {part:'part:hub',feature:'feat:bore',roles:['wall']},
+    {part:'part:hub',feature:'feat:bore',roles:['countersink']},
+    {part:'part:hub',feature:'feat:missing',roles:['wall']},
+    {part:'part:missing',feature:'feat:bore'},
+  ]),{stale:false,entities:[at('hub','face:1'),at('hub','face:2')],located:[],resolved:['faces','faces','located',null]});
+  assert.deepEqual(resolveNativeParameterTargets(model,'r3',[{part:'part:hub',feature:'feat:missing'}]),{stale:false,entities:[],located:['hub'],resolved:['located']});
+  // A placement moves every copy of a patterned occurrence.
+  assert.deepEqual(resolveNativeParameterTargets(model,'r3',[{part:'part:blade',occurrence:'occ:blade'}]).entities,[at('blade','part:0'),at('blade#2','part:0')]);
+  const arm=published({instance_id:'arm',name:'arm',native:{part:'part:arm'},mesh:mesh(['face:0','face:1']),features:{'feat:arm:rib1/side':['face:1']}});
+  assert.deepEqual(resolveNativeParameterTargets([arm],'r3',[{part:'part:arm',feature:'feat:arm',generated:true}]).entities,[at('arm','face:1')]);
+  assert.deepEqual(resolveNativeParameterTargets(model,'r3',[{part:'part:hub',revision:'r2'}]),{stale:true,entities:[],located:[],resolved:[]});
+  const ring=published({instance_id:'ring',name:'ring',native:{part:'part:ring',occurrence:'occ:frame/occ:ring'},mesh:mesh(['face:0','face:1','face:2']),features:{'feat:ring/side':['face:0','face:1'],'feat:ring/inner':['face:1'],'feat:ring/end':['face:2']}});
+  const ids=(target:object)=>resolveNativeParameterTargets([ring],'r3',[{part:'part:ring',feature:'feat:ring',...target}]).entities.map(item=>item.entity_id);
+  assert.deepEqual(ids({roles:['side'],except:['inner']}),['face:0'],'an outer diameter leaves the bore alone');
+  assert.deepEqual(ids({roles:['inner']}),['face:1']);
+  assert.deepEqual(resolveNativeParameterTargets([ring],'r3',[{part:'part:frame',occurrence:'occ:frame'}]).entities,[at('ring','part:0')],'a placement moves nested components');
 });
 
 test('ray picking keeps occurrence ids and agrees with resolved feature role entities',()=>{

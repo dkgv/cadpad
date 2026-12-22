@@ -6,11 +6,12 @@ export {dimensionText} from './dimension-display';
 import {entityDimensions} from './entity-dimensions';
 import {setRenderedVisibility} from './visibility';
 import {useCadpadHover} from './render-policy';
+import {RebuildIndicator} from './rebuild-indicator';
 import {sameEntity,referenceLetter,retainSceneSelection} from './entities';
 export {sceneEntity,sameEntity,referenceLetter,retainSceneSelection} from './entities';
-import {resolveNativeFeatureTarget,type NativeFeatureTarget} from './feature-identity';
-export {featureIdentitiesForEntity,matchingOccurrences,resolveNativeFeatureTarget} from './feature-identity';
-export type {FeatureIdentity,NativeFeatureResolution,NativeFeatureTarget} from './feature-identity';
+import {resolveNativeFeatureTarget,resolveNativeParameterTargets,type NativeFeatureTarget,type NativeParameterTarget} from './feature-identity';
+export {featureIdentitiesForEntity,matchingOccurrences,resolveNativeFeatureTarget,resolveNativeParameterTargets} from './feature-identity';
+export type {FeatureIdentity,NativeFeatureResolution,NativeFeatureTarget,NativeParameterResolution,NativeParameterTarget} from './feature-identity';
 import {revisionBuffers,type BufferDescriptor} from './buffers';
 import {shareRenderBuffers,revisionRenderBuffers} from './render-buffers';
 import {PickGeometry,scenePicking,pickTopology,pickTopologyInRect,pickEdgeSnap,RULER_SNAP_PIXELS,type SelectionMode,type MeshBuffers} from './picking';
@@ -36,7 +37,7 @@ export interface Entity { revision: string; instance_id: string; entity_id: stri
 /** `additive` is a ⌘/Ctrl click that adds or removes a reference; `marquee` is Shift+drag rectangle selection (Bambu-style); `fill` batches a face region or a tangent edge chain; `mode` is a pick-mode change. */
 export type SelectOrigin='replacement'|'additive'|'marquee'|'marquee-add'|'fill'|'fill-add';
 export type SelectHandler=(entity:Entity|null,origin?:SelectOrigin,batch?:Entity[])=>void;
-type HighlightKind='capture'|'hover'|'selected'|'reference'|'motion'|'measure'|'suggest';
+type HighlightKind='capture'|'hover'|'selected'|'reference'|'motion'|'measure'|'suggest'|'parameter';
 type SurfaceHit={instance:string;local:THREE.Vector3;world:THREE.Vector3};
 type RulerAnchor={kind:'face'|'edge';entity:Entity}|{kind:'point';point:SurfaceHit};
 type RulerReading={kind:'face'|'edge'|'point';start:{instance:string;local:THREE.Vector3};end:{instance:string;local:THREE.Vector3};entities?:[Entity,Entity]};
@@ -162,6 +163,8 @@ export class CadViewport {
   /** One stroke for an edge-fill hover. Owned here so the shared stroke material survives. */
   private hoverChain:THREE.BufferGeometry|null=null;
   private references:Entity[]=[];
+  private parameterTargets:NativeParameterTarget[]|null=null;
+  private parameterFocus=false;
   private unlettered:Entity[]=[];
   private referenceLabels?:string[];
   private badgeLayer=document.createElement('div');
@@ -193,6 +196,9 @@ export class CadViewport {
   private suspended = false;
   private cancelBufferPlan:(()=>void)|null=null;
   private presented = false;
+  private rebuild=false;
+  private rebuildIndicator:RebuildIndicator|null=null;
+  private rebuildFrame:number|null=null;
   private repairCamera:{position:Vec3;quaternion:[number,number,number,number];target:Vec3;zoom:number;orthographic:boolean}|null=null;
   private renderedBuffers:ReturnType<typeof shareRenderBuffers>|null=null;
   private renderStorage:ReturnType<typeof revisionRenderBuffers>|null=null;
@@ -344,13 +350,64 @@ export class CadViewport {
   /** Re-present the current scene without reloading its artifacts. */
   redraw(){if(!this.disposed&&this.presented)this.viewer.update(true);}
 
+  /** Lay a moving tint over the committed model while a newer revision builds. */
+  setRebuilding(active:boolean){
+    if(this.rebuild===active)return;
+    this.rebuild=active;
+    if(!this.presented||this.disposed)return;
+    if(active)this.showRebuildIndicator();
+    else this.clearRebuildIndicator();
+    if(!this.contextLost)this.viewer.update(true);
+  }
+  private startRebuildLoop(){
+    if(this.rebuildFrame!==null)return;
+    const frame=()=>{
+      this.rebuildFrame=null;
+      if(!this.presented||this.disposed||this.contextLost||!this.rebuildIndicator)return;
+      this.rebuildIndicator.sync();
+      this.viewer.update(true);
+      this.rebuildFrame=requestAnimationFrame(frame);
+    };
+    this.rebuildFrame=requestAnimationFrame(frame);
+  }
+  private stopRebuildLoop(){
+    if(this.rebuildFrame!==null)cancelAnimationFrame(this.rebuildFrame);
+    this.rebuildFrame=null;
+  }
+  private showRebuildIndicator(){
+    if(!this.presented||this.contextLost||this.rebuildIndicator)return;
+    this.viewer.nestedGroup.rootGroup?.updateMatrixWorld(true);
+    const indicator=new RebuildIndicator();
+    const box=new THREE.Box3();
+    for(const [path,part] of this.paths){
+      const group=this.viewer.nestedGroup.groups[path];
+      if(!group)continue;
+      if(this.visible.has(part.instance_id))box.expandByObject(group);
+      const front=(group as THREE.Object3D&{front?:THREE.Mesh|null}).front;
+      if(front)indicator.add(front);
+    }
+    if(!indicator.count){indicator.dispose();return;}
+    if(box.isEmpty())box.set(new THREE.Vector3(-1,-1,-1),new THREE.Vector3(1,1,1));
+    indicator.setBounds(box);
+    this.rebuildIndicator=indicator;
+    indicator.sync();
+    this.startRebuildLoop();
+  }
+  private clearRebuildIndicator(){
+    this.stopRebuildLoop();
+    if(!this.rebuildIndicator)return;
+    this.rebuildIndicator.dispose();
+    this.rebuildIndicator=null;
+  }
+
   /** Hidden tabs retain interaction state, not mesh arrays, BVHs or GPU geometry. */
   suspend(){
     if(this.disposed||this.suspended)return;
     if(this.presented)this.rememberCamera();
     this.suspended=true;this.presented=false;this.cancelLoad();this.cancelCameraFrame();
+    this.clearRebuildIndicator();
     this.clearPressMarker();this.cancelDrag();this.cancelSimulationFrame();this.cancelHover();
-    this.hovered=null;this.clearHighlights();this.releaseHoverOverlay();this.clearBadges();this.clearAnnotations();this.clearReview();
+    this.hovered=null;this.parameterTargets=null;this.clearHighlights();this.releaseHoverOverlay();this.clearBadges();this.clearAnnotations();this.clearReview();
     this.groundGrid.mesh.removeFromParent();
     this.renderStorage?.dispose();this.renderStorage=null;
     this.renderedBuffers?.dispose();this.renderedBuffers=null;
@@ -370,10 +427,11 @@ export class CadViewport {
     event.preventDefault();
     if(this.disposed||this.contextLost)return;
     if(this.presented)this.rememberCamera();
+    this.clearRebuildIndicator();
     this.contextLost=true;this.presented=false;this.cancelLoad();this.cancelCameraFrame();
     this.clearPressMarker();this.cancelDrag();this.cancelSimulationFrame();this.cancelHover();this.hovered=null;
     if(this.viewer.hasAnimationLoop)this.viewer.toggleAnimationLoop(false);
-    this.clearHighlights();this.clearBadges();this.clearAnnotations();this.clearReview();
+    this.parameterTargets=null;this.clearHighlights();this.clearBadges();this.clearAnnotations();this.clearReview();
     this.onGraphics('lost');
   };
   private graphicsRestored=()=>{
@@ -428,8 +486,10 @@ export class CadViewport {
     const retained=retainSceneSelection(model,revision,selected,preserve,hidden);
     const retainedSelection=retained.selection;
     const clearSelection=retained.clear;
+    this.clearRebuildIndicator();
     this.presented=false;this.cancelCameraFrame();
     this.clearHighlights();this.clearBadges();this.cancelHover();
+    if(revision!==this.revision||workspace!==this.pickingWorkspace)this.parameterTargets=null;
     // References are revision scoped; the owner re-sends whatever survives.
     if(revision!==this.revision)this.references=this.references.filter(entity=>entity.revision===revision);
     for(const item of this.pickGeometry.values())item.dispose();
@@ -481,10 +541,12 @@ export class CadViewport {
     this.highlight(this.selectedEntity,false);
     this.drawMotionHints();
     this.drawReferences();
+    this.drawParameterHighlight();
     this.refreshAnnotations();
     this.syncRuler();
     this.paintMeasure(false);
     this.cancelCameraFrame();
+    if(this.rebuild)this.showRebuildIndicator();
     this.viewer.update(true);
     onStage?.('draw');
     bufferPlan.commit();bufferPlan.discard();if(this.cancelBufferPlan===releasePlan)this.cancelBufferPlan=null;
@@ -609,6 +671,7 @@ export class CadViewport {
   private addHighlight(parent:THREE.Object3D,object:THREE.Mesh|null,kind:HighlightKind,owned=true){
     if(!object)return;
     object.raycast=()=>{};parent.add(object);this.highlights.push({object,kind,owned});
+    if(this.parameterFocus&&(kind==='selected'||kind==='reference'))object.visible=false;
     if(kind!=='hover'&&kind!=='suggest'){
       // Badges track camera and pose changes from whichever selected highlight
       // draws first in a frame; never culled so offscreen badges still hide.
@@ -628,27 +691,33 @@ export class CadViewport {
   /** Draws one entity and returns its part-local center for badge placement. */
   private drawEntity(entity:Entity|null,kindOf:HighlightKind):{parent:THREE.Object3D;anchor:THREE.Vector3}|null{
     const target=this.highlightTarget(entity);if(!target)return null;
-    const {parent,geometry,kind,index}=target,hover=kindOf==='hover',motionHint=kindOf==='motion',suggest=kindOf==='suggest';
+    const {parent,geometry,kind,index}=target,hover=kindOf==='hover',motionHint=kindOf==='motion',suggest=kindOf==='suggest',parameter=kindOf==='parameter';
     const capability=entity&&this.motion?partMotion(this.motion,entity.instance_id):null;
-    const color=kindOf==='measure'||suggest?'#c45c26':motionHint?'#0b9b83':hover&&this.manipulate?(capability?.kind==='draggable'?'#0b9b83':capability?.kind==='linked'?'#b88830':'#8591a0'):hover?'#f4c76c':'#2484c5';
+    const color=parameter?'#d0389a':kindOf==='measure'||suggest?'#c45c26':motionHint?'#0b9b83':hover&&this.manipulate?(capability?.kind==='draggable'?'#0b9b83':capability?.kind==='linked'?'#b88830':'#8591a0'):hover?'#f4c76c':'#2484c5';
     const mesh=geometry.overlay(kind,index);if(!mesh)return null;
     // Hover is a per-frame preview across potentially tens of thousands of
     // surfaces. Anchors and boundary strokes are only consumed by committed
     // highlights, so skip both to keep the orange preview immediate.
-    const anchor=hover?new THREE.Vector3():geometry.center(kind,index)??new THREE.Vector3();
+    const anchor=hover||parameter?new THREE.Vector3():geometry.center(kind,index)??new THREE.Vector3();
     if(kind==='edge'||kind==='part'&&!geometry.buffers.triangles?.length){
       // Edges and wires have no fill, so hover still needs their stroke.
       const stroke=geometry.outline(kind,index,fill=>fill?strokeGeometry(segmentPairs(fill.getAttribute('position') as THREE.BufferAttribute)):null);
       this.addHighlight(parent,this.overlayStroke(stroke,color,suggest?2:kind==='edge'?3.2:2.2),kindOf,false);
       return {parent,anchor};
     }
-    const opacity=suggest?0.18:kindOf==='measure'?0.42:motionHint?0.10:kind==='face'?(hover?0.38:0.5):(hover?0.22:0.32);
+    const opacity=parameter?(kind==='face'?0.7:0.32):suggest?0.18:kindOf==='measure'?0.42:motionHint?0.10:kind==='face'?(hover?0.38:0.5):(hover?0.22:0.32);
     const material=this.cachedMaterial(`fill:${color}:${opacity}`,()=>new THREE.MeshBasicMaterial({color,transparent:true,opacity,depthWrite:false,side:THREE.DoubleSide,polygonOffset:true,polygonOffsetFactor:-2,polygonOffsetUnits:-2}));
     const fill=new THREE.Mesh(mesh,material);
     fill.renderOrder=motionHint?8:10;this.addHighlight(parent,fill,kindOf,false);
+    if(parameter&&kind==='face'){
+      // Bores and other covered faces stay readable through the part.
+      const through=new THREE.Mesh(mesh,this.cachedMaterial(`through:${color}`,()=>new THREE.MeshBasicMaterial({color,transparent:true,opacity:0.22,depthTest:false,depthWrite:false,side:THREE.DoubleSide})));
+      through.renderOrder=9;this.addHighlight(parent,through,kindOf,false);
+    }
     if(!hover){
       const stroke=geometry.outline(kind,index,fill=>strokeGeometry(kind==='face'?(fill?faceBoundary(fill):[]):pairFloats(geometry.buffers.edges??[])));
-      this.addHighlight(parent,this.overlayStroke(stroke,color,suggest?1.5:kind==='face'?2.2:1.7),kindOf,false);
+      // Strokes are never depth tested, so bores and hidden faces still read through the part.
+      this.addHighlight(parent,this.overlayStroke(stroke,color,suggest?1.5:parameter&&kind==='face'?2.6:kind==='face'?2.2:1.7),kindOf,false);
     }
     return {parent,anchor};
   }
@@ -702,6 +771,42 @@ export class CadViewport {
       for(const entity of resolution.entities)if(this.visible.has(entity.instance_id))this.drawEntity(entity,'suggest');
     }else this.clearHighlights('suggest');
     this.viewer.update(true);
+  }
+  /** Show what a model parameter drives; null clears. A stale workspace/revision is ignored. */
+  setParameterHighlight(targets:NativeParameterTarget[]|null){
+    if(!targets)this.parameterTargets=null;
+    if(!this.presented)return;
+    if(targets){
+      if(resolveNativeParameterTargets(this.parts,this.revision,targets,this.pickingWorkspace).stale)return;
+      this.parameterTargets=targets.slice();
+    }
+    this.drawParameterHighlight();
+    this.viewer.update(true);
+  }
+  private drawParameterHighlight(){
+    this.clearHighlights('parameter');
+    const {entities,located}=!this.presented||!this.parameterTargets?{entities:[],located:[]}:resolveNativeParameterTargets(this.parts,this.revision,this.parameterTargets,this.pickingWorkspace);
+    for(const entity of entities)this.drawEntity(entity,'parameter');
+    for(const instance of located)this.drawParameterFrame(instance);
+    // A selected part is filled blue, which would bury the faces being pointed at.
+    this.parameterFocus=this.highlights.some(item=>item.kind==='parameter');
+    this.syncParameterFocus();
+  }
+  private syncParameterFocus(){
+    for(const item of this.highlights)if(item.kind==='selected'||item.kind==='reference')item.object.visible=!this.parameterFocus;
+  }
+  /** Bounding frame around a part whose driven feature has no face of its own left. */
+  private drawParameterFrame(instance_id:string){
+    const target=this.highlightTarget({revision:this.revision,instance_id,entity_id:'part:0'}),fill=target?.geometry.overlay('part',0);
+    if(!target||!fill)return;
+    fill.computeBoundingBox();
+    const box=fill.boundingBox;if(!box||box.isEmpty())return;
+    const corner=(index:number)=>new THREE.Vector3(index&1?box.max.x:box.min.x,index&2?box.max.y:box.min.y,index&4?box.max.z:box.min.z);
+    const segments=[];
+    for(let index=0;index<8;index++)for(const bit of [1,2,4])if(!(index&bit))segments.push({start:corner(index),end:corner(index|bit)});
+    const material=strokeMaterial();material.uniforms.color.value.set('#d0389a');material.uniforms.width.value=1.5;
+    const frame=strokeMesh(strokeGeometry(segments),material);frame.renderOrder=20;
+    this.addHighlight(target.parent,frame,'parameter');
   }
   /** Preview a hovered feature from the native feature tree without mutating selection. */
   setNativeHover(target:NativeFeatureTarget|null){
@@ -1104,6 +1209,7 @@ export class CadViewport {
     if(!visible&&this.selected===instance){this.selectEntity(null);this.onSelect(null);}
     else if(visible&&this.selected===instance)this.highlight(this.selectedEntity,false);
     else this.drawReferences();
+    this.drawParameterHighlight();
     this.setHover(null);this.drawMotionHints();this.refreshAnnotations();this.syncRuler(); if(this.presented)this.viewer.update(true);
   }
   setAdvancedTools(visible:boolean){
@@ -1189,6 +1295,8 @@ export class CadViewport {
     if (!this.presented) throw Object.assign(new Error('No committed geometry is displayed'),{code:'VIEW_NOT_READY'});
     const savedCamera=this.viewer.getCameraLocationSettings(), savedOrtho=this.viewer.ortho;
     const savedDimensions=this.dimensions, savedScope=this.scope, savedGrid=this.groundGrid.visible, savedRuler=this.rulerGroup.visible;
+    const savedRebuildHidden=this.rebuildIndicator?.isHidden??false;
+    this.rebuildIndicator?.setHidden(true);
     const targets=options.entities??[];
     const hidden:THREE.Object3D[]=[];
     const hiddenMeasure:THREE.Object3D[]=[];
@@ -1199,7 +1307,8 @@ export class CadViewport {
       if(this.viewer.ready)this.viewer.resizeCadView(captureWidth,250,captureHeight,true);
       this.groundGrid.visible=false;
       this.rulerGroup.visible=false;
-      for(const item of this.highlights)if((item.kind==='measure'||item.kind==='suggest')&&item.object.visible){hiddenMeasure.push(item.object);item.object.visible=false;}
+      for(const item of this.highlights)if((item.kind==='measure'||item.kind==='suggest'||item.kind==='parameter')&&item.object.visible){hiddenMeasure.push(item.object);item.object.visible=false;}
+        else if(item.kind==='selected'||item.kind==='reference')item.object.visible=true;
       // Captures are tagged with the canonical pose version, never an
       // intermediate display interpolation or an unvalidated drag preview.
       this.cancelSimulationFrame();if(this.motion)this.applyPoses(this.motion.poses);
@@ -1301,12 +1410,14 @@ export class CadViewport {
       }
       return {...(targets.length?{highlighted_entities:targets}:{}),image:imageCanvas.toDataURL('image/png').split(',')[1],camera:{...this.viewer.getCameraLocationSettings(),orthographic:this.viewer.ortho},revision:this.revision,pose_version:this.motion?.pose_version||0,visible_part_ids:[...this.visible]};
     }finally{
+      this.rebuildIndicator?.setHidden(savedRebuildHidden);
       this.rulerGroup.visible=savedRuler;
       for(const object of hiddenMeasure)object.visible=true;
       if(targets.length){
         this.clearHighlights('capture');
         for(const overlay of hidden)overlay.visible=true;
       }
+      this.syncParameterFocus();
       if(this.contextLost){
         // A capture's temporary camera must not become the user's recovery view.
         this.repairCamera={position:[...savedCamera.position] as Vec3,quaternion:[...savedCamera.quaternion] as [number,number,number,number],target:[...savedCamera.target] as Vec3,zoom:savedCamera.zoom,orthographic:savedOrtho};
@@ -1774,6 +1885,7 @@ export class CadViewport {
   }
 
   dispose() {
+    this.clearRebuildIndicator();
     this.clearMount();
     this.cancelLoad();this.cancelCameraFrame();this.revisionBytes.clear();
     this.renderStorage?.dispose();this.renderStorage=null;

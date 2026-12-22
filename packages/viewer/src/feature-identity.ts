@@ -101,6 +101,68 @@ export function resolveNativeFeatureTarget(parts:Part[],revision:string,target:N
   return {stale:false,entities};
 }
 
+/** One thing a model parameter drives: a feature's faces, or a placed occurrence. */
+export interface NativeParameterTarget extends NativeFeatureTarget {
+  /** Published roles the parameter moves; omitted means the whole feature. */
+  roles?:string[];
+  /** Published roles the parameter leaves alone, such as the bore of a ring whose outline it drives. */
+  except?:string[];
+  /** The feature is a generator, whose published ids are `<feature>:<key>`. */
+  generated?:boolean;
+}
+
+export interface NativeParameterResolution {
+  stale:boolean;
+  entities:Entity[];
+  /** Occurrences whose driven feature has no face of its own left; they are pointed at, never filled. */
+  located:string[];
+  /** Per target: exact faces, a moved component, a feature without faces, or no matching occurrence. */
+  resolved:('faces'|'part'|'located'|null)[];
+}
+
+function parameterEntityIds(part:Part,target:NativeParameterTarget){
+  const feature=text(target.feature);
+  if(!feature)return [];
+  const published=Object.entries(part.features??{}).filter(([key])=>key===feature||key.startsWith(`${feature}/`)||!!target.generated&&key.startsWith(`${feature}:`));
+  const ids=(entries:typeof published)=>entries.flatMap(([,found])=>found).filter(id=>publishedEntity(part,id));
+  const named=(roles?:string[])=>ids(published.filter(([key])=>roles?.some(role=>key.endsWith(`/${role}`))));
+  const spared=new Set(named(target.except)),requested=named(target.roles),kept=requested.filter(id=>!spared.has(id));
+  if(kept.length)return kept;
+  if(requested.length)return requested;
+  // Some builds publish a bore only as part of the outline.
+  const outline=target.roles?.includes('inner')?named(['side']):[];
+  return outline.length?outline:ids(published);
+}
+
+/** Entities for everything a parameter drives, deduplicated. Each target falls back
+ * from its roles to the whole feature. Only a placement, which moves the whole
+ * component, resolves to `part:0`. */
+export function resolveNativeParameterTargets(parts:Part[],revision:string,targets:NativeParameterTarget[],workspace?:string|null):NativeParameterResolution{
+  if(targets.some(target=>target.revision!=null&&target.revision!==revision||target.workspace!=null&&target.workspace!==(workspace??null)))return {stale:true,entities:[],located:[],resolved:[]};
+  const entities:Entity[]=[],seen=new Set<string>(),located=new Set<string>();
+  const resolved=targets.map(target=>{
+    const occurrence=text(target.occurrence);
+    // A placement also moves its patterned copies `<occurrence>[n]` and nested components `<occurrence>/<child>`.
+    const found=occurrence?parts.filter(part=>part.instance_id===occurrence||part.native?.occurrence===occurrence||part.native?.occurrence?.startsWith(`${occurrence}[`)||part.native?.occurrence?.startsWith(`${occurrence}/`)):matchingOccurrences(parts,target);
+    let result:'faces'|'part'|'located'|null=null;
+    for(const part of found){
+      if(!part.instance_id)continue;
+      const faces=parameterEntityIds(part,target);
+      if(!faces.length&&text(target.feature)){located.add(part.instance_id);result??='located';continue;}
+      if(faces.length)result='faces';else result??='part';
+      for(const id of faces.length?faces:['part:0']){
+        const key=`${part.instance_id}\u0000${id}`;
+        if(seen.has(key))continue;
+        seen.add(key);
+        entities.push({revision,instance_id:part.instance_id,entity_id:id});
+      }
+    }
+    return result;
+  });
+  for(const entity of entities)located.delete(entity.instance_id);
+  return {stale:false,entities,located:[...located],resolved};
+}
+
 /** Published feature/role entries that contain an exact tessellation entity id. */
 export function featureIdentitiesForEntity(part:Part,entityId:string):FeatureIdentity[]{
   const identities:FeatureIdentity[]=[];
