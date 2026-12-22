@@ -511,6 +511,123 @@ async fn native_faces_and_edges_inspect_exactly() {
     assert!(edge["curve_type"].is_string());
 }
 
+/// A selection is measured from disk while no worker holds the model, and
+/// agrees with exact inspection for a moved and turned part.
+#[tokio::test]
+async fn native_selection_is_measured_without_a_worker() {
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let mut document = native_document::plate();
+    document["occurrences"][0]["position"] = json!([100, 7, 30]);
+    document["occurrences"][0]["rotation"] = json!([0, 0, 90]);
+    let document = cadpad_core::native::Document::from_value(document).unwrap();
+    let path = temp.path().join("selection.cadpad");
+    cadpad_core::native::project::save(&path, &document).unwrap();
+    let first = core(temp.path()).await;
+    let opened = first.open_native(&path, "test").await.unwrap();
+    let workspace = opened.workspace_id.clone();
+    let job = build(&first, &workspace, &opened.base_revision, &opened.draft.id).await;
+    let revision = job.resulting_revision.unwrap();
+    let model = first.get_project(&workspace).await.unwrap()["model"].clone();
+    let part = &model["parts"][0];
+    let entities: Vec<cadpad_core::tools::Entity> = (0..part["face_count"].as_u64().unwrap())
+        .map(|index| format!("face:{index}"))
+        .chain((0..part["edge_count"].as_u64().unwrap()).map(|index| format!("edge:{index}")))
+        .chain(["part:0".to_owned()])
+        .map(|id| {
+            serde_json::from_value(
+                json!({"revision": revision, "instance_id": "plate", "entity_id": id}),
+            )
+            .unwrap()
+        })
+        .collect();
+    // The build left its worker ready, so exact inspection is cheap.
+    assert!(
+        first
+            .display_selection(&workspace, &revision, &entities)
+            .await
+            .is_none()
+    );
+    drop(first);
+
+    let core = core(temp.path()).await;
+    let shown = core
+        .display_selection(&workspace, &revision, &entities)
+        .await
+        .expect("published display data");
+    assert_eq!(shown["accuracy"], "display");
+    let tolerance = shown["tolerance_mm"].as_f64().unwrap();
+    let exact = core
+        .query_as_actor(
+            "test",
+            &workspace,
+            &revision,
+            "inspect",
+            json!({"entities": entities, "pose_version": 0}),
+        )
+        .await
+        .unwrap();
+    let vector =
+        |value: &serde_json::Value| -> [f64; 3] { serde_json::from_value(value.clone()).unwrap() };
+    let shown = shown["entities"].as_array().unwrap();
+    let exact = exact["entities"].as_array().unwrap();
+    assert_eq!(shown.len(), exact.len());
+    for (shown, exact) in shown.iter().zip(exact) {
+        let id = &exact["reference"]["entity_id"];
+        for key in [
+            "reference",
+            "kind",
+            "surface_type",
+            "curve_type",
+            "semantic_labels",
+        ] {
+            assert_eq!(shown[key], exact[key], "{id} {key}");
+        }
+        for space in ["bounds", "world_bounds"] {
+            for end in ["min", "max"] {
+                let (a, b) = (vector(&shown[space][end]), vector(&exact[space][end]));
+                for axis in 0..3 {
+                    assert!(
+                        (a[axis] - b[axis]).abs() <= tolerance + 1e-4,
+                        "{id} {space}.{end}: {a:?} {b:?}"
+                    );
+                }
+            }
+        }
+        for (key, slack) in [("area", 1e-6), ("radius", 1e-3), ("length", 1e-3)] {
+            if let Some(exact) = exact[key].as_f64() {
+                let shown = shown[key].as_f64().unwrap();
+                assert!(
+                    (shown - exact).abs() <= slack,
+                    "{id} {key}: {shown} {exact}"
+                );
+            }
+        }
+        if exact["normal"].is_array() && exact["surface_type"] == "PLANE" {
+            let (a, b) = (
+                vector(&shown["world_normal"]),
+                vector(&exact["world_normal"]),
+            );
+            assert!(
+                (0..3).all(|i| (a[i] - b[i]).abs() < 1e-5),
+                "{id} {a:?} {b:?}"
+            );
+        }
+    }
+    // World coordinates include where the assembly puts the part.
+    let part = exact.last().unwrap();
+    let (local, world) = (
+        vector(&part["bounds"]["min"]),
+        vector(&part["world_bounds"]["min"]),
+    );
+    for (axis, offset) in [100.0, 7.0, 30.0].into_iter().enumerate() {
+        assert!((world[axis] - local[axis] - offset).abs() < 1e-9, "{part}");
+    }
+}
+
 #[tokio::test]
 async fn native_inspect_distance_is_exact_between_parts() {
     assert!(
@@ -1030,6 +1147,151 @@ async fn settle(core: &Core, workspace: &str, job: &str) -> cadpad_core::Job {
 }
 
 #[tokio::test]
+async fn linked_parts_name_their_component_file_part_and_feature() {
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let core = core(temp.path()).await;
+    let directory = temp.path().join("linked");
+    std::fs::create_dir_all(directory.join("parts")).unwrap();
+    let pin = json!({"id": "part:pin", "name": "pin", "features": [
+        {"id": "feat:body", "kind": "box", "params": {"size": [10, 10, 20]}}
+    ]});
+    for (path, document) in [
+        (
+            "parts/pin.cadpad",
+            json!({"schema": "cadpad.native/1", "version": 1, "name": "Pin", "units": "mm",
+                "parts": [pin],
+                "occurrences": [{"id": "occ:pin", "name": "pin", "part": "part:pin"}]}),
+        ),
+        (
+            "assembly.cadpad",
+            json!({"schema": "cadpad.native/1", "version": 1, "name": "Assembly", "units": "mm",
+            "parts": [
+                {"id": "part:one", "name": "one",
+                 "link": {"path": "parts/pin.cadpad", "part": "part:pin"}},
+                {"id": "part:lib", "name": "lib", "link": {"path": "parts/pin.cadpad"}},
+                {"id": "part:local", "name": "local", "features": [
+                    {"id": "feat:base", "kind": "box", "params": {"size": [5, 5, 5]}}
+                ]}
+            ],
+            "occurrences": [
+                {"id": "occ:one", "name": "one", "part": "part:one"},
+                {"id": "occ:lib", "name": "lib", "part": "part:lib", "position": [30, 0, 0]},
+                {"id": "occ:local", "name": "local", "part": "part:local", "position": [60, 0, 0]}
+            ]}),
+        ),
+    ] {
+        let document = cadpad_core::native::Document::from_value(document).unwrap();
+        cadpad_core::native::project::save(&directory.join(path), &document).unwrap();
+    }
+    cadpad_core::portable::initialize_folder(&directory, "assembly.cadpad").unwrap();
+    let project = core
+        .open_project(directory, "test")
+        .await
+        .unwrap()
+        .workspace_id;
+    let context = cadpad_core::tools::ToolContext {
+        actor: "test".into(),
+    };
+    let call = |name: &'static str, arguments: Value| {
+        let (core, context) = (&core, &context);
+        async move { core.dispatch(context, name, arguments).await.unwrap() }
+    };
+    let opened = call(
+        "open_native_model",
+        json!({"workspace_id": project, "path": "assembly.cadpad"}),
+    )
+    .await;
+    let view = opened["workspace_id"].as_str().unwrap().to_owned();
+    let revision = opened["revision"].as_str().unwrap().to_owned();
+    let source = json!({"path": "parts/pin.cadpad", "part": "part:pin"});
+
+    let full = call(
+        "get_native_document",
+        json!({"workspace_id": view, "revision": revision}),
+    )
+    .await;
+    assert_eq!(
+        full["component_sources"],
+        json!({"part:one": source, "part:lib/part:pin": source})
+    );
+    for (filter, expected) in [
+        (
+            json!({"occurrence": "occ:one"}),
+            json!({"part:one": source}),
+        ),
+        (
+            json!({"selection": [{"revision": revision, "instance_id": "lib/pin", "entity_id": "part:0"}]}),
+            json!({"part:lib/part:pin": source}),
+        ),
+    ] {
+        let mut arguments = filter;
+        arguments["workspace_id"] = json!(view);
+        arguments["revision"] = json!(revision);
+        let targeted = call("get_native_document", arguments).await;
+        assert_eq!(targeted["component_sources"], expected, "{targeted}");
+    }
+
+    let built = core.get_project(&view).await.unwrap();
+    for instance in ["one", "lib/pin", "local"] {
+        let trace = call(
+            "trace_part_source",
+            json!({"workspace_id": view, "revision": revision, "instance_id": instance}),
+        )
+        .await;
+        if instance == "local" {
+            assert!(trace.get("component_source").is_none(), "{trace}");
+            continue;
+        }
+        assert_eq!(trace["component_source"], source, "{trace}");
+        let part = built["model"]["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|part| part["instance_id"] == instance)
+            .unwrap();
+        let face = part["features"]["feat:body/top"][0].as_str().unwrap();
+        let picked = core
+            .component_source(&view, &revision, instance, &[face])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(picked.feature.as_deref(), Some("feat:body"));
+        // Edges carry no feature record.
+        let edge = core
+            .component_source(&view, &revision, instance, &["edge:0"])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(edge.feature, None);
+    }
+
+    // Opening and building a component name the assembly that links it.
+    let users = json!({"total": 1, "files": [
+        {"path": "assembly.cadpad", "direct": true, "pinned": false, "pin_breaks": false}
+    ]});
+    assert!(opened.get("used_by").is_none(), "{opened}");
+    let component = call(
+        "open_native_model",
+        json!({"workspace_id": project, "path": "parts/pin.cadpad"}),
+    )
+    .await;
+    assert_eq!(component["used_by"], users, "{component}");
+    let edited = call(
+        "edit_native",
+        json!({"workspace_id": component["workspace_id"], "revision": component["revision"],
+            "document_digest": component["document_digest"], "build": true,
+            "edit": {"kind": "update_feature", "part": "part:pin", "feature": "feat:body",
+                "params": {"size": [10, 10, 30]}}}),
+    )
+    .await;
+    assert_eq!(edited["used_by"], users, "{edited}");
+}
+
+#[tokio::test]
 async fn native_project_files_open_as_project_views_and_save_back() {
     assert!(
         cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
@@ -1080,7 +1342,11 @@ async fn native_project_files_open_as_project_views_and_save_back() {
     // replies match the advertised output schema.
     for _ in 0..2 {
         let made = core
-            .dispatch(&context, "create_directory", json!({"workspace_id": project, "path": "parts"}))
+            .dispatch(
+                &context,
+                "create_directory",
+                json!({"workspace_id": project, "path": "parts"}),
+            )
             .await
             .unwrap();
         assert!(folder_schema.is_valid(&made), "{made}");
@@ -1135,17 +1401,30 @@ async fn native_project_files_open_as_project_views_and_save_back() {
     let job_b = rename(b.clone(), "right").await;
     assert_eq!(job_a.state, JobState::Succeeded, "{:?}", job_a.diagnostics);
     assert_eq!(job_b.state, JobState::Succeeded, "{:?}", job_b.diagnostics);
-    assert!(job_a.diagnostics.get("save").is_none(), "{:?}", job_a.diagnostics);
-    assert!(job_b.diagnostics.get("save").is_none(), "{:?}", job_b.diagnostics);
+    assert!(
+        job_a.diagnostics.get("save").is_none(),
+        "{:?}",
+        job_a.diagnostics
+    );
+    assert!(
+        job_b.diagnostics.get("save").is_none(),
+        "{:?}",
+        job_b.diagnostics
+    );
     let on_disk = |file: &str| {
-        cadpad_core::native::project::read(&directory.join(file)).unwrap().parts[0]
+        cadpad_core::native::project::read(&directory.join(file))
+            .unwrap()
+            .parts[0]
             .name
             .clone()
     };
     assert_eq!(on_disk("parts/a.cadpad"), "left");
     assert_eq!(on_disk("parts/b.cadpad"), "right");
     let saved = core.get_project(&view_a).await.unwrap();
-    assert_eq!(saved["saved_revision"], saved["revision"], "view A is clean after its save");
+    assert_eq!(
+        saved["saved_revision"], saved["revision"],
+        "view A is clean after its save"
+    );
 
     // Parameters can be declared, and edits chain on the draft before one build.
     let current_a = core.get_project(&view_a).await.unwrap();
@@ -1204,7 +1483,8 @@ async fn native_project_files_open_as_project_views_and_save_back() {
     assert_eq!(reopened["workspace_id"], json!(view_a));
 
     // A file changed outside Cadpad is never overwritten by a stale view.
-    let mut outside = cadpad_core::native::project::read(&directory.join("parts/b.cadpad")).unwrap();
+    let mut outside =
+        cadpad_core::native::project::read(&directory.join("parts/b.cadpad")).unwrap();
     outside.parts[0].name = "edited outside".into();
     cadpad_core::native::project::save(&directory.join("parts/b.cadpad"), &outside).unwrap();
     let current_b = core.get_project(&view_b).await.unwrap();
@@ -1222,7 +1502,11 @@ async fn native_project_files_open_as_project_views_and_save_back() {
         "document_digest": document_b["document_digest"],
     });
     let job = rename(stale, "stale").await;
-    assert_eq!(job.diagnostics["save"]["code"], "REVISION_CONFLICT", "{:?}", job.diagnostics);
+    assert_eq!(
+        job.diagnostics["save"]["code"], "REVISION_CONFLICT",
+        "{:?}",
+        job.diagnostics
+    );
     assert_eq!(on_disk("parts/b.cadpad"), "edited outside");
 }
 
@@ -3233,7 +3517,7 @@ async fn native_revisions_undo_and_redo_inside_a_project() {
     );
 
     let checkpoint = core
-        .restore_checkpoint(&workspace, &redone_revision, &first_revision)
+        .restore_checkpoint(&workspace, &redone_revision, &first_revision, false)
         .await
         .unwrap();
     let checkpoint = core
@@ -3247,6 +3531,134 @@ async fn native_revisions_undo_and_redo_inside_a_project() {
         checkpoint.diagnostics
     );
     assert!((volume(&core.get_project(&workspace).await.unwrap()) - original).abs() < 1e-6);
+}
+
+#[tokio::test]
+async fn native_revert_reuses_the_earlier_result_and_drops_the_replaced_geometry() {
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
+    async fn stl(core: &Core, workspace: &str, revision: &str) -> Vec<u8> {
+        let export = core
+            .query_as_actor(
+                "test",
+                workspace,
+                revision,
+                "export",
+                json!({"format":"STL","pose_version":0}),
+            )
+            .await
+            .unwrap();
+        core.artifact(workspace, revision, export["handle"].as_str().unwrap())
+            .await
+            .unwrap()
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let document = cadpad_core::native::Document::from_value(native_document::plate()).unwrap();
+    let path = temp.path().join("revert.cadpad");
+    cadpad_core::native::project::save(&path, &document).unwrap();
+    let core = core(temp.path()).await;
+    let opened = core.open_native(&path, "test").await.unwrap();
+    let workspace = opened.workspace_id;
+    let first = build(&core, &workspace, &opened.base_revision, &opened.draft.id).await;
+    let mut revision = first.resulting_revision.unwrap();
+    let original = stl(&core, &workspace, &revision).await;
+
+    // Two edits by one chat turn, so the original is not the direct parent.
+    for hole in [6.0, 8.0] {
+        let job = core
+            .set_parameter(&workspace, &revision, "hole", hole, "mm", "chat")
+            .await
+            .unwrap();
+        let job = core
+            .wait_job(&workspace, &job.id, Duration::from_secs(120), "test")
+            .await
+            .unwrap();
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.diagnostics);
+        revision = job.resulting_revision.unwrap();
+    }
+    assert_ne!(stl(&core, &workspace, &revision).await, original);
+
+    let plan = core
+        .plan_revert(&workspace, &revision, &["chat".to_owned()].into())
+        .await
+        .unwrap()
+        .expect("the turn changed the model");
+    let job = core.apply_revert(plan, false).await.unwrap();
+    let job = core
+        .wait_job(&workspace, &job.id, Duration::from_secs(120), "test")
+        .await
+        .unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.diagnostics);
+    assert_eq!(job.diagnostics["logs"], "__source_skipped__\n");
+    let project = core.get_project(&workspace).await.unwrap();
+    assert!(project["display_error"].is_null(), "{project}");
+    // Exact queries must not be answered by the worker of the reverted model.
+    let reverted = job.resulting_revision.unwrap();
+    assert_eq!(stl(&core, &workspace, &reverted).await, original);
+}
+
+/// Runs contained like the app does: the sandbox keeps workers out of the
+/// shared cache, so the host has to hand finished parts over.
+#[tokio::test]
+async fn native_contained_builds_reuse_finished_parts_between_workspaces() {
+    let config = WorkerConfig::native().expect("missing native worker binary");
+    let temp = tempfile::tempdir().unwrap();
+    let core = Core::open(temp.path().join("app"), config).await.unwrap();
+    let mut value = native_document::plate();
+    // Perpendicular bores need the general kernel, so the part is a B-rep.
+    let features = value["parts"][0]["features"].as_array_mut().unwrap();
+    for (id, axis, at, diameter) in [
+        ("feat:bore-z", "z", [60, 30, -5], 8),
+        ("feat:bore-x", "x", [-5, 45, 2], 3),
+    ] {
+        features.push(json!({"id": id, "kind": "cylinder", "operation": "cut",
+            "params": {"diameter": diameter, "height": 120, "axis": axis, "at": at}}));
+    }
+    let document = cadpad_core::native::Document::from_value(value).unwrap();
+    let mut results = Vec::new();
+    for (name, hits) in [("one", 0), ("two", 1)] {
+        let path = temp.path().join(format!("{name}.cadpad"));
+        cadpad_core::native::project::save(&path, &document).unwrap();
+        let opened = core.open_native(&path, "test").await.unwrap();
+        let workspace = opened.workspace_id;
+        let job = build(&core, &workspace, &opened.base_revision, &opened.draft.id).await;
+        let logs = job.diagnostics["logs"].as_str().unwrap_or_default();
+        assert!(
+            logs.contains(&format!("solid_hits={hits} ")),
+            "{name}: {logs}"
+        );
+        let revision = job.resulting_revision.unwrap();
+        let folder = temp
+            .path()
+            .join("app/artifacts")
+            .join(&workspace)
+            .join(&revision);
+        assert!(
+            !std::fs::read_dir(folder)
+                .unwrap()
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().starts_with(".parts-")),
+            "the handover folder is temporary"
+        );
+        let export = core
+            .query_as_actor(
+                "test",
+                &workspace,
+                &revision,
+                "export",
+                json!({"format":"STL","pose_version":0}),
+            )
+            .await
+            .unwrap();
+        results.push(
+            core.artifact(&workspace, &revision, export["handle"].as_str().unwrap())
+                .await
+                .unwrap(),
+        );
+    }
+    assert_eq!(results[0], results[1]);
 }
 
 #[tokio::test]
@@ -4336,8 +4748,16 @@ async fn native_tagged_paths_and_sweep_frames_build_exactly() {
     };
     let volume = |name: &str| part(name)["volume"].as_f64().unwrap();
     let cylinder = std::f64::consts::PI * 25.0 * 40.0;
-    assert!((volume("line") - cylinder).abs() < 1e-2 * cylinder, "{}", volume("line"));
-    assert!((volume("poly") - cylinder).abs() < 1e-2 * cylinder, "{}", volume("poly"));
+    assert!(
+        (volume("line") - cylinder).abs() < 1e-2 * cylinder,
+        "{}",
+        volume("line")
+    );
+    assert!(
+        (volume("poly") - cylinder).abs() < 1e-2 * cylinder,
+        "{}",
+        volume("poly")
+    );
     let arc_length = 20.0 * std::f64::consts::FRAC_PI_2;
     let arc_volume = std::f64::consts::PI * 4.0 * arc_length;
     assert!(
@@ -4358,7 +4778,11 @@ async fn native_tagged_paths_and_sweep_frames_build_exactly() {
         "helix {} != {helix_volume}",
         volume("helix")
     );
-    assert!((volume("fixed") - 1200.0).abs() < 1e-2, "{}", volume("fixed"));
+    assert!(
+        (volume("fixed") - 1200.0).abs() < 1e-2,
+        "{}",
+        volume("fixed")
+    );
     assert!(
         (volume("twist") - 1200.0).abs() < 6e-2 * 1200.0,
         "twist {} != 1200",
@@ -4372,17 +4796,22 @@ async fn native_tagged_paths_and_sweep_frames_build_exactly() {
     );
     assert!(volume("composite") > 20.0, "{}", volume("composite"));
     for name in [
-        "line", "poly", "arc", "torus", "helix", "fixed", "twist", "reverse", "composite",
+        "line",
+        "poly",
+        "arc",
+        "torus",
+        "helix",
+        "fixed",
+        "twist",
+        "reverse",
+        "composite",
     ] {
         let item = part(name);
         assert!(item["volume"].as_f64().unwrap() > 0.0, "{name}: {item}");
         assert_eq!(item["topology"]["loose_edges"], 0, "{name}: {item}");
         assert!(
-            !item["features"]
-                .as_object()
-                .unwrap()
-                .is_empty(),
-                "{name}: {item}"
+            !item["features"].as_object().unwrap().is_empty(),
+            "{name}: {item}"
         );
     }
     let step = core
@@ -4438,7 +4867,8 @@ async fn native_rotor_seven_blades_pattern_union_and_bore() {
     // here so the fixture and the inline feature-level rotor stay in sync.
     let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/procedural/rotor.cadpad");
-    let fixture = cadpad_core::native::Document::parse(&std::fs::read(&fixture_path).unwrap()).unwrap();
+    let fixture =
+        cadpad_core::native::Document::parse(&std::fs::read(&fixture_path).unwrap()).unwrap();
     let fixture_plan = fixture.compile().unwrap().plan;
     assert_eq!(fixture_plan.parts.len(), 2);
     assert_eq!(fixture_plan.occurrences.len(), 8);
@@ -4458,7 +4888,13 @@ async fn native_rotor_seven_blades_pattern_union_and_bore() {
     cadpad_core::native::project::save(&path, &document).unwrap();
     let core = core(temp.path()).await;
     let opened = core.open_native(&path, "test").await.unwrap();
-    let first = build(&core, &opened.workspace_id, &opened.base_revision, &opened.draft.id).await;
+    let first = build(
+        &core,
+        &opened.workspace_id,
+        &opened.base_revision,
+        &opened.draft.id,
+    )
+    .await;
     let revision = first.resulting_revision.unwrap();
     let project = core.get_project(&opened.workspace_id).await.unwrap();
     let part = project["model"]["parts"]
@@ -4469,10 +4905,16 @@ async fn native_rotor_seven_blades_pattern_union_and_bore() {
         .unwrap();
     let volume = part["volume"].as_f64().unwrap();
     let expected = expected_volume(7.0);
-    assert!((volume - expected).abs() < 5e-3 * expected, "{volume} != {expected}");
+    assert!(
+        (volume - expected).abs() < 5e-3 * expected,
+        "{volume} != {expected}"
+    );
     assert_eq!(part["topology"]["loose_edges"], 0, "{part}");
     assert!(part["face_count"].as_u64().unwrap() > 8, "{part}");
-    assert!((part["mass_kg"].as_f64().unwrap() - volume * 1e-9 * 7850.0).abs() < 1e-3 * volume * 1e-9 * 7850.0);
+    assert!(
+        (part["mass_kg"].as_f64().unwrap() - volume * 1e-9 * 7850.0).abs()
+            < 1e-3 * volume * 1e-9 * 7850.0
+    );
     let (draft, _, _) = core
         .edit_native(
             &opened.workspace_id,
@@ -4499,7 +4941,10 @@ async fn native_rotor_seven_blades_pattern_union_and_bore() {
         .unwrap();
     let nine = part["volume"].as_f64().unwrap();
     let expected_nine = expected_volume(9.0);
-    assert!((nine - expected_nine).abs() < 5e-3 * expected_nine, "{nine} != {expected_nine}");
+    assert!(
+        (nine - expected_nine).abs() < 5e-3 * expected_nine,
+        "{nine} != {expected_nine}"
+    );
     let compile_error = |value: Value| -> cadpad_core::Error {
         match cadpad_core::native::Document::from_value(value) {
             Ok(document) => document.compile().unwrap_err(),
@@ -4529,8 +4974,15 @@ async fn native_rotor_seven_blades_pattern_union_and_bore() {
         &fixture_opened.draft.id,
     )
     .await;
-    assert_eq!(fixture_built.state, JobState::Succeeded, "{fixture_built:?}");
-    let fixture_project = core.get_project(&fixture_opened.workspace_id).await.unwrap();
+    assert_eq!(
+        fixture_built.state,
+        JobState::Succeeded,
+        "{fixture_built:?}"
+    );
+    let fixture_project = core
+        .get_project(&fixture_opened.workspace_id)
+        .await
+        .unwrap();
     let fixture_parts = fixture_project["model"]["parts"].as_array().unwrap();
     assert_eq!(fixture_parts.len(), 8);
     let fixture_total: f64 = fixture_parts
@@ -4538,7 +4990,10 @@ async fn native_rotor_seven_blades_pattern_union_and_bore() {
         .map(|part| part["volume"].as_f64().unwrap())
         .sum();
     let fixture_expected = std::f64::consts::PI * 3072.0 + 7.0 * 576.0;
-    assert!((fixture_total - fixture_expected).abs() < 1e-4 * fixture_expected, "{fixture_total} != {fixture_expected}");
+    assert!(
+        (fixture_total - fixture_expected).abs() < 1e-4 * fixture_expected,
+        "{fixture_total} != {fixture_expected}"
+    );
 }
 
 #[tokio::test]
@@ -4582,36 +5037,80 @@ async fn native_transforms_and_reusable_definitions_build_exactly() {
     cadpad_core::native::project::save(&path, &document).unwrap();
     let core = core(temp.path()).await;
     let opened = core.open_native(&path, "test").await.unwrap();
-    let first = build(&core, &opened.workspace_id, &opened.base_revision, &opened.draft.id).await;
+    let first = build(
+        &core,
+        &opened.workspace_id,
+        &opened.base_revision,
+        &opened.draft.id,
+    )
+    .await;
     assert_eq!(first.state, JobState::Succeeded, "{first:?}");
     let project = core.get_project(&opened.workspace_id).await.unwrap();
     let parts = project["model"]["parts"].as_array().unwrap();
-    let part = |name: &str| parts.iter().find(|part| part["instance_id"] == name).unwrap();
+    let part = |name: &str| {
+        parts
+            .iter()
+            .find(|part| part["instance_id"] == name)
+            .unwrap()
+    };
     let min = |name: &str| part(name)["bounds"]["min"].clone();
     let max = |name: &str| part(name)["bounds"]["max"].clone();
-    for (actual, expected) in min("shifted").as_array().unwrap().iter().zip([20.0, 5.0, 0.0]) {
+    for (actual, expected) in min("shifted")
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip([20.0, 5.0, 0.0])
+    {
         assert!((actual.as_f64().unwrap() - expected).abs() < 1e-6);
     }
-    for (actual, expected) in max("shifted").as_array().unwrap().iter().zip([30.0, 15.0, 10.0]) {
+    for (actual, expected) in max("shifted")
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip([30.0, 15.0, 10.0])
+    {
         assert!((actual.as_f64().unwrap() - expected).abs() < 1e-6);
     }
-    for (actual, expected) in min("mirrored").as_array().unwrap().iter().zip([-10.0, 0.0, 0.0]) {
+    for (actual, expected) in min("mirrored")
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip([-10.0, 0.0, 0.0])
+    {
         assert!((actual.as_f64().unwrap() - expected).abs() < 1e-6);
     }
-    for (actual, expected) in max("mirrored").as_array().unwrap().iter().zip([0.0, 10.0, 10.0]) {
+    for (actual, expected) in max("mirrored")
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip([0.0, 10.0, 10.0])
+    {
         assert!((actual.as_f64().unwrap() - expected).abs() < 1e-6);
     }
-    for (actual, expected) in min("rotated").as_array().unwrap().iter().zip([-4.0, 0.0, 0.0]) {
+    for (actual, expected) in min("rotated")
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip([-4.0, 0.0, 0.0])
+    {
         assert!((actual.as_f64().unwrap() - expected).abs() < 1e-6);
     }
-    for (actual, expected) in max("rotated").as_array().unwrap().iter().zip([0.0, 10.0, 2.0]) {
+    for (actual, expected) in max("rotated")
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip([0.0, 10.0, 2.0])
+    {
         assert!((actual.as_f64().unwrap() - expected).abs() < 1e-6);
     }
     let a = part("cutter_a");
     let b = part("cutter_b");
     assert!((a["volume"].as_f64().unwrap() - 64.0).abs() < 1e-6);
     assert_eq!(a["volume"], b["volume"]);
-    assert_eq!(a["geometry_fingerprint"]["sha256"], b["geometry_fingerprint"]["sha256"]);
+    assert_eq!(
+        a["geometry_fingerprint"]["sha256"],
+        b["geometry_fingerprint"]["sha256"]
+    );
     assert_eq!(b["position"], json!([40.0, 0.0, 0.0]));
 }
 
@@ -4638,19 +5137,49 @@ async fn native_tagged_path_degenerate_validation_and_helix_lead() {
         }
     };
     let cases = [
-        (json!({"kind":"line","start":[0,0,0],"end":[0,0,0]}), "zero length"),
-        (json!({"kind":"arc","center":[0,0,0],"radius":0,"sweep_angle":90}), "radius must be positive"),
-        (json!({"kind":"arc","center":[0,0,0],"radius":10,"sweep_angle":0}), "sweep_angle"),
-        (json!({"kind":"circle","center":[0,0,0],"radius":0}), "circle radius must be positive"),
-        (json!({"kind":"helix","center":[0,0,0],"radius":10,"pitch":0,"height":10}), "radius, pitch and height must be positive"),
-        (json!({"kind":"helix","center":[0,0,0],"radius":10,"pitch":2,"height":10,"lead":0}), "lead must be positive"),
-        (json!({"kind":"helix","center":[0,0,0],"radius":10,"pitch":2,"height":10,"handedness":"up"}), "handedness must be right or left"),
-        (json!({"kind":"polyline","points":[[0,0,0],[0,0,0],[0,0,10]]}), "zero-length segment"),
-        (json!({"kind":"composite","segments":[
-            {"kind":"line","start":[0,0,0],"end":[0,0,10]},
-            {"kind":"line","start":[5,0,10],"end":[5,0,20]}
-        ]}), "do not meet"),
-        (json!({"kind":"helix","center":[0,0,0],"radius":10,"pitch":0.01,"height":1000}), "too many turns"),
+        (
+            json!({"kind":"line","start":[0,0,0],"end":[0,0,0]}),
+            "zero length",
+        ),
+        (
+            json!({"kind":"arc","center":[0,0,0],"radius":0,"sweep_angle":90}),
+            "radius must be positive",
+        ),
+        (
+            json!({"kind":"arc","center":[0,0,0],"radius":10,"sweep_angle":0}),
+            "sweep_angle",
+        ),
+        (
+            json!({"kind":"circle","center":[0,0,0],"radius":0}),
+            "circle radius must be positive",
+        ),
+        (
+            json!({"kind":"helix","center":[0,0,0],"radius":10,"pitch":0,"height":10}),
+            "radius, pitch and height must be positive",
+        ),
+        (
+            json!({"kind":"helix","center":[0,0,0],"radius":10,"pitch":2,"height":10,"lead":0}),
+            "lead must be positive",
+        ),
+        (
+            json!({"kind":"helix","center":[0,0,0],"radius":10,"pitch":2,"height":10,"handedness":"up"}),
+            "handedness must be right or left",
+        ),
+        (
+            json!({"kind":"polyline","points":[[0,0,0],[0,0,0],[0,0,10]]}),
+            "zero-length segment",
+        ),
+        (
+            json!({"kind":"composite","segments":[
+                {"kind":"line","start":[0,0,0],"end":[0,0,10]},
+                {"kind":"line","start":[5,0,10],"end":[5,0,20]}
+            ]}),
+            "do not meet",
+        ),
+        (
+            json!({"kind":"helix","center":[0,0,0],"radius":10,"pitch":0.01,"height":1000}),
+            "too many turns",
+        ),
     ];
     for (path, needle) in cases {
         let error = error_for(path);
@@ -4661,9 +5190,24 @@ async fn native_tagged_path_degenerate_validation_and_helix_lead() {
     let paths = schema["$defs"]["path"]["oneOf"].as_array().unwrap();
     for (kind, fields) in [
         ("line", vec!["start", "end"]),
-        ("arc", vec!["center", "radius", "start_angle", "sweep_angle", "axis"]),
+        (
+            "arc",
+            vec!["center", "radius", "start_angle", "sweep_angle", "axis"],
+        ),
         ("circle", vec!["center", "radius", "axis"]),
-        ("helix", vec!["center", "radius", "pitch", "height", "handedness", "axis", "start_angle", "lead"]),
+        (
+            "helix",
+            vec![
+                "center",
+                "radius",
+                "pitch",
+                "height",
+                "handedness",
+                "axis",
+                "start_angle",
+                "lead",
+            ],
+        ),
         ("composite", vec!["segments"]),
     ] {
         let entry = paths
@@ -4707,11 +5251,22 @@ async fn native_tagged_path_degenerate_validation_and_helix_lead() {
     cadpad_core::native::project::save(&path, &document).unwrap();
     let core = core(temp.path()).await;
     let opened = core.open_native(&path, "test").await.unwrap();
-    let first = build(&core, &opened.workspace_id, &opened.base_revision, &opened.draft.id).await;
+    let first = build(
+        &core,
+        &opened.workspace_id,
+        &opened.base_revision,
+        &opened.draft.id,
+    )
+    .await;
     assert_eq!(first.state, JobState::Succeeded, "{first:?}");
     let project = core.get_project(&opened.workspace_id).await.unwrap();
     let parts = project["model"]["parts"].as_array().unwrap();
-    let part = |name: &str| parts.iter().find(|part| part["instance_id"] == name).unwrap();
+    let part = |name: &str| {
+        parts
+            .iter()
+            .find(|part| part["instance_id"] == name)
+            .unwrap()
+    };
     let length = |turns: f64| -> f64 {
         ((2.0 * std::f64::consts::PI * 10.0 * turns).powi(2) + 10.0_f64.powi(2)).sqrt()
     };
@@ -4720,10 +5275,22 @@ async fn native_tagged_path_degenerate_validation_and_helix_lead() {
     let left_volume = part("left")["volume"].as_f64().unwrap();
     let pitch_expected = std::f64::consts::PI * length(2.0);
     let lead_expected = std::f64::consts::PI * length(1.0);
-    assert!((pitch_volume - pitch_expected).abs() < 5e-2 * pitch_expected, "{pitch_volume} != {pitch_expected}");
-    assert!((lead_volume - lead_expected).abs() < 5e-2 * lead_expected, "{lead_volume} != {lead_expected}");
-    assert!((left_volume - pitch_expected).abs() < 5e-2 * pitch_expected, "{left_volume} != {pitch_expected}");
-    assert_ne!(part("pitch")["geometry_fingerprint"]["sha256"], part("left")["geometry_fingerprint"]["sha256"]);
+    assert!(
+        (pitch_volume - pitch_expected).abs() < 5e-2 * pitch_expected,
+        "{pitch_volume} != {pitch_expected}"
+    );
+    assert!(
+        (lead_volume - lead_expected).abs() < 5e-2 * lead_expected,
+        "{lead_volume} != {lead_expected}"
+    );
+    assert!(
+        (left_volume - pitch_expected).abs() < 5e-2 * pitch_expected,
+        "{left_volume} != {pitch_expected}"
+    );
+    assert_ne!(
+        part("pitch")["geometry_fingerprint"]["sha256"],
+        part("left")["geometry_fingerprint"]["sha256"]
+    );
 }
 
 #[tokio::test]
@@ -4797,7 +5364,13 @@ async fn native_sweep_self_intersection_and_endpoint_trimming() {
     cadpad_core::native::project::save(&path, &document).unwrap();
     let core = core(temp.path()).await;
     let opened = core.open_native(&path, "test").await.unwrap();
-    let first = build(&core, &opened.workspace_id, &opened.base_revision, &opened.draft.id).await;
+    let first = build(
+        &core,
+        &opened.workspace_id,
+        &opened.base_revision,
+        &opened.draft.id,
+    )
+    .await;
     assert_eq!(first.state, JobState::Succeeded, "{first:?}");
     let project = core.get_project(&opened.workspace_id).await.unwrap();
     let part = &project["model"]["parts"][0];
@@ -4805,8 +5378,14 @@ async fn native_sweep_self_intersection_and_endpoint_trimming() {
     assert_eq!(part["topology"]["loose_edges"], 0, "{part}");
     let min_z = part["bounds"]["min"][2].as_f64().unwrap();
     let max_z = part["bounds"]["max"][2].as_f64().unwrap();
-    assert!(min_z >= -0.02, "endpoint trimming should remove the start overhang: {min_z}");
-    assert!(max_z <= 12.02, "endpoint trimming should remove the end overhang: {max_z}");
+    assert!(
+        min_z >= -0.02,
+        "endpoint trimming should remove the start overhang: {min_z}"
+    );
+    assert!(
+        max_z <= 12.02,
+        "endpoint trimming should remove the end overhang: {max_z}"
+    );
 }
 
 #[tokio::test]
@@ -4853,16 +5432,33 @@ async fn native_modeled_thread_pipeline_and_step_reopen() {
     cadpad_core::native::project::save(&path, &document).unwrap();
     let core = core(temp.path()).await;
     let opened = core.open_native(&path, "test").await.unwrap();
-    let first = build(&core, &opened.workspace_id, &opened.base_revision, &opened.draft.id).await;
+    let first = build(
+        &core,
+        &opened.workspace_id,
+        &opened.base_revision,
+        &opened.draft.id,
+    )
+    .await;
     let revision = first.resulting_revision.unwrap();
     let project = core.get_project(&opened.workspace_id).await.unwrap();
     let parts = project["model"]["parts"].as_array().unwrap();
-    let part = |name: &str| parts.iter().find(|part| part["instance_id"] == name).unwrap();
+    let part = |name: &str| {
+        parts
+            .iter()
+            .find(|part| part["instance_id"] == name)
+            .unwrap()
+    };
     let cylinder = std::f64::consts::PI * 36.0 * 30.0;
     let volume = part("shaft")["volume"].as_f64().unwrap();
-    assert!(volume < cylinder * 0.99 && volume > cylinder * 0.7, "{volume} vs {cylinder}");
+    assert!(
+        volume < cylinder * 0.99 && volume > cylinder * 0.7,
+        "{volume} vs {cylinder}"
+    );
     let left_volume = part("shaft_left")["volume"].as_f64().unwrap();
-    assert!((left_volume - volume).abs() < 1e-2 * volume, "{left_volume} vs {volume}");
+    assert!(
+        (left_volume - volume).abs() < 1e-2 * volume,
+        "{left_volume} vs {volume}"
+    );
     assert_ne!(
         part("shaft")["geometry_fingerprint"]["sha256"],
         part("shaft_left")["geometry_fingerprint"]["sha256"]
@@ -4890,11 +5486,23 @@ async fn native_modeled_thread_pipeline_and_step_reopen() {
     let axial = &section["sections"][0];
     assert!(axial["edges"].as_u64().unwrap() > 4, "{section}");
     let radial = &axial["radial"];
-    assert!((radial["max"].as_f64().unwrap() - 6.0).abs() < 0.25, "{section}");
-    assert!((radial["min"].as_f64().unwrap() - 5.0).abs() < 0.25, "{section}");
+    assert!(
+        (radial["max"].as_f64().unwrap() - 6.0).abs() < 0.25,
+        "{section}"
+    );
+    assert!(
+        (radial["min"].as_f64().unwrap() - 5.0).abs() < 0.25,
+        "{section}"
+    );
     let section_bounds = &axial["bounds"];
-    assert!((section_bounds["min"][2].as_f64().unwrap()).abs() < 0.05, "{section}");
-    assert!((section_bounds["max"][2].as_f64().unwrap() - 30.0).abs() < 0.05, "{section}");
+    assert!(
+        (section_bounds["min"][2].as_f64().unwrap()).abs() < 0.05,
+        "{section}"
+    );
+    assert!(
+        (section_bounds["max"][2].as_f64().unwrap() - 30.0).abs() < 0.05,
+        "{section}"
+    );
     // STEP reopen: import the exported solid into a fresh project and compare
     // its exact volume, bounds and topology.
     let exported = core
@@ -4908,7 +5516,11 @@ async fn native_modeled_thread_pipeline_and_step_reopen() {
         .await
         .unwrap();
     let step_bytes = core
-        .artifact(&opened.workspace_id, &revision, exported["handle"].as_str().unwrap())
+        .artifact(
+            &opened.workspace_id,
+            &revision,
+            exported["handle"].as_str().unwrap(),
+        )
         .await
         .unwrap();
     let reimport = temp.path().join("reimport-thread");
@@ -4943,15 +5555,24 @@ async fn native_modeled_thread_pipeline_and_step_reopen() {
     let reopened_project = core.get_project(&reopened.workspace_id).await.unwrap();
     let imported_part = &reopened_project["model"]["parts"][0];
     let imported_volume = imported_part["volume"].as_f64().unwrap();
-    assert!((imported_volume - volume).abs() < 5e-4 * volume, "{imported_volume} vs {volume}");
-    assert_eq!(imported_part["topology"]["loose_edges"], 0, "{imported_part}");
+    assert!(
+        (imported_volume - volume).abs() < 5e-4 * volume,
+        "{imported_volume} vs {volume}"
+    );
+    assert_eq!(
+        imported_part["topology"]["loose_edges"], 0,
+        "{imported_part}"
+    );
     for (actual, expected) in imported_part["bounds"]["size"]
         .as_array()
         .unwrap()
         .iter()
         .zip([12.0, 12.0, 30.0])
     {
-        assert!((actual.as_f64().unwrap() - expected).abs() < 0.05, "{imported_part}");
+        assert!(
+            (actual.as_f64().unwrap() - expected).abs() < 0.05,
+            "{imported_part}"
+        );
     }
 }
 
@@ -4997,23 +5618,43 @@ async fn native_internal_multistart_and_custom_threads_with_annotations() {
     cadpad_core::native::project::save(&path, &document).unwrap();
     let core = core(temp.path()).await;
     let opened = core.open_native(&path, "test").await.unwrap();
-    let first = build(&core, &opened.workspace_id, &opened.base_revision, &opened.draft.id).await;
+    let first = build(
+        &core,
+        &opened.workspace_id,
+        &opened.base_revision,
+        &opened.draft.id,
+    )
+    .await;
     let revision = first.resulting_revision.unwrap();
     let project = core.get_project(&opened.workspace_id).await.unwrap();
     let parts = project["model"]["parts"].as_array().unwrap();
-    let part = |name: &str| parts.iter().find(|part| part["instance_id"] == name).unwrap();
+    let part = |name: &str| {
+        parts
+            .iter()
+            .find(|part| part["instance_id"] == name)
+            .unwrap()
+    };
     let cylinder = std::f64::consts::PI * 36.0 * 30.0;
     let single = part("external_single")["volume"].as_f64().unwrap();
     let multi = part("external_multi")["volume"].as_f64().unwrap();
-    assert!(single < cylinder * 0.99 && single > cylinder * 0.75, "{single} vs {cylinder}");
-    assert!(multi < cylinder * 0.99 && multi > cylinder * 0.6, "{multi} vs {cylinder}");
+    assert!(
+        single < cylinder * 0.99 && single > cylinder * 0.75,
+        "{single} vs {cylinder}"
+    );
+    assert!(
+        multi < cylinder * 0.99 && multi > cylinder * 0.6,
+        "{multi} vs {cylinder}"
+    );
     assert_ne!(
         part("external_single")["geometry_fingerprint"]["sha256"],
         part("external_multi")["geometry_fingerprint"]["sha256"]
     );
     let annulus = std::f64::consts::PI * (100.0 - 16.0) * 12.0;
     let internal = part("internal")["volume"].as_f64().unwrap();
-    assert!(internal < annulus * 0.99 && internal > annulus * 0.5, "{internal} vs {annulus}");
+    assert!(
+        internal < annulus * 0.99 && internal > annulus * 0.5,
+        "{internal} vs {annulus}"
+    );
     let custom = part("custom")["volume"].as_f64().unwrap();
     assert!(custom > 0.0 && custom < cylinder, "{custom}");
     for name in ["external_single", "external_multi", "internal", "custom"] {
@@ -5037,8 +5678,14 @@ async fn native_internal_multistart_and_custom_threads_with_annotations() {
         .await
         .unwrap();
     let radial = &section["sections"][0]["radial"];
-    assert!((radial["max"].as_f64().unwrap() - 6.0).abs() < 0.3, "{section}");
-    assert!((radial["min"].as_f64().unwrap() - 5.0).abs() < 0.3, "{section}");
+    assert!(
+        (radial["max"].as_f64().unwrap() - 6.0).abs() < 0.3,
+        "{section}"
+    );
+    assert!(
+        (radial["min"].as_f64().unwrap() - 5.0).abs() < 0.3,
+        "{section}"
+    );
     // Annotations and geometry are separate: adding a cosmetic thread note must
     // not change any part key, while the document digest and saved bytes do.
     let without = cadpad_core::native::Document::from_value(threads.clone()).unwrap();
@@ -5062,25 +5709,41 @@ async fn native_internal_multistart_and_custom_threads_with_annotations() {
             .key
             .clone()
     };
-    assert_eq!(key_of(&without, "part:external_single"), key_of(&with, "part:external_single"));
+    assert_eq!(
+        key_of(&without, "part:external_single"),
+        key_of(&with, "part:external_single")
+    );
     let annotation_path = temp.path().join("annotated-thread.cadpad");
     cadpad_core::native::project::save(&annotation_path, &with).unwrap();
     let reopened = cadpad_core::native::project::read(&annotation_path).unwrap();
     assert_eq!(reopened.annotations.len(), 1);
     assert_eq!(reopened.annotations[0].id, "ann:thread");
     assert!(reopened.annotations[0].label.contains("cosmetic only"));
-    assert_eq!(key_of(&reopened, "part:external_single"), key_of(&without, "part:external_single"));
+    assert_eq!(
+        key_of(&reopened, "part:external_single"),
+        key_of(&without, "part:external_single")
+    );
     // Standards presets must not claim compliance without an approved table.
     let capabilities = cadpad_core::native::capabilities();
     assert_eq!(capabilities["thread_standards"]["compliance_claims"], false);
-    assert!(capabilities["thread_standards"]["presets"].as_array().unwrap().is_empty());
+    assert!(
+        capabilities["thread_standards"]["presets"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     let thread = capabilities["operations"]
         .as_array()
         .unwrap()
         .iter()
         .find(|operation| operation["kind"] == "thread")
         .unwrap();
-    assert!(thread["description"].as_str().unwrap().contains("no standard"));
+    assert!(
+        thread["description"]
+            .as_str()
+            .unwrap()
+            .contains("no standard")
+    );
     // Invalid thread parameters fail before the kernel with parameter details.
     let compile_error = |feature_params: Value| -> cadpad_core::Error {
         let mut value = threads.clone();
@@ -5090,12 +5753,23 @@ async fn native_internal_multistart_and_custom_threads_with_annotations() {
             Err(error) => error,
         }
     };
-    let starts_error = compile_error(json!({"diameter":12,"pitch":1.75,"length":18,"depth":0.8,"starts":0,"at":[0,0,3]}));
-    assert!(starts_error.to_string().contains("starts"), "{starts_error}");
-    let depth_error = compile_error(json!({"diameter":12,"pitch":1.75,"length":18,"depth":6,"at":[0,0,3]}));
+    let starts_error = compile_error(
+        json!({"diameter":12,"pitch":1.75,"length":18,"depth":0.8,"starts":0,"at":[0,0,3]}),
+    );
+    assert!(
+        starts_error.to_string().contains("starts"),
+        "{starts_error}"
+    );
+    let depth_error =
+        compile_error(json!({"diameter":12,"pitch":1.75,"length":18,"depth":6,"at":[0,0,3]}));
     assert!(depth_error.to_string().contains("depth"), "{depth_error}");
-    let hand_error = compile_error(json!({"diameter":12,"pitch":1.75,"length":18,"depth":0.8,"handedness":"up","at":[0,0,3]}));
-    assert!(hand_error.to_string().contains("handedness"), "{hand_error}");
+    let hand_error = compile_error(
+        json!({"diameter":12,"pitch":1.75,"length":18,"depth":0.8,"handedness":"up","at":[0,0,3]}),
+    );
+    assert!(
+        hand_error.to_string().contains("handedness"),
+        "{hand_error}"
+    );
 }
 
 #[tokio::test]
@@ -5144,23 +5818,47 @@ async fn native_bezier_bspline_profiles_local_planes_and_nested_loops() {
     cadpad_core::native::project::save(&path, &document).unwrap();
     let core = core(temp.path()).await;
     let opened = core.open_native(&path, "test").await.unwrap();
-    let first = build(&core, &opened.workspace_id, &opened.base_revision, &opened.draft.id).await;
+    let first = build(
+        &core,
+        &opened.workspace_id,
+        &opened.base_revision,
+        &opened.draft.id,
+    )
+    .await;
     assert_eq!(first.state, JobState::Succeeded, "{first:?}");
     let project = core.get_project(&opened.workspace_id).await.unwrap();
     let parts = project["model"]["parts"].as_array().unwrap();
-    let part = |name: &str| parts.iter().find(|part| part["instance_id"] == name).unwrap();
+    let part = |name: &str| {
+        parts
+            .iter()
+            .find(|part| part["instance_id"] == name)
+            .unwrap()
+    };
     for name in ["bezier", "bspline", "loops"] {
         let item = part(name);
         assert!(item["volume"].as_f64().unwrap() > 0.0, "{name}: {item}");
         assert_eq!(item["topology"]["loose_edges"], 0, "{name}: {item}");
-        assert!((item["bounds"]["size"][2].as_f64().unwrap() - 5.0).abs() < 1e-6, "{name}: {item}");
+        assert!(
+            (item["bounds"]["size"][2].as_f64().unwrap() - 5.0).abs() < 1e-6,
+            "{name}: {item}"
+        );
     }
     let loops = part("loops")["volume"].as_f64().unwrap();
-    assert!(loops < 40.0 * 30.0 * 5.0 && loops > 0.5 * 40.0 * 30.0 * 5.0, "{loops}");
-    for (name, expected) in [("local_x", [5.0, 10.0, 10.0]), ("local_y", [10.0, 5.0, 10.0])] {
+    assert!(
+        loops < 40.0 * 30.0 * 5.0 && loops > 0.5 * 40.0 * 30.0 * 5.0,
+        "{loops}"
+    );
+    for (name, expected) in [
+        ("local_x", [5.0, 10.0, 10.0]),
+        ("local_y", [10.0, 5.0, 10.0]),
+    ] {
         let size = part(name)["bounds"]["size"].as_array().unwrap();
         for (actual, expected) in size.iter().zip(expected) {
-            assert!((actual.as_f64().unwrap() - expected).abs() < 1e-6, "{name}: {}", part(name));
+            assert!(
+                (actual.as_f64().unwrap() - expected).abs() < 1e-6,
+                "{name}: {}",
+                part(name)
+            );
         }
     }
     let error_for_profile = |profile: Value| -> cadpad_core::Error {
@@ -5176,11 +5874,26 @@ async fn native_bezier_bspline_profiles_local_planes_and_nested_loops() {
         }
     };
     let cases = [
-        (json!({"kind":"polygon","points":[[0,0],[10,10],[0,10],[10,0]]}), "self-intersects"),
-        (json!({"kind":"rectangle","size":[10,10],"holes":[{"kind":"circle","diameter":2,"center":[20,0]}]}), "not inside"),
-        (json!({"kind":"rectangle","size":[10,10],"holes":[{"kind":"rectangle","size":[2,2],"holes":[{"kind":"circle","diameter":1}]}]}), "cannot contain further loops"),
-        (json!({"kind":"bezier","points":[[0,0],[5,5],[10,0]],"closed":false}), "open"),
-        (json!({"kind":"bspline","points":[[0,0],[5,5],[10,0]],"degree":1}), "degree must be 2 or 3"),
+        (
+            json!({"kind":"polygon","points":[[0,0],[10,10],[0,10],[10,0]]}),
+            "self-intersects",
+        ),
+        (
+            json!({"kind":"rectangle","size":[10,10],"holes":[{"kind":"circle","diameter":2,"center":[20,0]}]}),
+            "not inside",
+        ),
+        (
+            json!({"kind":"rectangle","size":[10,10],"holes":[{"kind":"rectangle","size":[2,2],"holes":[{"kind":"circle","diameter":1}]}]}),
+            "cannot contain further loops",
+        ),
+        (
+            json!({"kind":"bezier","points":[[0,0],[5,5],[10,0]],"closed":false}),
+            "open",
+        ),
+        (
+            json!({"kind":"bspline","points":[[0,0],[5,5],[10,0]],"degree":1}),
+            "degree must be 2 or 3",
+        ),
     ];
     for (profile, needle) in cases {
         let error = error_for_profile(profile);
@@ -5188,10 +5901,21 @@ async fn native_bezier_bspline_profiles_local_planes_and_nested_loops() {
         assert!(error.to_string().contains(needle), "{needle}: {error}");
     }
     let capabilities = cadpad_core::native::capabilities();
-    assert_eq!(capabilities["sketch_constraint_evaluator"]["status"], "definition_only");
-    assert_eq!(capabilities["sketch_constraint_evaluator"]["geometry_operations_may_run_solver"], false);
+    assert_eq!(
+        capabilities["sketch_constraint_evaluator"]["status"],
+        "definition_only"
+    );
+    assert_eq!(
+        capabilities["sketch_constraint_evaluator"]["geometry_operations_may_run_solver"],
+        false
+    );
     let schema = cadpad_core::native::schema();
-    assert!(schema["$defs"]["sketch_constraint"]["description"].as_str().unwrap().contains("separate"));
+    assert!(
+        schema["$defs"]["sketch_constraint"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("separate")
+    );
 }
 
 #[tokio::test]
@@ -5257,21 +5981,41 @@ async fn native_lofts_correspondence_alignment_guide_taper_and_patterns() {
     cadpad_core::native::project::save(&path, &document).unwrap();
     let core = core(temp.path()).await;
     let opened = core.open_native(&path, "test").await.unwrap();
-    let first = build(&core, &opened.workspace_id, &opened.base_revision, &opened.draft.id).await;
+    let first = build(
+        &core,
+        &opened.workspace_id,
+        &opened.base_revision,
+        &opened.draft.id,
+    )
+    .await;
     assert_eq!(first.state, JobState::Succeeded, "{first:?}");
     let project = core.get_project(&opened.workspace_id).await.unwrap();
     let parts = project["model"]["parts"].as_array().unwrap();
-    let part = |name: &str| parts.iter().find(|part| part["instance_id"] == name).unwrap();
+    let part = |name: &str| {
+        parts
+            .iter()
+            .find(|part| part["instance_id"] == name)
+            .unwrap()
+    };
     let twisted = part("twisted");
     assert!(twisted["volume"].as_f64().unwrap() > 0.0, "{twisted}");
     assert_eq!(twisted["topology"]["loose_edges"], 0, "{twisted}");
-    assert!((twisted["bounds"]["min"][2].as_f64().unwrap()).abs() < 1e-6, "{twisted}");
-    assert!((twisted["bounds"]["max"][2].as_f64().unwrap() - 20.0).abs() < 1e-6, "{twisted}");
+    assert!(
+        (twisted["bounds"]["min"][2].as_f64().unwrap()).abs() < 1e-6,
+        "{twisted}"
+    );
+    assert!(
+        (twisted["bounds"]["max"][2].as_f64().unwrap() - 20.0).abs() < 1e-6,
+        "{twisted}"
+    );
     let guided = part("guided");
     let unguided = part("unguided");
     assert!(guided["volume"].as_f64().unwrap() > 0.0, "{guided}");
     assert_eq!(guided["topology"]["loose_edges"], 0, "{guided}");
-    assert!((guided["bounds"]["max"][2].as_f64().unwrap() - 20.0).abs() < 1e-6, "{guided}");
+    assert!(
+        (guided["bounds"]["max"][2].as_f64().unwrap() - 20.0).abs() < 1e-6,
+        "{guided}"
+    );
     assert_ne!(
         guided["geometry_fingerprint"]["sha256"],
         unguided["geometry_fingerprint"]["sha256"]
@@ -5279,19 +6023,41 @@ async fn native_lofts_correspondence_alignment_guide_taper_and_patterns() {
     let linear = part("linear")["volume"].as_f64().unwrap();
     assert!((linear - 2600.0).abs() < 1e-3 * 2600.0, "{linear}");
     let pathpat = part("pathpat");
-    assert!((pathpat["volume"].as_f64().unwrap() - 3000.0).abs() < 1e-3 * 3000.0, "{pathpat}");
-    assert!((pathpat["bounds"]["max"][0].as_f64().unwrap() - 50.0).abs() < 1e-6, "{pathpat}");
+    assert!(
+        (pathpat["volume"].as_f64().unwrap() - 3000.0).abs() < 1e-3 * 3000.0,
+        "{pathpat}"
+    );
+    assert!(
+        (pathpat["bounds"]["max"][0].as_f64().unwrap() - 50.0).abs() < 1e-6,
+        "{pathpat}"
+    );
     assert_eq!(pathpat["topology"]["loose_edges"], 0, "{pathpat}");
     for (name, expected_min, expected_max) in [
         ("mirror", [-10.0, 0.0, 0.0], [0.0, 10.0, 10.0]),
         ("rotated", [-4.0, 0.0, 0.0], [0.0, 10.0, 2.0]),
     ] {
         let item = part(name);
-        for (actual, expected) in item["bounds"]["min"].as_array().unwrap().iter().zip(expected_min) {
-            assert!((actual.as_f64().unwrap() - expected).abs() < 1e-6, "{name}: {item}");
+        for (actual, expected) in item["bounds"]["min"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(expected_min)
+        {
+            assert!(
+                (actual.as_f64().unwrap() - expected).abs() < 1e-6,
+                "{name}: {item}"
+            );
         }
-        for (actual, expected) in item["bounds"]["max"].as_array().unwrap().iter().zip(expected_max) {
-            assert!((actual.as_f64().unwrap() - expected).abs() < 1e-6, "{name}: {item}");
+        for (actual, expected) in item["bounds"]["max"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(expected_max)
+        {
+            assert!(
+                (actual.as_f64().unwrap() - expected).abs() < 1e-6,
+                "{name}: {item}"
+            );
         }
     }
     let compile_error = |params: Value| -> cadpad_core::Error {
@@ -5345,7 +6111,13 @@ async fn native_feature_failures_report_measured_evidence_and_export_checks() {
     cadpad_core::native::project::save(&path, &document).unwrap();
     let core = core(temp.path()).await;
     let opened = core.open_native(&path, "test").await.unwrap();
-    let first = build(&core, &opened.workspace_id, &opened.base_revision, &opened.draft.id).await;
+    let first = build(
+        &core,
+        &opened.workspace_id,
+        &opened.base_revision,
+        &opened.draft.id,
+    )
+    .await;
     let revision = first.resulting_revision.unwrap();
     let project = core.get_project(&opened.workspace_id).await.unwrap();
     let part = &project["model"]["parts"][0];
@@ -5369,9 +6141,18 @@ async fn native_feature_failures_report_measured_evidence_and_export_checks() {
         .unwrap();
     let cross = &section["sections"][0];
     assert!(cross["edges"].as_u64().unwrap() >= 4, "{section}");
-    assert!((cross["bounds"]["min"][0].as_f64().unwrap()).abs() < 1e-6, "{section}");
-    assert!((cross["bounds"]["max"][0].as_f64().unwrap() - 40.0).abs() < 1e-6, "{section}");
-    assert!((cross["bounds"]["max"][1].as_f64().unwrap() - 30.0).abs() < 1e-6, "{section}");
+    assert!(
+        (cross["bounds"]["min"][0].as_f64().unwrap()).abs() < 1e-6,
+        "{section}"
+    );
+    assert!(
+        (cross["bounds"]["max"][0].as_f64().unwrap() - 40.0).abs() < 1e-6,
+        "{section}"
+    );
+    assert!(
+        (cross["bounds"]["max"][1].as_f64().unwrap() - 30.0).abs() < 1e-6,
+        "{section}"
+    );
     let exported = core
         .query_as_actor(
             "test",
@@ -5388,10 +6169,17 @@ async fn native_feature_failures_report_measured_evidence_and_export_checks() {
         .iter()
         .zip([40.0, 30.0, 20.0])
     {
-        assert!((actual.as_f64().unwrap() - expected).abs() < 1e-3, "{exported}");
+        assert!(
+            (actual.as_f64().unwrap() - expected).abs() < 1e-3,
+            "{exported}"
+        );
     }
     let step_bytes = core
-        .artifact(&opened.workspace_id, &revision, exported["handle"].as_str().unwrap())
+        .artifact(
+            &opened.workspace_id,
+            &revision,
+            exported["handle"].as_str().unwrap(),
+        )
         .await
         .unwrap();
     assert!(String::from_utf8_lossy(&step_bytes).contains("MANIFOLD_SOLID_BREP"));
@@ -5438,8 +6226,14 @@ async fn native_feature_failures_report_measured_evidence_and_export_checks() {
     let reopened_project = core.get_project(&reopened.workspace_id).await.unwrap();
     let imported_part = &reopened_project["model"]["parts"][0];
     let imported_volume = imported_part["volume"].as_f64().unwrap();
-    assert!((imported_volume - volume).abs() < 1e-4 * volume, "{imported_volume} vs {volume}");
-    assert_eq!(imported_part["topology"]["loose_edges"], 0, "{imported_part}");
+    assert!(
+        (imported_volume - volume).abs() < 1e-4 * volume,
+        "{imported_volume} vs {volume}"
+    );
+    assert_eq!(
+        imported_part["topology"]["loose_edges"], 0,
+        "{imported_part}"
+    );
     // A too-large fillet must fail with feature identity and measured evidence,
     // never substitute a safe radius.
     let bad_fillet = json!({
@@ -5459,18 +6253,37 @@ async fn native_feature_failures_report_measured_evidence_and_export_checks() {
     .unwrap();
     let opened = core.open_native(&bad_path, "test").await.unwrap();
     let job = core
-        .build(&opened.workspace_id, &opened.base_revision, &opened.draft.id, "test")
+        .build(
+            &opened.workspace_id,
+            &opened.base_revision,
+            &opened.draft.id,
+            "test",
+        )
         .await
         .unwrap();
     let job = core
-        .wait_job(&opened.workspace_id, &job.id, Duration::from_secs(120), "test")
+        .wait_job(
+            &opened.workspace_id,
+            &job.id,
+            Duration::from_secs(120),
+            "test",
+        )
         .await
         .unwrap();
     assert_eq!(job.state, JobState::Failed);
-    let message = job.diagnostics["message"].as_str().unwrap_or_default().to_string();
-    assert!(message.contains("Feature `feat:round` (fillet) failed"), "{message}");
+    let message = job.diagnostics["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        message.contains("Feature `feat:round` (fillet) failed"),
+        "{message}"
+    );
     assert!(message.contains("radius=50"), "{message}");
-    assert!(message.contains("no fillet radius was substituted"), "{message}");
+    assert!(
+        message.contains("no fillet radius was substituted"),
+        "{message}"
+    );
     assert!(message.contains("bounds"), "{message}");
     let bad_shell = json!({
         "schema":"cadpad.native/1","version":1,"name":"Bad shell","units":"mm",
@@ -5489,21 +6302,34 @@ async fn native_feature_failures_report_measured_evidence_and_export_checks() {
     .unwrap();
     let opened = core.open_native(&shell_path, "test").await.unwrap();
     let job = core
-        .build(&opened.workspace_id, &opened.base_revision, &opened.draft.id, "test")
+        .build(
+            &opened.workspace_id,
+            &opened.base_revision,
+            &opened.draft.id,
+            "test",
+        )
         .await
         .unwrap();
     let job = core
-        .wait_job(&opened.workspace_id, &job.id, Duration::from_secs(120), "test")
+        .wait_job(
+            &opened.workspace_id,
+            &job.id,
+            Duration::from_secs(120),
+            "test",
+        )
         .await
         .unwrap();
     assert_eq!(job.state, JobState::Failed);
-    let message = job.diagnostics["message"].as_str().unwrap_or_default().to_string();
-    assert!(message.contains("Feature `feat:shell` (shell) failed"), "{message}");
+    let message = job.diagnostics["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        message.contains("Feature `feat:shell` (shell) failed"),
+        "{message}"
+    );
     assert!(message.contains("thickness=100"), "{message}");
 }
-
-
-
 
 #[tokio::test]
 async fn native_pose_only_rotation_and_mirror_reuse_display_meshes() {
@@ -5518,13 +6344,7 @@ async fn native_pose_only_rotation_and_mirror_reuse_display_meshes() {
     let core = core(temp.path()).await;
     let opened = core.open_native(&path, "test").await.unwrap();
     let workspace = opened.workspace_id.clone();
-    let first = build(
-        &core,
-        &workspace,
-        &opened.base_revision,
-        &opened.draft.id,
-    )
-    .await;
+    let first = build(&core, &workspace, &opened.base_revision, &opened.draft.id).await;
     let revision = first.resulting_revision.unwrap();
     let project = core.get_project(&workspace).await.unwrap();
     let part = &project["model"]["parts"][0];
@@ -5561,10 +6381,7 @@ async fn native_pose_only_rotation_and_mirror_reuse_display_meshes() {
 
     // Rotation-only pose edit: the fingerprint stays stable and the copied
     // display buffers are re-posed and reused instead of retessellating.
-    let digest = core
-        .native_document(&workspace, &revision)
-        .await
-        .unwrap()["document_digest"]
+    let digest = core.native_document(&workspace, &revision).await.unwrap()["document_digest"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -5593,9 +6410,18 @@ async fn native_pose_only_rotation_and_mirror_reuse_display_meshes() {
         .unwrap();
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.diagnostics);
     let logs = job.diagnostics["logs"].as_str().unwrap_or("");
-    assert!(logs.contains("mesh_hits=1"), "expected display reuse: {logs}");
-    assert!(logs.contains("mesh_misses=0"), "expected no retessellation: {logs}");
-    assert!(logs.contains("mesh_transforms=1"), "expected pose transform: {logs}");
+    assert!(
+        logs.contains("mesh_hits=1"),
+        "expected display reuse: {logs}"
+    );
+    assert!(
+        logs.contains("mesh_misses=0"),
+        "expected no retessellation: {logs}"
+    );
+    assert!(
+        logs.contains("mesh_transforms=1"),
+        "expected pose transform: {logs}"
+    );
     let rotated_project = core.get_project(&workspace).await.unwrap();
     let rotated = &rotated_project["model"]["parts"][0];
     assert_eq!(rotated["geometry_fingerprint"], fingerprint);
@@ -5625,10 +6451,7 @@ async fn native_pose_only_rotation_and_mirror_reuse_display_meshes() {
     // Mirror + rotation pose edit: geometry fingerprint is still the local
     // part, and the reused mesh is reflected into the new placed frame.
     let revision = rotated_revision.to_owned();
-    let digest = core
-        .native_document(&workspace, &revision)
-        .await
-        .unwrap()["document_digest"]
+    let digest = core.native_document(&workspace, &revision).await.unwrap()["document_digest"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -5661,8 +6484,14 @@ async fn native_pose_only_rotation_and_mirror_reuse_display_meshes() {
         .unwrap();
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.diagnostics);
     let logs = job.diagnostics["logs"].as_str().unwrap_or("");
-    assert!(logs.contains("mesh_hits=1"), "expected mirrored display reuse: {logs}");
-    assert!(logs.contains("mesh_misses=0"), "expected no retessellation: {logs}");
+    assert!(
+        logs.contains("mesh_hits=1"),
+        "expected mirrored display reuse: {logs}"
+    );
+    assert!(
+        logs.contains("mesh_misses=0"),
+        "expected no retessellation: {logs}"
+    );
     let mirrored_project = core.get_project(&workspace).await.unwrap();
     let mirrored = &mirrored_project["model"]["parts"][0];
     assert_eq!(mirrored["geometry_fingerprint"], fingerprint);
@@ -5723,11 +6552,7 @@ async fn native_shape_cache_is_shared_across_project_reopen() {
         cache["solid_hits"].as_i64().unwrap_or(0) >= 1,
         "reopened project should restore its solid: {cache}"
     );
-    assert_eq!(
-        cache["solid_misses"].as_i64().unwrap_or(-1),
-        0,
-        "{cache}"
-    );
+    assert_eq!(cache["solid_misses"].as_i64().unwrap_or(-1), 0, "{cache}");
     let shape_directory = temp.path().join("app/shape-cache");
     assert!(
         std::fs::read_dir(&shape_directory)
@@ -5753,7 +6578,12 @@ async fn native_step_import_asset_digest_rejects_changed_bytes_and_rebuilds_shap
     let temp = tempfile::tempdir().unwrap();
     let core = core(temp.path()).await;
 
-    async fn export_step(core: &Core, directory: &std::path::Path, name: &str, value: Value) -> Vec<u8> {
+    async fn export_step(
+        core: &Core,
+        directory: &std::path::Path,
+        name: &str,
+        value: Value,
+    ) -> Vec<u8> {
         let document = cadpad_core::native::Document::from_value(value).unwrap();
         let path = directory.join(format!("{name}.cadpad"));
         cadpad_core::native::project::save(&path, &document).unwrap();
@@ -5825,9 +6655,7 @@ async fn native_step_import_asset_digest_rejects_changed_bytes_and_rebuilds_shap
     .await;
     let first_revision = first.resulting_revision.unwrap();
     let first_model = core.get_project(&opened.workspace_id).await.unwrap();
-    let first_volume = first_model["model"]["parts"][0]["volume"]
-        .as_f64()
-        .unwrap();
+    let first_volume = first_model["model"]["parts"][0]["volume"].as_f64().unwrap();
     assert!(first_volume > 0.0, "{first_model}");
 
     // Replace the asset bytes at the same key and update the declaration; the
@@ -5954,15 +6782,28 @@ async fn native_microscopic_planar_face_and_curved_boundary_build_and_publish_pe
     cadpad_core::native::project::save(&path, &document).unwrap();
     let core = core(temp.path()).await;
     let opened = core.open_native(&path, "test").await.unwrap();
-    let job = build(&core, &opened.workspace_id, &opened.base_revision, &opened.draft.id).await;
+    let job = build(
+        &core,
+        &opened.workspace_id,
+        &opened.base_revision,
+        &opened.draft.id,
+    )
+    .await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.diagnostics);
     let project = core.get_project(&opened.workspace_id).await.unwrap();
-    assert!(project["display_error"].is_null(), "{}", project["display_error"]);
+    assert!(
+        project["display_error"].is_null(),
+        "{}",
+        project["display_error"]
+    );
     let parts = project["model"]["parts"].as_array().unwrap();
     for part in parts {
         let count = part["face_count"].as_u64().unwrap() as usize;
         assert_eq!(part["face_perimeters"].as_array().unwrap().len(), count);
-        assert_eq!(part["face_curved_perimeters"].as_array().unwrap().len(), count);
+        assert_eq!(
+            part["face_curved_perimeters"].as_array().unwrap().len(),
+            count
+        );
     }
 }
 
@@ -5992,7 +6833,13 @@ async fn native_mesh_validation_failure_preserves_exact_solid_and_step_export() 
     let root = temp.path().join("app");
     let core_inst = core(temp.path()).await;
     let opened = core_inst.open_native(&path, "test").await.unwrap();
-    let job = build(&core_inst, &opened.workspace_id, &opened.base_revision, &opened.draft.id).await;
+    let job = build(
+        &core_inst,
+        &opened.workspace_id,
+        &opened.base_revision,
+        &opened.draft.id,
+    )
+    .await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.diagnostics);
     let rev = job.resulting_revision.unwrap();
     let ws = opened.workspace_id.clone();
@@ -6050,7 +6897,11 @@ async fn native_mesh_validation_failure_preserves_exact_solid_and_step_export() 
         .query_as_actor("test", &ws, &rev, "export", json!({"format": "step"}))
         .await
         .unwrap();
-    assert!(exported["handle"].as_str().is_some_and(|h| h.ends_with(".step")));
+    assert!(
+        exported["handle"]
+            .as_str()
+            .is_some_and(|h| h.ends_with(".step"))
+    );
 }
 
 #[tokio::test]
@@ -6085,13 +6936,17 @@ async fn native_edge_queries_resolve_persistent_roles() {
     let first = build(&core, &workspace, &opened.base_revision, &opened.draft.id).await;
     let mut revision = first.resulting_revision.clone().unwrap();
     let expected = |radius: f64| {
-        30000.0 - std::f64::consts::PI * radius * radius * 5.0
+        30000.0
+            - std::f64::consts::PI * radius * radius * 5.0
             - std::f64::consts::PI * (radius + 1.0 / 3.0)
     };
     let project = core.get_project(&workspace).await.unwrap();
     let volume = project["model"]["parts"][0]["volume"].as_f64().unwrap();
     let target = expected(5.0);
-    assert!((volume - target).abs() < 1e-6 * target, "volume {volume} != {target}");
+    assert!(
+        (volume - target).abs() < 1e-6 * target,
+        "volume {volume} != {target}"
+    );
     assert!(
         project["model"]["parts"][0]["features"]["feat:bevel/surface"]
             .as_array()
@@ -6112,7 +6967,10 @@ async fn native_edge_queries_resolve_persistent_roles() {
         let project = core.get_project(&workspace).await.unwrap();
         let volume = project["model"]["parts"][0]["volume"].as_f64().unwrap();
         let target = expected(radius);
-        assert!((volume - target).abs() < 1e-6 * target, "d={diameter}: volume {volume} != {target}");
+        assert!(
+            (volume - target).abs() < 1e-6 * target,
+            "d={diameter}: volume {volume} != {target}"
+        );
     }
 
     // Box edge selected by two named faces.
@@ -6143,7 +7001,10 @@ async fn native_edge_queries_resolve_persistent_roles() {
     let box_revision = box_job.resulting_revision.unwrap();
     let project = core.get_project(&box_opened.workspace_id).await.unwrap();
     let part = &project["model"]["parts"][0];
-    assert!((part["volume"].as_f64().unwrap() - 7960.0).abs() < 1e-6, "{part}");
+    assert!(
+        (part["volume"].as_f64().unwrap() - 7960.0).abs() < 1e-6,
+        "{part}"
+    );
     assert_eq!(part["face_count"], 7, "{part}");
 
     // L profile inner concave edge: both interior side faces share one edge.
@@ -6167,11 +7028,20 @@ async fn native_edge_queries_resolve_persistent_roles() {
     let l_path = temp.path().join("query-l.cadpad");
     cadpad_core::native::project::save(&l_path, &l_doc).unwrap();
     let opened = core.open_native(&l_path, "test").await.unwrap();
-    let _job = build(&core, &opened.workspace_id, &opened.base_revision, &opened.draft.id).await;
+    let _job = build(
+        &core,
+        &opened.workspace_id,
+        &opened.base_revision,
+        &opened.draft.id,
+    )
+    .await;
     let project = core.get_project(&opened.workspace_id).await.unwrap();
     let volume = project["model"]["parts"][0]["volume"].as_f64().unwrap();
     let target = 11730.0 - 120.0 * std::f64::consts::PI;
-    assert!((volume - target).abs() < 1e-6 * target, "L volume {volume} != {target}");
+    assert!(
+        (volume - target).abs() < 1e-6 * target,
+        "L volume {volume} != {target}"
+    );
 
     // Missing and ambiguous queries fail with codes and leave the good revision.
     let good_revision = box_revision;
@@ -6219,7 +7089,11 @@ async fn native_edge_queries_resolve_persistent_roles() {
             .await
             .unwrap();
         assert_eq!(job.state, JobState::Failed, "{:?}", job.diagnostics);
-        assert_eq!(job.diagnostics["code"], expected_code, "{:?}", job.diagnostics);
+        assert_eq!(
+            job.diagnostics["code"], expected_code,
+            "{:?}",
+            job.diagnostics
+        );
         assert_eq!(job.diagnostics["details"]["feature"], "feat:bad");
         assert_eq!(job.diagnostics["details"]["param"], "edges");
         let project = core.get_project(&box_opened.workspace_id).await.unwrap();
@@ -6243,7 +7117,13 @@ async fn native_naming_examples_resolve_plate_split_and_instance_paths() {
     let plate_path = temp.path().join("d3-plate.cadpad");
     cadpad_core::native::project::save(&plate_path, &plate_doc).unwrap();
     let opened = core.open_native(&plate_path, "test").await.unwrap();
-    let first = build(&core, &opened.workspace_id, &opened.base_revision, &opened.draft.id).await;
+    let first = build(
+        &core,
+        &opened.workspace_id,
+        &opened.base_revision,
+        &opened.draft.id,
+    )
+    .await;
     let mut revision = first.resulting_revision.unwrap();
     let project = core.get_project(&opened.workspace_id).await.unwrap();
     let features = &project["model"]["parts"][0]["features"];
@@ -6252,11 +7132,23 @@ async fn native_naming_examples_resolve_plate_split_and_instance_paths() {
     assert_eq!(features["top"].as_array().unwrap().len(), 1);
     for diameter in [6.0, 8.0, 10.0] {
         let edit = core
-            .set_parameter(&opened.workspace_id, &revision, "hole", diameter, "mm", "test")
+            .set_parameter(
+                &opened.workspace_id,
+                &revision,
+                "hole",
+                diameter,
+                "mm",
+                "test",
+            )
             .await
             .unwrap();
         let edit = core
-            .wait_job(&opened.workspace_id, &edit.id, Duration::from_secs(120), "test")
+            .wait_job(
+                &opened.workspace_id,
+                &edit.id,
+                Duration::from_secs(120),
+                "test",
+            )
             .await
             .unwrap();
         assert_eq!(edit.state, JobState::Succeeded, "{:?}", edit.diagnostics);
@@ -6282,7 +7174,13 @@ async fn native_naming_examples_resolve_plate_split_and_instance_paths() {
     let split_path = temp.path().join("d3-split.cadpad");
     cadpad_core::native::project::save(&split_path, &split_doc).unwrap();
     let opened = core.open_native(&split_path, "test").await.unwrap();
-    let _ = build(&core, &opened.workspace_id, &opened.base_revision, &opened.draft.id).await;
+    let _ = build(
+        &core,
+        &opened.workspace_id,
+        &opened.base_revision,
+        &opened.draft.id,
+    )
+    .await;
     let project = core.get_project(&opened.workspace_id).await.unwrap();
     let features = &project["model"]["parts"][0]["features"];
     assert_eq!(features["feat:base/top"].as_array().unwrap().len(), 2);
@@ -6307,13 +7205,22 @@ async fn native_naming_examples_resolve_plate_split_and_instance_paths() {
     let lug_path = temp.path().join("d3-lug.cadpad");
     cadpad_core::native::project::save(&lug_path, &lug_doc).unwrap();
     let opened = core.open_native(&lug_path, "test").await.unwrap();
-    let _ = build(&core, &opened.workspace_id, &opened.base_revision, &opened.draft.id).await;
+    let _ = build(
+        &core,
+        &opened.workspace_id,
+        &opened.base_revision,
+        &opened.draft.id,
+    )
+    .await;
     let project = core.get_project(&opened.workspace_id).await.unwrap();
     let parts = project["model"]["parts"].as_array().unwrap();
     let mut occurrence_ids = std::collections::BTreeSet::new();
     for part in parts {
         let occurrence = part["native"]["occurrence"].as_str().unwrap().to_string();
-        assert_eq!(part["features"]["feat:hole/wall"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            part["features"]["feat:hole/wall"].as_array().unwrap().len(),
+            1
+        );
         occurrence_ids.insert(occurrence);
     }
     for expected in [
@@ -6324,7 +7231,10 @@ async fn native_naming_examples_resolve_plate_split_and_instance_paths() {
         "occ:lug[4]",
         "occ:lug[5]",
     ] {
-        assert!(occurrence_ids.contains(expected), "missing {expected}: {occurrence_ids:?}");
+        assert!(
+            occurrence_ids.contains(expected),
+            "missing {expected}: {occurrence_ids:?}"
+        );
     }
 }
 
@@ -6387,7 +7297,12 @@ async fn native_naming_persists_across_inserted_features_and_reports_split_ambig
         .await
         .unwrap();
     let edit = core
-        .wait_job(&workspace, &edit.2.unwrap().id, Duration::from_secs(120), "test")
+        .wait_job(
+            &workspace,
+            &edit.2.unwrap().id,
+            Duration::from_secs(120),
+            "test",
+        )
         .await
         .unwrap();
     assert_eq!(edit.state, JobState::Succeeded, "{:?}", edit.diagnostics);
@@ -6412,7 +7327,10 @@ async fn native_naming_persists_across_inserted_features_and_reports_split_ambig
             .unwrap();
         let entity = &inspected["entities"][0];
         assert_eq!(entity["surface_type"], "CYLINDER", "{entity}");
-        assert!((entity["radius"].as_f64().unwrap() - radius).abs() < 1e-9, "{entity}");
+        assert!(
+            (entity["radius"].as_f64().unwrap() - radius).abs() < 1e-9,
+            "{entity}"
+        );
         assert!(
             entity["semantic_labels"]
                 .as_array()
@@ -6439,16 +7357,29 @@ async fn native_naming_persists_across_inserted_features_and_reports_split_ambig
     cadpad_core::native::project::save(&split_path, &split_doc).unwrap();
     let opened = core.open_native(&split_path, "test").await.unwrap();
     let job = core
-        .build(&opened.workspace_id, &opened.base_revision, &opened.draft.id, "test")
+        .build(
+            &opened.workspace_id,
+            &opened.base_revision,
+            &opened.draft.id,
+            "test",
+        )
         .await
         .unwrap();
     let job = core
-        .wait_job(&opened.workspace_id, &job.id, Duration::from_secs(120), "test")
+        .wait_job(
+            &opened.workspace_id,
+            &job.id,
+            Duration::from_secs(120),
+            "test",
+        )
         .await
         .unwrap();
     assert_eq!(job.state, JobState::Failed, "{:?}", job.diagnostics);
     let message = job.diagnostics["message"].as_str().unwrap_or_default();
-    assert!(message.contains("expected one entity, found 2"), "{message}");
+    assert!(
+        message.contains("expected one entity, found 2"),
+        "{message}"
+    );
 }
 
 #[tokio::test]
@@ -6477,15 +7408,29 @@ async fn native_cut_removing_referenced_wall_reports_missing_never_rebinds() {
     let core = core(temp.path()).await;
     let opened = core.open_native(&path, "test").await.unwrap();
     let job = core
-        .build(&opened.workspace_id, &opened.base_revision, &opened.draft.id, "test")
+        .build(
+            &opened.workspace_id,
+            &opened.base_revision,
+            &opened.draft.id,
+            "test",
+        )
         .await
         .unwrap();
     let job = core
-        .wait_job(&opened.workspace_id, &job.id, Duration::from_secs(120), "test")
+        .wait_job(
+            &opened.workspace_id,
+            &job.id,
+            Duration::from_secs(120),
+            "test",
+        )
         .await
         .unwrap();
     assert_eq!(job.state, JobState::Failed, "{:?}", job.diagnostics);
-    assert_eq!(job.diagnostics["code"], "REFERENCE_UNRESOLVED", "{:?}", job.diagnostics);
+    assert_eq!(
+        job.diagnostics["code"], "REFERENCE_UNRESOLVED",
+        "{:?}",
+        job.diagnostics
+    );
     let message = job.diagnostics["message"].as_str().unwrap_or_default();
     assert!(message.contains("ref:wall"), "{message}");
 }
@@ -6501,7 +7446,11 @@ async fn native_naming_part_local_hole_pattern_and_lineage() {
 
     fn assert_lineage_fields(entry: &serde_json::Value, expected_op: &str) {
         let obj = entry.as_object().expect("lineage entry must be an object");
-        assert_eq!(obj.get("operation").and_then(|v| v.as_str()), Some(expected_op), "{entry}");
+        assert_eq!(
+            obj.get("operation").and_then(|v| v.as_str()),
+            Some(expected_op),
+            "{entry}"
+        );
         for field in ["inputs", "generated", "retained", "modified", "deleted"] {
             assert!(
                 obj.get(field).is_some_and(|v| v.is_array()),
@@ -6537,7 +7486,13 @@ async fn native_naming_part_local_hole_pattern_and_lineage() {
     let path = temp.path().join("d3-hole-pattern.cadpad");
     cadpad_core::native::project::save(&path, &document).unwrap();
     let opened = core.open_native(&path, "test").await.unwrap();
-    let built = build(&core, &opened.workspace_id, &opened.base_revision, &opened.draft.id).await;
+    let built = build(
+        &core,
+        &opened.workspace_id,
+        &opened.base_revision,
+        &opened.draft.id,
+    )
+    .await;
     let revision = built.resulting_revision.unwrap();
     let project = core.get_project(&opened.workspace_id).await.unwrap();
     let part = &project["model"]["parts"][0];
@@ -6563,13 +7518,22 @@ async fn native_naming_part_local_hole_pattern_and_lineage() {
         )
         .await
         .unwrap();
-    assert_eq!(resolved["references"][0]["status"], "resolved", "{resolved}");
     assert_eq!(
-        resolved["references"][0]["entities"].as_array().unwrap().len(),
+        resolved["references"][0]["status"], "resolved",
+        "{resolved}"
+    );
+    assert_eq!(
+        resolved["references"][0]["entities"]
+            .as_array()
+            .unwrap()
+            .len(),
         6,
         "{resolved}"
     );
-    assert_eq!(resolved["references"][1]["status"], "ambiguous", "{resolved}");
+    assert_eq!(
+        resolved["references"][1]["status"], "ambiguous",
+        "{resolved}"
+    );
     assert_eq!(resolved["references"][1]["count"], 6, "{resolved}");
     // Candidate worker does not publish per-ordinal `feat:holes[k]/wall` keys yet.
     assert_eq!(resolved["references"][2]["status"], "missing", "{resolved}");
@@ -6578,8 +7542,14 @@ async fn native_naming_part_local_hole_pattern_and_lineage() {
     assert_lineage_fields(&lineage["feat:base"], "add");
     assert_lineage_fields(&lineage["feat:holes"], "cut");
     assert_eq!(lineage["feat:holes"]["inputs"], json!(["feat:base"]));
-    assert_eq!(lineage["feat:holes"]["generated"].as_array().unwrap().len(), 6);
-    assert_eq!(lineage["feat:holes"]["modified"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        lineage["feat:holes"]["generated"].as_array().unwrap().len(),
+        6
+    );
+    assert_eq!(
+        lineage["feat:holes"]["modified"].as_array().unwrap().len(),
+        2
+    );
     assert_eq!(lineage["feat:holes"]["deleted"], json!([]));
 
     // Split top face lineage and role resolution.
@@ -6604,11 +7574,23 @@ async fn native_naming_part_local_hole_pattern_and_lineage() {
     let split_path = temp.path().join("d3-split-lineage.cadpad");
     cadpad_core::native::project::save(&split_path, &document).unwrap();
     let opened = core.open_native(&split_path, "test").await.unwrap();
-    let built = build(&core, &opened.workspace_id, &opened.base_revision, &opened.draft.id).await;
+    let built = build(
+        &core,
+        &opened.workspace_id,
+        &opened.base_revision,
+        &opened.draft.id,
+    )
+    .await;
     let split_revision = built.resulting_revision.unwrap();
     let project = core.get_project(&opened.workspace_id).await.unwrap();
     let split_part = &project["model"]["parts"][0];
-    assert_eq!(split_part["features"]["feat:base/top"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        split_part["features"]["feat:base/top"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 
     let split_resolved = core
         .query_as_actor(
@@ -6623,21 +7605,36 @@ async fn native_naming_part_local_hole_pattern_and_lineage() {
         )
         .await
         .unwrap();
-    assert_eq!(split_resolved["references"][0]["status"], "resolved", "{split_resolved}");
     assert_eq!(
-        split_resolved["references"][0]["entities"].as_array().unwrap().len(),
+        split_resolved["references"][0]["status"], "resolved",
+        "{split_resolved}"
+    );
+    assert_eq!(
+        split_resolved["references"][0]["entities"]
+            .as_array()
+            .unwrap()
+            .len(),
         2,
         "{split_resolved}"
     );
-    assert_eq!(split_resolved["references"][1]["status"], "ambiguous", "{split_resolved}");
-    assert_eq!(split_resolved["references"][1]["count"], 2, "{split_resolved}");
+    assert_eq!(
+        split_resolved["references"][1]["status"], "ambiguous",
+        "{split_resolved}"
+    );
+    assert_eq!(
+        split_resolved["references"][1]["count"], 2,
+        "{split_resolved}"
+    );
 
     let split_lineage = &split_part["lineage"];
     assert_lineage_fields(&split_lineage["feat:base"], "add");
     assert_lineage_fields(&split_lineage["feat:cut"], "split");
     assert_eq!(split_lineage["feat:cut"]["inputs"], json!(["feat:base"]));
     assert!(
-        !split_lineage["feat:cut"]["generated"].as_array().unwrap().is_empty(),
+        !split_lineage["feat:cut"]["generated"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
         "{split_lineage}"
     );
 }

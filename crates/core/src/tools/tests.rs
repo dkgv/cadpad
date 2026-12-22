@@ -1,5 +1,7 @@
+use super::exec::{
+    feature_faces_page, section_measurements, stl_face_triangles, strip_derived_part_data,
+};
 use super::*;
-use super::exec::{feature_faces_page, section_measurements, stl_face_triangles, strip_derived_part_data};
 use crate::{Core, Job, worker::WorkerConfig};
 
 #[test]
@@ -137,7 +139,11 @@ fn k01_native_catalog_publishes_versioned_policy_limits_and_examples() {
             assert_eq!(policy["kind"], json!("revision_checked_draft"), "{name}");
             assert_eq!(
                 policy["routing_order"],
-                json!(["parameter_patch", "ordinary_typed_operations", "internal_generator"]),
+                json!([
+                    "parameter_patch",
+                    "ordinary_typed_operations",
+                    "internal_generator"
+                ]),
                 "{name}"
             );
         } else {
@@ -145,16 +151,17 @@ fn k01_native_catalog_publishes_versioned_policy_limits_and_examples() {
         }
     }
     assert_eq!(
-        definition("edit_native").unwrap().execution_policy.as_ref().unwrap()["requires"],
+        definition("edit_native")
+            .unwrap()
+            .execution_policy
+            .as_ref()
+            .unwrap()["requires"],
         json!(["workspace_id", "revision", "edit"])
     );
 
     // Source tools work on native documents; the retired Python-only tools
     // are gone from every catalog and unknown to dispatch.
-    let names: Vec<String> = definitions()
-        .into_iter()
-        .map(|tool| tool.name)
-        .collect();
+    let names: Vec<String> = definitions().into_iter().map(|tool| tool.name).collect();
     for kept in ["read_source", "search_source", "edit_native"] {
         assert!(names.contains(&kept.to_string()), "{kept}");
     }
@@ -255,8 +262,8 @@ fn k02_targeted_read_arguments_accept_filters_and_reject_unknown_fields() {
 fn k04_section_measurements_label_measured_readings_and_hypotheses() {
     use crate::geometry::{
         Accuracy, Bounds, EdgeProperties, EntityProperties, ExactContext, FaceProperties,
-        Fingerprint, GeometryCenter, InspectionData, InspectionReply, InspectedEntity,
-        MeshSection, PartProperties, Units,
+        Fingerprint, GeometryCenter, InspectedEntity, InspectionData, InspectionReply, MeshSection,
+        PartProperties, Units,
     };
     use std::collections::BTreeMap;
 
@@ -311,11 +318,7 @@ fn k04_section_measurements_label_measured_readings_and_hypotheses() {
         },
         data: InspectionData::Entities {
             entities: vec![
-                entity(
-                    "face:0",
-                    &["feat:base/top"],
-                    face("PLANE", None),
-                ),
+                entity("face:0", &["feat:base/top"], face("PLANE", None)),
                 entity(
                     "face:1",
                     &["feat:hole/wall"],
@@ -408,7 +411,11 @@ fn k04_section_measurements_label_measured_readings_and_hypotheses() {
     let unknown = &measurements[2];
     assert_eq!(unknown["kind"], json!("face_without_section"));
     assert_eq!(unknown["measured"], json!(false));
-    assert!(unknown["reason"].as_str().is_some_and(|reason| !reason.is_empty()));
+    assert!(
+        unknown["reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty())
+    );
 
     let edge = &measurements[3];
     assert_eq!(edge["kind"], json!("edge_without_section"));
@@ -419,7 +426,10 @@ fn k04_section_measurements_label_measured_readings_and_hypotheses() {
     assert_eq!(part["measured"], json!(true));
     assert_eq!(part["exact"], json!(false));
     assert_eq!(part["volume_mm3"], json!(1000.0));
-    assert_eq!(part["feature_provenance"], json!(["feat:base", "feat:hole"]));
+    assert_eq!(
+        part["feature_provenance"],
+        json!(["feat:base", "feat:hole"])
+    );
 }
 
 #[test]
@@ -546,4 +556,39 @@ async fn get_project_fills_diagnostics_for_inflight_jobs() {
     assert!(schema.is_valid(&header), "{header}");
     assert!(header.get("activity").is_none());
     assert_eq!(header["revision"], project["revision"]);
+}
+
+#[test]
+fn native_edits_accept_json_text_and_explain_misplaced_fields() {
+    let edit = json!({"kind":"batch","edits":[
+        {"kind":"set_parameter","name":"length","value":12.5},
+    ]});
+    assert_eq!(
+        exec::parse_edit(json!(edit.to_string())).unwrap(),
+        exec::parse_edit(edit).unwrap()
+    );
+    assert_eq!(
+        exec::parse_edit(json!("not json")).unwrap_err().code(),
+        "INVALID_EDIT"
+    );
+    let error = exec::parse_edit(json!({
+        "kind":"add_parameter","name":"length","description":"Thread length",
+        "parameter":{"value":12.5}
+    }))
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("inside parameter"), "{error}");
+}
+
+#[test]
+fn native_files_open_with_the_native_builder() {
+    for builder in [None, Some("$native"), Some("$file")] {
+        assert_eq!(
+            model_builder("parts/screw.cadpad", builder).unwrap(),
+            "$native"
+        );
+    }
+    assert_eq!(model_builder("parts/knob.stl", None).unwrap(), "$file");
+    assert!(model_builder("parts/knob.py", None).is_err());
+    assert!(model_builder("../screw.cadpad", None).is_err());
 }

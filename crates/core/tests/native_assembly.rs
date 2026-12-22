@@ -4,6 +4,9 @@
 //!
 //! Register this file in `crates/core/tests/main.rs` (`mod native_assembly;`):
 //! the crate builds its integration tests as one binary (`autotests = false`).
+use cadpad_core::native::component::{
+    UsedBy, UsedByFile, component_sources, part_definition, used_by,
+};
 use cadpad_core::native::project::{build_params, starter_inputs};
 use cadpad_core::native::publication::{exchange_metadata, parts_list};
 use cadpad_core::native::{Document, Edit, Session};
@@ -93,7 +96,10 @@ fn native_assembly_manifest_digests_match_fixture_bytes() {
     let manifest: Value =
         serde_json::from_slice(&std::fs::read(root.join("manifest.json")).unwrap()).unwrap();
     let fixtures = manifest["fixtures"].as_array().unwrap();
-    assert!(fixtures.len() >= 9, "expected the full assembly fixture set");
+    assert!(
+        fixtures.len() >= 9,
+        "expected the full assembly fixture set"
+    );
     let leaf = bytes_hash(&std::fs::read(root.join("nested_leaf.cadpad")).unwrap());
     for fixture in fixtures {
         let file = fixture["file"].as_str().unwrap();
@@ -203,7 +209,10 @@ fn native_assembly_links_resolve_nested_entries_and_fail_closed() {
     let mut relocated = sources.clone();
     relocated.insert(
         "nested_mid.cadpad".into(),
-        sources["nested_mid.cadpad"].replace("\"path\": \"nested_leaf.cadpad\"", "\"path\": \"components/nested_leaf.cadpad\""),
+        sources["nested_mid.cadpad"].replace(
+            "\"path\": \"nested_leaf.cadpad\"",
+            "\"path\": \"components/nested_leaf.cadpad\"",
+        ),
     );
     let error = build_params(&inputs("nested_mid.cadpad", &relocated)).unwrap_err();
     assert_eq!(error.code(), "UNKNOWN_REFERENCE");
@@ -312,7 +321,10 @@ fn native_assembly_edit_all_and_make_independent_keep_separate_keys() {
         )
         .unwrap();
     let independent = serde_json::to_value(&preview.compiled.plan).unwrap();
-    assert_eq!(occurrence(&independent, "occ:right")["part"], "part:spacer_right");
+    assert_eq!(
+        occurrence(&independent, "occ:right")["part"],
+        "part:spacer_right"
+    );
     assert_eq!(occurrence(&independent, "occ:left")["part"], "part:spacer");
     assert_eq!(part_key(&independent, "part:spacer"), shared_key);
     assert_ne!(
@@ -343,8 +355,7 @@ fn native_assembly_edit_all_and_make_independent_keep_separate_keys() {
 
     // A linked definition is edited by editing its source, so making it
     // independent fails with a plain next action instead of copying a link.
-    let linked =
-        Document::parse(sources["rotor_to_shaft.cadpad"].as_bytes()).unwrap();
+    let linked = Document::parse(sources["rotor_to_shaft.cadpad"].as_bytes()).unwrap();
     let mut linked_session = Session::new(linked).unwrap();
     let error = linked_session
         .commit(
@@ -429,7 +440,10 @@ fn native_assembly_parts_list_and_exchange_metadata_state_what_is_shared() {
     assert_eq!(ids, vec!["left/body", "right/body", "tall/body"]);
     for row in &rows {
         let shared = row["part_id"] == "part:spacer";
-        assert_eq!(row["kind"], json!(if shared { "shared" } else { "independent" }));
+        assert_eq!(
+            row["kind"],
+            json!(if shared { "shared" } else { "independent" })
+        );
         assert_eq!(row["shared_instances"], json!(if shared { 2 } else { 1 }));
         assert_eq!(row["accuracy"], "exact");
         assert_eq!(row["units"], "mm");
@@ -507,4 +521,249 @@ fn the_worker_plan_omits_only_unplaced_linked_parts() {
         ids,
         ["part:lib/part:hidden", "part:lib/part:used", "part:own"]
     );
+}
+
+fn linked_document(parts: Value, occurrences: Value) -> String {
+    json!({
+        "schema": "cadpad.native/1", "version": 1, "name": "Linked", "units": "mm",
+        "parts": parts, "occurrences": occurrences
+    })
+    .to_string()
+}
+
+fn definitions(
+    entry: &str,
+    files: &BTreeMap<String, String>,
+) -> BTreeMap<String, (String, String)> {
+    let document = Document::parse(files[entry].as_bytes()).unwrap();
+    let inputs = inputs(entry, files);
+    plan(entry, files)["occurrences"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|occurrence| {
+            let part = occurrence["part"].as_str().unwrap();
+            (
+                occurrence["id"].as_str().unwrap().to_owned(),
+                part_definition(&document, entry, &inputs, part)
+                    .unwrap_or_else(|| panic!("no definition for {part}")),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn component_sources_follow_single_whole_nested_and_patterned_links() {
+    let pin = |id: &str| {
+        json!({"id": id, "name": "pin", "features": [
+            {"id": "feat:body", "kind": "box", "params": {"size": [2, 2, 4]}}
+        ]})
+    };
+    let files = BTreeMap::from([
+        (
+            "parts/pin.cadpad".to_owned(),
+            linked_document(
+                json!([pin("part:pin")]),
+                json!([{"id": "occ:pin", "name": "pin", "part": "part:pin",
+                    "pattern": {"kind": "linear", "count": 2, "step": [5, 0, 0]}}]),
+            ),
+        ),
+        (
+            "row.cadpad".to_owned(),
+            linked_document(
+                json!([{"id": "part:pins", "name": "pins", "link": {"path": "parts/pin.cadpad"}}]),
+                json!([{"id": "occ:pins", "name": "pins", "part": "part:pins"}]),
+            ),
+        ),
+        (
+            "alias.cadpad".to_owned(),
+            linked_document(
+                json!([{"id": "part:alias", "name": "alias",
+                    "link": {"path": "parts/pin.cadpad", "part": "part:pin"}}]),
+                json!([{"id": "occ:alias", "name": "alias", "part": "part:alias"}]),
+            ),
+        ),
+        (
+            "top.cadpad".to_owned(),
+            linked_document(
+                json!([
+                    {"id": "part:row", "name": "row", "link": {"path": "row.cadpad"}},
+                    {"id": "part:one", "name": "one",
+                     "link": {"path": "alias.cadpad", "part": "part:alias"}},
+                    pin("part:local")
+                ]),
+                json!([
+                    {"id": "occ:row", "name": "row", "part": "part:row",
+                     "pattern": {"kind": "linear", "count": 2, "step": [0, 20, 0]}},
+                    {"id": "occ:one", "name": "one", "part": "part:one", "position": [0, 0, 30]},
+                    {"id": "occ:local", "name": "local", "part": "part:local", "position": [0, 0, 60]}
+                ]),
+            ),
+        ),
+    ]);
+    let found = definitions("top.cadpad", &files);
+    let pin_source = ("parts/pin.cadpad".to_owned(), "part:pin".to_owned());
+    // Two patterned rows of two patterned pins, one single-part link through
+    // another file's link and one local part.
+    assert_eq!(found.len(), 6, "{found:?}");
+    for (occurrence, source) in &found {
+        if occurrence == "occ:local" {
+            assert_eq!(source.0, "top.cadpad");
+        } else {
+            assert_eq!(source, &pin_source, "{occurrence}");
+        }
+    }
+    let document = Document::parse(files["top.cadpad"].as_bytes()).unwrap();
+    let sources = component_sources(
+        &document,
+        "top.cadpad",
+        &inputs("top.cadpad", &files),
+        [
+            "part:local",
+            "part:one",
+            "part:row/part:pins/part:pin",
+            "part:row",
+        ],
+    );
+    assert_eq!(
+        sources.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["part:one", "part:row/part:pins/part:pin"]
+    );
+    assert!(sources.values().all(|source| source.path == pin_source.0
+        && source.part == pin_source.1
+        && source.feature.is_none()));
+}
+
+#[test]
+fn component_sources_are_omitted_for_missing_files_and_cycles() {
+    let link = |target: &str| {
+        linked_document(
+            json!([{"id": "part:x", "name": "x", "link": {"path": target, "part": "part:x"}}]),
+            json!([{"id": "occ:x", "name": "x", "part": "part:x"}]),
+        )
+    };
+    let files = BTreeMap::from([
+        ("a.cadpad".to_owned(), link("b.cadpad")),
+        ("b.cadpad".to_owned(), link("a.cadpad")),
+        ("lost.cadpad".to_owned(), link("gone.cadpad")),
+    ]);
+    for entry in ["a.cadpad", "lost.cadpad"] {
+        let document = Document::parse(files[entry].as_bytes()).unwrap();
+        let inputs = inputs(entry, &files);
+        for id in ["part:x", "part:unknown", "part:x/part:x"] {
+            assert_eq!(part_definition(&document, entry, &inputs, id), None);
+        }
+    }
+}
+
+fn links_document(links: &[(&str, Value)]) -> String {
+    let mut parts = Vec::new();
+    let mut occurrences = Vec::new();
+    for (name, link) in links {
+        let part = format!("part:{name}");
+        parts.push(if link.is_null() {
+            json!({"id": part, "name": name, "features": [
+                {"id": "feat:body", "kind": "box", "params": {"size": [2, 2, 4]}}
+            ]})
+        } else {
+            json!({"id": part, "name": name, "link": link})
+        });
+        occurrences.push(json!({"id": format!("occ:{name}"), "name": name, "part": part}));
+    }
+    linked_document(json!(parts), json!(occurrences))
+}
+
+#[test]
+fn used_by_names_direct_and_transitive_users_and_broken_pins() {
+    let pin = links_document(&[("pin", Value::Null)]);
+    let digest = bytes_hash(pin.as_bytes());
+    let revision = Document::parse(pin.as_bytes()).unwrap().digest().unwrap();
+    let plain = json!({"path": "pin.cadpad", "part": "part:pin"});
+    let mut files = BTreeMap::from([
+        ("pin.cadpad".to_owned(), pin.clone()),
+        (
+            "mid.cadpad".to_owned(),
+            links_document(&[("own", Value::Null), ("linked", plain.clone())]),
+        ),
+        // Only one part of `mid` comes from the pin.
+        (
+            "uses_own.cadpad".to_owned(),
+            links_document(&[("a", json!({"path": "mid.cadpad", "part": "part:own"}))]),
+        ),
+        (
+            "uses_linked.cadpad".to_owned(),
+            links_document(&[("a", json!({"path": "mid.cadpad", "part": "part:linked"}))]),
+        ),
+        (
+            "uses_whole.cadpad".to_owned(),
+            links_document(&[("a", json!({"path": "mid.cadpad"}))]),
+        ),
+        (
+            "digest.cadpad".to_owned(),
+            links_document(&[("a", json!({"path": "pin.cadpad", "digest": digest}))]),
+        ),
+        (
+            "revision.cadpad".to_owned(),
+            links_document(&[("a", json!({"path": "pin.cadpad", "revision": revision}))]),
+        ),
+        (
+            "above_pin.cadpad".to_owned(),
+            links_document(&[("a", json!({"path": "digest.cadpad"}))]),
+        ),
+        (
+            "loop_a.cadpad".to_owned(),
+            links_document(&[("a", plain), ("b", json!({"path": "loop_b.cadpad"}))]),
+        ),
+        (
+            "loop_b.cadpad".to_owned(),
+            links_document(&[("a", json!({"path": "loop_a.cadpad"}))]),
+        ),
+        (
+            "unrelated.cadpad".to_owned(),
+            links_document(&[("a", json!({"path": "gone.cadpad"}))]),
+        ),
+        ("invalid.cadpad".to_owned(), "{".to_owned()),
+    ]);
+    let users = |files: &BTreeMap<String, String>| {
+        used_by("pin.cadpad", files)
+            .into_iter()
+            .map(|user| (user.path, user.direct, user.pinned, user.pin_breaks))
+            .collect::<Vec<_>>()
+    };
+    let expected = |broken: bool| {
+        [
+            ("above_pin", false, true, broken),
+            ("digest", true, true, broken),
+            ("loop_a", true, false, false),
+            ("loop_b", false, false, false),
+            ("mid", true, false, false),
+            ("revision", true, true, broken),
+            ("uses_linked", false, false, false),
+            ("uses_whole", false, false, false),
+        ]
+        .map(|(name, direct, pinned, breaks)| (format!("{name}.cadpad"), direct, pinned, breaks))
+        .to_vec()
+    };
+    assert_eq!(users(&files), expected(false));
+    files.insert(
+        "pin.cadpad".to_owned(),
+        pin.replace("\"size\":[2,2,4]", "\"size\":[2,2,9]"),
+    );
+    assert_ne!(files["pin.cadpad"], pin);
+    assert_eq!(users(&files), expected(true));
+    assert!(used_by("unrelated.cadpad", &files).is_empty());
+    assert!(UsedBy::summarize(Vec::new()).is_none());
+
+    let many = (0..25)
+        .map(|index| UsedByFile {
+            path: format!("{index:02}.cadpad"),
+            direct: true,
+            pinned: index == 24,
+            pin_breaks: index == 24,
+        })
+        .collect();
+    let bounded = UsedBy::summarize(many).unwrap();
+    assert_eq!((bounded.total, bounded.files.len()), (25, 20));
+    assert_eq!(bounded.files.last().unwrap().path, "24.cadpad");
+    assert!(bounded.note.unwrap().contains("until they are relinked"));
 }
