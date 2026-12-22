@@ -31,6 +31,8 @@ pub enum Edit {
         #[serde(default)]
         index: Option<usize>,
     },
+    /// Change the given parameters of a feature. Parameters left out keep their
+    /// value; null removes one.
     UpdateFeature {
         part: String,
         feature: String,
@@ -895,7 +897,22 @@ fn apply(
         } => {
             let part = part_mut(document, part)?;
             let index = feature_index(part, feature)?;
-            part.features[index].params = params.clone();
+            let target = &mut part.features[index];
+            // Without `generator` in the edit, the tool-level switch cannot see
+            // that this re-evaluates a script.
+            if target.kind == "generator" && !crate::tools::generation_enabled() {
+                return Err(Error::domain(
+                    "CAPABILITY_DISABLED",
+                    "Script generation is disabled. Ordinary typed edits still work.",
+                ));
+            }
+            for (name, value) in params {
+                if value.is_null() {
+                    target.params.remove(name);
+                } else {
+                    target.params.insert(name.clone(), value.clone());
+                }
+            }
             vec![format!("feature:update:{feature}")]
         }
         Edit::RemoveFeature { part, feature } => {
@@ -1878,6 +1895,29 @@ mod tests {
             session.document().parameters["hole"].value,
             Some(ExprValue::Number(8.0))
         );
+    }
+
+    #[test]
+    fn updating_a_feature_keeps_the_params_it_does_not_name() {
+        let mut session = Session::new(plate()).unwrap();
+        let mut update = |params: Value| {
+            let revision = session.revision();
+            let edit = serde_json::from_value(json!({
+                "kind": "update_feature", "part": "part:plate", "feature": "feat:base",
+                "params": params
+            }))
+            .unwrap();
+            session.commit(revision, edit).unwrap();
+            session.document().parts[0].features[0].params.clone()
+        };
+        update(json!({"at": [5.0, 6.0, 7.0], "anchor": "corner"}));
+        let resized = update(json!({"size": ["width", "depth", 9.0]}));
+        assert_eq!(resized["size"], json!(["width", "depth", 9.0]));
+        assert_eq!(resized["at"], json!([5.0, 6.0, 7.0]));
+        assert_eq!(resized["anchor"], json!("corner"));
+        let cleared = update(json!({"at": null}));
+        assert!(!cleared.contains_key("at"));
+        assert_eq!(cleared["anchor"], json!("corner"));
     }
 
     #[test]

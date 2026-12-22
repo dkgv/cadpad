@@ -238,9 +238,9 @@ pub struct RedrawReply {
 #[serde(deny_unknown_fields)]
 pub struct OpenModel {
     pub workspace_id: String,
-    /// Project-relative path, such as `parts/knob.stl` or `parts/knob.py`.
+    /// Project-relative path, such as `parts/knob.stl` or `parts/knob.cadpad`.
     pub entry: String,
-    /// Builder id. Omit for an STL or STEP file (`$file`). Python models need the catalog id.
+    /// Builder id. Omit for an STL or STEP file (`$file`) or a .cadpad file (`$native`). Legacy Python models are not supported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builder: Option<String>,
 }
@@ -1018,41 +1018,7 @@ impl Core {
     pub async fn open_model(&self, actor: &str, args: OpenModel) -> Result<Value> {
         let _memory = self.pin_workspace(&args.workspace_id).await?;
         self.ensure_actor_active(actor)?;
-        crate::portable::relative(&args.entry)?;
-        let builder = match args
-            .builder
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            Some(builder) => builder.to_string(),
-            None if crate::portable::model_file_format(&args.entry).is_some() => "$file".into(),
-            None => {
-                return Err(Error::domain(
-                    "INVALID_REQUEST",
-                    "Python models need a builder id",
-                ));
-            }
-        };
-        if builder.is_empty()
-            || builder.len() > 128
-            || builder.contains(['/', '\\'])
-            || builder.chars().any(char::is_control)
-        {
-            return Err(Error::domain("INVALID_REQUEST", "Invalid builder id"));
-        }
-        if builder == "$file" && crate::portable::model_file_format(&args.entry).is_none() {
-            return Err(Error::domain(
-                "INVALID_REQUEST",
-                "Only STL and STEP files open with builder $file",
-            ));
-        }
-        if builder != "$file" && !args.entry.to_ascii_lowercase().ends_with(".py") {
-            return Err(Error::domain(
-                "INVALID_REQUEST",
-                "A Python model path has to end in .py",
-            ));
-        }
+        let builder = crate::tools::model_builder(&args.entry, args.builder.as_deref())?;
         let project = self.get_project(&args.workspace_id).await?;
         let revision = project["revision"].as_str().unwrap_or("").to_string();
         let data = self

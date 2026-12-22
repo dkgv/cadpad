@@ -470,7 +470,7 @@ impl Core {
                 if !crate::native::project::is_native_path(&args.path) {
                     return Err(Error::domain(
                         "INVALID_REQUEST",
-                        "Native models end in .cadpad; open Python models with open_model",
+                        "Native models end in .cadpad; use open_model to show an STL or STEP file",
                     ));
                 }
                 self.open_native_model_reply(&args.workspace_id, &args.path, &context.actor)
@@ -549,17 +549,7 @@ impl Core {
             "edit_native" => {
                 let args: EditNativeArgs = parse(arguments)?;
                 let wait_ms = job_wait_ms(args.wait_ms)?;
-                let edit: crate::native::Edit =
-                    serde_json::from_value(args.edit).map_err(|error| {
-                        Error::domain(
-                            "INVALID_EDIT",
-                            if error.to_string().contains("ExprValue") {
-                                format!("Typed native edit is malformed: {error}. A parameter value is a plain number (mm or rad) or an expression string such as \"width / 2\"; units and bounds belong to add_parameter's parameter object")
-                            } else {
-                                format!("Typed native edit is malformed: {error}")
-                            },
-                        )
-                    })?;
+                let edit = parse_edit(args.edit)?;
                 if !generation_enabled() && crate::tools::edit_uses_generation(&edit) {
                     return Err(Error::domain(
                         "CAPABILITY_DISABLED",
@@ -1339,15 +1329,48 @@ fn project_job_diagnostics(job: &mut crate::Job, include_logs: Option<bool>) {
     }
 }
 
-fn model_builder(entry: &str, builder: Option<&str>) -> Result<String> {
+/// Read one typed edit. Some models send the object as a JSON string; that is
+/// unambiguous, so it is read as the object it contains.
+pub(super) fn parse_edit(edit: Value) -> Result<crate::native::Edit> {
+    let edit = match edit {
+        Value::String(text) => serde_json::from_str(&text).map_err(|error| {
+            Error::domain(
+                "INVALID_EDIT",
+                format!("Typed native edit must be a JSON object, but a string that is not valid JSON was sent: {error}"),
+            )
+        })?,
+        edit => edit,
+    };
+    serde_json::from_value(edit).map_err(|error| {
+        let error = error.to_string();
+        let hint = if error.contains("ExprValue") {
+            ". A parameter value is a plain number (mm or rad) or an expression string such as \"width / 2\"; units and bounds belong to add_parameter's parameter object"
+        } else if error.contains("expected `name` or `parameter`") {
+            ". add_parameter takes {name, parameter:{value or expression, unit, minimum, maximum, description}}; everything except name goes inside parameter"
+        } else {
+            ""
+        };
+        Error::domain(
+            "INVALID_EDIT",
+            format!("Typed native edit is malformed: {error}{hint}"),
+        )
+    })
+}
+
+/// The builder id that opens a project model, checked against its file type.
+pub(crate) fn model_builder(entry: &str, builder: Option<&str>) -> Result<String> {
     crate::portable::relative(entry)?;
+    // A native file is always one model, whatever builder was named.
+    if crate::native::project::is_native_path(entry) {
+        return Ok("$native".into());
+    }
     let builder = match builder.map(str::trim).filter(|value| !value.is_empty()) {
         Some(builder) => builder.to_string(),
         None if crate::portable::model_file_format(entry).is_some() => "$file".into(),
         None => {
             return Err(Error::domain(
                 "INVALID_REQUEST",
-                "Python models need a builder id",
+                "Only .cadpad, STL and STEP models can be opened; Cadpad no longer runs Python",
             ));
         }
     };
