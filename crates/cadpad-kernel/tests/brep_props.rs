@@ -7,7 +7,7 @@ use cadpad_kernel::brep_props::{
 use cadpad_kernel::curves::Circle;
 use cadpad_kernel::geom::{CurveGeom, SurfaceGeom, curve_handle, surface_handle};
 use cadpad_kernel::math::{Direction3, Point2, Point3, Transform3, Vector3};
-use cadpad_kernel::surfaces::{Cylinder, ParameterCurve, Plane, Sphere, Torus};
+use cadpad_kernel::surfaces::{Cone, Cylinder, ParameterCurve, Plane, Sphere, Torus};
 use cadpad_kernel::topology::{Orientation, Shape, Topology};
 
 const TOL: f64 = 1e-9;
@@ -756,4 +756,133 @@ fn errors_instead_of_panics() {
         face_properties(&topo, vertex),
         Err(BrepPropsError::BadTrim { .. })
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Exact low-order integration paths (plane, cylinder and cone rulings)
+// ---------------------------------------------------------------------------
+
+fn tight(actual: f64, expected: f64, label: &str) {
+    assert!(
+        (actual - expected).abs() <= 1e-12 * expected.abs().max(1.0),
+        "{label}: got {actual:.15e}, expected {expected:.15e}"
+    );
+}
+
+#[test]
+fn moved_reversed_plane_face_with_hole_matches_closed_form() {
+    let mut topo = Topology::new();
+    let corners = [pt(2.0, 2.0, 30.0), pt(2.0, 4.0, 30.0), pt(4.0, 4.0, 30.0), pt(4.0, 2.0, 30.0)];
+    let vertices: Vec<Shape> = corners.iter().map(|p| topo.add_vertex(*p)).collect();
+    let hole: Vec<Shape> = (0..4)
+        .map(|i| topo.add_line_edge(vertices[i], vertices[(i + 1) % 4]).unwrap())
+        .collect();
+    let face = plane_face(
+        &mut topo,
+        &[pt(0.0, 0.0, 30.0), pt(10.0, 0.0, 30.0), pt(10.0, 20.0, 30.0), pt(0.0, 20.0, 30.0)],
+        Vector3::new(0.0, 0.0, 1.0),
+        &[hole],
+    );
+    let props = face_properties(&topo, face.reversed().transformed(motion())).unwrap();
+    tight(props.area, 196.0, "area");
+    let local = pt((200.0 * 5.0 - 4.0 * 3.0) / 196.0, (200.0 * 10.0 - 4.0 * 3.0) / 196.0, 30.0);
+    let centroid = motion().transform_point(local);
+    tight(props.centroid.x, centroid.x, "cx");
+    tight(props.centroid.y, centroid.y, "cy");
+    tight(props.centroid.z, centroid.z, "cz");
+    let expected = -motion().transform_vector(Vector3::new(0.0, 0.0, 1.0));
+    let normal = props.plane_normal.unwrap();
+    assert!((normal - expected).length() <= 1e-12);
+}
+
+/// Capped wall between heights `h1` and `h2` of a surface whose `v` is the
+/// height. A seamed wall integrates along `u`; a `banded` one has two winding
+/// loops and integrates along the ruling.
+fn capped_wall(
+    surface: SurfaceGeom,
+    (h1, r1): (f64, f64),
+    (h2, r2): (f64, f64),
+    banded: bool,
+) -> (Topology, Shape) {
+    let mut topo = Topology::new();
+    let bottom = circle_edge(&mut topo, pt(0.0, 0.0, h1), r1);
+    let top = circle_edge(&mut topo, pt(0.0, 0.0, h2), r2);
+    let surface = surface_handle(surface);
+    let wall = if banded {
+        let outer = topo.add_wire(&[bottom]).unwrap();
+        let inner = topo.add_wire(&[top.reversed()]).unwrap();
+        topo.add_face(Some(surface), outer, &[inner]).unwrap()
+    } else {
+        let (vb, _) = topo.edge_vertices(bottom).unwrap();
+        let (vt, _) = topo.edge_vertices(top).unwrap();
+        let seam_curve = CurveGeom::Segment {
+            start: pt(r1, 0.0, h1),
+            end: pt(r2, 0.0, h2),
+        };
+        let seam = topo
+            .add_edge(curve_handle(seam_curve), (0.0, 1.0), vb, vt)
+            .unwrap();
+        let wire = topo
+            .add_wire(&[bottom, seam, top.reversed(), seam.reversed()])
+            .unwrap();
+        let wall = topo.add_face(Some(surface), wire, &[]).unwrap();
+        for (orientation, u) in [(Orientation::Forward, TAU), (Orientation::Reversed, 0.0)] {
+            topo.attach_oriented_pcurve(wall.id(), seam.id(), orientation, line_pc((u, h1), (u, h2)))
+                .unwrap();
+        }
+        wall
+    };
+    topo.attach_pcurve(wall.id(), bottom.id(), line_pc((0.0, h1), (TAU, h1))).unwrap();
+    topo.attach_pcurve(wall.id(), top.id(), line_pc((0.0, h2), (TAU, h2))).unwrap();
+    let bottom_disc = disc_face(&mut topo, pt(0.0, 0.0, h1), -1.0, bottom.reversed());
+    let top_disc = disc_face(&mut topo, pt(0.0, 0.0, h2), 1.0, top);
+    let shell = topo.add_shell(&[wall, bottom_disc, top_disc]).unwrap();
+    let solid = topo.add_solid(&[shell]).unwrap();
+    (topo, solid)
+}
+
+#[test]
+fn cylinder_mass_properties_are_exact_to_rounding() {
+    let surface = SurfaceGeom::Cylinder(
+        Cylinder::with_x_axis(pt(0.0, 0.0, 0.0), dir(0.0, 0.0, 1.0), dir(1.0, 0.0, 0.0), 5.0)
+            .unwrap(),
+    );
+    let e = cylinder_expectation(5.0, 20.0);
+    for banded in [false, true] {
+        let (topo, solid) = capped_wall(surface.clone(), (0.0, 5.0), (20.0, 5.0), banded);
+        let m = topology_mass_properties(&topo, solid).unwrap();
+        tight(m.volume, e.volume, "volume");
+        tight(m.area, e.area, "area");
+        tight(m.centroid.z, e.centroid.z, "cz");
+        for i in 0..3 {
+            tight(m.inertia[i][i], e.inertia[i][i], "inertia");
+        }
+    }
+}
+
+#[test]
+fn cone_frustum_mass_properties_are_exact_to_rounding() {
+    let tan = 0.5_f64;
+    let (h1, h2) = (4.0_f64, 10.0_f64);
+    let (r1, r2) = (h1 * tan, h2 * tan);
+    let surface = SurfaceGeom::Cone(
+        Cone::with_x_axis(pt(0.0, 0.0, 0.0), dir(0.0, 0.0, 1.0), dir(1.0, 0.0, 0.0), tan.atan())
+            .unwrap(),
+    );
+    let moment = |n: i32| h2.powi(n) - h1.powi(n);
+    let volume = PI * tan * tan * moment(3) / 3.0;
+    let zc = 0.75 * moment(4) / moment(3);
+    let area = PI * tan * (1.0 + tan * tan).sqrt() * moment(2) + PI * (r1 * r1 + r2 * r2);
+    let izz = PI * tan.powi(4) * moment(5) / 10.0;
+    let ixx = PI * (tan.powi(4) / 4.0 + tan * tan) * moment(5) / 5.0 - volume * zc * zc;
+    for banded in [false, true] {
+        let (topo, solid) = capped_wall(surface.clone(), (h1, r1), (h2, r2), banded);
+        let m = topology_mass_properties(&topo, solid).unwrap();
+        tight(m.volume, volume, "volume");
+        tight(m.area, area, "area");
+        tight(m.centroid.z, zc, "cz");
+        tight(m.inertia[0][0], ixx, "ixx");
+        tight(m.inertia[1][1], ixx, "iyy");
+        tight(m.inertia[2][2], izz, "izz");
+    }
 }

@@ -154,6 +154,19 @@ fn rule() -> &'static Rule {
     RULE.get_or_init(|| build_rule(GAUSS_ORDER))
 }
 
+/// Exact to degree 3: along a cylinder ruling the integrands are at most
+/// quadratic.
+fn cylinder_ruling_rule() -> &'static Rule {
+    static RULE: OnceLock<Rule> = OnceLock::new();
+    RULE.get_or_init(|| build_rule(2))
+}
+
+/// Exact to degree 5: along a cone ruling the integrands are at most cubic.
+fn cone_ruling_rule() -> &'static Rule {
+    static RULE: OnceLock<Rule> = OnceLock::new();
+    RULE.get_or_init(|| build_rule(3))
+}
+
 type Panel<const N: usize> = ([f64; N], [f64; N]);
 
 fn gl_panel<const N: usize>(
@@ -619,6 +632,17 @@ struct EdgeUse<'a> {
 }
 
 impl EdgeUse<'_> {
+    /// True when `(u, v)` on a plane is affine in the edge parameter.
+    fn is_affine_on_plane(&self) -> bool {
+        match &self.source {
+            Source::Pcurve(pc) => matches!(pc, ParameterCurve::Line { .. }),
+            Source::Inverse(src) => matches!(
+                src.curve,
+                EdgeCurve::Geom(CurveGeom::Segment { .. } | CurveGeom::Line(_))
+            ),
+        }
+    }
+
     /// `[u, v, du/dp, dv/dp]` before the loop shift.
     fn raw_at(&self, p: f64) -> Option<[f64; 4]> {
         match &self.source {
@@ -673,6 +697,65 @@ struct FaceCtx<'a> {
     sign: f64,
     width_u: f64,
     width_v: f64,
+    plane: Option<PlaneFrame>,
+}
+
+/// What stays constant over a planar face, in the root frame relative to the
+/// integration origin.
+struct PlaneFrame {
+    origin: Vector3,
+    su: Vector3,
+    sv: Vector3,
+    area: f64,
+    pn: f64,
+}
+
+impl PlaneFrame {
+    fn of(surface: &SurfaceGeom, placement: Transform3, shift: Vector3, sign: f64) -> Option<Self> {
+        let SurfaceGeom::Plane(plane) = surface else {
+            return None;
+        };
+        let (su, sv) = surface_d1(surface, 0.0, 0.0);
+        let local = su.cross(sv);
+        let origin = placement.transform_vector(plane.origin.to_vector()) + shift;
+        let n = placement.transform_vector(local) * sign;
+        Some(Self {
+            origin,
+            su: placement.transform_vector(su),
+            sv: placement.transform_vector(sv),
+            area: local.length(),
+            pn: origin.dot(n),
+        })
+    }
+
+    /// Closed form of the full inner integral: position is affine in the
+    /// integration parameter and everything else is constant.
+    fn inner<const N: usize>(&self, along_u: bool, fixed: f64, from: f64, to: f64) -> [f64; N] {
+        let delta = to - from;
+        let (e, f) = if along_u {
+            (self.su, self.sv)
+        } else {
+            (self.sv, self.su)
+        };
+        let mid = self.origin + e * (from + 0.5 * delta) + f * fixed;
+        let c = [mid.x, mid.y, mid.z];
+        let e = [e.x, e.y, e.z];
+        let spread = delta * delta / 12.0;
+        let mut g = [0.0; N];
+        g[0] = delta * self.area;
+        for i in 0..3 {
+            g[1 + i] = delta * c[i] * self.area;
+            g[5 + i] = delta * c[i] * self.pn / 4.0;
+        }
+        g[4] = delta * self.pn / 3.0;
+        for (k, (i, j)) in [(0, 0), (1, 1), (2, 2), (0, 1), (1, 2), (2, 0)]
+            .into_iter()
+            .enumerate()
+        {
+            g[8 + k] = delta * (c[i] * c[j] + e[i] * e[j] * spread) * self.pn / 5.0;
+        }
+        g
+    }
 }
 
 /// Width of one composite Gauss–Legendre panel of the inner integral along
@@ -748,6 +831,11 @@ impl FaceCtx<'_> {
         if delta == 0.0 || !delta.is_finite() {
             return acc;
         }
+        if N != 1
+            && let Some(plane) = &self.plane
+        {
+            return plane.inner(along_u, fixed, from, to);
+        }
         if N == 1
             && let SurfaceGeom::Plane(plane) = self.surface
         {
@@ -788,7 +876,17 @@ impl FaceCtx<'_> {
             1
         };
         let h = delta / panels as f64;
-        let rule = rule();
+        // Cylinder and cone rulings are polynomial in `v`, so a low-order
+        // rule is exact on the single panel their unbounded `v` gets. A cone's
+        // area element is `|v|`, so not across the apex.
+        let ruling = match self.surface {
+            SurfaceGeom::Cylinder(_) if N != 1 && !along_u => Some(cylinder_ruling_rule()),
+            SurfaceGeom::Cone(_) if N != 1 && !along_u && from * to >= 0.0 => {
+                Some(cone_ruling_rule())
+            }
+            _ => None,
+        };
+        let rule = ruling.unwrap_or_else(rule);
         for i in 0..panels {
             let a = from + h * i as f64;
             let mid = a + 0.5 * h;
@@ -1077,6 +1175,12 @@ fn face_integrals<const N: usize>(
         sign: if face.orientation().is_reversed() { -1.0 } else { 1.0 },
         width_u: panel_width(&surface, true, periodic.0, domain.0),
         width_v: panel_width(&surface, false, periodic.1, domain.1),
+        plane: PlaneFrame::of(
+            &surface,
+            placement,
+            placement.translation() - origin.to_vector(),
+            if face.orientation().is_reversed() { -1.0 } else { 1.0 },
+        ),
     };
 
     let rule = rule();
@@ -1114,8 +1218,14 @@ fn face_integrals<const N: usize>(
                 }
                 Some(out)
             };
-            let part = adaptive::<N>(rule, edge_use.a, edge_use.b, &mut f)
-                .ok_or_else(|| bad(id, "edge could not be mapped into the face parameter space"))?;
+            // On a plane an affine trim makes the whole integrand a cubic
+            // at most, which one panel integrates exactly.
+            let part = if ctx.plane.is_some() && edge_use.is_affine_on_plane() {
+                gl_panel(rule, edge_use.a, edge_use.b, &mut f).map(|(value, _)| value)
+            } else {
+                adaptive::<N>(rule, edge_use.a, edge_use.b, &mut f)
+            }
+            .ok_or_else(|| bad(id, "edge could not be mapped into the face parameter space"))?;
             let direction = if edge_use.reversed { -sigma } else { sigma };
             for k in 0..N {
                 total[k] += direction * part[k];
@@ -1448,6 +1558,7 @@ mod helical_volume_tests {
                 sign: -1.0,
                 width_u: 0.75,
                 width_v: 0.125,
+                plane: None,
             };
             for (a, b) in [(0.3, 0.4), (0.25, 109.9), (33.0, 2.1)] {
                 let exact = ctx.inner::<1>(true, 0.37, a, b)[0];
