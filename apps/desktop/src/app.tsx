@@ -112,21 +112,21 @@ function withTurnUsage(saved?:TokenUsage,turn?:TokenUsage,live=false):TokenUsage
     context_tokens:turn.context_tokens||saved?.context_tokens,next_message_tokens:(live?0:turn.next_message_tokens)||turn.context_tokens||saved?.next_message_tokens,context_window:turn.context_window??saved?.context_window,
   };
 }
-/** Composer label and tooltip: how full the context is and what the chat has used, with the last message's share in the tooltip. */
+/** Composer label and tooltip: how full the context is. Token totals stay in the tooltip: they count the resent context once per request, so they say little at a glance. */
 function tokenGauge(usage?:TokenUsage,turn?:TokenUsage){
   if(!usage)return null;
   const n=(value:number)=>value.toLocaleString();
-  const sums=(value:TokenUsage)=>`${n(value.input_tokens)} input${value.cached_input_tokens?` (${n(value.cached_input_tokens)} from cache)`:''} · ${n(value.output_tokens)} output tokens`;
+  const sums=(value:TokenUsage)=>`${n(Math.max(0,value.input_tokens-(value.cached_input_tokens??0)))} new input · ${n(value.output_tokens)} output${value.cached_input_tokens?` · ${n(value.cached_input_tokens)} reread from cache`:''}`;
   const total=usage.input_tokens+usage.output_tokens;
   const last=turn&&turn.input_tokens+turn.output_tokens>0?`Last message: ${sums(turn)}\n`:'';
-  const spent=`${last}This chat: ${sums(usage)}\nEach message can take several model requests, and each one sends the context again.`;
+  const spent=`${last}This chat: ${sums(usage)}\nTokens processed over every model request. Each request sends the context again.`;
   const context=usage.next_message_tokens||usage.context_tokens||0,window=usage.context_window??0;
   if(!context){
     return total>0?{label:`${formatTokenCount(total)} used`,title:spent,level:''}:null;
   }
   const share=window?context/window:0;
   return {
-    label:`${formatTokenCount(context)}${window?` / ${formatTokenCount(window)}`:' context'}${total>0?` · ${formatTokenCount(total)} used`:''}`,
+    label:`${formatTokenCount(context)}${window?` / ${formatTokenCount(window)}`:' context'}`,
     title:`Context: about ${n(context)}${window?` of ${n(window)} tokens (${Math.round(share*100)}%)`:' tokens'}\n${spent}`,
     level:share>=0.9?' is-full':share>=0.7?' is-high':'',
   };
