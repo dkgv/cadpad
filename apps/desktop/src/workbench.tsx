@@ -13,6 +13,7 @@ import {SidebarSections} from './sidebar-sections';
 import {AppAlert} from './app-alert';
 import {StatusBar} from './status-bar';
 import {toggleGridVisible,useGridVisible} from './grid-preference';
+import {alreadyHandled,captureMenuCommand,menuCommand,menuShortcuts,shortcutCommand,useShortcuts} from './shortcuts';
 import './workbench.css';
 
 type Area='canvas'|'left'|'right';
@@ -214,6 +215,8 @@ export function Workbench(){
     return()=>{active=false;};
   },[focusedWorkspace]);
   const showGrid=useGridVisible();
+  const shortcuts=useShortcuts();
+  useEffect(()=>{void invoke('set_menu_shortcuts',{shortcuts:menuShortcuts(shortcuts)}).catch(error=>setFailure(describeError(error)));},[shortcuts]);
   useEffect(()=>{if(!layout||layout.documents.length)return;void invoke('update_native_menu',{status:{has_project:false,has_parts:false,working:false,busy:false,can_undo:false,editing:false,dimensions:false,grid:showGrid,advanced:false,document_name:'Cadpad',inspector:'',model_browser_open:false,motion_panel_open:false,has_selection:false,has_hidden_parts:false,selection_mode:'face',dimension_scope:'selected',workspaces:known.filter(ws=>!ws.model_parent).map(ws=>({id:ws.workspace_id,name:ws.name,selected:false,running:!!ws.running}))}}).catch(()=>{});},[layout?.documents.length,known,showGrid]);
   function focus(area:Area,groupId:string,tab:string){
     update(current=>{
@@ -694,15 +697,16 @@ export function Workbench(){
     if(waitingAction.current&&state.current?.focus===id){const pending=waitingAction.current;waitingAction.current=null;queueMicrotask(()=>channel.onmessage(pending));}
     return connection;
   }
+  const runMenu=useRef<((command:string)=>void)|null>(null);
   function ensureMenu(){
-    if(!menuConnected.current){const bridge=menuBridge.current=new Channel<string>();bridge.onmessage=command=>{
+    if(!menuConnected.current){const bridge=menuBridge.current=new Channel<string>();const run=runMenu.current=(command:string)=>{
       if(command==='close-tab'){closeActiveTab();return;}
       if(command==='next-tab'||command==='previous-tab'){const offset=command==='previous-tab'?-1:1;if(ctrlDown.current||switcherRef.current)advanceSwitcher(offset);else cycleImmediately(offset);return;}
       if(command==='grid'){toggleGridVisible();return;}
       if(command==='split-right'||command==='split-down'){const current=state.current;const owner=current?groups(current.canvas).find(g=>g.tabs.includes(current.focus)):null;if(owner)split('canvas',owner.id,command==='split-right'?'horizontal':'vertical');return;}
       if(command.startsWith('workspace:')){void openWorkspace(command.slice(10));return;}
       const active=state.current?.focus;const target=(active?menus.current.get(active):null)??menus.current.get(chromeId.current||'');if(target)target.onmessage(command);else void action(command);
-    };menuConnected.current=invoke<void>('connect_native_menu',{channel:bridge});}
+    };bridge.onmessage=command=>{if(!captureMenuCommand(command)&&!alreadyHandled(command,'menu'))run(command);};menuConnected.current=invoke<void>('connect_native_menu',{channel:bridge});}
     return menuConnected.current;
   }
   useEffect(()=>{if(layout)void ensureMenu().catch(error=>setFailure(describeError(error)));},[!!layout]);
@@ -735,18 +739,27 @@ export function Workbench(){
       if(!state.current)return;
       if(event.key==='Control'||event.code==='ControlLeft'||event.code==='ControlRight'){ctrlDown.current=true;return;}
       if(switcherRef.current&&event.key==='Escape'){event.preventDefault();event.stopPropagation();cancelSwitcher();return;}
-      const tab=event.ctrlKey&&!event.metaKey&&!event.altKey&&(event.key==='Tab'||event.code==='Tab');
-      const bracket=event.metaKey&&event.shiftKey&&!event.ctrlKey&&!event.altKey&&(event.code==='BracketLeft'||event.code==='BracketRight');
-      if(tab||bracket){
+      const command=shortcutCommand(event,['next-tab','previous-tab','cycle-next','cycle-previous','split-right','split-down','close-tab']);
+      if(command&&alreadyHandled(command,'page')){event.preventDefault();event.stopPropagation();return;}
+      // The switcher stays open while Control is held. Without Control in the shortcut, the menu item switches at once.
+      const hold=event.ctrlKey&&(command==='next-tab'||command==='previous-tab');
+      const cycle=command==='cycle-next'||command==='cycle-previous';
+      if(hold||cycle){
         event.preventDefault();event.stopPropagation();
-        if(tab){ctrlDown.current=true;advanceSwitcher(event.shiftKey?-1:1);}
-        else{cancelSwitcher();cycleImmediately(event.code==='BracketLeft'?-1:1);}
+        if(hold){ctrlDown.current=true;advanceSwitcher(command==='previous-tab'?-1:1);}
+        else{cancelSwitcher();cycleImmediately(command==='cycle-previous'?-1:1);}
         return;
       }
       if(switcherRef.current&&!['Shift','Alt','Meta','Control'].includes(event.key)){if(event.ctrlKey||event.metaKey||event.altKey)cancelSwitcher();else commitSwitcher();}
-      if(!(event.metaKey||event.ctrlKey))return;
-      if(event.code==='Backslash'||event.key==='\\'||event.key==='|'){event.preventDefault();const owner=groups(state.current.canvas).find(g=>g.tabs.includes(state.current!.focus));if(owner)split('canvas',owner.id,event.shiftKey?'vertical':'horizontal');}
-      else if(event.key.toLowerCase()==='w'){event.preventDefault();closeActiveTab();}
+      if(command==='split-right'||command==='split-down'){event.preventDefault();const owner=groups(state.current.canvas).find(g=>g.tabs.includes(state.current!.focus));if(owner)split('canvas',owner.id,command==='split-down'?'vertical':'horizontal');}
+      else if(command==='close-tab'){event.preventDefault();closeActiveTab();}
+      const fromMenu=command?undefined:menuCommand(event);
+      if(!fromMenu)return;
+      if(alreadyHandled(fromMenu,'page')){event.preventDefault();event.stopPropagation();return;}
+      // A text field undoes its own typing.
+      if(fromMenu==='undo'&&document.activeElement?.matches('input:not([type=range]):not([type=checkbox]),textarea,[contenteditable=true]'))return;
+      event.preventDefault();event.stopPropagation();
+      runMenu.current?.(fromMenu);
     };
     const release=(event:KeyboardEvent)=>{
       if(event.key!=='Control'&&event.code!=='ControlLeft'&&event.code!=='ControlRight')return;

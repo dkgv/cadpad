@@ -3,7 +3,7 @@ use std::{collections::HashMap, sync::Mutex};
 use tauri::{
     AppHandle, Manager, State, Wry,
     ipc::Channel,
-    menu::{CheckMenuItem, ContextMenu, Menu, MenuItem, PredefinedMenuItem, Submenu},
+    menu::{CheckMenuItem, ContextMenu, Menu, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu},
 };
 
 struct OpenDocuments {
@@ -22,6 +22,10 @@ pub struct NativeMenus {
     fill_selection: CheckMenuItem<Wry>,
     scopes: Vec<(&'static str, CheckMenuItem<Wry>)>,
     window_menu: Submenu<Wry>,
+    /// Every submenu that holds a Cadpad command.
+    submenus: Vec<Submenu<Wry>>,
+    /// Accelerators last set from the shortcut settings, by command.
+    shortcuts: Mutex<HashMap<String, Option<String>>>,
     documents: Mutex<OpenDocuments>,
 }
 pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
@@ -309,7 +313,21 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
         selection,
         fill_selection,
         scopes,
+        submenus: vec![
+            application,
+            file,
+            export,
+            edit,
+            view,
+            camera,
+            scope_menu,
+            inspector,
+            model,
+            selection_menu,
+            window.clone(),
+        ],
         window_menu: window,
+        shortcuts: Mutex::new(HashMap::new()),
         documents: Mutex::new(OpenDocuments {
             separator: None,
             items: Vec::new(),
@@ -332,6 +350,57 @@ pub fn dispatch(app: &AppHandle, event: tauri::menu::MenuEvent) {
 #[tauri::command]
 pub fn connect_native_menu(state: State<'_, NativeMenus>, channel: Channel<String>) {
     *state.channel.lock().unwrap() = Some(channel);
+}
+/// Apply the user's keyboard shortcuts. A command mapped to `None` has no accelerator.
+#[tauri::command]
+pub fn set_menu_shortcuts(
+    state: State<'_, NativeMenus>,
+    shortcuts: HashMap<String, Option<String>>,
+) -> Result<(), String> {
+    let mut applied = state.shortcuts.lock().unwrap();
+    for submenu in &state.submenus {
+        let items = submenu.items().map_err(|e| e.to_string())?;
+        for (position, item) in items.iter().enumerate() {
+            let Some(id) = item.id().as_ref().strip_prefix("cadpad.") else {
+                continue;
+            };
+            let Some(shortcut) = shortcuts.get(id) else {
+                continue;
+            };
+            if applied.get(id) == Some(shortcut) {
+                continue;
+            }
+            set_accelerator(submenu, position, item, shortcut.as_deref())
+                .map_err(|e| e.to_string())?;
+            applied.insert(id.to_string(), shortcut.clone());
+        }
+    }
+    Ok(())
+}
+fn set_accelerator(
+    submenu: &Submenu<Wry>,
+    position: usize,
+    item: &MenuItemKind<Wry>,
+    shortcut: Option<&str>,
+) -> tauri::Result<()> {
+    let entry: &dyn tauri::menu::IsMenuItem<Wry> = match item {
+        MenuItemKind::MenuItem(item) => {
+            item.set_accelerator(shortcut)?;
+            item
+        }
+        MenuItemKind::Check(item) => {
+            item.set_accelerator(shortcut)?;
+            item
+        }
+        _ => return Ok(()),
+    };
+    // On macOS muda 0.20 records a removed accelerator but leaves the old key on
+    // the native item. Adding the item again rebuilds it from the recorded state.
+    if cfg!(target_os = "macos") && shortcut.is_none() {
+        submenu.remove(entry)?;
+        submenu.insert(entry, position)?;
+    }
+    Ok(())
 }
 #[derive(Default, Deserialize)]
 pub struct MenuStatus {

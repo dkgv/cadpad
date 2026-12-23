@@ -352,6 +352,7 @@ fn main() {
             stop,
             menus::connect_native_menu,
             menus::update_native_menu,
+            menus::set_menu_shortcuts,
             menus::popup_native_menu,
             undo,
             restore_checkpoint,

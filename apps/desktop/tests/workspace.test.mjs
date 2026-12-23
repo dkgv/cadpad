@@ -88,6 +88,8 @@ before(async()=>{
   const file=path.join(directory,'app.mjs');await writeFile(file,result.outputFiles[0].text);
   // React DOM feature detection must run after the DOM has been installed.
   dom=new JSDOM('<div id="root"></div>',{url:'https://cadpad.test'});
+  // jsdom names no platform. These tests describe the app on macOS, or on the one given here.
+  Object.defineProperty(dom.window.navigator,'platform',{value:process.env.CADPAD_TEST_PLATFORM??'MacIntel',configurable:true});
   for(const key of ['window','document','HTMLElement','HTMLDialogElement','Node','Event','CustomEvent','MouseEvent','MutationObserver','navigator','localStorage'])Object.defineProperty(globalThis,key,{value:dom.window[key],configurable:true,writable:true});
   if(!dom.window.Element.prototype.scrollIntoView)dom.window.Element.prototype.scrollIntoView=function(){};
   globalThis.ResizeObserver=class{observe(){} unobserve(){} disconnect(){}};
@@ -102,6 +104,8 @@ before(async()=>{
 });
 beforeEach(async()=>{
   localStorage.clear();
+  // Preferences read once at load, such as shortcuts, reread storage on this event.
+  dom.window.dispatchEvent(new dom.window.StorageEvent('storage',{key:null}));
   docking.resetSourceCatalogCache?.();
   const project=fixture();harness={viewer:[],calls:[],project,async invoke(command,args){
     this.calls.push([command,args]);
@@ -844,7 +848,7 @@ test('settings Account tab consolidates Cadpad Cloud with signed-in account deta
   };
   await act(async()=>harness.menu.onmessage('settings'));await flush(30);
   const tabs=[...document.querySelectorAll('.settings-tabs [role="tab"]')];
-  assert.deepEqual(tabs.map(tab=>tab.textContent),['Agent','Units','Account','Storage']);
+  assert.deepEqual(tabs.map(tab=>tab.textContent),['Agent','Units','Shortcuts','Account','Storage']);
   assert.equal(document.querySelector('#settings-tab-agent svg path').getAttribute('d'),'m12 3 2.3 6.7L21 12l-6.7 2.3L12 21l-2.3-6.7L3 12l6.7-2.3Z');
   assert.equal(document.querySelector('#settings-tab-account svg path').getAttribute('d'),'M12 4a4 4 0 1 0 0 8 4 4 0 0 0 0-8');
   await click(document.querySelector('[data-settings-tab="account"]'));
@@ -870,13 +874,13 @@ test('settings consolidate provider and MCP settings in the Agent tab',async()=>
   await act(async()=>harness.menu.onmessage('settings'));await flush(30);
   const tabs=()=>[...document.querySelectorAll('.settings-tabs [role="tab"]')];
   const panel=id=>document.getElementById(`settings-panel-${id}`);
-  assert.deepEqual(tabs().map(tab=>tab.textContent),['Agent','Units','Account','Storage']);
+  assert.deepEqual(tabs().map(tab=>tab.textContent),['Agent','Units','Shortcuts','Account','Storage']);
   assert.equal(tabs()[0].getAttribute('aria-selected'),'true');
   assert.equal(panel('agent').hidden,false);assert.equal(panel('storage').hidden,true);
   assert.ok(mcpCalls()>beforeOpen,'Opening Agent starts the live MCP feed');
   assert.equal(panel('agent').querySelector('[aria-label="MCP client configuration"]').value,'{}');
   await act(async()=>{tabs()[0].dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'ArrowLeft',bubbles:true}));});
-  assert.equal(tabs()[3].getAttribute('aria-selected'),'true','Arrow keys wrap to the last tab');
+  assert.equal(tabs()[4].getAttribute('aria-selected'),'true','Arrow keys wrap to the last tab');
   assert.equal(panel('storage').hidden,false);assert.equal(panel('agent').hidden,true);
   await click(tabs()[1]);
   const lengthSelect=panel('units').querySelector('select'),footerUnit=document.querySelector('.footer-unit');
@@ -2581,6 +2585,66 @@ async function cmdW(){
   await flush();
 }
 
+test('Settings changes, reassigns and resets keyboard shortcuts',async()=>{
+  await mountWorkbench();
+  const mac=/Mac|iPhone|iPad/.test(navigator.platform),label=key=>mac?`⌘${key}`:`Ctrl+${key}`;
+  const applied=()=>harness.calls.findLast(([name])=>name==='set_menu_shortcuts')[1].shortcuts;
+  const press=async(key,init={})=>{await act(async()=>document.activeElement.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key,code:`Key${key.toUpperCase()}`,metaKey:mac,ctrlKey:!mac,bubbles:true,cancelable:true,...init})));await flush();};
+  const row=id=>document.querySelector(`.settings-dialog[open] [data-shortcut="${id}"]`);
+  const keys=id=>row(id).querySelector('.shortcut-keys');
+  const text=(scope,name)=>[...scope.querySelectorAll('button')].find(item=>item.textContent===name);
+  assert.equal(applied()['close-tab'],'CmdOrCtrl+W');
+  assert.equal(applied()['quick-open'],undefined,'shortcuts handled in the page are not menu accelerators');
+  await act(async()=>harness.menu.onmessage('settings'));await flush();
+  await click(document.querySelector('.settings-dialog[open] [data-settings-tab="shortcuts"]'));
+
+  // A plain letter is refused, and recording keeps the pressed keys away from the app.
+  const tabs=canvasTabs().length;
+  await click(keys('close-tab'));
+  await press('k',{metaKey:false,ctrlKey:false});
+  assert.match(row('close-tab').querySelector('[role="alert"]').textContent,/Include/);
+  await press('w');
+  assert.equal(canvasTabs().length,tabs);
+  await click(keys('close-tab'));
+  await press('Escape',{code:'Escape',metaKey:false,ctrlKey:false});
+  assert.equal(keys('close-tab').textContent,label('W'));
+  assert.ok(document.querySelector('.settings-dialog[open]'));
+
+  await click(keys('close-tab'));await press('k');
+  assert.equal(keys('close-tab').textContent,label('K'));
+  assert.equal(applied()['close-tab'],'CmdOrCtrl+K');
+  assert.deepEqual(JSON.parse(localStorage.getItem('cadpad.shortcuts.v1')),{'close-tab':'CmdOrCtrl+K'});
+
+  // A shortcut in use moves only after the user agrees.
+  await click(keys('save'));await press('k');
+  assert.match(row('save').querySelector('[role="alert"]').textContent,/is used by Close tab/);
+  assert.equal(applied().save,'CmdOrCtrl+S');
+  await click(text(row('save'),'Use it here'));
+  assert.equal(applied().save,'CmdOrCtrl+K');assert.equal(applied()['close-tab'],null);
+
+  // The menu reports a key press the page never saw. It is recorded, not run.
+  await click(keys('rebuild'));
+  await act(async()=>harness.menu.onmessage('next-tab'));await flush();
+  assert.match(row('rebuild').querySelector('[role="alert"]').textContent,/is used by Switch tabs forward/);
+
+  await click(row('save').querySelector('[aria-label="Reset Save shortcut"]'));
+  assert.equal(applied().save,'CmdOrCtrl+S');
+  await click(keys('close-tab'));await press('j');
+  const dialog=document.querySelector('.settings-dialog[open]');
+  await click(document.querySelector('.settings-dialog[open] [aria-label="Close settings"]'));await flush();
+  assert.equal(dialog.open,false);
+  await cmdW();assert.equal(canvasTabs().length,tabs,'the old shortcut no longer closes a tab');
+  await press('j');assert.equal(canvasTabs().length,tabs-1,'the new shortcut does');
+
+  await flush(160); // A menu command right after recording counts as the same key press.
+  await act(async()=>harness.menu.onmessage('settings'));await flush();
+  await click(document.querySelector('.settings-dialog[open] [data-settings-tab="shortcuts"]'));
+  await click(text(document.querySelector('.settings-dialog[open]'),'Reset all to defaults'));
+  await click(text(document.querySelector('.settings-dialog[open]'),'Reset all shortcuts'));
+  assert.equal(applied()['close-tab'],'CmdOrCtrl+W');
+  assert.equal(localStorage.getItem('cadpad.shortcuts.v1'),null);
+  assert.equal(text(document.querySelector('.settings-dialog[open]'),'Reset all to defaults').disabled,true);
+});
 test('Cmd+W preserves vertical navigation and sidebar panels after a click on panel content',async()=>{
   await mountWorkbench();
   await act(async()=>canvasTabs()[0].focus());

@@ -43,6 +43,7 @@ import {MentionTextarea,projectFileMentions,projectFiles,projectFolders,projectM
 import type {SlashCommand} from './slash-commands';
 import {resetSourceCatalogCache} from './source-catalog';
 import {QuickModelSelector} from './quick-model';
+import {MAC,shortcutCommand} from './shortcuts';
 import {PART_FOCUS_EVENT,requestPartFocus,takePartFocus} from './part-focus';
 import {ExportDialog,type ExportChoice,type ExportFormat,type PlatePart} from './export-dialog';
 import {PublishDialog,type PublishTarget} from './publish-dialog';
@@ -2103,7 +2104,7 @@ export function App({host}:{host?:SessionHost}={}) {
   useEffect(()=>{
     if(host&&!host.chrome)return;
     const openQuickModel=(event:KeyboardEvent)=>{
-      if(!(event.metaKey||event.ctrlKey)||!event.shiftKey||event.altKey||event.code!=='KeyO'||!currentProject.current)return;
+      if(!currentProject.current||!shortcutCommand(event,['quick-open']))return;
       event.preventDefault();setQuickModelOpen(true);
     };
     window.addEventListener('keydown',openQuickModel);return()=>window.removeEventListener('keydown',openQuickModel);
@@ -2655,7 +2656,7 @@ export function App({host}:{host?:SessionHost}={}) {
   const canvasPanel=(            <section className={`workspace ${modelInCanvas?'has-model':''}`} aria-label="3D modeling canvas">
       <div className="workspace-stage">
       {modelInCanvas&&<nav className="viewport-tools" aria-label="Model tools">
-        <div className="tool-group"><Icon name="cube" size={16}/><button className="native-picker" aria-label="Selection kind" title={`Click picks one item. Shift-drag selects by rectangle. ⌘/Ctrl-click adds or removes.`} aria-haspopup="menu" onClick={event=>nativePopup('selection',event.currentTarget)}>Pick {({face:'faces',edge:'edges',part:'objects'})[selectionMode]}<Icon name="chevron" size={10}/></button>{(selectionMode==='face'||selectionMode==='edge')&&<button className={fillSelection?'active':''} aria-pressed={fillSelection} title={selectionMode==='face'?'Chain to edges: clicking a face also selects every face around it, up to the drawn edges':'Chain along the edge: clicking a segment also selects the rest of that continuous edge, up to a corner'} onClick={()=>setFillSelection(!fillSelection)}><Icon name="chain" size={16}/>Chain</button>}</div><span className="tool-divider"/>
+        <div className="tool-group"><Icon name="cube" size={16}/><button className="native-picker" aria-label="Selection kind" title={`Click picks one item. Shift-drag selects by rectangle. ${MAC?'⌘/Ctrl':'Ctrl'}-click adds or removes.`} aria-haspopup="menu" onClick={event=>nativePopup('selection',event.currentTarget)}>Pick {({face:'faces',edge:'edges',part:'objects'})[selectionMode]}<Icon name="chevron" size={10}/></button>{(selectionMode==='face'||selectionMode==='edge')&&<button className={fillSelection?'active':''} aria-pressed={fillSelection} title={selectionMode==='face'?'Chain to edges: clicking a face also selects every face around it, up to the drawn edges':'Chain along the edge: clicking a segment also selects the rest of that continuous edge, up to a corner'} onClick={()=>setFillSelection(!fillSelection)}><Icon name="chain" size={16}/>Chain</button>}</div><span className="tool-divider"/>
         <button className={dimensions?'active':''} aria-pressed={dimensions} onClick={()=>setDimensions(!dimensions)}><Icon name="dimensions" size={16}/>Dimensions</button><button className={ruler?'active':''} aria-pressed={ruler} title="Ruler: click two faces or two edges, using the pick control, or drag between two points. A drag suggests a nearby edge or another face. Hold ⌥ and drag to orbit." onClick={()=>setRuler(value=>!value)}><Icon name="ruler" size={16}/>Ruler</button><span className="tool-divider"/>
         <button className={gridVisible?'active':''} aria-pressed={gridVisible} title="Grid: show or hide the 3D ground grid" onClick={toggleGridVisible}><Icon name="grid" size={16}/>Grid</button><span className="tool-divider"/>
         <button className={seeThrough?'active':''} aria-pressed={seeThrough} title="Xray: make components translucent so you can look inside" onClick={()=>setSeeThrough(!seeThrough)}><Icon name="seeThrough" size={16}/>Xray</button>
@@ -2718,7 +2719,7 @@ export function App({host}:{host?:SessionHost}={}) {
       {openFrame&&<span className="footer-timing"><span className="footer-dot">·</span> <span className="footer-meta" data-model-open-time title={openFrame.reusedWorkspace?'Click to first visible frame, reused workspace':'Click to first visible frame, new workspace'}>Opened in {openFrame.ms.toLocaleString()} ms</span></span>}
     </span>
     <span className="hover-status" aria-label="Hovered geometry" ref={attachHoverStatus}/>
-    <span className="footer-hints">Drag to orbit <span className="footer-dot">·</span> ⇧ drag to pan <span className="footer-dot">·</span> Scroll to zoom</span>
+    <span className="footer-hints">Drag to orbit <span className="footer-dot">·</span> {MAC?'⇧ drag':'Shift+drag'} to pan <span className="footer-dot">·</span> Scroll to zoom</span>
   </>;
   const openChatIds=chatTabIds(chatList,activeChatId);
   const chatHostMap=Object.fromEntries(openChatIds.map(id=>[id,chatHost(id)]));
@@ -2993,7 +2994,7 @@ export function App({host}:{host?:SessionHost}={}) {
     {(host.active||host.chrome)&&createPortal(providerDialog,document.body)}
     {(host.active||host.chrome)&&migrationDialog&&createPortal(migrationDialog,document.body)}
   </>;
-  return <div className={`app ${/Mac/.test(navigator.platform)?'macos':''}`} style={{'--model-width':`${panelSizes.model}px`,'--assistant-width':`${panelSizes.assistant}px`,'--motion-width':`${panelSizes.motion}px`} as React.CSSProperties}>
+  return <div className={`app ${MAC?'macos':''}`} style={{'--model-width':`${panelSizes.model}px`,'--assistant-width':`${panelSizes.assistant}px`,'--motion-width':`${panelSizes.motion}px`} as React.CSSProperties}>
     {headerBar}
     <main>
       {activityRail}

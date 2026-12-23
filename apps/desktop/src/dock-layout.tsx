@@ -2,6 +2,7 @@ import React,{useEffect,useLayoutEffect,useRef,type ReactNode} from 'react';
 import {createPortal} from 'react-dom';
 import {Menu} from '@tauri-apps/api/menu';
 import {Icon} from './ui';
+import {ariaShortcut,formatShortcut,shortcuts,useShortcuts} from './shortcuts';
 import {useDockDrag,dockEdgeAt,dropLabel,acceptsDockDrop} from './dock-drag';
 
 export type DockGroup={kind:'group';id:string;tabs:string[];active:string|null};
@@ -91,7 +92,7 @@ let nativeTabMenu:Menu|null=null;
 async function popupNativeTabMenu({others,onCloseTab,onCloseOthers,onCloseAll}:{others:boolean;onCloseTab:()=>void;onCloseOthers:()=>void;onCloseAll:()=>void}){
   void nativeTabMenu?.close().catch(()=>{});
   const menu=nativeTabMenu=await Menu.new({items:[
-    {id:'tab-close',text:'Close',accelerator:'CmdOrCtrl+W',action:onCloseTab},
+    {id:'tab-close',text:'Close',accelerator:shortcuts()['close-tab']??undefined,action:onCloseTab},
     {id:'tab-close-others',text:'Close Others',enabled:others,action:onCloseOthers},
     {id:'tab-close-all',text:'Close All',action:onCloseAll},
   ]});
@@ -99,7 +100,7 @@ async function popupNativeTabMenu({others,onCloseTab,onCloseOthers,onCloseAll}:{
 }
 function TabContextMenu({x,y,others,onCloseTab,onCloseOthers,onCloseAll,onDismiss}:{x:number;y:number;others:boolean;onCloseTab:()=>void;onCloseOthers:()=>void;onCloseAll:()=>void;onDismiss:()=>void}){
   const ref=useRef<HTMLDivElement>(null);
-  const mac=/Mac|iPhone|iPad/.test(navigator.platform);
+  const closeKeys=useShortcuts()['close-tab'];
   useLayoutEffect(()=>{
     const node=ref.current;if(!node)return;
     const rect=node.getBoundingClientRect();
@@ -127,7 +128,7 @@ function TabContextMenu({x,y,others,onCloseTab,onCloseOthers,onCloseAll,onDismis
     if(event.key==='Home'||event.key==='End'){event.preventDefault();items[event.key==='Home'?0:items.length-1]?.focus();}
   }
   return <div ref={ref} className="tab-menu" role="menu" aria-label="Tab" style={{left:x,top:y}} onKeyDown={keys} onContextMenu={event=>{event.preventDefault();event.stopPropagation();}}>
-    <button type="button" role="menuitem" aria-keyshortcuts={mac?'Meta+W':'Control+W'} onClick={onCloseTab}>Close<span className="tab-menu-shortcut">{mac?'⌘W':'Ctrl+W'}</span></button>
+    <button type="button" role="menuitem" aria-keyshortcuts={closeKeys?ariaShortcut(closeKeys):undefined} onClick={onCloseTab}>Close{closeKeys&&<span className="tab-menu-shortcut">{formatShortcut(closeKeys)}</span>}</button>
     <button type="button" role="menuitem" disabled={!others} onClick={onCloseOthers}>Close others</button>
     <button type="button" role="menuitem" onClick={onCloseAll}>Close all</button>
   </div>;

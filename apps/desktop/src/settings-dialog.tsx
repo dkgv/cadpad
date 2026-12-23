@@ -2,6 +2,7 @@ import React,{useEffect,useId,useState} from 'react';
 import {SearchableModelSelect,type ModelOption} from './model-select';
 import {Icon,type IconName} from './ui';
 import {LENGTH_UNIT_LABEL,setLengthUnit,useLengthUnit,type LengthUnit} from './units';
+import {ShortcutSettings} from './shortcut-settings';
 import {accountInitials,accountPlanLabel,type CloudAccount} from './account-badge';
 
 export type CliDetection={backend:string;installed:boolean;authenticated:boolean;path?:string;detail:string};
@@ -29,11 +30,12 @@ export function providerDefaultLabel(backend?:string){
   return name?`${name} default`:'Provider default';
 }
 
-type SettingsTab='agent'|'units'|'account'|'storage';
+type SettingsTab='agent'|'units'|'shortcuts'|'account'|'storage';
 
 const settingsTabs:{id:SettingsTab;label:string;icon:IconName}[]=[
   {id:'agent',label:'Agent',icon:'sparkles'},
   {id:'units',label:'Units',icon:'measure'},
+  {id:'shortcuts',label:'Shortcuts',icon:'keyboard'},
   {id:'account',label:'Account',icon:'user'},
   {id:'storage',label:'Storage',icon:'folder'},
 ];
@@ -322,6 +324,9 @@ export function SettingsDialog({
               </select>
             </label>
           </section>
+        </div>
+        <div className="settings-panel" role="tabpanel" id="settings-panel-shortcuts" aria-labelledby="settings-tab-shortcuts" hidden={tab!=='shortcuts'}>
+          {open&&tab==='shortcuts'&&<ShortcutSettings/>}
         </div>
         <div className="settings-panel" role="tabpanel" id="settings-panel-account" aria-labelledby="settings-tab-account" hidden={tab!=='account'}>
           <section className="provider-settings settings-section">
