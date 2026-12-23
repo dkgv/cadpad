@@ -1,5 +1,6 @@
 use super::*;
 use crate::{Core, Error, Result};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -1341,20 +1342,106 @@ pub(super) fn parse_edit(edit: Value) -> Result<crate::native::Edit> {
         })?,
         edit => edit,
     };
-    serde_json::from_value(edit).map_err(|error| {
+    crate::native::Edit::deserialize(&edit).map_err(|error| {
         let error = error.to_string();
         let hint = if error.contains("ExprValue") {
-            ". A parameter value is a plain number (mm or rad) or an expression string such as \"width / 2\"; units and bounds belong to add_parameter's parameter object"
+            ". A parameter value is a plain number (mm or rad) or an expression string such as \"width / 2\"; units and bounds belong to add_parameter's parameter object".to_string()
         } else if error.contains("expected `name` or `parameter`") {
-            ". add_parameter takes {name, parameter:{value or expression, unit, minimum, maximum, description}}; everything except name goes inside parameter"
+            ". add_parameter takes {name, parameter:{value or expression, unit, minimum, maximum, description}}; everything except name goes inside parameter".to_string()
         } else {
-            ""
+            misplaced_edit_field(&edit)
+                .map(|problem| format!(". {problem}"))
+                .unwrap_or_default()
         };
         Error::domain(
             "INVALID_EDIT",
             format!("Typed native edit is malformed: {error}{hint}"),
         )
     })
+}
+
+/// The first field of a typed edit that holds the wrong JSON type, described
+/// as a hint. Covers the ID fields per edit kind and the occurrence object.
+fn misplaced_edit_field(edit: &Value) -> Option<String> {
+    let kind = edit.get("kind")?.as_str()?;
+    if kind == "batch" {
+        return edit
+            .get("edits")?
+            .as_array()?
+            .iter()
+            .enumerate()
+            .find_map(|(index, inner)| {
+                misplaced_edit_field(inner).map(|problem| format!("edits[{index}]: {problem}"))
+            });
+    }
+    if kind == "add_occurrence" || kind == "update_occurrence" {
+        return occurrence_problem(kind, edit.get("occurrence")?);
+    }
+    let fields: &[&str] = match kind {
+        "remove_occurrence" => &["occurrence"],
+        "duplicate_occurrence" => &["occurrence", "id", "name"],
+        "make_independent" => &["occurrence", "new_part", "new_name"],
+        "add_feature" => &["part"],
+        "update_feature" | "remove_feature" | "suppress_feature" | "reorder_feature"
+        | "detach_generator" => &["part", "feature"],
+        "rename_part" => &["part", "name"],
+        "remove_part" => &["part"],
+        "duplicate_part" => &["part", "id", "name", "occurrence", "occurrence_name"],
+        "set_reference" => &["part"],
+        "set_part_parameter" => &["part", "parameter"],
+        "set_parameter" | "add_parameter" | "remove_parameter" | "set_generator"
+        | "remove_generator" => &["name"],
+        _ => return None,
+    };
+    fields.iter().find_map(|field| {
+        let value = edit.get(*field)?;
+        (!value.is_string()).then(|| {
+            format!(
+                "`{field}` in {kind} must be an ID string, not {}",
+                json_type(value)
+            )
+        })
+    })
+}
+
+/// Checks the occurrence object of add_occurrence or update_occurrence.
+fn occurrence_problem(kind: &str, occurrence: &Value) -> Option<String> {
+    if occurrence.is_string() {
+        return Some(format!(
+            "`occurrence` in {kind} must be the full occurrence object from get_native_document, not an ID string"
+        ));
+    }
+    let object = occurrence.as_object()?;
+    [
+        ("id", false),
+        ("name", false),
+        ("part", false),
+        ("parent", true),
+        ("frame", true),
+    ]
+    .into_iter()
+    .find_map(|(field, nullable)| {
+        let value = object.get(field)?;
+        let ok = value.is_string() || (nullable && value.is_null());
+        (!ok).then(|| {
+            let allowed = if nullable { "a string or null" } else { "a string" };
+            format!(
+                "`occurrence.{field}` in {kind} must be {allowed}, not {}",
+                json_type(value)
+            )
+        })
+    })
+}
+
+fn json_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
 }
 
 /// The builder id that opens a project model, checked against its file type.

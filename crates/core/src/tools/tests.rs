@@ -578,6 +578,27 @@ fn native_edits_accept_json_text_and_explain_misplaced_fields() {
     .unwrap_err()
     .to_string();
     assert!(error.contains("inside parameter"), "{error}");
+    let error = exec::parse_edit(json!({
+        "kind":"duplicate_occurrence","occurrence":{"id":"occ:plate"},"id":"occ:copy","name":"copy"
+    }))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("`occurrence` in duplicate_occurrence must be an ID string, not an object"),
+        "{error}"
+    );
+    let error = exec::parse_edit(json!({"kind":"batch","edits":[
+        {"kind":"set_parameter","name":"length","value":12.5},
+        {"kind":"duplicate_occurrence","occurrence":{"id":"occ:plate"},"id":"occ:copy","name":"copy"}
+    ]}))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains(
+            "edits[1]: `occurrence` in duplicate_occurrence must be an ID string, not an object"
+        ),
+        "{error}"
+    );
 }
 
 #[test]
