@@ -2241,7 +2241,8 @@ test('agent replies stream thinking, tool hints and markdown, then collapse into
   const reply=[...panel().querySelectorAll('.chat-message.assistant')].pop();
   assert.equal(reply.querySelector('details.step-summary .step-summary-label').textContent,'2 steps · 1 needed another try');
   assert.equal(reply.querySelector('details.step-summary .step-toggle-nested').textContent,'Expand all');
-  assert.equal(reply.querySelector('details.step-tool-group summary').textContent,'2 tool calls54ms · 1 needed another try');
+  assert.equal(reply.querySelector('details.step-tool-group'),null,'A finished reply lists tool calls without a nested disclosure');
+  assert.equal(reply.querySelectorAll('details.step-summary .step-tool').length,2);
   assert.match(reply.querySelector('.step-tool.is-failed .step-detail.is-error').textContent,/REVISION_CONFLICT: get_project before continuing/);
   assert.equal(reply.querySelector('.markdown > p:last-child strong').textContent,'stop');
   assert.equal(panel().querySelector('.agent-status'),null,'No live status after the turn ends');
@@ -2269,10 +2270,10 @@ test('finished reply can expand and collapse every nested steps disclosure',asyn
   assert.equal(toggle.textContent,'Expand all');
   summary.open=true;
   const nested=()=>[...summary.querySelectorAll('.agent-steps details')];
-  assert.equal(nested().length,3);
+  assert.equal(nested().length,2);
   assert.ok(nested().every(item=>!item.open));
   await click(toggle);await flush();
-  assert.ok(nested().every(item=>item.open),'Expand all opens Thought and tool-group details');
+  assert.ok(nested().every(item=>item.open),'Expand all opens Thought details');
   assert.equal(toggle.textContent,'Collapse all');
   assert.equal(summary.open,true,'Expand all must not toggle the outer steps bundle');
   await click(toggle);await flush();

@@ -233,10 +233,14 @@
 .thinking-hint{margin:3px 0 0;font-style:italic;color:#7b8594;font-size:10.5px;line-height:1.5;white-space:normal}
 details.step-thinking>summary,details.step-summary>summary{cursor:pointer;font-size:10.5px;color:#6b7686;list-style-position:inside}
 details.step-thinking>p{white-space:pre-wrap;font-size:10.5px;color:#7b8594;margin:4px 0 2px}details.step-tool-group>summary .step-time{margin-left:6px}details.step-tool-group>.step-tools{margin:4px 0 2px;padding-left:12px}
-details.step-summary{margin:4px 0 6px;padding:5px 8px;border:1px solid #e6e9ee;border-radius:7px;background:var(--surface-2)}
+details.step-summary{margin:4px 0 6px;border:1px solid #e6e9ee;border-radius:7px;background:var(--surface-2)}
+/* The row fills the card, so its hover follows the card's rounded border. */
+details.step-summary>summary{padding:5px 8px;border-radius:6px}
+details.step-summary[open]>summary{border-radius:6px 6px 0 0}
+details.step-thinking>summary:hover{color:var(--text-strong);background:transparent}
 details.step-summary .step-toggle-nested{float:right;border:0;background:transparent;border-radius:0;min-height:0;padding:0;font-size:10.5px;color:inherit;cursor:pointer}
 details.step-summary .step-toggle-nested:hover{color:var(--text-strong);background:transparent}
-details.step-summary[open]>.agent-steps{margin-top:6px;clear:both}
+details.step-summary[open]>.agent-steps{margin-top:3px;padding:0 8px 5px;clear:both}
 .agent-status{display:flex;align-items:center;gap:7px;margin:8px 0 0;font-size:10.5px;color:#5f6b7c;white-space:normal}
 .agent-status i{width:6px;height:6px;border-radius:50%;background:var(--blue);box-shadow:0 0 0 3px #087bf015;animation:pulse 1.4s ease-in-out infinite;flex:none}
 .agent-status span{margin-left:auto;color:#8a94a3;font-variant-numeric:tabular-nums}

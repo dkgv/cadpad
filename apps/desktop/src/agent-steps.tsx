@@ -257,7 +257,8 @@ function Thinking({ step, live }: { step: Extract<AgentStep, { kind: 'thinking' 
 
 function ToolGroup({ group, live, now, idKey }: { group: ToolStep[]; live: boolean; now: number; idKey: number }) {
   const list = <ul className="step-tools">{group.map((tool, n) => <ToolRow key={tool.id ?? `${idKey}-${n}`} step={tool} now={now} />)}</ul>;
-  if (group.length <= 1 || (live && group.some(tool => tool.state === 'running'))) return list;
+  // A finished reply is already behind the steps summary, so its calls are listed directly.
+  if (!live || group.length <= 1 || group.some(tool => tool.state === 'running')) return list;
   const hasTiming = group.some(tool => (tool.started_at ?? 0) > 0);
   const totalMs = group.reduce((sum, tool) => sum + (tool.started_at && tool.finished_at ? Math.max(0, tool.finished_at - tool.started_at) : 0), 0);
   const failed = group.filter(tool => tool.state === 'failed').length;
@@ -284,16 +285,9 @@ export function StepList({ steps, live, resolveModel, onOpenModel }: { steps: Ag
   return <div className="agent-steps">{out}</div>;
 }
 
-/** Thought blocks and multi-call tool groups nest as details inside the steps bundle. */
+/** Thought blocks nest as details inside the steps bundle. */
 function hasNestedDisclosures(steps: AgentStep[]) {
-  let run = 0;
-  for (const step of steps) {
-    if (step.kind === 'thinking' && step.text.trim()) return true;
-    if (step.kind === 'tool') { run++; continue; }
-    if (run > 1) return true;
-    run = 0;
-  }
-  return run > 1;
+  return steps.some(step => step.kind === 'thinking' && !!step.text.trim());
 }
 
 /** A finished reply: the answer up front, with what the agent did tucked away. */
