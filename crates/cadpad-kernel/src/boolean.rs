@@ -2070,19 +2070,25 @@ fn scanline_samples(
     // coarse polygon approximation of a nearby hole is unreliable. Planar
     // booleans keep the original scanline-only contract.
     if curved {
+        // Measured from one of its own vertices: far from the origin, the
+        // rounding error of absolute coordinates is larger than a sliver.
+        let base = outer[0];
         let mut twice_area = 0.0;
         let mut cx = 0.0;
         let mut cy = 0.0;
         for i in 0..outer.len() {
-            let a = outer[i];
-            let b = outer[(i + 1) % outer.len()];
+            let a = outer[i] - base;
+            let b = outer[(i + 1) % outer.len()] - base;
             let cross = a.x * b.y - b.x * a.y;
             twice_area += cross;
             cx += (a.x + b.x) * cross;
             cy += (a.y + b.y) * cross;
         }
         if twice_area.abs() > tol * tol {
-            let centroid = Point2::new(cx / (3.0 * twice_area), cy / (3.0 * twice_area));
+            let centroid = Point2::new(
+                base.x + cx / (3.0 * twice_area),
+                base.y + cy / (3.0 * twice_area),
+            );
             if point_in_polygon(outer, centroid) == PointLocation::Inside
                 && holes
                     .iter()
@@ -7814,5 +7820,23 @@ fn build_curved_face_fragment(
     FaceFragment::new(Arc::clone(&face.handle), edges)
 }
 
+#[cfg(test)]
+mod scanline_sample_tests {
+    use super::*;
 
-
+    #[test]
+    fn a_sliver_far_from_the_origin_is_sampled_at_its_centroid() {
+        // Offsets in millionths of a millimetre, as left where a corner almost
+        // touches a circle.
+        for (x, y) in [(16.0, 22.0), (-12.9443, -9.4046), (512.3, -871.9)] {
+            let corners = [(0.0, 0.0), (70.0, 0.0), (0.0, 44.0)];
+            let outer: Vec<_> = corners
+                .iter()
+                .map(|(dx, dy)| Point2::new(x + dx * 1e-6, y + dy * 1e-6))
+                .collect();
+            let samples = scanline_samples(&outer, &[], CONFUSION_TOLERANCE_MM, true);
+            let expected = Point2::new(x + 70e-6 / 3.0, y + 44e-6 / 3.0);
+            assert!(samples[0].distance(expected) < 1e-9, "{:?}", samples[0]);
+        }
+    }
+}
