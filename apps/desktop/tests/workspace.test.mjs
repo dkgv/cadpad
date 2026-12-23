@@ -1420,12 +1420,12 @@ test('viewport selection becomes lettered reference chips sent with the prompt',
   assert.equal(document.activeElement,prompt,'Typing after a face pick still goes to the draft');
   assert.equal(caret.anchorNode,draftNode,'Adding a reference keeps the draft text node');
   assert.equal(caret.anchorOffset,6,'Adding a reference keeps the insertion point');
-  assert.deepEqual(chips(),['Arailtop · parts/rail.py','BcarriageFace']);
+  assert.deepEqual(chips(),['Arailtop','BcarriageFace']);
   assert.deepEqual(harness.viewport.selection,secondFace,'The latest additive pick becomes the inspected selection');
   assert.ok(harness.calls.some(([name,args])=>name==='set_selection'&&args.entities.length===2),'External agents see both references');
   // Leaving one out keeps it selected but sends, and letters, only the rest.
   await click(document.querySelector('[aria-label="Leave rail top out of the message"]'));
-  assert.deepEqual(chips(),['railtop · parts/rail.py↺','AcarriageFace']);
+  assert.deepEqual(chips(),['railtop↺','AcarriageFace']);
   await click(document.querySelector('[aria-label="Include rail top"]'));
   harness.viewport.capture=options=>{harness.viewportCapture=options;return {image:'iVBORw0KGgo='};};
   await submitPrompt('Make A flush with B');await flush();
@@ -1437,7 +1437,7 @@ test('viewport selection becomes lettered reference chips sent with the prompt',
   assert.equal(document.querySelector('.composer-references'),null);
   await act(async()=>{harness.select(rail);});
   await act(async()=>{harness.viewport.onSelect(carriage,'additive');});
-  assert.deepEqual(chips(),['Arailtop · parts/rail.py','BcarriageObject']);
+  assert.deepEqual(chips(),['Arailtop','Bcarriage']);
   await act(async()=>{harness.viewport.onSelect(carriage,'additive');});
   assert.deepEqual(chips(),['Arailtop · parts/rail.py']);
   await act(async()=>{harness.select(null);});
@@ -1681,7 +1681,7 @@ test('clicking model references in chat messages reopens the referenced model',a
         {
           role:'user',
           text:'Update @[Rail](parts/rail.py#rail) and @parts/base.stl',
-          references:[{letter:'A',instance_id:'rail',entity_id:'face:1',part:'rail',label:'Top',file:'parts/rail.py',line:4}],
+          references:[{letter:'A',instance_id:'rail',entity_id:'face:1',part:'rail',label:'Top',file:'parts/rail.py',line:4},{letter:'B',instance_id:'base-rail',entity_id:'part:0',part:'Base/rail',label:'Object'}],
         },
         {role:'assistant',text:'Updated `parts/rail.py`.'},
       ],
@@ -1702,6 +1702,7 @@ test('clicking model references in chat messages reopens the referenced model',a
   await click(textChips[1]);
   const geoChip=user.querySelector('.message-references .reference-chip.is-link');
   assert.ok(geoChip,'Geometry reference chip with a model file is clickable');
+  assert.deepEqual([...user.querySelectorAll('[aria-label="Referenced geometry"] .reference-chip')].map(chip=>chip.textContent),['ArailTop','BBase/railObject'],'Parts sharing a short name keep their full names');
   await click(geoChip);
   const replyLink=assistant.querySelector('.md-model-link');
   assert.ok(replyLink,'Model path in assistant reply is clickable');

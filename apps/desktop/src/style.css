@@ -1282,6 +1282,7 @@ textarea,
 .composer-references .reference-chip.is-omitted{border:1px dashed var(--muted)}
 :is(.composer-references,.message-references) .reference-part{min-width:0;overflow:hidden;text-overflow:ellipsis}
 :is(.composer-references,.message-references) .reference-detail{color:var(--muted)}
+:is(.composer-references,.message-references) .reference-chip.is-compact .reference-part{max-width:180px}
 :is(.composer-references,.message-references) :is(.reference-part,.reference-detail){line-height:16px}
 .composer-references .reference-remove{color:var(--muted)}
 .composer-references .reference-remove:hover:not(:disabled){background:color-mix(in srgb,var(--text) 13%,transparent);color:var(--text)}

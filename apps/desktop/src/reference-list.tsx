@@ -25,6 +25,13 @@ export function groupReferences<T extends ChatReference&{workspace?:string}>(ref
   return [...groups].map(([key,items])=>({key,items}));
 }
 
+/** Once there are two or more references, lone chips shrink to the part's last path segment. Ambiguous ones are left out and stay full, with their file. */
+function compactNames(references:(ChatReference&{workspace?:string})[]):Map<ChatReference,string>{
+  if(references.length<2)return new Map();
+  const lone=groupReferences(references).flatMap(({items})=>items.length<2?[{chip:items[0],short:items[0].part.slice(items[0].part.lastIndexOf('/')+1)}]:[]);
+  return new Map(lone.filter(({chip,short})=>!lone.some(other=>other.chip!==chip&&other.short===short)).map(({chip,short})=>[chip,short]));
+}
+
 const fileTitle=(chip:ChatReference)=>chip.file?` · ${chip.file}:${chip.line}`:'';
 const Letter=({letter}:{letter:string})=>letter?<b className="reference-letter">{letter}</b>:null;
 
@@ -46,12 +53,13 @@ export function SentReferences({references,resolveModel,onOpenModel}:{references
     const shown=items.slice(0,room);room-=shown.length;
     return shown.length?[{key,items:shown,total:items.length}]:[];
   });
-  const hidden=references.length-SENT_LIMIT;
+  const hidden=references.length-SENT_LIMIT,names=compactNames(references);
   return <><ul className="message-references" aria-label="Referenced geometry"><ReferenceGroups groups={groups} item={(chip,key,grouped)=>{
     const target=chip.file?resolveModel(chip.file):undefined;
     const title=`${chip.part} · ${chip.entity_id}${fileTitle(chip)}`;
-    const content=<><Letter letter={chip.letter}/>{!grouped&&<span className="reference-part">{chip.part}</span>}<span className="reference-detail">{referenceLabel(chip.label)}</span></>;
-    return <li key={key} className={target?'reference-chip-item':'reference-chip'} title={target?undefined:title}>{target?<button type="button" className="reference-chip is-link" title={title} onClick={()=>onOpenModel(target.entry,target.builder)}>{content}</button>:content}</li>;
+    const short=names.get(chip),compact=short===undefined?'':' is-compact';
+    const content=<><Letter letter={chip.letter}/>{!grouped&&<span className="reference-part">{short??chip.part}</span>}{!(compact&&chip.label==='Object')&&<span className="reference-detail">{referenceLabel(chip.label)}</span>}</>;
+    return <li key={key} className={target?'reference-chip-item':`reference-chip${compact}`} title={target?undefined:title}>{target?<button type="button" className={`reference-chip is-link${compact}`} title={title} onClick={()=>onOpenModel(target.entry,target.builder)}>{content}</button>:content}</li>;
   }} header={(first,content)=>{
     const target=first.file?resolveModel(first.file):undefined,title=`${first.part}${first.file?` · ${first.file}`:''}`;
     return target?<button type="button" className="reference-group-title is-link" title={title} onClick={()=>onOpenModel(target.entry,target.builder)}>{content}</button>:<span className="reference-group-title" title={title}>{content}</span>;
@@ -59,9 +67,11 @@ export function SentReferences({references,resolveModel,onOpenModel}:{references
 }
 
 export function ComposerReferences({references}:{references:ComposerReference[]}){
-  return <ul className="composer-references composer-geometry-references" aria-label="Selected geometry sent with your message"><ReferenceGroups groups={groupReferences(references)} item={(chip,_,grouped)=>
-    <li key={chip.id} className={`reference-chip${chip.omitted?' is-omitted':''}`} title={`${chip.part} · ${chip.entity_id}${chip.file?fileTitle(chip):chip.modelLabel?` · ${chip.modelLabel}`:''}${chip.omitted?' — left out of the next message':''}`}><Letter letter={chip.letter}/>{!grouped&&<span className="reference-part">{chip.part}</span>}<span className="reference-detail">{referenceLabel(chip.label)}{!grouped&&(chip.file?<> · <code>{chip.file}</code></>:chip.modelLabel&&<> · <code>{chip.modelLabel}</code></>)}</span><button type="button" className="reference-remove" aria-label={chip.omitted?`Include ${chip.part} ${chip.label}`:`Leave ${chip.part} ${chip.label} out of the message`} onClick={chip.toggleOmitted}>{chip.omitted?'↺':<Icon name="close" size={11}/>}</button></li>
-  } header={(first,content)=>{
+  const names=compactNames(references);
+  return <ul className="composer-references composer-geometry-references" aria-label="Selected geometry sent with your message"><ReferenceGroups groups={groupReferences(references)} item={(chip,_,grouped)=>{
+    const short=names.get(chip),compact=short!==undefined;
+    return <li key={chip.id} className={`reference-chip${compact?' is-compact':''}${chip.omitted?' is-omitted':''}`} title={`${chip.part} · ${chip.entity_id}${chip.file?fileTitle(chip):chip.modelLabel?` · ${chip.modelLabel}`:''}${chip.omitted?' — left out of the next message':''}`}><Letter letter={chip.letter}/>{!grouped&&<span className="reference-part">{short??chip.part}</span>}{!(compact&&chip.label==='Object')&&<span className="reference-detail">{referenceLabel(chip.label)}{!grouped&&!compact&&(chip.file?<> · <code>{chip.file}</code></>:chip.modelLabel&&<> · <code>{chip.modelLabel}</code></>)}</span>}<button type="button" className="reference-remove" aria-label={chip.omitted?`Include ${chip.part} ${chip.label}`:`Leave ${chip.part} ${chip.label} out of the message`} onClick={chip.toggleOmitted}>{chip.omitted?'↺':<Icon name="close" size={11}/>}</button></li>;
+  }} header={(first,content)=>{
     const source=first.file||first.modelLabel;
     return <><span className="reference-group-title" title={`${first.part}${source?` · ${source}`:''}`}>{content}</span>{source&&<code className="reference-group-source" title={source}>{source}</code>}</>;
   }}/></ul>;
