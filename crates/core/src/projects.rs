@@ -88,6 +88,38 @@ pub(crate) fn require_native_generator_approval(inputs: &Inputs, directory: &Pat
     Ok(())
 }
 
+/// Record in `directory` the approvals that `source` already holds for every
+/// active generator in `inputs`. Fails, recording nothing, when `source` lacks
+/// one, so this never grants an approval the project does not have.
+pub(crate) fn copy_native_generator_approvals(
+    inputs: &Inputs,
+    source: &Path,
+    directory: &Path,
+) -> Result<()> {
+    require_native_generator_approval(inputs, source)?;
+    let Some(mut document) = crate::native::project::document_from_inputs(inputs)? else {
+        return Ok(());
+    };
+    crate::native::project::apply_overrides(&mut document, &inputs.parameters)?;
+    for feature in document.parts.iter().flat_map(|part| &part.features) {
+        if feature.kind != "generator" || feature.suppressed {
+            continue;
+        }
+        let Some(generator_id) = feature.params.get("generator").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(generator) = document.generators.get(generator_id) {
+            crate::native::generator::approve_generator(
+                directory,
+                generator_id,
+                generator,
+                &inputs.files,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn safe_import_name(name: &str, fallback: &str) -> String {
     let base = Path::new(name)
         .file_name()
@@ -2317,6 +2349,94 @@ impl Core {
     }
 }
 
+/// One history row of `revision`, labelled by what changed from its parent.
+pub(crate) fn history_entry(
+    stored: &StoredWorkspace,
+    id: &str,
+    revision: &crate::snapshots::Summary,
+) -> Value {
+    let job = stored
+        .jobs
+        .values()
+        .find(|job| job.resulting_revision.as_deref() == Some(id));
+    let label = if revision.restored_from.is_some() {
+        "Restored earlier model".to_string()
+    } else if let Some(parent) = revision
+        .parent
+        .as_ref()
+        .and_then(|id| stored.revisions.header(id))
+    {
+        let added_assets = revision
+            .assets
+            .keys()
+            .filter(|name| !parent.assets.contains_key(*name))
+            .collect::<Vec<_>>();
+        let parameters = revision
+            .parameters
+            .as_object()
+            .map(|parameters| {
+                parameters
+                    .iter()
+                    .filter(|(name, value)| parent.parameters.get(*name) != Some(*value))
+                    .map(|(name, _)| name.replace('_', " "))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let changed_files = revision
+            .source_hashes
+            .iter()
+            .filter(|(name, source)| parent.source_hashes.get(*name) != Some(*source))
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>();
+        let added = revision
+            .part_names
+            .iter()
+            .filter(|name| !parent.part_names.contains(name))
+            .cloned()
+            .collect::<Vec<_>>();
+        let removed = parent
+            .part_names
+            .iter()
+            .filter(|name| !revision.part_names.contains(name))
+            .cloned()
+            .collect::<Vec<_>>();
+        if let Some((label, _)) = revision
+            .mesh_step
+            .as_ref()
+            .filter(|step| parent.mesh_step.as_ref() != Some(*step))
+        {
+            label.clone()
+        } else if !added_assets.is_empty() {
+            format!(
+                "Imported {}",
+                added_assets
+                    .iter()
+                    .map(|path| path.rsplit('/').next().unwrap_or(path))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        } else if !added.is_empty() {
+            format!("Added {}", added.join(", ").replace('_', " "))
+        } else if !removed.is_empty() {
+            format!("Removed {}", removed.join(", ").replace('_', " "))
+        } else if !parameters.is_empty() {
+            format!("Adjusted {}", parameters.join(", "))
+        } else if !changed_files.is_empty() {
+            let names = &revision.part_names;
+            if names.len() == 1 {
+                format!("Updated {}", names[0].replace('_', " "))
+            } else {
+                format!("Edited {}", changed_files.join(", "))
+            }
+        } else {
+            "Rebuilt model".into()
+        }
+    } else {
+        "Initial model".into()
+    };
+    json!({"label":label,"revision":id,"restored":revision.restored_from.is_some(),"initial":revision.parent.is_none(),"actor":revision.actor,"parts":revision.part_count,"created_at":job.map(|job|job.created_at)})
+}
+
 impl Core {
     pub async fn model_history(&self, workspace: &str) -> Result<Value> {
         let all = self.workspace_metadata(workspace).await?;
@@ -2329,87 +2449,7 @@ impl Core {
             let Some(revision) = ws.stored.revisions.header(id) else {
                 break;
             };
-            let job = ws
-                .stored
-                .jobs
-                .values()
-                .find(|job| job.resulting_revision.as_deref() == Some(id));
-            let label = if revision.restored_from.is_some() {
-                "Restored earlier model".to_string()
-            } else if let Some(parent) = revision
-                .parent
-                .as_ref()
-                .and_then(|id| ws.stored.revisions.header(id))
-            {
-                let added_assets = revision
-                    .assets
-                    .keys()
-                    .filter(|name| !parent.assets.contains_key(*name))
-                    .collect::<Vec<_>>();
-                let parameters = revision
-                    .parameters
-                    .as_object()
-                    .map(|parameters| {
-                        parameters
-                            .iter()
-                            .filter(|(name, value)| parent.parameters.get(*name) != Some(*value))
-                            .map(|(name, _)| name.replace('_', " "))
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                let changed_files = revision
-                    .source_hashes
-                    .iter()
-                    .filter(|(name, source)| parent.source_hashes.get(*name) != Some(*source))
-                    .map(|(name, _)| name.clone())
-                    .collect::<Vec<_>>();
-                let added = revision
-                    .part_names
-                    .iter()
-                    .filter(|name| !parent.part_names.contains(name))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let removed = parent
-                    .part_names
-                    .iter()
-                    .filter(|name| !revision.part_names.contains(name))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                if let Some((label, _)) = revision
-                    .mesh_step
-                    .as_ref()
-                    .filter(|step| parent.mesh_step.as_ref() != Some(*step))
-                {
-                    label.clone()
-                } else if !added_assets.is_empty() {
-                    format!(
-                        "Imported {}",
-                        added_assets
-                            .iter()
-                            .map(|path| path.rsplit('/').next().unwrap_or(path))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                } else if !added.is_empty() {
-                    format!("Added {}", added.join(", ").replace('_', " "))
-                } else if !removed.is_empty() {
-                    format!("Removed {}", removed.join(", ").replace('_', " "))
-                } else if !parameters.is_empty() {
-                    format!("Adjusted {}", parameters.join(", "))
-                } else if !changed_files.is_empty() {
-                    let names = &revision.part_names;
-                    if names.len() == 1 {
-                        format!("Updated {}", names[0].replace('_', " "))
-                    } else {
-                        format!("Edited {}", changed_files.join(", "))
-                    }
-                } else {
-                    "Rebuilt model".into()
-                }
-            } else {
-                "Initial model".into()
-            };
-            entries.push(json!({"label":label,"revision":id,"restored":revision.restored_from.is_some(),"initial":revision.parent.is_none(),"actor":revision.actor,"parts":revision.part_count,"created_at":job.map(|job|job.created_at)}));
+            entries.push(history_entry(&ws.stored, id, revision));
             cursor = revision.parent.as_deref();
             if entries.len() >= 100 {
                 break;

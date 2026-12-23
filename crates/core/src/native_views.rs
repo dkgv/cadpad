@@ -331,17 +331,17 @@ impl crate::Core {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::native::doc::{Document, SCHEMA};
     use crate::native::generator::GENERATOR_API_VERSION;
     use crate::native::store::{ManagedStore, verify_managed_directory};
     use crate::{Core, Revision, portable, worker::WorkerConfig};
     use serde_json::json;
 
-    const GENERATOR_SOURCE: &str =
+    pub(crate) const GENERATOR_SOURCE: &str =
         "function generate(inputs) { const b = cad.box(\"base\", { size: [inputs.w, 4, 2] }); return { outputs: { base: b } }; }";
 
-    fn generator_document(digest: &str) -> Document {
+    pub(crate) fn generator_document(digest: &str) -> Document {
         Document::from_value(json!({
             "schema": SCHEMA, "version": 1, "name": "Model", "units": "mm",
             "parameters": {"w": {"value": 12.0, "unit": "mm"}},

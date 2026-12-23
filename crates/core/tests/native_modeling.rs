@@ -7644,3 +7644,75 @@ async fn native_naming_part_local_hole_pattern_and_lineage() {
         "{split_lineage}"
     );
 }
+
+#[tokio::test]
+async fn model_history_reopens_old_versions_without_changing_the_model() {
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let document = cadpad_core::native::Document::from_value(native_document::plate()).unwrap();
+    let path = project.join("plate.cadpad");
+    cadpad_core::native::project::save(&path, &document).unwrap();
+    let core = core(temp.path()).await;
+    let opened = core.open_native(&path, "test").await.unwrap();
+    let workspace = opened.workspace_id.clone();
+    let first = build(&core, &workspace, &opened.base_revision, &opened.draft.id)
+        .await
+        .resulting_revision
+        .unwrap();
+    let volume = |model: &Value| model["parts"][0]["volume"].as_f64().unwrap();
+    let before = core.get_project(&workspace).await.unwrap();
+    let job = core
+        .set_parameter(&workspace, &first, "hole", 6.0, "mm", "test")
+        .await
+        .unwrap();
+    let job = core
+        .wait_job(&workspace, &job.id, Duration::from_secs(120), "test")
+        .await
+        .unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.diagnostics);
+    let after = core.get_project(&workspace).await.unwrap();
+    assert!(volume(&after["model"]) > volume(&before["model"]));
+
+    let timeline = core
+        .model_timeline(&workspace, "plate.cadpad", "$native")
+        .await
+        .unwrap();
+    let entries = timeline["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{timeline}");
+    assert_eq!(entries[0]["revision"], first);
+    assert_eq!(entries[1]["revision"], after["revision"]);
+
+    // Once from the retained display, once rebuilt from the saved source.
+    for rebuild in [false, true] {
+        let version = core
+            .open_model_version(&workspace, &first, rebuild, "test")
+            .await
+            .unwrap();
+        assert_eq!(version.temporary, rebuild);
+        assert_eq!(version.workspace != workspace, rebuild);
+        assert!((volume(&version.model) - volume(&before["model"])).abs() < 1e-6);
+        let buffer = &version.model["parts"][0]["mesh"]["buffers"]["vertices"];
+        let bytes = core
+            .model_version_artifact(
+                &version.workspace,
+                &version.revision,
+                buffer["handle"].as_str().unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bytes.len() as u64, buffer["bytes"].as_u64().unwrap());
+        core.close_requirement_replay(&version.workspace)
+            .await
+            .unwrap();
+        // Disposal removes only the temporary workspace.
+        assert_eq!(core.get_project(&version.workspace).await.is_err(), rebuild);
+    }
+    let now = core.get_project(&workspace).await.unwrap();
+    assert_eq!(now["revision"], after["revision"]);
+    assert_eq!(now["model"], after["model"]);
+}

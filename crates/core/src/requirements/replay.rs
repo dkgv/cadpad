@@ -9,11 +9,12 @@ use super::states::{ConcreteState, StateValue};
 use super::storage::StoredHashes;
 use super::worker_plan::{split_part_key, worker_state};
 use crate::requirements::catalog::Saved;
-use crate::{Core, Error, JobKind, JobState, Result};
+use crate::{Core, Error, Inputs, JobKind, JobState, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
+use tokio::sync::RwLockReadGuard;
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::domain("INVALID_REQUIREMENT_REPLAY", message)
@@ -566,7 +567,7 @@ impl Core {
         overrides: BTreeMap<String, f64>,
     ) -> Result<ReplayView> {
         let _source_memory = self.pin_workspace(&source.workspace).await?;
-        let _assets = self.blob_publication.read().await;
+        let assets = self.blob_publication.read().await;
         let mut inputs = {
             let all = self.workspace(&source.workspace).await?;
             let stored = &all[&source.workspace].stored;
@@ -585,8 +586,34 @@ impl Core {
                 .map(|(name, value)| (name, json!(value))),
         );
 
+        self.build_isolated_view(actor, &source.workspace, inputs, assets)
+            .await
+    }
+
+    /// Build `inputs` of `source_workspace` in a disposable workspace, leaving
+    /// the source untouched. The caller reads the inputs under `assets` and
+    /// pins the source. Generators run only if the source already approved
+    /// them; release the view with `close_requirement_replay`.
+    pub(crate) async fn build_isolated_view(
+        &self,
+        actor: &str,
+        source_workspace: &str,
+        inputs: Inputs,
+        assets: RwLockReadGuard<'_, ()>,
+    ) -> Result<ReplayView> {
+        let approvals = {
+            let all = self.workspace_metadata(source_workspace).await?;
+            crate::projects::approval_directory(
+                &self.root,
+                all[source_workspace].stored.project_directory(),
+                source_workspace,
+            )
+        };
+        crate::projects::require_native_generator_approval(&inputs, &approvals)?;
         let workspace = self.create_workspace_with_lifetime(actor, true).await?;
         let result = async {
+            let directory = crate::projects::approval_directory(&self.root, None, &workspace);
+            crate::projects::copy_native_generator_approvals(&inputs, &approvals, &directory)?;
             let (base, draft_id) = {
                 let mut all = self.workspace(&workspace).await?;
                 let ws = all
@@ -601,7 +628,7 @@ impl Core {
                 ws.stored = next;
                 (base, draft_id)
             };
-            drop(_assets);
+            drop(assets);
             let job = self
                 .queue_job(&workspace, &base, &draft_id, actor, JobKind::Build, false)
                 .await?;
