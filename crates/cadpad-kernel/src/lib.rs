@@ -113,3 +113,12 @@ pub use stitching::{
     validate_pcurves_with_tolerance,
 };
 pub use topology::FacePcurveBinding;
+
+/// Where the `CADPAD_DEBUG_*` switches write.
+pub(crate) fn debug_log(name: &str) -> std::path::PathBuf {
+    if cfg!(windows) {
+        std::env::temp_dir().join(name)
+    } else {
+        std::path::Path::new("/tmp").join(name)
+    }
+}

@@ -1180,7 +1180,7 @@ impl Stitcher {
             Ok(value) => value,
             Err(error) => {
                 if std::env::var_os("CADPAD_DEBUG_STITCH").is_some() {
-                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/cadpad_stitch.log") {
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crate::debug_log("cadpad_stitch.log")) {
                         use std::io::Write;
                         let _ = writeln!(f, "STITCH ERROR {:?} faces={}", error, faces.len());
                         for (fi, (surface, face)) in assembled_faces.iter().enumerate() {

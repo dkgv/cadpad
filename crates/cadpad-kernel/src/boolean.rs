@@ -4609,7 +4609,7 @@ fn boolean_solids_curved_at_tolerance(
     canonicalize_curved_contacts(&mut sa, &mut sb, &mut imprints_a, &mut imprints_b, &mut vmap, tol);
     record_stage_nanos(&BOOLEAN_CANON_NANOS, canon_started.elapsed().as_nanos());
     if std::env::var_os("CADPAD_DEBUG_IMPRINTS").is_some() {
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/cadpad_amb.log") {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crate::debug_log("cadpad_amb.log")) {
             use std::io::Write;
             for (label, solid, imprints) in [("A", &sa, &imprints_a), ("B", &sb, &imprints_b)] {
                 for (fi, face) in solid.faces.iter().enumerate() {
@@ -4667,7 +4667,7 @@ fn boolean_solids_curved_at_tolerance(
     let (classes_a, classes_b) = (classes_a?, classes_b?);
     record_stage_nanos(&BOOLEAN_CLASSIFY_NANOS, classify_started.elapsed().as_nanos());
     if std::env::var_os("CADPAD_DEBUG_FRAGS").is_some() {
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/cadpad_amb.log") {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crate::debug_log("cadpad_amb.log")) {
             use std::io::Write;
             let targets = [
                 Point3::new(25.99735, -2.14667, 52.60996),
@@ -7601,7 +7601,7 @@ fn classify_point_in_curved_solid(
         if std::env::var_os("CADPAD_DEBUG_CLASS").is_some()
             && point.distance(Point3::new(-17.75, -3.1832, 49.0)) < 0.1
         {
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/cadpad_amb.log") {
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crate::debug_log("cadpad_amb.log")) {
                 use std::io::Write;
                 let _ = writeln!(f, " CLASS special={special} ambiguous={ambiguous} hits={} dir=({:.3},{:.3},{:.3})", hits.len(), raw.x, raw.y, raw.z);
             }
@@ -7697,7 +7697,7 @@ fn classify_curved_fragments(
                 && frag.face_idx == 0
                 && matches!(face.surf.geom, SurfaceGeom::Cylinder(_))
             {
-                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/cadpad_amb.log") {
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crate::debug_log("cadpad_amb.log")) {
                     use std::io::Write;
                     let _ = writeln!(f, " SAMPLE from_b={from_b} face0 outer={} p=({:.4},{:.4},{:.4}) uv=({:.4},{:.4}) class={c:?}", frag.outer.len(), p3.x,p3.y,p3.z, uv.x,uv.y);
                 }
