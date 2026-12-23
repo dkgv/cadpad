@@ -11,6 +11,7 @@
     "dev": "npm run dev -w @cadpad/desktop",
     "build": "npm run build -w @cadpad/desktop",
     "desktop": "make dev",
+    "desktop:dev": "node scripts/dev.mjs",
     "test:viewer": "node --experimental-strip-types --test packages/viewer/tests/*.test.ts",
     "bench:reference": "node --experimental-strip-types scripts/check_reference_picking.ts",
     "bench:dense-picking": "node --experimental-strip-types scripts/check_dense_picking.ts",
