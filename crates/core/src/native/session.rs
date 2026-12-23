@@ -131,8 +131,8 @@ pub enum Edit {
         parameter: String,
         value: Option<Value>,
     },
-    /// Give one occurrence its own local copy of a shared definition so later
-    /// edits to the copy do not change other occurrences (Make independent).
+    /// Give one occurrence its own local copy of a shared definition, with its
+    /// own parameter values, so later edits to either do not change the other.
     MakeIndependent {
         occurrence: String,
         new_part: String,
@@ -727,17 +727,131 @@ fn part_mut<'a>(document: &'a mut Document, id: &str) -> Result<&'a mut Part> {
         })
 }
 
-fn feature_index(part: &Part, id: &str) -> Result<usize> {
-    part.features
+/// Prefix a copied part's feature and reference IDs with `new_part`, including
+/// the edge queries that name those features. Returns each old and new feature ID.
+fn rename_copied_features(copy: &mut Part, new_part: &str) -> Vec<(String, String)> {
+    // Longest old IDs first, so a generated `<old>__<key>` never matches a shorter prefix.
+    let mut olds = copy
+        .features
         .iter()
-        .position(|feature| feature.id == id)
-        .ok_or_else(|| {
-            Error::domain(
-                "UNKNOWN_REFERENCE",
-                format!("Part `{}` has no feature `{id}`", part.id),
-            )
-            .with_details(json!({"part": part.id, "feature": id}))
+        .map(|feature| feature.id.clone())
+        .collect::<Vec<_>>();
+    olds.sort_by_key(|old| std::cmp::Reverse(old.len()));
+    let mut renamed = Vec::new();
+    for feature in &mut copy.features {
+        let old = feature.id.clone();
+        let new = format!("{new_part}:{old}");
+        feature.id = new.clone();
+        for value in feature.params.values_mut() {
+            rewrite_edge_refs(value, new_part, &olds);
+        }
+        renamed.push((old, new));
+    }
+    for reference in &mut copy.references {
+        reference.id = format!("{new_part}:{}", reference.id);
+        reference.feature = format!("{new_part}:{}", reference.feature);
+    }
+    renamed
+}
+
+/// Rewrite the feature part of an edge reference `<old>/<role>` or
+/// `<old>__<key>/<role>` to use `new_part`. Returns None for any other text.
+fn rewrite_feature_ref(text: &str, new_part: &str, olds: &[String]) -> Option<String> {
+    let (head, role) = text.rsplit_once('/')?;
+    for old in olds {
+        let matches = head == old.as_str()
+            || head
+                .strip_prefix(old.as_str())
+                .is_some_and(|rest| rest.starts_with("__"));
+        if matches {
+            return Some(format!("{new_part}:{old}{}/{role}", &head[old.len()..]));
+        }
+    }
+    None
+}
+
+fn rewrite_edge_string(value: &mut Value, new_part: &str, olds: &[String]) {
+    let next = value
+        .as_str()
+        .and_then(|text| rewrite_feature_ref(text, new_part, olds));
+    if let Some(next) = next {
+        *value = Value::String(next);
+    }
+}
+
+/// Walk a feature's params and rewrite only the edge references under a
+/// `between` array or an `of` string. Every other string is left alone.
+fn rewrite_edge_refs(value: &mut Value, new_part: &str, olds: &[String]) {
+    match value {
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| rewrite_edge_refs(item, new_part, olds)),
+        Value::Object(map) => {
+            for (key, item) in map.iter_mut() {
+                if key.as_str() == "between"
+                    && let Some(refs) = item.as_array_mut()
+                {
+                    refs.iter_mut()
+                        .for_each(|reference| rewrite_edge_string(reference, new_part, olds));
+                } else if key.as_str() == "of" && item.is_string() {
+                    rewrite_edge_string(item, new_part, olds);
+                } else {
+                    rewrite_edge_refs(item, new_part, olds);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn feature_index(part: &Part, id: &str) -> Result<usize> {
+    if let Some(index) = part.features.iter().position(|feature| feature.id == id) {
+        return Ok(index);
+    }
+    // Accept the pre-copy ID (`feat:hole`) for a copied feature `<part>:feat:hole`,
+    // but only when exactly one feature matches.
+    let prefix = format!("{}:", part.id);
+    let suffix = format!(":{id}");
+    let matches = part
+        .features
+        .iter()
+        .enumerate()
+        .filter(|(_, feature)| feature.id.starts_with(&prefix) && feature.id.ends_with(&suffix))
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    if let [index] = matches.as_slice() {
+        return Ok(*index);
+    }
+    let available = part
+        .features
+        .iter()
+        .take(20)
+        .map(|feature| feature.id.clone())
+        .collect::<Vec<_>>();
+    Err(Error::domain(
+        "UNKNOWN_REFERENCE",
+        format!("Part `{}` has no feature `{id}`", part.id),
+    )
+    .with_details(json!({
+        "part": part.id,
+        "feature": id,
+        "available_features": available
+    })))
+}
+
+/// The ID of the feature `feature` resolves to in `part`, or `feature` unchanged
+/// when the part or feature is not found.
+fn canonical_feature_id(document: &Document, part: &str, feature: &str) -> String {
+    document
+        .parts
+        .iter()
+        .find(|item| item.id == part)
+        .and_then(|item| {
+            feature_index(item, feature)
+                .ok()
+                .map(|index| item.features[index].id.clone())
         })
+        .unwrap_or_else(|| feature.to_owned())
 }
 
 fn edit_subjects(edit: &Edit) -> Value {
@@ -820,6 +934,43 @@ fn with_edit_context(error: Error, edit: &Edit) -> Error {
     error.with_details(details)
 }
 
+/// Give `part` its own value for every parameter its features read, so changing
+/// the model value later no longer changes this part. Values it already
+/// overrides are kept.
+fn pin_part_parameters(document: &Document, part: &mut Part) -> Result<()> {
+    fn collect(value: &Value, out: &mut BTreeSet<String>) {
+        match value {
+            Value::String(text) => out.extend(ExprValue::Text(text.clone()).references()),
+            Value::Array(items) => items.iter().for_each(|item| collect(item, out)),
+            Value::Object(map) => map.values().for_each(|item| collect(item, out)),
+            _ => {}
+        }
+    }
+    let mut names = BTreeSet::new();
+    for feature in &part.features {
+        for value in feature.params.values() {
+            collect(value, &mut names);
+        }
+        if let Some(generator) = feature
+            .params
+            .get("generator")
+            .and_then(Value::as_str)
+            .and_then(|id| document.generators.get(id))
+        {
+            collect(&serde_json::to_value(&generator.inputs)?, &mut names);
+        }
+    }
+    let values = document.public_parameters(&document.resolve_parameters()?);
+    for name in names {
+        if let Some(parameter) = values.get(&name) {
+            part.parameter_overrides
+                .entry(name)
+                .or_insert_with(|| json!(parameter.value));
+        }
+    }
+    Ok(())
+}
+
 fn apply(
     document: &mut Document,
     edit: &Edit,
@@ -895,8 +1046,9 @@ fn apply(
             feature,
             params,
         } => {
+            let feature = canonical_feature_id(document, part, feature);
             let part = part_mut(document, part)?;
-            let index = feature_index(part, feature)?;
+            let index = feature_index(part, &feature)?;
             let target = &mut part.features[index];
             // Without `generator` in the edit, the tool-level switch cannot see
             // that this re-evaluates a script.
@@ -916,8 +1068,9 @@ fn apply(
             vec![format!("feature:update:{feature}")]
         }
         Edit::RemoveFeature { part, feature } => {
+            let feature = canonical_feature_id(document, part, feature);
             let part = part_mut(document, part)?;
-            let index = feature_index(part, feature)?;
+            let index = feature_index(part, &feature)?;
             part.features.remove(index);
             part.references
                 .retain(|reference| reference.feature != *feature);
@@ -928,8 +1081,9 @@ fn apply(
             feature,
             suppressed,
         } => {
+            let feature = canonical_feature_id(document, part, feature);
             let part = part_mut(document, part)?;
-            let index = feature_index(part, feature)?;
+            let index = feature_index(part, &feature)?;
             part.features[index].suppressed = *suppressed;
             vec![format!(
                 "feature:{}:{feature}",
@@ -945,8 +1099,9 @@ fn apply(
             feature,
             index,
         } => {
+            let feature = canonical_feature_id(document, part, feature);
             let part = part_mut(document, part)?;
-            let at = feature_index(part, feature)?;
+            let at = feature_index(part, &feature)?;
             if *index >= part.features.len() {
                 return Err(invalid("Feature order index is out of range"));
             }
@@ -1117,14 +1272,7 @@ fn apply(
             let mut copy = source;
             copy.id = id.clone();
             copy.name = name.clone();
-            for feature in &mut copy.features {
-                let old = feature.id.clone();
-                feature.id = format!("{id}:{old}");
-            }
-            for reference in &mut copy.references {
-                reference.id = format!("{id}:{}", reference.id);
-                reference.feature = format!("{id}:{}", reference.feature);
-            }
+            rename_copied_features(&mut copy, id);
             let source_occurrence = document
                 .occurrences
                 .iter()
@@ -1314,15 +1462,10 @@ fn apply(
                 )]);
             }
             let mut copy = source;
+            pin_part_parameters(document, &mut copy)?;
             copy.id = new_part.clone();
             copy.name = new_name.clone();
-            for feature in &mut copy.features {
-                feature.id = format!("{new_part}:{}", feature.id);
-            }
-            for reference in &mut copy.references {
-                reference.id = format!("{new_part}:{}", reference.id);
-                reference.feature = format!("{new_part}:{}", reference.feature);
-            }
+            let renamed = rename_copied_features(&mut copy, new_part);
             document.parts.push(copy);
             if let Some(target) = document
                 .occurrences
@@ -1331,10 +1474,16 @@ fn apply(
             {
                 target.part = new_part.clone();
             }
-            vec![
+            let mut made = vec![
                 format!("occurrence:make_independent:{occurrence}"),
                 format!("part:add:{new_part}"),
-            ]
+            ];
+            made.extend(
+                renamed
+                    .into_iter()
+                    .map(|(old, new)| format!("feature:renamed:{old}->{new}")),
+            );
+            made
         }
         Edit::SetGenerator { name, generator } => {
             if !super::doc::valid_id(name) || name.len() > 128 {
@@ -1367,7 +1516,8 @@ fn apply(
             vec![format!("generator:remove:{name}")]
         }
         Edit::DetachGenerator { part, feature } => {
-            let report = detach_report(document, part, feature, sources).map_err(|error| {
+            let feature = canonical_feature_id(document, part, feature);
+            let report = detach_report(document, part, &feature, sources).map_err(|error| {
                 error.with_details(json!({
                     "part": part,
                     "feature": feature,
@@ -1397,7 +1547,7 @@ fn apply(
                     .ok_or_else(|| {
                         Error::domain("UNKNOWN_REFERENCE", format!("Unknown part `{part}`"))
                     })?;
-                let feature_index_value = feature_index(&document.parts[part_ref], feature)?;
+                let feature_index_value = feature_index(&document.parts[part_ref], &feature)?;
                 (part_ref, feature_index_value)
             };
             // References to the generator feature's declared outputs resolve to
@@ -1801,13 +1951,7 @@ pub fn copy_part(
     let mut copy = source;
     copy.id = new_part_id.to_owned();
     copy.name = new_name.to_owned();
-    for feature in &mut copy.features {
-        feature.id = format!("{new_part_id}:{}", feature.id);
-    }
-    for reference in &mut copy.references {
-        reference.id = format!("{new_part_id}:{}", reference.id);
-        reference.feature = format!("{new_part_id}:{}", reference.feature);
-    }
+    rename_copied_features(&mut copy, new_part_id);
     let mut occurrence = document
         .occurrences
         .iter()
@@ -2370,7 +2514,7 @@ mod tests {
             )
             .unwrap();
         let revision = session.revision();
-        session
+        let made = session
             .commit(
                 revision,
                 Edit::MakeIndependent {
@@ -2380,6 +2524,46 @@ mod tests {
                 },
             )
             .unwrap();
+        assert!(
+            made.changes
+                .contains(&"feature:renamed:feat:hole->part:plate-copy:feat:hole".to_string())
+        );
+        // The pre-copy feature ID still resolves to the copy's feature, and only the copy changes.
+        let revision = session.revision();
+        let updated = session
+            .commit(
+                revision,
+                Edit::UpdateFeature {
+                    part: "part:plate-copy".into(),
+                    feature: "feat:hole".into(),
+                    params: std::collections::BTreeMap::from([(
+                        "diameter".to_string(),
+                        json!(6.0),
+                    )]),
+                },
+            )
+            .unwrap();
+        assert!(
+            updated
+                .changes
+                .contains(&"feature:update:part:plate-copy:feat:hole".to_string())
+        );
+        let hole_diameter = |part: &str| {
+            session
+                .document()
+                .parts
+                .iter()
+                .find(|item| item.id == part)
+                .unwrap()
+                .features
+                .iter()
+                .find(|feature| feature.kind == "hole")
+                .unwrap()
+                .params["diameter"]
+                .clone()
+        };
+        assert_eq!(hole_diameter("part:plate-copy"), json!(6.0));
+        assert_eq!(hole_diameter("part:plate"), json!("hole"));
         assert_eq!(session.compiled().plan.parts.len(), 2);
         assert_eq!(
             session
@@ -2397,6 +2581,49 @@ mod tests {
                 .iter()
                 .all(|feature| feature.id.starts_with("part:plate-copy:"))
         );
+    }
+
+    #[test]
+    fn rename_copied_features_remaps_edge_roles_but_not_expressions() {
+        let mut part = plate().parts[0].clone();
+        part.features[1].params.insert(
+            "edges".into(),
+            json!([
+                {"between": ["feat:base/top", "feat:hole/wall"]},
+                {"of": "feat:base/top"},
+                {"of": "width/2"}
+            ]),
+        );
+        part.features[1]
+            .params
+            .insert("expression".into(), json!("width/2"));
+        let renamed = rename_copied_features(&mut part, "part:plate-copy");
+        assert_eq!(
+            renamed,
+            vec![
+                (
+                    "feat:base".to_string(),
+                    "part:plate-copy:feat:base".to_string()
+                ),
+                (
+                    "feat:hole".to_string(),
+                    "part:plate-copy:feat:hole".to_string()
+                ),
+            ]
+        );
+        assert_eq!(part.features[0].id, "part:plate-copy:feat:base");
+        assert_eq!(part.references[0].feature, "part:plate-copy:feat:base");
+        let edges = &part.features[1].params["edges"];
+        assert_eq!(
+            edges[0]["between"],
+            json!([
+                "part:plate-copy:feat:base/top",
+                "part:plate-copy:feat:hole/wall"
+            ])
+        );
+        assert_eq!(edges[1]["of"], json!("part:plate-copy:feat:base/top"));
+        assert_eq!(edges[2]["of"], json!("width/2"));
+        assert_eq!(part.features[1].params["expression"], json!("width/2"));
     }
 
     #[test]

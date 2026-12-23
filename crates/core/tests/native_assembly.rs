@@ -332,6 +332,35 @@ fn native_assembly_edit_all_and_make_independent_keep_separate_keys() {
         part_key(&independent, "part:spacer_tall")
     );
     assert_eq!(independent["parts"].as_array().unwrap().len(), 3);
+    // The copy keeps its own values: a later model-wide change misses it, and
+    // its own change misses the others.
+    let copy_key = part_key(&independent, "part:spacer_right");
+    let preview = session
+        .commit(
+            session.revision(),
+            Edit::SetParameter {
+                name: "height".into(),
+                value: serde_json::from_value(json!(9)).unwrap(),
+            },
+        )
+        .unwrap();
+    let model_wide = serde_json::to_value(&preview.compiled.plan).unwrap();
+    assert_eq!(part_key(&model_wide, "part:spacer_right"), copy_key);
+    let changed_key = part_key(&model_wide, "part:spacer");
+    assert_ne!(changed_key, shared_key);
+    let preview = session
+        .commit(
+            session.revision(),
+            Edit::SetPartParameter {
+                part: "part:spacer_right".into(),
+                parameter: "height".into(),
+                value: Some(json!(3)),
+            },
+        )
+        .unwrap();
+    let own = serde_json::to_value(&preview.compiled.plan).unwrap();
+    assert_ne!(part_key(&own, "part:spacer_right"), copy_key);
+    assert_eq!(part_key(&own, "part:spacer"), changed_key);
     // Making the now-single instance independent again is a no-op, not an error.
     let preview = session
         .commit(
