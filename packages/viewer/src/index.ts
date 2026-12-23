@@ -201,6 +201,9 @@ export class CadViewport {
   private rebuildFrame:number|null=null;
   private repairCamera:{position:Vec3;quaternion:[number,number,number,number];target:Vec3;zoom:number;orthographic:boolean}|null=null;
   private renderedBuffers:ReturnType<typeof shareRenderBuffers>|null=null;
+  private keepNextCamera=false;
+  /** Display frame the kept camera was taken in: its origin and framing radius. */
+  private keptFrame:{origin:Vec3;radius:number}|null=null;
   private renderStorage:ReturnType<typeof revisionRenderBuffers>|null=null;
   private preparingRender=false;
   private pointerStart: Vec3 = [0, 0, 0];
@@ -441,6 +444,9 @@ export class CadViewport {
     this.onGraphics('restored');
   };
 
+  /** Keep the current view of the world when the next load shows a different revision, instead of reframing. */
+  keepCameraOnNextLoad(){this.keepNextCamera=true;}
+
   async load(model: SceneModel, revision: string, artifact: ArtifactLoader, workspace:string|null=null, onStage?:(stage:'buffers'|'draw')=>void) {
     if(this.contextLost)throw new Error('The graphics connection is unavailable. Wait for it to return before retrying the view.');
     this.cancelLoad();this.suspended=false;
@@ -480,8 +486,16 @@ export class CadViewport {
     // fetching. Navigation and visibility changes made while loading survive.
     const preserve=!!workspace&&workspace===this.pickingWorkspace&&revision===this.revision&&model.parts.length>0;
     const hidden=preserve?new Set(this.parts.filter(part=>!this.visible.has(part.instance_id)).map(part=>part.instance_id)):new Set<string>();
-    if(preserve&&this.presented)this.rememberCamera();
-    else if(!preserve)this.repairCamera=null;
+    const keep=this.keepNextCamera&&!preserve;this.keepNextCamera=false;
+    if(keep){
+      // With nothing presented (an empty revision), the earlier kept camera carries over.
+      if(this.presented){this.rememberCamera();this.keptFrame={origin:this.meshOrigin,radius:this.viewer.bb_radius};}
+      else if(!this.keptFrame)this.repairCamera=null;
+    }else{
+      this.keptFrame=null;
+      if(preserve&&this.presented)this.rememberCamera();
+      else if(!preserve)this.repairCamera=null;
+    }
     const selected=preserve?this.selectedEntity:null;
     const retained=retainSceneSelection(model,revision,selected,preserve,hidden);
     const retainedSelection=retained.selection;
@@ -531,7 +545,18 @@ export class CadViewport {
     // A repair resumes at the current canonical pose; it must not replay a
     // paused simulation's previous interpolation interval.
     if(this.motion)this.applyPoses(this.motion.poses);
-    if(this.repairCamera){const camera=this.repairCamera;this.viewer.switchCamera(camera.orthographic);this.viewer.setCameraLocationSettings(camera.position,camera.quaternion,camera.target,camera.zoom);}
+    if(this.repairCamera){
+      const camera=this.repairCamera,frame=this.keptFrame;
+      let {position,target,zoom}=camera;
+      if(frame){
+        // Display = world + origin, and zoom 1 frames the radius: keep the same world view at the same scale.
+        const shift=origin.map((value,axis)=>value-frame.origin[axis]) as Vec3;
+        position=placeAtOrigin(position,shift);target=placeAtOrigin(target,shift);
+        zoom*=this.viewer.bb_radius/frame.radius;
+      }
+      this.viewer.switchCamera(camera.orthographic);this.viewer.setCameraLocationSettings(position,camera.quaternion,target,zoom);
+      this.keptFrame=null;
+    }
     else this.viewer.presetCamera('iso');
     this.viewer.glassMode(true);
     this.setAdvancedTools(this.advancedTools);
