@@ -31,6 +31,7 @@
 .dock-tab.active button{color:var(--text)}
 .dock-tab button[role=tab]{min-width:0}.dock-tab button[role=tab]:hover:not(:disabled){background:transparent}.dock-tab button[role=tab]>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:160px}
 .dock-tab button[role=tab]>svg{width:14px;height:14px;flex:none}
+.dock-tab.preview button[role=tab]>span{font-style:italic;padding-right:2px}
 .dock-tab .tab-spinner,.dock-tab .tab-unseen{color:var(--blue)}
 .dock-tab .tab-spinner{transform-box:fill-box;transform-origin:center;animation:tab-spin .75s linear infinite}
 @keyframes tab-spin{to{transform:rotate(360deg)}}

@@ -30,12 +30,11 @@ test('a reply shows its own turn and dialogs name every later file once',()=>{
   assert.equal(changes.componentNote('restores',['a.cadpad']),' This also restores a.cadpad.');
 });
 
-test('other users and broken pins are worded apart and the bound is counted',()=>{
+test('only users whose pinned link broke are named',()=>{
   const file=(path,pin_breaks)=>({path,direct:true,pinned:pin_breaks,pin_breaks});
   const change=used_by=>({workspace:'w',path:'pin.cadpad',before:'a',after:'b',used_by});
-  assert.deepEqual(changes.usedByText(change(undefined)),{also:null,breaks:null});
-  const both=changes.usedByText(change({files:[file('a.cadpad',false),file('b.cadpad',true)],total:5}));
-  assert.equal(both.also,'Also used by a.cadpad, 3 more');
-  assert.equal(both.breaks,'Pinned link no longer matches: b.cadpad. Relink to build again.');
-  assert.equal(changes.usedByText(change({files:[file('b.cadpad',true)],total:1})).also,null);
+  assert.equal(changes.brokenPinText(change(undefined)),null);
+  assert.equal(changes.brokenPinText(change({files:[file('a.cadpad',false)],total:1})),null);
+  assert.equal(changes.brokenPinText(change({files:[file('a.cadpad',false),file('b.cadpad',true)],total:5})),
+    'Pinned link no longer matches: b.cadpad. Relink to build again.');
 });

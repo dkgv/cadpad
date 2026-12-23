@@ -20,15 +20,8 @@ export function componentNote(verb:'reverts'|'restores',paths:string[]){
   return paths.length?` This also ${verb} ${paths.join(', ')}.`:'';
 }
 
-/** `also` names other users of the file; `breaks` those whose pinned link no longer matches. */
-export function usedByText(change:ComponentChange):{also:string|null;breaks:string|null}{
-  const files=change.used_by?.files??[];
-  const fine=files.filter(file=>!file.pin_breaks).map(file=>file.path);
-  const broken=files.filter(file=>file.pin_breaks).map(file=>file.path);
-  const more=Math.max(0,(change.used_by?.total??0)-files.length);
-  const names=[...fine,...(more?[`${more} more`]:[])];
-  return {
-    also:names.length?`Also used by ${names.join(', ')}`:null,
-    breaks:broken.length?`Pinned link no longer matches: ${broken.join(', ')}. Relink to build again.`:null,
-  };
+/** Warns about users of the file whose pinned link no longer matches; null when none broke. */
+export function brokenPinText(change:ComponentChange):string|null{
+  const broken=(change.used_by?.files??[]).filter(file=>file.pin_breaks).map(file=>file.path);
+  return broken.length?`Pinned link no longer matches: ${broken.join(', ')}. Relink to build again.`:null;
 }

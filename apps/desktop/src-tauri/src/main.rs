@@ -132,6 +132,41 @@ async fn model_history(core: State<'_, Core>, workspace: String) -> Result<Value
     core.model_history(&workspace).await.map_err(error)
 }
 #[tauri::command]
+async fn model_timeline(
+    core: State<'_, Core>,
+    workspace: String,
+    entry: String,
+    builder: String,
+) -> Result<Value, Value> {
+    core.model_timeline(&workspace, &entry, &builder)
+        .await
+        .map_err(error)
+}
+#[tauri::command]
+async fn open_model_version(
+    core: State<'_, Core>,
+    workspace: String,
+    revision: String,
+    rebuild: bool,
+) -> Result<Value, Value> {
+    core.open_model_version(&workspace, &revision, rebuild, "local-user")
+        .await
+        .map(|version| json!(version))
+        .map_err(error)
+}
+#[tauri::command]
+async fn model_version_artifact(
+    core: State<'_, Core>,
+    workspace: String,
+    revision: String,
+    handle: String,
+) -> Result<tauri::ipc::Response, Value> {
+    core.model_version_artifact(&workspace, &revision, &handle)
+        .await
+        .map(tauri::ipc::Response::new)
+        .map_err(error)
+}
+#[tauri::command]
 async fn restore_checkpoint(
     core: State<'_, Core>,
     workspace: String,
@@ -382,6 +417,9 @@ fn main() {
             undo,
             restore_checkpoint,
             model_history,
+            model_timeline,
+            open_model_version,
+            model_version_artifact,
             native_document,
             edit_native,
             approve_generator,

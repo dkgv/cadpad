@@ -80,7 +80,7 @@ test('live Explorer renders named outputs, folders, exports, legacy migration, s
   };
   const root=createRoot(document.getElementById('root'));
   const opened=[];let upgraded=0;
-  const base={workspace:'live-ws',revision:'r1',parts:[],hidden:new Set(),onChooseBuilder:(...args)=>opened.push(args),onSelect:()=>{},onToggleVisibility:()=>{},onShowAll:()=>{},onUpgradeLegacy:()=>{upgraded+=1;},activeModel:{entry:'cad/rotor.cadpad',builder:'$native'}};
+  const base={workspace:'live-ws',revision:'r1',parts:[],hidden:new Set(),onChooseBuilder:(file,entry)=>opened.push([file,entry]),onSelect:()=>{},onToggleVisibility:()=>{},onShowAll:()=>{},onUpgradeLegacy:()=>{upgraded+=1;},activeModel:{entry:'cad/rotor.cadpad',builder:'$native'}};
   try{
     await act(async()=>root.render(React.createElement(ProjectExplorer,base)));
     await act(async()=>{await new Promise(resolve=>setTimeout(resolve,10));});
@@ -184,6 +184,42 @@ test('live quick open searches folders, files, named outputs and exports and ope
     assert.ok(blade,'named outputs are searchable');
     await click(blade.closest('button'));
     assert.deepEqual(chosen.at(-1),['cad/rotor.cadpad','$native'],'choosing a named output opens the native file with the native builder');
+  }finally{
+    await act(async()=>root.unmount());
+  }
+});
+
+test('choosing a folder in quick open reveals it in Explorer',async()=>{
+  resetSourceCatalogCache();
+  globalThis.__nativeLiveInvoke=async(command)=>{
+    if(command==='project_source_index')return {files:nativeFiles,directories:['cad','cad/rotor','out','legacy']};
+    if(command==='project_git_status')return {repo:false,entries:[]};
+    return {};
+  };
+  const root=createRoot(document.getElementById('root'));
+  const chosen=[];
+  function Harness(){
+    const [open,setOpen]=React.useState(true),[folder,setFolder]=React.useState(null);
+    return React.createElement(React.Fragment,null,
+      React.createElement(ProjectExplorer,{workspace:'folder-ws',revision:'r1',parts:[],hidden:new Set(),onChooseBuilder:()=>{},onSelect:()=>{},onToggleVisibility:()=>{},onShowAll:()=>{},revealFolder:folder,onFolderRevealed:()=>setFolder(null)}),
+      React.createElement(QuickModelSelector,{open,workspace:'folder-ws',revision:'r1',busy:true,onClose:()=>setOpen(false),onChoose:(...args)=>chosen.push(args),onRevealFolder:path=>setFolder({path})}));
+  }
+  try{
+    await act(async()=>root.render(React.createElement(Harness)));
+    await act(async()=>{await new Promise(resolve=>setTimeout(resolve,10));});
+    const row=()=>[...document.querySelectorAll('.native-row')].find(node=>node.dataset.kind==='folder'&&node.querySelector('.tree-label')?.textContent==='rotor');
+    assert.equal(row(),undefined,'the nested folder starts hidden in its collapsed parent');
+    await typeInto(document.querySelector('[aria-label="Search Explorer"]'),'legacy');
+    const option=[...document.querySelectorAll('.quick-model-row')].find(node=>node.querySelector('small')?.textContent==='cad/rotor'&&node.textContent.includes('folder'));
+    await click(option);
+    assert.equal(document.querySelector('.quick-model-popover'),null,'quick open closes');
+    assert.equal(document.querySelector('[aria-label="Search Explorer"]').value,'','the Explorer filter is cleared');
+    assert.ok(row().classList.contains('is-revealed'),'the folder is highlighted');
+    assert.ok(row().contains(document.activeElement),'the folder has focus');
+    assert.equal(document.activeElement.getAttribute('aria-expanded'),'true','the folder is open');
+    assert.deepEqual(chosen,[],'no model is opened');
+    await act(async()=>document.querySelector('[aria-label="Search Explorer"]').focus());
+    assert.ok(!row().classList.contains('is-revealed'),'the highlight ends when focus leaves');
   }finally{
     await act(async()=>root.unmount());
   }

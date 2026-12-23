@@ -16,7 +16,10 @@ export type FacePickCanvas={
 export type SelectionContext={workspace:string;revision:string;entities:AttachedEntity[];omitted:Set<string>;parts?:Project['model']['parts'];modelLabel?:string;capture:()=>string|null;toggleOmitted:(entity:Entity)=>void;clear:()=>void;faceCanvas?:FacePickCanvas;/** Visible canvas whose model is not ready to pick yet. */canvasLoading?:boolean};
 export type ToolTab='model'|'test'|'image'|'assistant';
 export type SessionHost={
-  workspaceId:string;modelEntry?:{entry:string;builder:string};onOpenModel?:(entry:string,builder:string,sourceReload?:Promise<void>)=>Promise<void>;
+  workspaceId:string;modelEntry?:{entry:string;builder:string};/** `preview` opens a tab that the next previewed model replaces until the user works with it. */
+  onOpenModel?:(entry:string,builder:string,sourceReload?:Promise<void>,preview?:boolean)=>Promise<void>;
+  /** Turn a model's preview tab into a normal one, because it is being changed. */
+  keepPreview?:(workspace:string)=>void;
   /** Focused canvas session — owns menus, save, motion panels, and dialogs. */
   active:boolean;
   /** Sticky shared shell — owns header, rail, Explorer, and Assistant. */

@@ -35,7 +35,7 @@ test('source candidates use generic labels and shared Explorer sections',async()
  assert.equal(folderGit('zoo/nested',inherited),'untracked');
  assert.equal(fileGit('other.py',inherited),undefined);
  try{
-  await act(async()=>root.render(React.createElement(SourceCatalog,{workspace:'ws',revision:'r1',onChoose:(...args)=>chosen.push(args)})));
+  await act(async()=>root.render(React.createElement(SourceCatalog,{workspace:'ws',revision:'r1',onChoose:(file,entry)=>chosen.push([file,entry])})));
   assert.equal(calls.filter(([command])=>command==='project_source_index').length,1);
   assert.match(document.querySelector('.library-inference').textContent,/models in this project/);
   assert.doesNotMatch(document.body.textContent,/detected parts|parts and assemblies|Assembly|Component/);
@@ -69,12 +69,11 @@ test('source candidates use generic labels and shared Explorer sections',async()
   assert.equal(summary('axle.py').querySelector('.git-dot'),null);
   await act(async()=>summary('brake.py').dispatchEvent(new dom.window.MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:18,clientY:24})));
   assert.equal(document.querySelector('.explorer-menu')?.getAttribute('role'),'menu');
-  assert.deepEqual([...document.querySelectorAll('.explorer-menu [role="menuitem"]')].map(item=>item.textContent),['New Model','New Folder','Reveal in Finder']);
-  assert.ok(document.querySelector('.explorer-menu [role="separator"]'),'New options are separated from Reveal in Finder');
+  assert.deepEqual([...document.querySelectorAll('.explorer-menu [role="menuitem"]')].map(item=>item.textContent),['Reveal in Finder'],'a file does not offer to create things inside it');
   await act(async()=>[...document.querySelectorAll('.explorer-menu [role="menuitem"]')].find(item=>item.textContent==='Reveal in Finder').click());
   assert.deepEqual(calls.at(-1),['reveal_in_finder',{workspace:'ws',path:'cad/brake.py'}]);
   assert.equal(document.querySelector('.explorer-menu'),null,'choosing Reveal in Finder closes the menu');
-  await act(async()=>root.render(React.createElement(SourceCatalog,{workspace:'ws',revision:'r1',compact:true,onChoose:(...args)=>chosen.push(args),onNewModel:path=>opened.push(path)})));
+  await act(async()=>root.render(React.createElement(SourceCatalog,{workspace:'ws',revision:'r1',compact:true,onChoose:(file,entry)=>chosen.push([file,entry]),onNewModel:path=>opened.push(path)})));
   const pin=[...document.querySelectorAll('.catalog-compact .library-part-link')].find(button=>button.querySelector('.library-model-name')?.textContent==='Pin');
   assert.ok(pin);
   await act(async()=>pin.click());
@@ -176,8 +175,8 @@ test('source candidates use generic labels and shared Explorer sections',async()
   const cadFolder=[...modelsTree.querySelectorAll('summary')].find(node=>node.textContent==='cad');
   assert.equal(cadFolder.parentElement.open,true);
   await openFinderMenu(finderPin);
-  assert.ok(finderItem('New Model'));
-  assert.ok(finderItem('New Folder'));
+  assert.equal(finderItem('New Model'),undefined);
+  assert.equal(finderItem('New Folder'),undefined);
   assert.ok(finderItem('Reveal in Finder'));
   assert.equal(cadFolder.parentElement.open,true,'right-click does not collapse the folder');
   await act(async()=>finderItem('Reveal in Finder').click());

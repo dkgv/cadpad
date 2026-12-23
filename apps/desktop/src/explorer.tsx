@@ -2,7 +2,7 @@ import React,{useCallback,useEffect,useId,useMemo,useRef,useState} from 'react';
 import type {SceneModel} from '@cadpad/viewer';
 import {Icon} from './ui';
 import {fuzzyMatch} from './fuzzy-match';
-import {SourceCatalog,loadSourceIndex,refreshSourceIndex,useSourceCatalogEpoch,type SourceFile} from './source-catalog';
+import {SourceCatalog,loadSourceIndex,refreshSourceIndex,useSourceCatalogEpoch,type HistoryModel,type NewItemRequest,type SourceFile} from './source-catalog';
 import {watchProjectFiles} from './project-files';
 import {writeMentionDrag} from './mention-drag';
 import {SidebarSections} from './sidebar-sections';
@@ -11,6 +11,7 @@ import type {DockTab} from './dock-layout';
 import {NativeModelsTree} from './native-models';
 import {nativeCatalogFromIndex,type NativeCatalogMock} from './native-catalog';
 import {SourcePreview} from './source-preview';
+import {useContextMenu} from './context-menu';
 import {NativeExplorerHosts} from './native-parts';
 import {readNativeProjectState,writeNativeProjectState} from './native-ui-state';
 import type {LinkRepair} from './native-project-links';
@@ -50,11 +51,16 @@ function LegacyTree({files,onOpen,forceOpen}:{files:SourceFile[];onOpen:(path:st
 }
 
 type ExplorerProps={
-  workspace:string;revision:string;catalogWorkspace?:string;catalogRevision?:string;activeModel?:{entry:string;builder:string};openingModel?:{entry:string;builder:string};selectionPanel?:React.ReactNode;builderDisabled?:boolean;onChooseBuilder:(path:string,builder:string)=>void;parameters?:React.ReactNode;tree?:React.ReactNode;parts:SceneModel['parts'];selected?:string;
+  /** Folder to open, scroll to and focus in Models; `onFolderRevealed` ends the request. */
+  revealFolder?:{path:string}|null;
+  onFolderRevealed?:()=>void;
+  workspace:string;revision:string;catalogWorkspace?:string;catalogRevision?:string;activeModel?:{entry:string;builder:string};openingModel?:{entry:string;builder:string};selectionPanel?:React.ReactNode;builderDisabled?:boolean;/** Opens a preview; `keep` (double-click) opens a normal tab. */onChooseBuilder:(path:string,builder:string,keep?:boolean)=>void;parameters?:React.ReactNode;tree?:React.ReactNode;parts:SceneModel['parts'];selected?:string;
   /** Attach an Explorer folder (project-relative path) to the next Assistant message. */
   onReferenceFolder?:(path:string)=>void;
   /** Open a starter model created from Explorer → New Model. */
   onNewModel?:(path:string)=>void;
+  /** Show every version of one model; `workspace` is the Explorer's catalog workspace. */
+  onModelHistory?:(workspace:string,model:HistoryModel)=>void;
   /** Open the legacy Python migration assistant. */
   onUpgradeLegacy?:()=>void;
   /** Native catalog override (tests); production derives the same rows from the live project index. */
@@ -66,8 +72,8 @@ type ExplorerProps={
   onRepairLink?:(repair:LinkRepair)=>void;
   hidden:Set<string>;onSelect:(id:string)=>void;onToggleVisibility:(id:string)=>void;onShowAll:()=>void;
 };
-const sectionNames=['components','legacy','objects','steps','parameters'];
-const defaultSections=['components','legacy','steps','parameters'];
+const sectionNames=['components','legacy','objects','parameters'];
+const defaultSections=['components','legacy','parameters'];
 const explorerKey=(workspace:string)=>`cadpad.explorer.v1:${workspace}`;
 
 function readSections(workspace:string):{expanded:string[];weights:Record<string,number>}{
@@ -87,9 +93,17 @@ export function ProjectExplorer(props:ExplorerProps){
   return <Explorer key={props.catalogWorkspace??props.workspace} {...props}/>;
 }
 
-function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision=revision,activeModel,openingModel,selectionPanel,builderDisabled,onChooseBuilder,parts,parameters,tree,selected,hidden,onSelect,onToggleVisibility,onShowAll,onReferenceFolder,onNewModel,onUpgradeLegacy,nativeCatalog,nativeModel,nativeRepairs,onRepairLink}:ExplorerProps){
+function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision=revision,activeModel,openingModel,selectionPanel,builderDisabled,onChooseBuilder,parts,parameters,tree,selected,hidden,onSelect,onToggleVisibility,onShowAll,onReferenceFolder,onNewModel,onModelHistory,onUpgradeLegacy,nativeCatalog,nativeModel,nativeRepairs,onRepairLink,revealFolder,onFolderRevealed}:ExplorerProps){
+  const modelHistory=onModelHistory?(model:HistoryModel)=>onModelHistory(catalogWorkspace,model):undefined;
   const [query,setQuery]=useState('');
   const [reveal,setReveal]=useState(0);
+  const [newItem,setNewItem]=useState<NewItemRequest|null>(null);
+  const newMenu=useContextMenu();
+  const startNew=(kind:NewItemRequest['kind'])=>{
+    setQuery('');
+    setSections(current=>current.expanded.includes('components')?current:{...current,expanded:[...current.expanded,'components']});
+    setNewItem(current=>({kind,token:(current?.token??0)+1}));
+  };
   const [liveIndex,setLiveIndex]=useState<{files:SourceFile[];directories?:string[]}|null>(null);
   const [partsHost,setPartsHost]=useState<HTMLUListElement|null>(null);
   const [selectionHost,setSelectionHost]=useState<HTMLDivElement|null>(null);
@@ -165,6 +179,11 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
     setQuery('');
     setSections(current=>current.expanded.includes('components')?current:{...current,expanded:[...current.expanded,'components']});
   },[activeKey]);
+  useEffect(()=>{
+    if(!revealFolder)return;
+    setQuery('');
+    setSections(current=>current.expanded.includes('components')?current:{...current,expanded:[...current.expanded,'components']});
+  },[revealFolder,nativeProject]);
   const search=query.trim().toLocaleLowerCase();
   const matches=(name:string)=>fuzzyMatch(search,name);
   const visibleParts=parts.filter(part=>matches(part.name));
@@ -173,14 +192,13 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
   const section=(name:string,title:string,content:React.ReactNode)=>{tabs[ids[name]]={id:ids[name],title};contents[ids[name]]=content;};
   const nativeSelection=(model?:{entry:string;builder:string}|null)=>model?{file:model.entry,entry:model.builder==='$file'?'$native':model.builder}:null;
   section('components','Models',effectiveNativeCatalog
-    ?<><div className="native-model-forms" ref={setFormsHost}/><NativeModelsTree mock={effectiveNativeCatalog} workspace={catalogWorkspace} active={nativeSelection(activeModel)} opening={nativeSelection(openingModel)} revealToken={reveal} partsRevealToken={partsReveal} query={query} disabled={builderDisabled} onOpen={onChooseBuilder} onReferenceFolder={onReferenceFolder} onNewModel={onNewModel} repairs={nativeRepairs} onRepair={onRepairLink} onMigrate={onUpgradeLegacy?()=>onUpgradeLegacy():undefined} onPartsHost={tree?setPartsHost:undefined}/></>
-    :<SourceCatalog compact visible={!!search||expanded.includes(ids.components)} activeModel={activeModel} openingModel={openingModel} revealToken={reveal} onLoadingChange={loading=>setIndexing(values=>values[ids.components]===loading?values:{...values,[ids.components]:loading})} filterQuery={query} disabled={builderDisabled} workspace={catalogWorkspace} revision={catalogRevision} onChoose={onChooseBuilder} onReferenceFolder={onReferenceFolder} onNewModel={onNewModel} onLegacyFilesChange={(files,openSource)=>setLegacyState({files,openSource})}/>);
+    ?<><div className="native-model-forms" ref={setFormsHost}/><NativeModelsTree newItem={newItem} mock={effectiveNativeCatalog} workspace={catalogWorkspace} active={nativeSelection(activeModel)} opening={nativeSelection(openingModel)} revealToken={reveal} partsRevealToken={partsReveal} revealFolder={revealFolder} onFolderRevealed={onFolderRevealed} query={query} disabled={builderDisabled} onOpen={onChooseBuilder} onModelHistory={modelHistory} onReferenceFolder={onReferenceFolder} onNewModel={onNewModel} repairs={nativeRepairs} onRepair={onRepairLink} onMigrate={onUpgradeLegacy?()=>onUpgradeLegacy():undefined} onPartsHost={tree?setPartsHost:undefined}/></>
+    :<SourceCatalog newItem={newItem} compact visible={!!search||expanded.includes(ids.components)} activeModel={activeModel} openingModel={openingModel} revealToken={reveal} onLoadingChange={loading=>setIndexing(values=>values[ids.components]===loading?values:{...values,[ids.components]:loading})} filterQuery={query} disabled={builderDisabled} workspace={catalogWorkspace} revision={catalogRevision} onChoose={onChooseBuilder} onModelHistory={modelHistory} onReferenceFolder={onReferenceFolder} onNewModel={onNewModel} onLegacyFilesChange={(files,openSource)=>setLegacyState({files,openSource})}/>);
   if(legacyState.files.length){
     section('legacy','Legacy models',<LegacyTree files={legacyState.files} onOpen={legacyState.openSource} forceOpen={!!search}/>);
   }
-  // Native models list their parts under the open model in Models; features get their own section.
-  if(tree)section('steps','Features',<div className="native-features-host"><NativeExplorerHosts.Provider value={nativeHosts}>{tree}</NativeExplorerHosts.Provider></div>);
-  else section('objects','Parts',parts.length||nativeModel?<div className="explorer-loaded-model">
+  // Native models list their parts under the open model in Models and their sizes in Parameters.
+  if(!tree)section('objects','Parts',parts.length||nativeModel?<div className="explorer-loaded-model">
     {nativeModel}
     {!!search&&!visibleParts.length&&!!parts.length&&<p className="muted" role="status">No matching parts.</p>}
     {!!hidden.size&&<button className="explorer-show-all" onClick={onShowAll}>Show all parts</button>}
@@ -192,7 +210,7 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
       </li>;
     })}</ul>}
   </div>:<p className="explorer-section-empty">No parts in the active model.</p>);
-  if(React.Children.count(parameters))section('parameters','Parameters',tree?<div ref={setParametersHost} className="native-parameters-host"/>:parameters);
+  if(tree||React.Children.count(parameters))section('parameters','Parameters',tree?<div ref={setParametersHost} className="native-parameters-host"/>:parameters);
   const [inspecting,setInspecting]=useState(false);
   const inspector=useRef<HTMLDivElement>(null);
   const inspectButton=useRef<HTMLButtonElement>(null);
@@ -215,8 +233,10 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
   },[inspecting]);
   const order=Object.keys(tabs);
   const actions:Record<string,React.ReactNode>={
-    ...(activeModel||tree?{
-      [ids.components]:<><span ref={setActionsHost}/>{activeModel&&<button type="button" className="icon-button explorer-scope" aria-label="Scroll to open model" title="Scroll to open model" onClick={()=>{
+    ...(activeModel||tree||catalogWorkspace?{
+      [ids.components]:<><span ref={setActionsHost}/>{catalogWorkspace&&<button type="button" className="icon-button explorer-scope" aria-label="New model or folder" title="New model or folder" aria-haspopup="menu" onClick={event=>newMenu.open(event,'New',[
+        {label:'New Model',onSelect:()=>startNew('model')},{label:'New Folder',onSelect:()=>startNew('folder')},
+      ])}><Icon name="plus" size={14}/></button>}{activeModel&&<button type="button" className="icon-button explorer-scope" aria-label="Scroll to open model" title="Scroll to open model" onClick={()=>{
         setQuery('');
         setSections(current=>current.expanded.includes('components')?current:{...current,expanded:[...current.expanded,'components']});
         setReveal(value=>value+1);
@@ -227,6 +247,9 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
     }:{}),
   };
   return <div className="project-explorer">
+    {newMenu.node}
+    {/* Draws only through portals, so it stays outside the sections and mounted however they are collapsed or filtered. */}
+    {tree&&<div hidden><NativeExplorerHosts.Provider value={nativeHosts}>{tree}</NativeExplorerHosts.Provider></div>}
     <div className="explorer-tools">
       <div className="explorer-filter"><Icon name="search" size={15}/><input type="search" aria-label="Search Explorer" placeholder="Search Explorer…" value={query} onChange={event=>setQuery(event.target.value)} onKeyDown={event=>{if(event.key==='Escape')setQuery('');}}/>{query&&<button type="button" className="icon-button" aria-label="Clear Explorer search" onClick={()=>setQuery('')}><Icon name="close" size={13}/></button>}</div>
       {hasSelection&&<button ref={inspectButton} type="button" className="inspect-pick" aria-expanded={inspecting}

@@ -28,6 +28,10 @@ const button=text=>[...document.querySelectorAll('button')].find(b=>(b.querySele
 const modelOption=value=>[...document.querySelectorAll('.searchable-select-option')].find(option=>option.dataset.value===value);
 async function chooseModel(trigger,value){await click(trigger);const option=modelOption(value);assert.ok(option,`Expected model option ${value}`);await click(option);}
 async function click(element){assert.ok(element,'Expected control to exist');await act(async()=>{element.click();await new Promise(resolve=>setTimeout(resolve,5));});}
+async function doubleClick(element){
+  assert.ok(element,'Expected control to exist');
+  for(const detail of [1,2])await act(async()=>{element.dispatchEvent(new dom.window.MouseEvent('click',{detail,bubbles:true,cancelable:true}));await new Promise(resolve=>setTimeout(resolve,5));});
+}
 async function expandModelFolders(...names){
   let parent=document.querySelector('[aria-label="Indexed models"]');
   for(const name of names){
@@ -77,7 +81,7 @@ before(async()=>{
          export {MOUNT_COLORS} from ${JSON.stringify(path.join(repo,'packages/viewer/src/mount-overlay.ts'))};
          export class CadViewport{constructor(container,onSelect,onAnnotation,onGraphics){const host=globalThis.__cadpadUiHarness;host.constructions=(host.constructions||0)+1;(host.viewports??=[]).push(this);if(host.startupFailures){host.startupFailures--;throw new Error('Synthetic WebGL initialization failure');}globalThis.__cadpadUiHarness.graphics=state=>{if(state==='lost'){this.presented=null;this.cancelLoad();}onGraphics(state);};this.onSelect=onSelect;this.hidden=new Set();this.selection=null;globalThis.__cadpadUiHarness.viewport=this;globalThis.__cadpadUiHarness.select=entity=>{this.selection=entity;onSelect(entity);};globalThis.__cadpadUiHarness.annotation=onAnnotation;}
            async load(...args){const sequence=this.sequence=(this.sequence||0)+1;this.call('load',...args);await globalThis.__cadpadUiHarness.load?.(...args);if(sequence===this.sequence){if(!args[0].parts.length||!this.sceneState(args[3],args[1])){this.hidden.clear();this.selection=null;this.onSelect(null,'replacement');}this.logical=args[0].parts.length?{workspace:args[3],revision:args[1]}:null;this.presented=this.logical;}}
-           setRebuilding(){}
+           setRebuilding(){} keepCameraOnNextLoad(){this.call('keepCamera');}
            hasScene(workspace,revision){return this.presented?.workspace===workspace&&this.presented?.revision===revision;} sceneState(workspace,revision){return this.logical?.workspace===workspace&&this.logical?.revision===revision?{hidden:[...this.hidden],selection:this.selection}:null;} cancelLoad(){this.sequence=(this.sequence||0)+1;} suspend(){this.cancelLoad();this.presented=null;this.call('suspend');} call(name,...args){globalThis.__cadpadUiHarness.viewer.push([name,...args]);}
            setStatusContainer(...a){this.call('statusContainer',...a);} setLengthUnit(...a){this.call('lengthUnit',...a);} setGrid(...a){this.call('grid',...a);} setDimensions(...a){this.call('dimensions',...a);} setRuler(...a){this.call('ruler',...a);} dismissRuler(){return false;} setTransparent(...a){this.call('transparent',...a);} redraw(){this.call('redraw');} setMotion(...a){} setSelectionMode(...a){this.call('selectionMode',...a);} setFillSelection(...a){this.call('fillSelection',...a);} setManipulation(...a){this.call('manipulation',...a);} setReview(diff){this.review=diff;this.call('review',diff);} dispose(){this.cancelLoad();this.presented=null;this.logical=null;this.call('dispose');}
            beginFacePicking(faces,pick,mode='face'){this.facePickMode=mode;this.faceBadges=faces;const click=(entity,keepPicking=false)=>{const picked=pick(entity,keepPicking);if(this.pickFace===click)this.faceBadges=picked;};this.pickFace=click;return ()=>{this.pickFace=null;this.faceBadges=[];};}
@@ -160,7 +164,7 @@ test('Explorer shows project parts without exposing project files',async()=>{
   assert.doesNotMatch(panel.textContent,/bracket\.step/);
   assert.equal(panel.querySelectorAll('.part-row').length,2);
   assert.ok([...panel.querySelectorAll('.sidebar-section-heading button')].some(button=>button.textContent==='Parameters'));
-  assert.deepEqual([...panel.querySelectorAll('.sidebar-section-heading button')].map(button=>button.textContent),['Models','Parts','Parameters']);
+  assert.deepEqual([...panel.querySelectorAll('.sidebar-section-heading button[aria-expanded]')].map(button=>button.textContent),['Models','Parts','Parameters']);
   assert.equal(harness.calls.some(([name])=>name==='project_meshes'),false);
   const search=panel.querySelector('[aria-label="Search Explorer"]');
   await setValue(search,'carriage');
@@ -1709,6 +1713,40 @@ test('clicking model references in chat messages reopens the referenced model',a
     {entry:'parts/rail.py',builder:'rail'},
     {entry:'parts/rail.py',builder:'rail'},
   ]);
+});
+test('Model History steps through versions and releases temporary rebuilds',async()=>{
+  let finishRebuild;
+  const original=harness.invoke.bind(harness);
+  const row=(revision,label,current)=>({label,revision,workspace:'view-1',current,parts:1,created_at:1000});
+  harness.invoke=async(command,args)=>{
+    if(!['project_source_index','model_timeline','open_model_version','close_requirement_replay'].includes(command))return original(command,args);
+    harness.calls.push([command,args]);
+    if(command==='project_source_index')return {files:[{path:'carriage.stl',builders:[{id:'$file',label:'carriage.stl',kind:'model_file',available:true,line:1}]}]};
+    if(command==='model_timeline')return {entries:[row('old','Initial model',false),row('new','Adjusted width',true)],truncated:false};
+    if(command==='close_requirement_replay')return true;
+    const temporary=args.revision==='old';
+    if(temporary)await new Promise(resolve=>{finishRebuild=resolve;});
+    return {workspace:temporary?'preview-1':args.workspace,revision:temporary?'preview-rev':args.revision,temporary,model:structuredClone(harness.project.model)};
+  };
+  await act(async()=>root.unmount());
+  root=createRoot(document.getElementById('root'));
+  await act(async()=>{root.render(React.createElement(App));});await flush(30);
+  const model=document.querySelector('.library-part-link[title="carriage.stl"]');
+  await act(async()=>model.dispatchEvent(new dom.window.MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:20,clientY:20})));
+  await click(button('Model History…'));await flush(60);
+  const dialog=document.querySelector('.timeline[role="dialog"]');
+  assert.match(dialog.textContent,/Version 2 of 2/);
+  assert.match(dialog.textContent,/Adjusted width/);
+  assert.deepEqual(harness.calls.find(([name])=>name==='model_timeline')[1],{workspace:'workspace-1',entry:'carriage.stl',builder:'$file'});
+  await click(dialog.querySelector('[aria-label="Previous version"]'));await flush(500);
+  assert.match(dialog.querySelector('.build-preview-label').textContent,/Loading version 1/,'the shown version stays while the next one loads');
+  assert.equal(dialog.querySelector('.timeline-loading'),null,'nothing covers the model');
+  await act(async()=>finishRebuild());await flush(60);
+  assert.equal(dialog.querySelector('.build-preview-label'),null);
+  assert.match(dialog.textContent,/Version 1 of 2/);
+  assert.match(dialog.textContent,/First version/);
+  assert.match(dialog.textContent,/Rebuilt from saved source/);
+  assert.ok(harness.calls.some(([name,args])=>name==='close_requirement_replay'&&args.workspace==='preview-1'));
 });
 test('cadpad: links in assistant replies save exports and open models; other links stay inert',async()=>{
   const original=harness.invoke.bind(harness);
@@ -3604,7 +3642,7 @@ test('activity rail and assistant stay mounted when switching model canvas tabs'
   };
   await mountWorkbench();await flush(20);
   await expandModelFolders('cad');
-  const choose=async name=>{await click([...document.querySelectorAll('#panel-model .library-part-link')].find(button=>button.querySelector('.library-model-name')?.textContent===name));await flush(25);};
+  const choose=async name=>{await doubleClick([...document.querySelectorAll('#panel-model .library-part-link')].find(button=>button.querySelector('.library-model-name')?.textContent===name));await flush(25);};
   const explorer=document.getElementById('panel-model');
   const models=document.querySelector('[aria-label="Indexed models"]');
   const modelRow=[...models.querySelectorAll('.library-part-link')].find(row=>row.querySelector('.library-model-name')?.textContent==='Wheel');
@@ -3855,7 +3893,7 @@ test('sidebar models open independent project tabs and clicking again focuses th
   };
   await mountWorkbench();await flush(20);
   await expandModelFolders('cad');
-  const choose=async name=>{await click([...document.querySelectorAll('#panel-model .library-part-link')].find(button=>button.querySelector('.library-model-name')?.textContent===name));await flush(25);};
+  const choose=async name=>{await doubleClick([...document.querySelectorAll('#panel-model .library-part-link')].find(button=>button.querySelector('.library-model-name')?.textContent===name));await flush(25);};
   const rootView=harness.viewports.at(-1);
   await choose('Wheel');
   assert.deepEqual(canvasTabs().map(tab=>tab.textContent),['Rail assembly','Wheel']);
@@ -4263,12 +4301,12 @@ test('selecting another Explorer model preserves loading tabs and the latest sel
   await mountWorkbench();await flush(20);
   await expandModelFolders('cad');
   const row=name=>[...document.querySelectorAll('#panel-model .library-part-link')].find(button=>button.querySelector('span')?.textContent===name);
-  await click(row('Stringer'));
+  await doubleClick(row('Stringer'));
   assert.equal(row('Stringer').disabled,false);
   assert.equal(row('Stringer').getAttribute('aria-busy'),'true');
   assert.ok(document.querySelector('.model-opening .model-opening-spinner'));
   assert.ok(canvasTabs().some(tab=>tab.textContent==='Stringer'),'the tab opens before the native request resolves');
-  await click(row('Pin'));
+  await doubleClick(row('Pin'));
   assert.equal(canvasTabs().find(tab=>tab.getAttribute('aria-selected')==='true').textContent,'Pin');
   assert.ok(document.querySelector('.model-opening .model-opening-spinner'),'the next model takes over the canvas loading state immediately');
   await act(async()=>resolvers.get('pin')());await flush(20);
@@ -4283,6 +4321,64 @@ test('selecting another Explorer model preserves loading tabs and the latest sel
   await click(row('Pin'));
   assert.equal(canvasTabs().length,3,'reopening a loading model focuses its existing tab');
   assert.equal(harness.calls.some(([name])=>name==='stop'||name==='forget_workspace'),false,'both builds are allowed to finish');
+});
+
+test('browsing models in Explorer reuses one preview tab until the user works with it',async()=>{
+  const original=harness.invoke.bind(harness),names=['stringer','pin','wheel','axle'],pending=new Map();
+  let hold=false;
+  const files=[{path:'cad/models.py',description:'Models',diagnostic:null,builders:names.map(id=>({id,label:id+'()',kind:'geometry_candidate',available:true,reason:'',line:1}))}];
+  const view=id=>{const project=fixture();project.workspace_id='view-'+id;project.model_parent='workspace-1';project.activity=[{id:'build-'+id,state:'succeeded',diagnostics:{}}];return project;};
+  harness.invoke=async(command,args)=>{
+    if(command==='project_source_index')return {files};
+    if(command==='workspaces')return [...await original(command,args),...names.map(id=>({workspace_id:'view-'+id,name:id,running:0,model_parent:'workspace-1'}))];
+    if(command==='open_project_model'){
+      if(hold)await new Promise(resolve=>pending.set(args.builder,resolve));
+      const project=view(args.builder);return {project,job:project.activity[0]};
+    }
+    if(command==='stop'||command==='forget_workspace'){harness.calls.push([command,args]);return;}
+    if(command==='project'&&String(args?.workspace||'').startsWith('view-'))return view(args.workspace.slice(5));
+    return original(command,args);
+  };
+  await mountWorkbench();await flush(20);
+  await expandModelFolders('cad');
+  const row=name=>[...document.querySelectorAll('#panel-model .library-part-link')].find(button=>button.querySelector('span')?.textContent===name);
+  const choose=async name=>{await click(row(name));await flush(25);};
+  const titles=()=>canvasTabs().map(tab=>tab.textContent);
+  const previews=()=>canvasTabs().filter(tab=>tab.closest('.dock-tab').classList.contains('preview')).map(tab=>tab.textContent);
+  const body=()=>[...document.querySelectorAll('.dock-canvas .dock-mount')].find(mount=>!mount.hidden);
+  await choose('Stringer');
+  assert.deepEqual(titles(),['Rail assembly','Stringer']);assert.deepEqual(previews(),['Stringer']);
+  await choose('Pin');
+  assert.deepEqual(titles(),['Rail assembly','Pin'],'the next model replaces an untouched preview');
+  assert.deepEqual(previews(),['Pin']);
+  await act(async()=>body().dispatchEvent(new dom.window.Event('pointerdown',{bubbles:true})));
+  assert.deepEqual(previews(),[],'using the canvas keeps the model open');
+  await choose('Wheel');
+  assert.deepEqual(titles(),['Rail assembly','Pin','Wheel']);assert.deepEqual(previews(),['Wheel']);
+  await act(async()=>body().dispatchEvent(new dom.window.Event('wheel',{bubbles:true})));
+  assert.deepEqual(previews(),[],'zooming keeps the model open');
+  await choose('Axle');
+  await act(async()=>canvasTabs().at(-1).dispatchEvent(new dom.window.MouseEvent('dblclick',{bubbles:true})));
+  assert.deepEqual(previews(),[],'double-clicking the tab keeps it');
+  await choose('Pin');
+  assert.deepEqual(titles(),['Rail assembly','Pin','Wheel','Axle'],'an open model is focused, not opened as a preview');
+  assert.deepEqual(previews(),[]);
+  await doubleClick(row('Stringer'));await flush(25);
+  assert.deepEqual(titles(),['Rail assembly','Pin','Wheel','Axle','Stringer']);
+  assert.deepEqual(previews(),[],'double-clicking a model opens a normal tab');
+  // A preview replaced while it is still loading is abandoned.
+  for(const name of ['Pin','Wheel','Axle','Stringer'])await click(document.querySelector(`[aria-label="Close ${name} tab"]`));
+  await act(async()=>window.dispatchEvent(new window.Event('focus')));
+  harness.calls.length=0;hold=true;
+  await click(row('Wheel'));await click(row('Axle'));
+  assert.deepEqual(titles(),['Rail assembly','Axle']);
+  for(const id of ['axle','wheel'])await act(async()=>pending.get(id)?.());
+  await flush(25);
+  assert.deepEqual(titles(),['Rail assembly','Axle'],'a late response does not bring the replaced preview back');
+  assert.deepEqual(previews(),['Axle']);
+  assert.equal(canvasTabs().at(-1).getAttribute('aria-selected'),'true');
+  await flush(230);await mountWorkbench();
+  assert.deepEqual(previews(),['Axle'],'a preview is still a preview after a restart');
 });
 
 test('filesystem notifications refresh Explorer meshes and external review through a shared watch',async()=>{

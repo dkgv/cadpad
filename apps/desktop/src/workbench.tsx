@@ -18,7 +18,8 @@ import {MAC,alreadyHandled,captureMenuCommand,menuCommand,menuShortcuts,shortcut
 import './workbench.css';
 
 type Area='canvas'|'left'|'right';
-type DocumentTab={kind?:'changes';id:string;workspace:string;name:string;dirty:boolean;projectHome?:boolean;pending?:boolean;opening?:boolean;failure?:string;checkingSource?:boolean;modelEntry?:{entry:string;builder:string;project:string}};
+/** `preview`: opened by browsing Explorer; the next model browsed in the same pane replaces it. */
+type DocumentTab={preview?:boolean;kind?:'changes';id:string;workspace:string;name:string;dirty:boolean;projectHome?:boolean;pending?:boolean;opening?:boolean;failure?:string;checkingSource?:boolean;modelEntry?:{entry:string;builder:string;project:string}};
 type ModelOpen={identity:string;cancelled:boolean;dropped:boolean;reused:boolean;docClosed:boolean;workspace:string;jobId:string;docId:string;promise:Promise<void>};
 function modelJob(job:unknown):{id:string;state:string}|undefined{
   if(!job||typeof job!=='object')return;
@@ -273,6 +274,12 @@ export function Workbench(){
       return {...current,canvas,documents,focus};
     });
   }
+  /** A preview the user worked with becomes a normal tab, which browsing no longer replaces. */
+  function keepTabs(keep:(doc:DocumentTab)=>boolean){
+    update(current=>current.documents.some(doc=>doc.preview&&keep(doc))
+      ?{...current,documents:current.documents.map(doc=>doc.preview&&keep(doc)?{...doc,preview:false}:doc)}:current);
+  }
+  const keepTab=(id:string)=>keepTabs(doc=>doc.id===id);
   function releaseOpen(open:ModelOpen){
     open.cancelled=true;
     if(open.docId&&!open.docClosed){open.docClosed=true;closeDocument(open.docId);}
@@ -345,7 +352,7 @@ export function Workbench(){
       if(projects.current.get(doc.workspace)?.model_parent)stopBuilds(doc.workspace);
     }
   }
-  async function openModel(document:string,entry:string,builder:string,sourceReload?:Promise<void>,repair=false,retryDoc?:string){
+  async function openModel(document:string,entry:string,builder:string,sourceReload?:Promise<void>,repair=false,retryDoc?:string,preview=false){
     const started=performance.now();
     const current=state.current,source=current?.documents.find(doc=>doc.id===document)
       ??(chromeDocument.current?.document.id===document?chromeDocument.current.document:undefined);
@@ -359,18 +366,22 @@ export function Workbench(){
     if(pending&&!pending.cancelled){
       if(current.documents.some(doc=>doc.id===pending.docId)){
         focusDocument(pending.docId);
+        if(!preview)keepTab(pending.docId);
         return pending.promise;
       }
       pending.cancelled=true;
       pending.docClosed=true;
     }
     const allocating=[...openingModels.current.values()].filter(open=>!open.cancelled&&!open.docId).length;
-    if(!existing&&current.documents.length+allocating>=32){setFailure('Close a model tab before opening another.');return;}
+    const pane=groups(current.canvas).find(pane=>pane.tabs.includes(current.focus))||groups(current.canvas)[0];
+    const replaced=preview&&!existing&&!retrying?current.documents.find(doc=>doc.preview&&!doc.dirty&&pane.tabs.includes(doc.id)):undefined;
+    if(!existing&&current.documents.length+allocating-(replaced?1:0)>=32){setFailure('Close a model tab before opening another.');return;}
     const sourceSnapshot=()=>projects.current.get(project)||projects.current.get(root.workspace)||projects.current.get(source.workspace);
     const initialSource=sourceSnapshot();
     if(!initialSource)return;
     if(existing){
       focusDocument(existing.id);
+      if(!preview&&!repair)keepTab(existing.id);
       const view=projects.current.get(existing.workspace);
       const busy=!view||view.activity.some(job=>job.state==='queued'||job.state==='running');
       if(repair?busy:builder!=='$file'||!/\.stl$/i.test(entry)||!initialSource.external_tracking||existing.opening||existing.dirty||busy)return;
@@ -378,23 +389,27 @@ export function Workbench(){
     const open:ModelOpen={identity,cancelled:false,dropped:false,reused:false,docClosed:false,workspace:'',jobId:'',docId:'',promise:Promise.resolve()};
     const timing=measureModelOpen(entry,builder,started,()=>open.reused);
     openingModels.current.set(identity,open);
-    const placeholder:DocumentTab=existing??retrying??{id:dockId(),workspace:project,name:modelTabTitle(undefined,entry,{entry,builder}),dirty:false,pending:true,opening:true,modelEntry:{entry,builder,project}};
+    const placeholder:DocumentTab=existing??retrying??{id:dockId(),workspace:project,name:modelTabTitle(undefined,entry,{entry,builder}),dirty:false,preview,pending:true,opening:true,modelEntry:{entry,builder,project}};
     open.docId=placeholder.id;
     if(!existing)openTimings.current.set(placeholder.id,timing);
-    let preview:Channel<ArrayBuffer>|undefined;
+    let meshPreview:Channel<ArrayBuffer>|undefined;
     if(!existing&&builder==='$file'&&/\.stl$/i.test(entry)){
       const stream=new StlPreviewStream();
       previews.current.set(placeholder.id,{stream,onFrame:()=>timing('preview')});
-      preview=new Channel<ArrayBuffer>();
-      preview.onmessage=chunk=>{
+      meshPreview=new Channel<ArrayBuffer>();
+      meshPreview.onmessage=chunk=>{
         if(!open.cancelled&&state.current?.documents.some(doc=>doc.id===open.docId&&doc.opening))stream.push(chunk);
       };
     }
     if(retrying)update(layout=>({...layout,documents:layout.documents.map(doc=>doc.id===open.docId?{...doc,opening:true,failure:undefined}:doc)}));
-    else if(!existing)update(layout=>{
-      const target=groups(layout.canvas).find(pane=>pane.tabs.includes(layout.focus))||groups(layout.canvas)[0];
-      return {...layout,documents:[...layout.documents,placeholder],canvas:placeTab(layout.canvas,placeholder.id,target.id),focus:placeholder.id};
-    });
+    else if(!existing){
+      update(layout=>{
+        const target=groups(layout.canvas).find(pane=>pane.tabs.includes(layout.focus))||groups(layout.canvas)[0];
+        return {...layout,documents:[...layout.documents,placeholder],canvas:placeTab(layout.canvas,placeholder.id,target.id,'center',replaced?.id),focus:placeholder.id};
+      });
+      // The new tab takes the old preview's place first, so the pane never empties in between.
+      if(replaced){cancelClosedBuilds([replaced.id]);closeDocument(replaced.id);}
+    }
     else update(layout=>({...layout,documents:layout.documents.map(doc=>doc.id===open.docId?{...doc,checkingSource:true}:doc)}));
     const task=(async()=>{
       try{
@@ -409,7 +424,7 @@ export function Workbench(){
           try{result={project:await invoke<Project>('project',{workspace:cached.workspace})};}
           catch{modelViews.current.delete(identity);}
         }
-        result??=await invoke<{project:Project;job:unknown}>('open_project_model',{workspace:sourceProject.workspace_id,revision:sourceProject.revision,entry,builder,cachedView:cachedWorkspace,preview});
+        result??=await invoke<{project:Project;job:unknown}>('open_project_model',{workspace:sourceProject.workspace_id,revision:sourceProject.revision,entry,builder,cachedView:cachedWorkspace,preview:meshPreview});
         timing('backend');
         const job=modelJob(result.job)??modelJob(result.project.activity.find(item=>['queued','running'].includes(item.state))??result.project.activity.at(-1));
         open.workspace=result.project.workspace_id;
@@ -615,9 +630,18 @@ export function Workbench(){
       chatTabs.current=count;
       if(previous>0&&count===0&&state.current?.expanded.includes('assistant'))showTool('assistant',true);
     };
+    // Working in a canvas (orbit, zoom, pick, tools) keeps the model that was only being previewed.
+    const interact=(event:Event)=>{
+      const target=event.target as Element|null;
+      if(!target?.closest?.('[data-dock-area="canvas"] .dock-body'))return;
+      const id=target.closest<HTMLElement>('[data-dock-group]')?.dataset.dockGroup;
+      const active=state.current&&groups(state.current.canvas).find(pane=>pane.id===id)?.active;
+      if(active)keepTab(active);
+    };
+    document.addEventListener('pointerdown',interact,true);document.addEventListener('wheel',interact,{capture:true,passive:true});
     document.addEventListener('pointerdown',remember,true);document.addEventListener('focusin',remember,true);
     document.addEventListener('cadpad-chat-tabs-change',chatsChanged);
-    return()=>{document.removeEventListener('pointerdown',remember,true);document.removeEventListener('focusin',remember,true);document.removeEventListener('cadpad-chat-tabs-change',chatsChanged);};
+    return()=>{document.removeEventListener('pointerdown',interact,true);document.removeEventListener('wheel',interact,true);document.removeEventListener('pointerdown',remember,true);document.removeEventListener('focusin',remember,true);document.removeEventListener('cadpad-chat-tabs-change',chatsChanged);};
   },[]);
   function toggleSection(tool:ToolTab){update(current=>({...current,expanded:current.expanded.includes(tool)?current.expanded.filter(id=>id!==tool):[...current.expanded,tool]}));}
   function showTool(tool:ToolTab,toggle=false){
@@ -643,6 +667,7 @@ export function Workbench(){
       const incoming=(payload?.tabs||[tab]).filter(id=>area==='canvas'?current.documents.some(doc=>doc.id===id):toolIds.includes(id as ToolTab));
       if(!incoming.length||!groups(current[area]).some(g=>g.id===target))return current;
       const active=incoming.includes(tab)?tab:incoming[0];
+      if(area==='canvas')current={...current,documents:current.documents.map(doc=>doc.preview&&incoming.includes(doc.id)?{...doc,preview:false}:doc)};
       const owner=groups(current[area]).find(g=>g.id===target)!;
       // Dragging the only model tab to an edge creates a second camera view.
       if(area==='canvas'&&edge!=='center'&&payload?.kind!=='group'&&incoming.length===1&&owner.tabs.length===1&&owner.tabs[0]===active){
@@ -666,7 +691,7 @@ export function Workbench(){
       const edge=axis==='horizontal'?'right':'bottom';
       if(area==='canvas'){
         const source=current.documents.find(doc=>doc.id===owner.active);if(!source||source.kind==='changes'||current.documents.length>=32)return current;
-        const doc={...source,id:dockId()};return {...current,documents:[...current.documents,doc],canvas:placeTab(current.canvas,doc.id,groupId,edge),focus:doc.id};
+        const doc={...source,id:dockId(),preview:false};return {...current,documents:[...current.documents.map(item=>item.id===source.id&&item.preview?{...item,preview:false}:item),doc],canvas:placeTab(current.canvas,doc.id,groupId,edge),focus:doc.id};
       }
       return current;
     });
@@ -832,14 +857,14 @@ export function Workbench(){
   if(!layout)return failure?<StartupFailure title="Cadpad couldn’t open your workspace" message={failure}/>:<div className="cadpad-startup" role="status"><div className="cadpad-loading"><span className="cadpad-loading-mark" aria-hidden="true"/><span>Opening your workspace…</span></div></div>;
   const activeGroups=groups(layout.canvas),visible=new Set(activeGroups.map(g=>g.active));
   const visibleTools=layout.expanded.filter(id=>groups(layout.left).concat(groups(layout.right)).some(g=>g.tabs.includes(id)));
-  const docs=Object.fromEntries(layout.documents.map(doc=>[doc.id,{id:doc.id,title:doc.name,dirty:doc.dirty,icon:doc.kind==='changes'?'file' as const:'cube' as const}]));
+  const docs=Object.fromEntries(layout.documents.map(doc=>[doc.id,{id:doc.id,title:doc.name,dirty:doc.dirty,preview:doc.preview,icon:doc.kind==='changes'?'file' as const:'cube' as const}]));
   const toolHosts=Object.fromEntries(toolIds.map(id=>[id,host(id)])) as Record<ToolTab,HTMLElement>;
   const canvasHosts=Object.fromEntries(layout.documents.map(doc=>[doc.id,host(doc.kind==='changes'?'$changes':doc.id)]));
   const projectWorkspace=layout.projectWorkspace||focusDoc?.workspace||'';
   const focusWorkspace=focusDoc?.workspace||projectWorkspace;
   chromeId.current=pickChrome(layout.documents,layout.projectWorkspace);
   const area=(name:Area)=>{
-    if(name==='canvas')return <DockArea area="canvas" tree={layout.canvas} tabs={docs} hosts={canvasHosts} focused={activeGroups.find(g=>g.tabs.includes(layout.focus))?.id} onFocus={(group,tab)=>focus('canvas',group,tab)} onChange={tree=>update(current=>({...current,canvas:tree}))} onDrop={(tab,source,group,edge,before)=>drop('canvas',tab,source,group,edge,before)} onClose={ids=>closeTabs('canvas',ids)}/>;
+    if(name==='canvas')return <DockArea area="canvas" tree={layout.canvas} tabs={docs} hosts={canvasHosts} focused={activeGroups.find(g=>g.tabs.includes(layout.focus))?.id} onFocus={(group,tab)=>focus('canvas',group,tab)} onChange={tree=>update(current=>({...current,canvas:tree}))} onDrop={(tab,source,group,edge,before)=>drop('canvas',tab,source,group,edge,before)} onClose={ids=>closeTabs('canvas',ids)} onKeep={keepTab}/>;
     const tree=layout[name],panes=groups(tree).filter(g=>g.tabs.length);
     // Split sidebars use the same directional docking chrome as the canvas.
     if(tree.kind==='split'||panes.length>1)return <DockArea area={name} tree={tree} tabs={toolTabs} hosts={toolHosts} onFocus={(groupId,tab)=>{focus(name,groupId,tab);update(current=>current.expanded.includes(tab as ToolTab)?current:{...current,expanded:[...current.expanded,tab as ToolTab]});}} onChange={next=>update(current=>({...current,[name]:next}))} onDrop={(tab,source,group,edge,before)=>drop(name,tab,source,group,edge,before)} onClose={ids=>closeTabs(name,ids)}/>;
@@ -902,12 +927,17 @@ export function Workbench(){
       return mounted.current.has(doc.id);
     }).map(doc=>{
       const sessionHost:SessionHost={
-        workspaceId:doc.workspace,modelEntry:doc.modelEntry,onOpenModel:(entry,builder,sourceReload)=>openModel(doc.id,entry,builder,sourceReload),
+        workspaceId:doc.workspace,modelEntry:doc.modelEntry,onOpenModel:(entry,builder,sourceReload,preview)=>openModel(doc.id,entry,builder,sourceReload,false,undefined,preview),
+        keepPreview:workspace=>keepTabs(item=>item.workspace===workspace),
         modelViews:knownModelViews,ensureModelView,
         openTiming:openTimings.current.get(doc.id),
         active:doc.id===layout.focus,chrome:doc.id===chromeId.current,visible:visible.has(doc.id),
         projectWorkspace,focusWorkspace,focusModelEntry:focusDoc?.modelEntry,openingModel:focusDoc?.opening||focusDoc?.checkingSource?focusDoc.modelEntry:undefined,focusSelection:selections[focusWorkspace],allSelections,faceCanvases,facePickWaiting,referenceOffset,onReferenceOffset:setReferenceOffset,
-        onSelection:context=>setSelections(current=>({...current,[context.workspace]:context})),initialProject:projects.current.get(doc.workspace),
+        onSelection:context=>{
+          // Selected geometry is offered to the Assistant, so browsing on must not close its canvas.
+          if(context.entities.length)keepTabs(item=>item.workspace===context.workspace);
+          setSelections(current=>({...current,[context.workspace]:context}));
+        },initialProject:projects.current.get(doc.workspace),
         changes:host('$changes'),openChanges,closeChanges,
         header,rail,notices,status,tools:toolHosts,visibleTools,showTool,onOpen:openProject,onOpenWorkspace:workspace=>void openWorkspace(workspace),
         onOpeningSettled:doc.opening?()=>update(current=>({
@@ -937,7 +967,7 @@ export function Workbench(){
             if(!showModel&&prior.name===name&&prior.dirty===dirty&&!entryChanged)return current;
             const documents=current.documents.map(item=>{
               if(item.workspace!==project.workspace_id||item.kind==='changes')return item;
-              const next={...item,name,dirty,projectHome:showModel?false:item.projectHome};
+              const next={...item,name,dirty,preview:item.preview&&!dirty,projectHome:showModel?false:item.projectHome};
               return item.id===doc.id&&modelEntry?{...next,modelEntry}:next;
             });
             if(!showModel)return {...current,documents};

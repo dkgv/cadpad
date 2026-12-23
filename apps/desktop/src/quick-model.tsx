@@ -35,8 +35,8 @@ export function rememberRecentModel(workspace:string,entry:string,builder:string
   try{window.localStorage.setItem(recentKey(workspace),JSON.stringify(recent));}catch{}
 }
 
-export function QuickModelSelector({open,workspace,revision,historyWorkspace=workspace,activeEntry,activeBuilder,busy,onClose,onChoose}:{
-  open:boolean;workspace:string;revision:string;historyWorkspace?:string;activeEntry?:string;activeBuilder?:string;busy?:boolean;onClose:()=>void;/** `part` lists the instance names to select once the model is open. */onChoose:(path:string,builder:string,part?:string[])=>void;
+export function QuickModelSelector({open,workspace,revision,historyWorkspace=workspace,activeEntry,activeBuilder,busy,onClose,onChoose,onRevealFolder}:{
+  open:boolean;workspace:string;revision:string;historyWorkspace?:string;activeEntry?:string;activeBuilder?:string;busy?:boolean;onClose:()=>void;/** `part` lists the instance names to select once the model is open. */onChoose:(path:string,builder:string,part?:string[])=>void;/** Shows a folder in Explorer. */onRevealFolder?:(path:string)=>void;
 }){
   const [query,setQuery]=useState(''),[highlight,setHighlight]=useState(0),[loading,setLoading]=useState(false),[error,setError]=useState('');
   const [models,setModels]=useState<IndexedModel[]>([]);
@@ -44,6 +44,7 @@ export function QuickModelSelector({open,workspace,revision,historyWorkspace=wor
   const popup=useRef<HTMLDivElement>(null),input=useRef<HTMLInputElement>(null);
   const close=useRef(onClose);close.current=onClose;
   const choose=useRef(onChoose);choose.current=onChoose;
+  const revealFolder=useRef(onRevealFolder);revealFolder.current=onRevealFolder;
   const id=useId();
   const catalogEpoch=useSourceCatalogEpoch();
   const search=normalizeFuzzy(query);
@@ -98,8 +99,11 @@ export function QuickModelSelector({open,workspace,revision,historyWorkspace=wor
   },[highlight,open,query,matches.length,nativeRows.length]);
   function select(path:string,builder:string){if(busy)return;choose.current(path,builder);close.current();}
   const opensNative=(row:NativeQuickOpenRow)=>row.kind==='model'||row.kind==='output'||row.kind==='modelFile'||row.kind==='part';
+  // Showing a folder does not open a model, so it works while one is opening.
+  const canChoose=(row:NativeQuickOpenRow)=>row.kind==='folder'?!!onRevealFolder:!busy&&opensNative(row);
   const chooseNative=(row:NativeQuickOpenRow|undefined)=>{
-    if(!row||busy||!opensNative(row))return;
+    if(!row||!canChoose(row))return;
+    if(row.kind==='folder'){close.current();revealFolder.current?.(row.path);return;}
     if(row.instances)choose.current(row.file,'$native',row.instances);
     else choose.current(row.file,'$native');
     close.current();
@@ -123,7 +127,7 @@ export function QuickModelSelector({open,workspace,revision,historyWorkspace=wor
         {!loading&&!error&&nativeCatalog&&nativeRows.map((row,index)=>{
           const current=row.kind!=='part'&&activeEntry===row.file&&(activeBuilder===row.entry||(row.entry==='$native'&&activeBuilder==='$native'));
           const kindLabel=row.kind==='folder'?'folder':row.kind==='modelFile'?'model file':row.kind;
-          return <button key={row.id} id={`${id}-option-${index}`} data-result-index={index} type="button" role="option" aria-selected={current} disabled={busy||!opensNative(row)} className={`quick-model-row ${index===highlight?'highlighted':''}`} title={`${row.detail} · ${kindLabel}`} onPointerMove={()=>setHighlight(index)} onClick={()=>chooseNative(row)}>
+          return <button key={row.id} id={`${id}-option-${index}`} data-result-index={index} type="button" role="option" aria-selected={current} disabled={!canChoose(row)} className={`quick-model-row ${index===highlight?'highlighted':''}`} title={`${row.detail} · ${kindLabel}`} onPointerMove={()=>setHighlight(index)} onClick={()=>chooseNative(row)}>
             <span className="quick-model-copy"><strong>{row.label}</strong><small>{row.detail}</small></span>
             <span className="quick-model-kind">{kindLabel}</span>
             {current&&<span className="quick-model-current">Open</span>}

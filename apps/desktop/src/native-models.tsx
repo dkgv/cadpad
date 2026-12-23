@@ -7,7 +7,7 @@ import React,{useEffect,useMemo,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
 import {invoke} from '@tauri-apps/api/core';
 import {Icon,errorText as describeError} from './ui';
-import {FinderMenu,popupFinderMenu,nativeMenus,unusedFolderName,unusedModelName,resetSourceCatalogCache,FOLDER_DRAG_TYPE} from './source-catalog';
+import {FinderMenu,popupFinderMenu,nativeMenus,unusedFolderName,unusedModelName,resetSourceCatalogCache,FOLDER_DRAG_TYPE,type HistoryModel,type NewItemRequest} from './source-catalog';
 import {writeMentionDrag} from './mention-drag';
 import {
   buildNativeCatalog,flattenNativeCatalog,searchNativeCatalog,nativeRowName,nativeAncestors,findNativeRow,FILE_ENTRY,baseName,parentFolder,
@@ -29,13 +29,21 @@ export type NativeModelsTreeProps={
   status?:IndexStatus;
   /** Bump to scroll to and focus the active row, like Explorer's scope button. */
   revealToken?:number;
+  /** Folder to open, scroll to and focus; `onFolderRevealed` ends the request. */
+  revealFolder?:{path:string}|null;
+  onFolderRevealed?:()=>void;
   /** Rows rendered before "Show more"; large projects render a bounded list. */
   rowLimit?:number;
-  onOpen:(file:string,entry:string)=>void;
+  /** `keep`: double-clicked, so open a normal tab instead of a preview. */
+  onOpen:(file:string,entry:string,keep?:boolean)=>void;
+  /** Adds "Model History…" to the right-click menu of model rows. */
+  onModelHistory?:(model:HistoryModel)=>void;
   onPreview?:(row:NativeCatalogNode)=>void;
   onRelink?:(row:NativeCatalogNode)=>void;
   onMigrate?:(row:NativeCatalogNode)=>void;
-  /** Project workspace; enables the right-click menu (New Model, New Folder, Reveal in Finder). */
+  /** Start naming a new model or folder at the top of the project. */
+  newItem?:NewItemRequest|null;
+  /** Project workspace; enables the right-click menus. */
   workspace?:string;
   /** Called with the path of a model created from the tree, to open it. */
   onNewModel?:(path:string)=>void;
@@ -73,7 +81,7 @@ const startsOpen=(row:NativeCatalogNode)=>row.kind==='model'||row.kind==='output
 
 export function NativeModelsTree({
   mock,active,opening,disabled,query,status=IDLE_INDEX_STATUS,revealToken=0,rowLimit=400,
-  workspace,onOpen,onPreview,onRelink,onMigrate,onNewModel,onReferenceFolder,git,repairs=[],onRepair,managedFiles=[],onManagedAction,onPartsHost,partsRevealToken,
+  workspace,newItem,onOpen,onModelHistory,onPreview,onRelink,onMigrate,onNewModel,onReferenceFolder,git,repairs=[],onRepair,managedFiles=[],onManagedAction,onPartsHost,partsRevealToken,revealFolder,onFolderRevealed,
 }:NativeModelsTreeProps){
   const project=mock.project.id;
   const roots=useMemo(()=>buildNativeCatalog(mock),[mock]);
@@ -84,11 +92,13 @@ export function NativeModelsTree({
   const [menu,setMenu]=useState<string|null>(null);
   const [preview,setPreview]=useState<string|null>(null);
   const [limit,setLimit]=useState(rowLimit);
+  /** Folder row highlighted by a reveal, until focus leaves it. */
+  const [revealedFolder,setRevealedFolder]=useState<string|null>(null);
   const scroller=useRef<HTMLDivElement>(null);
   const superseded=useRef<NativeSelection[]>([]);
   const savedScroll=useRef(0);
   const wasFiltering=useRef(false);
-  const [finderMenu,setFinderMenu]=useState<{path:string;kind:'file'|'folder';x:number;y:number}|null>(null);
+  const [finderMenu,setFinderMenu]=useState<{path:string;kind:'file'|'folder';x:number;y:number;model?:HistoryModel}|null>(null);
   const [draft,setDraft]=useState<{type:'folder'|'model';parent:string;name:string;key:number}|null>(null);
   const [draftBusy,setDraftBusy]=useState(false);
   const draftBusyRef=useRef(false);
@@ -209,7 +219,7 @@ export function NativeModelsTree({
       return {...current,openRows,collapsedRows};
     });
   };
-  const choose=(row:NativeCatalogNode)=>{
+  const choose=(row:NativeCatalogNode,keep=false)=>{
     if(row.kind==='export'||row.kind==='import'){
       setPreview(row.id);onPreview?.(row);return;
     }
@@ -223,7 +233,7 @@ export function NativeModelsTree({
     setState(current=>({...current,selected:next}));
     const chain=nativeAncestors(roots,row.id);
     if(chain)openRowIds([...chain.map(ancestor=>ancestor.id),row.id]);
-    onOpen(next.file,next.entry);
+    onOpen(next.file,next.entry,keep);
   };
 
   /** Folder that holds new files created from `row`: the folder itself, or the row's parent folder. */
@@ -249,6 +259,29 @@ export function NativeModelsTree({
     const ids=[...(nativeAncestors(roots,folder.id)??[]).map(row=>row.id),folder.id];
     setState(current=>({...current,openRows:[...new Set([...current.openRows,...ids])],collapsedRows:current.collapsedRows.filter(id=>!ids.includes(id))}));
   };
+  // Runs after every commit: the row appears only once the filter is cleared, its
+  // branch is open and the Explorer panel and Models section are visible.
+  useEffect(()=>{
+    if(!revealFolder||filtering)return;
+    const folder=findFolder(roots,revealFolder.path);
+    if(!folder){onFolderRevealed?.();return;}
+    if(!openIds.has(folder.id)){openFolder(folder.path);return;}
+    const node=scroller.current;
+    const row=[...node?.querySelectorAll<HTMLElement>('.native-row')??[]].find(item=>item.dataset.rowId===folder.id);
+    const button=row?.querySelector<HTMLElement>('[data-native-row]');
+    if(!node||!row||!button){
+      if(rows.hidden>0)setLimit(value=>value+rowLimit);
+      else openFolder(folder.path);
+      return;
+    }
+    // Focus is refused while the panel or section is still hidden; the next commit retries.
+    button.focus({preventScroll:true});
+    if(document.activeElement!==button)return;
+    const pane=node.getBoundingClientRect(),line=button.getBoundingClientRect();
+    node.scrollTop=Math.max(0,node.scrollTop+(line.top+line.bottom)/2-(pane.top+pane.bottom)/2);
+    setRevealedFolder(folder.id);
+    onFolderRevealed?.();
+  });
   const startDraft=(type:'folder'|'model',path:string,kind:'file'|'folder')=>{
     setFinderMenu(null);
     setMenu(null);
@@ -258,6 +291,12 @@ export function NativeModelsTree({
     openFolder(parent);
     setDraft({type,parent,name,key:Date.now()});
   };
+  const newItemSeen=useRef(newItem?.token);
+  useEffect(()=>{
+    if(!newItem||newItemSeen.current===newItem.token)return;
+    newItemSeen.current=newItem.token;
+    startDraft(newItem.kind,'','folder');
+  },[newItem?.token]);
   const reveal=(path:string)=>{
     setFinderMenu(null);
     setMenu(null);
@@ -298,6 +337,12 @@ export function NativeModelsTree({
     draftInput.current?.setSelectionRange(0,dot>0?dot:name.length);
   },[draft?.key]);
   const rowFilePath=(row:NativeCatalogNode)=>row.kind==='folder'?row.path:row.file||row.path;
+  /** Rows that open as a model: not folders, legacy sources or missing files. */
+  const historyModel=(row:NativeCatalogNode):HistoryModel|undefined=>{
+    if(row.kind==='folder'||row.kind==='legacy'||row.missing)return undefined;
+    const asset=row.kind==='export'||row.kind==='import';
+    return {entry:asset?row.path:row.file,builder:asset?FILE_ENTRY:row.entry,name:row.label};
+  };
   const showFinderMenu=(event:React.MouseEvent,row:NativeCatalogNode)=>{
     if(!workspace)return;
     const path=rowFilePath(row);
@@ -308,11 +353,13 @@ export function NativeModelsTree({
     const x=event.clientX,y=event.clientY;
     setFileError('');
     setMenu(null);
+    const model=historyModel(row);
     if(nativeMenus){
-      void popupFinderMenu(()=>startDraft('model',path,kind),()=>startDraft('folder',path,kind),()=>reveal(path)).catch(()=>setFinderMenu({path,kind,x,y}));
+      const history=model&&onModelHistory?()=>onModelHistory(model):undefined;
+      void popupFinderMenu(kind==='folder'?()=>startDraft('model',path,kind):undefined,kind==='folder'?()=>startDraft('folder',path,kind):undefined,()=>reveal(path),history).catch(()=>setFinderMenu({path,kind,x,y,model}));
       return;
     }
-    setFinderMenu({path,kind,x,y});
+    setFinderMenu({path,kind,x,y,model});
   };
   const rowDrag=(row:NativeCatalogNode):React.HTMLAttributes<HTMLElement>=>{
     const path=rowFilePath(row);
@@ -367,9 +414,10 @@ export function NativeModelsTree({
         aria-expanded={open} aria-current={current} onClick={()=>setOpen(row,!open)}>{label}{mark?<i className="git-dot" aria-hidden="true"/>:null}</button>
       :<button type="button" className={`library-part-link${mark?` ${mark}`:''}`} data-native-row={row.id} data-row-id={row.id} aria-label={change?nativeRowName(row)+', '+GIT_LABEL[change]:nativeRowName(row)} title={change?`${row.path} · ${GIT_LABEL[change]}`:row.path} disabled={disabled&&!row.readOnlyReason}
         aria-current={current} aria-busy={busy||undefined} aria-pressed={preview===row.id?true:undefined}
-        onClick={()=>choose(row)}>{label}{mark?<i className="git-dot" aria-hidden="true"/>:null}</button>;
-    return <li key={row.id} tabIndex={-1} className={`native-row native-row-${row.kind}${current?' selected':''}${row.missing?' is-missing':''}${isBroken(row)?' is-broken':''}`}
+        onClick={event=>choose(row,event.detail>1)}>{label}{mark?<i className="git-dot" aria-hidden="true"/>:null}</button>;
+    return <li key={row.id} tabIndex={-1} className={`native-row native-row-${row.kind}${current?' selected':''}${revealedFolder===row.id?' is-revealed':''}${row.missing?' is-missing':''}${isBroken(row)?' is-broken':''}`}
       data-row-id={row.id} data-depth={row.depth} data-kind={row.kind} style={{paddingLeft:`${row.depth*12}px`}}
+      onBlur={revealedFolder===row.id?event=>{if(!event.currentTarget.contains(event.relatedTarget))setRevealedFolder(null);}:undefined}
       onContextMenu={event=>showFinderMenu(event,row)} {...rowDrag(row)}>
       <div className="native-row-line">
         {disclosure}
@@ -409,8 +457,9 @@ export function NativeModelsTree({
     return out;
   };
   const finderMenuNode=finderMenu&&createPortal(<FinderMenu x={finderMenu.x} y={finderMenu.y}
-    onNewModel={()=>startDraft('model',finderMenu.path,finderMenu.kind)} onNewFolder={()=>startDraft('folder',finderMenu.path,finderMenu.kind)}
-    onReveal={()=>reveal(finderMenu.path)} onDismiss={()=>setFinderMenu(null)}/>,document.body);
+    onNewModel={finderMenu.kind==='folder'?()=>startDraft('model',finderMenu.path,finderMenu.kind):undefined} onNewFolder={finderMenu.kind==='folder'?()=>startDraft('folder',finderMenu.path,finderMenu.kind):undefined}
+    onReveal={()=>reveal(finderMenu.path)} onDismiss={()=>setFinderMenu(null)}
+    onModelHistory={finderMenu.model&&onModelHistory?()=>{const model=finderMenu.model!;setFinderMenu(null);onModelHistory(model);}:undefined}/>,document.body);
 
   const statusText=indexStatusText(status);
   const errorText=indexErrorText(status);

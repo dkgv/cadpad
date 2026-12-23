@@ -66,7 +66,7 @@ test('Models renders the native catalog with grouping, indentation, disclosure, 
   const opened=[];
   const mock=project('order-project');
   try{
-    await act(async()=>root.render(React.createElement(NativeModelsTree,{mock,onOpen:(...args)=>opened.push(args)})));
+    await act(async()=>root.render(React.createElement(NativeModelsTree,{mock,onOpen:(file,entry)=>opened.push([file,entry])})));
     assert.deepEqual(labels(),['assets','cad','legacy','out'],'folders sort alphabetically and start collapsed');
     assert.equal(btn('$folder').textContent,'assets');
     const cadFolder=rowOf('order-project|cad#$folder');
@@ -119,7 +119,7 @@ test('one-click open selects the output and keeps the active row revealed',async
   const root=createRoot(document.getElementById('root'));
   const opened=[];
   const mock=project('open-project');
-  const props={mock,onOpen:(...args)=>opened.push(args)};
+  const props={mock,onOpen:(file,entry)=>opened.push([file,entry])};
   try{
     // The active model sits in a folder that was never expanded by hand.
     await act(async()=>root.render(React.createElement(NativeModelsTree,{...props,active:{file:'cad/rotor/rotor.cadpad',entry:'blade'}})));
@@ -398,7 +398,7 @@ test('quick open finds files, folders, models and outputs and reveals them in Mo
 test('Explorer renders the native catalog under Models and persists section state per project',async()=>{
   const root=createRoot(document.getElementById('root'));
   const opened=[];
-  const explorer={workspace:'native-ws',revision:'r1',parts:[],hidden:new Set(),onChooseBuilder:(...args)=>opened.push(args),onSelect:()=>{},onToggleVisibility:()=>{},onShowAll:()=>{}};
+  const explorer={workspace:'native-ws',revision:'r1',parts:[],hidden:new Set(),onChooseBuilder:(file,entry)=>opened.push([file,entry]),onSelect:()=>{},onToggleVisibility:()=>{},onShowAll:()=>{}};
   try{
     await act(async()=>root.render(React.createElement(ProjectExplorer,{...explorer,nativeCatalog:drone,nativeModel:React.createElement('p',{className:'native-model-steps'},'Steps')})));
     assert.ok(document.querySelector('[aria-label="Native models"]'),'the Models section renders the native catalog');
@@ -423,6 +423,12 @@ test('Explorer renders the native catalog under Models and persists section stat
     await act(async()=>root.render(React.createElement(ProjectExplorer,{...explorer,nativeCatalog:drone,nativeModel:React.createElement('p',{className:'native-model-steps'},'Steps')})));
     assert.ok(rowOf('drone|cad/frame.cadpad#frame'),'the reopened project keeps its expansion and selection');
     assert.equal(document.querySelector('.project-explorer>.sidebar-content-sections>.sidebar-section>div[id]').hidden,true,'a collapsed section stays collapsed');
+    for(const [label,field] of [['New Model','New model name'],['New Folder','New folder name']]){
+      await click(document.querySelector('[aria-label="New model or folder"]'));
+      await click([...document.querySelectorAll('[role="menuitem"]')].find(item=>item.textContent===label));
+      assert.ok(document.querySelector(`[aria-label="${field}"]`),`${label} starts naming at the top of the project`);
+      assert.equal(document.querySelector('.project-explorer>.sidebar-content-sections>.sidebar-section>div[id]').hidden,false,'the Models section opens to show the name field');
+    }
   }finally{await act(async()=>root.unmount());dom.window.close();await rm(directory,{recursive:true,force:true});delete globalThis.__nativeModelsInvoke;}
 });
 
@@ -431,7 +437,7 @@ test('a model that cannot be built stays clickable and explains why instead of o
   const opened=[];
   const mock={project:{id:'broken-project',name:'Broken'},folders:[],models:[{path:'gear.cadpad',outputs:[{id:'$native',name:'Gear'}],readOnlyReason:'INVALID_PROFILE: polygon profile needs 3 to 256 points'}]};
   try{
-    await act(async()=>root.render(React.createElement(NativeModelsTree,{mock,onOpen:(...args)=>opened.push(args)})));
+    await act(async()=>root.render(React.createElement(NativeModelsTree,{mock,onOpen:(file,entry)=>opened.push([file,entry])})));
     assert.deepEqual(labels(),['Gear'],'a single-model file shows the model without a file row');
     const row=btn('broken-project|gear.cadpad#$native');
     assert.equal(row.disabled,false,'the row is not silently disabled');
