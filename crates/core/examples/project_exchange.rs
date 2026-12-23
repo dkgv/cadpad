@@ -8,9 +8,11 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path, path::PathBuf, time::Duration};
 
 /// Loft and thread models: their geometry hashes differ between systems.
-const MODELS: [(&str, &str); 3] = [
+const MODELS: [(&str, &str); 4] = [
     ("screw.cadpad", include_str!("../../../fixtures/procedural/stringer_crank_screw.cadpad")),
     ("parts/løft é.cadpad", include_str!("../../../fixtures/procedural/schema/valid_loft_sections.cadpad")),
+    // The same letter as two characters, as some macOS programs write it.
+    ("parts/cafe\u{301}.cadpad", include_str!("../../../fixtures/procedural/schema/valid_path_helix.cadpad")),
     ("parts/deep/helix.cadpad", include_str!("../../../fixtures/procedural/schema/valid_path_helix.cadpad")),
 ];
 
