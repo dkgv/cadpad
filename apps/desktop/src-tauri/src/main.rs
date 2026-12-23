@@ -14,6 +14,7 @@ use builtin::{
     set_agent_turn_timeout,
 };
 mod files;
+mod hub;
 mod git_status;
 mod project_watch;
 mod subscriptions;
@@ -453,7 +454,10 @@ fn main() {
             cloud_job,
             cloud_prepare_variants,
             cloud_import_variant,
-            cloud_rate_generation
+            cloud_rate_generation,
+            hub::hub_listing,
+            hub::publish_to_hub,
+            hub::open_hub_listing
         ])
         .run(tauri::generate_context!())
         .expect("Cadpad failed to launch");

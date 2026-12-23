@@ -19,6 +19,7 @@ pub mod events;
 mod exports;
 pub mod geometry;
 mod geometry_cache;
+pub mod hub;
 pub mod kinematics;
 pub mod mates;
 pub mod mesh_canonical;

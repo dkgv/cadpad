@@ -943,7 +943,7 @@ async fn folder_path(app: &AppHandle, title: &str) -> Result<Option<PathBuf>, Va
         .map(|path| path.into_path().map_err(dialog_error))
         .transpose()
 }
-async fn prepare_export(
+pub(crate) async fn prepare_export(
     core: &Core,
     workspace: &str,
     revision: &str,

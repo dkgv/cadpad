@@ -1,5 +1,8 @@
 //! Cadpad cloud API client: account, browser sign-in, the assistant endpoint
 //! and image → CAD generation via cadpad-backend.
+mod hub;
+pub use hub::{Listing, Published};
+
 use crate::credentials::{Credentials, Secret};
 use cadpad_core::{Error, Result};
 use reqwest::multipart::{Form, Part};

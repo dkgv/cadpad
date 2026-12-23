@@ -45,6 +45,7 @@ import {resetSourceCatalogCache} from './source-catalog';
 import {QuickModelSelector} from './quick-model';
 import {PART_FOCUS_EVENT,requestPartFocus,takePartFocus} from './part-focus';
 import {ExportDialog,type ExportChoice,type ExportFormat,type PlatePart} from './export-dialog';
+import {PublishDialog,type PublishTarget} from './publish-dialog';
 import {CloudVariantsDialog,modelFileStem,uniqueModelPath,type CloudDestination,type CloudFeedback,type CloudVariant} from './cloud-variants-dialog';
 import {MigrationAssistant,buildMigrationPrompt,type LegacyProjectScan,type MigrationDestination,type MigrationStage} from './migration-assistant';
 import {LiveReply,FinishedReply,Markdown,ChatLinks,type AgentStep} from './agent-steps';
@@ -2000,6 +2001,19 @@ export function App({host}:{host?:SessionHost}={}) {
     }
     await saveExport({workspace:current.workspace_id,revision:current.revision,format,poseVersion:currentMotion.current?.pose_version});
   }
+  const [publishTarget,setPublishTarget]=useState<PublishTarget|null>(null);
+  async function publishModel(){
+    const model=exportCurrentModel();
+    if(!model){setError('Open a model to publish it.');return;}
+    try{
+      const {project:resolved,poseVersion}=await exportProject(model);
+      setPublishTarget({workspace:resolved.workspace_id,revision:resolved.revision,poseVersion,entry:model.entry,builder:model.builder,thumbnailWorkspace:currentProject.current?.workspace_id});
+    }catch(error){setError(errorSummary(message(error)));}
+  }
+  function exportCurrentModel():ExportChoice|undefined{
+    const open=hostRef.current?.focusModelEntry??hostRef.current?.modelEntry??currentProject.current?.model_entry;
+    return open?{entry:open.entry,builder:open.builder,name:open.entry.split('/').pop()||open.entry}:undefined;
+  }
   const [exportOpen,setExportOpen]=useState(false);
   const [exportPreset,setExportPreset]=useState<ExportFormat|undefined>();
   const [exportBusy,setExportBusy]=useState(false);
@@ -2387,6 +2401,7 @@ export function App({host}:{host?:SessionHost}={}) {
       case 'export-step':void download('STEP');break;
       case 'export-stl':void download('STL');break;
       case 'export-3mf':setExportPreset('3MF');setExportFailure('');setExportOpen(true);break;
+      case 'publish':void publishModel();break;
       case 'undo':if(document.activeElement?.matches('input:not([type=range]):not([type=checkbox]),textarea,[contenteditable=true]')){document.execCommand?.('undo');}else if(!working&&project?.activity.some(job=>job.state==='succeeded'))void run('undo');break;
       case 'select-face':setSelectionMode('face');break;case 'select-edge':setSelectionMode('edge');break;case 'select-part':setSelectionMode('part');break;
       case 'select-fill':setFillSelection(value=>!value);break;
@@ -2514,6 +2529,7 @@ export function App({host}:{host?:SessionHost}={}) {
       <div className="titlebar-tools">
         <ModelHistory entries={modelHistory} disabled={working} onUndo={()=>void run('undo')} onRestore={target=>void run('restore_checkpoint',{target})}/>
         {external?.changed&&<button type="button" className="external-changes-trigger" aria-label="Review files changed outside Cadpad" onClick={()=>{if(host)host.openChanges();else setExternalReviewOpen(true);}}><Icon name="file" size={14}/>Files changed <span>{Object.keys(external.changes).length}</span></button>}
+        <button type="button" className="titlebar-assistant" aria-label="Publish model to Hub" title="Publish to Hub" aria-expanded={!!publishTarget} disabled={!project} onClick={()=>void publishModel()}><Icon name="arrowUp" size={16}/><span>Publish</span></button>
         <button type="button" className="titlebar-assistant" aria-label="Export models" title="Export" aria-expanded={exportOpen} disabled={!project} onClick={()=>{setExportPreset(undefined);setExportOpen(true);}}><Icon name="export" size={16}/><span>Export</span></button>
         <button id="tab-assistant" className="titlebar-assistant" aria-label="Toggle Assistant panel" title="Toggle Assistant" aria-controls="panel-assistant-dock" aria-expanded={host?host.visibleTools.includes('assistant'):assistantOpen} onClick={()=>{if(host)host.showTool('assistant',true);else setAssistantOpen(!assistantOpen);setFocusedTool('assistant');}}><Icon name="chat" size={16}/><span>Assistant</span></button>
       </div>
@@ -2915,6 +2931,7 @@ export function App({host}:{host?:SessionHost}={}) {
   const restoreDialog=(pendingRestore&&<ConfirmDialog title="Revert changes?" message={`Revert the model changes this chat made from this message on? Changes from other chats and your own edits are kept. This message and all later replies will be removed.${componentNote('reverts',componentsFrom(pendingRestore.chatId,pendingRestore.index))}`} confirmLabel={restoringMessage?'Reverting…':'Revert'} busy={restoringMessage} onConfirm={()=>void confirmMessageRestore()} onCancel={()=>{if(!restoringMessage)setPendingRestore(null);}}/>)
     ||(revertConflict&&<ConfirmDialog title={revertConflict.keep?'Can’t undo these changes':'Changes overlap'} message={revertConflict.keep?`${revertConflict.text} Keep the model as it is and send the edited message?`:`${revertConflict.text} Restore the whole model to its state before this message instead? That also removes the later changes.${componentNote('restores',revertConflict.components)}`} confirmLabel={revertConflict.keep?(resolvingConflict?'Sending…':'Keep and send'):resolvingConflict?'Restoring…':'Restore everything'} busy={resolvingConflict} onConfirm={()=>void confirmRevertConflict()} onCancel={()=>{if(!resolvingConflict)setRevertConflict(null);}}/>);
   const exportCurrent=host?.focusModelEntry??host?.modelEntry??project?.model_entry??undefined;
+  const publishDialog=publishTarget&&<PublishDialog target={publishTarget} signedIn={cloudSettings?cloudSettings.configured:null} signingIn={signingInCloud} onSignIn={()=>void signInCloud()} onClose={()=>setPublishTarget(null)}/>;
   const exportDialog=project?<ExportDialog open={exportOpen} workspace={project.workspace_id} revision={project.revision} currentEntry={exportCurrent?.entry} currentBuilder={exportCurrent?.builder} initialFormat={exportPreset} busy={exportBusy} cancelling={exportCancelling} status={exportStatusText} progress={exportProgress} failure={exportFailure} loadParts={loadExportParts} onClose={()=>{if(!exportBusy){setExportFailure('');setExportOpen(false);}}} onCancelExport={requestExportCancel} onExport={(models,format,plates)=>{void exportSelection(models,format,plates);}}/>:null;
   const cloudDialog=cloudChoice?<CloudVariantsDialog key={cloudChoice.token} image={cloudChoice.image} preparing={cloudChoice.preparing} variants={cloudChoice.variants} failure={cloudChoice.failure} projectName={project?.project_directory?(project.name||'this project'):undefined} folders={folderOptions} takenPaths={projectPaths} defaultName={cloudChoice.image?.name??'generated-model'} busy={cloudChoice.creating} onClose={()=>{if(!cloudChoice.creating)closeCloudChoice();}} onCreate={(variant,destination,feedback)=>void createFromCloudChoice(variant,destination,feedback)} onNone={noneFitCloudChoice}/>:null;
   const quickModel=project&&<QuickModelSelector open={quickModelOpen} workspace={project.workspace_id} revision={project.revision} historyWorkspace={host?.projectWorkspace} activeEntry={(host?.focusModelEntry??host?.modelEntry)?.entry} activeBuilder={(host?.focusModelEntry??host?.modelEntry)?.builder} busy={modelPickerBusy} onClose={()=>setQuickModelOpen(false)} onChoose={(entry,builder,part)=>{
@@ -2965,7 +2982,7 @@ export function App({host}:{host?:SessionHost}={}) {
     {host.chrome&&createPortal(requirementsPanel,host.tools.test,'test')}
     {host.chrome&&createPortal(imagePanel,host.tools.image,'image')}
     {host.chrome&&createPortal(assistantPanel,host.tools.assistant)}
-    {host.chrome&&exportDialog}
+    {host.chrome&&exportDialog}{publishDialog}
     {host.chrome&&cloudDialog}
     {host.chrome&&exportNote&&createPortal(<Toast message={exportNote} onDismiss={()=>setExportNote('')}/>,document.body)}
     {host.chrome&&host.status&&createPortal(statusIndicator,host.status)}
@@ -2994,6 +3011,6 @@ export function App({host}:{host?:SessionHost}={}) {
       {assistantPanel}
     </main>
     <StatusBar>{statusIndicator}{modelStatus}</StatusBar>
-    {externalReview}{dialogs}{quickModel}{exportDialog}{cloudDialog}{exportNote&&<Toast message={exportNote} onDismiss={()=>setExportNote('')}/>}{restoreDialog}{providerDialog}{migrationDialog}
+    {externalReview}{dialogs}{quickModel}{exportDialog}{publishDialog}{cloudDialog}{exportNote&&<Toast message={exportNote} onDismiss={()=>setExportNote('')}/>}{restoreDialog}{providerDialog}{migrationDialog}
   </div>;
 }

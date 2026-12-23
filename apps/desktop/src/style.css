@@ -1295,3 +1295,15 @@ button.reference-group-title.is-link:hover .reference-group-part{text-decoration
 .chat-message.user .message-images>.message-image-trigger{margin:0}
 .chat-message.user>.message-references{margin-top:8px;padding:8px 0 0;border-top:1px solid color-mix(in srgb,var(--text) 16%,transparent)}
 .chat-message.user>.message-references~.message-references{padding-top:0;border-top:0}
+.publish-dialog{width:min(460px,100%);height:auto;max-height:86vh;outline:none}
+.publish-dialog form{display:flex;flex-direction:column;min-height:0}
+.publish-dialog form>footer{display:flex;align-items:center;gap:12px;padding:10px 14px;border-top:1px solid var(--line)}
+.publish-body{display:flex;flex-direction:column;gap:12px;padding:14px;overflow:auto}
+.publish-body label{display:flex;flex-direction:column;gap:5px;font-size:12px;font-weight:500}
+.publish-body input,.publish-body textarea{width:100%;padding:7px 9px;border:1px solid var(--border);border-radius:8px;background:var(--input-bg);font-weight:400;resize:vertical}
+.publish-body p{margin:0;font-size:12px;line-height:1.5;color:var(--muted)}
+.publish-body p.export-failure{color:var(--danger-text)}
+.publish-body .text-button{display:inline;min-height:0;padding:0;border:0;background:none;color:var(--selected-text);font-size:inherit}
+.publish-preview{display:grid;place-items:center;height:150px;border-radius:9px;background:var(--soft);overflow:hidden}
+.publish-preview canvas,.publish-preview img{max-height:150px}
+.publish-url{word-break:break-all;color:var(--text);user-select:text}

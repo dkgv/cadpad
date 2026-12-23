@@ -75,6 +75,7 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
         true,
         &[&export_step, &export_stl, &export_3mf],
     )?;
+    let publish = action("publish", "Publish to Hub…", None)?;
     let rebuild = action("rebuild", "Rebuild Model", Some("CmdOrCtrl+R"))?;
     let close_tab = action("close-tab", "Close Tab", Some("CmdOrCtrl+W"))?;
     let file = Submenu::with_items(
@@ -92,6 +93,7 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
             &import,
             &model_from_image,
             &export,
+            &publish,
             &PredefinedMenuItem::separator(app)?,
             &close_tab,
         ],
@@ -371,9 +373,8 @@ fn enabled(id: &str, status: &MenuStatus) -> bool {
         "split-right" | "split-down" => status.has_project,
         "save" | "save-as" => status.has_project && !status.busy,
         "import" | "model-from-image" | "rebuild" => status.has_project && !status.working,
-        "export-step" | "export-stl" | "export-3mf" | "fit" | "iso" | "front" | "top" | "right" => {
-            status.has_parts
-        }
+        "export-step" | "export-stl" | "export-3mf" | "publish" | "fit" | "iso" | "front" | "top"
+        | "right" => status.has_parts,
         "undo" => status.editing || status.can_undo && !status.working,
         "isolate" => status.has_parts && status.has_selection,
         "show-all" => status.has_parts && status.has_hidden_parts,
@@ -599,6 +600,7 @@ mod tests {
             "export-step",
             "export-stl",
             "export-3mf",
+            "publish",
         ] {
             assert!(enabled(id, &status), "{id}");
         }
@@ -632,7 +634,7 @@ mod tests {
         status.working = false;
         status.can_undo = true;
         assert!(enabled("undo", &status));
-        for id in ["save", "export-step", "export-stl", "export-3mf", "fit"] {
+        for id in ["save", "export-step", "export-stl", "export-3mf", "publish", "fit"] {
             assert!(!enabled(id, &status), "{id}");
         }
     }
