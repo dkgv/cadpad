@@ -1,10 +1,31 @@
 //! Platform enforcement belongs to the native launcher, before the worker executes.
 use crate::{
-    Error, Result,
+    Result,
     worker::{Containment, WorkerConfig},
 };
 use std::path::Path;
 use tokio::process::Command;
+
+#[cfg(target_os = "macos")]
+#[path = "containment/macos.rs"]
+mod platform;
+// Linux and Windows cannot express the policy as a wrapper command. The trusted
+// guardian applies it to the worker it starts; this side only selects the roots.
+#[cfg(any(target_os = "linux", windows))]
+#[path = "containment/guarded.rs"]
+mod platform;
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+mod platform {
+    use super::*;
+    pub(super) fn command(_: &WorkerConfig, _: &Path, _: Option<&Path>) -> Result<Command> {
+        Err(crate::Error::domain(
+            "CONTAINMENT_UNAVAILABLE",
+            "Contained CAD execution is not supported on this operating system",
+        ))
+    }
+}
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) use platform::guardian_args;
 
 pub(crate) fn command(
     config: &WorkerConfig,
@@ -14,88 +35,5 @@ pub(crate) fn command(
     if config.containment == Containment::UncontainedForTrustedTests {
         return Ok(Command::new(&config.executable));
     }
-    #[cfg(target_os = "macos")]
-    {
-        macos(config, cache, source)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (cache, source);
-        Err(Error::domain(
-            "CONTAINMENT_UNAVAILABLE",
-            "Contained CAD execution is currently supported on macOS only",
-        ))
-    }
-}
-#[cfg(target_os = "macos")]
-fn parameter(command: &mut Command, key: &str, path: &Path) -> Result<()> {
-    let value = path.to_str().ok_or_else(|| {
-        Error::domain(
-            "CONTAINMENT_UNAVAILABLE",
-            "Sandbox paths must be valid UTF-8",
-        )
-    })?;
-    // Values are separate -D arguments; they are never evaluated as profile text.
-    command.arg("-D").arg(format!("{key}={value}"));
-    Ok(())
-}
-#[cfg(target_os = "macos")]
-fn macos(config: &WorkerConfig, cache: &Path, source: Option<&Path>) -> Result<Command> {
-    let invoked = if config.executable.is_absolute() {
-        config.executable.clone()
-    } else {
-        std::env::current_dir()?.join(&config.executable)
-    };
-    let executable = invoked.canonicalize()?;
-    let cache = cache.canonicalize()?;
-    let mut runtime = vec![
-        executable
-            .parent()
-            .ok_or_else(|| {
-                Error::domain("CONTAINMENT_UNAVAILABLE", "Missing bundled runtime root")
-            })?
-            .to_path_buf(),
-    ];
-    let source = source.map(Path::canonicalize).transpose()?;
-    if runtime
-        .iter()
-        .chain(source.iter())
-        .any(|root| root.parent().is_none() || cache.starts_with(root) || root.starts_with(&cache))
-    {
-        return Err(Error::domain(
-            "CONTAINMENT_UNAVAILABLE",
-            "Runtime, immutable inputs and writable cache must have separate roots",
-        ));
-    }
-    runtime.sort();
-    runtime.dedup();
-    let mut profile = String::from(include_str!("containment.sbpl"));
-    let mut command = Command::new("/usr/bin/sandbox-exec");
-    command.env_clear();
-    parameter(&mut command, "EXECUTABLE", &executable)?;
-    parameter(&mut command, "CACHE", &cache)?;
-    for (index, root) in runtime.iter().enumerate() {
-        let name = format!("RUNTIME_{index}");
-        parameter(&mut command, &name, root)?;
-        profile.push_str(&format!(
-            "\n(allow file-read* file-map-executable (subpath (param \"{name}\")))\n"
-        ));
-    }
-    if let Some(source) = source {
-        parameter(&mut command, "SOURCE", &source)?;
-        profile.push_str("\n(allow file-read* (subpath (param \"SOURCE\")))\n");
-    }
-    let home = cache.join(".sandbox-home");
-    let temporary = cache.join(".sandbox-tmp");
-    std::fs::create_dir_all(&home)?;
-    std::fs::create_dir_all(&temporary)?;
-    command
-        .arg("-p")
-        .arg(profile)
-        .arg(&config.executable)
-        .current_dir(&cache)
-        .env("HOME", &home)
-        .env("TMPDIR", &temporary)
-        .env("XDG_CACHE_HOME", home.join(".cache"));
-    Ok(command)
+    platform::command(config, cache, source)
 }

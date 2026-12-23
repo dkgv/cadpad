@@ -1,0 +1,75 @@
+//! macOS worker sandbox: `sandbox-exec` with the policy in `containment.sbpl`.
+use crate::{Error, Result, worker::WorkerConfig};
+use std::path::Path;
+use tokio::process::Command;
+
+fn parameter(command: &mut Command, key: &str, path: &Path) -> Result<()> {
+    let value = path.to_str().ok_or_else(|| {
+        Error::domain(
+            "CONTAINMENT_UNAVAILABLE",
+            "Sandbox paths must be valid UTF-8",
+        )
+    })?;
+    // Values are separate -D arguments; they are never evaluated as profile text.
+    command.arg("-D").arg(format!("{key}={value}"));
+    Ok(())
+}
+pub(super) fn command(config: &WorkerConfig, cache: &Path, source: Option<&Path>) -> Result<Command> {
+    let invoked = if config.executable.is_absolute() {
+        config.executable.clone()
+    } else {
+        std::env::current_dir()?.join(&config.executable)
+    };
+    let executable = invoked.canonicalize()?;
+    let cache = cache.canonicalize()?;
+    let mut runtime = vec![
+        executable
+            .parent()
+            .ok_or_else(|| {
+                Error::domain("CONTAINMENT_UNAVAILABLE", "Missing bundled runtime root")
+            })?
+            .to_path_buf(),
+    ];
+    let source = source.map(Path::canonicalize).transpose()?;
+    if runtime
+        .iter()
+        .chain(source.iter())
+        .any(|root| root.parent().is_none() || cache.starts_with(root) || root.starts_with(&cache))
+    {
+        return Err(Error::domain(
+            "CONTAINMENT_UNAVAILABLE",
+            "Runtime, immutable inputs and writable cache must have separate roots",
+        ));
+    }
+    runtime.sort();
+    runtime.dedup();
+    let mut profile = String::from(include_str!("../containment.sbpl"));
+    let mut command = Command::new("/usr/bin/sandbox-exec");
+    command.env_clear();
+    parameter(&mut command, "EXECUTABLE", &executable)?;
+    parameter(&mut command, "CACHE", &cache)?;
+    for (index, root) in runtime.iter().enumerate() {
+        let name = format!("RUNTIME_{index}");
+        parameter(&mut command, &name, root)?;
+        profile.push_str(&format!(
+            "\n(allow file-read* file-map-executable (subpath (param \"{name}\")))\n"
+        ));
+    }
+    if let Some(source) = source {
+        parameter(&mut command, "SOURCE", &source)?;
+        profile.push_str("\n(allow file-read* (subpath (param \"SOURCE\")))\n");
+    }
+    let home = cache.join(".sandbox-home");
+    let temporary = cache.join(".sandbox-tmp");
+    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(&temporary)?;
+    command
+        .arg("-p")
+        .arg(profile)
+        .arg(&config.executable)
+        .current_dir(&cache)
+        .env("HOME", &home)
+        .env("TMPDIR", &temporary)
+        .env("XDG_CACHE_HOME", home.join(".cache"));
+    Ok(command)
+}

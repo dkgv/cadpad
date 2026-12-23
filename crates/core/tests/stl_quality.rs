@@ -35,7 +35,7 @@ fn stl_triangles(bytes: &[u8]) -> Vec<[f32; 9]> {
 /// own geometry times the scale and nothing else, the source file and the
 /// edited mesh digest do not change, and undo, redo and a cold reopen replay to
 /// the same bytes.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[tokio::test]
 async fn export_stl_scales_the_copy_and_leaves_the_edited_source_unchanged() {
     use cadpad_core::mesh_ops::asset::validate_stl;

@@ -34,11 +34,13 @@ impl WorkerConfig {
         ) {
             directory = directory.parent().unwrap_or(directory);
         }
-        let sibling = directory.join("cadpad-worker-guard");
+        let sibling = directory.join(crate::platform::executable_name("cadpad-worker-guard"));
         if sibling.is_file() {
             return sibling;
         }
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/cadpad-worker-guard")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/debug")
+            .join(crate::platform::executable_name("cadpad-worker-guard"))
     }
     pub fn guarded_by(mut self, executable: PathBuf) -> Self {
         self.guardian_executable = executable;
@@ -271,6 +273,8 @@ pub(crate) struct WorkerBinary {
     device: u64,
     #[cfg(unix)]
     inode: u64,
+    #[cfg(windows)]
+    file: Option<crate::windows_fs::FileId>,
 }
 
 impl WorkerBinary {
@@ -286,6 +290,10 @@ impl WorkerBinary {
             device: metadata.dev(),
             #[cfg(unix)]
             inode: metadata.ino(),
+            #[cfg(windows)]
+            file: std::fs::File::open(executable)
+                .and_then(|file| crate::windows_fs::FileId::of(&file))
+                .ok(),
         })
     }
 
@@ -312,6 +320,13 @@ pub struct Worker {
     /// reap the native group when both guardian and anchor are already gone.
     #[cfg(unix)]
     interpreter_pid: Option<i32>,
+    /// Ends the guardian, and with it the worker, when this process ends.
+    #[cfg(windows)]
+    job: crate::windows_job::Job,
+    /// The worker closed its output: the guardian is about to exit by itself,
+    /// possibly with a report.
+    #[cfg(windows)]
+    ended: bool,
     stderr: Option<tokio::task::JoinHandle<Vec<u8>>>,
     progress: SharedProgress,
 }
@@ -418,6 +433,12 @@ impl Worker {
             if let Some(slot) = &admission {
                 guarded.args(["--admission-fd", &slot.lease.file.as_raw_fd().to_string()]);
             }
+            #[cfg(target_os = "linux")]
+            guarded.args(crate::containment::guardian_args(
+                config,
+                &cache,
+                source.as_deref(),
+            )?);
             guarded
                 .arg("--")
                 .arg(target.get_program())
@@ -438,6 +459,10 @@ impl Worker {
                 .kill_on_drop(true);
             command = guarded;
         }
+        #[cfg(windows)]
+        {
+            command = Self::guarded(config, &command, &cache, source.as_deref())?;
+        }
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
@@ -445,6 +470,12 @@ impl Worker {
                 .iter()
                 .map(|lease| lease.file.as_raw_fd())
                 .collect::<Vec<_>>();
+            #[cfg(target_os = "linux")]
+            descriptors.extend(
+                leases
+                    .iter()
+                    .filter_map(|lease| lease.directory.as_ref().map(AsRawFd::as_raw_fd)),
+            );
             descriptors.push(guardian_liveness.as_raw_fd());
             if let Some(slot) = &admission {
                 descriptors.push(slot.lease.file.as_raw_fd());
@@ -500,6 +531,19 @@ impl Worker {
                 format!("CAD worker guardian {}: {e}. Build cadpad-worker-guard before starting native CAD execution", config.guardian_executable.display()),
             )
         })?;
+        #[cfg(windows)]
+        let job = {
+            let job = crate::windows_job::Job::kill_on_close()?;
+            // Until this succeeds the guardian watches this process instead. A
+            // guardian that has already failed explains itself on stderr.
+            if let Some(process) = child.raw_handle()
+                && let Err(error) = job.assign(process)
+                && child.try_wait()?.is_none()
+            {
+                return Err(error.into());
+            }
+            job
+        };
         let input = child.stdin.take().unwrap();
         let output = BufReader::new(child.stdout.take().unwrap());
         let progress = SharedProgress::default();
@@ -557,9 +601,50 @@ impl Worker {
             liveness: Some(liveness),
             #[cfg(unix)]
             interpreter_pid,
+            #[cfg(windows)]
+            job,
+            #[cfg(windows)]
+            ended: false,
             stderr,
             progress,
         })
+    }
+    /// The guardian's command line. It inherits the three pipes and passes them
+    /// on; this process keeps every cache and capacity lease, because Windows
+    /// file locks belong to the process that took them.
+    #[cfg(windows)]
+    fn guarded(
+        config: &WorkerConfig,
+        target: &tokio::process::Command,
+        cache: &Path,
+        source: Option<&Path>,
+    ) -> Result<tokio::process::Command> {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let target = target.as_std();
+        let mut guarded = tokio::process::Command::new(&config.guardian_executable);
+        guarded
+            .args(["--parent-pid", &std::process::id().to_string()])
+            .args(["--cpu-time-ms", &config.limits.cpu_time_ms.to_string()])
+            .args(["--memory-bytes", &config.limits.memory_bytes.to_string()])
+            .args(crate::containment::guardian_args(config, cache, source)?)
+            .arg("--")
+            .arg(target.get_program())
+            .args(target.get_args())
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .kill_on_drop(true);
+        for (key, value) in target.get_envs() {
+            if let Some(value) = value {
+                guarded.env(key, value);
+            }
+        }
+        if let Some(directory) = target.get_current_dir() {
+            guarded.current_dir(directory);
+        }
+        Ok(guarded)
     }
     /// Structured timeout error naming the kernel stage that was running.
     fn timeout_error(&self, method: &str, limit_ms: u64, started: std::time::Instant) -> Error {
@@ -676,6 +761,10 @@ impl Worker {
                 return Err(Error::domain("CANCELLED", "Worker terminated and reaped"));
             }
             Some(Err(error)) => {
+                #[cfg(windows)]
+                {
+                    self.ended = true;
+                }
                 if let Some(report) = self.stop_report().await? {
                     return Err(resource_error(report));
                 }
@@ -796,9 +885,17 @@ impl Worker {
                 libc::kill(pid as i32, libc::SIGCONT);
             }
         }
-        #[cfg(not(unix))]
-        if self.child.try_wait()?.is_none() {
-            self.child.start_kill()?;
+        #[cfg(windows)]
+        {
+            if self.ended {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    self.child.wait(),
+                )
+                .await;
+            }
+            // Guardian and worker together; an empty job is fine.
+            self.job.terminate()?;
         }
         match tokio::time::timeout(std::time::Duration::from_secs(1), self.child.wait()).await {
             Ok(result) => {
@@ -808,7 +905,22 @@ impl Worker {
                 self.child.start_kill()?;
             }
         }
-        self.child.wait().await?;
+        #[cfg_attr(not(windows), allow(unused_variables))]
+        let status = self.child.wait().await?;
+        #[cfg(windows)]
+        {
+            self.job.wait_empty(std::time::Duration::from_secs(2)).await?;
+            if status.code() == Some(crate::worker_limits::REPORT_EXIT_CODE)
+                && let Some(stderr) = self.stderr.take()
+                && let Ok(bytes) = stderr.await
+            {
+                return crate::worker_limits::Report::from_guardian(&bytes)
+                    .map(Some)
+                    .ok_or_else(|| {
+                        Error::domain("WORKER_UNAVAILABLE", "Invalid guardian resource report")
+                    });
+            }
+        }
         #[cfg(unix)]
         if let Some(pid) = self.interpreter_pid.take() {
             Self::reap_interpreter_group(pid);

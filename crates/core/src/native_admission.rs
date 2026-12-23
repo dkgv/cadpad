@@ -46,6 +46,8 @@ fn try_lease(root: &Path) -> Result<Option<Lease>> {
     }
     #[cfg(unix)]
     let directory = crate::artifacts::open_scoped_kind(root, &["native-capacity"], true)?;
+    #[cfg(not(unix))]
+    let directory = crate::windows_fs::Pinned::open(root, ["native-capacity"])?;
     for index in 0..MAX_WORKERS {
         #[cfg(unix)]
         let file = {
@@ -78,19 +80,14 @@ fn try_lease(root: &Path) -> Result<Option<Lease>> {
         };
         #[cfg(not(unix))]
         let file = {
-            let name = path.join(format!("{index}.lease"));
-            if fs::symlink_metadata(&name).is_ok_and(|m| m.file_type().is_symlink()) {
-                return Err(Error::domain(
-                    "INVALID_REQUEST",
-                    "Native capacity lease cannot be a symlink",
-                ));
-            }
-            fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(name)?
+            crate::windows_fs::open_no_follow(
+                &directory.join(&format!("{index}.lease")),
+                fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false),
+            )?
         };
         let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.len() != 0 {
@@ -101,7 +98,7 @@ fn try_lease(root: &Path) -> Result<Option<Lease>> {
         }
         match file.try_lock() {
             Ok(()) => {
-                return Ok(Some(Lease { file }));
+                return Ok(Some(Lease::locked(file)));
             }
             Err(std::fs::TryLockError::WouldBlock) => (),
             Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),

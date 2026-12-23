@@ -64,6 +64,12 @@ path = "tests/main.rs"
 name = "worker_protocol"
 path = "tests/worker_protocol.rs"
 
+# One program is both the test and the contained worker it starts.
+[[test]]
+name = "sandbox"
+path = "tests/sandbox.rs"
+harness = false
+
 [[test]]
 name = "kernel_fixtures"
 path = "tests/kernel_fixtures.rs"

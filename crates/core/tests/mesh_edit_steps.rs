@@ -1514,7 +1514,7 @@ async fn a_local_edge_edit_persists_its_edge_alias_in_step_history() {
 /// Export STL with an explicit scale (I08): dimensions scale with the copy,
 /// both copies stay closed, vertices outside the edited region match the
 /// source exactly and the source file and edit record keep their digest.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[tokio::test]
 async fn export_stl_with_scale_keeps_unedited_geometry_and_source_digest() {
     use cadpad_core::mesh_ops::asset::validate_stl;

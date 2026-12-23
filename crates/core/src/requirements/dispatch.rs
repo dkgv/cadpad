@@ -8,11 +8,11 @@
 //!
 //! Resource accounting. The worker's CPU and memory limits are sampled over
 //! its whole process tree (`worker_limits::sample`), so the evaluator's forked
-//! pair-check and rebuild children count against the same budget on macOS.
+//! pair-check and rebuild children count against the same budget.
 //! Production containment denies `fork` outright, so contained workers run
 //! the evaluator in-process; [`pool_cap`] makes that explicit from Rust
-//! instead of relying on the worker noticing. Platforms without a sampler
-//! (anything but macOS) have no limits to account against.
+//! instead of relying on the worker noticing. This holds on macOS, Linux and
+//! Windows; the guardian enforces the same limits on each.
 use super::ir::ModelRef;
 use super::snapshot::{WorkspaceSnapshot, models_from_catalog};
 use crate::{Core, Error, JobState, Result, worker::Containment, worker::WorkerConfig};

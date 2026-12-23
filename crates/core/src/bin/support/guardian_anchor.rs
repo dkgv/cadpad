@@ -141,6 +141,10 @@ pub fn run() -> ! {
     }
     // Resolve the primary guardian (parent of this session leader) so a stopped
     // supervisor can still be reaped after app loss. It lives outside our group.
+    #[cfg(target_os = "linux")]
+    let guardian = parent_of(group)
+        .filter(|pid| *pid > 1 && *pid != group && *pid != std::process::id() as i32);
+    #[cfg(not(target_os = "linux"))]
     let guardian = {
         // Matches Darwin struct proc_bsdinfo (136 bytes); only pid/ppid are read.
         #[repr(C)]
@@ -226,6 +230,14 @@ pub fn run() -> ! {
             }
         }
     }
+}
+/// Parent process ID from `/proc/<pid>/stat`. The command name may contain
+/// spaces and parentheses, so fields are counted from its last parenthesis.
+#[cfg(target_os = "linux")]
+fn parent_of(pid: i32) -> Option<i32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, fields) = stat.rsplit_once(')')?;
+    fields.split_ascii_whitespace().nth(1)?.parse().ok()
 }
 pub fn kill_group(pid: u32) -> io::Result<()> {
     // The session's trusted anchor retains group membership through shutdown,

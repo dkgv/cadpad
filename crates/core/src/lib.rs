@@ -10,6 +10,7 @@ pub mod cadpack;
 pub mod collision;
 pub mod constraints;
 mod construction;
+#[cfg(not(target_family = "wasm"))]
 mod containment;
 mod display_probe;
 mod display_reuse;
@@ -73,6 +74,10 @@ mod worker_cache;
 mod workspace_memory;
 #[cfg(windows)]
 mod windows_fs;
+#[cfg(windows)]
+pub mod windows_job;
+#[cfg(windows)]
+pub mod windows_security;
 use snapshots::Snapshots;
 pub use source_files::SourceFiles;
 pub mod worker_limits;

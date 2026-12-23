@@ -3,8 +3,14 @@
 #[cfg(unix)]
 #[path = "support/guardian_anchor.rs"]
 mod guardian_anchor;
+#[cfg(target_os = "linux")]
+#[path = "support/linux_sandbox.rs"]
+mod linux_sandbox;
 #[path = "../worker_limits.rs"]
 mod worker_limits;
+#[cfg(windows)]
+#[path = "support/windows_guard.rs"]
+mod windows_guard;
 #[cfg(unix)]
 fn run() -> std::io::Result<()> {
     use std::{
@@ -31,10 +37,16 @@ fn run() -> std::io::Result<()> {
         .ok_or_else(invalid)?;
     let mut limits = worker_limits::Limits::default();
     let mut admission_fd = None;
+    #[cfg(target_os = "linux")]
+    let mut sandbox = linux_sandbox::Roots::default();
     loop {
         let next = args.next().ok_or_else(invalid)?;
         if next == "--" {
             break;
+        }
+        #[cfg(target_os = "linux")]
+        if sandbox.accept(&next, &mut args)? {
+            continue;
         }
         let value: u64 = args
             .next()
@@ -73,6 +85,9 @@ fn run() -> std::io::Result<()> {
     // by this stream. CLOEXEC keeps it out of the CAD child.
     let mut owner = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
     owner.set_write_timeout(Some(std::time::Duration::from_millis(100)))?;
+    #[cfg(target_os = "linux")]
+    let mut command = Command::new(&executable);
+    #[cfg(not(target_os = "linux"))]
     let mut command = Command::new(executable);
     command
         .args(args)
@@ -80,6 +95,9 @@ fn run() -> std::io::Result<()> {
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
     let _anchor = guardian_anchor::prepare(&mut command, fd)?;
+    // Runs after the anchor's hook, so only the worker itself is confined.
+    #[cfg(target_os = "linux")]
+    sandbox.apply(&mut command, &executable)?;
     let mut child = command.spawn()?;
     // Tell the app the session-leader PID over the private liveness socket so it
     // can reap the group if both this guardian and the anchor are killed.
@@ -90,7 +108,7 @@ fn run() -> std::io::Result<()> {
         let _ = owner.write_all(&bytes);
         let _ = owner.write_all(b"\n");
     }
-    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(unused_mut))]
     let mut pending_report: Option<worker_limits::Report> = None;
     let mut already_reaped = false;
     let result = (|| {
@@ -99,7 +117,7 @@ fn run() -> std::io::Result<()> {
                 already_reaped = true;
                 return Ok(status.code().unwrap_or(1));
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
                 let report = match worker_limits::sample(child.id(), limits) {
                     Ok(report) => report,
@@ -183,9 +201,6 @@ fn main() {
         eprintln!("CAD worker guardian: {error}");
         std::process::exit(1);
     }
-    #[cfg(not(unix))]
-    {
-        eprintln!("CAD worker guardian requires Unix process support");
-        std::process::exit(1);
-    }
+    #[cfg(windows)]
+    windows_guard::main();
 }

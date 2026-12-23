@@ -62,7 +62,12 @@ fn directory_bytes(path: &Path) -> Result<u64> {
         // Collection and native artifact publication can remove/rename entries
         // during this scan. Vanished data no longer consumes the disk budget;
         // other I/O failures and symlinks must still fail closed.
-        let entries = match fs::read_dir(&current) {
+        #[cfg(not(windows))]
+        let listed = fs::read_dir(&current);
+        // Windows refuses access to a directory for a moment before it is gone.
+        #[cfg(windows)]
+        let listed = crate::platform::retry_locked(|| fs::read_dir(&current));
+        let entries = match listed {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
@@ -145,8 +150,44 @@ impl DisplayUse {
 
 pub(crate) struct Lease {
     pub file: File,
+    /// The leased directory itself. Landlock cannot exempt one file from a
+    /// writable directory, so a worker could replace `.lease`. It cannot replace
+    /// this inode, and the collector needs both locks.
+    #[cfg(target_os = "linux")]
+    pub directory: Option<File>,
 }
 impl Lease {
+    /// Wrap a file whose lock the caller already holds.
+    pub fn locked(file: File) -> Self {
+        Self {
+            file,
+            #[cfg(target_os = "linux")]
+            directory: None,
+        }
+    }
+    /// Lock the directory inode. Network filesystems may not support locks on
+    /// directories; `.lease` alone then decides, as on other systems.
+    #[cfg(target_os = "linux")]
+    fn lock_directory(directory: &Path, exclusive: bool) -> Result<Option<File>> {
+        use std::{fs::TryLockError, os::unix::fs::OpenOptionsExt};
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(directory)?;
+        let locked = if exclusive {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        };
+        match locked {
+            Ok(()) => Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => Err(Error::domain(
+                "CACHE_BUSY",
+                "Cache directory is being collected",
+            )),
+            Err(TryLockError::Error(_)) => Ok(None),
+        }
+    }
     pub fn shared(directory: &Path) -> Result<Self> {
         fs::create_dir_all(directory)?;
         if fs::symlink_metadata(directory)?.file_type().is_symlink() {
@@ -162,7 +203,17 @@ impl Lease {
             use std::os::unix::fs::OpenOptionsExt;
             options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
         }
+        #[cfg(not(windows))]
         let file = options.open(directory.join(".lease"))?;
+        #[cfg(windows)]
+        let file = crate::windows_fs::open_no_follow(&directory.join(".lease"), &options)?;
+        #[cfg(target_os = "linux")]
+        {
+            let mut lease = Self::from_file(file)?;
+            lease.directory = Self::lock_directory(directory, false)?;
+            Ok(lease)
+        }
+        #[cfg(not(target_os = "linux"))]
         Self::from_file(file)
     }
     pub fn from_file(file: File) -> Result<Self> {
@@ -174,7 +225,7 @@ impl Lease {
         }
         file.try_lock_shared()
             .map_err(|_| Error::domain("CACHE_BUSY", "Cache directory is being collected"))?;
-        Ok(Self { file })
+        Ok(Self::locked(file))
     }
 }
 pub(crate) struct Run {
@@ -243,7 +294,7 @@ fn directories(root: &Path) -> Result<Vec<(String, String, PathBuf)>> {
     }
     Ok(result)
 }
-fn exclusive(directory: &Path, report: &mut Report) -> Result<Option<File>> {
+fn exclusive(directory: &Path, report: &mut Report) -> Result<Option<Lease>> {
     let path = directory.join(".lease");
     let metadata = match fs::symlink_metadata(&path) {
         Ok(m) => m,
@@ -256,7 +307,7 @@ fn exclusive(directory: &Path, report: &mut Report) -> Result<Option<File>> {
                 let file = File::create(directory.join(".lease"))?;
                 file.try_lock()
                     .map_err(|_| Error::domain("CACHE_BUSY", "Cache tombstone is in use"))?;
-                return Ok(Some(file));
+                return Ok(Some(Lease::locked(file)));
             }
             report.retained_unmanaged += 1;
             return Ok(None);
@@ -274,12 +325,29 @@ fn exclusive(directory: &Path, report: &mut Report) -> Result<Option<File>> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
+    #[cfg(not(windows))]
     let file = options.open(path)?;
+    #[cfg(windows)]
+    let file = crate::windows_fs::open_no_follow(&path, &options)?;
     if file.try_lock().is_err() {
         report.retained_leased += 1;
         return Ok(None);
     }
-    Ok(Some(file))
+    #[cfg(target_os = "linux")]
+    {
+        let mut lease = Lease::locked(file);
+        match Lease::lock_directory(directory, true) {
+            Ok(held) => lease.directory = held,
+            Err(error) if error.code() == "CACHE_BUSY" => {
+                report.retained_leased += 1;
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(Some(lease))
+    }
+    #[cfg(not(target_os = "linux"))]
+    Ok(Some(Lease::locked(file)))
 }
 fn size(path: &Path) -> Result<u64> {
     let metadata = fs::symlink_metadata(path)?;
@@ -306,7 +374,7 @@ fn temporary(name: &str) -> bool {
     name.strip_suffix(".tmp")
         .is_some_and(|s| uuid(s.strip_prefix('.').unwrap_or(s)))
 }
-type Candidate = (&'static str, String, String, PathBuf, File);
+type Candidate = (&'static str, String, String, PathBuf, Lease);
 type MeshRoots = Vec<(String, String, HashSet<String>)>;
 
 fn buffer_name(name: &str) -> bool {
@@ -321,22 +389,25 @@ fn buffer_name(name: &str) -> bool {
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     })
 }
-fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+fn same_file(a: (&File, &fs::Metadata), b: (&File, &fs::Metadata)) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        a.dev() == b.dev() && a.ino() == b.ino()
+        a.1.dev() == b.1.dev() && a.1.ino() == b.1.ino()
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        a.len() == b.len()
-            && a.created().ok() == b.created().ok()
-            && a.modified().ok() == b.modified().ok()
+        use crate::windows_fs::FileId;
+        matches!((FileId::of(a.0), FileId::of(b.0)), (Ok(a), Ok(b)) if a == b)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        a.1.len() == b.1.len() && a.1.modified().ok() == b.1.modified().ok()
     }
 }
 struct MeshDirectory {
     #[cfg(not(unix))]
-    path: PathBuf,
+    pinned: crate::windows_fs::Pinned,
     #[cfg(unix)]
     file: File,
 }
@@ -416,7 +487,7 @@ impl MeshDirectory {
     fn open(root: &Path, workspace: &str, revision: &str) -> Result<Self> {
         Ok(Self {
             #[cfg(not(unix))]
-            path: root.join("artifacts").join(workspace).join(revision),
+            pinned: crate::windows_fs::Pinned::open(root, ["artifacts", workspace, revision])?,
             #[cfg(unix)]
             file: crate::artifacts::open_scoped_kind(
                 root,
@@ -449,7 +520,7 @@ impl MeshDirectory {
     }
     #[cfg(not(unix))]
     fn entries(&self) -> Result<impl Iterator<Item = Result<std::ffi::OsString>>> {
-        Ok(fs::read_dir(&self.path)?.map(|entry| Ok(entry?.file_name())))
+        Ok(fs::read_dir(self.pinned.path())?.map(|entry| Ok(entry?.file_name())))
     }
     fn open_file(&self, name: &str) -> Result<File> {
         #[cfg(unix)]
@@ -473,14 +544,10 @@ impl MeshDirectory {
         }
         #[cfg(not(unix))]
         {
-            let path = self.path.join(name);
-            if fs::symlink_metadata(&path)?.file_type().is_symlink() {
-                return Err(Error::domain(
-                    "INVALID_REQUEST",
-                    "Cache symlinks are not followed",
-                ));
-            }
-            Ok(fs::OpenOptions::new().read(true).write(true).open(path)?)
+            Ok(crate::windows_fs::open_no_follow(
+                &self.pinned.join(name),
+                fs::OpenOptions::new().read(true).write(true),
+            )?)
         }
     }
     fn remove_file(&self, name: &str) -> Result<()> {
@@ -498,7 +565,7 @@ impl MeshDirectory {
         }
         #[cfg(not(unix))]
         {
-            Ok(fs::remove_file(self.path.join(name))?)
+            Ok(fs::remove_file(self.pinned.join(name))?)
         }
     }
 }
@@ -576,7 +643,7 @@ fn prune_meshes(root: &Path, meshes: &MeshRoots, report: &mut Report) -> Result<
             let file = match directory.open_file(&name) {
                 Ok(file) => file,
                 Err(Error::Io(error))
-                    if error.raw_os_error() == Some(libc::ELOOP)
+                    if crate::platform::is_link_error(&error)
                         || error.kind() == std::io::ErrorKind::NotFound =>
                 {
                     report.retained_unmanaged += 1;
@@ -593,10 +660,11 @@ fn prune_meshes(root: &Path, meshes: &MeshRoots, report: &mut Report) -> Result<
                 report.retained_leased += 1;
                 continue;
             }
-            let path_metadata = directory.open_file(&name)?.metadata()?;
+            let path_file = directory.open_file(&name)?;
+            let path_metadata = path_file.metadata()?;
             if !metadata.is_file()
                 || !path_metadata.is_file()
-                || !same_file(&metadata, &path_metadata)
+                || !same_file((&file, &metadata), (&path_file, &path_metadata))
             {
                 report.retained_unmanaged += 1;
                 continue;
@@ -639,7 +707,7 @@ fn budget_meshes(
                 }
                 Err(Error::Io(error))
                     if error.kind() == std::io::ErrorKind::NotFound
-                        || error.raw_os_error() == Some(libc::ELOOP) => {}
+                        || crate::platform::is_link_error(&error) => {}
                 Err(error) => return Err(error),
             }
         }
@@ -685,8 +753,9 @@ fn budget_meshes(
                     report.retained_leased += 1;
                     return Ok(None);
                 }
-                let current = directory.open_file(&name)?.metadata()?;
-                if !same_file(&metadata, &current) {
+                let current_file = directory.open_file(&name)?;
+                let current = current_file.metadata()?;
+                if !same_file((&file, &metadata), (&current_file, &current)) {
                     return Ok(None);
                 }
                 reserved.push((name, bytes, file));
@@ -1058,8 +1127,15 @@ impl Core {
                 {
                     continue;
                 }
+                // Windows cannot rename a directory whose lease is open. There the
+                // held lease keeps new users out until everything is deleted.
+                #[cfg(windows)]
+                let (trash, renamed) = (path.clone(), std::io::Result::Ok(()));
+                #[cfg(not(windows))]
                 let trash = path.with_file_name(format!(".gc-{}", crate::id()));
-                match tokio::fs::rename(&path, &trash).await {
+                #[cfg(not(windows))]
+                let renamed = tokio::fs::rename(&path, &trash).await;
+                match renamed {
                     Ok(()) => Some(trash),
                     Err(error) => {
                         if report.errors.len() < 32 {
@@ -1074,8 +1150,13 @@ impl Core {
                 let result = tokio::task::spawn_blocking(move || -> Result<u64> {
                     let _process_lock = process_lock;
                     let bytes = size(&trash)?;
-                    fs::remove_dir_all(trash)?;
-                    drop(lease);
+                    #[cfg(windows)]
+                    crate::windows_fs::remove_leased_directory(&trash, lease.file)?;
+                    #[cfg(not(windows))]
+                    {
+                        fs::remove_dir_all(trash)?;
+                        drop(lease);
+                    }
                     Ok(bytes)
                 })
                 .await

@@ -27,13 +27,34 @@ fn configured_build_timeout_ms() -> u64 {
         .filter(|value| *value > 0 && *value <= u64::from(u32::MAX))
         .unwrap_or(DEFAULT_BUILD_TIMEOUT_MS)
 }
+const DEFAULT_MEMORY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+#[cfg(target_os = "macos")]
+fn default_memory_bytes() -> u64 {
+    DEFAULT_MEMORY_BYTES
+}
+/// Without memory compression, a worker as large as the machine stops the whole
+/// desktop, or makes the system end Cadpad instead of the worker.
+#[cfg(not(target_os = "macos"))]
+fn default_memory_bytes() -> u64 {
+    #[cfg(windows)]
+    use windows::physical_memory;
+    #[cfg(target_os = "linux")]
+    use linux::physical_memory;
+    #[cfg(not(any(windows, target_os = "linux")))]
+    fn physical_memory() -> Option<u64> {
+        None
+    }
+    physical_memory().map_or(DEFAULT_MEMORY_BYTES, |total| {
+        DEFAULT_MEMORY_BYTES.min(total / 4 * 3)
+    })
+}
 impl Default for Limits {
     fn default() -> Self {
         Self {
             operation_timeout_ms: DEFAULT_OPERATION_TIMEOUT_MS,
             build_timeout_ms: configured_build_timeout_ms(),
             cpu_time_ms: DEFAULT_CPU_TIME_MS,
-            memory_bytes: 8 * 1024 * 1024 * 1024,
+            memory_bytes: default_memory_bytes(),
         }
     }
 }
@@ -84,8 +105,9 @@ pub enum Report {
         message: String,
     },
 }
-/// Raw resource counters of one process, in Mach ticks and bytes.
-#[cfg(any(target_os = "macos", test))]
+/// Raw resource counters of one process, in bytes and the system's CPU ticks
+/// (Mach time on macOS, clock ticks on Linux).
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ProcessUsage {
     /// User + system time of the process itself.
@@ -105,7 +127,7 @@ struct ProcessUsage {
 ///   footprint only. Forked children share the parent's clean pages, which
 ///   resident size would count once per process; footprint is the private
 ///   (dirty or compressed) part and cannot over-report shared pages.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn tree_totals(root: ProcessUsage, descendants: &[ProcessUsage]) -> (u64, u64) {
     let ticks = std::iter::once(&root)
         .chain(descendants)
@@ -120,6 +142,52 @@ fn tree_totals(root: ProcessUsage, descendants: &[ProcessUsage]) -> (u64, u64) {
         });
     (ticks, memory)
 }
+
+/// Exit code of the Windows guardian when the last line of its stderr is a
+/// report. It never passes this code on from the worker, so the worker cannot
+/// forge one.
+#[cfg(windows)]
+pub const REPORT_EXIT_CODE: i32 = 0x4341_4450;
+#[cfg(windows)]
+pub const REPORT_PREFIX: &str = "CADPAD_GUARDIAN_REPORT ";
+#[cfg(windows)]
+impl Report {
+    #[allow(dead_code)] // read by the app, written by the guardian
+    pub fn from_guardian(stderr: &[u8]) -> Option<Self> {
+        let line = stderr.trim_ascii_end().rsplit(|byte| *byte == b'\n').next()?;
+        serde_json::from_slice(line.strip_prefix(REPORT_PREFIX.as_bytes())?).ok()
+    }
+}
+#[cfg(windows)]
+#[path = "worker_limits/windows.rs"]
+mod windows;
+#[cfg(windows)]
+#[allow(unused_imports)] // used by the guardian binary, which shares this file
+pub use windows::sample;
+/// The limit a sample exceeds, if any. CPU time is reported before memory.
+#[cfg(any(target_os = "linux", windows))]
+#[allow(dead_code)] // only the guardian binary samples
+fn exceeded(pid: u32, cpu_ms: u64, memory: u64, limits: Limits) -> Option<Report> {
+    let (resource, limit, observed) = if cpu_ms >= limits.cpu_time_ms {
+        (Resource::CpuTimeMs, limits.cpu_time_ms, cpu_ms)
+    } else if memory >= limits.memory_bytes {
+        (Resource::MemoryBytes, limits.memory_bytes, memory)
+    } else {
+        return None;
+    };
+    Some(Report::Limit {
+        resource,
+        limit,
+        observed,
+        pid,
+    })
+}
+#[cfg(target_os = "linux")]
+#[path = "worker_limits/linux.rs"]
+mod linux;
+#[cfg(target_os = "linux")]
+#[allow(unused_imports)] // used by the guardian binary, which shares this file
+pub use linux::sample;
 
 #[cfg(target_os = "macos")]
 fn usage_of(pid: u32) -> std::io::Result<ProcessUsage> {
@@ -150,7 +218,8 @@ fn usage_of(pid: u32) -> std::io::Result<ProcessUsage> {
 
 /// Upper bound on tracked descendants; a fork bomb stops growing the walk, not
 /// the accounting of what was found (the memory cap still trips on it).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[allow(dead_code)]
 const MAX_TRACKED_DESCENDANTS: usize = 1024;
 
 #[cfg(target_os = "macos")]

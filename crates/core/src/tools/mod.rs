@@ -876,11 +876,11 @@ fn build_definitions() -> Vec<ToolSpec> {
         ),
         spec::<crate::project_files::MoveFile>(
             "move_file",
-            "Move or rename one regular file on disk within an explicit saved project (macOS). Use project-relative source and destination paths. The destination directory must exist. Absolute paths, traversal, links, Cadpad metadata and overwrites are refused. The move takes effect immediately on disk. An open model tab follows the file to its new path, so the canvas keeps showing that file. Call open_model on a replacement you create afterwards. Imports, other file references, and the committed project revision stay unchanged.",
+            "Move or rename one regular file on disk within an explicit saved project. Use project-relative source and destination paths. The destination directory must exist. Absolute paths, traversal, links, Cadpad metadata and overwrites are refused. The move takes effect immediately on disk. An open model tab follows the file to its new path, so the canvas keeps showing that file. Call open_model on a replacement you create afterwards. Imports, other file references, and the committed project revision stay unchanged.",
         ),
         spec::<crate::project_files::CreateDirectory>(
             "create_directory",
-            "Create one empty directory on disk within an explicit saved project (macOS). Use a project-relative path with an existing parent directory. An existing directory at that path counts as success. Rejects absolute paths, traversal, symbolic links, Cadpad metadata and an existing file at that path.",
+            "Create one empty directory on disk within an explicit saved project. Use a project-relative path with an existing parent directory. An existing directory at that path counts as success. Rejects absolute paths, traversal, symbolic links, Cadpad metadata and an existing file at that path.",
         ),
         spec::<Build>(
             "build",
@@ -1037,7 +1037,7 @@ fn build_definitions() -> Vec<ToolSpec> {
         ),
         spec::<crate::project_files::ExportStl>(
             "export_stl",
-            "Save 1 to 64 binary STL files from the current committed model directly into its saved project folder (macOS). Supply outputs with .stl paths relative to the project root or to the optional project-relative directory, optional instance_id values from get_project, and an optional positive finite scale applied to the exported copy only. Omit instance_id for the entire posed assembly. Individual parts export in part-local coordinates, without the published position or mechanism pose. For mechanisms pass the current pose_version from get_motion. Destination directories must exist; use create_directory if needed. Existing files are preserved. Geometry is generated before saving, and filesystem failures are reported per file. Use export for a downloadable artifact. A part saved from a project Python show() is recorded as produced_by for trace_part_source. A generated STL view is not.",
+            "Save 1 to 64 binary STL files from the current committed model directly into its saved project folder. Supply outputs with .stl paths relative to the project root or to the optional project-relative directory, optional instance_id values from get_project, and an optional positive finite scale applied to the exported copy only. Omit instance_id for the entire posed assembly. Individual parts export in part-local coordinates, without the published position or mechanism pose. For mechanisms pass the current pose_version from get_motion. Destination directories must exist; use create_directory if needed. Existing files are preserved. Geometry is generated before saving, and filesystem failures are reported per file. Use export for a downloadable artifact. A part saved from a project Python show() is recorded as produced_by for trace_part_source. A generated STL view is not.",
         ),
         spec::<Undo>(
             "undo",

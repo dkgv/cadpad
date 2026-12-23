@@ -266,7 +266,10 @@ async fn native_plate_create_edit_save_reopen_export() {
     let saved_entry = std::fs::read_dir(&project_dir)
         .unwrap()
         .flatten()
-        .find(|entry| entry.file_name().to_string_lossy().ends_with(".cadpad"))
+        .find(|entry| {
+            // Not the `.cadpad` metadata folder beside it.
+            entry.path().is_file() && entry.file_name().to_string_lossy().ends_with(".cadpad")
+        })
         .expect("native document was saved")
         .path();
     let reopened_document = cadpad_core::native::project::read(&saved_entry).unwrap();
@@ -3688,7 +3691,10 @@ async fn native_project_detects_and_reloads_external_document_edits() {
     let path = std::fs::read_dir(&project_dir)
         .unwrap()
         .flatten()
-        .find(|entry| entry.file_name().to_string_lossy().ends_with(".cadpad"))
+        .find(|entry| {
+            // Not the `.cadpad` metadata folder beside it.
+            entry.path().is_file() && entry.file_name().to_string_lossy().ends_with(".cadpad")
+        })
         .expect("native document was saved")
         .path();
 

@@ -510,7 +510,7 @@ async fn replace_mesh_original_writes_the_source_and_undo_restores_it() {
         false
     );
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let copy = "edited-copy.stl";
         let export = core
@@ -657,7 +657,7 @@ fn extruded_ascii_stl(profile: &[[f64; 2]], y0: f64, y1: f64) -> String {
 }
 
 #[tokio::test]
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 async fn moving_an_open_stl_retargets_that_model_tab_without_rebuilding() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("design");

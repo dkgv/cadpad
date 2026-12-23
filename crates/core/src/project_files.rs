@@ -155,9 +155,6 @@ impl Core {
         args: ExportStl,
         actor: &str,
     ) -> Result<ExportStlReply> {
-        if !cfg!(target_os = "macos") {
-            return Err(unsupported());
-        }
         let ExportStl {
             workspace_id,
             revision,
@@ -617,13 +614,6 @@ impl Core {
     }
 }
 
-fn unsupported() -> Error {
-    Error::domain(
-        "UNSUPPORTED_OPERATION",
-        "Scoped project file operations require macOS",
-    )
-}
-
 #[cfg(target_os = "macos")]
 mod native {
     use super::*;
@@ -823,9 +813,24 @@ mod native {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+#[path = "project_files/linux.rs"]
+mod native;
+
+#[cfg(windows)]
+#[path = "project_files/windows.rs"]
+mod native;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod native {
     use super::*;
+
+    fn unsupported() -> Error {
+        Error::domain(
+            "UNSUPPORTED_OPERATION",
+            "Scoped project file operations are not supported on this operating system",
+        )
+    }
 
     pub(super) fn move_file(_root: &Path, _source: &str, _destination: &str) -> Result<()> {
         Err(unsupported())
