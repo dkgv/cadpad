@@ -1037,7 +1037,10 @@ impl WorkerState {
                 entities.push(item);
                 measured.push(Measured::Edge(occurrence, index));
             } else {
-                return Err(WorkerError::simple("Unknown entity kind"));
+                let shown = entity_id.chars().take(80).collect::<String>();
+                return Err(WorkerError::simple(format!(
+                    "Unknown entity `{shown}`. entity_id must be part:0, face:<index> or edge:<index>; use list_feature_faces to find the faces of a feature"
+                )));
             }
         }
 
