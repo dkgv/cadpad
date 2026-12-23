@@ -1,4 +1,7 @@
-use crate::{Connection, Request, Response, WIRE_VERSION, protocol};
+use crate::{
+    Connection, Request, Response, WIRE_VERSION, protocol,
+    transport::{self, ClientReader, ClientWriter, Listener, ServerStream},
+};
 use cadpad_core::{
     Core, Error, Result, error_value,
     tools::{self, ToolContext},
@@ -8,7 +11,6 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -16,10 +18,6 @@ use std::{
 use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncWriteExt, BufReader},
-    net::{
-        UnixListener, UnixStream,
-        unix::{OwnedReadHalf, OwnedWriteHalf},
-    },
     sync::{Mutex, Semaphore, watch},
     task::{JoinHandle, JoinSet},
 };
@@ -66,21 +64,8 @@ pub struct AppServer {
 impl AppServer {
     pub async fn start(core: Core, directory: PathBuf) -> Result<Self> {
         tokio::fs::create_dir_all(&directory).await?;
-        tokio::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).await?;
-        let socket_directory = tempfile::Builder::new().prefix("cp").tempdir()?;
-        std::fs::set_permissions(
-            socket_directory.path(),
-            std::fs::Permissions::from_mode(0o700),
-        )?;
-        let endpoint = socket_directory.path().join("s");
-        if endpoint.as_os_str().as_encoded_bytes().len() > 100 {
-            return Err(Error::domain(
-                "APP_UNAVAILABLE",
-                "Temporary directory is too long for a local Unix socket; set TMPDIR to a shorter private directory",
-            ));
-        }
-        let listener = UnixListener::bind(&endpoint)?;
-        tokio::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).await?;
+        transport::protect_directory(&directory).await?;
+        let (mut listener, endpoint) = Listener::bind().await?;
         let token = format!(
             "{}{}",
             uuid::Uuid::new_v4().simple(),
@@ -95,15 +80,11 @@ impl AppServer {
         let temporary = directory.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
         {
             use std::io::Write;
-            let mut file = std::fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&temporary)?;
+            let mut file = transport::create_private_file(&temporary)?;
             file.write_all(&serde_json::to_vec(&connection)?)?;
             file.sync_all()?;
         }
-        tokio::fs::rename(temporary, &connection_file).await?;
+        cadpad_core::platform::rename_async(temporary, &connection_file).await?;
         let shared = Arc::new(Shared {
             core,
             sessions: Mutex::new(BTreeMap::new()),
@@ -112,7 +93,6 @@ impl AppServer {
         let task_shared = shared.clone();
         let cleanup_path = connection_file.clone();
         let task = tokio::spawn(async move {
-            let _socket_directory = socket_directory;
             let connections = Arc::new(Semaphore::new(32));
             let mut tasks = JoinSet::new();
             loop {
@@ -120,7 +100,7 @@ impl AppServer {
                     _=stopped.changed()=>break,
                     Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},
                     accepted=listener.accept()=>{
-                        let Ok((stream,_))=accepted else{break;};
+                        let Ok(stream)=accepted else{break;};
                         let Ok(permit)=connections.clone().try_acquire_owned() else{drop(stream);continue;};
                         let shared=task_shared.clone();let token=connection.token.clone();let stopped=stopped.clone();
                         tasks.spawn(async move{let _permit=permit;let _=serve_session(stream,shared,token,stopped).await;});
@@ -193,12 +173,12 @@ impl AppServer {
     }
 }
 async fn serve_session(
-    stream: UnixStream,
+    stream: ServerStream,
     shared: Arc<Shared>,
     token: String,
     mut stopped: watch::Receiver<bool>,
 ) -> Result<()> {
-    let (reader, writer) = stream.into_split();
+    let (reader, writer) = transport::split_server(stream);
     let mut reader = BufReader::new(reader);
     let mut writer = writer;
     let request = tokio::time::timeout(
@@ -322,8 +302,8 @@ async fn serve_session(
     Ok(())
 }
 struct ClientIo {
-    reader: BufReader<OwnedReadHalf>,
-    writer: OwnedWriteHalf,
+    reader: BufReader<ClientReader>,
+    writer: ClientWriter,
     sequence: u64,
 }
 pub struct Client {
@@ -339,11 +319,11 @@ impl Client {
         if metadata.file_type().is_symlink()
             || !metadata.is_file()
             || metadata.len() > 65536
-            || metadata.permissions().mode() & 0o077 != 0
+            || !transport::is_private_file(path, &metadata)
         {
             return Err(Error::domain(
                 "INVALID_AUTH",
-                "Connection credentials must be a private regular file (mode 0600)",
+                transport::PRIVATE_FILE,
             ));
         }
         let connection: Connection =
@@ -351,10 +331,10 @@ impl Client {
         if connection.protocol_version != WIRE_VERSION {
             return Err(unavailable("Incompatible bridge/app protocol version"));
         }
-        let stream = UnixStream::connect(&connection.endpoint)
+        let stream = transport::connect(&connection.endpoint)
             .await
             .map_err(unavailable)?;
-        let (reader, mut writer) = stream.into_split();
+        let (reader, mut writer) = transport::split_client(stream);
         let mut reader = BufReader::new(reader);
         protocol::write(
             &mut writer,

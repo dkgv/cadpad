@@ -1,5 +1,4 @@
 //! stdout is reserved for MCP. The bridge never constructs an application core.
-#[cfg(unix)]
 #[tokio::main]
 async fn main() {
     use rmcp::ServiceExt;
@@ -43,11 +42,4 @@ async fn main() {
             std::process::exit(1);
         }
     }
-}
-#[cfg(not(unix))]
-fn main() {
-    eprintln!(
-        "This build supports local MCP on macOS/Linux. Windows named-pipe transport is not available yet."
-    );
-    std::process::exit(1);
 }

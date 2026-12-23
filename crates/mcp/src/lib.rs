@@ -52,10 +52,10 @@ pub struct Response {
     pub error: Option<Value>,
 }
 
-#[cfg(unix)]
 mod local;
-pub mod protocol;
-#[cfg(unix)]
-pub use local::{AppServer, Client, SessionInfo};
-#[cfg(unix)]
 pub mod mcp;
+pub mod protocol;
+#[cfg_attr(unix, path = "transport/unix.rs")]
+#[cfg_attr(windows, path = "transport/windows.rs")]
+mod transport;
+pub use local::{AppServer, Client, SessionInfo};

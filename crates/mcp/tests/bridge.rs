@@ -1,9 +1,19 @@
-#![cfg(unix)]
 use cadpad_core::{Core, worker::WorkerConfig};
 use cadpad_mcp::{AppServer, Client, Connection};
-use rmcp::{ServiceExt, model::CallToolRequestParams};
+use rmcp::ServiceExt;
 use serde_json::json;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+
+/// Only the current user may read this file.
+#[cfg(unix)]
+fn is_private(path: &std::path::Path) -> bool {
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777 == 0o600
+}
+#[cfg(windows)]
+fn is_private(path: &std::path::Path) -> bool {
+    cadpad_core::windows_security::is_private_file(path).unwrap()
+}
 
 fn config() -> WorkerConfig {
     WorkerConfig::native()
@@ -11,9 +21,10 @@ fn config() -> WorkerConfig {
         .uncontained_for_trusted_tests()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn project_file_tools_stay_inside_the_named_project() {
+    use rmcp::model::CallToolRequestParams;
     use std::{fs, os::unix::fs::symlink};
 
     let temp = tempfile::tempdir().unwrap();
@@ -276,24 +287,14 @@ async fn authenticated_connections_share_real_projects_and_close_with_the_sessio
     let server = AppServer::start(core.clone(), root.path().join("connection"))
         .await
         .unwrap();
-    assert_eq!(
-        std::fs::metadata(server.connection_file())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
-    let connection: Connection =
-        serde_json::from_slice(&std::fs::read(server.connection_file()).unwrap()).unwrap();
-    assert_eq!(
-        std::fs::metadata(connection.endpoint)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
+    assert!(is_private(server.connection_file()));
+    // On Windows the endpoint is a named pipe, which has its own access list.
+    #[cfg(unix)]
+    {
+        let connection: Connection =
+            serde_json::from_slice(&std::fs::read(server.connection_file()).unwrap()).unwrap();
+        assert!(is_private(std::path::Path::new(&connection.endpoint)));
+    }
     let client = Client::connect(server.connection_file(), "Claude Code test")
         .await
         .unwrap();
@@ -385,13 +386,30 @@ async fn invalid_tokens_and_public_credentials_are_rejected() {
         serde_json::from_slice(&std::fs::read(server.connection_file()).unwrap()).unwrap();
     connection.token = "invalid".into();
     let bad = root.path().join("bad.json");
-    std::fs::write(&bad, serde_json::to_vec(&connection).unwrap()).unwrap();
-    std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let contents = serde_json::to_vec(&connection).unwrap();
+    #[cfg(unix)]
+    {
+        std::fs::write(&bad, &contents).unwrap();
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    #[cfg(windows)]
+    std::io::Write::write_all(
+        &mut cadpad_core::windows_security::create_private_file(&bad).unwrap(),
+        &contents,
+    )
+    .unwrap();
     assert_eq!(
         Client::connect(&bad, "test").await.err().unwrap().code(),
         "INVALID_AUTH"
     );
+    #[cfg(unix)]
     std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o644)).unwrap();
+    // A file that inherits its access list from the folder.
+    #[cfg(windows)]
+    {
+        std::fs::remove_file(&bad).unwrap();
+        std::fs::write(&bad, &contents).unwrap();
+    }
     assert_eq!(
         Client::connect(&bad, "test").await.err().unwrap().code(),
         "INVALID_AUTH"
