@@ -59,3 +59,28 @@ jobs:
         run: |
           target="$(rustc +nightly --print host-tuple)"
           cargo +nightly test -Zbuild-std --target "$target" -p cadpad-core --lib native:: -- --test-threads=1
+
+  # The same checks on Linux, whose file, lock and containment code differs.
+  linux:
+    name: Fuzz, stress and AddressSanitizer (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-sanitizer-linux
+      - name: Malformed archives, projects and schemas
+        run: |
+          for suite in cadpack malformed_projects procedural_fixtures tools; do
+            cargo +nightly test --locked -p cadpad-core --test integration "$suite::" -- --test-threads=1
+          done
+      # Without -Zbuild-std, which crashes at startup on ARM Linux. Cadpad's own
+      # code is still checked.
+      - name: Native document and generator unit tests under ASan
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+        run: |
+          target="$(rustc +nightly --print host-tuple)"
+          cargo +nightly test --locked --target "$target" -p cadpad-core --lib native:: -- --test-threads=1
