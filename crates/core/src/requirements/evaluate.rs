@@ -243,21 +243,45 @@ fn cmp_unit(c: &Comparator) -> Option<Unit> {
     }
 }
 
+/// How close to its limit, in internal units, a value counts as exactly on it.
+/// The last digits of a measurement differ between systems, so without this a
+/// value on its limit could pass on one computer and fail on another.
+fn limit_allowance(v: f64, limits: &[f64]) -> f64 {
+    const RELATIVE: f64 = 1e-9;
+    RELATIVE * limits.iter().fold(v.abs().max(1.0), |m, l| m.max(l.abs()))
+}
+
+/// Whether a margin passes, and the margin to report: zero on the limit.
+/// `strict` makes the limit exclusive.
+fn settle(margin: f64, strict: bool, allowance: f64) -> (bool, f64) {
+    let m = if margin.abs() <= allowance {
+        0.0
+    } else {
+        margin
+    };
+    (if strict { m > 0.0 } else { m >= 0.0 }, m)
+}
+
 /// Margin (signed distance to failing) in internal units, `None` for the
-/// boolean comparators, and whether the comparator holds. `strict` makes the
-/// limit exclusive.
+/// boolean comparators, and whether the comparator holds.
 fn judge(c: &Comparator, strict: bool, v: f64) -> (bool, Option<f64>) {
     let lim = |l: &Literal| l.quantity().internal_value();
-    let margin = match c {
-        Comparator::Ge { value } => Some(v - lim(value)),
-        Comparator::Le { value } => Some(lim(value) - v),
-        Comparator::In { lo, hi } => Some((v - lim(lo)).min(lim(hi) - v)),
-        Comparator::Approx { target, tol } => Some(lim(tol) - (v - lim(target)).abs()),
+    let (margin, allowance) = match c {
+        Comparator::Ge { value } => (v - lim(value), limit_allowance(v, &[lim(value)])),
+        Comparator::Le { value } => (lim(value) - v, limit_allowance(v, &[lim(value)])),
+        Comparator::In { lo, hi } => (
+            (v - lim(lo)).min(lim(hi) - v),
+            limit_allowance(v, &[lim(lo), lim(hi)]),
+        ),
+        Comparator::Approx { target, tol } => (
+            lim(tol) - (v - lim(target)).abs(),
+            limit_allowance(v, &[lim(target), lim(tol)]),
+        ),
         Comparator::IsTrue {} => return (v != 0.0, None),
         Comparator::IsFalse {} => return (v == 0.0, None),
     };
-    let m = margin.expect("set above");
-    (if strict { m > 0.0 } else { m >= 0.0 }, Some(m))
+    let (met, m) = settle(margin, strict, allowance);
+    (met, Some(m))
 }
 
 /// Comparator for `gap`: `v` is the exact minimum gap, `max` the sampled
@@ -265,16 +289,17 @@ fn judge(c: &Comparator, strict: bool, v: f64) -> (bool, Option<f64>) {
 /// else judges the minimum.
 fn gap_judge(c: &Comparator, strict: bool, v: f64, max: Option<f64>) -> (bool, Option<f64>) {
     let lim = |l: &Literal| l.quantity().internal_value();
-    let pass = |m: f64| if strict { m > 0.0 } else { m >= 0.0 };
+    let widest = max.unwrap_or(v);
     match c {
-        Comparator::Le { value } => {
-            let m = lim(value) - max.unwrap_or(v);
-            (pass(m), Some(m))
-        }
+        Comparator::Le { .. } => judge(c, strict, widest),
         Comparator::In { lo, hi } => {
-            let m1 = v - lim(lo);
-            let m2 = lim(hi) - max.unwrap_or(v);
-            (pass(m1) && pass(m2), Some(m1.min(m2)))
+            let (met1, m1) = settle(v - lim(lo), strict, limit_allowance(v, &[lim(lo)]));
+            let (met2, m2) = settle(
+                lim(hi) - widest,
+                strict,
+                limit_allowance(widest, &[lim(hi)]),
+            );
+            (met1 && met2, Some(m1.min(m2)))
         }
         other => judge(other, strict, v),
     }
@@ -914,5 +939,60 @@ pub fn evaluate(
         },
         timings,
         warnings,
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    fn mm(value: f64) -> Literal {
+        Literal::from(Quantity::new(value, Unit::Mm))
+    }
+
+    #[test]
+    fn rounding_noise_on_a_limit_does_not_decide_the_result() {
+        let noise = 3e-13;
+        for (cmp, on, inside, outside) in [
+            (Comparator::Ge { value: mm(5.0) }, 5.0, 5.00001, 4.99999),
+            (Comparator::Le { value: mm(5.0) }, 5.0, 4.99999, 5.00001),
+            (Comparator::Ge { value: mm(0.0) }, 0.0, 0.00001, -0.00001),
+            (
+                Comparator::In {
+                    lo: mm(1.0),
+                    hi: mm(5.0),
+                },
+                5.0,
+                4.99999,
+                5.00001,
+            ),
+            (
+                Comparator::Approx {
+                    target: mm(4.0),
+                    tol: mm(1.0),
+                },
+                5.0,
+                4.99999,
+                5.00001,
+            ),
+        ] {
+            for v in [on - noise, on, on + noise] {
+                assert_eq!(judge(&cmp, false, v), (true, Some(0.0)), "{cmp:?} {v:e}");
+                assert_eq!(
+                    judge(&cmp, true, v),
+                    (false, Some(0.0)),
+                    "strict {cmp:?} {v:e}"
+                );
+                assert_eq!(
+                    gap_judge(&cmp, false, v, None),
+                    (true, Some(0.0)),
+                    "gap {cmp:?} {v:e}"
+                );
+            }
+            for strict in [false, true] {
+                assert!(judge(&cmp, strict, inside).0, "{cmp:?}");
+                assert!(!judge(&cmp, strict, outside).0, "{cmp:?}");
+            }
+        }
     }
 }
