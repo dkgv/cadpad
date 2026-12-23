@@ -1,7 +1,7 @@
 import React,{useContext,useEffect,useMemo,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
 import {invoke} from '@tauri-apps/api/core';
-import {NativeParts,NativeExplorerHosts,type NativeOccurrenceRow,type NativePartRow,type NativeSelection,type NativeStep,type NativeStepParameter} from './native-parts';
+import {NativeParts,NativeExplorerHosts,copiesText,fileName,linkedFile,otherCopies,type NativeOccurrenceRow,type NativePartRow,type NativeSelection,type NativeStep} from './native-parts';
 import {ParameterControl} from './parameter-control';
 import {modelLevelParameters,parameterGroups,parameterScopes,parameterTargets,type ParameterGroup,type ParameterTarget} from './native-parameter-scope';
 import {
@@ -141,18 +141,20 @@ function ComponentPlacement({source,occurrence,disabled,onEdit}:{
   </details>;
 }
 
-/** Construction history of the current part, in build order. */
-export function NativeFeatureTree({document,disabled,failedFeature,failureMessage,canRollback,canUndo,selectedFeatures,hoveredFeature,rollbackAt,activePart,onSelectFeatures,onHoverFeature,onRollback,onRollbackTo,onUndo,onHighlightCandidate,onEdit}:{
+/** A feature's own name without the kind prefix, for headings over its sizes. */
+function featureName(feature:NativeFeature){
+  const name=feature.id.replace(/^feat:/,'');
+  return name&&name.toLowerCase()!==feature.kind.toLowerCase()?humanNativeName(name):featureCaption(feature);
+}
+
+/** Build steps of the current part, in build order. */
+export function NativeFeatureTree({document,disabled,failedFeature,failureMessage,canRollback,canUndo,selectedFeatures,hoveredFeature,activePart,onSelectFeatures,onHoverFeature,onRollback,onUndo,onHighlightCandidate,onEdit}:{
   document:NativeDocument;disabled?:boolean;failedFeature?:string|null;failureMessage?:string|null;canRollback?:boolean;canUndo?:boolean;
   selectedFeatures?:string[];hoveredFeature?:string|null;
-  /** History is shown as of this step index; null shows the latest state. */
-  rollbackAt?:number|null;
   /** Part selected in the Models tree or viewport; single-part models default to their only part. */
   activePart?:string|null;
   onSelectFeatures?:(ids:string[])=>void;onHoverFeature?:(id:string|null)=>void;
   onRollback?:()=>void;
-  /** Inspect history before a step; null resumes the latest state. */
-  onRollbackTo?:(index:number|null)=>void;
   onUndo?:()=>void;onHighlightCandidate?:(candidate:{part:string;feature:string;role:string}|null)=>void;onEdit:(edit:NativeEdit)=>void;
 }){
   const hosts=useContext(NativeExplorerHosts);
@@ -166,11 +168,12 @@ export function NativeFeatureTree({document,disabled,failedFeature,failureMessag
   const [planeName,setPlaneName]=useState('work_plane');
   const [planeZ,setPlaneZ]=useState('5');
   const menu=useContextMenu();
+  /** The user's last open/close choice, dropped when the part or its need for attention changes. */
+  const [toggled,setToggled]=useState<{key:string;open:boolean}|null>(null);
   useEffect(()=>{setShowProfileInput(false);},[activePart]);
   const plan=useMemo(()=>nativeStepPlan(document),[document]);
-  if(!document.parts.length)return <p className="muted native-features-empty">No features in this native model.</p>;
+  if(!document.parts.length)return null;
   const stepOf=new Map(Object.entries(plan.bindings).map(([id,binding])=>[`${binding.part}\u0000${binding.feature}`,id]));
-  const stepIndex=new Map(plan.steps.map((step,index)=>[step.id,index]));
   const stepById=new Map(plan.steps.map(step=>[step.id,step]));
   const toggleSelect=(featureId:string,multi:boolean)=>{
     if(!onSelectFeatures)return;
@@ -180,18 +183,6 @@ export function NativeFeatureTree({document,disabled,failedFeature,failureMessag
     }else{
       onSelectFeatures(current.length===1&&current[0]===featureId?[]:[featureId]);
     }
-  };
-  const commitParameter=(stepId:string,parameter:NativeStepParameter,raw:string)=>{
-    if(!raw.trim())return;
-    let value=Number(raw);
-    if(!Number.isFinite(value))return;
-    if(parameter.minimum!==undefined&&value<parameter.minimum)value=parameter.minimum;
-    if(parameter.maximum!==undefined&&value>parameter.maximum)value=parameter.maximum;
-    if(value===parameter.value)return;
-    const binding=plan.bindings[stepId];
-    const path=binding?.paths[parameter.name];
-    if(!binding||!path)return;
-    onEdit({kind:'update_feature',part:binding.part,feature:binding.feature,params:setAtPath(binding.params,path,value) as Record<string,unknown>});
   };
   const currentPart=activePart?document.parts.find(part=>part.id===activePart)
     :document.parts.length===1?document.parts[0]:undefined;
@@ -207,7 +198,6 @@ export function NativeFeatureTree({document,disabled,failedFeature,failureMessag
     const broken=references.filter(reference=>isBrokenReference(part,reference));
     part.features.forEach((feature,index)=>{
       const stepId=stepOf.get(`${part.id}\u0000${feature.id}`)??feature.id;
-      const order=stepIndex.get(stepId)??index;
       const step=stepById.get(stepId);
       const caption=featureCaption(feature);
       const profile=feature.params?.profile as {kind?:string;points?:unknown[]}|undefined;
@@ -219,7 +209,6 @@ export function NativeFeatureTree({document,disabled,failedFeature,failureMessag
       ];
       const selected=!!selectedFeatures?.includes(feature.id);
       const hovered=hoveredFeature===feature.id;
-      const afterRollback=rollbackAt!==null&&rollbackAt!==undefined&&order>rollbackAt;
       const deleting=pendingDelete?.part===part.id&&pendingDelete.feature===feature.id;
       const inspectingDeps=inspecting?.part===part.id&&inspecting.feature===feature.id;
       const impact=deleting?deleteImpact(document,part.id,feature.id):null;
@@ -231,13 +220,11 @@ export function NativeFeatureTree({document,disabled,failedFeature,failureMessag
         {label:feature.suppressed?'Unsuppress':'Suppress',disabled,onSelect:()=>onEdit({kind:'suppress_feature',part:part.id,feature:feature.id,suppressed:!feature.suppressed})},
         'separator',
         {label:inspectingDeps?'Hide dependencies':'Show dependencies',onSelect:()=>setInspecting(inspectingDeps?null:{part:part.id,feature:feature.id})},
-        ...(onRollbackTo&&order>0?[{label:'Roll back to before this',disabled,onSelect:()=>onRollbackTo(order-1)}]:[]),
-        'separator',
         {label:'Delete…',disabled,onSelect:()=>setPendingDelete({part:part.id,feature:feature.id})},
       ];
       rows.push(<li key={`feature:${part.id}:${feature.id}`}
-        className={['native-row','native-feature',feature.suppressed?'is-suppressed':'',failedFeature===feature.id?'is-failed':'',selected?'selected is-selected':'',hovered?'is-hovered':'',afterRollback?'after-rollback':''].filter(Boolean).join(' ')}
-        data-step-id={stepId} data-kind={step?.kind} data-after-rollback={afterRollback?'true':undefined}
+        className={['native-row','native-feature',feature.suppressed?'is-suppressed':'',failedFeature===feature.id?'is-failed':'',selected?'selected is-selected':'',hovered?'is-hovered':''].filter(Boolean).join(' ')}
+        data-step-id={stepId} data-kind={step?.kind}
         onMouseEnter={()=>onHoverFeature?.(feature.id)} onMouseLeave={()=>onHoverFeature?.(null)}
         onContextMenu={event=>menu.open(event,`Actions for ${caption}`,items)}>
         <div className="native-row-line">
@@ -247,22 +234,8 @@ export function NativeFeatureTree({document,disabled,failedFeature,failureMessag
             <span className="native-feature-caption">{caption}</span>
             {brokenHere&&<small className="native-feature-broken" title="A reference to this feature needs repair">!</small>}
           </button>
-          {onRollbackTo&&order>0&&<button type="button" className="native-row-action native-row-icon" disabled={disabled}
-            title="Roll back to before this step" aria-label={`Roll back to step ${order}, before ${caption}`} onClick={()=>onRollbackTo(order-1)}><Icon name="history" size={13}/></button>}
         </div>
-        {single===feature.id&&!!(step?.parameters?.length||details.length)&&<ul className="native-step-parameters" aria-label={`Parameters of ${caption}`}>
-          {step?.parameters?.map(parameter=><li key={`${stepId}:${parameter.name}:${parameter.value}`}>
-            <label htmlFor={`step:${stepId}:${parameter.name}`}>{parameter.label}</label>
-            <input id={`step:${stepId}:${parameter.name}`} type="number" step="any" defaultValue={String(parameter.value)}
-              disabled={disabled} min={parameter.minimum} max={parameter.maximum}
-              aria-label={`${parameter.label} of ${caption} in ${parameter.unit}`}
-              onBlur={event=>commitParameter(stepId,parameter,event.currentTarget.value)}
-              onKeyDown={event=>{
-                if(event.key==='Enter'){event.preventDefault();event.currentTarget.blur();}
-                if(event.key==='Escape'){event.currentTarget.value=String(parameter.value);event.currentTarget.blur();}
-              }}/>
-            <small>{parameter.unit==='scalar'?'':parameter.unit==='deg'?'°':parameter.unit}</small>
-          </li>)}
+        {single===feature.id&&!!details.length&&<ul className="native-step-details" aria-label={`Details of ${caption}`}>
           {details.map(([label,value])=><li key={label}><span>{label}</span><strong>{value}</strong></li>)}
         </ul>}
         {inspectingDeps&&<p className="native-feature-note native-feature-deps" role="status">{featureDependenciesLabel(deps!)}</p>}
@@ -310,11 +283,10 @@ export function NativeFeatureTree({document,disabled,failedFeature,failureMessag
   const actions=<span className="native-model-actions">
       <button type="button" className="icon-button" disabled={disabled||!editable} aria-expanded={showProfileInput} aria-label="Add profile / plane" title={editable?`Add a profile and extrude to ${editable.name}`:'Add profile / plane'} onClick={()=>setShowProfileInput(v=>!v)}><Icon name="plus" size={14}/></button>
     </span>;
-  const status=<>
-    {!hosts&&(failureMessage||failedFeature)&&<p className="native-feature-failure" role="status">{failureMessage||'The last native edit failed.'}{canRollback&&onRollback?<> <button type="button" disabled={disabled} onClick={onRollback}>Roll back</button></>:null}</p>}
-    {rollbackAt!==null&&rollbackAt!==undefined&&<p className="native-rollback-status" role="status">Showing history at step {rollbackAt+1}.
-      {onRollbackTo&&<button type="button" disabled={disabled} onClick={()=>onRollbackTo(null)}>Resume latest</button>}</p>}
-  </>;
+  const status=!hosts&&(failureMessage||failedFeature)&&<p className="native-feature-failure" role="status">{failureMessage||'The last native edit failed.'}{canRollback&&onRollback?<> <button type="button" disabled={disabled} onClick={onRollback}>Roll back</button></>:null}</p>;
+  const attention=!!currentPart&&((currentPart.references||[]).some(reference=>isBrokenReference(currentPart,reference))||currentPart.features.some(feature=>feature.id===failedFeature));
+  const stepsKey=`${currentPart?.id}:${attention}`;
+  const stepsOpen=toggled?.key===stepsKey?toggled.open:attention;
   const forms=<>
     {showProfileInput&&editable&&<form className="native-construction-form" aria-label="Construction plane and profile input" onSubmit={event=>{
       event.preventDefault();
@@ -352,9 +324,14 @@ export function NativeFeatureTree({document,disabled,failedFeature,failureMessag
     {!!placementRows.length&&(hosts?.selection
       ?createPortal(<ul className="native-tree">{placementRows}</ul>,hosts.selection)
       :<ul className="native-tree">{placementRows}</ul>)}
-    {!currentPart?<p className="muted native-features-empty">Select a part to see its features.</p>
-      :!currentPart.features.length&&<p className="muted native-features-empty">{currentPart.link?'Open the linked model to see its features.':'This part has no features.'}</p>}
-    <ul className="native-feature-tree native-tree" aria-label="Feature tree">{rows}</ul>
+    {!!rows.length&&<details className="native-build-steps" open={stepsOpen}>
+      <summary onClick={event=>{event.preventDefault();setToggled({key:stepsKey,open:!stepsOpen});}}>
+        <span className="export-toggle" aria-hidden="true"><Icon name="chevron" size={12}/></span>
+        <span>Build steps</span>
+        <small>{currentPart!.features.length}</small>
+      </summary>
+      <ul className="native-feature-tree native-tree" aria-label="Build steps">{rows}</ul>
+    </details>}
     {menu.node}
   </div>;
 }
@@ -366,7 +343,7 @@ type NativeDocumentReply={
   parts_list?:unknown;assembly?:unknown;plan?:unknown;pending_approvals?:unknown;
   parameters?:Record<string,NativeDocumentParameter>|null;
 };
-export type NativeStepBinding={part:string;feature:string;params:Record<string,unknown>;paths:Record<string,Array<string|number>>};
+export type NativeStepBinding={part:string;feature:string};
 export type NativeStepPlan={steps:NativeStep[];bindings:Record<string,NativeStepBinding>};
 const APPROVAL_ORIGIN='This feature uses logic that Cadpad manages for this project.';
 const APPROVAL_EFFECTS='Running it rebuilds this feature from its current inputs.';
@@ -443,7 +420,7 @@ function setAtPath(value:unknown,path:Array<string|number>,next:number):unknown{
   return copy;
 }
 
-/** Ordered steps and typed numeric parameter bindings from a native document. */
+/** Ordered steps of a native document and the feature behind each. */
 export function nativeStepPlan(document:NativeDocument):NativeStepPlan{
   const steps:NativeStep[]=[];
   const bindings:Record<string,NativeStepBinding>={};
@@ -453,19 +430,11 @@ export function nativeStepPlan(document:NativeDocument):NativeStepPlan{
       let id=feature.id;
       if(used.has(id))id=`${part.id}/${feature.id}`;
       used.add(id);
-      const numeric=featureDimensions(feature.params??{});
-      const paths:Record<string,Array<string|number>>={};
-      const parameters:NativeStepParameter[]=numeric.map(({path,value,label,unit})=>{
-        const name=path.map(String).join('.');
-        paths[name]=path;
-        return {name,label,value,unit};
-      });
-      bindings[id]={part:part.id,feature:feature.id,params:feature.params??{},paths};
+      bindings[id]={part:part.id,feature:feature.id};
       steps.push({
         id,
         name:featureCaption(feature),
         kind:feature.kind==='generator'?'generator':/import/i.test(feature.kind)?'imported':'feature',
-        parameters,
       });
     }
   }
@@ -509,13 +478,13 @@ function nativeOccurrenceRows(document:NativeDocument,listed:PartsListRow[]):Nat
   });
 }
 
-function NativeParameterRow({name,label,value,unit,minimum,maximum,description,disabled,describedBy,onCommit}:{
-  name:string;label:string;value:number;unit:string;minimum:number|null;maximum:number|null;description:string;disabled?:boolean;describedBy?:string;onCommit:(value:number)=>void;
+function NativeParameterRow({name,label,ariaLabel,value,unit,minimum,maximum,description,disabled,describedBy,onCommit}:{
+  name:string;label:string;ariaLabel?:string;value:number;unit:string;minimum:number|null;maximum:number|null;description:string;disabled?:boolean;describedBy?:string;onCommit:(value:number)=>void;
 }){
   const [draft,setDraft]=useState(String(value));
   useEffect(()=>{setDraft(String(value));},[value]);
   const commit=()=>{
-    const parsed=Number(draft);
+    const parsed=draft.trim()?Number(draft):NaN;
     if(!Number.isFinite(parsed)){setDraft(String(value));return;}
     let next=parsed;
     if(minimum!==null&&next<minimum)next=minimum;
@@ -528,7 +497,7 @@ function NativeParameterRow({name,label,value,unit,minimum,maximum,description,d
       <label htmlFor={`native-parameter:${name}`} title={description}>{label}</label>
       <div className="parameter-value">
         <input id={`native-parameter:${name}`} type="number" step="any" value={draft} disabled={disabled}
-          min={minimum??undefined} max={maximum??undefined} aria-label={label} aria-describedby={describedBy}
+          min={minimum??undefined} max={maximum??undefined} aria-label={ariaLabel??label} aria-describedby={describedBy}
           onChange={event=>setDraft(event.target.value)} onBlur={commit}
           onKeyDown={event=>{
             if(event.key==='Enter'){event.preventDefault();event.currentTarget.blur();}
@@ -572,11 +541,12 @@ export function NativeAuthoring({workspace,revision,disabled,failedFeature,failu
   const parameters=sameWorkspace?docState.parameters:{};
   const [selectedFeatures,setSelectedFeatures]=useState<string[]>([]);
   const [hoveredFeature,setHoveredFeature]=useState<string|null>(null);
+  const [focusedFeature,setFocusedFeature]=useState<string|null>(null);
+  const litFeature=hoveredFeature??focusedFeature;
   // The viewer synchronously echoes programmatic picks as canvas events.
   const selectingFeature=useRef(false);
   const [selection,setSelection]=useState<NativeSelection|null>(null);
   const [hiddenParts,setHiddenParts]=useState<Set<string>>(()=>new Set());
-  const [rollbackAt,setRollbackAt]=useState<number|null>(null);
   const [approvalBusy,setApprovalBusy]=useState<string|null>(null);
   const [approvalError,setApprovalError]=useState('');
   const hosts=useContext(NativeExplorerHosts);
@@ -588,7 +558,6 @@ export function NativeAuthoring({workspace,revision,disabled,failedFeature,failu
   useEffect(()=>{
     let active=true;
     setHoveredFeature(null);
-    setRollbackAt(null);
     window.dispatchEvent(new CustomEvent('cadpad-native-candidate-highlight',{detail:{workspace,revision,candidate:null}}));
     invoke<NativeDocumentReply>('native_document',{workspace,revision})
       .then(reply=>{
@@ -664,8 +633,8 @@ export function NativeAuthoring({workspace,revision,disabled,failedFeature,failu
   },[workspace,revision,document,parts]);
   useEffect(()=>{
     if(!document)return;
-    window.dispatchEvent(new CustomEvent('cadpad-native-hover',{detail:{workspace,revision,featureId:hoveredFeature,partId:hoveredFeature?selectedInstance??partForFeature(hoveredFeature):null}}));
-  },[workspace,revision,hoveredFeature,document,selectedInstance]);
+    window.dispatchEvent(new CustomEvent('cadpad-native-hover',{detail:{workspace,revision,featureId:litFeature,partId:litFeature?selectedInstance??partForFeature(litFeature):null}}));
+  },[workspace,revision,litFeature,document,selectedInstance]);
   const selectStep=(id:string|null)=>{
     if(!id){setSelection(null);return;}
     setSelection({kind:'step',id});
@@ -700,9 +669,13 @@ export function NativeAuthoring({workspace,revision,disabled,failedFeature,failu
     const match=parts.find(part=>part.instance_id===lost.id)??parts[0];
     if(match)selectPart(match.instance_id);
   };
-  const partForOccurrence=(occurrence:NativeOccurrenceRow)=>{
-    const documentOccurrence=document?.occurrences?.find(item=>item.id===occurrence.id||item.name===occurrence.name);
-    return document?.parts.find(item=>item.id===documentOccurrence?.part||item.id===occurrence.definition.entry);
+  const openDefinition=(occurrence:NativeOccurrenceRow)=>{
+    const file=linkedFile(occurrence);
+    if(file)onOpenModel?.(file,'$native');
+  };
+  const separate=(occurrence:NativeOccurrenceRow)=>{
+    const suffix=typeof crypto!=='undefined'&&'randomUUID' in crypto?crypto.randomUUID():Date.now().toString(36);
+    onEdit({document_digest:digest,edit:{kind:'make_independent',occurrence:occurrence.id,new_part:`part:${suffix}`,new_name:occurrence.name}});
   };
   const stepIdForFeature=(partId:string|undefined)=>{
     if(!partId)return stepPlan.steps[0]?.id??null;
@@ -740,7 +713,7 @@ export function NativeAuthoring({workspace,revision,disabled,failedFeature,failu
   const [focusedParameter,setFocusedParameter]=useState<string|null>(null);
   const [collapsedGroups,setCollapsedGroups]=useState<Set<string>>(()=>new Set());
   const activeParameter=hoveredParameter??focusedParameter;
-  useEffect(()=>{setHoveredParameter(null);setFocusedParameter(null);},[workspace,revision,selectedPartId]);
+  useEffect(()=>{setHoveredParameter(null);setFocusedParameter(null);setFocusedFeature(null);},[workspace,revision,selectedPartId]);
   useEffect(()=>{setCollapsedGroups(new Set());},[workspace]);
   useEffect(()=>{
     if(!selectedPartId)return;
@@ -765,7 +738,8 @@ export function NativeAuthoring({workspace,revision,disabled,failedFeature,failu
     const parameter=parameters[name];
     const partId=contextPartId??selectedPartId;
     const override=overrideValue(name,partId);
-    const others=scopeOf(name).parts.filter(id=>id!==partId).map(partName);
+    // Parts with their own value for this parameter are not affected by it.
+    const others=override!==null?[]:scopeOf(name).parts.filter(id=>id!==partId&&overrideValue(name,id)===null).map(partName);
     const note=partId&&others.length?`Also changes ${others.join(', ')}.`:'';
     const props={
       name:partId?`part:${partId}:${name}`:name,
@@ -811,32 +785,82 @@ export function NativeAuthoring({workspace,revision,disabled,failedFeature,failu
     ].filter(Boolean).join(' · ');
   };
   const parameterNames=Object.keys(parameters);
-  const ownNames=selectedPartId?parameterNames.filter(name=>!scopeOf(name).shared&&scopeOf(name).parts.includes(selectedPartId)):[];
-  const usedSharedNames=selectedPartId?parameterNames.filter(name=>scopeOf(name).shared&&scopeOf(name).parts.includes(selectedPartId)):[];
   const toggleGroup=(key:string)=>setCollapsedGroups(current=>{
     const next=new Set(current);
     if(next.has(key))next.delete(key);else next.add(key);
     return next;
   });
+  const dimensionRow=(part:NativePart,feature:NativeFeature,{path,value,label,unit}:ReturnType<typeof featureDimensions>[number])=>{
+    const props={
+      name:`dimension:${part.id}:${feature.id}:${path.join('.')}`,
+      label,
+      ariaLabel:`${label} of ${featureName(feature)}${unit==='scalar'?'':` in ${unit}`}`,
+      value,
+      unit:unit==='scalar'?'':unit==='deg'?'°':unit,
+      minimum:null,
+      maximum:null,
+      description:'',
+      disabled:!!disabled,
+      onCommit:(next:number)=>{
+        if(!Number.isFinite(next)||next===value)return;
+        onEdit({document_digest:digest,edit:{kind:'update_feature',part:part.id,feature:feature.id,params:setAtPath(feature.params??{},path,next)}});
+      },
+    };
+    return <div key={`${revision}:${props.name}`} className="parameter-row dimension"
+      onMouseEnter={()=>setHoveredFeature(feature.id)} onMouseLeave={()=>setHoveredFeature(current=>current===feature.id?null:current)}
+      onFocus={()=>setFocusedFeature(feature.id)}
+      onBlur={event=>{if(!event.currentTarget.contains(event.relatedTarget as Node|null))setFocusedFeature(current=>current===feature.id?null:current);}}>
+      {hosts?<ParameterControl {...props} snapStep={unit==='scalar'?1:null}/>:<NativeParameterRow {...props}/>}
+    </div>;
+  };
+  const shownPart=selectedPart??(document.parts.length===1?document.parts[0]:undefined);
+  const sizedFeatures=shownPart&&!shownPart.link?shownPart.features.filter(feature=>!feature.suppressed)
+    .map(feature=>({feature,dimensions:featureDimensions(feature.params??{})})).filter(item=>item.dimensions.length):[];
+  const partOrder=(id:string|null)=>document.parts.findIndex(part=>part.id===id);
+  const shownGroups=sizedFeatures.length&&!groups.some(group=>group.part===shownPart!.id)
+    ?[...groups,{part:shownPart!.id,names:[]}].sort((a,b)=>partOrder(a.part)-partOrder(b.part)):groups;
   const parameterGroup=(group:ParameterGroup)=>{
     const key=group.part?`part:${group.part}`:'shared';
     const label=group.part?partName(group.part):'Shared';
     const open=!collapsedGroups.has(key);
     const current=!!group.part&&group.part===selectedPartId;
+    const sized=group.part&&group.part===shownPart?.id?sizedFeatures:[];
     return <section key={key} className={`parameter-group${current?' selected':''}`} data-parameter-group={group.part??'shared'} aria-label={`${label} parameters`}>
       {/* The whole row toggles; the button's own clicks and key presses bubble here. */}
       <div className="parameter-group-header" onClick={()=>toggleGroup(key)}>
         <button type="button" className="export-toggle" aria-expanded={open} aria-label={`${open?'Hide':'Show'} ${label} parameters`}><Icon name="chevron" size={12}/></button>
         <span className="parameter-group-name">{label}</span>
-        <small>{group.names.length}</small>
+        <small>{sized.reduce((count,item)=>count+item.dimensions.length,group.names.length)}</small>
       </div>
-      {open&&<div className="parameter-group-rows">{group.names.map(name=>parameterRow(name,group.part))}</div>}
+      {open&&<div className="parameter-group-rows">
+        {group.names.map(name=>parameterRow(name,group.part))}
+        {sized.map(({feature,dimensions})=><React.Fragment key={feature.id}>
+          <h5 className="parameter-feature-name">{featureName(feature)}</h5>
+          {dimensions.map(dimension=>dimensionRow(shownPart!,feature,dimension))}
+        </React.Fragment>)}
+      </div>}
     </section>;
   };
-  const parametersNode=!parameterNames.length?null:<section className="native-parameters" aria-label={selectedPart?'Selected part parameters':'Native parameters'}>
+  const selectedRow=parts.find(part=>part.instance_id===selectedInstance);
+  const selectedOccurrence=selectedRow&&occurrences.find(item=>item.id===(selectedRow.occurrenceId??selectedRow.instance_id)||item.name===selectedRow.name);
+  const selectedFile=selectedOccurrence?linkedFile(selectedOccurrence):null;
+  const selectedCopies=selectedOccurrence?otherCopies(selectedOccurrence,occurrences):[];
+  const sharingNote=selectedOccurrence&&(selectedFile||selectedCopies.length>0)&&<div className="native-sharing-note" role="note">
+    <span>{selectedFile?`This part comes from ${fileName(selectedFile)}. Edit it there to change it everywhere it is used.`
+      :`Same part as ${copiesText(selectedCopies)}. Changes apply to all of them.`}</span>
+    {selectedFile?onOpenModel&&<button type="button" disabled={disabled} onClick={()=>openDefinition(selectedOccurrence)}>Open {fileName(selectedFile)}</button>
+      :<button type="button" disabled={disabled} title="Gives this copy its own shape and values. Undo brings it back." onClick={()=>separate(selectedOccurrence)}>Edit only this one</button>}
+  </div>;
+  const parametersNode=<section className="native-parameters" aria-label={selectedPart?'Selected part parameters':'Native parameters'}>
       {!hosts&&<h4>Parameters</h4>}
-      {groups.map(parameterGroup)}
-      {selectedPart&&!ownNames.length&&!usedSharedNames.length&&<p className="muted">This part has no parameters.</p>}
+      {sharingNote}
+      {shownGroups.map(parameterGroup)}
+      {shownPart&&!shownPart.link&&!selectedFile&&!sizedFeatures.length&&!parameterNames.some(name=>scopeOf(name).parts.includes(shownPart.id))&&<p className="muted">This part has no parameters.</p>}
+      <NativeFeatureTree document={document} disabled={disabled} failedFeature={failedFeature} failureMessage={failureMessage} canRollback={canRollback} canUndo={canUndo}
+        selectedFeatures={selectedFeatures} hoveredFeature={hoveredFeature} activePart={selectedPartId}
+        onSelectFeatures={handleSelectFeatures} onHoverFeature={setHoveredFeature} onRollback={onRollback} onUndo={onUndo}
+        onHighlightCandidate={candidate=>window.dispatchEvent(new CustomEvent('cadpad-native-candidate-highlight',{detail:{workspace,revision,candidate}}))}
+        onEdit={edit=>onEdit({document_digest:digest,edit})}/>
     </section>;
   const assemblyRow=assembly?<li className="native-row native-assembly">
     <details open={assembly.conflicts.length>0}>
@@ -900,36 +924,12 @@ export function NativeAuthoring({workspace,revision,disabled,failedFeature,failu
         const focused=hiddenParts.size>0&&!hiddenParts.has(instance)&&others.every(id=>hiddenParts.has(id));
         applyHidden(focused?new Set():new Set(others));
       }}
-      onOpenDefinition={occurrence=>{
-        const part=partForOccurrence(occurrence);
-        if(part?.link?.path&&onOpenModel)onOpenModel(part.link.path,'$native');
-        else if(occurrence.definition.file.toLocaleLowerCase().endsWith('.cadpad')&&onOpenModel)onOpenModel(occurrence.definition.file,'$native');
-        else selectStep(stepIdForFeature(part?.id));
-      }}
-      onEditAll={occurrence=>{
-        const part=partForOccurrence(occurrence);
-        const row=parts.find(item=>item.instance_id===occurrence.id||item.instance_id===occurrence.name||item.name===occurrence.name)
-          ??parts.find(item=>item.name===part?.name||item.instance_id===part?.id);
-        if(row)selectPart(row.instance_id);
-      }}
-      onMakeIndependent={(occurrence,affected)=>{
-        const occurrenceId=occurrence.id;
-        const suffix=typeof crypto!=='undefined'&&'randomUUID' in crypto?crypto.randomUUID():Date.now().toString(36);
-        onEdit({
-          document_digest:digest,
-          edit:{kind:'make_independent',occurrence:occurrenceId,new_part:`part:${suffix}`,new_name:`${occurrence.name}${affected>0?' independent':''}`},
-        });
-      }}
+      onOpenDefinition={openDefinition}
+      onSeparate={separate}
       onRepairSelection={repairSelection}
     />
     {hosts?(hosts.forms&&createPortal(approvalPanel,hosts.forms)):approvalPanel}
     {hosts?(hosts.parameters&&createPortal(parametersNode,hosts.parameters)):parametersNode}
     {hosts&&(hosts.selection&&createPortal(partProperties,hosts.selection))}
-    <NativeFeatureTree document={document} disabled={disabled} failedFeature={failedFeature} failureMessage={failureMessage} canRollback={canRollback} canUndo={canUndo}
-      selectedFeatures={selectedFeatures} hoveredFeature={hoveredFeature} rollbackAt={rollbackAt} activePart={selectedPartId}
-      onSelectFeatures={handleSelectFeatures} onHoverFeature={setHoveredFeature} onRollback={onRollback} onUndo={onUndo}
-      onRollbackTo={index=>{setRollbackAt(index);if(index!==null)onRollback?.();}}
-      onHighlightCandidate={candidate=>window.dispatchEvent(new CustomEvent('cadpad-native-candidate-highlight',{detail:{workspace,revision,candidate}}))}
-      onEdit={edit=>onEdit({document_digest:digest,edit})}/>
   </div>;
 }

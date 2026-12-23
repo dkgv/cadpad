@@ -116,6 +116,8 @@ test('hovering or focusing a parameter row says what it drives and dispatches th
 
 test('the Parameters section groups parameters under the part that owns them',async()=>{
   const document=model();
+  document.parts.push({id:'part:blank',name:'Blank',features:[]});
+  document.occurrences.push({id:'occ:blank',name:'Blank',part:'part:blank'});
   globalThis.__scopeInvoke=async command=>command==='native_document'?{document,document_digest:'d1',parameters:Object.fromEntries(Object.entries(document.parameters).map(([name,value])=>[name,{...value,value:value.value??17}]))}:{};
   const host=dom.window.document.getElementById('host');
   const root=createRoot(dom.window.document.getElementById('root'));
@@ -146,7 +148,10 @@ test('the Parameters section groups parameters under the part that owns them',as
     await act(async()=>{input.dispatchEvent(new dom.window.Event('focusout',{bubbles:true}));});
     assert.deepEqual(committed.at(-1),['collar_d',24,'mm']);
     await select('Pin');
-    assert.equal(host.querySelector('[data-parameter-group="part:pin"]'),null);
+    assert.deepEqual(groups(),{...expected,'part:pin':['height']},'a part with only literal sizes gets its own group');
+    assert.doesNotMatch(host.textContent,/This part has no parameters/);
+    await select('Blank');
+    assert.equal(host.querySelector('[data-parameter-group="part:blank"]'),null);
     assert.match(host.textContent,/This part has no parameters/);
     await select(null);
     assert.equal(host.querySelector('.parameter-group.selected'),null);

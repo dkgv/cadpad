@@ -1100,7 +1100,7 @@ textarea,
 .native-draft-row input{flex:1;min-width:0;margin:0 4px 0 0;padding:1px 4px;border:1px solid var(--blue);border-radius:3px;background:var(--surface);font:inherit;font-size:12px;line-height:18px;color:var(--text)}
 .native-row[draggable=true]{-webkit-user-drag:element}
 
-/* Native model: parts under the open model in Models, the Features section, and part parameters. */
+/* Native model: parts under the open model in Models, and its parameters and build steps. */
 /* Parts: tree rows under the open model, laid out like Models leaf rows. */
 .native-model-parts{display:block}
 .native-model-parts>ul,.native-parts{list-style:none;margin:0;padding:0}
@@ -1117,13 +1117,13 @@ textarea,
 .native-row-line:hover>.native-row-icon,.native-row-line:focus-within>.native-row-icon,.native-part.is-hidden .native-part-visibility,.native-row-line>.native-row-icon[aria-pressed=true]{opacity:1}
 .native-row-line>.native-row-icon:hover:not(:disabled){background:var(--active)!important;color:var(--text)}
 .native-row-line>.native-row-icon[aria-pressed=true]{color:var(--selected-text)}
-.native-occurrence-confirm,.native-feature-note{display:flex;flex-direction:column;gap:6px;margin:2px 4px 6px 40px;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--surface);font-size:11px;line-height:1.4;color:var(--muted)}
-.native-occurrence-confirm-actions,.native-feature-confirm-actions{display:flex;gap:6px}
-.native-occurrence-confirm button,.native-feature-confirm button{min-height:22px;padding:0 8px;font-size:11px;border-radius:5px}
+.native-sharing-note,.native-feature-note{display:flex;flex-direction:column;gap:6px;margin:2px 4px 6px 40px;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--surface);font-size:11px;line-height:1.4;color:var(--muted)}
+.native-feature-confirm-actions{display:flex;gap:6px}
+.native-sharing-note{margin:4px 4px 8px}.native-sharing-note button{align-self:flex-start}
+.native-sharing-note button,.native-feature-confirm button{min-height:22px;padding:0 8px;font-size:11px;border-radius:5px}
 .native-selection-lost{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:2px 4px 4px 18px;padding:6px 8px;font-size:11px;border:1px solid var(--warn-border);background:var(--warn-bg);border-radius:6px}
 .native-selection-lost button{min-height:22px;padding:0 8px;font-size:11px;border-radius:5px}
 .native-parts-empty{padding:3px 4px 3px 22px;font-size:11px;color:var(--muted)}
-.native-parts-loading{display:flex;align-items:center;gap:6px;padding:3px 4px 3px 22px;font-size:11px;color:var(--muted)}
 .native-parts-hidden{padding-left:18px}
 .native-parts-hidden .explorer-show-all{min-height:0;height:22px;margin:0;padding:0 4px;border:0;border-radius:4px;background:transparent;box-shadow:none;font-size:11px;font-weight:400;color:var(--muted)}
 .native-parts-hidden .explorer-show-all:hover:not(:disabled){background:var(--hover);color:var(--text)}
@@ -1141,9 +1141,19 @@ textarea,
 .native-assembly-conflicts{margin:4px 4px 4px 22px;padding:6px 8px;font-size:11px;border:1px solid var(--danger-border);background:var(--danger-bg);color:var(--danger-text);border-radius:6px}
 .native-assembly-conflicts p{margin:0}
 .native-assembly details>.muted{margin:2px 4px 4px 22px!important;font-size:10.5px}
-/* Features: selected part in build order; one tree for viewing and editing. */
-.sidebar-content-sections .explorer-section-host:has(>.native-features-host){padding:0}
-.native-features-host{padding:2px 6px 8px;font-size:12px}
+/* Build steps: the selected part's history, collapsed under its parameters. */
+.native-build-steps{margin-top:4px;font-size:12px}
+.native-build-steps button{font-weight:400}
+.native-build-steps>summary{display:flex;align-items:center;gap:4px;height:24px;padding:0 6px 0 0;border-radius:4px;list-style:none;cursor:pointer;color:var(--muted)}
+.native-build-steps>summary::-webkit-details-marker{display:none}
+.native-build-steps>summary:hover{background:var(--hover)}
+.native-build-steps>summary>span:not(.export-toggle){flex:1}
+.native-build-steps>summary>small{font-size:10px;font-variant-numeric:tabular-nums}
+.native-build-steps>summary>.export-toggle{flex:none;display:grid;place-items:center;width:18px;height:22px}
+.native-build-steps>summary>.export-toggle svg{transition:transform .12s}
+.native-build-steps[open]>summary>.export-toggle svg{transform:rotate(90deg)}
+.parameter-feature-name{margin:6px 4px 0;font-size:11px;font-weight:600;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.parameter-row.dimension .parameter-header>label{grid-row:1/3}
 .native-authoring{display:flex;flex-direction:column;gap:4px;font-size:12px}
 .native-authoring button{font-weight:400}
 .native-authoring .native-parameter{padding:4px}
@@ -1177,11 +1187,8 @@ textarea,
 .native-model-forms:empty{display:none}
 .native-model-actions .icon-button{flex:none;display:grid;place-items:center;width:24px;height:24px;min-height:24px;padding:0;border:0;border-radius:5px;background:transparent;color:var(--muted)}
 .native-model-actions .icon-button:hover:not(:disabled),.native-model-actions .icon-button[aria-expanded=true]{background:var(--hover);color:var(--text)}
-.native-feature-failure,.native-rollback-status{margin:0;padding:6px 8px;font-size:11px;border-radius:6px}
-.native-feature-failure{border:1px solid var(--danger-border);background:var(--danger-bg);color:var(--danger-text)}
-.native-rollback-status{border:1px solid var(--selected-border);background:var(--selected)}
-.native-feature-failure button,.native-rollback-status button{min-height:22px;padding:0 8px;margin-left:6px;font-size:11px;border-radius:5px}
-.native-features-empty{margin:6px 4px;font-size:11px}
+.native-feature-failure{margin:0;padding:6px 8px;font-size:11px;border-radius:6px;border:1px solid var(--danger-border);background:var(--danger-bg);color:var(--danger-text)}
+.native-feature-failure button{min-height:22px;padding:0 8px;margin-left:6px;font-size:11px;border-radius:5px}
 .native-construction-form{display:flex;flex-direction:column;gap:6px;margin:0;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--surface);font-size:11px}
 .native-construction-form label{display:flex;align-items:center;justify-content:space-between;gap:8px;color:var(--muted)}
 .native-construction-form input,.native-construction-form select{width:120px;min-height:0;height:24px;padding:1px 6px;border:1px solid var(--border);border-radius:4px;background:var(--input-bg);font-size:11px}
@@ -1195,17 +1202,14 @@ textarea,
 .native-feature.is-hovered>.native-row-line{background:var(--hover)}
 .native-feature.selected>.native-row-line{background:var(--selected)}
 .native-feature.is-failed>.native-row-line{box-shadow:inset 2px 0 0 var(--danger-text)}
-.native-feature.after-rollback>.native-row-line{opacity:.45}
 .native-feature-label{flex:1;min-width:0;display:flex;align-items:center;justify-content:flex-start;gap:6px;height:24px;padding:0 4px;font-size:12px;text-align:left;color:var(--text)}
 .native-feature.selected .native-feature-label{color:var(--selected-text)}
 .native-feature-caption{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .native-feature.is-suppressed .native-feature-caption{color:var(--muted);text-decoration:line-through}
 .native-feature-label>.native-feature-broken{flex:none;font-weight:700;color:var(--danger-text)}
 .native-step-index{flex:none;display:grid;place-items:center;min-width:16px;height:16px;padding:0 3px;border-radius:8px;background:var(--chip);font-size:9.5px;font-variant-numeric:tabular-nums;color:var(--muted)}
-.native-step-parameters{list-style:none;margin:2px 4px 6px 24px;padding:4px 8px;background:var(--soft);border-radius:5px}
-.native-step-parameters li{display:grid;grid-template-columns:minmax(0,1fr) 72px 28px;align-items:center;gap:6px;min-height:24px;font-size:11px;color:var(--muted)}
-.native-step-parameters input{min-width:0;height:22px;padding:1px 6px;border:1px solid var(--border);border-radius:4px;background:var(--input-bg);font-size:11px;text-align:right;font-variant-numeric:tabular-nums}
-.native-step-parameters small{font-size:10px}
+.native-step-details{list-style:none;margin:2px 4px 6px 24px;padding:4px 8px;background:var(--soft);border-radius:5px}
+.native-step-details li{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:6px;min-height:24px;font-size:11px;color:var(--muted)}
 .native-feature-extra ul{list-style:none;margin:0;padding:0}
 .native-feature-extra details>summary{display:flex;align-items:center;height:22px;margin-left:18px;padding:0 4px;border-radius:4px;list-style:none;cursor:pointer;font-size:11px;color:var(--muted)}
 .native-feature-extra details>summary::-webkit-details-marker{display:none}
@@ -1227,10 +1231,8 @@ textarea,
 /* The merged tree replaces the earlier feature list; these undo that list's row and button rules. */
 .native-feature-tree-host .native-feature-tree,.native-feature-tree-host .native-feature-tree>li{margin:0}
 .native-feature-tree-host .native-feature-tree ul>li{display:block;min-height:0;padding:0;gap:0;font-size:11px;outline:0;opacity:1}
-.native-feature-tree-host .native-feature-tree .native-step-parameters>li{display:grid;grid-template-columns:minmax(0,1fr) minmax(48px,84px) 22px;gap:6px;min-height:26px}
-.native-step-parameters strong{grid-column:2/-1;font-weight:400;color:var(--text);text-align:right}
-.native-step-parameters input{width:100%;box-sizing:border-box;color:var(--text)}
-.native-step-parameters label{overflow-wrap:anywhere}
+.native-feature-tree-host .native-feature-tree .native-step-details>li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px;min-height:26px}
+.native-step-details strong{font-weight:400;color:var(--text);text-align:right}
 .native-feature-tree-host .native-feature-references>li{display:flex;justify-content:flex-start;padding:2px 0}
 .native-feature-tree-host .native-feature-occurrence{display:flex;opacity:1;padding:2px 4px 2px 22px}
 .native-feature-tree-host .native-feature-label{padding:0 4px;font-size:12px}

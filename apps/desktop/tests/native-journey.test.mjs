@@ -25,7 +25,7 @@ test('the journey covers the real project from first launch to an offline reopen
   assert.ok(journey.journeyStep('blades-7-to-9').expected.some(text=>/nine blades/.test(text)),'the blade count is checked after the change');
   assert.ok(journey.journeyStep('edit-bore').expected.some(text=>/millimetres/.test(text)),'the typed bore carries its unit');
   assert.ok(journey.journeyStep('four-instances').expected.some(text=>/distinct names/.test(text)),'repeated instances keep distinct names');
-  assert.ok(journey.journeyStep('edit-one-instance').expected.some(text=>/three other instances/.test(text)),'the affected count is shown before the edit is applied');
+  assert.ok(journey.journeyStep('edit-one-instance').expected.some(text=>/three other instances/.test(text)),'the affected copies are shown before the edit is applied');
   assert.equal(journey.journeyStep('twisted-blades').needsNetwork,true,'the first AI request needs connectivity');
   assert.equal(journey.journeyStep('twisted-blades').offline,false);
   assert.equal(journey.journeyStep('share-reopen-offline').offline,true,'the reopened share works with the network disconnected');

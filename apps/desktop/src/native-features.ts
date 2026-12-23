@@ -37,7 +37,7 @@ export function nativeItemReadOnly(kind:NativeItemKind,detail?:{generator?:strin
     case 'generator':return 'Its steps are written by Cadpad. Change its inputs to regenerate it.';
     case 'generatedChild':return detail?.generator?`Produced by the ${detail.generator} generator.`:'Produced by a generator.';
     case 'linkedDefinition':return detail?.path?`See the shared definition in ${detail.path}.`:'Shared by another model.';
-    case 'instance':return 'Placement of a shared part. Edit all instances or make this one independent.';
+    case 'instance':return 'Placement of a shared part. Changes apply to every copy unless this one is separated.';
     case 'importedAsset':return 'Imported geometry is kept as read-only source; add steps to change the result.';
     case 'feature':return '';
   }

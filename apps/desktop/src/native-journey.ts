@@ -65,13 +65,13 @@ export const projectJourney:readonly JourneyStep[]=[
   {
     id:'four-instances',title:'Insert four instances',actor:'viewport',
     request:'Insert four instances of the blade part in the rotor.',
-    expected:['Occurrences lists four blades with distinct names.','Editing one offers Edit all and Make independent before it changes anything.'],
+    expected:['Occurrences lists four blades with distinct names.','Selecting one says which blades share its shape and offers Edit only this one.'],
     offline:true,needsNetwork:false,needsCodeEntry:false,
   },
   {
     id:'edit-one-instance',title:'Edit one instance',actor:'controls',
     request:'Change the twist of the first blade occurrence.',
-    expected:['Make independent states that three other instances share the definition before it is applied.','Confirming leaves the other three blades unchanged.'],
+    expected:['A note says the three other instances share the shape before anything changes.','Edit only this one leaves the other three blades unchanged.'],
     offline:true,needsNetwork:false,needsCodeEntry:false,
   },
   {

@@ -291,7 +291,7 @@ test('NativeAuthoring renders real parts, steps, assembly diagnostics, approvals
     assert.ok(partRow('Blade 2'));
     await act(async()=>toggle.click());
     assert.ok(partRow('Blade 1'));
-    assert.ok(document.querySelector('[aria-label="Feature tree"]'),'the feature tree renders');
+    assert.equal(document.querySelector('.native-build-steps').open,false,'Build steps renders closed');
     assert.equal(document.querySelectorAll('.native-part').length,3,'each occurrence is listed once');
     assert.equal(partRow('Blade 1').querySelector('.native-part-shared').textContent,'×2','a shared definition shows its instance count');
     assert.match(partRow('Blade 1').querySelector('.native-part-row').title,/Shared definition, 2 occurrences change together\./);
@@ -335,16 +335,12 @@ test('NativeAuthoring renders real parts, steps, assembly diagnostics, approvals
     assert.ok(calls.some(([command,args])=>command==='revoke_generator'&&args.generator==='gen:blades'));
     assert.match(document.querySelector('[aria-label="Generator approvals"]').textContent,/Waiting for your approval/);
 
-    assert.equal(document.getElementById('step:feat:extrude:height'),null,'step dimensions show only for the selected step');
-    await click(document.querySelector('[data-step-id="feat:extrude"] .native-step-row'));
-    const stepInput=document.getElementById('step:feat:extrude:height');
-    assert.ok(stepInput,'step dimensions are typed inputs');
-    assert.equal(stepInput.value,'12');
-    await act(async()=>{
-      Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype,'value').set.call(stepInput,'20');
-      stepInput.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
-      stepInput.dispatchEvent(new dom.window.Event('focusout',{bubbles:true}));
-    });
+    const sizeInput=document.getElementById('native-parameter:dimension:part:blade:feat:extrude:height');
+    assert.ok(sizeInput,'the selected part shows its literal sizes as typed inputs');
+    assert.equal(sizeInput.getAttribute('aria-label'),'Height of Extrude in mm');
+    assert.equal(sizeInput.value,'12');
+    await typeInto(sizeInput,'20');
+    await act(async()=>{sizeInput.dispatchEvent(new dom.window.Event('focusout',{bubbles:true}));});
     assert.equal(edits.at(-1).edit.kind,'update_feature');
     assert.equal(edits.at(-1).edit.part,'part:blade');
     assert.equal(edits.at(-1).edit.feature,'feat:extrude');
@@ -362,10 +358,11 @@ test('NativeAuthoring renders real parts, steps, assembly diagnostics, approvals
     });
     assert.deepEqual(parameters.at(-1),['height',15,'mm']);
 
-    await chooseFromMenu(partRow('Frame 1'),'Open definition');
-    assert.deepEqual(openedModels.at(-1),['cad/frame.cadpad','$native'],'Open definition opens the linked native model');
-    await chooseFromMenu(partRow('Blade 1'),'Edit all instances');
-    assert.ok(document.querySelector('[aria-label="Selected part parameters"]'),'Edit all selects the shared part definition');
+    await chooseFromMenu(partRow('Frame 1'),'Open frame.cadpad');
+    assert.deepEqual(openedModels.at(-1),['cad/frame.cadpad','$native'],'a linked part opens the file it comes from');
+    await click(partRow('Blade 1').querySelector('.native-part-row'));
+    assert.match(document.querySelector('.native-sharing-note').textContent,/Changes apply to all of them/,'a shared part says so where it is edited');
+    assert.ok(document.querySelector('[aria-label="Selected part parameters"]'),'selecting a copy shows the shared part');
     const partParameterInput=document.getElementById('native-parameter:part:part:blade:height');
     assert.ok(partParameterInput,'the shared part exposes its parameters for edit-all');
     await act(async()=>{
@@ -376,13 +373,15 @@ test('NativeAuthoring renders real parts, steps, assembly diagnostics, approvals
       partParameterInput.dispatchEvent(new dom.window.Event('focusout',{bubbles:true}));
     });
     assert.deepEqual(parameters.at(-1),['height',18,'mm'],'a part parameter changes the model value');
-    await chooseFromMenu(partRow('Blade 1'),'Make independent…');
-    assert.match(document.querySelector('.native-occurrence-confirm').textContent,/1 other instance share this definition/);
-    await click([...document.querySelectorAll('.native-occurrence-confirm button')].find(button=>button.textContent==='Make independent'));
+    await click([...document.querySelectorAll('.native-sharing-note button')].find(button=>button.textContent==='Edit only this one'));
     assert.equal(edits.at(-1).edit.kind,'make_independent');
     assert.equal(edits.at(-1).edit.occurrence,'occ:blade1');
     assert.match(edits.at(-1).edit.new_part,/^part:/);
-    assert.match(edits.at(-1).edit.new_name,/Blade 1 independent/);
+    assert.equal(edits.at(-1).edit.new_name,'Blade 1');
+    const separations=edits.length;
+    await chooseFromMenu(partRow('Blade 1'),'Separate from Other Copies');
+    assert.equal(edits.length,separations+1);
+    assert.equal(edits.at(-1).edit.kind,'make_independent');
 
     const stepRow=document.querySelector('[data-step-id="feat:extrude"] .native-step-row');
     await click(stepRow);
@@ -408,7 +407,7 @@ test('NativeAuthoring renders real parts, steps, assembly diagnostics, approvals
   }
 });
 
-test('a native model lists its parts under its own row in Models and its features in their own section',async()=>{
+test('a native model lists its parts under its own row in Models and its sizes and build steps in Parameters',async()=>{
   resetSourceCatalogCache();resetProjectFileWatches();
   globalThis.__nativeLiveInvoke=async command=>{
     if(command==='project_source_index')return {files:nativeFiles,directories:['cad','cad/rotor','out','legacy']};
@@ -431,9 +430,10 @@ test('a native model lists its parts under its own row in Models and its feature
     assert.ok(Number(list.style.paddingLeft.replace('px',''))>Number(model.style.paddingLeft.replace('px','')||0),'parts are indented one level under the model');
     assert.equal(document.querySelectorAll('.native-part').length,3,'parts are listed only once');
     assert.equal(document.querySelector('.explorer-loaded-model'),null,'there is no separate Parts section for a native model');
-    const features=[...document.querySelectorAll('.sidebar-section')].find(section=>section.querySelector('[aria-label="Feature tree"]'));
-    assert.ok(features,'features have their own section');
-    assert.equal(features.querySelectorAll('.native-part').length,0,'the Features section does not repeat the parts');
+    const features=[...document.querySelectorAll('.sidebar-section')].find(section=>section.querySelector('.native-parameters'));
+    assert.ok(features,'sizes and build steps live in Parameters');
+    assert.equal(features.querySelectorAll('.native-part').length,0,'the Parameters section does not repeat the parts');
+    assert.equal(document.querySelector('[aria-label$="Features section"]'),null,'there is no separate Features section');
     assert.equal(document.querySelector('[aria-label="Collapse Selection section"]'),null);
     const inspector=document.querySelector('[aria-label="Geometry inspector"]');
     assert.equal(inspector.hidden,true);
@@ -442,13 +442,19 @@ test('a native model lists its parts under its own row in Models and its feature
     assert.match(inspector.textContent,/Face area/);
     await act(async()=>document.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Escape'})));
     assert.equal(inspector.hidden,true);
-    assert.match(features.textContent,/Select a part/);
+    assert.equal(features.querySelector('.native-build-steps'),null,'no part is current yet');
     assert.doesNotMatch(features.textContent,/Build failed/);
     assert.equal(features.querySelector('.native-selection-filters,.native-feature-group,button[aria-label="Insert model"]'),null);
     const add=document.querySelector('.sidebar-section-heading [aria-label="Add profile / plane"]');
     assert.ok(add.disabled);
     await click(partRow('Blade 2').querySelector('.native-part-row'));
+    assert.equal(features.querySelector('.native-build-steps').open,false,'Build steps is closed by default');
     assert.ok(features.querySelector('[data-step-id="feat:extrude"]'));
+    // Parts and the profile action are drawn by the same component; collapsing Parameters keeps it running.
+    await click(document.querySelector('[aria-label="Collapse Parameters section"]'));
+    assert.equal(document.querySelectorAll('.native-model-parts .native-part').length,3);
+    assert.equal(add.disabled,false);
+    await click(document.querySelector('[aria-label="Expand Parameters section"]'));
     assert.match(inspector.textContent,/Part mass10 g/);
     assert.equal(features.querySelector('[data-step-id="feat:frame"]'),null);
     await click(add);

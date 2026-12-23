@@ -9,8 +9,7 @@ import {createPortal} from 'react-dom';
 import {Icon} from './ui';
 import {useContextMenu,type ContextMenuItem} from './context-menu';
 
-export type NativeStepParameter={name:string;label:string;value:number;unit:string;minimum?:number;maximum?:number};
-export type NativeStep={id:string;name:string;kind:'feature'|'generator'|'imported';parameters?:NativeStepParameter[]};
+export type NativeStep={id:string;name:string;kind:'feature'|'generator'|'imported'};
 export type NativePartRow={instance_id:string;parent?:string;occurrenceId?:string;name:string;accuracy:'exact'|'mesh';step?:string;
   /** Occurrences that share this part's definition, this one included. */
   shared?:number;
@@ -32,13 +31,22 @@ export const NativeExplorerHosts=createContext<{actions?:HTMLElement|null;forms?
   opening?:boolean}|null>(null);
 
 /** How many other occurrences share this occurrence's definition. */
-export function sharedInstanceCount(occurrence:NativeOccurrenceRow,occurrences:NativeOccurrenceRow[]){
+/** Other placements of the same part definition. */
+export function otherCopies(occurrence:NativeOccurrenceRow,occurrences:NativeOccurrenceRow[]){
   const key=(row:NativeOccurrenceRow)=>`${row.definition.file}#${row.definition.entry??''}`;
-  return occurrences.filter(row=>row.id!==occurrence.id&&key(row)===key(occurrence)).length;
+  return occurrences.filter(row=>row.id!==occurrence.id&&key(row)===key(occurrence));
 }
 
-export function affectedInstancesText(count:number){
-  return count?`${count} other instance${count===1?'':'s'} share this definition and change with it.`:'This definition is not shared.';
+/** The file a part is linked from, or null for a part defined in this model. */
+export function linkedFile(occurrence:NativeOccurrenceRow){
+  const {file}=occurrence.definition;
+  return file.toLocaleLowerCase().endsWith('.cadpad')?file:null;
+}
+export const fileName=(path:string)=>path.split('/').pop()||path;
+
+export function copiesText(copies:NativeOccurrenceRow[]){
+  const names=copies.map(copy=>copy.name);
+  return names.length>2?`${names[0]} and ${names.length-1} others`:names.join(' and ');
 }
 
 const sameSelection=(left:NativeSelection|null,right:NativeSelection|null)=>{
@@ -48,7 +56,7 @@ const sameSelection=(left:NativeSelection|null,right:NativeSelection|null)=>{
 
 export function NativeParts({
   revision,parts,steps=[],occurrences=[],hidden,selected,picked,disabled,footer,
-  definitionFor,onRename,onSelectPart,onToggleVisibility,onShowAll,onIsolate,onOpenDefinition,onEditAll,onMakeIndependent,onRepairSelection,
+  definitionFor,onRename,onSelectPart,onToggleVisibility,onShowAll,onIsolate,onOpenDefinition,onSeparate,onRepairSelection,
 }:{
   /** Model revision; a new revision keeps the selection while the id still exists. */
   revision:string;
@@ -70,13 +78,12 @@ export function NativeParts({
   onShowAll:()=>void;
   onIsolate:(instance:string)=>void;
   onOpenDefinition?:(occurrence:NativeOccurrenceRow)=>void;
-  onEditAll?:(occurrence:NativeOccurrenceRow)=>void;
-  onMakeIndependent?:(occurrence:NativeOccurrenceRow,affected:number)=>void;
+  /** Give one copy of a shared part its own shape and values. */
+  onSeparate?:(occurrence:NativeOccurrenceRow)=>void;
   onRepairSelection?:(selection:NativeSelection)=>void;
 }){
   const [collapsed,setCollapsed]=useState(new Set<string>());
   const [renaming,setRenaming]=useState<string|null>(null);
-  const [confirming,setConfirming]=useState<string|null>(null);
   const [lost,setLost]=useState<{selection:NativeSelection;revision:string}|null>(null);
   const menu=useContextMenu();
   const hosts=useContext(NativeExplorerHosts);
@@ -125,29 +132,24 @@ export function NativeParts({
   });
 
   const occurrenceOf=(part:NativePartRow)=>occurrences.find(item=>item.id===part.instance_id||item.name===part.name);
-  const linked=(occurrence:NativeOccurrenceRow)=>occurrence.definition.file.toLocaleLowerCase().endsWith('.cadpad');
 
   const partMenu=(part:NativePartRow):ContextMenuItem[]=>{
     const isHidden=hidden.has(part.instance_id);
     const focused=!isHidden&&hidden.size>0&&parts.every(item=>item.instance_id===part.instance_id||hidden.has(item.instance_id));
     const occurrence=occurrenceOf(part);
-    const affected=occurrence?sharedInstanceCount(occurrence,occurrences):0;
+    const file=occurrence?linkedFile(occurrence):null;
     return [
       ...(definitionFor?.(part)&&onRename?[{label:'Rename definition…',disabled,onSelect:()=>setRenaming(part.instance_id)}]:[]),
       {label:focused?'Unfocus':'Isolate',disabled,onSelect:()=>focused?onShowAll():onIsolate(part.instance_id)},
       ...(focused?[]:[{label:isHidden?'Show':'Hide',disabled,onSelect:()=>onToggleVisibility(part.instance_id)}]),
       ...(hidden.size?[{label:'Show all parts',disabled,onSelect:onShowAll}]:[]),
       'separator',
-      ...(occurrence&&onOpenDefinition&&linked(occurrence)?[{label:'Open definition',disabled,onSelect:()=>onOpenDefinition(occurrence)}]:[]),
-      ...(occurrence&&onEditAll&&affected>0?[{label:'Edit all instances',disabled,onSelect:()=>onEditAll(occurrence)}]:[]),
-      ...(occurrence&&onMakeIndependent&&affected>0?[{label:'Make independent…',disabled,onSelect:()=>setConfirming(occurrence.id)}]:[]),
+      ...(occurrence&&file&&onOpenDefinition?[{label:`Open ${fileName(file)}`,disabled,onSelect:()=>onOpenDefinition(occurrence)}]:[]),
+      ...(occurrence&&!file&&onSeparate&&otherCopies(occurrence,occurrences).length?[{label:'Separate from Other Copies',disabled,onSelect:()=>onSeparate(occurrence)}]:[]),
     ];
   };
 
   const rows:React.ReactNode[]=[];
-  if(loading)rows.push(<li key="$loading" className="native-row native-parts-loading" role="status">
-    <span className="tree-spinner" aria-hidden="true"/><span>Opening model…</span>
-  </li>);
   if(lost)rows.push(<li key="$lost" className="native-row native-selection-lost" role="alert">
     <span>The selection from revision {lost.revision} is no longer in this model.</span>
     {onRepairSelection&&<button type="button" disabled={disabled} onClick={()=>{onRepairSelection(lost.selection);setLost(null);}}>Repair selection</button>}
@@ -170,9 +172,6 @@ export function NativeParts({
       const value:NativeSelection={kind:'part',id:part.instance_id};
       const current=selected?.kind==='step'?selected.instance===part.instance_id:!!selected&&sameSelection(selected,value);
       const isPicked=!current&&!!picked&&sameSelection(picked,value);
-      const occurrence=occurrenceOf(part);
-      const confirmingHere=!!occurrence&&confirming===occurrence.id;
-      const affected=occurrence?sharedInstanceCount(occurrence,occurrences):0;
       rows.push(<li key={part.instance_id} className={`native-row native-part${current?' selected':''}${isPicked?' picked':''}${isHidden?' is-hidden':''}`}
         style={{paddingLeft:depth*12}} data-part-id={part.instance_id} onContextMenu={event=>menu.open(event,`Actions for ${part.name}`,partMenu(part))}>
         <div className="native-row-line">
@@ -205,13 +204,6 @@ export function NativeParts({
             <Icon name={isHidden?'eyeOff':'eye'} size={13}/>
           </button>}
         </div>
-        {confirmingHere&&occurrence&&onMakeIndependent&&<div className="native-occurrence-confirm" role="group" aria-label={`Confirm making ${occurrence.name} independent`}>
-          <span role="status">Making {occurrence.name} independent. {affectedInstancesText(affected)}</span>
-          <span className="native-occurrence-confirm-actions">
-            <button type="button" disabled={disabled} onClick={()=>{onMakeIndependent(occurrence,affected);setConfirming(null);}}>Make independent</button>
-            <button type="button" disabled={disabled} onClick={()=>setConfirming(null)}>Cancel</button>
-          </span>
-        </div>}
       </li>);
       if(branch&&open)renderBranch(part,depth+1);
     }

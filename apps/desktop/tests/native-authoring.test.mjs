@@ -55,7 +55,13 @@ test('native feature tree shows selected part, reorder, delete impact, failure a
       onHighlightCandidate:candidate=>highlighted.push(candidate),
       onEdit:edit=>edits.push(edit),
     })));
-    assert.match(document.querySelector('[aria-label="Feature tree"]').textContent,/Box base/);
+    const steps=()=>document.querySelector('.native-build-steps');
+    assert.equal(steps().open,true,'a broken reference or failed feature opens Build steps');
+    await act(async()=>steps().querySelector('summary').click());
+    assert.equal(steps().open,false,'the user can still close it');
+    await act(async()=>steps().querySelector('summary').click());
+    assert.match(steps().querySelector('summary').textContent,/Build steps2/);
+    assert.match(document.querySelector('[aria-label="Build steps"]').textContent,/Box base/);
     assert.match(document.body.textContent,/Hole/);
     assert.match(document.querySelector('[aria-label="References of plate"]').textContent,/ref:wall/);
     assert.match(document.body.textContent,/Missing role/);
@@ -68,6 +74,8 @@ test('native feature tree shows selected part, reorder, delete impact, failure a
     assert.equal(undone,true);
     assert.equal(document.querySelector('[aria-label="Occurrences of plate"]'),null,'occurrences are listed under the model in Models, not repeated here');
     assert.deepEqual([...document.querySelectorAll('.native-feature .native-step-index')].map(node=>node.textContent),['1','2'],'only the selected part is numbered in build order');
+    await act(async()=>{featureRow('Hole').dispatchEvent(new dom.window.MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:4,clientY:4}));});
+    assert.deepEqual([...document.querySelectorAll('[role="menuitem"]')].map(item=>item.textContent),['Move up','Move down','Suppress','Show dependencies','Delete…']);
     await chooseFromMenu(dom,featureRow('Hole'),'Show dependencies');
     assert.match(document.body.textContent,/1 earlier feature/);
     await chooseFromMenu(dom,featureRow('Box base'),'Suppress');
@@ -167,12 +175,10 @@ test('multi-select, hover, construction plane/profile input, large trees and acc
       }),
     )));
     assert.equal(document.querySelectorAll('.native-feature-label').length,120);
-    const dims=document.querySelector('.native-step-parameters');
-    assert.equal(dims.querySelectorAll('input').length,1);
-    assert.match(dims.textContent,/HeightmmProfilePolygonVertices204OperationAdd/);
-    const height=dims.querySelector('input');
-    await act(async()=>{height.value='48';height.dispatchEvent(new dom.window.Event('focusout',{bubbles:true}));});
-    assert.deepEqual(edits.pop().params,{...largeFeatures[0].params,height:48});
+    const details=document.querySelector('.native-step-details');
+    assert.equal(document.querySelector('.native-build-steps input'),null,'sizes are edited in Parameters, not on build steps');
+    assert.match(details.textContent,/ProfilePolygonVertices204OperationAdd/);
+    assert.equal(document.querySelector('.native-build-steps').open,false,'Build steps is closed by default');
     const secondLabel=document.querySelectorAll('.native-feature-label')[1];
     await act(async()=>secondLabel.dispatchEvent(new dom.window.MouseEvent('click',{bubbles:true,shiftKey:true})));
     assert.deepEqual(selectedHistory.at(-1),['feat:f0','feat:f1']);
@@ -206,6 +212,47 @@ test('multi-select, hover, construction plane/profile input, large trees and acc
     await chooseFromMenu(dom,document.querySelector('.native-feature'),'Suppress');
     assert.equal(tabEdits.at(-1).document_digest,'digest:ws-b');
   }finally{
+    await act(async()=>root.unmount());
+    await rm(directory,{recursive:true,force:true});
+  }
+});
+
+test('literal dimensions are edited in Parameters and light their feature',async()=>{
+  const directory=await mkdtemp(path.join(process.cwd(),'target/native-ui-dims-'));
+  const params={diameter:8,height:'gap',at:[0,0,0]};
+  const result=await build({stdin:{contents:"export {NativeAuthoring} from './native-authoring';",resolveDir:new URL('../src/',import.meta.url).pathname,loader:'tsx'},bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom'],plugins:[{name:'native-fixture',setup(builder){builder.onResolve({filter:/^@tauri-apps\/api\/core$/},()=>({path:'native',namespace:'fixture'}));builder.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:`export const invoke=async()=>({document:{name:'knob',parts:[{id:'part:knob',name:'Knob',features:[{id:'feat:knob_bore',kind:'cylinder',params:${JSON.stringify(params)}},{id:'feat:off',kind:'box',suppressed:true,params:{size:[1,2,3]}}]}],occurrences:[]},document_digest:'d1'});`,loader:'js'}));}}]});
+  const file=path.join(directory,'dims.mjs');await writeFile(file,result.outputFiles[0].text);
+  const dom=new JSDOM('<div id="root"></div>',{url:'https://cadpad.test'});
+  for(const key of ['window','document','navigator','HTMLElement','Node','Event','CustomEvent','MouseEvent','KeyboardEvent'])Object.defineProperty(globalThis,key,{value:dom.window[key],configurable:true});
+  globalThis.IS_REACT_ACT_ENVIRONMENT=true;
+  const {createRoot}=await import('react-dom/client');
+  const {NativeAuthoring}=await import(pathToFileURL(file));
+  const edits=[];const hovered=[];
+  const record=event=>hovered.push(event.detail.featureId);
+  window.addEventListener('cadpad-native-hover',record);
+  const root=createRoot(document.getElementById('root'));
+  const enter=async(input,value)=>{
+    await act(async()=>{
+      Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype,'value').set.call(input,value);
+      input.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+    });
+    await act(async()=>{input.dispatchEvent(new dom.window.Event('focusout',{bubbles:true}));});
+  };
+  try{
+    await act(async()=>root.render(React.createElement(NativeAuthoring,{workspace:'w',revision:'r',onEdit:edit=>edits.push(edit)})));
+    await act(async()=>{await new Promise(resolve=>setTimeout(resolve,10));});
+    assert.deepEqual([...document.querySelectorAll('.parameter-feature-name')].map(node=>node.textContent),['Knob bore']);
+    const input=document.querySelector('[aria-label="Diameter of Knob bore in mm"]');
+    assert.equal(input.value,'8');
+    await act(async()=>{input.dispatchEvent(new dom.window.Event('focusin',{bubbles:true}));});
+    assert.equal(hovered.at(-1),'feat:knob_bore');
+    await enter(input,'');
+    await enter(input,'8');
+    assert.deepEqual(edits,[],'empty and unchanged values are not edits');
+    await enter(input,'9.5');
+    assert.deepEqual(edits,[{document_digest:'d1',edit:{kind:'update_feature',part:'part:knob',feature:'feat:knob_bore',params:{...params,diameter:9.5}}}]);
+  }finally{
+    window.removeEventListener('cadpad-native-hover',record);
     await act(async()=>root.unmount());
     await rm(directory,{recursive:true,force:true});
   }

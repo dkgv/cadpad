@@ -3,6 +3,8 @@ import { useEffect, useRef, useState } from 'react';
 export interface ParameterControlProps {
   name: string;
   label: string;
+  /** Fuller accessible name for the inputs when the visible label relies on a heading. */
+  ariaLabel?: string;
   value: number;
   unit: string;
   minimum: number | null;
@@ -71,6 +73,7 @@ function roundStep(n: number): number {
 export function ParameterControl({
   name,
   label,
+  ariaLabel,
   value,
   unit,
   minimum,
@@ -141,6 +144,7 @@ export function ParameterControl({
         <div className="parameter-value">
           <input
             id={`parameter:${name}`}
+            aria-label={ariaLabel}
             aria-describedby={describedBy}
             type={onCommitExpression ? 'text' : 'number'}
             value={draft}
@@ -172,7 +176,7 @@ export function ParameterControl({
       <input
         type="range"
         className="parameter-slider"
-        aria-label={`${label} slider`}
+        aria-label={`${ariaLabel ?? label} slider`}
         aria-describedby={describedBy}
         min={min}
         max={max}
