@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>app.cadpad.desktop</id>
+  <name>Cadpad</name>
+  <summary>Build 3D models with an AI assistant</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-proprietary</project_license>
+  <description>
+    <p>
+      Describe a part, inspect it, ask for changes, and export STEP or STL.
+      Models are parametric and stay in ordinary project folders on your computer.
+    </p>
+  </description>
+  <launchable type="desktop-id">Cadpad.desktop</launchable>
+  <icon type="stock">Cadpad</icon>
+  <categories>
+    <category>Graphics</category>
+    <category>Engineering</category>
+  </categories>
+  <provides>
+    <binary>Cadpad</binary>
+    <mediatype>application/vnd.cadpad.model</mediatype>
+  </provides>
+  <content_rating type="oars-1.1"/>
+</component>

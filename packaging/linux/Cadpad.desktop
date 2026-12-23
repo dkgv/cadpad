@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name={{name}}
+GenericName=3D Modeler
+Comment={{comment}}
+Exec={{exec}} %f
+Icon={{icon}}
+Terminal=false
+Categories=Graphics;3DGraphics;Engineering;
+Keywords=CAD;3D;STEP;STL;model;
+StartupWMClass=Cadpad
+{{#if mime_type}}
+MimeType={{mime_type}}
+{{/if}}

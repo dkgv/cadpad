@@ -208,3 +208,129 @@ jobs:
           name: cadpad-${{ steps.tag.outputs.version }}-macos-arm64
           path: ${{ steps.assets.outputs.dir }}/*
           if-no-files-found: error
+
+  # Windows and Linux add their files to the draft that the macOS job creates.
+  # The macOS job has checked the tag and the versions before they start.
+  other-platforms:
+    name: ${{ matrix.name }} release candidate
+    needs: macos
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            id: windows-x64
+            runner: windows-2022
+          - name: Linux
+            id: linux-x64
+            # Built on the oldest supported distribution, for its glibc.
+            runner: ubuntu-22.04
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+
+      - name: Install system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libdbus-1-dev libssl-dev rpm
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.id }}
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install JavaScript dependencies
+        run: npm ci
+
+      - name: Build installers
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p cadpad-core -p cadpad-mcp -p cadpad-candidate-worker --bins
+          cargo build --locked --release -p cadpad-mcp --example packaged_runtime_check
+          node scripts/package_desktop.mjs release-assets
+          ls -lh release-assets
+
+      # Installs the package, then builds and exports a model with the installed files.
+      - name: Check the installed runtime
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get install -y ./release-assets/*.deb
+            env PATH= target/release/examples/packaged_runtime_check /usr/lib/Cadpad
+            sudo apt-get install -y --no-install-recommends xvfb xauth xdotool dbus-x11 metacity
+            LIBGL_ALWAYS_SOFTWARE=1 dbus-run-session -- xvfb-run -a bash scripts/linux_smoke.sh
+          else
+            powershell -NoProfile -Command 'Start-Process -Wait -FilePath (Get-Item release-assets/*-setup.exe) -ArgumentList "/S"'
+            CHECK="$PWD/target/release/examples/packaged_runtime_check.exe"
+            env PATH= "$CHECK" "$(cygpath -w "$LOCALAPPDATA/Cadpad")"
+          fi
+
+      # The Windows installer is not signed yet: no certificate has been chosen.
+      - name: Add to the draft release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" != "true" ]; then
+            echo "Release $TAG is not a draft; refusing to modify it" >&2
+            exit 1
+          fi
+          gh release upload "$TAG" release-assets/* --clobber
+
+      - name: Upload workflow artifacts
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cadpad-${{ inputs.tag }}-${{ matrix.id }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  # The macOS job writes the notes for macOS. This adds the other systems once.
+  other-platform-notes:
+    name: Release notes for Windows and Linux
+    needs: other-platforms
+    if: github.event_name == 'push'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - run: |
+          set -euo pipefail
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+          gh release view "$TAG" --json body --jq .body > notes.md
+          if grep -q '^## Windows and Linux$' notes.md; then exit 0; fi
+          cat >> notes.md <<'EOF'
+
+          ## Windows and Linux
+
+          - **Windows 10 22H2 or later, x64:** run the `-setup.exe`. It installs for the current user. It is not signed, so SmartScreen asks before running it.
+          - **Ubuntu 22.04 or later and Debian, x64:** `sudo apt install ./Cadpad-*.deb`
+          - **Fedora, x64:** `sudo dnf install ./Cadpad-*.rpm`
+          EOF
+          gh release edit "$TAG" --notes-file notes.md

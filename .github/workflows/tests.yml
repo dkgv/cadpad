@@ -188,3 +188,70 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run test:viewer
+
+  # Windows and Linux. The macOS jobs above do not depend on these.
+  linux:
+    name: Linux
+    # The oldest supported distribution.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libdbus-1-dev libssl-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@0.9.151
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-linux
+          cache-on-failure: true
+      - run: npm ci
+      # Tests look for the worker, guardian and bridge next to each other.
+      - run: cargo build --locked -p cadpad-core -p cadpad-mcp -p cadpad-candidate-worker --bins
+      - run: cargo test --locked -p cadpad-core --test sandbox
+      - run: cargo nextest run --locked --profile ci -p cadpad-core -p cadpad-agent -p cadpad-mcp -p cadpad-desktop -E 'not binary(sandbox)'
+      - run: npm run test:ui
+      - run: npm run test:notices
+      - run: npm run test:viewer
+
+  windows:
+    name: Windows
+    runs-on: windows-2022
+    timeout-minutes: 180
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      # The TLS library's assembly, without installing NASM.
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@0.9.151
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-windows
+          cache-on-failure: true
+      - run: npm ci
+      - run: cargo build --locked -p cadpad-core -p cadpad-mcp -p cadpad-candidate-worker --bins
+      # The AppContainer sandbox cannot be tested anywhere else.
+      - run: cargo test --locked -p cadpad-core --test sandbox
+      - run: cargo nextest run --locked --profile ci -p cadpad-core -p cadpad-agent -p cadpad-mcp -p cadpad-desktop -E 'not binary(sandbox)'
+      - run: npm run test:ui
+      - run: npm run test:notices
+      - run: npm run test:viewer
