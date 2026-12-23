@@ -62,11 +62,12 @@ fn locate_worker(base: &WorkerConfig) -> Option<std::path::PathBuf> {
     // A packaged app keeps the native worker next to the configured executable
     // or in a sibling `native` directory.
     if let Some(directory) = base.executable.parent() {
+        let name = crate::platform::executable_name("cadpad-native-worker");
         for candidate in [
-            directory.join("cadpad-native-worker"),
-            directory.join("native/cadpad-native-worker"),
-            directory.join("../native/cadpad-native-worker"),
-            directory.join("worker/native/cadpad-native-worker"),
+            directory.join(&name),
+            directory.join("native").join(&name),
+            directory.join("../native").join(&name),
+            directory.join("worker/native").join(&name),
         ] {
             if candidate.is_file() {
                 return Some(candidate);

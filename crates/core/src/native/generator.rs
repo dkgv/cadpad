@@ -4012,7 +4012,7 @@ pub fn save_approvals(
     let temporary = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(&sorted)?;
     std::fs::write(&temporary, &bytes)?;
-    std::fs::rename(&temporary, &path)?;
+    crate::platform::rename(&temporary, &path)?;
     Ok(())
 }
 

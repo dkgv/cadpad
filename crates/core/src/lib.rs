@@ -44,6 +44,7 @@ pub mod origins;
 mod part_cache;
 pub mod paths;
 pub mod placements;
+pub mod platform;
 pub mod playback;
 pub mod portable;
 mod portable_recordings;
@@ -57,6 +58,8 @@ pub mod requirements;
 pub mod revert;
 pub mod run_queue;
 pub mod runtime;
+#[cfg(any(windows, target_os = "linux"))]
+pub mod shell;
 mod snapshots;
 mod source_files;
 mod source_store;
@@ -68,6 +71,8 @@ pub mod views;
 pub mod worker;
 mod worker_cache;
 mod workspace_memory;
+#[cfg(windows)]
+mod windows_fs;
 use snapshots::Snapshots;
 pub use source_files::SourceFiles;
 pub mod worker_limits;
@@ -2155,7 +2160,7 @@ async fn persist_workspace(
     })
     .await
     .map_err(|e| Error::domain("IO_ERROR", e.to_string()))??;
-    tokio::fs::rename(temporary, &destination).await?;
+    platform::rename_async(temporary, &destination).await?;
     let _ = tokio::task::spawn_blocking(move || -> Result<()> {
         let _process_lock = catalog_lock;
         let directory = destination.parent().unwrap();

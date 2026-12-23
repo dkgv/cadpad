@@ -2893,7 +2893,7 @@ fn write_built_archive(
         })?;
     }
     let temporary = guard.disarm();
-    if let Err(error) = fs::rename(&temporary, destination) {
+    if let Err(error) = crate::platform::rename(&temporary, destination) {
         let _ = fs::remove_file(&temporary);
         return Err(Error::domain(
             "IO_ERROR",
@@ -3058,7 +3058,7 @@ fn unpack_validated(
     let mut backup: Option<PathBuf> = None;
     if existing.is_some() {
         let backup_path = parent.join(format!(".{file_name}.cadpack-backup-{}", crate::id()));
-        if let Err(error) = fs::rename(destination, &backup_path) {
+        if let Err(error) = crate::platform::rename(destination, &backup_path) {
             return Err(Error::domain(
                 "IO_ERROR",
                 format!("Could not move the existing destination aside: {error}"),
@@ -3067,10 +3067,10 @@ fn unpack_validated(
         backup = Some(backup_path);
     }
     let staged = guard.disarm();
-    if let Err(error) = fs::rename(&staged, destination) {
+    if let Err(error) = crate::platform::rename(&staged, destination) {
         let _ = fs::remove_dir_all(&staged);
         if let Some(backup_path) = &backup {
-            let _ = fs::rename(backup_path, destination);
+            let _ = crate::platform::rename(backup_path, destination);
         }
         return Err(Error::domain(
             "IO_ERROR",

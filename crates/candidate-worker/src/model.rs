@@ -197,7 +197,7 @@ fn write_disk_solid(directory: &Path, fingerprint: &str, shape: &Shape) {
         fingerprint
     ));
     if std::fs::write(&temporary, meta.to_string())
-        .and_then(|()| std::fs::rename(&temporary, &path))
+        .and_then(|()| cadpad_core::platform::rename(&temporary, &path))
         .is_err()
     {
         let _ = std::fs::remove_file(&temporary);
@@ -213,7 +213,7 @@ fn write_disk_solid(directory: &Path, fingerprint: &str, shape: &Shape) {
         .as_deref()
         .unwrap_or(b"cadpad-candidate-shape\n");
     if std::fs::write(&blob_temporary, payload)
-        .and_then(|()| std::fs::rename(&blob_temporary, &blob))
+        .and_then(|()| cadpad_core::platform::rename(&blob_temporary, &blob))
         .is_err()
     {
         let _ = std::fs::remove_file(&blob_temporary);
@@ -1649,7 +1649,7 @@ impl WorkerState {
             TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::write(&temporary, &bytes)
-            .and_then(|()| std::fs::rename(&temporary, &target))
+            .and_then(|()| cadpad_core::platform::rename(&temporary, &target))
             .map_err(|error| {
                 let _ = std::fs::remove_file(&temporary);
                 WorkerError::simple(format!("Could not publish export artifact: {error}"))
@@ -7924,7 +7924,7 @@ fn write_buffer(cache: &Path, bytes: &[u8]) -> Result<Value, WorkerError> {
             TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::write(&temporary, bytes)
-            .and_then(|()| std::fs::rename(&temporary, &target))
+            .and_then(|()| cadpad_core::platform::rename(&temporary, &target))
             .map_err(|error| {
                 let _ = std::fs::remove_file(&temporary);
                 WorkerError::simple(format!("Could not publish mesh buffer: {error}"))

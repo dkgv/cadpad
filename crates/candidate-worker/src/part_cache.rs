@@ -62,7 +62,7 @@ impl<'a> PartCache<'a> {
         // Two parts with equal features share a key and may finish together.
         let temporary = path.with_extension(format!("{:?}.tmp", std::thread::current().id()));
         if std::fs::write(&temporary, bytes)
-            .and_then(|()| std::fs::rename(&temporary, &path))
+            .and_then(|()| cadpad_core::platform::rename(&temporary, &path))
             .is_err()
         {
             let _ = std::fs::remove_file(&temporary);

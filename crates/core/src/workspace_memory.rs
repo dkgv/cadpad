@@ -148,17 +148,38 @@ pub(crate) struct Stamp {
     device: u64,
     #[cfg(unix)]
     inode: u64,
+    #[cfg(windows)]
+    file: crate::windows_fs::FileId,
+    #[cfg(windows)]
+    changed: i64,
     #[cfg(target_os = "macos")]
     #[serde(default)]
     changed: Option<(i64, i64)>,
 }
 impl Stamp {
     pub(crate) fn read(path: &Path) -> Result<Self> {
+        #[cfg(windows)]
+        {
+            Self::of(&File::open(path)?)
+        }
+        #[cfg(not(windows))]
         Self::from_metadata(std::fs::metadata(path)?)
     }
+    #[cfg(windows)]
+    pub(crate) fn of(file: &File) -> Result<Self> {
+        let metadata = file.metadata()?;
+        Ok(Self {
+            bytes: metadata.len(),
+            modified: metadata.modified()?,
+            file: crate::windows_fs::FileId::of(file)?,
+            changed: crate::windows_fs::change_time(file)?,
+        })
+    }
+    #[cfg(not(windows))]
     pub(crate) fn of(file: &File) -> Result<Self> {
         Self::from_metadata(file.metadata()?)
     }
+    #[cfg(not(windows))]
     fn from_metadata(metadata: std::fs::Metadata) -> Result<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
@@ -234,7 +255,7 @@ impl CatalogFile {
         serde_json::to_writer(&mut writer, self)?;
         writer.flush()?;
         drop(writer);
-        std::fs::rename(temporary, directory.join("workspace.catalog.json"))?;
+        crate::platform::rename(temporary, directory.join("workspace.catalog.json"))?;
         Ok(())
     }
 }

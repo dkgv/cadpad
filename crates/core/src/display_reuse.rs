@@ -69,14 +69,24 @@ fn write_candidate(
     }
     #[cfg(not(unix))]
     {
-        let _ = (root, workspace, revision);
-        if std::fs::symlink_metadata(target)?.file_type().is_symlink() {
-            return Err(Error::domain(
-                "INVALID_ARTIFACT",
-                "Candidate cache is a symlink",
-            ));
+        use std::io::Write;
+        let _ = target;
+        let directory =
+            crate::windows_fs::Pinned::open(root, ["artifacts", workspace, revision])?;
+        let temporary = directory.join(&format!(".reuse-{}.tmp", crate::id()));
+        let result = (|| -> Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)?;
+            file.write_all(data)?;
+            drop(file);
+            Ok(crate::platform::rename(&temporary, directory.join(handle))?)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
         }
-        portable::atomic_write(target, handle, data)
+        result
     }
 }
 use tokio::sync::watch;
@@ -145,7 +155,7 @@ pub(crate) fn copy_buffer(
         base,
         revision,
     } = scope;
-    let source = artifacts::open_scoped_kind(root, &["artifacts", workspace, base, handle], false)?;
+    let source = artifacts::open_scoped_file(root, &["artifacts", workspace, base, handle])?;
     if !source.metadata()?.is_file()
         || source.metadata()?.len() != bytes
         || source.try_lock_shared().is_err()

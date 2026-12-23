@@ -168,7 +168,7 @@ impl ManagedStore {
                 file.write_all(code.as_bytes())?;
                 file.sync_all()?;
             }
-            std::fs::rename(&temporary, &path)?;
+            crate::platform::rename(&temporary, &path)?;
             #[cfg(unix)]
             if let Ok(folder) = std::fs::File::open(directory) {
                 let _ = folder.sync_all();

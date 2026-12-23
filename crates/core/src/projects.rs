@@ -2522,7 +2522,7 @@ impl Core {
             serde_json::to_vec(&json!({"workspace_id":workspace}))?,
         )
         .await?;
-        tokio::fs::rename(temporary, self.root.join("ui.json")).await?;
+        crate::platform::rename_async(temporary, self.root.join("ui.json")).await?;
         Ok(())
     }
     /// Removes a workspace from Cadpad's recent list and deletes managed app data.

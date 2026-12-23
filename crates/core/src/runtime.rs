@@ -21,6 +21,7 @@ impl PackagedRuntime {
             )
         })?;
         let executable = |relative: &str| -> Result<PathBuf> {
+            let relative = &crate::platform::executable_name(relative);
             let path = root.join(relative).canonicalize().map_err(|error| {
                 Error::domain(
                     "APP_UNAVAILABLE",

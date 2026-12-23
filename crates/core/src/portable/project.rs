@@ -134,7 +134,7 @@ pub(crate) fn initialize_folder_with(
             "project.json",
             &serde_json::to_vec_pretty(&manifest)?,
         )?;
-        fs::rename(&staging, &config)?;
+        crate::platform::rename(&staging, &config)?;
         Ok(())
     })();
     if result.is_err() {
@@ -628,7 +628,7 @@ pub(super) fn atomic_write_inner(root: &Path, path: &str, bytes: &[u8], durable:
         drop(file);
         // Validate again before replacing a user-editable path.
         checked_path(root, path)?;
-        fs::rename(&temporary, &target)?;
+        crate::platform::rename(&temporary, &target)?;
         Ok(())
     })();
     if result.is_err() {
@@ -1021,7 +1021,7 @@ pub(crate) fn save_project(
                         restored_from: revision.restored_from.clone(),
                     })?,
                 )?;
-                fs::rename(&staging, &final_path)?;
+                crate::platform::rename(&staging, &final_path)?;
                 Ok(())
             })();
             if result.is_err() {

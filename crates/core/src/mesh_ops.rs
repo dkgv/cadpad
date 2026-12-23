@@ -2664,7 +2664,7 @@ impl Core {
                     "Replacement STL failed validation",
                 ));
             }
-            std::fs::rename(
+            crate::platform::rename(
                 portable::checked_path(&directory_for_write, &temporary)?,
                 portable::checked_path(&directory_for_write, &entry_for_write)?,
             )

@@ -33,6 +33,10 @@ pub fn mesh_path(path: &str) -> Result<()> {
                 && !segment.eq_ignore_ascii_case("node_modules")
                 && !segment.eq_ignore_ascii_case("__pycache__")
                 && !segment.eq_ignore_ascii_case("venv")
+                // Elsewhere these are ordinary names, and existing projects may
+                // use them. Windows cannot create or open them.
+                && !(cfg!(windows)
+                    && (segment.ends_with(['.', ' ']) || crate::platform::reserved_name(segment)))
         });
     if portable {
         Ok(())
@@ -54,12 +58,7 @@ pub fn relative(path: &str) -> Result<()> {
                 || s.ends_with(['.', ' '])
                 || s.eq_ignore_ascii_case("revisions")
                 || s.eq_ignore_ascii_case("assets")
-                || [
-                    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6",
-                    "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7",
-                    "LPT8", "LPT9",
-                ]
-                .contains(&s.split('.').next().unwrap_or("").to_uppercase().as_str())
+                || crate::platform::reserved_name(s)
         })
     {
         return Err(Error::domain(
@@ -101,7 +100,10 @@ pub(super) fn open_regular_project_file(path: &Path) -> Result<fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(not(windows))]
     let file = options.open(path)?;
+    #[cfg(windows)]
+    let file = crate::windows_fs::open_no_follow(path, &options)?;
     if !file.metadata()?.is_file() {
         return Err(Error::domain(
             "INVALID_REQUEST",
@@ -127,7 +129,7 @@ pub fn file_hash_cached(path: &Path) -> Result<String> {
     static HASHES: LazyLock<Mutex<std::collections::HashMap<PathBuf, (String, String)>>> =
         LazyLock::new(Default::default);
     let mut file = open_regular_project_file(path)?;
-    let identity = crate::artifacts::content_id(&file.metadata()?);
+    let identity = crate::artifacts::content_id(&file, &file.metadata()?);
     if let Some((known, hash)) = HASHES.lock().unwrap().get(path)
         && *known == identity
     {
@@ -137,7 +139,7 @@ pub fn file_hash_cached(path: &Path) -> Result<String> {
     std::io::copy(&mut file, &mut hasher)?;
     let hash = format!("{:x}", hasher.finalize());
     // Written to while being read: do not remember a hash of mixed contents.
-    if crate::artifacts::content_id(&file.metadata()?) == identity {
+    if crate::artifacts::content_id(&file, &file.metadata()?) == identity {
         let mut hashes = HASHES.lock().unwrap();
         if hashes.len() >= 65_536 {
             hashes.clear();

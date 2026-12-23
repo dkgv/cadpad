@@ -429,7 +429,7 @@ async fn write_tessellation(target: &Path, fingerprint: &str, stl: &[u8]) -> Res
     tokio::fs::create_dir_all(target).await?;
     let partial = target.join(format!("{fingerprint}.{}.partial", crate::id()));
     tokio::fs::write(&partial, stl).await?;
-    tokio::fs::rename(&partial, tessellation_path(target, fingerprint)).await?;
+    crate::platform::rename_async(&partial, tessellation_path(target, fingerprint)).await?;
     Ok(())
 }
 
@@ -442,6 +442,6 @@ async fn write_tessellation_names(
     let bytes = serde_json::to_vec(anchors)?;
     let partial = target.join(format!("{fingerprint}.{}.names.partial", crate::id()));
     tokio::fs::write(&partial, &bytes).await?;
-    tokio::fs::rename(&partial, tessellation_names_path(target, fingerprint)).await?;
+    crate::platform::rename_async(&partial, tessellation_names_path(target, fingerprint)).await?;
     Ok(())
 }

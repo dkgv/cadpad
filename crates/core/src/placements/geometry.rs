@@ -210,7 +210,7 @@ impl FileFeatureSource {
         }
         let partial = path.with_extension(format!("{}.partial", uuid::Uuid::new_v4().simple()));
         std::fs::write(&partial, serde_json::to_vec_pretty(&snapshot)?)?;
-        std::fs::rename(&partial, &path)?;
+        crate::platform::rename(&partial, &path)?;
         Ok(())
     }
 

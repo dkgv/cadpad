@@ -422,6 +422,12 @@ impl<T: Snapshot> Snapshots<T> {
         let (writer, file) = self.parking.as_ref().unwrap();
         let mut writer = writer.lock().unwrap();
         use std::io::{Seek, SeekFrom};
+        // A reader of an earlier entry would move the cursor between writes.
+        #[cfg(windows)]
+        let mut writer = {
+            writer.flush()?;
+            Box::new(crate::windows_fs::Positioned::start(file.clone()))
+        };
         let start = writer.seek(SeekFrom::End(0))?;
         serde_json::to_writer(&mut *writer, &value)?;
         writer.flush()?;
@@ -650,14 +656,17 @@ fn write_index(directory: &Path, stored: &StoredWorkspace, file: &Arc<File>) -> 
     serde_json::to_writer(&mut writer, &index)?;
     writer.flush()?;
     drop(writer);
-    std::fs::rename(temporary, directory.join("workspace.index.json"))?;
+    crate::platform::rename(temporary, directory.join("workspace.index.json"))?;
     Ok(())
 }
 
 // A bounded lexical scanner records top-level value spans. Snapshot bodies are
 // validated and summarized individually, never collected into one Value tree.
 struct Scanner {
+    #[cfg(not(windows))]
     reader: BufReader<File>,
+    #[cfg(windows)]
+    reader: BufReader<crate::windows_fs::Positioned>,
     offset: u64,
 }
 impl Scanner {
@@ -867,7 +876,10 @@ pub(crate) fn open(path: &Path) -> Result<StoredWorkspace> {
         }
     }
     let mut scan = Scanner {
+        #[cfg(not(windows))]
         reader: BufReader::new(file.try_clone()?),
+        #[cfg(windows)]
+        reader: BufReader::new(crate::windows_fs::Positioned::start(file.clone())),
         offset: 0,
     };
     scan.expect(b'{')?;
@@ -1108,7 +1120,13 @@ mod tests {
         file.write_all(b", true}").unwrap();
         std::io::Seek::rewind(&mut file).unwrap();
         let mut scan = Scanner {
+            #[cfg(not(windows))]
             reader: BufReader::with_capacity(3, file),
+            #[cfg(windows)]
+            reader: BufReader::with_capacity(
+                3,
+                crate::windows_fs::Positioned::start(Arc::new(file)),
+            ),
             offset: 0,
         };
         assert_eq!(scan.span().unwrap(), (0, body.len() as u64));

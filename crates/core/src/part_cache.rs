@@ -96,7 +96,11 @@ fn copy_out(shared: &Path, directory: &Path, key: &str) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
     }
+    #[cfg(not(windows))]
     let mut source = options.open(directory.join(format!("{key}.part")))?;
+    #[cfg(windows)]
+    let mut source =
+        crate::windows_fs::open_no_follow(&directory.join(format!("{key}.part")), &options)?;
     let metadata = source.metadata()?;
     if !metadata.is_file() || metadata.len() > MAX_ENTRY_BYTES {
         return Ok(());
@@ -113,7 +117,7 @@ fn copy_out(shared: &Path, directory: &Path, key: &str) -> io::Result<()> {
             shared.join(format!("{key}.json")),
             r#"{"format":"cadpad-part-v1"}"#,
         )?;
-        fs::rename(&temporary, &entry)
+        crate::platform::rename(&temporary, &entry)
     })();
     if copied.is_err() {
         let _ = fs::remove_file(&temporary);

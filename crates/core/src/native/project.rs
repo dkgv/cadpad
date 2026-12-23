@@ -563,7 +563,7 @@ pub(crate) fn atomic_write(target: &Path, bytes: &[u8]) -> Result<()> {
             // renamed entry with unwritten contents.
             file.sync_all()?;
         }
-        std::fs::rename(&temporary, target)?;
+        crate::platform::rename(&temporary, target)?;
         // Persist the directory entry where the filesystem supports it.
         #[cfg(unix)]
         if let Ok(directory) = std::fs::File::open(parent) {
@@ -917,7 +917,8 @@ pub fn read_file_inputs_with_blobs(
     let index = discover(&root)?;
     let mut documents = vec![document.clone()];
     for entry in index.files {
-        if entry.path == path.strip_prefix(&root).unwrap().to_string_lossy() {
+        let own = path.strip_prefix(&root).unwrap().to_string_lossy();
+        if entry.path == own.replace('\\', "/") {
             continue;
         }
         if let Ok(bytes) = std::fs::read(root.join(&entry.path))

@@ -84,7 +84,7 @@ impl SourceStore {
             // blob must be durable first.
             file.sync_all()?;
             drop(file);
-            std::fs::rename(&temporary, &path)?;
+            crate::platform::rename(&temporary, &path)?;
         }
         self.known.lock().unwrap().insert(digest.to_owned());
         Ok(())

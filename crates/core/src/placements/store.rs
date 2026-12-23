@@ -42,13 +42,13 @@ fn config_directory(directory: &Path) -> Result<PathBuf> {
     {
         fs::create_dir_all(&config)?;
         if !hidden.exists() {
-            fs::rename(&legacy, &hidden)?;
+            crate::platform::rename(&legacy, &hidden)?;
         } else {
             for entry in fs::read_dir(&legacy)? {
                 let entry = entry?;
                 let dest = hidden.join(entry.file_name());
                 if !dest.exists() {
-                    fs::rename(entry.path(), dest)?;
+                    crate::platform::rename(entry.path(), dest)?;
                 }
             }
             let _ = fs::remove_dir(&legacy);

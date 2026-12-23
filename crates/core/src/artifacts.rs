@@ -61,10 +61,11 @@ fn handle_valid(handle: &str) -> bool {
 }
 /// Identity of a file's current contents from its metadata (inode, size, times):
 /// it changes on any write, so equal identities mean unchanged bytes.
-pub(crate) fn content_id(metadata: &std::fs::Metadata) -> String {
+pub(crate) fn content_id(file: &File, metadata: &std::fs::Metadata) -> String {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let _ = file;
         crate::hash(&format!(
             "{}:{}:{}:{}:{}:{}:{}",
             metadata.dev(),
@@ -78,8 +79,15 @@ pub(crate) fn content_id(metadata: &std::fs::Metadata) -> String {
     }
     #[cfg(not(unix))]
     {
+        #[cfg(windows)]
+        let identity = (
+            crate::windows_fs::FileId::of(file).ok(),
+            crate::windows_fs::change_time(file).ok(),
+        );
+        #[cfg(not(windows))]
+        let identity = file;
         crate::hash(&format!(
-            "{}:{:?}:{:?}",
+            "{identity:?}:{}:{:?}:{:?}",
             metadata.len(),
             metadata.modified(),
             metadata.created()
@@ -139,27 +147,38 @@ pub(crate) fn open_scoped_kind(
     }
     Ok(directory)
 }
+/// Pin the parent directories, then open the last component without following
+/// a link. The pins prevent replacement until the file itself is open.
 #[cfg(not(unix))]
 fn open_scoped(root: &Path, components: &[&str]) -> Result<File> {
-    let mut path = root.to_path_buf();
-    for component in components {
-        if component.is_empty()
-            || component.contains(['/', '\\'])
+    if components.iter().any(|component| {
+        component.is_empty()
+            || component.contains(['/', '\\', ':'])
             || *component == ".."
             || *component == "."
-        {
-            return Err(invalid("Invalid artifact path component"));
-        }
-        path.push(component);
-        if std::fs::symlink_metadata(&path)?.file_type().is_symlink() {
-            return Err(invalid("Artifact symlinks are not followed"));
-        }
+    }) {
+        return Err(invalid("Invalid artifact path component"));
     }
-    let file = File::open(path)?;
+    let (name, parents) = components
+        .split_last()
+        .ok_or_else(|| invalid("Invalid artifact path component"))?;
+    let parent = crate::windows_fs::Pinned::open(root, parents.iter().copied())?;
+    let file = crate::windows_fs::open_no_follow(
+        &parent.join(name),
+        std::fs::OpenOptions::new().read(true),
+    )?;
     if !file.metadata()?.is_file() {
         return Err(invalid("Artifact must be a regular file"));
     }
     Ok(file)
+}
+#[cfg(not(unix))]
+pub(crate) fn open_scoped_file(root: &Path, components: &[&str]) -> Result<File> {
+    open_scoped(root, components)
+}
+#[cfg(unix)]
+pub(crate) fn open_scoped_file(root: &Path, components: &[&str]) -> Result<File> {
+    open_scoped_kind(root, components, false)
 }
 #[cfg(unix)]
 fn artifact_lease(root: &Path, workspace: &str, revision: &str) -> Result<crate::cache::Lease> {
@@ -182,6 +201,7 @@ fn artifact_lease(root: &Path, workspace: &str, revision: &str) -> Result<crate:
 }
 #[cfg(not(unix))]
 fn artifact_lease(root: &Path, workspace: &str, revision: &str) -> Result<crate::cache::Lease> {
+    let _pinned = crate::windows_fs::Pinned::open(root, ["artifacts", workspace, revision])?;
     crate::cache::Lease::shared(&root.join("artifacts").join(workspace).join(revision))
 }
 fn check_cancel(cancel: &tokio::sync::watch::Receiver<bool>) -> Result<()> {
@@ -252,7 +272,7 @@ impl Core {
             check_cancel(&cancel)?;
             let mut file=open_scoped(&root,&["artifacts",&workspace_name,&revision_name,&name])?;
             let _lease=artifact_lease(&root,&workspace_name,&revision_name)?;
-            let metadata=file.metadata()?;let bytes=metadata.len();let identity=content_id(&metadata);
+            let metadata=file.metadata()?;let bytes=metadata.len();let identity=content_id(&file, &metadata);
             if bytes>EXPORT_LIMIT{return Err(invalid("Export exceeds the 1 GiB resource capacity"));}
             let uri=format!("cadpad://{workspace_name}/{revision_name}/{name}");
             let mime=if name.ends_with(".step"){"model/step"}else{"model/stl"};
@@ -263,7 +283,7 @@ impl Core {
                 file.seek(SeekFrom::Start(chunk.offset))?;
                 let mut data=vec![0;chunk.length as usize];file.read_exact(&mut data)?;
                 check_cancel(&cancel)?;
-                if content_id(&file.metadata()?)!=identity{return Err(changed());}
+                if content_id(&file, &file.metadata()?)!=identity{return Err(changed());}
                 return Ok(json!({"blob":base64::engine::general_purpose::STANDARD.encode(&data),"mime_type":mime,"offset":chunk.offset,"length":chunk.length,"total_bytes":bytes,"content_id":identity,"sha256":crate::portable::bytes_hash(&data)}));
             }
             let mut hasher=Sha256::new();let mut inline=Vec::new();let mut buffer=[0u8;65536];let mut read=0u64;
@@ -274,7 +294,7 @@ impl Core {
                 hasher.update(&buffer[..count]);
                 if bytes<=INLINE_LIMIT{inline.extend_from_slice(&buffer[..count]);}
             }
-            if read!=bytes||content_id(&file.metadata()?)!=identity{return Err(changed());}
+            if read!=bytes||content_id(&file, &file.metadata()?)!=identity{return Err(changed());}
             let digest=format!("{:x}",hasher.finalize());
             if bytes<=INLINE_LIMIT {
                 Ok(json!({"uri":uri,"blob":base64::engine::general_purpose::STANDARD.encode(inline),"mime_type":mime,"bytes":bytes,"sha256":digest,"content_id":identity}))
@@ -347,12 +367,12 @@ impl Core {
             if metadata.len() > EXPORT_LIMIT {
                 return Err(invalid("Artifact exceeds 1 GiB"));
             }
-            let identity = content_id(&metadata);
+            let identity = content_id(&file, &metadata);
             let mut data = Vec::new();
             Read::by_ref(&mut file)
                 .take(EXPORT_LIMIT + 1)
                 .read_to_end(&mut data)?;
-            if data.len() as u64 != metadata.len() || content_id(&file.metadata()?) != identity {
+            if data.len() as u64 != metadata.len() || content_id(&file, &file.metadata()?) != identity {
                 return Err(changed());
             }
             if let Some(expected)=names[2].strip_suffix(".bin").filter(|hash|crate::portable::valid_hash(hash))
@@ -405,13 +425,13 @@ impl FrozenExport {
         if self.bytes > EXPORT_LIMIT {
             return Err(invalid("Export exceeds 1 GiB"));
         }
-        if content_id(&self.file.metadata()?) != self.identity {
+        if content_id(&self.file, &self.file.metadata()?) != self.identity {
             return Err(changed());
         }
         self.file.rewind()?;
         let mut data = vec![0u8; self.bytes as usize];
         self.file.read_exact(&mut data)?;
-        if content_id(&self.file.metadata()?) != self.identity {
+        if content_id(&self.file, &self.file.metadata()?) != self.identity {
             return Err(changed());
         }
         Ok(data)
@@ -427,7 +447,7 @@ impl FrozenExport {
                 .open(&temporary)?;
             self.copy_to(&mut output)?;
             drop(output);
-            std::fs::rename(&temporary, destination)?;
+            crate::platform::rename(&temporary, destination)?;
             Ok(())
         })();
         if result.is_err() {
@@ -451,7 +471,7 @@ impl FrozenExport {
             output.write_all(bytes)?;
             output.sync_all()?;
             drop(output);
-            std::fs::rename(&temporary, destination)?;
+            crate::platform::rename(&temporary, destination)?;
             Ok(())
         })();
         if result.is_err() {
@@ -461,11 +481,11 @@ impl FrozenExport {
     }
 
     pub(crate) fn copy_to(&mut self, output: &mut File) -> Result<()> {
-        if content_id(&self.file.metadata()?) != self.identity {
+        if content_id(&self.file, &self.file.metadata()?) != self.identity {
             return Err(changed());
         }
         let copied = std::io::copy(&mut (&mut self.file).take(self.bytes + 1), output)?;
-        if copied != self.bytes || content_id(&self.file.metadata()?) != self.identity {
+        if copied != self.bytes || content_id(&self.file, &self.file.metadata()?) != self.identity {
             return Err(changed());
         }
         output.sync_all()?;
@@ -497,7 +517,7 @@ impl Core {
                 return Err(invalid("Export exceeds 1 GiB"));
             }
             Ok(FrozenExport {
-                identity: content_id(&metadata),
+                identity: content_id(&file, &metadata),
                 bytes: metadata.len(),
                 file,
                 _lease: lease,
@@ -608,7 +628,7 @@ impl Core {
                     if metadata.len() != expected {
                         return Ok(false);
                     }
-                    let identity = content_id(&metadata);
+                    let identity = content_id(&file, &metadata);
                     let mut hasher = Sha256::new();
                     let mut buffer = [0u8; 65536];
                     let mut count = 0;
@@ -625,7 +645,7 @@ impl Core {
                     }
                     if count != expected
                         || format!("{:x}", hasher.finalize()) != digest
-                        || content_id(&file.metadata()?) != identity
+                        || content_id(&file, &file.metadata()?) != identity
                     {
                         return Ok(false);
                     }

@@ -162,7 +162,7 @@ pub fn candidate_worker_executable(base: &crate::WorkerConfig) -> Option<std::pa
     ];
     for directory in directories {
         for name in NAMES {
-            let candidate = directory.join(name);
+            let candidate = directory.join(crate::platform::executable_name(name));
             if candidate.is_file() {
                 return Some(candidate);
             }
