@@ -25,7 +25,7 @@ pub struct Limits {
     pub rounds: u32,
     pub tool_calls: u32,
     pub build_failures: u32,
-    /// Failed tool calls / failed builds since the last saved build before the turn stops.
+    /// Failed tool calls / failed builds since the last saved build or accepted draft edit before the turn stops.
     pub repair_attempts: u32,
     /// Uncached input plus output across one turn (0 disables the cap).
     pub token_budget: u64,
@@ -121,6 +121,12 @@ fn build_saved(tool: &str, value: &Value) -> bool {
     value["observed_job"]["state"] == "succeeded"
         || value["job"]["state"] == "succeeded"
         || tool == "get_job" && value["state"] == "succeeded"
+}
+/// Whether a successful tool reply moved the model forward: a saved build, or a
+/// typed edit accepted into the draft. A draft whose build failed is neither.
+fn made_progress(tool: &str, value: &Value) -> bool {
+    build_saved(tool, value)
+        || tool == "edit_native" && value["job"].is_null() && value["draft_id"].is_string()
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -1060,9 +1066,9 @@ pub async fn run(
                         emit(Progress::Artifact(value.clone()));
                     }
                     let failed = is_error || value["observed_job"]["state"] == "failed";
-                    // A saved build is progress: mistakes the model already
-                    // recovered from no longer count toward the limit.
-                    if !is_error && build_saved(&name, &value) {
+                    // A saved build or an accepted draft edit is progress: mistakes
+                    // the model already recovered from no longer count toward the limit.
+                    if !is_error && made_progress(&name, &value) {
                         repairs = 0;
                     }
                     if is_error {
@@ -1218,6 +1224,24 @@ mod workspace_pin_tests {
         ));
         assert!(!build_saved("edit_native", &json!({"draft_id":"draft"})));
         assert!(!build_saved("get_project", &json!({"revision":"r1"})));
+    }
+
+    #[test]
+    fn a_draft_edit_or_saved_build_counts_as_progress() {
+        assert!(made_progress("edit_native", &json!({"draft_id":"draft"})));
+        assert!(!made_progress(
+            "edit_native",
+            &json!({"draft_id":"draft","job":{"state":"failed"}})
+        ));
+        assert!(!made_progress(
+            "edit_native",
+            &json!({"draft_id":"draft","job":{"state":"queued"}})
+        ));
+        assert!(!made_progress("get_project", &json!({"revision":"r1"})));
+        assert!(made_progress(
+            "edit_native",
+            &json!({"draft_id":"draft","job":{"state":"succeeded"}})
+        ));
     }
 
     #[test]
