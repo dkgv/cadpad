@@ -41,13 +41,15 @@ pub fn plugins(builder: tauri::Builder<Wry>) -> tauri::Builder<Wry> {
     builder
         // Another launch can hand over its file before `setup` runs.
         .manage(RequestedFile::default())
-        .plugin(tauri_plugin_single_instance::init(|app, args, directory| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-            }
-            request(app, &args, Path::new(&directory));
-        }))
+        .plugin(tauri_plugin_single_instance::init(
+            |app, args, directory| {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                }
+                request(app, &args, Path::new(&directory));
+            },
+        ))
         .plugin(
             tauri_plugin_window_state::Builder::default()
                 .with_state_flags(StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED)
@@ -61,43 +63,92 @@ pub fn setup(app: &tauri::App) {
     let args: Vec<_> = std::env::args_os()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
-    request(app.handle(), &args, &std::env::current_dir().unwrap_or_default());
+    request(
+        app.handle(),
+        &args,
+        &std::env::current_dir().unwrap_or_default(),
+    );
 }
-/// A log a user can send: when Cadpad started, and where in its code it
-/// crashed. Panic messages can quote file names or model content, so only their
-/// position in the source is written.
-fn keep_log(directory: &Path, version: &str) {
+const LOG: &str = "cadpad.log";
+
+fn write_log(path: &Path, line: &str) {
     use std::io::Write;
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    if let Ok(mut log) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(log, "{seconds} {line}");
+    }
+}
+/// A log a user can send: when Cadpad started, where in its code it crashed and
+/// which builds failed. Messages can quote file names or model content, so only
+/// source positions and error codes are written.
+fn keep_log(directory: &Path, version: &str) {
     const MAX_BYTES: u64 = 1 << 20;
-    let path = directory.join("cadpad.log");
+    let path = directory.join(LOG);
     if std::fs::create_dir_all(directory).is_err() {
         return;
     }
     if std::fs::metadata(&path).is_ok_and(|log| log.len() > MAX_BYTES) {
         let _ = std::fs::remove_file(&path);
     }
-    let write = move |line: String| {
-        let seconds = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_secs());
-        if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-            let _ = writeln!(log, "{seconds} {line}");
-        }
-    };
-    write(format!(
+    let started = format!(
         "started Cadpad {version} on {} {}",
         std::env::consts::OS,
         std::env::consts::ARCH
-    ));
+    );
+    write_log(&path, &started);
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic| {
         if let Some(at) = panic.location() {
             // Only the file's name: build machines have their own folders.
             let file = at.file().rsplit(['/', '\\']).next().unwrap_or_default();
-            write(format!("crashed at {file}:{}", at.line()));
+            write_log(&path, &format!("crashed at {file}:{}", at.line()));
         }
         previous(panic);
     }));
+}
+/// Write the error code of every failed build to the log.
+pub fn log_failures(app: &AppHandle, core: &Core) {
+    use tokio::sync::broadcast::error::RecvError;
+    let Ok(path) = app
+        .path()
+        .app_log_dir()
+        .map(|directory| directory.join(LOG))
+    else {
+        return;
+    };
+    let mut activity = core.subscribe_activity();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            match activity.recv().await {
+                Ok(event) => {
+                    if let Some(line) = event.job.as_ref().and_then(failure) {
+                        write_log(&path, &line);
+                    }
+                }
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => return,
+            }
+        }
+    });
+}
+fn failure(job: &cadpad_core::Job) -> Option<String> {
+    if job.state != cadpad_core::JobState::Failed {
+        return None;
+    }
+    let code = job.diagnostics["code"]
+        .as_str()
+        .filter(|code| {
+            code.bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        })
+        .unwrap_or("UNKNOWN");
+    Some(format!("build failed: {code}"))
 }
 fn request(app: &AppHandle, args: &[String], directory: &Path) {
     if let Some(path) = model_argument(args, directory)
@@ -112,7 +163,9 @@ fn model_argument(args: &[String], directory: &Path) -> Option<PathBuf> {
         .skip(1)
         .map(|arg| directory.join(arg))
         .find(|path| {
-            path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cadpad")) && path.is_file()
+            path.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("cadpad"))
+                && path.is_file()
         })
 }
 
@@ -126,7 +179,9 @@ pub async fn open_requested_file(
         return Ok(Value::Null);
     };
     let failed = |message: String| json!({"code": "IO_ERROR", "message": message});
-    let path = path.canonicalize().map_err(|error| failed(error.to_string()))?;
+    let path = path
+        .canonicalize()
+        .map_err(|error| failed(error.to_string()))?;
     let (directory, entry) = project_of(&path).map_err(failed)?;
     if portable::metadata_directory(&directory).map_err(|error| cadpad_core::error_value(&error))?
         == directory
@@ -171,6 +226,26 @@ mod tests {
         assert!(log.contains("started Cadpad 1.2.3"), "{log}");
         assert!(log.contains("crashed at launch.rs:"), "{log}");
         assert!(!log.contains("secret-part"), "{log}");
+    }
+
+    #[test]
+    fn a_failed_build_is_logged_by_its_code_alone() {
+        let job = |state: &str, code: &str| -> cadpad_core::Job {
+            serde_json::from_value(json!({
+                "id": "j", "draft_id": "d", "actor": "test", "state": state,
+                "diagnostics": {"code": code, "message": "secret-part"},
+            }))
+            .unwrap()
+        };
+        assert_eq!(
+            failure(&job("failed", "WORKER_EXIT")).unwrap(),
+            "build failed: WORKER_EXIT"
+        );
+        assert_eq!(
+            failure(&job("failed", "secret part")).unwrap(),
+            "build failed: UNKNOWN"
+        );
+        assert_eq!(failure(&job("succeeded", "")), None);
     }
 
     #[test]

@@ -299,6 +299,8 @@ async fn start_services(app: &AppHandle) -> Result<(), Box<dyn std::error::Error
         (runtime.worker_config(), runtime.bridge)
     };
     let core = Core::open(app_data.clone(), config).await?;
+    #[cfg(not(target_os = "macos"))]
+    launch::log_failures(app, &core);
     let server = cadpad_mcp::AppServer::start(core.clone(), app_data.join("mcp")).await?;
     let agent = cadpad_agent::service::AgentService::open_with_bridge(
         core.clone(),
