@@ -210,7 +210,7 @@ impl CloudService {
     pub async fn settings(&self) -> Result<Value> {
         let credentials = self.credentials.clone();
         let configured =
-            tokio::task::spawn_blocking(move || credentials.get().map(|key| key.is_some()))
+            tokio::task::spawn_blocking(move || crate::credentials::is_configured(&*credentials))
                 .await
                 .map_err(|_| {
                     Error::domain(
@@ -856,6 +856,11 @@ fn device_name() -> String {
         .filter(|value| !value.is_empty());
     let raw = from_env
         .or_else(|| {
+            // The `hostname` command is not part of every distribution.
+            #[cfg(target_os = "linux")]
+            if let Ok(name) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
+                return Some(name.trim().to_string()).filter(|value| !value.is_empty());
+            }
             std::process::Command::new("hostname")
                 .output()
                 .ok()
@@ -882,25 +887,11 @@ fn open_browser(url: &str) -> Result<()> {
             })?;
         return Ok(());
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
-        std::process::Command::new("xdg-open")
-            .arg(url)
-            .spawn()
-            .map_err(|error| {
-                Error::domain("IO_ERROR", format!("Could not open the browser: {error}"))
-            })?;
-        return Ok(());
-    }
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn()
-            .map_err(|error| {
-                Error::domain("IO_ERROR", format!("Could not open the browser: {error}"))
-            })?;
-        return Ok(());
+        cadpad_core::shell::open_url(url).map_err(|error| {
+            Error::domain("IO_ERROR", format!("Could not open the browser: {error}"))
+        })
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {

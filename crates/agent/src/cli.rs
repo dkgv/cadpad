@@ -1,5 +1,6 @@
 //! Headless Claude / Codex / Cursor / OpenCode / Antigravity CLIs as agent hosts.
 //! Cadpad supplies tools through the existing MCP bridge; the CLI owns the loop.
+use crate::platform::{self, LongPrompt, ProcessTree, which};
 use cadpad_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -10,7 +11,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
-    process::{Child, Command},
+    process::Child,
     sync::watch,
 };
 
@@ -117,22 +118,6 @@ fn candidates(backend: Backend) -> &'static [&'static str] {
     }
 }
 
-async fn which(name: &str) -> Option<PathBuf> {
-    let output = Command::new("/usr/bin/env")
-        .arg("which")
-        .arg(name)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .await
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (!path.is_empty() && Path::new(&path).is_file()).then(|| PathBuf::from(path))
-}
-
 async fn run_status(binary: &Path, args: &[&str]) -> Option<(bool, String)> {
     run_status_at(binary, args, None).await
 }
@@ -142,7 +127,7 @@ async fn run_status_at(
     args: &[&str],
     directory: Option<&Path>,
 ) -> Option<(bool, String)> {
-    let mut command = Command::new(binary);
+    let mut command = platform::command(binary);
     command.args(args);
     if let Some(directory) = directory {
         command.current_dir(directory).env("PWD", directory);
@@ -181,7 +166,13 @@ pub async fn detect(backend: Backend) -> Detection {
     if !backend.is_cli() {
         detection.installed = true;
         detection.authenticated = true;
-        detection.detail = format!("Uses an {} key from the keychain", backend.label());
+        #[cfg(target_os = "macos")]
+        let store = "the keychain";
+        #[cfg(windows)]
+        let store = "Windows Credential Manager";
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let store = "your keyring";
+        detection.detail = format!("Uses an {} key from {store}", backend.label());
         return detection;
     }
     let Some(binary) = binary(backend).await else {
@@ -189,6 +180,10 @@ pub async fn detect(backend: Backend) -> Detection {
             "Install the {} to use your subscription from Cadpad",
             backend.label()
         );
+        #[cfg(windows)]
+        detection
+            .detail
+            .push_str(". Install it in Windows itself: Cadpad cannot use a copy inside WSL");
         return detection;
     };
     detection.installed = true;
@@ -695,13 +690,33 @@ pub async fn spawn(request: LaunchRequest<'_>) -> Result<Launch> {
         )
     };
     tokio::fs::create_dir_all(&work_dir).await?;
+    // Other programs do not accept Windows' internal path form.
+    let work_dir = cadpad_core::platform::plain_path(&work_dir);
+    let bridge = &Bridge {
+        mcp_executable: cadpad_core::platform::plain_path(&request.bridge.mcp_executable),
+        connection_file: cadpad_core::platform::plain_path(&request.bridge.connection_file),
+    };
+    let prompt = platform::prompt(
+        request.prompt,
+        match request.backend {
+            Backend::CodexCli => LongPrompt::Input("-"),
+            Backend::CursorCli | Backend::AntigravityCli => LongPrompt::File,
+            _ => LongPrompt::Input("Follow the user's message from standard input."),
+        },
+        &work_dir,
+    )
+    .await?;
+    let input = || match prompt.input {
+        Some(_) => Stdio::piped(),
+        None => Stdio::null(),
+    };
     let mcp = json!({
         "mcpServers": {
             "cadpad": {
-                "command": request.bridge.mcp_executable,
+                "command": bridge.mcp_executable,
                 "args": [
                     "--connection",
-                    request.bridge.connection_file,
+                    bridge.connection_file,
                     "--client-name",
                     request.client_name
                 ]
@@ -730,7 +745,7 @@ pub async fn spawn(request: LaunchRequest<'_>) -> Result<Launch> {
         "{system}\nProject folder: {}. This is the sole source of truth. Paths mentioned in old messages are historical context, not additional workspaces. Do not read, edit, synchronize or export to other project folders. Use Cadpad MCP for all model edits and managed exports. Never maintain a second copy of the model. Never use browser, JS, or computer-use/window-automation tools to access, inspect, or drive the Cadpad app or window; use only the connected cadpad MCP tools and workspace files.",
         request
             .project_directory
-            .map(|path| path.display().to_string())
+            .map(|path| cadpad_core::platform::plain_path(path).display().to_string())
             .unwrap_or_else(|| "unsaved Cadpad workspace".into())
     );
     let model = selected_model(request.model);
@@ -739,16 +754,16 @@ pub async fn spawn(request: LaunchRequest<'_>) -> Result<Launch> {
     } else {
         &["--model", model]
     };
-    let child = match request.backend {
+    let mut child = match request.backend {
         Backend::ClaudeCli => {
             let mcp_path = work_dir.join("mcp.json");
             tokio::fs::write(&mcp_path, serde_json::to_vec_pretty(&mcp)?).await?;
-            let mut command = Command::new(&binary);
+            let mut command = platform::command(&binary);
             command
                 .current_dir(&work_dir)
                 .env_remove("ANTHROPIC_API_KEY")
                 .env_remove("ANTHROPIC_AUTH_TOKEN")
-                .args(["-p", request.prompt, "--mcp-config"])
+                .args(["-p", &prompt.argument, "--mcp-config"])
                 .arg(&mcp_path)
                 .args([
                     "--output-format",
@@ -771,7 +786,7 @@ pub async fn spawn(request: LaunchRequest<'_>) -> Result<Launch> {
                 command.args(["--resume", id]);
             }
             command
-                .stdin(Stdio::null())
+                .stdin(input())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true)
@@ -782,17 +797,17 @@ pub async fn spawn(request: LaunchRequest<'_>) -> Result<Launch> {
             // Override only this run's workspace permissions and Cadpad connection.
             let command_config = format!(
                 "mcp_servers.cadpad.command={}",
-                toml_string(&request.bridge.mcp_executable.display().to_string())
+                toml_string(&bridge.mcp_executable.display().to_string())
             );
             let args_config = format!(
                 "mcp_servers.cadpad.args=[{}, {}, {}, {}]",
                 toml_string("--connection"),
-                toml_string(&request.bridge.connection_file.display().to_string()),
+                toml_string(&bridge.connection_file.display().to_string()),
                 toml_string("--client-name"),
                 toml_string(request.client_name)
             );
             tokio::fs::write(work_dir.join("AGENTS.md"), system.as_bytes()).await?;
-            let mut command = Command::new(&binary);
+            let mut command = platform::command(&binary);
             command
                 .current_dir(&work_dir)
                 .env_remove("OPENAI_API_KEY")
@@ -822,9 +837,9 @@ pub async fn spawn(request: LaunchRequest<'_>) -> Result<Launch> {
                 command.arg(id);
             }
             command
-                .arg(request.prompt)
+                .arg(&prompt.argument)
                 .args(model_args)
-                .stdin(Stdio::null())
+                .stdin(input())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true)
@@ -839,13 +854,13 @@ pub async fn spawn(request: LaunchRequest<'_>) -> Result<Launch> {
             )
             .await?;
             tokio::fs::write(work_dir.join("AGENTS.md"), system.as_bytes()).await?;
-            let mut command = Command::new(&binary);
+            let mut command = platform::command(&binary);
             command
                 .current_dir(&work_dir)
                 .env_remove("CURSOR_API_KEY")
                 .args([
                     "-p",
-                    request.prompt,
+                    &prompt.argument,
                     "--output-format",
                     "stream-json",
                     "--stream-partial-output",
@@ -862,15 +877,15 @@ pub async fn spawn(request: LaunchRequest<'_>) -> Result<Launch> {
                 .arg("--workspace")
                 .arg(&work_dir)
                 .args(model_args)
-                .stdin(Stdio::null())
+                .stdin(input())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true)
                 .spawn()
         }
         Backend::OpenCodeCli => {
-            let config = opencode_config(request.bridge, request.client_name, &system);
-            let mut command = Command::new(&binary);
+            let config = opencode_config(bridge, request.client_name, &system);
+            let mut command = platform::command(&binary);
             command
                 .current_dir(&work_dir)
                 .env("PWD", &work_dir)
@@ -890,8 +905,8 @@ pub async fn spawn(request: LaunchRequest<'_>) -> Result<Launch> {
             }
             command
                 .arg("--")
-                .arg(request.prompt)
-                .stdin(Stdio::null())
+                .arg(&prompt.argument)
+                .stdin(input())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true)
@@ -907,12 +922,12 @@ pub async fn spawn(request: LaunchRequest<'_>) -> Result<Launch> {
             .await?;
             tokio::fs::write(work_dir.join("AGENTS.md"), system.as_bytes()).await?;
             let settings = json!({"trustedWorkspaces": [&work_dir]});
-            let mut command = Command::new(&binary);
+            let mut command = platform::command(&binary);
             command
                 .current_dir(&work_dir)
                 .args([
                     "-p",
-                    request.prompt,
+                    &prompt.argument,
                     "--output-format",
                     "stream-json",
                     "--dangerously-skip-permissions",
@@ -924,7 +939,7 @@ pub async fn spawn(request: LaunchRequest<'_>) -> Result<Launch> {
                 command.args(["--conversation", id]);
             }
             command
-                .stdin(Stdio::null())
+                .stdin(input())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true)
@@ -943,6 +958,7 @@ pub async fn spawn(request: LaunchRequest<'_>) -> Result<Launch> {
             format!("Could not start {}", request.backend.label()),
         )
     })?;
+    platform::feed(&mut child, prompt.input);
     Ok(Launch {
         child,
         work_dir,
@@ -1771,6 +1787,8 @@ pub async fn drive(
     mut cancel: watch::Receiver<bool>,
     mut on_event: impl FnMut(StreamEvent),
 ) -> Result<()> {
+    // Where stopping the CLI leaves programs it started running, this ends them.
+    let tree = ProcessTree::of(&launch.child)?;
     // Drain stderr into a bounded tail buffer so a full pipe never blocks the
     // CLI, while preserving recent error output if the turn fails.
     let stderr_tail = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
@@ -1841,6 +1859,7 @@ pub async fn drive(
     if launch.child.try_wait().ok().flatten().is_none() {
         let _ = launch.child.kill().await;
     }
+    drop(tree);
     if let Some(mut task) = stderr_task {
         if result.is_err() {
             // Give the reader a brief moment to flush buffered stderr after exit/kill.
@@ -1878,5 +1897,32 @@ pub async fn drive(
             })
         }
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn windows_paths_survive_the_generated_configuration() {
+        let executable = Path::new(r"C:\Users\Zoë New\AppData\Local\Cadpad\mcp\cadpad-mcp.exe");
+        let connection = Path::new(r"C:\tmp\new\connection.json");
+        let config = opencode_config(
+            &Bridge {
+                mcp_executable: executable.into(),
+                connection_file: connection.into(),
+            },
+            "Cadpad \"test\"",
+            "",
+        );
+        let command = &config["mcp"]["servers"]["cadpad"]["command"];
+        assert_eq!(command[0], executable.to_str().unwrap());
+        assert_eq!(command[2], connection.to_str().unwrap());
+        // TOML basic strings use the same escapes for these characters.
+        assert_eq!(
+            toml_string(r#"C:\new "x""#),
+            r#""C:\\new \"x\"""#
+        );
     }
 }

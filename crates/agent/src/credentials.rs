@@ -3,6 +3,23 @@ use cadpad_core::{Error, Result};
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
+#[cfg(not(target_os = "macos"))]
+mod store;
+#[cfg(not(target_os = "macos"))]
+use store::{keychain_delete, keychain_get, keychain_set};
+
+/// Whether a key is saved. A Windows or Linux session without a credential store
+/// can still use the command-line assistants, so there this is a plain "no", and
+/// saving or using a key reports what is missing.
+pub(crate) fn is_configured(credentials: &dyn Credentials) -> Result<bool> {
+    let key = credentials.get();
+    #[cfg(not(target_os = "macos"))]
+    if matches!(&key, Err(error) if error.code() == "CREDENTIAL_UNAVAILABLE") {
+        return Ok(false);
+    }
+    key.map(|key| key.is_some())
+}
+
 /// Never Debug/Serialize: keys stay outside tools, project files and event logs.
 pub struct Secret(Zeroizing<String>);
 impl Secret {
@@ -57,7 +74,6 @@ impl KeychainCredentials {
         }
     }
 }
-#[cfg(target_os = "macos")]
 impl Credentials for KeychainCredentials {
     fn get(&self) -> Result<Option<Secret>> {
         keychain_get(self.account)
@@ -69,25 +85,9 @@ impl Credentials for KeychainCredentials {
         keychain_delete(self.account)
     }
 }
-#[cfg(not(target_os = "macos"))]
-impl Credentials for KeychainCredentials {
-    fn get(&self) -> Result<Option<Secret>> {
-        Err(Error::domain(
-            "UNSUPPORTED_OPERATION",
-            "Native credential storage is currently implemented for macOS",
-        ))
-    }
-    fn set(&self, _: Secret) -> Result<()> {
-        self.get().map(|_| ())
-    }
-    fn delete(&self) -> Result<()> {
-        self.get().map(|_| ())
-    }
-}
 
 /// Cadpad cloud API key (`cpd_…`) for image→CAD generation.
 pub struct CadpadCloudCredentials;
-#[cfg(target_os = "macos")]
 impl Credentials for CadpadCloudCredentials {
     fn get(&self) -> Result<Option<Secret>> {
         keychain_get("cadpad-api-key")
@@ -99,26 +99,10 @@ impl Credentials for CadpadCloudCredentials {
         keychain_delete("cadpad-api-key")
     }
 }
-#[cfg(not(target_os = "macos"))]
-impl Credentials for CadpadCloudCredentials {
-    fn get(&self) -> Result<Option<Secret>> {
-        Err(Error::domain(
-            "UNSUPPORTED_OPERATION",
-            "Native credential storage is currently implemented for macOS",
-        ))
-    }
-    fn set(&self, _: Secret) -> Result<()> {
-        self.get().map(|_| ())
-    }
-    fn delete(&self) -> Result<()> {
-        self.get().map(|_| ())
-    }
-}
 
 /// Keys already read from the keychain in this process. Every keychain read can
 /// raise a macOS access prompt (always after an ad-hoc signed rebuild), and a
 /// prompt hidden behind the window stalls the turn, so each key is read once.
-#[cfg(target_os = "macos")]
 fn keychain_cache()
 -> std::sync::MutexGuard<'static, std::collections::HashMap<String, Zeroizing<String>>> {
     static CACHE: std::sync::OnceLock<

@@ -302,7 +302,9 @@ async fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         use std::io::Write;
         std::fs::create_dir_all(path.parent().unwrap())?;
         let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+        #[cfg(not(windows))]
         let mut options = std::fs::OpenOptions::new();
+        #[cfg(not(windows))]
         options.create_new(true).write(true);
         #[cfg(unix)]
         {
@@ -310,11 +312,14 @@ async fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
             options.mode(0o600);
         }
         let result = (|| -> Result<()> {
+            #[cfg(not(windows))]
             let mut file = options.open(&temporary)?;
+            #[cfg(windows)]
+            let mut file = cadpad_core::windows_security::create_private_file(&temporary)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
             drop(file);
-            std::fs::rename(&temporary, path)?;
+            cadpad_core::platform::rename(&temporary, path)?;
             Ok(())
         })();
         if result.is_err() {
@@ -484,7 +489,7 @@ impl AgentService {
             false
         } else {
             let credentials = credentials_for(&self.inner.credentials, settings.backend);
-            tokio::task::spawn_blocking(move || credentials.get().map(|key| key.is_some()))
+            tokio::task::spawn_blocking(move || crate::credentials::is_configured(&*credentials))
                 .await
                 .map_err(|_| {
                     Error::domain(
@@ -2503,7 +2508,7 @@ impl AgentService {
             _ = cancelled.changed() => Err(Error::domain("CANCELLED", "Agent stopped while reading its credential")),
             _ = tokio::time::sleep(KEYCHAIN_PROMPT_WAIT) => Err(Error::domain(
                 "CREDENTIAL_UNAVAILABLE",
-                "macOS is asking whether Cadpad may read its key from the keychain. Choose Always Allow in that prompt, then send again",
+                crate::platform::KEYCHAIN_PROMPT,
             )),
         };
         self.progress(
@@ -2719,7 +2724,7 @@ fn activity(tool: &str) -> String {
         "inspect" => "Measuring geometry",
         "get_selection" => "Looking at your selection",
         "references" => "Reading your selection",
-        "credentials" => "Waiting for keychain access (check for a macOS prompt)",
+        "credentials" => crate::platform::KEYCHAIN_STEP,
         "capture_view" => "Looking at the view",
         "check_interference" => "Checking clearances",
         "set_parameter" => "Changing a parameter",
