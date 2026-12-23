@@ -15,14 +15,15 @@ fn unavailable(error: &keyring::Error) -> Error {
         }
         _ => "Windows Credential Manager is unavailable for this account",
     };
+    // Saving to a locked keyring arrives as a general failure that carries the
+    // Secret Service's own error name.
     #[cfg(not(windows))]
-    let message = match error {
-        keyring::Error::NoStorageAccess(_) => {
-            "Your keyring is locked. Unlock it, then try again"
-        }
-        _ => {
-            "No system keyring is running. Start GNOME Keyring, KWallet or another Secret Service provider, then try again"
-        }
+    let message = if matches!(error, keyring::Error::NoStorageAccess(_))
+        || format!("{error:?}").contains("org.freedesktop.Secret.Error.IsLocked")
+    {
+        "Your keyring is locked. Unlock it, then try again"
+    } else {
+        "No system keyring is running. Start GNOME Keyring, KWallet or another Secret Service provider, then try again"
     };
     Error::domain("CREDENTIAL_UNAVAILABLE", message)
 }
@@ -66,6 +67,17 @@ fn remember(account: &str, secret: &Secret) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_locked_keyring_is_not_reported_as_missing() {
+        let failure =
+            |text: &str| unavailable(&keyring::Error::PlatformFailure(text.into())).to_string();
+        let locked = failure("Cannot create an item (org.freedesktop.Secret.Error.IsLocked)");
+        assert!(locked.contains("locked"), "{locked}");
+        let missing = failure("Failed to connect (org.freedesktop.DBus.Error.FileNotFound)");
+        assert!(missing.contains("No system keyring"), "{missing}");
+    }
 
     /// Run where a keyring is unlocked:
     /// `cargo test -p cadpad-agent --lib real_keyring -- --ignored`
