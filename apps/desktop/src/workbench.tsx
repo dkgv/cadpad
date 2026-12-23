@@ -13,7 +13,8 @@ import {SidebarSections} from './sidebar-sections';
 import {AppAlert} from './app-alert';
 import {StatusBar} from './status-bar';
 import {toggleGridVisible,useGridVisible} from './grid-preference';
-import {alreadyHandled,captureMenuCommand,menuCommand,menuShortcuts,shortcutCommand,useShortcuts} from './shortcuts';
+import {MenuBar} from './menu-bar';
+import {MAC,alreadyHandled,captureMenuCommand,menuCommand,menuShortcuts,shortcutCommand,useShortcuts} from './shortcuts';
 import './workbench.css';
 
 type Area='canvas'|'left'|'right';
@@ -113,6 +114,10 @@ function restore(project:Project,known:Set<string>):Layout{
     if(!restored.length)return {...fallback,...sidebar};
     return {...sidebar,projectWorkspace:saved.projectWorkspace??project.workspace_id,canvas,documents:restored,focus:groups(canvas).some(g=>g.active===saved.focus)?saved.focus:groups(canvas).map(g=>g.active).find(Boolean)??restored[0].id};
   }catch{return fallback;}
+}
+/** Windows and Linux have the menu in the same row. */
+function HeaderRow({onError,children}:{onError:(error:unknown)=>void;children:React.ReactNode}){
+  return MAC?<>{children}</>:<div className="header-row"><MenuBar onError={onError}/>{children}</div>;
 }
 function Slot({host,className}:{host:HTMLElement;className:string}){
   const ref=useRef<HTMLDivElement>(null);useLayoutEffect(()=>{ref.current?.appendChild(host);return()=>host.remove();},[host]);return <div ref={ref} className={className}/>;
@@ -697,9 +702,31 @@ export function Workbench(){
     if(waitingAction.current&&state.current?.focus===id){const pending=waitingAction.current;waitingAction.current=null;queueMicrotask(()=>channel.onmessage(pending));}
     return connection;
   }
+  /** A model that the file manager asked Cadpad to open. Only Windows and Linux start apps this way. */
+  async function openRequestedFile(){
+    if(MAC)return;
+    try{
+      const result=await invoke<{project:Project;entry:string}|null>('open_requested_file');
+      if(!result?.project)return;
+      openProject(result.project,{replace:true});
+      const workspace=result.project.workspace_id;
+      const document=()=>state.current?.projectWorkspace===workspace?state.current.documents.find(doc=>doc.workspace===workspace)?.id:undefined;
+      // Opening a folder builds it, which replaces the revision a model opens from.
+      let project=result.project;
+      while(document()&&project.activity.some(job=>job.state==='queued'||job.state==='running')){
+        await new Promise(resolve=>setTimeout(resolve,100));
+        project=await invoke<Project>('project',{workspace});
+      }
+      const id=document();if(!id)return;
+      projects.current.set(workspace,project);
+      void openModel(id,result.entry,'$native');
+    }catch(error){setFailure(describeError(error));}
+  }
   const runMenu=useRef<((command:string)=>void)|null>(null);
   function ensureMenu(){
     if(!menuConnected.current){const bridge=menuBridge.current=new Channel<string>();const run=runMenu.current=(command:string)=>{
+      if(command==='fullscreen'||command==='exit'){void invoke('window_command',{command}).catch(error=>setFailure(describeError(error)));return;}
+      if(command==='open-requested'){void openRequestedFile();return;}
       if(command==='close-tab'){closeActiveTab();return;}
       if(command==='next-tab'||command==='previous-tab'){const offset=command==='previous-tab'?-1:1;if(ctrlDown.current||switcherRef.current)advanceSwitcher(offset);else cycleImmediately(offset);return;}
       if(command==='grid'){toggleGridVisible();return;}
@@ -709,7 +736,7 @@ export function Workbench(){
     };bridge.onmessage=command=>{if(!captureMenuCommand(command)&&!alreadyHandled(command,'menu'))run(command);};menuConnected.current=invoke<void>('connect_native_menu',{channel:bridge});}
     return menuConnected.current;
   }
-  useEffect(()=>{if(layout)void ensureMenu().catch(error=>setFailure(describeError(error)));},[!!layout]);
+  useEffect(()=>{if(layout)void ensureMenu().then(openRequestedFile).catch(error=>setFailure(describeError(error)));},[!!layout]);
   useEffect(()=>{const save=()=>{if(state.current)try{localStorage.setItem(key,JSON.stringify(state.current));}catch{}};window.addEventListener('pagehide',save);return()=>{window.removeEventListener('pagehide',save);save();};},[]);
   function connectView(id:string,channel:MessageSink<any>){
     views.current.set(id,channel);
@@ -844,9 +871,11 @@ export function Workbench(){
   }
   if(faceCanvases.length)facePickWaiting=false;
 
-  return <DockDragProvider onDrop={(payload,target)=>{if(['canvas','left','right'].includes(target.area))drop(target.area as Area,payload.active,payload.area,target.group,target.edge,target.before,payload);}}><div className={`docked-workbench ${/Mac/.test(navigator.platform)?'macos':''}`}>
-    <Slot host={header} className="workbench-header-slot"/>
-    {!layout.documents.length&&<header className="app-header workbench-empty-header" data-tauri-drag-region/>}
+  return <DockDragProvider onDrop={(payload,target)=>{if(['canvas','left','right'].includes(target.area))drop(target.area as Area,payload.active,payload.area,target.group,target.edge,target.before,payload);}}><div className={`docked-workbench ${MAC?'macos':''}`}>
+    <HeaderRow onError={error=>setFailure(describeError(error))}>
+      <Slot host={header} className="workbench-header-slot"/>
+      {!layout.documents.length&&<header className="app-header workbench-empty-header" data-tauri-drag-region/>}
+    </HeaderRow>
     <div className="docked-main">{!groups(layout.left).some(g=>g.tabs.length)&&<DockOuterTarget area="left" group={groups(layout.left)[0].id}/>} {!groups(layout.right).some(g=>g.tabs.length)&&<DockOuterTarget area="right" group={groups(layout.right)[0].id}/>}<Slot host={rail} className="workbench-rail-slot"/>
       {!!layout.documents.length&&groups(layout.left).some(g=>g.tabs.length)&&<><div className="docked-sidebar left" style={{width:layout.leftWidth}}>{area('left')}</div><WidthDivider side="left" value={layout.leftWidth} onChange={width=>update(current=>({...current,leftWidth:width}))}/></>}
       <div className="docked-center"><Slot host={notices} className="workbench-notices-slot"/>{failure&&<AppAlert message={failure} onDismiss={()=>setFailure('')}/>}{!!layout.documents.length&&(activeGroups.some(pane=>pane.tabs.length)?area('canvas'):

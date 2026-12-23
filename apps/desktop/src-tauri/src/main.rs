@@ -14,6 +14,8 @@ use builtin::{
     set_agent_turn_timeout,
 };
 mod files;
+#[cfg(not(target_os = "macos"))]
+mod launch;
 mod hub;
 mod git_status;
 mod project_watch;
@@ -278,7 +280,11 @@ async fn artifact(
         .map_err(error)
 }
 async fn start_services(app: &AppHandle) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    #[cfg(not(windows))]
     let app_data = app.path().app_data_dir()?;
+    // Caches and models must not follow the user between machines.
+    #[cfg(windows)]
+    let app_data = app.path().app_local_data_dir()?;
     let (config, mcp_executable) = if cfg!(debug_assertions) {
         let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../..")
@@ -286,7 +292,8 @@ async fn start_services(app: &AppHandle) -> Result<(), Box<dyn std::error::Error
         let config = WorkerConfig::native().ok_or(
             "Native modeling requires the native worker; build it with `cargo build -p cadpad-candidate-worker --bin cadpad-native-worker`",
         )?;
-        (config, repo.join("target/debug/cadpad-mcp"))
+        (config, repo.join("target/debug")
+            .join(cadpad_core::platform::executable_name("cadpad-mcp")))
     } else {
         let runtime = cadpad_core::runtime::PackagedRuntime::open(&app.path().resource_dir()?)?;
         (runtime.worker_config(), runtime.bridge)
@@ -318,11 +325,19 @@ async fn start_services(app: &AppHandle) -> Result<(), Box<dyn std::error::Error
 }
 
 fn main() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(not(target_os = "macos"))]
+    let builder = {
+        launch::prepare();
+        launch::plugins(builder)
+    };
+    builder
         .plugin(tauri_plugin_dialog::init())
         .on_menu_event(menus::dispatch)
         .setup(|app| {
             menus::install(app)?;
+            #[cfg(not(target_os = "macos"))]
+            launch::setup(app);
             app.manage(files::PendingProjectFolder::default());
             app.manage(files::ActiveExportCancel::default());
             app.manage(builtin::ActiveCloudGeneration::default());
@@ -354,6 +369,14 @@ fn main() {
             menus::update_native_menu,
             menus::set_menu_shortcuts,
             menus::popup_native_menu,
+            #[cfg(not(target_os = "macos"))]
+            menus::standard::window_command,
+            #[cfg(not(target_os = "macos"))]
+            menus::standard::header_menu,
+            #[cfg(not(target_os = "macos"))]
+            menus::standard::choose_menu_item,
+            #[cfg(not(target_os = "macos"))]
+            launch::open_requested_file,
             undo,
             restore_checkpoint,
             model_history,

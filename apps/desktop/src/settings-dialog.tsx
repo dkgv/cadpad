@@ -3,6 +3,7 @@ import {SearchableModelSelect,type ModelOption} from './model-select';
 import {Icon,type IconName} from './ui';
 import {LENGTH_UNIT_LABEL,setLengthUnit,useLengthUnit,type LengthUnit} from './units';
 import {ShortcutSettings} from './shortcut-settings';
+import {KEY_STORE} from './platform';
 import {accountInitials,accountPlanLabel,type CloudAccount} from './account-badge';
 
 export type CliDetection={backend:string;installed:boolean;authenticated:boolean;path?:string;detail:string};
@@ -398,7 +399,7 @@ export function SettingsDialog({
         </div>
       </div>
       {open&&tab==='agent'&&<div className="settings-footer">
-        {api&&providerSettings?.configured&&<span className="muted">{apiLabel} API key saved in the system keychain</span>}
+        {api&&providerSettings?.configured&&<span className="muted">{apiLabel} API key saved in {KEY_STORE}</span>}
         <button className="primary-button" disabled={saveDisabled} onClick={onSave}>{savingProvider?'Saving…':'Save settings'}</button>
       </div>}
     </div>

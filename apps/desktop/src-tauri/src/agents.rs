@@ -48,7 +48,8 @@ pub async fn set_selection(
 pub async fn mcp_settings(app: AppHandle, server: State<'_, AppServer>) -> Result<Value, Value> {
     let executable = if cfg!(debug_assertions) {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../target/debug/cadpad-mcp")
+            .join("../../../target/debug")
+            .join(cadpad_core::platform::executable_name("cadpad-mcp"))
     } else {
         cadpad_core::runtime::PackagedRuntime::open(
             &app.path()
@@ -58,9 +59,13 @@ pub async fn mcp_settings(app: AppHandle, server: State<'_, AppServer>) -> Resul
         .map_err(error)?
         .bridge
     };
-    let executable = executable.canonicalize().unwrap_or(executable);
+    // Other programs read this path, so it must be in the ordinary form.
+    let executable = cadpad_core::platform::plain_path(
+        &executable.canonicalize().unwrap_or(executable),
+    );
+    let connection = cadpad_core::platform::plain_path(server.connection_file());
     Ok(
-        json!({"config":{"mcpServers":{"cadpad":{"command":executable,"args":["--connection",server.connection_file(),"--client-name","External agent"]}}},"sessions":server.sessions().await,"bridge_installed":executable.is_file()}),
+        json!({"config":{"mcpServers":{"cadpad":{"command":executable,"args":["--connection",connection,"--client-name","External agent"]}}},"sessions":server.sessions().await,"bridge_installed":executable.is_file()}),
     )
 }
 #[tauri::command]

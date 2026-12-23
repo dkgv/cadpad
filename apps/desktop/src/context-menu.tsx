@@ -4,6 +4,7 @@
  */
 import React,{useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
+import {popupMenu} from './platform';
 import {Menu} from '@tauri-apps/api/menu';
 
 export type ContextMenuItem={label:string;onSelect:()=>void;disabled?:boolean}|'separator';
@@ -16,7 +17,7 @@ async function popupShellMenu(items:ContextMenuItem[]){
   const menu=shellMenu=await Menu.new({items:items.map((item,index)=>item==='separator'
     ?{item:'Separator' as const}
     :{id:`item-${index}`,text:item.label,enabled:!item.disabled,action:item.onSelect})});
-  await menu.popup();
+  await popupMenu(menu);
 }
 
 function PageMenu({menu,onDismiss}:{menu:OpenMenu;onDismiss:()=>void}){

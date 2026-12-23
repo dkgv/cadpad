@@ -142,7 +142,13 @@ pub async fn connect_project_files(
     let root = tokio::task::spawn_blocking(move || watchers.subscribe(directory))
         .await
         .map_err(watch_error)?
-        .map_err(watch_error)?;
+        .map_err(|error| {
+            #[cfg(target_os = "linux")]
+            if matches!(error.kind, notify::ErrorKind::MaxFilesWatch) {
+                return watch_error("Linux allows no more file watches. Close other programs that watch files, or raise fs.inotify.max_user_watches");
+            }
+            watch_error(error)
+        })?;
     let mut changes = root.changes.clone();
     changes.borrow_and_update();
     subscriptions.spawn(channel.id(), async move {

@@ -1,5 +1,6 @@
 import React,{useEffect,useLayoutEffect,useRef,type ReactNode} from 'react';
 import {createPortal} from 'react-dom';
+import {popupMenu} from './platform';
 import {Menu} from '@tauri-apps/api/menu';
 import {Icon} from './ui';
 import {ariaShortcut,formatShortcut,shortcuts,useShortcuts} from './shortcuts';
@@ -96,7 +97,7 @@ async function popupNativeTabMenu({others,onCloseTab,onCloseOthers,onCloseAll}:{
     {id:'tab-close-others',text:'Close Others',enabled:others,action:onCloseOthers},
     {id:'tab-close-all',text:'Close All',action:onCloseAll},
   ]});
-  await menu.popup();
+  await popupMenu(menu);
 }
 function TabContextMenu({x,y,others,onCloseTab,onCloseOthers,onCloseAll,onDismiss}:{x:number;y:number;others:boolean;onCloseTab:()=>void;onCloseOthers:()=>void;onCloseAll:()=>void;onDismiss:()=>void}){
   const ref=useRef<HTMLDivElement>(null);

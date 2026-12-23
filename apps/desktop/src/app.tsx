@@ -44,6 +44,7 @@ import type {SlashCommand} from './slash-commands';
 import {resetSourceCatalogCache} from './source-catalog';
 import {QuickModelSelector} from './quick-model';
 import {MAC,shortcutCommand} from './shortcuts';
+import {graphicsHelp} from './platform';
 import {PART_FOCUS_EVENT,requestPartFocus,takePartFocus} from './part-focus';
 import {ExportDialog,type ExportChoice,type ExportFormat,type PlatePart} from './export-dialog';
 import {PublishDialog,type PublishTarget} from './publish-dialog';
@@ -1558,7 +1559,7 @@ export function App({host}:{host?:SessionHost}={}) {
       hostRef.current?.openTiming?.('renderer');
       viewer.current=viewport;viewport.setLengthUnit(lengthUnitRef.current);viewport.setGrid(gridVisibleRef.current);if(hoverStatus.current)viewport.setStatusContainer(hoverStatus.current);graphicsLostRef.current=false;setGraphicsLost(false);
       return()=>{active=false;releaseMesh(viewport);viewer.current=null;viewport.dispose();};
-    }catch(error){viewer.current=null;setStartupError(message(error));return()=>{active=false;};}
+    }catch(error){viewer.current=null;setStartupError([graphicsHelp(),message(error)].filter(Boolean).join(' '));return()=>{active=false;};}
   },[viewportAttempt]);
   useEffect(()=>{const retained=project&&viewer.current?.sceneState(project.workspace_id,project.revision);displayRetry.current=false;setHidden(new Set(retained?.hidden||[]));setSelection(intendedSelection(project)||retained?.selection||null);if(cameraIntent.current&&(cameraIntent.current.workspace!==project?.workspace_id||cameraIntent.current.revision!==project?.revision))cameraIntent.current=null;},[project?.workspace_id,project?.revision]);
   useEffect(() => {

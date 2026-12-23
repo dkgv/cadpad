@@ -1,3 +1,4 @@
+import {REVEAL_LABEL,isContextClick,popupMenu} from './platform';
 import React,{useEffect,useLayoutEffect,useMemo,useRef,useState,useSyncExternalStore} from 'react';
 import {createPortal} from 'react-dom';
 import {invoke} from '@tauri-apps/api/core';
@@ -163,9 +164,9 @@ export async function popupFinderMenu(onNewModel:()=>void,onNewFolder:()=>void,o
     {id:'new-model',text:'New Model',action:onNewModel},
     {id:'new-folder',text:'New Folder',action:onNewFolder},
     {item:'Separator'},
-    {id:'reveal-in-finder',text:'Reveal in Finder',action:onReveal},
+    {id:'reveal-in-finder',text:REVEAL_LABEL,action:onReveal},
   ]});
-  await menu.popup();
+  await popupMenu(menu);
 }
 export function FinderMenu({x,y,onNewModel,onNewFolder,onReveal,onDismiss}:{x:number;y:number;onNewModel:()=>void;onNewFolder:()=>void;onReveal:()=>void;onDismiss:()=>void}){
   const ref=useRef<HTMLDivElement>(null);
@@ -188,7 +189,7 @@ export function FinderMenu({x,y,onNewModel,onNewFolder,onReveal,onDismiss}:{x:nu
     <button type="button" role="menuitem" onClick={onNewModel}>New Model</button>
     <button type="button" role="menuitem" onClick={onNewFolder}>New Folder</button>
     <div className="explorer-menu-separator" role="separator"/>
-    <button type="button" role="menuitem" onClick={onReveal}>Reveal in Finder</button>
+    <button type="button" role="menuitem" onClick={onReveal}>{REVEAL_LABEL}</button>
   </div>;
 }
 /** Finder-style unique name under `parent` that does not collide with known paths. */
@@ -552,7 +553,7 @@ export function SourceCatalog({requestId,workspace,revision,disabled,onChoose,co
     return <details open={open} data-branch={id} data-manually-collapsed={manual&&!open?'':undefined}>
       <summary {...attributes} onClick={event=>{
         event.preventDefault();
-        if(event.ctrlKey||event.button!==0)return;
+        if(isContextClick(event))return;
         const change={context:branchContext,open:!open};
         if(search){setSearchBranches(current=>({...current,[id]:change}));return;}
         const next={...branches,[id]:change};
@@ -588,7 +589,7 @@ export function SourceCatalog({requestId,workspace,revision,disabled,onChoose,co
   const exportedRow=(item:SourceFile)=>{
     const name=baseName(item.path),builder=item.builders[0],drag=mentionDrag([item.path]);
     return <li key={item.path} className="export-child" {...drag} onContextMenu={event=>showFinderMenu(event,item.path,'file')}>
-      <button type="button" {...drag} className="library-part-link" title={item.stale?`${item.path} · source changed since export`:`${item.path} · exported`} disabled={disabled||!builder} onClick={event=>{if(event.ctrlKey||event.button!==0||!builder)return;openEntry(item,builder);}}>
+      <button type="button" {...drag} className="library-part-link" title={item.stale?`${item.path} · source changed since export`:`${item.path} · exported`} disabled={disabled||!builder} onClick={event=>{if(isContextClick(event)||!builder)return;openEntry(item,builder);}}>
         <Icon name="cube" size={13}/><span className="library-model-name">{name}</span>
         <small className="export-hint">exported</small>{item.stale&&<small className="export-stale" role="img" aria-label="Out of date: the source or the STL changed since this export">stale</small>}
       </button>
@@ -607,7 +608,7 @@ export function SourceCatalog({requestId,workspace,revision,disabled,onChoose,co
     const row=({file,builder}:IndexedModel)=>{
       const drag=mentionDrag([builder.kind==='model_file'?file.path:`${file.path}#${builder.id}`]);
       const busy=openingModel?.entry===file.path&&openingModel.builder===builder.id;
-      return <li key={`${file.path}:${builder.id}`} {...drag} onContextMenu={event=>showFinderMenu(event,file.path,'file')}><button type="button" {...drag} className="library-part-link" aria-busy={busy||undefined} title={builder.kind==='model_file'?file.path:`${file.path}:${builder.line} · ${builder.label}`} aria-current={highlighted?.entry===file.path&&highlighted.builder===builder.id?'true':undefined} disabled={disabled} onClick={event=>{if(event.ctrlKey||event.button!==0)return;openEntry(file,builder);}}><Icon name="cube" size={13}/><span className="library-model-name">{caption(builder)}</span>{!busy&&builder.kind!=='model_file'&&<small className="library-source-file">{file.path.split('/').at(-1)}</small>}{busy&&<span className="tree-loading"><span className="tree-spinner" aria-hidden="true"/><span>Opening…</span></span>}</button>{exportTail(file,builder,exportedRow)}</li>;
+      return <li key={`${file.path}:${builder.id}`} {...drag} onContextMenu={event=>showFinderMenu(event,file.path,'file')}><button type="button" {...drag} className="library-part-link" aria-busy={busy||undefined} title={builder.kind==='model_file'?file.path:`${file.path}:${builder.line} · ${builder.label}`} aria-current={highlighted?.entry===file.path&&highlighted.builder===builder.id?'true':undefined} disabled={disabled} onClick={event=>{if(isContextClick(event))return;openEntry(file,builder);}}><Icon name="cube" size={13}/><span className="library-model-name">{caption(builder)}</span>{!busy&&builder.kind!=='model_file'&&<small className="library-source-file">{file.path.split('/').at(-1)}</small>}{busy&&<span className="tree-loading"><span className="tree-spinner" aria-hidden="true"/><span>Opening…</span></span>}</button>{exportTail(file,builder,exportedRow)}</li>;
     };
     return entries.map(model=>{
       if(model.builder.kind!=='model_file')return row(model);
@@ -656,7 +657,7 @@ export function SourceCatalog({requestId,workspace,revision,disabled,onChoose,co
     })}</li>;
   })}{draftRows(prefix)}{lazyModels?modelTree(node,prefix,showAll):visibleFiles.map(file=>{
     const name=file.path.split('/').at(-1)!,change=showGit?fileGit(file.path,git):undefined,mark=gitMark(change),drag=mentionDrag([file.path]);
-    return <li key={file.path} {...drag} onContextMenu={event=>showFinderMenu(event,file.path,'file')}>{compact?<button type="button" {...drag} className={`library-file-link${mark?` ${mark}`:''}`} aria-current={activeModel?.entry===file.path?'true':undefined} title={file.path} aria-label={change?`${name}, ${GIT_LABEL[change]}`:undefined} disabled={file.builders[0]?.kind==='model_file'&&disabled} onClick={event=>{if(event.ctrlKey||event.button!==0)return;const builder=file.builders[0];if(builder?.kind==='model_file')openEntry(file,builder);else setSourcePath(file.path);}}><Icon name="file" size={14}/><span className="tree-label">{name}</span>{mark?<i className="git-dot" aria-hidden="true"/>:null}</button>:<details open={!!search}><summary {...drag} onClick={event=>{if(event.ctrlKey||event.button!==0)event.preventDefault();}} className={mark||undefined} title={change?`${file.description} · ${GIT_LABEL[change]}`:file.description} aria-label={change?`${name}, ${GIT_LABEL[change]}`:undefined}><span className="tree-label">{name}</span>{mark?<i className="git-dot" aria-hidden="true"/>:null}</summary>{file.diagnostic&&<p role="status">{file.diagnostic}</p>}<ul>{[...file.builders].sort((a,b)=>byName(a.label,b.label)||byName(a.id,b.id)).map(builder=><li key={builder.id}><button type="button" disabled={disabled||!builder.available} title={builder.reason||`Line ${builder.line}`} onClick={()=>onChoose(file.path,builder.id)}>{builder.label}</button></li>)}</ul></details>}{file.builders[0]&&exportTail(file,file.builders[0],exportedRow,true)}</li>;
+    return <li key={file.path} {...drag} onContextMenu={event=>showFinderMenu(event,file.path,'file')}>{compact?<button type="button" {...drag} className={`library-file-link${mark?` ${mark}`:''}`} aria-current={activeModel?.entry===file.path?'true':undefined} title={file.path} aria-label={change?`${name}, ${GIT_LABEL[change]}`:undefined} disabled={file.builders[0]?.kind==='model_file'&&disabled} onClick={event=>{if(isContextClick(event))return;const builder=file.builders[0];if(builder?.kind==='model_file')openEntry(file,builder);else setSourcePath(file.path);}}><Icon name="file" size={14}/><span className="tree-label">{name}</span>{mark?<i className="git-dot" aria-hidden="true"/>:null}</button>:<details open={!!search}><summary {...drag} onClick={event=>{if(isContextClick(event))event.preventDefault();}} className={mark||undefined} title={change?`${file.description} · ${GIT_LABEL[change]}`:file.description} aria-label={change?`${name}, ${GIT_LABEL[change]}`:undefined}><span className="tree-label">{name}</span>{mark?<i className="git-dot" aria-hidden="true"/>:null}</summary>{file.diagnostic&&<p role="status">{file.diagnostic}</p>}<ul>{[...file.builders].sort((a,b)=>byName(a.label,b.label)||byName(a.id,b.id)).map(builder=><li key={builder.id}><button type="button" disabled={disabled||!builder.available} title={builder.reason||`Line ${builder.line}`} onClick={()=>onChoose(file.path,builder.id)}>{builder.label}</button></li>)}</ul></details>}{file.builders[0]&&exportTail(file,file.builders[0],exportedRow,true)}</li>;
   })}</ul>;
   };
   const finderMenuNode=finderMenu&&createPortal(<FinderMenu x={finderMenu.x} y={finderMenu.y} onNewModel={()=>startNewModel(finderMenu.path,finderMenu.kind)} onNewFolder={()=>startNewFolder(finderMenu.path,finderMenu.kind)} onReveal={()=>reveal(finderMenu.path)} onDismiss={()=>setFinderMenu(null)}/>,document.body);

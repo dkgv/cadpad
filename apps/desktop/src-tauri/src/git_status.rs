@@ -72,9 +72,16 @@ fn repo_prefix(directory: &Path) -> Option<String> {
 }
 
 fn git(directory: &Path, args: &[&str]) -> Option<std::process::Output> {
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = command
         .arg("-C")
-        .arg(directory)
+        .arg(cadpad_core::platform::plain_path(directory))
         .args([
             "-c",
             "status.relativePaths=false",

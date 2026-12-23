@@ -6,6 +6,11 @@ use tauri::{
     menu::{CheckMenuItem, ContextMenu, Menu, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu},
 };
 
+#[cfg(not(target_os = "macos"))]
+pub mod standard;
+#[cfg(not(target_os = "macos"))]
+pub use standard::install;
+
 struct OpenDocuments {
     separator: Option<PredefinedMenuItem<Wry>>,
     items: Vec<CheckMenuItem<Wry>>,
@@ -28,6 +33,7 @@ pub struct NativeMenus {
     shortcuts: Mutex<HashMap<String, Option<String>>>,
     documents: Mutex<OpenDocuments>,
 }
+#[cfg(target_os = "macos")]
 pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
     let mut actions = HashMap::new();
     let mut action =
@@ -340,6 +346,10 @@ pub fn dispatch(app: &AppHandle, event: tauri::menu::MenuEvent) {
     let Some(action) = event.id().as_ref().strip_prefix("cadpad.") else {
         return;
     };
+    #[cfg(not(target_os = "macos"))]
+    if standard::handle(app, action) {
+        return;
+    }
     if let Some(state) = app.try_state::<NativeMenus>() {
         let channel = state.channel.lock().unwrap();
         if let Some(channel) = channel.as_ref() {
@@ -638,6 +648,24 @@ pub struct WorkspaceMenuEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The macOS menu bar and the other one are laid out separately. A command
+    /// added to only one of them would be missing, or panic when it is updated.
+    #[test]
+    fn both_menu_bars_have_the_same_commands() {
+        let commands = |source: &str| {
+            let source = source.split("#[cfg(test)]").next().unwrap();
+            source
+                .split("action(")
+                .skip(1)
+                .filter_map(|call| call.trim_start().strip_prefix('"')?.split('"').next())
+                .map(str::to_owned)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let mut standard = commands(include_str!("menus/standard.rs"));
+        // macOS provides these two itself.
+        assert!(standard.remove("exit") && standard.remove("fullscreen"));
+        assert_eq!(commands(include_str!("menus.rs")), standard);
+    }
     #[test]
     fn visibility_commands_follow_selection_and_hidden_parts() {
         let mut status = MenuStatus::default();

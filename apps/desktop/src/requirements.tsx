@@ -1,3 +1,4 @@
+import {MAC} from './shortcuts';
 import React,{useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
 import {invoke} from '@tauri-apps/api/core';
@@ -601,7 +602,7 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
   </section>{creating&&createPortal(<>
     {picking&&<div className="rq-face-pick" role="region" aria-label={`Select requirement ${pickKind.plural}`} style={pickCenter===null?undefined:{left:pickCenter}}>
       <span className="rq-face-pick-icon" aria-hidden="true"><Icon name="scope" size={18}/></span>
-      <div><strong>Click {pickKind.noun==='face'?'a':'an'} {pickKind.noun} to attach it and return</strong><span>⌘-click each {pickKind.noun} to pick several, in any open model tab</span></div>
+      <div><strong>Click {pickKind.noun==='face'?'a':'an'} {pickKind.noun} to attach it and return</strong><span>{MAC?'⌘':'Ctrl'}-click each {pickKind.noun} to pick several, in any open model tab</span></div>
       {!!faces.length&&<span className="rq-face-count" role="status">{faces.length===MAX_REFERENCES?`Limit of ${MAX_REFERENCES} ${pickKind.plural} reached`:`${faces.length} selected`}</span>}
       <button type="button" className="primary-button" autoFocus onClick={finishFacePicking}>Done</button>
     </div>}

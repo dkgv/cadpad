@@ -48,6 +48,38 @@ struct PendingEntry {
 fn dialog_error(message: impl ToString) -> Value {
     json!({"code":"IO_ERROR","message":message.to_string()})
 }
+/// Where the last file was picked. The dialogs of macOS and Windows remember
+/// this themselves; GTK would start in whatever folder Cadpad was started from.
+#[cfg(target_os = "linux")]
+static LAST_FOLDER: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+fn file_dialog(app: &AppHandle) -> tauri_plugin_dialog::FileDialogBuilder<tauri::Wry> {
+    let dialog = app.dialog().file();
+    #[cfg(target_os = "linux")]
+    {
+        use tauri::Manager;
+        let last = LAST_FOLDER.lock().unwrap().clone();
+        let folder = last
+            .filter(|folder| folder.is_dir())
+            .or_else(|| app.path().document_dir().ok().filter(|folder| folder.is_dir()))
+            .or_else(|| app.path().home_dir().ok());
+        if let Some(folder) = folder {
+            return dialog.set_directory(folder);
+        }
+    }
+    dialog
+}
+fn chosen(path: Option<tauri_plugin_dialog::FilePath>) -> Option<tauri_plugin_dialog::FilePath> {
+    #[cfg(target_os = "linux")]
+    if let Some(folder) = path
+        .as_ref()
+        .and_then(tauri_plugin_dialog::FilePath::as_path)
+        .and_then(Path::parent)
+    {
+        *LAST_FOLDER.lock().unwrap() = Some(folder.to_path_buf());
+    }
+    path
+}
 async fn file_path(
     app: &AppHandle,
     title: &str,
@@ -56,17 +88,17 @@ async fn file_path(
     name: &str,
 ) -> Result<Option<PathBuf>, Value> {
     let (send, receive) = tokio::sync::oneshot::channel();
-    let mut dialog = app.dialog().file().set_title(title);
+    let mut dialog = file_dialog(app).set_title(title);
     if !extensions.is_empty() {
         dialog = dialog.add_filter("CAD project", extensions);
     }
     if save {
         dialog.set_file_name(name).save_file(move |path| {
-            let _ = send.send(path);
+            let _ = send.send(chosen(path));
         });
     } else {
         dialog.pick_file(move |path| {
-            let _ = send.send(path);
+            let _ = send.send(chosen(path));
         });
     }
     receive
@@ -99,12 +131,11 @@ fn image_mime(name: &str) -> &'static str {
 #[tauri::command]
 pub async fn choose_image(app: AppHandle) -> Result<Value, Value> {
     let (send, receive) = tokio::sync::oneshot::channel();
-    app.dialog()
-        .file()
+    file_dialog(&app)
         .set_title("Choose an image to turn into CAD")
         .add_filter("Image", IMAGE_EXTENSIONS)
         .pick_file(move |path| {
-            let _ = send.send(path);
+            let _ = send.send(chosen(path));
         });
     let Some(path) = receive
         .await
@@ -153,11 +184,10 @@ pub async fn open_project(
 ) -> Result<Value, Value> {
     *pending.0.lock().unwrap() = None;
     let (send, receive) = tokio::sync::oneshot::channel();
-    app.dialog()
-        .file()
+    file_dialog(&app)
         .set_title("Open project folder")
         .pick_folder(move |path| {
-            let _ = send.send(path);
+            let _ = send.send(chosen(path));
         });
     let Some(path) = receive.await.map_err(dialog_error)? else {
         return Ok(json!({"cancelled":true}));
@@ -364,7 +394,7 @@ pub async fn project_mesh_thumbnail(
         .await
         .map_err(error_value_owned)
 }
-async fn open_directory(core: &Core, directory: PathBuf) -> Result<Value, Value> {
+pub(crate) async fn open_directory(core: &Core, directory: PathBuf) -> Result<Value, Value> {
     open_directory_mode(core, directory, true).await
 }
 async fn open_directory_mode(core: &Core, directory: PathBuf, build: bool) -> Result<Value, Value> {
@@ -931,11 +961,10 @@ fn unique_export_path(directory: &Path, stem: &str, extension: &str) -> PathBuf 
 }
 async fn folder_path(app: &AppHandle, title: &str) -> Result<Option<PathBuf>, Value> {
     let (send, receive) = tokio::sync::oneshot::channel();
-    app.dialog()
-        .file()
+    file_dialog(&app)
         .set_title(title)
         .pick_folder(move |path| {
-            let _ = send.send(path);
+            let _ = send.send(chosen(path));
         });
     receive
         .await
@@ -1471,21 +1500,21 @@ pub async fn reveal_in_finder(
     workspace: String,
     path: String,
 ) -> Result<(), Value> {
-    if !cfg!(target_os = "macos") {
-        return Err(json!({
-            "code": "UNSUPPORTED",
-            "message": "Reveal in Finder is available on macOS"
-        }));
-    }
     let root = core
         .project_directory(&workspace)
         .await
         .map_err(error_value_owned)?;
     let target = reveal_target(&root, &path)
         .map_err(|message| json!({"code": "INVALID_REQUEST", "message": message}))?;
+    #[cfg(not(target_os = "macos"))]
+    return tauri::async_runtime::spawn_blocking(move || cadpad_core::shell::reveal(&target))
+        .await
+        .map_err(dialog_error)?
+        .map_err(|error| dialog_error(format!("Could not open the file manager: {error}")));
     // The click is delivered while AppKit is still tracking the context menu.
     // `open -R` during that loop loses: dismissing the menu reactivates Cadpad
     // and covers the Finder window. Wait until tracking has finished.
+    #[cfg(target_os = "macos")]
     let status = tauri::async_runtime::spawn_blocking(move || {
         std::thread::sleep(std::time::Duration::from_millis(300));
         std::process::Command::new("/usr/bin/open")
@@ -1496,6 +1525,7 @@ pub async fn reveal_in_finder(
     .await
     .map_err(dialog_error)?
     .map_err(dialog_error)?;
+    #[cfg(target_os = "macos")]
     if status.success() {
         Ok(())
     } else {

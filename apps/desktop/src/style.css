@@ -1319,3 +1319,33 @@ button.reference-group-title.is-link:hover .reference-group-part{text-decoration
 .publish-preview{display:grid;place-items:center;height:150px;border-radius:9px;background:var(--soft);overflow:hidden}
 .publish-preview canvas,.publish-preview img{max-height:150px}
 .publish-url{word-break:break-all;color:var(--text);user-select:text}
+/* Windows and Linux use their own interface font. macOS keeps the stack above. */
+:root[data-platform=windows]{font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif}
+:root[data-platform=linux]{font-family:system-ui,"Adwaita Sans",Cantarell,"Noto Sans",sans-serif}
+/* Windows puts the main button first. */
+:root[data-platform=windows] :is(footer,.export-actions)>button.primary-button{order:1}
+:root[data-platform=windows] :is(footer,.export-actions)>button:not(.primary-button){order:2}
+/* Windows contrast themes replace colors, so selection needs an outline. */
+@media(forced-colors:active){[aria-selected=true],[aria-pressed=true],[aria-current]{outline:2px solid Highlight;outline-offset:-2px}}
+/* The menu and Cadpad's header share one row on Windows and Linux. */
+.header-row{display:flex;flex:0 0 52px;height:52px;min-width:0;background:linear-gradient(var(--chrome),var(--bg))}
+.header-row>.workbench-header-slot{flex:1;min-width:0}
+.header-row>.app-header{flex:1;min-width:0;height:52px;min-height:52px}
+.header-row .app-header{padding-left:8px;background:none}
+.menu-bar{display:flex;align-items:center;flex:none;padding-left:8px;border-bottom:1px solid var(--line)}
+.menu-bar>div,.menu-nested{position:relative}
+.menu-bar button{border:0;border-radius:5px;background:transparent;color:var(--text);font-size:12px;font-weight:500;white-space:nowrap}
+.menu-bar>div>button{min-height:28px;padding:4px 8px}
+.menu-bar>div>button:is(:hover,:focus-visible,[aria-expanded=true]){background:var(--hover)}
+.menu-list{width:max-content;position:absolute;top:calc(100% + 3px);left:0;z-index:80;min-width:210px;display:flex;flex-direction:column;gap:1px;padding:4px;border:1px solid var(--border);border-radius:8px;background:var(--surface);box-shadow:0 8px 24px #17243b2e}
+.menu-nested>.menu-list{top:-5px;left:100%}
+.menu-list:not(:has(.menu-nested)){max-height:calc(100vh - 70px);overflow-y:auto}
+.menu-list button{display:flex;align-items:center;gap:4px;width:100%;min-height:28px;padding:5px 10px 5px 4px;text-align:left}
+.menu-list button:focus{background:var(--hover);outline:0}
+.menu-list button[aria-disabled]{color:var(--muted);opacity:.6}
+.menu-list i{flex:none;width:18px;text-align:center;font-style:normal}
+.menu-list button>span{flex:1 0 auto}
+.menu-list kbd{margin-left:24px;color:var(--muted);font:inherit;font-weight:400}
+/* The title bar already names the project. */
+@media(max-width:1000px){.header-row .document-name,.header-row .document-title>svg{display:none}}
+@media(forced-colors:active){.menu-bar button:is(:focus,[aria-expanded=true]){outline:2px solid Highlight;outline-offset:-2px}}
