@@ -4648,7 +4648,9 @@ fn boolean_solids_curved_at_tolerance(
     let classify_started = Instant::now();
     let classify_a = || classify_curved_fragments(&frags_a, &sa, &sb, op, false, tol);
     let classify_b = || classify_curved_fragments(&frags_b, &sb, &sa, op, true, tol);
-    let (classes_a, classes_b) = if frags_a.len() + frags_b.len() >= 64 {
+    let (classes_a, classes_b) = if frags_a.len() + frags_b.len() >= 64
+        && !cfg!(target_family = "wasm")
+    {
         std::thread::scope(|scope| {
             let b = scope.spawn(classify_b);
             (classify_a(), b.join().unwrap())

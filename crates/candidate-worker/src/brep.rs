@@ -604,7 +604,7 @@ impl BrepShape {
             CACHE_MESH_NANOS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
             result
         };
-        let (properties, mesh) = if faces.len() >= 64 {
+        let (properties, mesh) = if faces.len() >= 64 && !cfg!(target_family = "wasm") {
             std::thread::scope(|scope| {
                 let mesh = scope.spawn(tessellate);
                 (integrate(), mesh.join().unwrap())

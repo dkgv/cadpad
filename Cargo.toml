@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/cadpad-kernel", "crates/candidate-worker", "crates/agent", "crates/mcp", "apps/desktop/src-tauri"]
+members = ["crates/core", "crates/cadpad-kernel", "crates/candidate-worker", "crates/web-model", "crates/agent", "crates/mcp", "apps/desktop/src-tauri"]
 
 resolver = "2"
 

@@ -1984,7 +1984,9 @@ fn prepare_part(
         };
         (fingerprint, started.elapsed().as_nanos())
     };
-    let (fingerprint, fingerprint_ns) = if matches!(&shape, Shape::Brep(b) if b.faces.len() >= 64) {
+    let (fingerprint, fingerprint_ns) = if matches!(&shape, Shape::Brep(b) if b.faces.len() >= 64)
+        && !cfg!(target_family = "wasm")
+    {
         std::thread::scope(|scope| {
             let pending = scope.spawn(fingerprint);
             let (valid, elapsed) = validate();

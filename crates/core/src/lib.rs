@@ -69,10 +69,12 @@ pub use stl_model::StlPreviewSink;
 pub mod threemf;
 pub mod tools;
 pub mod views;
+#[cfg_attr(target_family = "wasm", path = "worker_wasm.rs")]
 pub mod worker;
 mod worker_cache;
 mod workspace_memory;
-#[cfg(windows)]
+#[cfg(any(windows, target_family = "wasm"))]
+#[cfg_attr(target_family = "wasm", path = "wasm_fs.rs")]
 mod windows_fs;
 #[cfg(windows)]
 pub mod windows_job;
