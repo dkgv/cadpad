@@ -1,5 +1,6 @@
 import { Display, Viewer, type Shape, type Shapes } from 'three-cad-viewer';
 import 'three-cad-viewer/css';
+import {NO_ACTION_KEYS,disableShapeFilterKeys} from './viewer-keys';
 import * as THREE from 'three';
 import {dimensionStroke,strokeGeometry,strokeMesh,strokeMaterial,moveDimensionStroke,placeDimensionLabels,angleGeometry,dimensionText,placeAnnotation} from './dimension-display';
 export {dimensionText} from './dimension-display';
@@ -247,7 +248,8 @@ export class CadViewport {
       this.display = allocatedDisplay = new Display(this.host, { cadWidth: container.clientWidth, height: container.clientHeight,
         treeWidth: 250, tools: false, measureTools: false, selectTool: false, theme: 'browser',
         externalMeasurementBackend: true, explodeTool: false, zscaleTool: false, zebraTool: false, studioTool: false, glass: true, pinning: false });
-      this.viewer = allocatedViewer = new Viewer(this.display, { up: 'Z', ortho: true, axes: false }, changes => {
+      disableShapeFilterKeys(this.display);
+      this.viewer = allocatedViewer = new Viewer(this.display, { up: 'Z', ortho: true, axes: false, keymap: NO_ACTION_KEYS }, changes => {
         // The pinned viewer notifies after building the groups and before its
         // initial paint. Do not change uploaded attributes after render returns.
         if(changes&&Object.prototype.hasOwnProperty.call(changes,'target0')&&this.preparingRender&&!this.renderedBuffers&&this.viewer?.ready&&[...this.paths.keys()].every(path=>this.viewer.nestedGroup.groups[path])){
