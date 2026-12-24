@@ -808,6 +808,14 @@ fn feature_index(part: &Part, id: &str) -> Result<usize> {
     if let Some(index) = part.features.iter().position(|feature| feature.id == id) {
         return Ok(index);
     }
+    // Accept a name without the `feat:` that IDs start with (`hole`).
+    let full = (!id.contains(':')).then(|| format!("feat:{id}"));
+    if let Some(full) = &full
+        && let Some(index) = part.features.iter().position(|feature| feature.id == *full)
+    {
+        return Ok(index);
+    }
+    let id = full.as_deref().unwrap_or(id);
     // Accept the pre-copy ID (`feat:hole`) for a copied feature `<part>:feat:hole`,
     // but only when exactly one feature matches.
     let prefix = format!("{}:", part.id);
@@ -830,7 +838,11 @@ fn feature_index(part: &Part, id: &str) -> Result<usize> {
         .collect::<Vec<_>>();
     Err(Error::domain(
         "UNKNOWN_REFERENCE",
-        format!("Part `{}` has no feature `{id}`", part.id),
+        format!(
+            "Part `{}` has no feature `{id}`. Its features: {}",
+            part.id,
+            available.join(", ")
+        ),
     )
     .with_details(json!({
         "part": part.id,

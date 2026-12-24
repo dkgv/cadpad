@@ -1344,7 +1344,9 @@ pub(super) fn parse_edit(edit: Value) -> Result<crate::native::Edit> {
     };
     crate::native::Edit::deserialize(&edit).map_err(|error| {
         let error = error.to_string();
-        let hint = if error.contains("ExprValue") {
+        let hint = if let Some(problem) = missing_kind(&edit) {
+            format!(". {problem}")
+        } else if error.contains("ExprValue") {
             ". A parameter value is a plain number (mm or rad) or an expression string such as \"width / 2\"; units and bounds belong to add_parameter's parameter object".to_string()
         } else if error.contains("expected `name` or `parameter`") {
             ". add_parameter takes {name, parameter:{value or expression, unit, minimum, maximum, description}}; everything except name goes inside parameter".to_string()
@@ -1358,6 +1360,33 @@ pub(super) fn parse_edit(edit: Value) -> Result<crate::native::Edit> {
             format!("Typed native edit is malformed: {error}{hint}"),
         )
     })
+}
+
+/// Where an edit, or the feature it adds, lacks its `kind`.
+fn missing_kind(edit: &Value) -> Option<String> {
+    let object = edit.as_object()?;
+    match object.get("kind").and_then(Value::as_str) {
+        None => Some(
+            "Name the edit in `kind` beside its fields, such as {\"kind\":\"update_feature\",\"part\":\"part:plate\",\"feature\":\"feat:hole\",\"params\":{\"diameter\":8}}"
+                .to_owned(),
+        ),
+        Some("batch") => object
+            .get("edits")?
+            .as_array()?
+            .iter()
+            .enumerate()
+            .find_map(|(index, inner)| {
+                missing_kind(inner).map(|problem| format!("edits[{index}]: {problem}"))
+            }),
+        Some("add_feature") => {
+            let feature = object.get("feature")?.as_object()?;
+            (!feature.contains_key("kind")).then(|| {
+                "`feature` in add_feature needs its own `kind`, such as {\"id\":\"feat:hole\",\"kind\":\"hole\",\"params\":{...}}; native_schema lists the kinds"
+                    .to_owned()
+            })
+        }
+        Some(_) => None,
+    }
 }
 
 /// The first field of a typed edit that holds the wrong JSON type, described

@@ -602,6 +602,17 @@ fn native_edits_accept_json_text_and_explain_misplaced_fields() {
 }
 
 #[test]
+fn native_edits_without_a_kind_show_where_it_belongs() {
+    let message = |edit: Value| exec::parse_edit(edit).unwrap_err().to_string();
+    let error = message(json!({"part":"part:plate","feature":"feat:hole","params":{}}));
+    assert!(error.contains(r#"{"kind":"update_feature""#), "{error}");
+    let error = message(json!({"kind":"batch","edits":[{"name":"length","value":1}]}));
+    assert!(error.contains("edits[0]: Name the edit in `kind`"), "{error}");
+    let error = message(json!({"kind":"add_feature","part":"part:plate","feature":{"id":"feat:a"}}));
+    assert!(error.contains("`feature` in add_feature needs its own `kind`"), "{error}");
+}
+
+#[test]
 fn native_files_open_with_the_native_builder() {
     for builder in [None, Some("$native"), Some("$file")] {
         assert_eq!(
