@@ -134,12 +134,6 @@ pub struct FailureExplanation {
 pub fn explain(error: &crate::Error, feature: Option<&str>) -> FailureExplanation {
     let code = error.code().to_owned();
     let (cause, safe_action, offer_retry, offer_undo) = match code.as_str() {
-        "GENERATOR_APPROVAL_REQUIRED" => (
-            "Running this feature's logic is not allowed for this project yet.",
-            "Allow regeneration, or keep inspecting the last valid geometry.",
-            false,
-            false,
-        ),
         "GENERATOR_SOURCE_MISSING" => (
             "The logic behind this feature is missing from this project.",
             "Restore the project's feature logic, or undo the change that removed it.",
@@ -147,8 +141,8 @@ pub fn explain(error: &crate::Error, feature: Option<&str>) -> FailureExplanatio
             true,
         ),
         "SOURCE_DIGEST_MISMATCH" | "GENERATOR_STORE_CONFLICT" => (
-            "The logic behind this feature changed after it was approved.",
-            "Review the change and allow regeneration, or restore the approved version.",
+            "The logic behind this feature no longer matches the version saved in this model.",
+            "Restore the saved version, or undo the change.",
             true,
             true,
         ),
@@ -347,8 +341,7 @@ pub fn capabilities() -> serde_json::Value {
             serde_json::json!({
                 "managed_store": generator::MANAGED_DIRECTORY,
                 "naming": "<sha256>.js",
-                "rejects": ["inline_code", "arbitrary_path", "remote_source", "unknown_field"],
-                "approval": "bound to source digest and runtime; stored outside the document"
+                "rejects": ["inline_code", "arbitrary_path", "remote_source", "unknown_field"]
             }),
         );
         object.insert(
@@ -384,8 +377,7 @@ pub fn capabilities() -> serde_json::Value {
             "native_documents_never_execute_python": true,
             "generated_logic": "bounded deterministic synchronous subset; no ambient capabilities",
             "generated_geometry": "disposable cache; authored definitions and bindings only",
-            "export": "committed valid revision only; stale drafts are blocked",
-            "approval": "inspect_only until source+pinned API approved; approval stored outside the document"
+            "export": "committed valid revision only; stale drafts are blocked"
         }));
     }
     capabilities
@@ -403,8 +395,8 @@ mod tests {
         );
         let explanation = explain(&error, Some("Blades"));
         assert_eq!(explanation.feature.as_deref(), Some("Blades"));
-        assert!(explanation.cause.contains("changed after it was approved"));
-        assert!(explanation.safe_action.contains("allow regeneration"));
+        assert!(explanation.cause.contains("no longer matches the version saved"));
+        assert!(explanation.safe_action.contains("Restore the saved version"));
         assert!(explanation.offer_undo);
         let unknown = crate::Error::domain("SOMETHING_NEW", "unexpected");
         let explanation = explain(&unknown, None);

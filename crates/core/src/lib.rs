@@ -893,12 +893,6 @@ impl Core {
                     "Draft ownership or base mismatch",
                 ));
             }
-            let approval_directory = crate::projects::approval_directory(
-                &self.root,
-                ws.stored.project_directory(),
-                workspace_id,
-            );
-            crate::projects::require_native_generator_approval(&draft.inputs, &approval_directory)?;
             // An identical build (same base, inputs and actor) already queued or
             // running is shared: a second worker would repeat the same work.
             if kind == JobKind::Build {
@@ -1106,15 +1100,6 @@ impl Core {
                         "Revision changed while waiting for geometry capacity",
                     ));
                 }
-                let approval_directory = crate::projects::approval_directory(
-                    &self.root,
-                    ws.stored.project_directory(),
-                    workspace_id,
-                );
-                crate::projects::require_native_generator_approval(
-                    &draft.inputs,
-                    &approval_directory,
-                )?;
             }
             let _ = self.collect_cache().await;
             self.ensure_disk_quota().await?;

@@ -35,7 +35,7 @@ use super::expr::Typed;
 use super::registry;
 
 pub const GENERATOR_API_VERSION: u32 = 1;
-/// Runtime identity pinned with the generator API and stored in approvals.
+/// Runtime identity pinned with the generator API.
 pub const RUNTIME_ID: &str = "cadpad-bounded-js/1";
 /// Managed generator store directory, project-relative.
 pub const MANAGED_DIRECTORY: &str = ".cadpad/generators";
@@ -48,6 +48,22 @@ pub const MAX_OBJECT_KEYS: usize = 256;
 pub const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 pub const MAX_STRING_BYTES: usize = 4096;
 pub const MAX_WALL_TIME_MS: u64 = 2_000;
+/// Evaluation time shared by every generator in one document compile.
+pub const MAX_TOTAL_WALL_TIME_MS: u64 = 10_000;
+/// Height of one parsed expression. Left-nested chains (`a + b + c`) count too,
+/// because evaluating and dropping the tree recurses once per level.
+pub const MAX_SYNTAX_DEPTH: usize = 100;
+/// Bytes a single evaluation may allocate for arrays, objects and strings.
+pub const MAX_MEMORY_BYTES: usize = 128 * 1024 * 1024;
+/// Parser recursion: one parenthesis passes several parser functions.
+const MAX_PARSE_RECURSION: usize = MAX_SYNTAX_DEPTH * 6;
+/// Statements and expressions being evaluated at once, across all calls.
+const MAX_EVAL_DEPTH: usize = 2_000;
+/// Values inspected while ordering arrays or objects in one `sort`.
+const MAX_SORT_NODES: usize = 65_536;
+/// Stack for the evaluation thread; the depth limits above keep well inside it.
+#[cfg(not(target_family = "wasm"))]
+const EVALUATION_STACK_BYTES: usize = 64 * 1024 * 1024;
 const CACHE_LIMIT: usize = 64;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -392,7 +408,7 @@ pub fn capabilities() -> Value {
                 "GENERATOR_SYNTAX", "GENERATOR_ERROR", "GENERATOR_LIMIT",
                 "GENERATOR_OUTPUT", "GENERATOR_KEY_COLLISION", "GENERATOR_INVALID_PARAMETER",
                 "GENERATOR_SOURCE_MISSING", "GENERATOR_STORE_CONFLICT", "GENERATOR_CANCELLED",
-                "SOURCE_DIGEST_MISMATCH", "GENERATOR_APPROVAL_REQUIRED",
+                "SOURCE_DIGEST_MISMATCH",
                 "UNDECLARED_MEASUREMENT", "UNSUPPORTED_GENERATOR_API"
             ]
         },
@@ -406,7 +422,7 @@ pub fn capabilities() -> Value {
         },
         "runtime": {
             "id": RUNTIME_ID,
-            "state": "inspect_only until the source digest and runtime pin are approved for this project"
+            "state": "runs automatically inside the sandbox; every evaluation is bounded by `limits`"
         },
         "limits": {
             "source_bytes": MAX_SOURCE_BYTES,
@@ -417,7 +433,10 @@ pub fn capabilities() -> Value {
             "string_bytes": MAX_STRING_BYTES,
             "output_bytes": MAX_OUTPUT_BYTES,
             "generated_features": MAX_GENERATED_FEATURES,
-            "wall_time_ms": MAX_WALL_TIME_MS
+            "wall_time_ms": MAX_WALL_TIME_MS,
+            "total_wall_time_ms": MAX_TOTAL_WALL_TIME_MS,
+            "syntax_depth": MAX_SYNTAX_DEPTH,
+            "memory_bytes": MAX_MEMORY_BYTES
         }
     })
 }
@@ -799,7 +818,7 @@ pub fn resolve_source(
     if &actual != digest {
         return Err(invalid(
             "SOURCE_DIGEST_MISMATCH",
-            format!("Generator `{generator_id}` source `{path}` changed since it was approved"),
+            format!("Generator `{generator_id}` source `{path}` no longer matches the digest saved in this model"),
         )
         .with_details(json!({
             "generator":generator_id,
@@ -1273,7 +1292,72 @@ fn validate_finite_json(value: &Value, depth: usize) -> std::result::Result<(), 
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Count one evaluation towards the time shared by a whole document compile, so
+/// many slow generators cannot add up to an unbounded wait.
+pub fn charge_total_time(used: &mut Duration, elapsed: Duration, generator_id: &str) -> Result<()> {
+    *used += elapsed;
+    if *used > Duration::from_millis(MAX_TOTAL_WALL_TIME_MS) {
+        return Err(invalid(
+            "GENERATOR_LIMIT",
+            format!(
+                "Generator limit: this model's generators exceeded {MAX_TOTAL_WALL_TIME_MS} ms in total"
+            ),
+        )
+        .with_details(json!({"generator": generator_id})));
+    }
+    Ok(())
+}
+
+/// Evaluate on a dedicated thread with a known stack size, so the depth limits
+/// hold on any caller and an interpreter panic becomes an ordinary error.
+#[allow(clippy::too_many_arguments)]
 fn evaluate(
+    generator_id: &str,
+    generator: &Generator,
+    inputs: &BTreeMap<String, Value>,
+    code: &str,
+    digest: &str,
+    source_kind: &str,
+    source_path: Option<String>,
+    cache_key: &str,
+    cancelled: Option<&CancelCheck>,
+) -> Result<Expansion> {
+    let run = move || {
+        evaluate_here(
+            generator_id,
+            generator,
+            inputs,
+            code,
+            digest,
+            source_kind,
+            source_path,
+            cache_key,
+            cancelled,
+        )
+    };
+    #[cfg(target_family = "wasm")]
+    return run();
+    #[cfg(not(target_family = "wasm"))]
+    std::thread::scope(|scope| {
+        let failed = |message: &str| {
+            invalid(
+                "GENERATOR_ERROR",
+                format!("Generator `{generator_id}`: {message}"),
+            )
+            .with_details(json!({"generator": generator_id}))
+        };
+        std::thread::Builder::new()
+            .name("cadpad-generator".into())
+            .stack_size(EVALUATION_STACK_BYTES)
+            .spawn_scoped(scope, run)
+            .map_err(|_| failed("evaluation could not start"))?
+            .join()
+            .unwrap_or_else(|_| Err(failed("evaluation stopped unexpectedly")))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_here(
     generator_id: &str,
     generator: &Generator,
     inputs: &BTreeMap<String, Value>,
@@ -1672,11 +1756,47 @@ enum Stmt {
 struct Parser {
     tokens: Vec<Token>,
     index: usize,
+    recursion: usize,
+    /// Height of the expression parsed last.
+    height: usize,
 }
 
 impl Parser {
     fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, index: 0 }
+        Self {
+            tokens,
+            index: 0,
+            recursion: 0,
+            height: 0,
+        }
+    }
+    fn too_deep(&self) -> String {
+        let token = self.peek();
+        format!(
+            "line {}:{}: code is nested too deeply (limit {MAX_SYNTAX_DEPTH})",
+            token.line, token.column
+        )
+    }
+    /// Run one recursive parser step within the recursion limit.
+    fn nested<T>(
+        &mut self,
+        step: impl FnOnce(&mut Self) -> std::result::Result<T, String>,
+    ) -> std::result::Result<T, String> {
+        if self.recursion >= MAX_PARSE_RECURSION {
+            return Err(self.too_deep());
+        }
+        self.recursion += 1;
+        let result = step(self);
+        self.recursion -= 1;
+        result
+    }
+    /// Record that a node was built on top of children of height `children`.
+    fn grow(&mut self, children: usize) -> std::result::Result<(), String> {
+        self.height = children + 1;
+        if self.height > MAX_SYNTAX_DEPTH {
+            return Err(self.too_deep());
+        }
+        Ok(())
     }
     fn peek(&self) -> &Token {
         &self.tokens[self.index.min(self.tokens.len() - 1)]
@@ -1757,6 +1877,9 @@ impl Parser {
         Ok(statements)
     }
     fn parse_statement(&mut self) -> std::result::Result<Stmt, String> {
+        self.nested(|parser| parser.parse_statement_step())
+    }
+    fn parse_statement_step(&mut self) -> std::result::Result<Stmt, String> {
         if self.eat_punct(";") {
             return Ok(Stmt::Empty);
         }
@@ -1925,7 +2048,11 @@ impl Parser {
         self.parse_assignment()
     }
     fn parse_assignment(&mut self) -> std::result::Result<Expr, String> {
+        self.nested(|parser| parser.parse_assignment_step())
+    }
+    fn parse_assignment_step(&mut self) -> std::result::Result<Expr, String> {
         let left = self.parse_conditional()?;
+        let left_height = self.height;
         let token = self.peek().clone();
         if let Tok::Punct(op) = &token.kind
             && matches!(op.as_str(), "=" | "+=" | "-=" | "*=" | "/=")
@@ -1941,6 +2068,7 @@ impl Parser {
                 ));
             }
             let value = self.parse_assignment()?;
+            self.grow(left_height.max(self.height))?;
             return Ok(Expr::Assign(
                 op.clone(),
                 Box::new(left),
@@ -1953,9 +2081,12 @@ impl Parser {
     fn parse_conditional(&mut self) -> std::result::Result<Expr, String> {
         let condition = self.parse_binary(0)?;
         if self.eat_punct("?") {
+            let mut height = self.height;
             let then = self.parse_assignment()?;
+            height = height.max(self.height);
             self.expect_punct(":")?;
             let otherwise = self.parse_assignment()?;
+            self.grow(height.max(self.height))?;
             return Ok(Expr::Conditional(
                 Box::new(condition),
                 Box::new(then),
@@ -1978,6 +2109,9 @@ impl Parser {
         })
     }
     fn parse_binary(&mut self, min_precedence: u8) -> std::result::Result<Expr, String> {
+        self.nested(|parser| parser.parse_binary_step(min_precedence))
+    }
+    fn parse_binary_step(&mut self, min_precedence: u8) -> std::result::Result<Expr, String> {
         let mut left = self.parse_unary()?;
         loop {
             let token = self.peek().clone();
@@ -1996,7 +2130,9 @@ impl Parser {
             } else {
                 precedence + 1
             };
+            let left_height = self.height;
             let right = self.parse_binary(next_min)?;
+            self.grow(left_height.max(self.height))?;
             left = Expr::Binary(
                 op.clone(),
                 Box::new(left),
@@ -2007,11 +2143,15 @@ impl Parser {
         Ok(left)
     }
     fn parse_unary(&mut self) -> std::result::Result<Expr, String> {
+        self.nested(|parser| parser.parse_unary_step())
+    }
+    fn parse_unary_step(&mut self) -> std::result::Result<Expr, String> {
         let token = self.peek().clone();
         if let Tok::Punct(op) = &token.kind {
             if matches!(op.as_str(), "!" | "-" | "+") {
                 self.take();
                 let value = self.parse_unary()?;
+                self.grow(self.height)?;
                 return Ok(Expr::Unary(
                     op.clone(),
                     Box::new(value),
@@ -2030,6 +2170,7 @@ impl Parser {
                         token.line, token.column
                     ));
                 }
+                self.grow(self.height)?;
                 return Ok(Expr::Update(
                     op.clone(),
                     true,
@@ -2063,13 +2204,16 @@ impl Parser {
                         token.line, token.column
                     ));
                 }
+                self.grow(self.height)?;
                 expression = Expr::Member(
                     Box::new(expression),
                     name,
                     (token.line, token.column),
                 );
             } else if self.eat_punct("[") {
+                let object_height = self.height;
                 let index = self.parse_expression()?;
+                self.grow(object_height.max(self.height))?;
                 self.expect_punct("]")?;
                 expression = Expr::Index(
                     Box::new(expression),
@@ -2078,15 +2222,18 @@ impl Parser {
                 );
             } else if self.eat_punct("(") {
                 let mut args = Vec::new();
+                let mut height = self.height;
                 if !self.at_punct(")") {
                     loop {
                         args.push(self.parse_expression()?);
+                        height = height.max(self.height);
                         if !self.eat_punct(",") {
                             break;
                         }
                     }
                 }
                 self.expect_punct(")")?;
+                self.grow(height)?;
                 expression = Expr::Call(
                     Box::new(expression),
                     args,
@@ -2105,6 +2252,7 @@ impl Parser {
                         token.line, token.column
                     ));
                 }
+                self.grow(self.height)?;
                 expression = Expr::Update(
                     op.clone(),
                     false,
@@ -2119,6 +2267,7 @@ impl Parser {
     }
     fn parse_primary(&mut self) -> std::result::Result<Expr, String> {
         let token = self.take();
+        self.height = 1;
         match token.kind {
             Tok::Number(number) => Ok(Expr::Number(number)),
             Tok::String(text) => Ok(Expr::String(text)),
@@ -2137,21 +2286,25 @@ impl Parser {
             }
             Tok::Punct(op) if op == "[" => {
                 let mut items = Vec::new();
+                let mut height = 0;
                 while !self.at_punct("]") {
                     if self.eat_punct(",") {
                         items.push(Expr::Null);
                         continue;
                     }
                     items.push(self.parse_expression()?);
+                    height = height.max(self.height);
                     if !self.eat_punct(",") {
                         break;
                     }
                 }
                 self.expect_punct("]")?;
+                self.grow(height)?;
                 Ok(Expr::Array(items))
             }
             Tok::Punct(op) if op == "{" => {
                 let mut entries = Vec::new();
+                let mut height = 0;
                 while !self.at_punct("}") {
                     let key = match self.take() {
                         Token {
@@ -2177,12 +2330,14 @@ impl Parser {
                     }
                     self.expect_punct(":")?;
                     let value = self.parse_expression()?;
+                    height = height.max(self.height);
                     entries.push((key, value));
                     if !self.eat_punct(",") {
                         break;
                     }
                 }
                 self.expect_punct("}")?;
+                self.grow(height)?;
                 Ok(Expr::Object(entries))
             }
             other => Err(format!(
@@ -2279,7 +2434,20 @@ fn json_to_val(value: &Value) -> JsVal {
     }
 }
 
-fn val_to_json(value: &JsVal, depth: usize) -> Result<Value> {
+/// Convert a value for emission. `budget` is the remaining output size: a small
+/// array that repeats a nested array can otherwise expand without bound.
+fn val_to_json(value: &JsVal, depth: usize, budget: &mut usize) -> Result<Value> {
+    let size = match value {
+        JsVal::String(text) => text.len() + 1,
+        JsVal::Object(map) => map.borrow().keys().map(String::len).sum::<usize>() + 1,
+        _ => 1,
+    };
+    *budget = budget.checked_sub(size).ok_or_else(|| {
+        invalid(
+            "GENERATOR_LIMIT",
+            format!("Generator limit: output exceeds {MAX_OUTPUT_BYTES} bytes"),
+        )
+    })?;
     if depth > 32 {
         return Err(invalid("GENERATOR_LIMIT", "Generator value nesting is too deep"));
     }
@@ -2302,7 +2470,7 @@ fn val_to_json(value: &JsVal, depth: usize) -> Result<Value> {
             }
             let mut output = Vec::new();
             for item in items.borrow().iter() {
-                output.push(val_to_json(item, depth + 1)?);
+                output.push(val_to_json(item, depth + 1, budget)?);
             }
             Value::Array(output)
         }
@@ -2315,11 +2483,51 @@ fn val_to_json(value: &JsVal, depth: usize) -> Result<Value> {
             }
             let mut output = Map::new();
             for (key, item) in map.borrow().iter() {
-                output.insert(key.clone(), val_to_json(item, depth + 1)?);
+                output.insert(key.clone(), val_to_json(item, depth + 1, budget)?);
             }
             Value::Object(output)
         }
     })
+}
+
+/// Bytes one stored value adds to its container.
+fn value_cost(value: &JsVal) -> usize {
+    std::mem::size_of::<JsVal>()
+        + match value {
+            JsVal::String(text) => text.len(),
+            _ => 0,
+        }
+}
+
+fn kind_name(value: &JsVal) -> &'static str {
+    match value {
+        JsVal::Number(_) => "a number",
+        JsVal::String(_) => "a string",
+        JsVal::Bool(_) => "a boolean",
+        JsVal::Null => "null",
+        JsVal::Array(_) => "an array",
+        JsVal::Object(_) => "an object",
+    }
+}
+
+/// Whether a value can be written out in full: no cycles, bounded size. `sort`
+/// compares arrays and objects by their written form.
+fn printable(value: &JsVal, depth: usize, budget: &mut usize) -> bool {
+    if depth > 32 || *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    match value {
+        JsVal::Array(items) => items
+            .borrow()
+            .iter()
+            .all(|item| printable(item, depth + 1, budget)),
+        JsVal::Object(map) => map
+            .borrow()
+            .values()
+            .all(|item| printable(item, depth + 1, budget)),
+        _ => true,
+    }
 }
 
 #[derive(Clone)]
@@ -2349,9 +2557,37 @@ struct Runtime {
     stack: Vec<BTreeMap<String, (JsVal, bool)>>,
     functions: BTreeMap<String, FunctionDef>,
     call_depth: usize,
+    eval_depth: usize,
+    memory: usize,
+    output_budget: usize,
+    /// Every array and object created by this evaluation. Holding them here
+    /// lets `Drop` release long chains and cycles without recursion.
+    heap: Vec<JsVal>,
     emitted: Vec<Emitted>,
     emitted_keys: BTreeSet<String>,
     output: JsVal,
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        // Each child is still referenced by `heap`, so clearing a container
+        // never frees another container recursively.
+        for value in &self.heap {
+            match value {
+                JsVal::Array(items) => {
+                    if let Ok(mut items) = items.try_borrow_mut() {
+                        items.clear();
+                    }
+                }
+                JsVal::Object(map) => {
+                    if let Ok(mut map) = map.try_borrow_mut() {
+                        map.clear();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 impl Runtime {
@@ -2364,6 +2600,10 @@ impl Runtime {
             stack: vec![BTreeMap::new()],
             functions: BTreeMap::new(),
             call_depth: 0,
+            eval_depth: 0,
+            memory: 0,
+            output_budget: MAX_OUTPUT_BYTES,
+            heap: Vec::new(),
             emitted: Vec::new(),
             emitted_keys: BTreeSet::new(),
             output: JsVal::Null,
@@ -2397,6 +2637,42 @@ impl Runtime {
     fn limit_error(&self, position: (usize, usize), message: String) -> Error {
         invalid("GENERATOR_LIMIT", format!("Generator limit: {message}"))
             .with_details(json!({"line":position.0,"column":position.1}))
+    }
+    /// Count allocated bytes. The total only grows, which also bounds garbage.
+    fn charge(&mut self, bytes: usize, position: (usize, usize)) -> Result<()> {
+        self.memory = self.memory.saturating_add(bytes);
+        if self.memory > MAX_MEMORY_BYTES {
+            return Err(self.limit_error(
+                position,
+                format!("used more than {} MB of memory", MAX_MEMORY_BYTES / (1024 * 1024)),
+            ));
+        }
+        Ok(())
+    }
+    fn array(&mut self, values: Vec<JsVal>, position: (usize, usize)) -> Result<JsVal> {
+        let cost = 64 + values.iter().map(value_cost).sum::<usize>();
+        self.charge(cost, position)?;
+        let value = JsVal::Array(Rc::new(RefCell::new(values)));
+        self.heap.push(value.clone());
+        Ok(value)
+    }
+    fn object(
+        &mut self,
+        map: BTreeMap<String, JsVal>,
+        position: (usize, usize),
+    ) -> Result<JsVal> {
+        let cost = 512 + map.iter().map(|(key, item)| 32 + key.len() + value_cost(item)).sum::<usize>();
+        self.charge(cost, position)?;
+        let value = JsVal::Object(Rc::new(RefCell::new(map)));
+        self.heap.push(value.clone());
+        Ok(value)
+    }
+    fn deeper(&mut self, position: (usize, usize)) -> Result<()> {
+        if self.eval_depth >= MAX_EVAL_DEPTH {
+            return Err(self.limit_error(position, "evaluation is nested too deeply".into()));
+        }
+        self.eval_depth += 1;
+        Ok(())
     }
     fn hoist(&mut self, statements: &[Stmt]) {
         for statement in statements {
@@ -2488,6 +2764,7 @@ impl Runtime {
                 if text.len() > MAX_STRING_BYTES {
                     return Err(self.limit_error(position, "string is too long".into()));
                 }
+                self.charge(text.len(), position)?;
                 JsVal::String(text.clone())
             }
             JsVal::Bool(value) => JsVal::Bool(*value),
@@ -2598,6 +2875,12 @@ impl Runtime {
         Ok(Flow::Normal)
     }
     fn exec_stmt(&mut self, statement: &Stmt) -> Result<Flow> {
+        self.deeper((1, 1))?;
+        let flow = self.exec_stmt_step(statement);
+        self.eval_depth -= 1;
+        flow
+    }
+    fn exec_stmt_step(&mut self, statement: &Stmt) -> Result<Flow> {
         match statement {
             Stmt::Empty => Ok(Flow::Normal),
             Stmt::Function { .. } => {
@@ -2710,13 +2993,14 @@ impl Runtime {
                     other => {
                         return Err(invalid(
                             "GENERATOR_ERROR",
-                            format!("for...of needs an array or string, found {other:?}"),
+                            format!("for...of needs an array or string, found {}", kind_name(&other)),
                         ));
                     }
                 };
                 if items.len() > MAX_ARRAY_LEN {
                     return Err(self.limit_error((1, 1), "array is too large".into()));
                 }
+                self.charge(items.iter().map(value_cost).sum(), (1, 1))?;
                 self.stack.push(BTreeMap::new());
                 for item in items {
                     self.tick((1, 1))?;
@@ -2752,6 +3036,12 @@ impl Runtime {
             _ => (1, 1),
         };
         self.tick(position)?;
+        self.deeper(position)?;
+        let value = self.eval_expr_step(expression, position);
+        self.eval_depth -= 1;
+        value
+    }
+    fn eval_expr_step(&mut self, expression: &Expr, position: (usize, usize)) -> Result<JsVal> {
         match expression {
             Expr::Number(number) => Ok(JsVal::Number(*number)),
             Expr::String(text) => Ok(JsVal::String(text.clone())),
@@ -2767,7 +3057,7 @@ impl Runtime {
                     let value = self.eval_expr(item)?;
                     values.push(self.user_value(&value, position)?);
                 }
-                Ok(JsVal::Array(Rc::new(RefCell::new(values))))
+                self.array(values, position)
             }
             Expr::Object(entries) => {
                 if entries.len() > MAX_OBJECT_KEYS {
@@ -2778,7 +3068,7 @@ impl Runtime {
                     let value = self.eval_expr(expression)?;
                     map.insert(key.clone(), self.user_value(&value, position)?);
                 }
-                Ok(JsVal::Object(Rc::new(RefCell::new(map))))
+                self.object(map, position)
             }
             Expr::Member(object, name, position) => {
                 if let Expr::Ident(receiver, _) = object.as_ref()
@@ -2929,6 +3219,7 @@ impl Runtime {
                         if map.borrow().len() >= MAX_OBJECT_KEYS && !map.borrow().contains_key(name) {
                             return Err(self.limit_error(position, "object has too many keys".into()));
                         }
+                        self.charge(32 + name.len() + value_cost(&value), position)?;
                         map.borrow_mut().insert(name.clone(), value);
                         Ok(())
                     }
@@ -2948,6 +3239,11 @@ impl Runtime {
                         if index >= MAX_ARRAY_LEN {
                             return Err(self.limit_error(position, "array index is too large".into()));
                         }
+                        let added = (index + 1).saturating_sub(items.borrow().len());
+                        self.charge(
+                            added * std::mem::size_of::<JsVal>() + value_cost(&value),
+                            position,
+                        )?;
                         let mut items = items.borrow_mut();
                         if index >= items.len() {
                             items.resize(index + 1, JsVal::Null);
@@ -2959,6 +3255,10 @@ impl Runtime {
                         if matches!(key.as_str(), "__proto__" | "constructor" | "prototype") {
                             return Err(invalid("GENERATOR_ERROR", format!("Forbidden property `{key}`")));
                         }
+                        if map.borrow().len() >= MAX_OBJECT_KEYS && !map.borrow().contains_key(key) {
+                            return Err(self.limit_error(position, "object has too many keys".into()));
+                        }
+                        self.charge(32 + key.len() + value_cost(&value), position)?;
                         map.borrow_mut().insert(key.clone(), value);
                         Ok(())
                     }
@@ -2974,22 +3274,26 @@ impl Runtime {
                 "length" => Ok(JsVal::Number(items.borrow().len() as f64)),
                 "push" | "pop" | "slice" | "concat" | "reverse" | "join" | "indexOf"
                 | "includes" | "at" | "sort" => {
-                    Ok(JsVal::Object(Rc::new(RefCell::new(BTreeMap::from([(
-                        "__bound_method".to_owned(),
-                        JsVal::String(format!("array.{name}")),
-                    )])))))
+                    self.object(
+                        BTreeMap::from([(
+                            "__bound_method".to_owned(),
+                            JsVal::String(format!("array.{name}")),
+                        )]),
+                        position,
+                    )
                 }
                 _ => Ok(JsVal::Null),
             },
             JsVal::String(text) => match name {
                 "length" => Ok(JsVal::Number(text.chars().count() as f64)),
                 "slice" | "toUpperCase" | "toLowerCase" | "split" | "charAt" | "startsWith"
-                | "endsWith" | "substring" => Ok(JsVal::Object(Rc::new(
-                    RefCell::new(BTreeMap::from([(
+                | "endsWith" | "substring" => self.object(
+                    BTreeMap::from([(
                         "__bound_method".to_owned(),
                         JsVal::String(format!("string.{name}")),
-                    )])),
-                ))),
+                    )]),
+                    position,
+                ),
                 _ => Ok(JsVal::Null),
             },
             JsVal::Object(map) => Ok(map
@@ -3195,9 +3499,7 @@ impl Runtime {
                     return Err(invalid("GENERATOR_ERROR", "cad.vector expects (x, y, z)"));
                 }
                 let numbers = numbers3(&values, "cad.vector")?;
-                return Ok(JsVal::Array(Rc::new(RefCell::new(
-                    numbers.into_iter().map(JsVal::Number).collect(),
-                ))));
+                return self.array(numbers.into_iter().map(JsVal::Number).collect(), position);
             }
             "polar" => {
                 if values.len() < 2 || values.len() > 3 {
@@ -3236,11 +3538,14 @@ impl Runtime {
                 };
                 let x = cx + radius * angle.cos();
                 let y = cy + radius * angle.sin();
-                return Ok(JsVal::Array(Rc::new(RefCell::new(vec![
+                return self.array(
+                    vec![
                     JsVal::Number(x),
                     JsVal::Number(y),
                     JsVal::Number(cz),
-                ]))));
+                    ],
+                    position,
+                );
             }
             "rotate2d" => {
                 if values.len() != 3 {
@@ -3255,10 +3560,13 @@ impl Runtime {
                 let (sin, cos) = angle.sin_cos();
                 let dx = point[0] - center[0];
                 let dy = point[1] - center[1];
-                return Ok(JsVal::Array(Rc::new(RefCell::new(vec![
+                return self.array(
+                    vec![
                     JsVal::Number(center[0] + dx * cos - dy * sin),
                     JsVal::Number(center[1] + dx * sin + dy * cos),
-                ]))));
+                    ],
+                    position,
+                );
             }
             "scale2d" => {
                 if values.len() != 3 {
@@ -3270,10 +3578,13 @@ impl Runtime {
                 let point = two_numbers(&values[0], "cad.scale2d point")?;
                 let center = two_numbers(&values[1], "cad.scale2d center")?;
                 let factor = number_at(&values, 2, "cad.scale2d")?;
-                return Ok(JsVal::Array(Rc::new(RefCell::new(vec![
+                return self.array(
+                    vec![
                     JsVal::Number(center[0] + (point[0] - center[0]) * factor),
                     JsVal::Number(center[1] + (point[1] - center[1]) * factor),
-                ]))));
+                    ],
+                    position,
+                );
             }
             "lerp" => {
                 if values.len() != 3 {
@@ -3299,7 +3610,7 @@ impl Runtime {
                                 _ => return Err(invalid("GENERATOR_ERROR", "cad.lerp arrays must contain numbers")),
                             }
                         }
-                        Ok(JsVal::Array(Rc::new(RefCell::new(result))))
+                        self.array(result, position)
                     }
                     _ => Err(invalid("GENERATOR_ERROR", "cad.lerp expects two numbers or two arrays")),
                 };
@@ -3355,7 +3666,7 @@ impl Runtime {
                     .with_details(json!({"line":position.0,"column":position.1})));
             }
         };
-        let params = val_to_json(&values[2], 0)?;
+        let params = val_to_json(&values[2], 0, &mut self.output_budget)?;
         let operation = match values.get(3) {
             None | Some(JsVal::Null) => None,
             Some(JsVal::String(operation)) => Some(operation.clone()),
@@ -3396,7 +3707,7 @@ impl Runtime {
         });
         let mut handle = BTreeMap::new();
         handle.insert("__cad_key".into(), JsVal::String(validated_key));
-        Ok(JsVal::Object(Rc::new(RefCell::new(handle))))
+        self.object(handle, position)
     }
     fn call_bound_method(
         &mut self,
@@ -3413,10 +3724,11 @@ impl Runtime {
                 if values.len() != 1 {
                     return Err(invalid("GENERATOR_ERROR", "push expects one value"));
                 }
-                let mut items = items.borrow_mut();
-                if items.len() >= MAX_ARRAY_LEN {
+                if items.borrow().len() >= MAX_ARRAY_LEN {
                     return Err(self.limit_error(position, "array is too large".into()));
                 }
+                self.charge(value_cost(&values[0]), position)?;
+                let mut items = items.borrow_mut();
                 items.push(values[0].clone());
                 Ok(JsVal::Number(items.len() as f64))
             }
@@ -3470,7 +3782,7 @@ impl Runtime {
                         }
                     }
                 }
-                Ok(JsVal::Array(Rc::new(RefCell::new(result))))
+                self.array(result, position)
             }
             "array.indexOf" | "array.includes" => {
                 let JsVal::Array(items) = receiver else {
@@ -3532,7 +3844,13 @@ impl Runtime {
                         "sort does not accept a comparator in the deterministic generator runtime",
                     ));
                 }
-                items.borrow_mut().sort_by(compare_values);
+                let mut sorted = items.borrow().clone();
+                let mut budget = MAX_SORT_NODES;
+                if !sorted.iter().all(|item| printable(item, 0, &mut budget)) {
+                    return Err(self.limit_error(position, "sorted values are too large or nested".into()));
+                }
+                sorted.sort_by(compare_values);
+                *items.borrow_mut() = sorted;
                 return Ok(JsVal::Array(Rc::clone(items)));
             }
             "array.join" => {
@@ -3700,7 +4018,7 @@ impl Runtime {
                 if parts.len() > MAX_ARRAY_LEN {
                     return Err(self.limit_error(position, "array is too large".into()));
                 }
-                Ok(JsVal::Array(Rc::new(RefCell::new(parts))))
+                self.array(parts, position)
             }
             other => Err(invalid(
                 "GENERATOR_ERROR",
@@ -3948,214 +4266,6 @@ fn binary(position: (usize, usize), op: &str, left: JsVal, right: JsVal) -> Resu
 }
 
 // ---------------------------------------------------------------------------
-// Approval bound to source and dependency digests (never inherited from a file)
-// ---------------------------------------------------------------------------
-
-/// Trust decision for generated geometry. Stored outside the document in the
-/// project's `.cadpad/generator-approvals.json` file; never read from a
-/// `.cadpad` document, so copying a file never inherits approval. The runtime
-/// pin makes an engine upgrade invalidate earlier approvals, and the source
-/// digest makes any code change (including an AI edit) invalidate them.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct GeneratorApproval {
-    pub generator: String,
-    pub api: u32,
-    pub source_digest: String,
-    pub runtime: String,
-}
-
-/// Build the approval for one generator; external dependencies include the
-/// verified source digest, the pinned API and the pinned runtime identity.
-pub fn approval_for(
-    generator_id: &str,
-    generator: &Generator,
-    sources: &BTreeMap<String, String>,
-) -> Result<GeneratorApproval> {
-    let (_, digest, _, _) = resolve_source(generator_id, generator, sources)?;
-    Ok(GeneratorApproval {
-        generator: generator_id.to_owned(),
-        api: generator.api,
-        source_digest: digest,
-        runtime: RUNTIME_ID.to_owned(),
-    })
-}
-
-pub fn approvals_path(project_directory: &std::path::Path) -> std::path::PathBuf {
-    project_directory.join(".cadpad").join("generator-approvals.json")
-}
-
-pub fn load_approvals(project_directory: &std::path::Path) -> Vec<GeneratorApproval> {
-    std::fs::read(approvals_path(project_directory))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
-}
-
-pub fn save_approvals(
-    project_directory: &std::path::Path,
-    approvals: &[GeneratorApproval],
-) -> Result<()> {
-    let path = approvals_path(project_directory);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut sorted = approvals.to_vec();
-    sorted.sort_by(|a, b| {
-        a.generator
-            .cmp(&b.generator)
-            .then(a.source_digest.cmp(&b.source_digest))
-            .then(a.api.cmp(&b.api))
-            .then(a.runtime.cmp(&b.runtime))
-    });
-    sorted.dedup();
-    let temporary = path.with_extension("json.tmp");
-    let bytes = serde_json::to_vec_pretty(&sorted)?;
-    std::fs::write(&temporary, &bytes)?;
-    crate::platform::rename(&temporary, &path)?;
-    Ok(())
-}
-
-/// Approve one generator's current source. Source changes invalidate the
-/// approval because the digest no longer matches; document edits alone do not.
-pub fn approve_generator(
-    project_directory: &std::path::Path,
-    generator_id: &str,
-    generator: &Generator,
-    sources: &BTreeMap<String, String>,
-) -> Result<GeneratorApproval> {
-    let approval = approval_for(generator_id, generator, sources)?;
-    let mut approvals = load_approvals(project_directory);
-    approvals.retain(|item| item.generator != generator_id);
-    approvals.push(approval.clone());
-    save_approvals(project_directory, &approvals)?;
-    Ok(approval)
-}
-
-pub fn revoke_generator(project_directory: &std::path::Path, generator_id: &str) -> Result<()> {
-    let mut approvals = load_approvals(project_directory);
-    approvals.retain(|item| item.generator != generator_id);
-    save_approvals(project_directory, &approvals)
-}
-
-/// Whether one generator is approved for its current source, API and runtime.
-/// A changed source, changed API version or missing record returns false.
-pub fn is_approved(
-    project_directory: &std::path::Path,
-    generator_id: &str,
-    generator: &Generator,
-    sources: &BTreeMap<String, String>,
-) -> bool {
-    let Ok(expected) = approval_for(generator_id, generator, sources) else {
-        return false;
-    };
-    load_approvals(project_directory)
-        .into_iter()
-        .any(|item| item == expected)
-}
-
-/// Enforcement helper: refuse to run generated logic that is only approved for
-/// inspection. Callers evaluate in inspect-only state until this succeeds.
-pub fn require_approval(
-    project_directory: &std::path::Path,
-    generator_id: &str,
-    generator: &Generator,
-    sources: &BTreeMap<String, String>,
-) -> Result<GeneratorApproval> {
-    let expected = approval_for(generator_id, generator, sources)?;
-    if is_approved(project_directory, generator_id, generator, sources) {
-        return Ok(expected);
-    }
-    Err(invalid(
-        "GENERATOR_APPROVAL_REQUIRED",
-        format!(
-            "Generator `{generator_id}` is inspect-only for this project; allow regeneration before running its logic"
-        ),
-    )
-    .with_details(json!({
-        "generator": generator_id,
-        "api": expected.api,
-        "source_digest": expected.source_digest,
-        "runtime": expected.runtime,
-        "state": "inspect_only",
-        "safe_action": "allow_regeneration"
-    })))
-}
-
-/// Local execution state for generated logic. Inspect-only keeps static
-/// inspection and last valid geometry available and blocks regeneration.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ExecutionState {
-    InspectOnly,
-    Trusted,
-}
-
-impl ExecutionState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::InspectOnly => "inspect_only",
-            Self::Trusted => "trusted",
-        }
-    }
-}
-
-/// Execution state for one generator, resolved without touching the document.
-pub fn execution_state(
-    project_directory: Option<&std::path::Path>,
-    generator_id: &str,
-    generator: &Generator,
-    sources: &BTreeMap<String, String>,
-) -> ExecutionState {
-    if project_directory.is_some_and(|directory| {
-        is_approved(directory, generator_id, generator, sources)
-    }) {
-        ExecutionState::Trusted
-    } else {
-        ExecutionState::InspectOnly
-    }
-}
-
-/// Inspect-only descriptor returned to desktop, CLI and MCP before approval.
-pub fn pending_approvals(
-    document: &Document,
-    sources: &BTreeMap<String, String>,
-    project_directory: Option<&std::path::Path>,
-) -> Vec<Value> {
-    let mut pending = Vec::new();
-    for part in &document.parts {
-        for feature in &part.features {
-            if feature.kind != "generator" {
-                continue;
-            }
-            let Some(generator_id) = feature.params.get("generator").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(generator) = document.generators.get(generator_id) else {
-                continue;
-            };
-            let state = execution_state(project_directory, generator_id, generator, sources);
-            pending.push(json!({
-                "generator":generator_id,
-                "feature":feature.id,
-                "part":part.id,
-                "api":generator.api,
-                "runtime":RUNTIME_ID,
-                "source_kind":"managed",
-                "source_path":generator.source.path(),
-                "source_digest":generator.source.digest(),
-                "outputs":generator.outputs,
-                "state":state.as_str(),
-                "approved":state == ExecutionState::Trusted,
-                "effects":"Running this generator evaluates its authored logic and regenerates the listed features.",
-                "origin":"This feature's logic is managed by Cadpad for this project."
-            }));
-        }
-    }
-    pending
-}
-
-// ---------------------------------------------------------------------------
 // Runtime decision, version pinning and normalized plan comparison (E01/E08)
 // ---------------------------------------------------------------------------
 
@@ -4182,7 +4292,7 @@ pub fn runtime_decision() -> Value {
             {
                 "option": "bounded synchronous Rust subset",
                 "outcome": "chosen",
-                "evidence": "no ambient file, network, process, environment, clock, random, module, import or asynchronous capability exists to expose; each evaluation runs with fresh state, bounded steps, wall time, call depth, arrays, object keys, strings, output bytes and emitted features"
+                "evidence": "no ambient file, network, process, environment, clock, random, module, import or asynchronous capability exists to expose; each evaluation runs with fresh state, bounded steps, wall time, memory, syntax and call depth, arrays, object keys, strings, output bytes and emitted features"
             }
         ],
         "second_engine": "not evaluated: compatibility, footprint and isolation have not failed for the bounded subset",
@@ -4200,7 +4310,7 @@ pub fn runtime_decision() -> Value {
     })
 }
 
-/// Pinned versions recorded with every generated expansion and approval. Plans
+/// Pinned versions recorded with every generated expansion. Plans
 /// are deterministic for one pin; kernel geometry is not promised bitwise
 /// identical across machines.
 pub fn runtime_pin() -> Value {
@@ -4817,6 +4927,81 @@ mod tests {
         );
     }
 
+    fn limit_code(id: &str, body: &str) -> String {
+        let code = format!("function generate(inputs) {{ {body} }}");
+        expand_snippet(id, &code, &BTreeMap::new(), &["main"])
+            .unwrap_err()
+            .code()
+            .to_owned()
+    }
+
+    #[test]
+    fn hostile_nesting_fails_to_parse_instead_of_overflowing_the_stack() {
+        let _serial = serial();
+        let n = 9_000;
+        for (name, body) in [
+            ("parens", format!("return {}1{};", "(".repeat(n), ")".repeat(n))),
+            ("arrays", format!("return {}{};", "[".repeat(n), "]".repeat(n))),
+            ("objects", format!("return {}1{};", "{a:".repeat(n), "}".repeat(n))),
+            ("unary", format!("return {}1;", "!".repeat(n))),
+            ("power", format!("return 1{};", "**1".repeat(n))),
+            ("sum", format!("return 1{};", "+1".repeat(n))),
+            ("members", format!("return inputs{};", ".a".repeat(n))),
+            ("indexes", format!("return inputs{};", "[0]".repeat(n))),
+            ("calls", format!("return inputs{};", "()".repeat(n))),
+            ("conditional", format!("return {}1;", "1?1:".repeat(n))),
+            ("assign", format!("let a; {}1;", "a=".repeat(n))),
+            ("blocks", format!("{}{}", "{".repeat(n), "}".repeat(n))),
+            ("else", format!("if(0);{}", "else if(0);".repeat(5_000))),
+        ] {
+            assert_eq!(limit_code(name, &body), "GENERATOR_SYNTAX", "{name}");
+        }
+        // The deepest allowed code still runs through the deepest allowed calls.
+        let sum = "+1".repeat(MAX_SYNTAX_DEPTH - 10);
+        let deep = format!(
+            "function f(n) {{ return f(n + 1){sum}; }} return f(0);"
+        );
+        assert_eq!(limit_code("deep", &deep), "GENERATOR_LIMIT");
+    }
+
+    #[test]
+    fn hostile_values_are_bounded_and_released_without_recursion() {
+        let _serial = serial();
+        // A long chain and a cycle are freed without recursing.
+        for body in [
+            "let a = []; for (let i = 0; i < 15000; i++) { a = [a]; } return a;",
+            "let o = {}; for (let i = 0; i < 15000; i++) { o = { a: o }; } return o;",
+            "const a = []; a.push(a); return a;",
+        ] {
+            assert_eq!(limit_code("release", body), "GENERATOR_OUTPUT", "{body}");
+        }
+        assert_eq!(
+            limit_code("cycle", "const o = {}; o.a = o; for (const x of o) {}"),
+            "GENERATOR_ERROR"
+        );
+        for body in [
+            // Cyclic or exponentially shared values are never written out.
+            "const a = [1]; a.push(a); a.sort();",
+            "const a = []; const b = [a]; a.push(b); a.push(b); a.sort();",
+            "let a = [1]; for (let i = 0; i < 25; i++) { a = [a, a, a, a]; } cad.box(\"k\", { size: a });",
+            // Memory held in many large arrays or strings.
+            "let a = []; for (let i = 0; i < 4096; i++) { a.push(1); } const all = []; while (true) { all.push(a.slice(0)); }",
+            "let s = \"x\"; for (let i = 0; i < 12; i++) { s = s + s; } const all = []; while (true) { const row = []; all.push(row); for (let i = 0; i < 4000; i++) { row.push(s); } }",
+        ] {
+            assert_eq!(limit_code("bounded", body), "GENERATOR_LIMIT", "{body}");
+        }
+    }
+
+    #[test]
+    fn total_time_is_shared_by_all_generators_in_a_compile() {
+        let mut used = Duration::ZERO;
+        let slice = Duration::from_millis(MAX_TOTAL_WALL_TIME_MS / 2);
+        assert!(charge_total_time(&mut used, slice, "gen:a").is_ok());
+        assert!(charge_total_time(&mut used, slice, "gen:b").is_ok());
+        let error = charge_total_time(&mut used, slice, "gen:c").unwrap_err();
+        assert_eq!(error.code(), "GENERATOR_LIMIT");
+    }
+
     #[test]
     fn bounds_oversized_arrays_object_keys_and_emitted_features() {
         let _serial = serial();
@@ -4993,43 +5178,6 @@ mod tests {
         foreign.insert("generators/box.js".into(), code);
         let error = expand("gen:managed", &g, &BTreeMap::new(), &foreign, "u").unwrap_err();
         assert_eq!(error.code(), "GENERATOR_SOURCE_MISSING");
-    }
-
-    #[test]
-    fn approval_binds_source_and_runtime_and_is_never_inherited() {
-        let _serial = serial();
-        let g = generator(BOX_SOURCE, json!({}), &["base"]);
-        let original = sources(BOX_SOURCE);
-        let temp = tempfile::tempdir().unwrap();
-        assert!(!is_approved(temp.path(), "gen:box", &g, &original));
-        assert_eq!(
-            execution_state(Some(temp.path()), "gen:box", &g, &original),
-            ExecutionState::InspectOnly
-        );
-        let error = require_approval(temp.path(), "gen:box", &g, &original).unwrap_err();
-        assert_eq!(error.code(), "GENERATOR_APPROVAL_REQUIRED");
-        approve_generator(temp.path(), "gen:box", &g, &original).unwrap();
-        assert!(is_approved(temp.path(), "gen:box", &g, &original));
-        assert_eq!(
-            execution_state(Some(temp.path()), "gen:box", &g, &original),
-            ExecutionState::Trusted
-        );
-        require_approval(temp.path(), "gen:box", &g, &original).unwrap();
-        // Copying the project folder copies the record but not trust: a fresh
-        // project without its own approval is inspect-only again.
-        let fresh = tempfile::tempdir().unwrap();
-        assert!(!is_approved(fresh.path(), "gen:box", &g, &original));
-        // Editing the source produces a new digest and invalidates the approval.
-        let edited = "function generate(inputs) { const b = cad.box(\"base\", { size: [5,2,3] }); return { outputs: { base: b } }; }";
-        let changed = generator(edited, json!({}), &["base"]);
-        assert!(!is_approved(temp.path(), "gen:box", &changed, &sources(edited)));
-        // An approval recorded for an older runtime no longer matches.
-        let mut records = load_approvals(temp.path());
-        for record in &mut records {
-            record.runtime = "cadpad-bounded-js/0".into();
-        }
-        save_approvals(temp.path(), &records).unwrap();
-        assert!(!is_approved(temp.path(), "gen:box", &g, &original));
     }
 
     #[test]

@@ -1276,9 +1276,7 @@ fn closure_includes_managed_generator_sidecar_and_roundtrips_it() {
 #[test]
 fn two_models_share_one_managed_sidecar_through_archive_roundtrip() {
     use cadpad_core::native::doc::Document;
-    use cadpad_core::native::generator::{
-        self, GENERATOR_API_VERSION, Generator, GeneratorBinding, GeneratorSource,
-    };
+    use cadpad_core::native::generator::GENERATOR_API_VERSION;
     use cadpad_core::native::project;
     use cadpad_core::native::store::{self, ManagedStore};
 
@@ -1289,18 +1287,6 @@ fn two_models_share_one_managed_sidecar_through_archive_roundtrip() {
     let managed = format!(".cadpad/generators/{digest}.js");
     let orphan = format!(".cadpad/generators/{orphan_digest}.js");
 
-    let generator = Generator {
-        api: GENERATOR_API_VERSION,
-        source: GeneratorSource::managed(digest.clone()),
-        inputs: BTreeMap::from([(
-            "w".to_owned(),
-            GeneratorBinding::Parameter {
-                parameter: "w".to_owned(),
-            },
-        )]),
-        outputs: vec!["base".to_owned()],
-        description: None,
-    };
     let model = |name: &str, feature: &str| {
         json!({
             "schema": "cadpad.native/1", "version": 1, "name": name, "units": "mm",
@@ -1335,11 +1321,8 @@ fn two_models_share_one_managed_sidecar_through_archive_roundtrip() {
         project::save(&project_root.join(file), &document).unwrap();
     }
 
-    // Local approval belongs to the source machine only.
-    let first_document = project::read(&project_root.join("first.cadpad")).unwrap();
-    let source_map = managed_store.source_map(&[first_document]).unwrap();
-    generator::approve_generator(&project_root, "gen:blade", &generator, &source_map).unwrap();
-    assert!(generator::is_approved(&project_root, "gen:blade", &generator, &source_map));
+    // Older projects may still hold a local approval record; it never travels.
+    fs::write(project_root.join(".cadpad/generator-approvals.json"), "[]").unwrap();
 
     // Folder closure includes the shared sidecar once and never the orphan or
     // the local trust store.
@@ -1417,25 +1400,10 @@ fn two_models_share_one_managed_sidecar_through_archive_roundtrip() {
         store::verify_restored(&restored, &["first.cadpad", "second.cadpad"]).unwrap();
     assert_eq!(restored_digests, vec![digest.clone()]);
 
-    // Trust never transfers: the restored project must approve locally before
-    // offline regeneration.
+    // The restored project regenerates offline without any approval step.
     let restored_store = ManagedStore::open(&restored).unwrap();
     let restored_first = project::read(&restored.join("first.cadpad")).unwrap();
     let restored_sources = restored_store.source_map(&[restored_first.clone()]).unwrap();
-    assert!(!generator::is_approved(
-        &restored,
-        "gen:blade",
-        &generator,
-        &restored_sources
-    ));
-    restored_first.compile_with_sources(&restored_sources).unwrap();
-    generator::approve_generator(&restored, "gen:blade", &generator, &restored_sources).unwrap();
-    assert!(generator::is_approved(
-        &restored,
-        "gen:blade",
-        &generator,
-        &restored_sources
-    ));
     restored_first.compile_with_sources(&restored_sources).unwrap();
 
     // Changed bytes are rejected by both closure resolution and hash
@@ -2100,9 +2068,7 @@ fn input_closure_carries_project_metadata_and_mesh_edit_blobs() {
 
 #[tokio::test]
 async fn folder_archive_roundtrip_reopens_with_metadata_mesh_edits_generators_and_assets() {
-    use cadpad_core::native::generator::{
-        self, GENERATOR_API_VERSION, Generator, GeneratorBinding, GeneratorSource,
-    };
+    use cadpad_core::native::generator::GENERATOR_API_VERSION;
     use cadpad_core::native::project;
     use cadpad_core::native::store::{self, ManagedStore};
     use cadpad_core::worker::WorkerConfig;
@@ -2219,28 +2185,8 @@ async fn folder_archive_roundtrip_reopens_with_metadata_mesh_edits_generators_an
     write(".cadpad/approvals.json", b"{\"approved\":true}");
     write(".env", b"CADPAD_SECRET=1\n");
 
-    // Source-machine trust exists locally and must not travel in the archive.
-    let document = project::read(&source_project.join("model.cadpad")).unwrap();
-    let generator = Generator {
-        api: GENERATOR_API_VERSION,
-        source: GeneratorSource::managed(digest.clone()),
-        inputs: BTreeMap::from([(
-            "w".to_owned(),
-            GeneratorBinding::Parameter {
-                parameter: "w".to_owned(),
-            },
-        )]),
-        outputs: vec!["base".to_owned()],
-        description: None,
-    };
-    let source_map = managed_store.source_map(&[document.clone()]).unwrap();
-    generator::approve_generator(&source_project, "gen:blade", &generator, &source_map).unwrap();
-    assert!(generator::is_approved(
-        &source_project,
-        "gen:blade",
-        &generator,
-        &source_map
-    ));
+    // Old approval records on the source machine must not travel in the archive.
+    fs::write(source_project.join(".cadpad/generator-approvals.json"), "[]").unwrap();
 
     let closure = cadpack::resolve_closure_from_folder(&source_project, "model.cadpad").unwrap();
     assert!(closure.is_clean(), "{:?}", closure.issues);
@@ -2339,7 +2285,7 @@ async fn folder_archive_roundtrip_reopens_with_metadata_mesh_edits_generators_an
     .unwrap();
     assert_eq!(bytes_hash(&rebuilt), source_digest);
 
-    // Generator sidecar digests verify after restore, and trust stays local.
+    // Generator sidecar digests verify after restore, and old approval records stay behind.
     let restored_digests = store::verify_restored(&restored, &["model.cadpad"]).unwrap();
     assert_eq!(restored_digests, vec![digest.clone()]);
     let (inputs, _) =
@@ -2347,13 +2293,8 @@ async fn folder_archive_roundtrip_reopens_with_metadata_mesh_edits_generators_an
     assert_eq!(inputs.files.get(&managed).map(String::as_str), Some(js_source));
     let restored_document = project::read(&restored.join("model.cadpad")).unwrap();
     let restored_store = ManagedStore::open(&restored).unwrap();
-    let restored_sources = restored_store.source_map(&[restored_document]).unwrap();
-    assert!(!generator::is_approved(
-        &restored,
-        "gen:blade",
-        &generator,
-        &restored_sources
-    ));
+    let restored_sources = restored_store.source_map(&[restored_document.clone()]).unwrap();
+    restored_document.compile_with_sources(&restored_sources).unwrap();
 
     // Core::open_project accepts the extracted folder as a project.
     let core = cadpad_core::Core::open(

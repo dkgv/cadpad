@@ -7169,9 +7169,6 @@
           },
           "NativeDocumentReply": {
             "properties": {
-              "approval_state": {
-                "description": "Per-generator execution state: trusted or inspect_only."
-              },
               "assembly": {
                 "description": "Assembly solver diagnostics, mates, joints, constraints and motion gating when present."
               },
@@ -7200,11 +7197,6 @@
               "parameters": true,
               "parts_list": {
                 "description": "Published parts with shared/independent occurrence classification, volume and mass when built.",
-                "items": true,
-                "type": "array"
-              },
-              "pending_approvals": {
-                "description": "Generators waiting for the user to allow regeneration (inspect-only).",
                 "items": true,
                 "type": "array"
               },
@@ -8293,7 +8285,7 @@
       }
     },
     {
-      "description": "Stage a revision-checked native draft that adds or replaces a reusable procedural feature from Cadpad's internal definition format, bound to parameters, literal values or declared measurements and declared outputs, and optionally attaches it to one local part. Prefer a parameter patch, then ordinary typed operations, then this internal generator path. A new or changed feature starts inspect-only until the user allows regeneration; building before approval fails with GENERATOR_APPROVAL_REQUIRED and keeps the staged draft. Keep internal definition details out of user-facing wording and never ask the user to write them.",
+      "description": "Stage a revision-checked native draft that adds or replaces a reusable procedural feature from Cadpad's internal definition format, bound to parameters, literal values or declared measurements and declared outputs, and optionally attaches it to one local part. Prefer a parameter patch, then ordinary typed operations, then this internal generator path. It runs automatically in a sandbox with time, memory and size limits; GENERATOR_LIMIT means the definition must be simplified. Keep internal definition details out of user-facing wording and never ask the user to write them.",
       "examples": [
         {
           "arguments": {
@@ -8316,8 +8308,7 @@
             "draft_id",
             "document_digest",
             "feature",
-            "generated_features",
-            "approval"
+            "generated_features"
           ]
         }
       ],
@@ -8500,7 +8491,6 @@
         "type": "object"
       },
       "limits": {
-        "approval": "inspect_only until the user allows regeneration",
         "generated_features": 128,
         "inputs": 32,
         "outputs": 64,
@@ -8513,7 +8503,6 @@
         "$defs": {
           "AuthorGeneratorReply": {
             "properties": {
-              "approval": true,
               "changes": {
                 "items": {
                   "type": "string"
@@ -8550,7 +8539,6 @@
                 },
                 "type": "array"
               },
-              "pending_approval": true,
               "revision": {
                 "type": "string"
               }
@@ -8561,8 +8549,7 @@
               "document_digest",
               "generator",
               "generated_features",
-              "outputs",
-              "approval"
+              "outputs"
             ],
             "type": "object"
           },
@@ -8657,262 +8644,6 @@
         "anyOf": [
           {
             "$ref": "#/$defs/AuthorGeneratorReply"
-          },
-          {
-            "$ref": "#/$defs/ToolFailure"
-          }
-        ],
-        "description": "MCP keeps isError outside structuredContent; both structured variants must\nsatisfy outputSchema. Native dispatch still returns Result, without wrapping.",
-        "title": "StructuredResult",
-        "type": "object"
-      }
-    },
-    {
-      "description": "Record the user's explicit approval to allow regeneration for one procedural feature at its current definition. Only call when the user chooses to allow it in the app. Returns inspect_only or trusted state and the remaining pending approvals in plain language.",
-      "examples": [
-        {
-          "arguments": {
-            "generator": "blade_pattern",
-            "workspace_id": "ws"
-          },
-          "reply_fields": [
-            "generator",
-            "state",
-            "approved",
-            "pending_approvals"
-          ]
-        }
-      ],
-      "execution_policy": {
-        "cancellation": "none",
-        "execution": "in_process_or_bounded_query",
-        "kind": "approval_control",
-        "mutates_document": false,
-        "requires": [
-          "workspace_id",
-          "generator"
-        ],
-        "revision_checked": false,
-        "source_disclosure": "approval_state_only",
-        "version": 2
-      },
-      "input_schema": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "additionalProperties": false,
-        "properties": {
-          "generator": {
-            "description": "Generator identifier whose current definition is approved or revoked.",
-            "type": "string"
-          },
-          "workspace_id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "workspace_id",
-          "generator"
-        ],
-        "title": "GeneratorApprovalArgs",
-        "type": "object"
-      },
-      "limits": {
-        "generator_length_max": 128,
-        "state_values": [
-          "inspect_only",
-          "trusted"
-        ]
-      },
-      "name": "approve_generator",
-      "output_schema": {
-        "$defs": {
-          "GeneratorApprovalReply": {
-            "properties": {
-              "approval": true,
-              "approved": {
-                "type": "boolean"
-              },
-              "effects": {
-                "type": "string"
-              },
-              "generator": {
-                "type": "string"
-              },
-              "origin": {
-                "type": "string"
-              },
-              "pending_approvals": {
-                "items": true,
-                "type": "array"
-              },
-              "state": {
-                "type": "string"
-              },
-              "workspace_id": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "workspace_id",
-              "generator",
-              "state",
-              "approved",
-              "effects",
-              "origin",
-              "approval",
-              "pending_approvals"
-            ],
-            "type": "object"
-          },
-          "ToolFailure": {
-            "description": "Machine-readable execution failure. Non-domain errors omit details.",
-            "properties": {
-              "code": {
-                "type": "string"
-              },
-              "details": true,
-              "message": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "code",
-              "message"
-            ],
-            "type": "object"
-          }
-        },
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "anyOf": [
-          {
-            "$ref": "#/$defs/GeneratorApprovalReply"
-          },
-          {
-            "$ref": "#/$defs/ToolFailure"
-          }
-        ],
-        "description": "MCP keeps isError outside structuredContent; both structured variants must\nsatisfy outputSchema. Native dispatch still returns Result, without wrapping.",
-        "title": "StructuredResult",
-        "type": "object"
-      }
-    },
-    {
-      "description": "Revoke local approval for one procedural feature so it returns to inspect-only. Last valid geometry and saved source remain inspectable.",
-      "examples": [
-        {
-          "arguments": {
-            "generator": "blade_pattern",
-            "workspace_id": "ws"
-          },
-          "reply_fields": [
-            "generator",
-            "state",
-            "approved",
-            "pending_approvals"
-          ]
-        }
-      ],
-      "execution_policy": {
-        "cancellation": "none",
-        "execution": "in_process_or_bounded_query",
-        "kind": "approval_control",
-        "mutates_document": false,
-        "requires": [
-          "workspace_id",
-          "generator"
-        ],
-        "revision_checked": false,
-        "source_disclosure": "approval_state_only",
-        "version": 2
-      },
-      "input_schema": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "additionalProperties": false,
-        "properties": {
-          "generator": {
-            "description": "Generator identifier whose current definition is approved or revoked.",
-            "type": "string"
-          },
-          "workspace_id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "workspace_id",
-          "generator"
-        ],
-        "title": "GeneratorApprovalArgs",
-        "type": "object"
-      },
-      "limits": {
-        "generator_length_max": 128,
-        "state_values": [
-          "inspect_only",
-          "trusted"
-        ]
-      },
-      "name": "revoke_generator",
-      "output_schema": {
-        "$defs": {
-          "GeneratorApprovalReply": {
-            "properties": {
-              "approval": true,
-              "approved": {
-                "type": "boolean"
-              },
-              "effects": {
-                "type": "string"
-              },
-              "generator": {
-                "type": "string"
-              },
-              "origin": {
-                "type": "string"
-              },
-              "pending_approvals": {
-                "items": true,
-                "type": "array"
-              },
-              "state": {
-                "type": "string"
-              },
-              "workspace_id": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "workspace_id",
-              "generator",
-              "state",
-              "approved",
-              "effects",
-              "origin",
-              "approval",
-              "pending_approvals"
-            ],
-            "type": "object"
-          },
-          "ToolFailure": {
-            "description": "Machine-readable execution failure. Non-domain errors omit details.",
-            "properties": {
-              "code": {
-                "type": "string"
-              },
-              "details": true,
-              "message": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "code",
-              "message"
-            ],
-            "type": "object"
-          }
-        },
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "anyOf": [
-          {
-            "$ref": "#/$defs/GeneratorApprovalReply"
           },
           {
             "$ref": "#/$defs/ToolFailure"

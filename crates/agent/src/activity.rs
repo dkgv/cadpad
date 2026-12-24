@@ -163,6 +163,13 @@ pub fn describe(tool: &str, input: Option<&Value>) -> Described {
             detail: None,
         },
         "edit_native" => edit_native(input),
+        "author_generator" => Described {
+            label: Some("Creating a generated feature".into()),
+            detail: input
+                .and_then(|input| input.get("name"))
+                .and_then(Value::as_str)
+                .map(|name| name.trim_start_matches("gen:").to_owned()),
+        },
         "inspect" => inspect(input),
         _ => Described::default(),
     }

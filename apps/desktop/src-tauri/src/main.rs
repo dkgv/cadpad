@@ -206,26 +206,6 @@ async fn native_document(
         .map_err(error)
 }
 #[tauri::command]
-async fn approve_generator(
-    core: State<'_, Core>,
-    workspace: String,
-    generator: String,
-) -> Result<Value, Value> {
-    core.approve_native_generator(&workspace, &generator, "local-user")
-        .await
-        .map_err(error)
-}
-#[tauri::command]
-async fn revoke_generator(
-    core: State<'_, Core>,
-    workspace: String,
-    generator: String,
-) -> Result<Value, Value> {
-    core.revoke_native_generator(&workspace, &generator, "local-user")
-        .await
-        .map_err(error)
-}
-#[tauri::command]
 async fn edit_native(
     core: State<'_, Core>,
     workspace: String,
@@ -441,8 +421,6 @@ fn main() {
             model_version_artifact,
             native_document,
             edit_native,
-            approve_generator,
-            revoke_generator,
             parameter,
             annotation,
             inspect,

@@ -1549,6 +1549,7 @@ impl Document {
         }
         let mut plan_parts = Vec::new();
         let mut part_keys = BTreeMap::new();
+        let mut generator_time = std::time::Duration::ZERO;
         for part in &self.parts {
             if let Some(link) = &part.link {
                 let source = links.get(&part.id);
@@ -1717,12 +1718,18 @@ impl Document {
                         None
                     } else {
                         let before = super::super::generator::evaluation_count();
+                        let started = std::time::Instant::now();
                         let expansion = super::super::generator::expand(
                             generator_id,
                             generator,
                             &inputs,
                             sources,
                             upstream.as_deref().unwrap_or(""),
+                        )?;
+                        super::super::generator::charge_total_time(
+                            &mut generator_time,
+                            started.elapsed(),
+                            generator_id,
                         )?;
                         record_generator_expansion(
                             super::super::generator::evaluation_count() == before,

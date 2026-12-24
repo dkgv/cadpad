@@ -153,33 +153,10 @@ struct AuthorGeneratorReply {
     feature: Option<Value>,
     generated_features: Vec<Value>,
     outputs: Vec<String>,
-    approval: Value,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pending_approval: Option<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     changes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     job: Option<crate::Job>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct GeneratorApprovalArgs {
-    workspace_id: String,
-    /// Generator identifier whose current definition is approved or revoked.
-    generator: String,
-}
-
-#[derive(Serialize, JsonSchema)]
-struct GeneratorApprovalReply {
-    workspace_id: String,
-    generator: String,
-    state: String,
-    approved: bool,
-    effects: String,
-    origin: String,
-    approval: Value,
-    pending_approvals: Vec<Value>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -302,12 +279,6 @@ struct NativeDocumentReply {
     /// Assembly solver diagnostics, mates, joints, constraints and motion gating when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     assembly: Option<Value>,
-    /// Generators waiting for the user to allow regeneration (inspect-only).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pending_approvals: Vec<Value>,
-    /// Per-generator execution state: trusted or inspect_only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    approval_state: Option<Value>,
     /// Present when a targeted filter narrowed the reply to relevant project content only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     targeted: Option<Value>,
@@ -856,15 +827,7 @@ fn build_definitions() -> Vec<ToolSpec> {
         ),
         spec::<AuthorGeneratorArgs>(
             "author_generator",
-            "Stage a revision-checked native draft that adds or replaces a reusable procedural feature from Cadpad's internal definition format, bound to parameters, literal values or declared measurements and declared outputs, and optionally attaches it to one local part. Prefer a parameter patch, then ordinary typed operations, then this internal generator path. A new or changed feature starts inspect-only until the user allows regeneration; building before approval fails with GENERATOR_APPROVAL_REQUIRED and keeps the staged draft. Keep internal definition details out of user-facing wording and never ask the user to write them.",
-        ),
-        spec::<GeneratorApprovalArgs>(
-            "approve_generator",
-            "Record the user's explicit approval to allow regeneration for one procedural feature at its current definition. Only call when the user chooses to allow it in the app. Returns inspect_only or trusted state and the remaining pending approvals in plain language.",
-        ),
-        spec::<GeneratorApprovalArgs>(
-            "revoke_generator",
-            "Revoke local approval for one procedural feature so it returns to inspect-only. Last valid geometry and saved source remain inspectable.",
+            "Stage a revision-checked native draft that adds or replaces a reusable procedural feature from Cadpad's internal definition format, bound to parameters, literal values or declared measurements and declared outputs, and optionally attaches it to one local part. Prefer a parameter patch, then ordinary typed operations, then this internal generator path. It runs automatically in a sandbox with time, memory and size limits; GENERATOR_LIMIT means the definition must be simplified. Keep internal definition details out of user-facing wording and never ask the user to write them.",
         ),
         spec::<SetAnnotation>(
             "set_annotation",
@@ -1145,9 +1108,6 @@ fn build_definitions() -> Vec<ToolSpec> {
             }
             "edit_native" => Some(result_schema::<EditNativeReply>()),
             "author_generator" => Some(result_schema::<AuthorGeneratorReply>()),
-            "approve_generator" | "revoke_generator" => {
-                Some(result_schema::<GeneratorApprovalReply>())
-            }
             "native_schema" => Some(result_schema::<NativeSchemaReply>()),
             "native_graph" => Some(result_schema::<NativeGraphReply>()),
             "get_native_document" => Some(result_schema::<NativeDocumentReply>()),
@@ -1336,8 +1296,7 @@ fn apply_native_metadata(tool: &mut ToolSpec) {
                 "outputs": 64,
                 "generated_features": crate::native::generator::MAX_GENERATED_FEATURES,
                 "wait_ms_max": MAX_JOB_WAIT_MS,
-                "revision_check": "document_digest; stale commits are rejected",
-                "approval": "inspect_only until the user allows regeneration"
+                "revision_check": "document_digest; stale commits are rejected"
             }),
             vec![json!({
                 "arguments": {
@@ -1349,25 +1308,7 @@ fn apply_native_metadata(tool: &mut ToolSpec) {
                     "inputs": {"width": {"kind": "parameter", "parameter": "width"}},
                     "outputs": ["main"]
                 },
-                "reply_fields": ["draft_id", "document_digest", "feature", "generated_features", "approval"]
-            })],
-        ),
-        "approve_generator" | "revoke_generator" => match_tool(
-            tool,
-            json!({
-                "version": NATIVE_TOOL_SCHEMA_VERSION,
-                "kind": "approval_control",
-                "mutates_document": false,
-                "revision_checked": false,
-                "requires": ["workspace_id", "generator"],
-                "source_disclosure": "approval_state_only",
-                "execution": "in_process_or_bounded_query",
-                "cancellation": "none"
-            }),
-            json!({"generator_length_max": 128, "state_values": ["inspect_only", "trusted"]}),
-            vec![json!({
-                "arguments": {"workspace_id": "ws", "generator": "blade_pattern"},
-                "reply_fields": ["generator", "state", "approved", "pending_approvals"]
+                "reply_fields": ["draft_id", "document_digest", "feature", "generated_features"]
             })],
         ),
         "create_native_model" | "open_native_model" => match_tool(

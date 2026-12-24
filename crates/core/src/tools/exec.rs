@@ -660,28 +660,6 @@ impl Core {
                 }
                 Ok(reply)
             }
-            "approve_generator" => {
-                let args: GeneratorApprovalArgs = parse(arguments)?;
-                Ok(json!(
-                    self.approve_native_generator(
-                        &args.workspace_id,
-                        &args.generator,
-                        &context.actor
-                    )
-                    .await?
-                ))
-            }
-            "revoke_generator" => {
-                let args: GeneratorApprovalArgs = parse(arguments)?;
-                Ok(json!(
-                    self.revoke_native_generator(
-                        &args.workspace_id,
-                        &args.generator,
-                        &context.actor
-                    )
-                    .await?
-                ))
-            }
             "move_file" => Ok(json!(
                 self.move_project_file(parse(arguments)?, &context.actor)
                     .await?

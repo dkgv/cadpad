@@ -984,7 +984,7 @@ fn k07_followup_edits_touch_only_allowed_fixture_owners() {
 }
 
 #[tokio::test]
-async fn author_generator_requires_approval_and_builds_after_allow() {
+async fn author_generator_builds_without_an_approval_step() {
     assert!(
         cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
         "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
@@ -1020,57 +1020,11 @@ async fn author_generator_requires_approval_and_builds_after_allow() {
         )
         .await
         .unwrap();
-    assert_eq!(authored["approval"]["state"], json!("inspect_only"));
-    assert_eq!(authored["approval"]["approved"], json!(false));
     assert!(authored["generated_features"].as_array().unwrap().len() >= 1);
-    assert!(authored["pending_approval"]["effects"].as_str().is_some());
-    assert!(authored["pending_approval"]["origin"].as_str().is_some());
     let rendered = authored.to_string();
     assert!(!rendered.contains(".cadpad/generators"), "{rendered}");
     assert!(!rendered.contains("source_path"), "{rendered}");
     let draft_id = authored["draft_id"].as_str().unwrap().to_string();
-
-    let blocked = core
-        .dispatch(
-            &context,
-            "build",
-            json!({
-                "workspace_id": opened.workspace_id,
-                "expected_base_revision": opened.base_revision,
-                "draft_id": draft_id,
-                "wait_ms": 0
-            }),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(blocked.code(), "GENERATOR_APPROVAL_REQUIRED");
-    let details = match &blocked {
-        cadpad_core::Error::Domain { details, .. } => details.clone(),
-        other => panic!("unexpected error {other:?}"),
-    };
-    assert_eq!(details["state"], json!("inspect_only"));
-    assert_eq!(details["safe_action"], json!("allow_regeneration"));
-    assert!(details["effects"].as_str().is_some());
-    assert!(details["origin"].as_str().is_some());
-
-    let approved = core
-        .dispatch(
-            &context,
-            "approve_generator",
-            json!({"workspace_id": opened.workspace_id, "generator": "gen:blade"}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(approved["state"], json!("trusted"));
-    assert_eq!(approved["approved"], json!(true));
-    assert!(
-        approved["pending_approvals"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|entry| entry["generator"] == json!("gen:blade")
-                && entry["approved"] == json!(true))
-    );
 
     let job = core
         .dispatch(
@@ -1116,18 +1070,9 @@ async fn author_generator_requires_approval_and_builds_after_allow() {
         .await
         .unwrap();
     assert!(!native_document["parts_list"].as_array().unwrap().is_empty());
-    assert_eq!(native_document["approval_state"]["gen:blade"], json!("trusted"));
-    assert!(
-        native_document["pending_approvals"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|entry| entry["generator"] == json!("gen:blade")
-                && entry["approved"] == json!(true))
-    );
 
     let changed = r#"function generate(inputs) { const base = cad.box("base", { size: [inputs.width, 6, 2] }); return { outputs: { main: base } }; }"#;
-    let invalidated = core
+    let rebuilt = core
         .dispatch(
             &context,
             "author_generator",
@@ -1139,74 +1084,12 @@ async fn author_generator_requires_approval_and_builds_after_allow() {
                 "inputs": {"width": {"kind": "parameter", "parameter": "width"}},
                 "outputs": ["main"],
                 "build": true,
-                "wait_ms": 0
-            }),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(invalidated.code(), "GENERATOR_APPROVAL_REQUIRED");
-    let invalidated_details = match &invalidated {
-        cadpad_core::Error::Domain { details, .. } => details.clone(),
-        other => panic!("unexpected error {other:?}"),
-    };
-    let changed_draft = invalidated_details["draft_id"]
-        .as_str()
-        .expect("blocked build returns the staged draft")
-        .to_string();
-    let approved = core
-        .dispatch(
-            &context,
-            "approve_generator",
-            json!({"workspace_id": opened.workspace_id, "generator": "gen:blade"}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(approved["state"], json!("trusted"));
-    let job = core
-        .dispatch(
-            &context,
-            "build",
-            json!({
-                "workspace_id": opened.workspace_id,
-                "expected_base_revision": revision,
-                "draft_id": changed_draft,
                 "wait_ms": 30000
             }),
         )
         .await
         .unwrap();
-    assert_eq!(job["state"], json!("succeeded"), "{job}");
-    let newest = job["resulting_revision"].as_str().unwrap().to_string();
-    let revoked = core
-        .dispatch(
-            &context,
-            "revoke_generator",
-            json!({"workspace_id": opened.workspace_id, "generator": "gen:blade"}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(revoked["state"], json!("inspect_only"));
-    assert_eq!(revoked["approved"], json!(false));
-    let native_document = core
-        .dispatch(
-            &context,
-            "get_native_document",
-            json!({"workspace_id": opened.workspace_id, "revision": newest}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        native_document["approval_state"]["gen:blade"],
-        json!("inspect_only")
-    );
-    assert!(
-        native_document["pending_approvals"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|entry| entry["generator"] == json!("gen:blade")
-                && entry["approved"] == json!(false))
-    );
+    assert_eq!(rebuilt["job"]["state"], json!("succeeded"), "{rebuilt}");
 }
 
 #[tokio::test]

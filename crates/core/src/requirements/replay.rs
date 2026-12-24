@@ -586,34 +586,20 @@ impl Core {
                 .map(|(name, value)| (name, json!(value))),
         );
 
-        self.build_isolated_view(actor, &source.workspace, inputs, assets)
+        self.build_isolated_view(actor, inputs, assets)
             .await
     }
 
-    /// Build `inputs` of `source_workspace` in a disposable workspace, leaving
-    /// the source untouched. The caller reads the inputs under `assets` and
-    /// pins the source. Generators run only if the source already approved
-    /// them; release the view with `close_requirement_replay`.
+    /// Build `inputs` in a disposable workspace, leaving their source untouched. The caller reads the inputs under `assets` and
+    /// pins the source; release the view with `close_requirement_replay`.
     pub(crate) async fn build_isolated_view(
         &self,
         actor: &str,
-        source_workspace: &str,
         inputs: Inputs,
         assets: RwLockReadGuard<'_, ()>,
     ) -> Result<ReplayView> {
-        let approvals = {
-            let all = self.workspace_metadata(source_workspace).await?;
-            crate::projects::approval_directory(
-                &self.root,
-                all[source_workspace].stored.project_directory(),
-                source_workspace,
-            )
-        };
-        crate::projects::require_native_generator_approval(&inputs, &approvals)?;
         let workspace = self.create_workspace_with_lifetime(actor, true).await?;
         let result = async {
-            let directory = crate::projects::approval_directory(&self.root, None, &workspace);
-            crate::projects::copy_native_generator_approvals(&inputs, &approvals, &directory)?;
             let (base, draft_id) = {
                 let mut all = self.workspace(&workspace).await?;
                 let ws = all

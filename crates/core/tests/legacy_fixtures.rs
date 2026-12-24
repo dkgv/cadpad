@@ -350,115 +350,53 @@ fn legacy_native_document_compiles_without_rebinding_and_pinned_links_fail_close
 }
 
 #[test]
-fn legacy_generator_approval_is_bound_to_source_digest_and_never_inherited() {
+fn legacy_generator_source_is_verified_and_old_approval_records_are_ignored() {
     let root = fixture("native_legacy_project");
     let before = tree_files(&root);
     let inputs = project::read_file_inputs(&root.join("legacy_assembly.cadpad")).unwrap();
     let document = project::document_from_inputs(&inputs).unwrap().unwrap();
     let generator = document.generators.get("gen:rib").unwrap();
     let sources = (*inputs.files).clone();
+    assert!(generator::resolve_source("gen:rib", generator, &sources).is_ok());
 
-    assert!(generator::is_approved(
-        &root,
-        "gen:rib",
-        generator,
-        &sources
-    ));
-    assert!(generator::require_approval(&root, "gen:rib", generator, &sources).is_ok());
-    let approvals = generator::load_approvals(&root);
-    assert_eq!(approvals.len(), 1);
-    assert_eq!(approvals[0].generator, "gen:rib");
-    assert_eq!(approvals[0].api, generator::GENERATOR_API_VERSION);
-    assert_eq!(approvals[0].runtime, generator::RUNTIME_ID);
-
-    // Changed source bytes drop back to inspect-only: the digest no longer
-    // matches the approved record, and the store read itself fails closed.
-    let digest = generator.source.digest().to_owned();
+    // Changed source bytes no longer match the digest saved in the model.
     let path = generator.source.path().to_owned();
-    let store = store::ManagedStore::open(&root).unwrap();
     let mut tampered = sources.clone();
     let code = tampered.get(&path).unwrap().clone();
-    tampered.insert(path.clone(), format!("{code}\n// changed after approval"));
-    assert!(!generator::is_approved(
-        &root,
-        "gen:rib",
-        generator,
-        &tampered
-    ));
+    tampered.insert(path, format!("{code}\n// changed"));
     assert_eq!(
-        generator::approval_for("gen:rib", generator, &tampered)
+        generator::resolve_source("gen:rib", generator, &tampered)
             .unwrap_err()
             .code(),
         "SOURCE_DIGEST_MISMATCH"
     );
-
-    // Approval is scoped to the project directory; a copied project does not
-    // inherit it until the user approves the exact bytes there.
-    let temp = tempfile::tempdir().unwrap();
-    let clone = temp.path().join("clone");
-    copy_tree(&root, &clone);
-    std::fs::remove_file(generator::approvals_path(&clone)).unwrap();
-    assert!(!generator::is_approved(
-        &clone,
-        "gen:rib",
-        generator,
-        &sources
-    ));
-    assert!(store.read(&digest).is_ok());
-    let approval = generator::approve_generator(&clone, "gen:rib", generator, &sources).unwrap();
-    assert_eq!(approval.source_digest, digest);
-    assert!(generator::is_approved(
-        &clone,
-        "gen:rib",
-        generator,
-        &sources
-    ));
-    // Restoring the original bytes on a revoked project cannot reuse another
-    // project's approval; the record is checked per directory.
-    std::fs::remove_file(generator::approvals_path(&clone)).unwrap();
-    assert!(!generator::is_approved(
-        &clone,
-        "gen:rib",
-        generator,
-        &sources
-    ));
-
-    assert_tree_unchanged(&root, &before, "checking generator approval boundaries");
+    assert_tree_unchanged(&root, &before, "checking generator source");
 }
 
 #[tokio::test]
-async fn legacy_missing_or_changed_generator_approval_blocks_generation() {
+async fn legacy_generator_builds_without_approval_but_not_with_changed_source() {
     let root = fixture("native_legacy_project");
     let frozen = tree_files(&root);
     let temp = tempfile::tempdir().unwrap();
     let clone = temp.path().join("unapproved");
     copy_tree(&root, &clone);
-    std::fs::remove_file(generator::approvals_path(&clone)).unwrap();
-    let before = tree_files(&clone);
+    std::fs::remove_file(clone.join(".cadpad/generator-approvals.json")).unwrap();
 
     let core = metadata_core(temp.path()).await;
     let opened = core.open_project(clone.clone(), "test").await.unwrap();
     let project = core.get_project(&opened.workspace_id).await.unwrap();
     assert_eq!(project["annotations"].as_array().unwrap().len(), 3);
-    let error = core
-        .build(
-            &opened.workspace_id,
-            &opened.base_revision,
-            &opened.draft.id,
-            "test",
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), "GENERATOR_APPROVAL_REQUIRED", "{error:?}");
-    let cadpad_core::Error::Domain { details, .. } = &error else {
-        panic!("expected a domain error, got {error:?}");
-    };
-    assert_eq!(details["generator"], json!("gen:rib"), "{details}");
-    assert_eq!(details["state"], json!("inspect_only"), "{details}");
-    assert_tree_unchanged(&clone, &before, "refused unapproved generation");
+    core.build(
+        &opened.workspace_id,
+        &opened.base_revision,
+        &opened.draft.id,
+        "test",
+    )
+    .await
+    .expect("a generator build is accepted without an approval record");
 
     // Tampering with the digest-addressed source is rejected before any open
-    // or approval check, and the tampered bytes are left for the user to
+    // and the tampered bytes are left for the user to
     // restore instead of being overwritten.
     let tampered = temp.path().join("tampered");
     copy_tree(&root, &tampered);
@@ -480,7 +418,7 @@ async fn legacy_missing_or_changed_generator_approval_blocks_generation() {
         .unwrap_err();
     assert_eq!(error.code(), "SOURCE_DIGEST_MISMATCH", "{error:?}");
     assert_eq!(std::fs::read(&tampered_path).unwrap(), tampered_bytes);
-    assert_tree_unchanged(&root, &frozen, "original fixture after approval checks");
+    assert_tree_unchanged(&root, &frozen, "original fixture after generator checks");
 }
 
 #[tokio::test]

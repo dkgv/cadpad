@@ -22,104 +22,6 @@ async fn blocking<T: Send + 'static>(
         .map_err(|error| Error::domain("IO_ERROR", error.to_string()))?
 }
 
-/// Directory holding `.cadpad/generator-approvals.json`: the bound project
-/// folder when saved, otherwise the persisted workspace storage directory.
-pub(crate) fn approval_directory(
-    root: &Path,
-    project_directory: Option<&Path>,
-    workspace_id: &str,
-) -> PathBuf {
-    project_directory
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| root.join("workspaces").join(workspace_id))
-}
-
-const GENERATOR_EFFECTS: &str =
-    "Running this feature's internal logic regenerates its declared outputs.";
-const GENERATOR_ORIGIN: &str =
-    "This feature's procedural logic is managed by Cadpad for this project.";
-
-/// Refuse a native build until every active generator feature has a local
-/// approval matching its source digest, API and runtime pin.
-pub(crate) fn require_native_generator_approval(inputs: &Inputs, directory: &Path) -> Result<()> {
-    let Some(mut document) = crate::native::project::document_from_inputs(inputs)? else {
-        return Ok(());
-    };
-    crate::native::project::apply_overrides(&mut document, &inputs.parameters)?;
-    for part in &document.parts {
-        for feature in &part.features {
-            if feature.kind != "generator" || feature.suppressed {
-                continue;
-            }
-            let Some(generator_id) = feature.params.get("generator").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(generator) = document.generators.get(generator_id) else {
-                continue;
-            };
-            if let Err(error) = crate::native::generator::require_approval(
-                directory,
-                generator_id,
-                generator,
-                &inputs.files,
-            ) {
-                let mut details = match &error {
-                    Error::Domain { details, .. } if details.is_object() => details.clone(),
-                    _ => json!({}),
-                };
-                if let Some(object) = details.as_object_mut() {
-                    object
-                        .entry("feature".to_string())
-                        .or_insert_with(|| json!(feature.id));
-                    object
-                        .entry("part".to_string())
-                        .or_insert_with(|| json!(part.id));
-                    object
-                        .entry("effects".to_string())
-                        .or_insert_with(|| json!(GENERATOR_EFFECTS));
-                    object
-                        .entry("origin".to_string())
-                        .or_insert_with(|| json!(GENERATOR_ORIGIN));
-                }
-                return Err(error.with_details(details));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Record in `directory` the approvals that `source` already holds for every
-/// active generator in `inputs`. Fails, recording nothing, when `source` lacks
-/// one, so this never grants an approval the project does not have.
-pub(crate) fn copy_native_generator_approvals(
-    inputs: &Inputs,
-    source: &Path,
-    directory: &Path,
-) -> Result<()> {
-    require_native_generator_approval(inputs, source)?;
-    let Some(mut document) = crate::native::project::document_from_inputs(inputs)? else {
-        return Ok(());
-    };
-    crate::native::project::apply_overrides(&mut document, &inputs.parameters)?;
-    for feature in document.parts.iter().flat_map(|part| &part.features) {
-        if feature.kind != "generator" || feature.suppressed {
-            continue;
-        }
-        let Some(generator_id) = feature.params.get("generator").and_then(Value::as_str) else {
-            continue;
-        };
-        if let Some(generator) = document.generators.get(generator_id) {
-            crate::native::generator::approve_generator(
-                directory,
-                generator_id,
-                generator,
-                &inputs.files,
-            )?;
-        }
-    }
-    Ok(())
-}
-
 fn safe_import_name(name: &str, fallback: &str) -> String {
     let base = Path::new(name)
         .file_name()
@@ -1221,18 +1123,6 @@ impl Core {
         Ok((document, compiled, files, inputs))
     }
 
-    async fn generator_approval_directory(&self, workspace_id: &str) -> Result<PathBuf> {
-        let all = self.workspace(workspace_id).await?;
-        let ws = all
-            .get(workspace_id)
-            .ok_or_else(|| Error::domain("APP_UNAVAILABLE", "Unknown workspace"))?;
-        Ok(approval_directory(
-            &self.root,
-            ws.stored.project_directory(),
-            workspace_id,
-        ))
-    }
-
     pub async fn native_document(&self, workspace_id: &str, revision: &str) -> Result<Value> {
         self.native_document_targeted(workspace_id, revision, &NativeReadFilter::default())
             .await
@@ -1254,25 +1144,6 @@ impl Core {
         let parts_list = self
             .native_parts_list(workspace_id, revision, &compiled, included.as_ref(), filter)
             .await;
-        let approval_dir = self.generator_approval_directory(workspace_id).await?;
-        let pending_approvals = crate::native::generator::pending_approvals(
-            &document,
-            &inputs.files,
-            Some(&approval_dir),
-        );
-        let approval_state: serde_json::Map<String, Value> = document
-            .generators
-            .iter()
-            .map(|(id, generator)| {
-                let state = crate::native::generator::execution_state(
-                    Some(&approval_dir),
-                    id,
-                    generator,
-                    &inputs.files,
-                );
-                (id.clone(), json!(state.as_str()))
-            })
-            .collect();
         let assembly = native_assembly_summary(&document, &compiled);
         let diagnostics = if filter.diagnostics {
             Some(graph_diagnostics(&compiled, included.as_ref()))
@@ -1292,8 +1163,6 @@ impl Core {
                 "plan_version": crate::native::doc::PLAN_VERSION,
                 "capabilities": crate::native::capabilities(),
                 "parts_list": parts_list,
-                "pending_approvals": pending_approvals,
-                "approval_state": approval_state,
             });
             if let Some(assembly) = assembly {
                 reply["assembly"] = assembly;
@@ -1425,18 +1294,6 @@ impl Core {
             "plan_version": crate::native::doc::PLAN_VERSION,
             "capabilities": crate::native::capabilities(),
             "parts_list": filtered_parts_list,
-            "pending_approvals": pending_approvals
-                .into_iter()
-                .filter(|entry| {
-                    entry["generator"]
-                        .as_str()
-                        .is_some_and(|name| generator_ids.contains(name))
-                })
-                .collect::<Vec<_>>(),
-            "approval_state": approval_state
-                .into_iter()
-                .filter(|(name, _)| generator_ids.contains(name))
-                .collect::<serde_json::Map<String, Value>>(),
             "filtered_by": filter.summary(),
             "targeted": {
                 "filter": filter.summary(),
@@ -1955,63 +1812,6 @@ impl Core {
             crate::portable::validate_inputs(&inputs)?;
             self.validate_asset_budget(&inputs).await?;
             let draft = Self::input_draft(inputs, base, actor);
-            let approval_dir =
-                approval_directory(&self.root, ws.stored.project_directory(), workspace_id);
-            let definition = session
-                .document()
-                .generators
-                .get(name)
-                .expect("generator was staged");
-            let state = crate::native::generator::execution_state(
-                Some(&approval_dir),
-                name,
-                definition,
-                &draft.inputs.files,
-            );
-            let pending_entries = crate::native::generator::pending_approvals(
-                session.document(),
-                &draft.inputs.files,
-                Some(&approval_dir),
-            );
-            let feature_id_value = attached_feature.as_ref().map(|(_, id)| id.clone());
-            let part_id_value = attached_feature.as_ref().map(|(part, _)| part.clone());
-            let pending_entry = pending_entries
-                .iter()
-                .find(|entry| {
-                    entry["generator"] == json!(name)
-                        && feature_id_value
-                            .as_ref()
-                            .is_none_or(|feature| entry["feature"] == json!(feature))
-                })
-                .cloned();
-            let on_this_project = state == crate::native::generator::ExecutionState::Trusted;
-            let approval = json!({
-                "generator": name,
-                "feature": feature_id_value,
-                "part": part_id_value,
-                "api": definition.api,
-                "runtime": crate::native::generator::RUNTIME_ID,
-                "outputs": definition.outputs,
-                "state": state.as_str(),
-                "approved": on_this_project,
-                "effects": GENERATOR_EFFECTS,
-                "origin": GENERATOR_ORIGIN,
-            });
-            let pending_approval = pending_entry.map(|entry| {
-                json!({
-                    "generator": entry["generator"],
-                    "feature": entry["feature"],
-                    "part": entry["part"],
-                    "api": entry["api"],
-                    "runtime": entry["runtime"],
-                    "source_kind": entry["source_kind"],
-                    "outputs": entry["outputs"],
-                    "state": entry["state"],
-                    "approved": entry["approved"],
-                    "effects": entry["effects"],
-                    "origin": entry["origin"],
-                })
-            });
             let generated_features: Vec<Value> = preview
                 .compiled
                 .plan
@@ -2051,8 +1851,6 @@ impl Core {
                 "feature": feature_value,
                 "generated_features": generated_features,
                 "outputs": outputs,
-                "approval": approval,
-                "pending_approval": pending_approval,
                 "changes": preview.changes,
             });
             let mut next = ws.stored.clone();
@@ -2089,182 +1887,6 @@ impl Core {
         Ok((reply, job))
     }
 
-    async fn native_generator_context(
-        &self,
-        workspace_id: &str,
-        generator_id: &str,
-    ) -> Result<(crate::native::Document, Inputs, PathBuf)> {
-        let all = self.workspace(workspace_id).await?;
-        let ws = all
-            .get(workspace_id)
-            .ok_or_else(|| Error::domain("APP_UNAVAILABLE", "Unknown workspace"))?;
-        let directory = approval_directory(&self.root, ws.stored.project_directory(), workspace_id);
-        let current = ws.stored.current.clone();
-        let mut candidates = vec![ws.stored.current_revision().inputs.clone()];
-        let draft_ids: Vec<String> = ws
-            .stored
-            .drafts
-            .headers()
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in draft_ids {
-            if let Ok(draft) = ws.stored.drafts.load(&id).await
-                && draft.base_revision == current
-            {
-                candidates.push(draft.inputs.clone());
-            }
-        }
-        let mut first_document = None;
-        let mut current_candidate = None;
-        let mut draft_candidates = Vec::new();
-        for (index, inputs) in candidates.into_iter().enumerate() {
-            let mut document =
-                crate::native::project::document_from_inputs(&inputs)?.ok_or_else(|| {
-                    Error::domain(
-                        "UNSUPPORTED_OPERATION",
-                        "This workspace is not a native model",
-                    )
-                })?;
-            crate::native::project::apply_overrides(&mut document, &inputs.parameters)?;
-            if let Some(generator) = document.generators.get(generator_id) {
-                let approved = crate::native::generator::is_approved(
-                    &directory,
-                    generator_id,
-                    generator,
-                    &inputs.files,
-                );
-                if index == 0 {
-                    current_candidate = Some((document, inputs, approved));
-                } else {
-                    draft_candidates.push((document, inputs, approved));
-                }
-            } else if first_document.is_none() {
-                first_document = Some((document, inputs));
-            }
-        }
-        if let Some((document, inputs, approved)) = current_candidate {
-            if approved
-                && let Some(index) = draft_candidates
-                    .iter()
-                    .position(|(_, _, approved)| !*approved)
-            {
-                let (pending, pending_inputs, _) = draft_candidates.remove(index);
-                return Ok((pending, pending_inputs, directory));
-            }
-            return Ok((document, inputs, directory));
-        }
-        if !draft_candidates.is_empty() {
-            let (document, inputs, _) = draft_candidates.remove(0);
-            return Ok((document, inputs, directory));
-        }
-        // Fall back to the current native document so a missing generator is
-        // reported against the effective model, not as an unsupported workspace.
-        let (mut document, inputs) = first_document.ok_or_else(|| {
-            Error::domain(
-                "UNSUPPORTED_OPERATION",
-                "This workspace is not a native model",
-            )
-        })?;
-        crate::native::project::apply_overrides(&mut document, &inputs.parameters)?;
-        Err(Error::domain(
-            "UNKNOWN_REFERENCE",
-            format!("Unknown generator `{generator_id}`"),
-        )
-        .with_details(json!({"generator": generator_id})))
-    }
-
-    /// Record the user's approval for one generator's current source digest.
-    pub async fn approve_native_generator(
-        &self,
-        workspace_id: &str,
-        generator_id: &str,
-        actor: &str,
-    ) -> Result<Value> {
-        let _memory = self.pin_workspace(workspace_id).await?;
-        self.ensure_actor_active(actor)?;
-        let (document, inputs, directory) = self
-            .native_generator_context(workspace_id, generator_id)
-            .await?;
-        let generator = document
-            .generators
-            .get(generator_id)
-            .cloned()
-            .ok_or_else(|| {
-                Error::domain(
-                    "UNKNOWN_REFERENCE",
-                    format!("Unknown generator `{generator_id}`"),
-                )
-                .with_details(json!({"generator": generator_id}))
-            })?;
-        let approval = crate::native::generator::approve_generator(
-            &directory,
-            generator_id,
-            &generator,
-            &inputs.files,
-        )?;
-        let state = crate::native::generator::execution_state(
-            Some(&directory),
-            generator_id,
-            &generator,
-            &inputs.files,
-        );
-        let pending =
-            crate::native::generator::pending_approvals(&document, &inputs.files, Some(&directory));
-        Ok(json!({
-            "workspace_id": workspace_id,
-            "generator": generator_id,
-            "state": state.as_str(),
-            "approved": state == crate::native::generator::ExecutionState::Trusted,
-            "effects": GENERATOR_EFFECTS,
-            "origin": GENERATOR_ORIGIN,
-            "approval": approval,
-            "pending_approvals": pending,
-        }))
-    }
-
-    /// Revoke any local approval for one generator, returning it to inspect-only.
-    pub async fn revoke_native_generator(
-        &self,
-        workspace_id: &str,
-        generator_id: &str,
-        actor: &str,
-    ) -> Result<Value> {
-        let _memory = self.pin_workspace(workspace_id).await?;
-        self.ensure_actor_active(actor)?;
-        let (document, inputs, directory) = self
-            .native_generator_context(workspace_id, generator_id)
-            .await?;
-        let generator = document
-            .generators
-            .get(generator_id)
-            .cloned()
-            .ok_or_else(|| {
-                Error::domain(
-                    "UNKNOWN_REFERENCE",
-                    format!("Unknown generator `{generator_id}`"),
-                )
-                .with_details(json!({"generator": generator_id}))
-            })?;
-        crate::native::generator::revoke_generator(&directory, generator_id)?;
-        let state = crate::native::generator::execution_state(
-            Some(&directory),
-            generator_id,
-            &generator,
-            &inputs.files,
-        );
-        let pending =
-            crate::native::generator::pending_approvals(&document, &inputs.files, Some(&directory));
-        Ok(json!({
-            "workspace_id": workspace_id,
-            "generator": generator_id,
-            "state": state.as_str(),
-            "approved": state == crate::native::generator::ExecutionState::Trusted,
-            "effects": GENERATOR_EFFECTS,
-            "origin": GENERATOR_ORIGIN,
-            "approval": Value::Null,
-            "pending_approvals": pending,
-        }))
-    }
     /// Create the default native scratchpad and build its starter solid.
     /// A failed build keeps the workspace for repair; it never falls back to
     /// a Python interpreter.

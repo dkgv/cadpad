@@ -206,7 +206,7 @@ impl Core {
             });
         }
         let view = self
-            .build_isolated_view(actor, workspace, snapshot.inputs.clone(), assets)
+            .build_isolated_view(actor, snapshot.inputs.clone(), assets)
             .await?;
         let model = async {
             let all = self.workspace(&view.workspace).await?;
@@ -367,7 +367,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rebuilding_refuses_an_unapproved_generator() {
+    async fn rebuilding_runs_a_generator_without_approval() {
         let temp = tempfile::tempdir().unwrap();
         let (core, parent, base) = project(temp.path()).await;
         let digest = portable::bytes_hash(GENERATOR_SOURCE.as_bytes());
@@ -379,14 +379,12 @@ mod tests {
             GENERATOR_SOURCE.into(),
         );
         let id = view(&core, &parent, &inputs, &[("g1", &source, 10)]).await;
-        let before = core.list_workspaces().await.len();
 
-        let error = core
-            .open_model_version(&id, "g1", true, "test")
-            .await
-            .unwrap_err();
-
-        assert_eq!(error.code(), "GENERATOR_APPROVAL_REQUIRED");
-        assert_eq!(core.list_workspaces().await.len(), before);
+        // This test core has no geometry worker, so the build may still fail,
+        // but never because the generator needs permission.
+        if let Err(error) = core.open_model_version(&id, "g1", true, "test").await {
+            assert!(!error.to_string().contains("allow regeneration"), "{error:?}");
+            assert_ne!(error.code(), "GENERATOR_APPROVAL_REQUIRED");
+        }
     }
 }

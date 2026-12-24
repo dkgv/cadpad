@@ -8,7 +8,6 @@ import {
   assemblyConflictText,assemblySummary,partsKindText,partsListRows,partsQuantityText,readAssemblyReport,
   type AssemblyReport,type PartsListRow,
 } from './native-assembly';
-import {redactInternalText} from './native-failures';
 import {Icon} from './ui';
 import {useContextMenu,type ContextMenuItem} from './context-menu';
 
@@ -336,47 +335,15 @@ export function NativeFeatureTree({document,disabled,failedFeature,failureMessag
   </div>;
 }
 
-export type NativeApproval={generator:string;feature:string;part:string;outputs:string[];state:string;approved:boolean;origin:string;effects:string};
+
 export type NativeDocumentParameter={value:number;unit?:string;minimum?:number|null;maximum?:number|null;description?:string;expression?:string|null};
 type NativeDocumentReply={
   document:NativeDocument;document_digest:string;linkable_files?:string[];source_placements?:NativeDocument['sourcePlacements'];
-  parts_list?:unknown;assembly?:unknown;plan?:unknown;pending_approvals?:unknown;
+  parts_list?:unknown;assembly?:unknown;plan?:unknown;
   parameters?:Record<string,NativeDocumentParameter>|null;
 };
 export type NativeStepBinding={part:string;feature:string};
 export type NativeStepPlan={steps:NativeStep[];bindings:Record<string,NativeStepBinding>};
-const APPROVAL_ORIGIN='This feature uses logic that Cadpad manages for this project.';
-const APPROVAL_EFFECTS='Running it rebuilds this feature from its current inputs.';
-
-const safeUserText=(value:unknown,fallback:string)=>{
-  const cleaned=typeof value==='string'?redactInternalText(value):'';
-  return cleaned||fallback;
-};
-
-/** Approval descriptors limited to plain-language origin, effects, outputs and state. */
-export function readPendingApprovals(reply:unknown):NativeApproval[]{
-  const raw=Array.isArray(reply)?reply:(reply as {pending_approvals?:unknown}|null|undefined)?.pending_approvals;
-  if(!Array.isArray(raw))return [];
-  return raw
-    .filter((item):item is Record<string,unknown>=>!!item&&typeof item==='object')
-    .map(item=>{
-      const approved=item.approved===true||item.state==='trusted';
-      const outputs=Array.isArray(item.outputs)
-        ?item.outputs.filter((output):output is string=>typeof output==='string').map(output=>redactInternalText(output)).filter(Boolean)
-        :[];
-      return {
-        generator:typeof item.generator==='string'?item.generator:'',
-        feature:typeof item.feature==='string'?item.feature:'',
-        part:typeof item.part==='string'?item.part:'',
-        outputs,
-        state:approved?'trusted':'inspect_only',
-        approved,
-        origin:safeUserText(item.origin,APPROVAL_ORIGIN),
-        effects:safeUserText(item.effects,APPROVAL_EFFECTS),
-      };
-    })
-    .filter(item=>item.generator);
-}
 
 const humanNativeName=(name:string)=>name.replace(/[_-]/g,' ').replace(/^./,letter=>letter.toLocaleUpperCase());
 
@@ -518,7 +485,7 @@ export function NativeAuthoring({workspace,revision,disabled,failedFeature,failu
   /** Commit a document parameter through the typed parameter command. */
   onParameter?:(name:string,value:number,unit:string)=>void;
 }){
-  const emptyState=()=>({workspace,revision,document:null as NativeDocument|null,digest:'',partsList:[] as PartsListRow[],assembly:null as AssemblyReport|null,approvals:[] as NativeApproval[],parameters:{} as Record<string,NativeDocumentParameter>});
+  const emptyState=()=>({workspace,revision,document:null as NativeDocument|null,digest:'',partsList:[] as PartsListRow[],assembly:null as AssemblyReport|null,parameters:{} as Record<string,NativeDocumentParameter>});
   const readReply=(workspace:string,revision:string,reply:NativeDocumentReply)=>{
     const partsList=partsListRows(reply);
     return {
@@ -527,7 +494,6 @@ export function NativeAuthoring({workspace,revision,disabled,failedFeature,failu
       digest:reply.document_digest,
       partsList,
       assembly:readAssemblyReport(reply.assembly!==undefined?{assembly:reply.assembly}:reply.plan??reply),
-      approvals:readPendingApprovals(reply),
       parameters:reply.parameters&&typeof reply.parameters==='object'?reply.parameters:{},
     };
   };
@@ -537,7 +503,6 @@ export function NativeAuthoring({workspace,revision,disabled,failedFeature,failu
   const digest=sameWorkspace?docState.digest:'';
   const partsList=sameWorkspace?docState.partsList:[];
   const assembly=sameWorkspace?docState.assembly:null;
-  const approvals=sameWorkspace?docState.approvals:[];
   const parameters=sameWorkspace?docState.parameters:{};
   const [selectedFeatures,setSelectedFeatures]=useState<string[]>([]);
   const [hoveredFeature,setHoveredFeature]=useState<string|null>(null);
@@ -547,8 +512,6 @@ export function NativeAuthoring({workspace,revision,disabled,failedFeature,failu
   const selectingFeature=useRef(false);
   const [selection,setSelection]=useState<NativeSelection|null>(null);
   const [hiddenParts,setHiddenParts]=useState<Set<string>>(()=>new Set());
-  const [approvalBusy,setApprovalBusy]=useState<string|null>(null);
-  const [approvalError,setApprovalError]=useState('');
   const hosts=useContext(NativeExplorerHosts);
   const stepPlan=useMemo(()=>document?nativeStepPlan(document):{steps:[] as NativeStep[],bindings:{}}, [document]);
   const parts=useMemo(()=>document?nativePartRows(document,partsList):[], [document,partsList]);
@@ -593,31 +556,6 @@ export function NativeAuthoring({workspace,revision,disabled,failedFeature,failu
     window.addEventListener('cadpad-canvas-visibility',onVisibility);
     return()=>window.removeEventListener('cadpad-canvas-visibility',onVisibility);
   },[workspace,revision]);
-  const commitApproval=async(action:'approve'|'revoke',generator:string)=>{
-    if(approvalBusy)return;
-    setApprovalBusy(generator);setApprovalError('');
-    try{
-      await invoke(action==='approve'?'approve_generator':'revoke_generator',{workspace,generator});
-      const approved=action==='approve';
-      setDocState(currentState=>currentState.workspace!==workspace||currentState.revision!==revision?currentState:{
-        ...currentState,
-        approvals:currentState.approvals.map(item=>item.generator===generator?{...item,approved,state:approved?'trusted':'inspect_only'}:item),
-      });
-      try{
-        const reply=await invoke<NativeDocumentReply>('native_document',{workspace,revision});
-        setDocState(currentState=>{
-          if(currentState.workspace!==workspace||currentState.revision!==revision)return currentState;
-          const next=readReply(workspace,revision,reply);
-          return next.approvals.length?{
-            ...next,
-            approvals:next.approvals.map(item=>item.generator===generator?{...item,approved,state:approved?'trusted':'inspect_only'}:item),
-          }:next;
-        });
-      }catch{}
-    }catch{
-      setApprovalError('The approval could not be changed. Try again.');
-    }finally{setApprovalBusy(null);}
-  };
   useEffect(()=>{
     const onCanvasSelect=(event:Event)=>{
       const detail=(event as CustomEvent<{workspace:string;revision:string;instanceId?:string|null;entity?:{instance_id:string;entity_id:string}|null}>).detail;
@@ -881,19 +819,6 @@ export function NativeAuthoring({workspace,revision,disabled,failedFeature,failu
       </p>
     </details>
   </li>:null;
-  const approvalPanel=!!approvals.length&&<section className="native-approvals" aria-label="Generator approvals">
-      {approvalError&&<p role="alert">{approvalError}</p>}
-      {approvals.map(approval=><article key={approval.generator} className="native-approval" data-generator={approval.generator}>
-        <p className="native-approval-state" role="status"><strong>Generated logic</strong> · {approval.approved?'Allowed to rebuild':'Waiting for your approval'}</p>
-        <p className="native-approval-origin">{approval.origin}</p>
-        <p className="native-approval-effects">{approval.effects}</p>
-        {!!approval.outputs.length&&<p className="native-approval-outputs">Produces: {approval.outputs.join(', ')}.</p>}
-        <div className="native-approval-actions">
-          <button type="button" disabled={disabled||approvalBusy===approval.generator||approval.approved} onClick={()=>void commitApproval('approve',approval.generator)}>Approve</button>
-          <button type="button" disabled={disabled||approvalBusy===approval.generator||!approval.approved} onClick={()=>void commitApproval('revoke',approval.generator)}>Revoke</button>
-        </div>
-      </article>)}
-    </section>;
   return <div className="native-authoring">
     <NativeParts
       revision={revision}
@@ -928,7 +853,6 @@ export function NativeAuthoring({workspace,revision,disabled,failedFeature,failu
       onSeparate={separate}
       onRepairSelection={repairSelection}
     />
-    {hosts?(hosts.forms&&createPortal(approvalPanel,hosts.forms)):approvalPanel}
     {hosts?(hosts.parameters&&createPortal(parametersNode,hosts.parameters)):parametersNode}
     {hosts&&(hosts.selection&&createPortal(partProperties,hosts.selection))}
   </div>;

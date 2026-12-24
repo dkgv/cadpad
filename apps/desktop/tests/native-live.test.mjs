@@ -1,5 +1,5 @@
 // Live native project integration: Explorer catalog from the project index, quick open,
-// real parts/steps/assembly/approval panel and native import/share command wiring.
+// real parts/steps/assembly panel and native import/share command wiring.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,writeFile,rm} from 'node:fs/promises';
@@ -11,7 +11,7 @@ import React,{act} from 'react';
 
 const directory=await mkdtemp(path.join(process.cwd(),'target/native-live-'));
 const result=await build({
-  stdin:{contents:"export {ProjectExplorer} from './explorer';export {QuickModelSelector} from './quick-model';export {NativeAuthoring,readPendingApprovals,nativeStepPlan} from './native-authoring';export {resetSourceCatalogCache} from './source-catalog';export {resetProjectFileWatches} from './project-files';",
+  stdin:{contents:"export {ProjectExplorer} from './explorer';export {QuickModelSelector} from './quick-model';export {NativeAuthoring,nativeStepPlan} from './native-authoring';export {resetSourceCatalogCache} from './source-catalog';export {resetProjectFileWatches} from './project-files';",
     resolveDir:new URL('../src/',import.meta.url).pathname,loader:'tsx'},
   bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom'],
   plugins:[{name:'native-live-fixture',setup(builder){
@@ -225,7 +225,6 @@ test('choosing a folder in quick open reveals it in Explorer',async()=>{
   }
 });
 
-const approvalOrigin='This feature\'s logic is managed for this project.';
 const baseReply=()=>({
   workspace_id:'native-ws',revision:'r1',
   document:{name:'Rotor',parts:[
@@ -254,22 +253,14 @@ const baseReply=()=>({
     redundant:['mate:0'],conflicts:['mate:1'],residual_max_mm:1.25,residual_max_deg:0.5,degrees_of_freedom:1,
     preserved_last_valid_pose:false,tolerance_mm:0.01,tolerance_deg:0.1,motion_gated:true,
   },
-  pending_approvals:[{
-    generator:'gen:blades',feature:'feat:gen',part:'part:blade',api:1,runtime:'bounded-sync',source_kind:'managed',
-    source_path:'.cadpad/generators/deadbeef.js',source_digest:'deadbeef',outputs:['blade_body'],state:'inspect_only',approved:false,
-    origin:approvalOrigin,
-    effects:'TypeError: bad loft\n    at loft (/Users/dev/.cadpad/generators/deadbeef.js:12:7)',
-  }],
 });
 
-test('NativeAuthoring renders real parts, steps, assembly diagnostics, approvals and typed edits; selection survives revision repair',async()=>{
+test('NativeAuthoring renders real parts, steps, assembly diagnostics and typed edits; selection survives revision repair',async()=>{
   resetSourceCatalogCache();
   const calls=[];let reply=baseReply();
   globalThis.__nativeLiveInvoke=async(command,args)=>{
     calls.push([command,args]);
     if(command==='native_document')return structuredClone(reply);
-    if(command==='approve_generator')return {workspace_id:'native-ws',generator:args.generator,approved:true};
-    if(command==='revoke_generator')return {workspace_id:'native-ws',generator:args.generator,approved:false};
     return {};
   };
   const root=createRoot(document.getElementById('root'));
@@ -317,23 +308,7 @@ test('NativeAuthoring renders real parts, steps, assembly diagnostics, approvals
     assert.match(document.querySelector('.native-assembly').textContent,/Blade 1 cannot stay against Blade 2\./);
     assert.match(document.querySelector('.native-assembly').textContent,/1 repeated placement rule ignored/);
 
-    const approvals=document.querySelector('[aria-label="Generator approvals"]');
-    assert.ok(approvals,'the generator approval panel renders');
-    assert.match(approvals.textContent,/Waiting for your approval/);
-    assert.match(approvals.textContent,/Produces: blade_body\./);
-    assert.doesNotMatch(approvals.textContent,/\.js\b|\.cadpad|\/Users\/|deadbeef|TypeError|at loft|source_path|source_digest/,'approval text never exposes code, paths, digests or stack traces');
-    const approve=approvals.querySelector('button[type="button"]');
-    assert.equal(approve.textContent,'Approve');
-    await click(approve);
-    await act(async()=>{await new Promise(resolve=>setTimeout(resolve,10));});
-    assert.ok(calls.some(([command,args])=>command==='approve_generator'&&args.generator==='gen:blades'&&args.workspace==='native-ws'));
-    assert.match(document.querySelector('[aria-label="Generator approvals"]').textContent,/Allowed to rebuild/);
-    const revoke=[...document.querySelectorAll('[aria-label="Generator approvals"] button')].find(button=>button.textContent==='Revoke');
-    assert.equal(revoke.disabled,false);
-    await click(revoke);
-    await act(async()=>{await new Promise(resolve=>setTimeout(resolve,10));});
-    assert.ok(calls.some(([command,args])=>command==='revoke_generator'&&args.generator==='gen:blades'));
-    assert.match(document.querySelector('[aria-label="Generator approvals"]').textContent,/Waiting for your approval/);
+    assert.doesNotMatch(document.body.textContent,/Generated logic|Approve|Revoke/,'generated features need no approval');
 
     const sizeInput=document.getElementById('native-parameter:dimension:part:blade:feat:extrude:height');
     assert.ok(sizeInput,'the selected part shows its literal sizes as typed inputs');

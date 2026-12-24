@@ -711,9 +711,7 @@ pub fn unpack_archive(archive: &Path, destination: &Path) -> Result<crate::cadpa
 mod tests {
     use super::*;
     use crate::native::doc::{Document, SCHEMA};
-    use crate::native::generator::{
-        GENERATOR_API_VERSION, Generator, GeneratorSource, GeneratorBinding,
-    };
+    use crate::native::generator::GENERATOR_API_VERSION;
     use serde_json::json;
 
     const BLADE_SOURCE: &str =
@@ -902,7 +900,7 @@ mod tests {
         let diagnostics = diagnose(&store, &models);
         assert_eq!(diagnostics[0].state, ManagedState::Missing);
         assert_eq!(diagnostics[0].safe_action, "restore_managed_source");
-        // A fresh clone rebuilds after local approval once bytes are restored.
+        // A fresh clone rebuilds once bytes are restored.
         store.write(BLADE_SOURCE).unwrap();
         let sources = store.source_map(&[model.clone()]).unwrap();
         let clone = tempfile::tempdir().unwrap();
@@ -911,25 +909,7 @@ mod tests {
         let clone_sources = clone_store.source_map(&[model.clone()]).unwrap();
         assert_eq!(clone_sources.len(), 1);
         assert!(model.compile_with_sources(&sources).is_ok());
-        let approval = generator::approve_generator(clone.path(), "gen:blade", &generator_for(&digest), &clone_sources).unwrap();
-        assert_eq!(approval.source_digest, digest);
-        assert!(generator::is_approved(clone.path(), "gen:blade", &generator_for(&digest), &clone_sources));
-        assert!(!generator::is_approved(temp.path(), "gen:blade", &generator_for(&digest), &clone_sources));
-    }
-
-    fn generator_for(digest: &str) -> Generator {
-        Generator {
-            api: GENERATOR_API_VERSION,
-            source: GeneratorSource::managed(digest),
-            inputs: BTreeMap::from([(
-                "w".to_owned(),
-                GeneratorBinding::Parameter {
-                    parameter: "w".to_owned(),
-                },
-            )]),
-            outputs: vec!["base".to_owned()],
-            description: None,
-        }
+        assert!(model.compile_with_sources(&clone_sources).is_ok());
     }
 
     // S05: the archive lane allows the reserved `.cadpad/generators/<64-hex>.js`
@@ -970,17 +950,6 @@ mod tests {
         assert!(unpacked.files.iter().any(|path| path.starts_with(MANAGED_DIRECTORY)));
         let restored_digests = verify_restored(&result_root(&unpacked), &["first.cadpad"]).unwrap();
         assert_eq!(restored_digests, vec![digest.clone()]);
-        // Trust never transfers: the restored project needs its own approval.
-        let restored_store = ManagedStore::open(&result_root(&unpacked)).unwrap();
-        let sources = restored_store
-            .source_map(&[super::super::project::read(&result_root(&unpacked).join("first.cadpad")).unwrap()])
-            .unwrap();
-        assert!(!generator::is_approved(
-            &result_root(&unpacked),
-            "gen:blade",
-            &generator_for(&digest),
-            &sources
-        ));
         // Changed or missing bytes after unpacking are rejected.
         let restored_path = result_root(&unpacked).join(generator::managed_path(&digest));
         std::fs::write(&restored_path, b"tampered").unwrap();

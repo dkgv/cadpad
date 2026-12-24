@@ -1250,12 +1250,6 @@ textarea,
 .native-feature-occurrence{display:flex;flex-direction:column;gap:2px;padding:2px 4px 2px 22px;font-size:11px}
 .native-feature-occurrence>span{color:var(--muted)}
 .native-feature-occurrence summary{cursor:pointer}
-.native-approvals{display:flex;flex-direction:column;gap:4px;margin:0;padding:0;border:0}
-.native-approval{padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--surface);font-size:11px}
-.native-approval p{margin:0 0 4px}
-.native-approval-origin,.native-approval-effects,.native-approval-outputs{color:var(--muted)}
-.native-approval-actions{display:flex;gap:6px}
-.native-approval-actions button{min-height:22px;padding:0 8px;font-size:11px;border-radius:5px}
 /* The merged tree replaces the earlier feature list; these undo that list's row and button rules. */
 .native-feature-tree-host .native-feature-tree,.native-feature-tree-host .native-feature-tree>li{margin:0}
 .native-feature-tree-host .native-feature-tree ul>li{display:block;min-height:0;padding:0;gap:0;font-size:11px;outline:0;opacity:1}
