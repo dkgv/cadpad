@@ -705,6 +705,8 @@ pub async fn run(
     let mut failures = 0;
     let mut repairs = 0;
     let mut cutoffs = 0;
+    // Set once too many attempts failed: the next round reports, without tools.
+    let mut stopped: Option<&'static str> = None;
     // One draft chain per workspace, so editing a component and then the
     // assembly does not drop either one's staged edits.
     let mut native_edits = HashMap::<String, NativeEditChain>::new();
@@ -741,7 +743,7 @@ pub async fn run(
         if remaining == 0 {
             return Err(Error::domain(
                 "AGENT_LIMIT",
-                "Agent reached its token budget. The last committed model is preserved.",
+                "Agent reached its token budget.",
             ));
         }
         // Leave enough for a final answer before another expensive tool cycle.
@@ -749,9 +751,13 @@ pub async fn run(
         let budget_spent = round > 1
             && limits.token_budget > 0
             && remaining <= (limits.token_budget / 4).min(60_000);
-        let final_answer = budget_spent || (round > 1 && round == limits.rounds);
+        let final_answer =
+            budget_spent || stopped.is_some() || (round > 1 && round == limits.rounds);
         if final_answer {
             request.tools.clear();
+            if stopped.is_some() {
+                request.system.push_str("\nToo many attempts failed, so Cadpad ended tool use for this message. Edits saved before that remain in the model.");
+            }
             request.system.push_str("\nThis is the last available round. Answer from existing results without calling tools. State what was actually changed and verified, any unresolved failures, and the next useful step. Never claim an unverified edit succeeded.");
         }
         let reserve = if budget_spent {
@@ -847,7 +853,7 @@ pub async fn run(
             return Err(Error::domain(
                 "AGENT_LIMIT",
                 format!(
-                    "Agent reached its token budget after {round} rounds ({} uncached input + {} output, limit {}). The last committed model is preserved.",
+                    "Agent reached its token budget after {round} rounds ({} uncached input + {} output, limit {}).",
                     spent.saturating_sub(usage.output_tokens),
                     usage.output_tokens,
                     limits.token_budget
@@ -889,10 +895,12 @@ pub async fn run(
         if final_answer && tool_count > 0 {
             return Err(Error::domain(
                 "AGENT_LIMIT",
-                if budget_spent {
-                    "Agent reached its token budget. No further edits were executed."
+                if let Some(reason) = stopped {
+                    reason
+                } else if budget_spent {
+                    "Agent reached its token budget."
                 } else {
-                    "Agent reached its step limit for one message. Finished edits are saved; send another message to continue."
+                    "Agent reached its step limit for one message. Send another message to continue."
                 },
             ));
         }
@@ -924,6 +932,14 @@ pub async fn run(
                         return Err(Error::domain("AGENT_LIMIT", "Agent text exceeded 64 KiB"));
                     }
                     text.push_str(&delta);
+                }
+                // Every call needs a result, including those after the stop.
+                Block::ToolUse { id, .. } if stopped.is_some() => {
+                    results.push(Block::ToolResult {
+                        tool_use_id: id,
+                        result: json!({"code":"AGENT_LIMIT","message":"Not executed: too many earlier attempts failed"}),
+                        is_error: true,
+                    });
                 }
                 Block::ToolUse { id, name, input } => {
                     calls += 1;
@@ -1090,16 +1106,9 @@ pub async fn run(
                         is_error,
                     });
                     if failures >= limits.build_failures {
-                        return Err(Error::domain(
-                            "AGENT_LIMIT",
-                            "Agent stopped after repeated failed builds; the last committed model is preserved",
-                        ));
-                    }
-                    if limits.repair_attempts > 0 && repairs >= limits.repair_attempts {
-                        return Err(Error::domain(
-                            "AGENT_LIMIT",
-                            "Agent stopped after the repair-attempt limit; the last committed model is preserved",
-                        ));
+                        stopped = Some("Agent stopped after repeated failed builds.");
+                    } else if limits.repair_attempts > 0 && repairs >= limits.repair_attempts {
+                        stopped = Some("Agent stopped after too many failed attempts.");
                     }
                 }
                 Block::Native { .. } => {}
@@ -1115,7 +1124,7 @@ pub async fn run(
             if text.trim().is_empty() {
                 return Err(Error::domain(
                     "LLM_PROTOCOL_ERROR",
-                    "The provider returned no final summary; committed geometry is preserved",
+                    "The provider returned no final summary",
                 ));
             }
             return Ok(RunOutcome {
@@ -1137,7 +1146,7 @@ pub async fn run(
     }
     Err(Error::domain(
         "AGENT_LIMIT",
-        "Agent reached its step limit for one message. Finished edits are saved; send another message to continue.",
+        "Agent reached its step limit for one message. Send another message to continue.",
     ))
 }
 

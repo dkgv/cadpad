@@ -1837,25 +1837,42 @@ async fn the_last_round_answers_instead_of_failing_the_turn() {
     }
 }
 
-struct RepeatedToolError;
+/// Fails every call; reports once tools are withdrawn unless `stubborn`.
+struct RepeatedToolError {
+    stubborn: bool,
+}
 #[async_trait]
 impl Provider for RepeatedToolError {
     async fn respond(
         &self,
-        _request: ProviderRequest,
+        request: ProviderRequest,
         _: watch::Receiver<bool>,
         _: EmitText,
         _: OutputClock,
     ) -> Result<ProviderReply> {
+        if request.tools.is_empty() && !self.stubborn {
+            assert!(request.system.contains("Too many attempts failed"));
+            // Both calls of the last batch have a result; the second never ran.
+            assert_eq!(last_result(&request)["code"], "AGENT_LIMIT");
+            return Ok(ProviderReply {
+                content: vec![Block::Text {
+                    text: "The relief is cut; the check is not done.".into(),
+                }],
+                stop: StopReason::EndTurn,
+                usage: None,
+            });
+        }
         static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         Ok(ProviderReply {
-            content: vec![Block::ToolUse {
-                id: format!("repair-{call}"),
-                name: "get_project".into(),
-                // CoreTools rejects a workspace other than the turn's target.
-                input: json!({"workspace_id": "other-workspace", "sections": []}),
-            }],
+            content: ["a", "b"]
+                .map(|part| Block::ToolUse {
+                    id: format!("repair-{call}-{part}"),
+                    name: "get_project".into(),
+                    // CoreTools rejects a workspace other than the turn's target.
+                    input: json!({"workspace_id": "other-workspace", "sections": []}),
+                })
+                .into(),
             stop: StopReason::ToolUse,
             usage: None,
         })
@@ -1864,6 +1881,12 @@ impl Provider for RepeatedToolError {
 
 #[tokio::test]
 async fn k05_repair_attempt_limit_stops_a_failing_repair_loop() {
+    for stubborn in [false, true] {
+        assert_repair_limit(stubborn).await;
+    }
+}
+
+async fn assert_repair_limit(stubborn: bool) {
     let temp = tempfile::tempdir().unwrap();
     let core = Core::open(temp.path().join("core"), config())
         .await
@@ -1873,9 +1896,9 @@ async fn k05_repair_attempt_limit_stops_a_failing_repair_loop() {
         core,
         temp.path().join("agent"),
         Arc::new(MemoryCredentials::default()),
-        Arc::new(Factory(Arc::new(RepeatedToolError))),
+        Arc::new(Factory(Arc::new(RepeatedToolError { stubborn }))),
         Limits {
-            repair_attempts: 2,
+            repair_attempts: 3,
             ..Limits::default()
         },
     )
@@ -1889,17 +1912,22 @@ async fn k05_repair_attempt_limit_stops_a_failing_repair_loop() {
         )
         .await
         .unwrap();
-    let turn = service.start(ws, "Repair loop".into()).await.unwrap();
+    let turn = service.start(ws.clone(), "Repair loop".into()).await.unwrap();
     let finished = terminal(&service, &turn).await;
+    if !stubborn {
+        assert_eq!(finished.state, TurnState::Succeeded, "{:?}", finished.error);
+        assert_eq!(
+            service.conversation(&ws, None).unwrap()["messages"][1]["text"],
+            "The relief is cut; the check is not done."
+        );
+        return;
+    }
     assert_eq!(finished.state, TurnState::Failed);
     let error = finished.error.unwrap();
     assert_eq!(error["code"], "AGENT_LIMIT");
-    assert!(
-        error["message"]
-            .as_str()
-            .unwrap()
-            .contains("repair-attempt limit"),
-        "{error}"
+    assert_eq!(
+        error["message"],
+        "Agent stopped after too many failed attempts. No model changes were saved."
     );
 }
 

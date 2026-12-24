@@ -2145,7 +2145,14 @@ impl AgentService {
                     } else {
                         TurnState::Failed
                     };
-                    stored.error = Some(error_value(&error));
+                    let mut value = error_value(&error);
+                    if stored.state == TurnState::Failed
+                        && let Some(message) = value["message"].as_str()
+                    {
+                        value["message"] =
+                            json!(with_saved_state(message, error.code(), !saved.is_empty()));
+                    }
+                    stored.error = Some(value);
                     stored.activity = if stored.state == TurnState::Cancelled {
                         "Stopped"
                     } else {
@@ -2319,6 +2326,23 @@ impl AgentService {
         self.inner.core.revoke_actor(&turn.actor).await;
         Ok(turn)
     }
+}
+/// A failed turn keeps what it already saved, so its message says which it was.
+fn with_saved_state(message: &str, code: &str, saved: bool) -> String {
+    let note = if saved {
+        "Changes saved before that were kept; use Revert on your message to undo them."
+    } else if code == "AGENT_LIMIT" {
+        "No model changes were saved."
+    } else {
+        return message.to_owned();
+    };
+    let message = message.trim_end();
+    let stop = if message.ends_with(['.', '!', '?']) {
+        ""
+    } else {
+        "."
+    };
+    format!("{message}{stop} {note}")
 }
 /// One file a turn saved, for the note later turns read.
 fn saved_line(change: &cadpad_core::native::component::ComponentChange) -> String {
@@ -2927,6 +2951,18 @@ mod cli_session_tests {
         let note = stopped.outcome_note().unwrap();
         assert!(note.contains("check the current model"));
         assert_eq!(message("assistant", "Done").outcome_note(), None);
+    }
+
+    #[test]
+    fn a_failure_says_whether_model_changes_were_kept() {
+        use super::with_saved_state;
+        assert_eq!(
+            with_saved_state("Agent stopped", "AGENT_LIMIT", false),
+            "Agent stopped. No model changes were saved."
+        );
+        assert!(with_saved_state("Offline.", "LLM_UNAVAILABLE", true)
+            .starts_with("Offline. Changes saved before that were kept"));
+        assert_eq!(with_saved_state("Offline", "LLM_UNAVAILABLE", false), "Offline");
     }
 
     #[test]
