@@ -137,6 +137,22 @@ pub(crate) struct ActiveStage {
     pub kind: String,
     pub started: std::time::Instant,
 }
+impl ActiveStage {
+    /// `part → feature`, leaving out whichever is unknown.
+    fn label(&self) -> String {
+        let feature = self.feature.strip_prefix("feat:").unwrap_or(&self.feature);
+        let part = if self.part.is_empty() {
+            &self.part_id
+        } else {
+            &self.part
+        };
+        match (part.is_empty(), feature.is_empty()) {
+            (false, false) => format!("{part} → {feature}"),
+            (false, true) => part.clone(),
+            (true, _) => feature.to_owned(),
+        }
+    }
+}
 /// Stages announced by the worker through `CADPAD_PROGRESS` stderr lines.
 #[derive(Default)]
 pub(crate) struct Progress {
@@ -329,6 +345,7 @@ pub struct Worker {
     ended: bool,
     stderr: Option<tokio::task::JoinHandle<Vec<u8>>>,
     progress: SharedProgress,
+    process: std::sync::Arc<crate::worker_processes::Process>,
 }
 impl crate::Core {
     pub(crate) async fn spawn_managed_worker(
@@ -585,6 +602,18 @@ impl Worker {
             let _ = liveness.set_nonblocking(false);
             pid
         };
+        // Windows exposes only the guardian here, not the worker it runs.
+        #[cfg(unix)]
+        let pid = interpreter_pid.and_then(|pid| u32::try_from(pid).ok());
+        #[cfg(not(unix))]
+        let pid = None;
+        let stage = progress.clone();
+        let process = crate::worker_processes::Process::register(
+            generation.clone(),
+            pid,
+            cache.clone(),
+            move || stage.lock().ok()?.current().map(ActiveStage::label),
+        );
         Ok(Self {
             child,
             input,
@@ -607,6 +636,7 @@ impl Worker {
             ended: false,
             stderr,
             progress,
+            process,
         })
     }
     /// The guardian's command line. It inherits the three pipes and passes them
@@ -666,18 +696,7 @@ impl Worker {
         let unit = if seconds == 1 { "second" } else { "seconds" };
         let mut message = format!("The model build exceeded {seconds} {unit}.");
         if let Some(stage) = &stage {
-            let feature = stage.feature.strip_prefix("feat:").unwrap_or(&stage.feature);
-            let part = if stage.part.is_empty() {
-                &stage.part_id
-            } else {
-                &stage.part
-            };
-            let active = match (part.is_empty(), feature.is_empty()) {
-                (false, false) => format!("{part} → {feature}"),
-                (false, true) => part.clone(),
-                (true, false) => feature.to_owned(),
-                (true, true) => String::new(),
-            };
+            let active = stage.label();
             if !active.is_empty() {
                 message.push_str(&format!(" It was processing {active} when time ran out."));
             }
@@ -713,6 +732,12 @@ impl Worker {
             self.stop().await?;
             return Err(Error::domain("CANCELLED", "Operation cancelled"));
         }
+        let _running = self.process.begin(method);
+        let mut halted = self.process.halted();
+        if *halted.borrow() {
+            self.stop().await?;
+            return Err(Error::domain("CANCELLED", "Geometry worker restarted"));
+        }
         self.sequence += 1;
         let mut request = json!({"jsonrpc":"2.0", "id":self.sequence,"protocol_version":1,
             "worker_generation":self.generation,"revision":revision,"method":method,"params":params,
@@ -747,6 +772,7 @@ impl Worker {
         let received = tokio::select! {
             result = operation => Some(result),
             _ = async { loop { if *cancel.borrow_and_update() { break; } else if cancel.changed().await.is_err() { std::future::pending::<()>().await; } } } => None,
+            _ = async { let _ = halted.wait_for(|halted| *halted).await; } => None,
             _ = tokio::time::sleep(std::time::Duration::from_millis(budget_ms)) => {
                 // Read the active stage before stopping: stop drops nothing,
                 // but the pipe closes and the stage is no longer meaningful.
@@ -867,10 +893,14 @@ impl Worker {
         self.stop_report().await?;
         Ok(())
     }
+    pub(crate) fn process_id(&self) -> &str {
+        &self.process.id
+    }
     pub(crate) fn binary(&self) -> Option<&WorkerBinary> {
         self.binary.as_ref()
     }
     async fn stop_report(&mut self) -> Result<Option<crate::worker_limits::Report>> {
+        self.process.end();
         #[cfg(unix)]
         let mut liveness = self.liveness.take();
         #[cfg(unix)]

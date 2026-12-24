@@ -3536,6 +3536,34 @@ test('external file changes open a workspace tab with filters and conflict resol
   assert.ok(document.querySelector('.external-changes-panel'),'applying choices keeps the overview in its workspace tab');
 });
 
+test('the status bar opens a process panel that stops builds and restarts idle workers',async()=>{
+  const original=harness.invoke.bind(harness);const sent=[];
+  let processes=[
+    {workspace:'ws-a',job:'job-9',name:'rotor.cadpad',activity:'building',detail:'Crank → teeth',elapsed_ms:83000,memory_bytes:640*1024*1024},
+    {workspace:'ws-b',worker:'worker-1',name:'plate.cadpad',activity:'idle',elapsed_ms:500000,memory_bytes:120*1024*1024},
+  ];
+  harness.invoke=async(command,args)=>{
+    if(command==='processes')return structuredClone({processes,memory_limit_bytes:4*1024**3});
+    if(command==='stop'){sent.push([command,args]);return {};}
+    if(command==='restart_worker'){sent.push([command,args]);processes=processes.filter(item=>item.worker!==args.worker);return null;}
+    return original(command,args);
+  };
+  await mountWorkbench();
+  const trigger=()=>document.querySelector('.status-indicator-trigger'),panel=()=>document.querySelector('.process-popover');
+  assert.equal(panel(),null);
+  await click(trigger());await flush();
+  assert.match(panel().textContent,/rotor\.cadpadBuilding · Crank → teeth1m 23s · 640 MB/);
+  assert.match(panel().textContent,/plate\.cadpadIdle120 MB/);
+  await click(panel().querySelector('[aria-label="Stop rotor.cadpad"]'));await flush();
+  assert.deepEqual(sent.at(-1),['stop',{workspace:'ws-a',jobId:'job-9'}]);
+  assert.equal(panel().querySelector('[aria-label="Stop rotor.cadpad"]').textContent,'Stopping…','a build stays marked until it is gone');
+  await click(panel().querySelector('[aria-label="Restart plate.cadpad"]'));await flush();
+  assert.deepEqual(sent.at(-1),['restart_worker',{worker:'worker-1'}]);
+  assert.equal(panel().querySelector('[aria-label="Restart plate.cadpad"]'),null);
+  await act(async()=>trigger().dispatchEvent(new window.KeyboardEvent('keydown',{key:'Escape',bubbles:true})));
+  assert.equal(panel(),null);
+});
+
 test('STL export reports preparation, destination, saving, and the outcome',async()=>{
   const original=harness.invoke.bind(harness);
   let pending;

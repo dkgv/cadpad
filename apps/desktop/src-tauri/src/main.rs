@@ -127,6 +127,15 @@ async fn stop(core: State<'_, Core>, workspace: String, job_id: String) -> Resul
         .map(|j| json!(j))
         .map_err(error)
 }
+/// Running geometry workers and builds for the status bar's process panel.
+#[tauri::command]
+async fn processes(core: State<'_, Core>) -> Result<Value, Value> {
+    Ok(json!(core.processes().await))
+}
+#[tauri::command]
+async fn restart_worker(core: State<'_, Core>, worker: String) -> Result<(), Value> {
+    core.restart_worker(&worker).await.map_err(error)
+}
 #[tauri::command]
 async fn model_history(core: State<'_, Core>, workspace: String) -> Result<Value, Value> {
     core.model_history(&workspace).await.map_err(error)
@@ -416,6 +425,8 @@ fn main() {
             launch::open_requested_file,
             undo,
             restore_checkpoint,
+            processes,
+            restart_worker,
             model_history,
             model_timeline,
             open_model_version,

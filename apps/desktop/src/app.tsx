@@ -27,6 +27,7 @@ import {BuildDiagnostics,buildErrorInfo} from './build-diagnostics';
 import {ModelHistory} from './model-history';
 import {captureSurfaces,rememberSnapshot,reviewSnapshot,volumeChange} from './model-review';
 import {ExternalChangesPanel} from './external-changes';
+import {StatusIndicator,type StatusSignal} from './process-panel';
 import {BuilderNotice,BuilderReconciling,type BuilderStatus} from './builder-status';
 import {formatLength,useLengthUnit} from './units';
 import {toggleGridVisible,useGridVisible} from './grid-preference';
@@ -2504,7 +2505,7 @@ export function App({host}:{host?:SessionHost}={}) {
     return()=>{active=false;};
   },[project?.workspace_id,project?.revision]);
   const exportMessage=exportStatus?.workspace===project?.workspace_id?exportStatus?.message:undefined;
-  const resolveStatusSignal=(targetProject:Project|null,targetJob:Job|null|undefined,targetExport:string|undefined,includeView:boolean):{tone:'working'|'error'|'warn'|'ready';label:string;detail?:string}|null=>{
+  const resolveStatusSignal=(targetProject:Project|null,targetJob:Job|null|undefined,targetExport:string|undefined,includeView:boolean):StatusSignal|null=>{
     if(targetExport)return {tone:'working',label:targetExport};
     if(cloudGenerating)return {tone:'working',label:cloudCancelling?'Canceling generation…':'Generating model…'};
     if(targetJob&&['queued','running'].includes(targetJob.state))return {tone:'working',label:targetJob.kind==='repair_display'?'Restoring display…':'Building model…'};
@@ -2525,10 +2526,7 @@ export function App({host}:{host?:SessionHost}={}) {
   const statusExportMessage=sharedExportStatus?.workspace===displayProject?.workspace_id?sharedExportStatus?.message:exportMessage;
   const hasActiveCanvasModel=!remoteSelection&&!!displayProject?.model.parts.length&&!(generatedProjectView&&!host?.focusModelEntry);
   const statusSignal=resolveStatusSignal(displayProject,statusTargetJob,statusExportMessage,hasActiveCanvasModel);
-  const statusIndicator=statusSignal&&<div className={`status-indicator is-${statusSignal.tone}`} role="status" aria-live="polite" title={statusSignal.detail||statusSignal.label}>
-    <span className="status-signal-dot" aria-hidden="true"/>
-    <span className="status-indicator-label">{statusSignal.label}</span>
-  </div>;
+  const statusIndicator=statusSignal&&<StatusIndicator signal={statusSignal}/>;
   const headerBar=(    <header className="app-header" data-tauri-drag-region>
       <div className="document-title" data-tauri-drag-region title={projectBound?`Open project folder · ${project?.name||'Untitled'}`:`Model · ${project?.name||'Untitled'}`}>
         <Icon name={projectBound?'folder':'cube'} size={16}/>

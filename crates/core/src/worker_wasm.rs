@@ -104,6 +104,9 @@ impl Worker {
     pub async fn stop(&mut self) -> Result<()> {
         match self.never {}
     }
+    pub(crate) fn process_id(&self) -> &str {
+        match self.never {}
+    }
     pub(crate) fn binary(&self) -> Option<&WorkerBinary> {
         match self.never {}
     }

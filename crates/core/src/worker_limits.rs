@@ -143,6 +143,27 @@ fn tree_totals(root: ProcessUsage, descendants: &[ProcessUsage]) -> (u64, u64) {
     (ticks, memory)
 }
 
+/// Memory used by a worker and everything it forked, counted as `sample` does.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[allow(dead_code)] // read by the app; the guardian binary shares this file
+pub fn memory_bytes(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    use linux::{child_usage, descendants, usage_of};
+    #[cfg(target_os = "macos")]
+    use usage_of as child_usage;
+    let root = usage_of(pid).ok()?;
+    let children: Vec<ProcessUsage> = descendants(pid)
+        .into_iter()
+        .filter_map(|child| child_usage(child).ok())
+        .collect();
+    Some(tree_totals(root, &children).1)
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[allow(dead_code)]
+pub fn memory_bytes(_: u32) -> Option<u64> {
+    None
+}
+
 /// Exit code of the Windows guardian when the last line of its stderr is a
 /// report. It never passes this code on from the worker, so the worker cannot
 /// forge one.

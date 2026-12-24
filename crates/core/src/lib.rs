@@ -74,6 +74,7 @@ pub mod views;
 #[cfg_attr(target_family = "wasm", path = "worker_wasm.rs")]
 pub mod worker;
 mod worker_cache;
+pub mod worker_processes;
 mod workspace_memory;
 #[cfg(any(windows, target_family = "wasm"))]
 #[cfg_attr(target_family = "wasm", path = "wasm_fs.rs")]

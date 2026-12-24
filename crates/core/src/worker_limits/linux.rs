@@ -46,7 +46,7 @@ fn parse_usage(stat: &str, status: &str) -> io::Result<ProcessUsage> {
         footprint: kilobyte_lines(status, &["RssAnon", "RssShmem", "VmSwap"]),
     })
 }
-fn usage_of(pid: u32) -> io::Result<ProcessUsage> {
+pub(super) fn usage_of(pid: u32) -> io::Result<ProcessUsage> {
     parse_usage(
         &std::fs::read_to_string(format!("/proc/{pid}/stat"))?,
         &std::fs::read_to_string(format!("/proc/{pid}/status"))?,
@@ -54,7 +54,7 @@ fn usage_of(pid: u32) -> io::Result<ProcessUsage> {
 }
 /// A forked child shares its parent's pages until either writes to them.
 /// `RssAnon` counts those once per process; private pages do not.
-fn child_usage(pid: u32) -> io::Result<ProcessUsage> {
+pub(super) fn child_usage(pid: u32) -> io::Result<ProcessUsage> {
     let mut usage = usage_of(pid)?;
     if let Ok(rollup) = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
         usage.footprint =
@@ -63,7 +63,7 @@ fn child_usage(pid: u32) -> io::Result<ProcessUsage> {
     Ok(usage)
 }
 /// Every live descendant of `pid`, breadth first.
-fn descendants(pid: u32) -> Vec<u32> {
+pub(super) fn descendants(pid: u32) -> Vec<u32> {
     let mut children = HashMap::<u32, Vec<u32>>::new();
     for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
         let Some(process) = entry.file_name().to_str().and_then(|name| name.parse().ok()) else {
