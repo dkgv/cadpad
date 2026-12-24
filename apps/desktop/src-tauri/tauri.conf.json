@@ -30,6 +30,14 @@
       "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src ipc: http://ipc.localhost"
     }
   },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://api.cadpad.app/v1/updates/latest?platform={{target}}&arch={{arch}}&version={{current_version}}"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI3MkU2RDUyNzg0MEYxOUYKUldTZjhVQjRVbTB1Sjd2OGRPb00yMmpNb2dEWHBDQU1tVnBMOUtQa3JIVEZyeWRrVjJTallKQWwK"
+    }
+  },
   "bundle": {
     "active": false,
     "fileAssociations": [

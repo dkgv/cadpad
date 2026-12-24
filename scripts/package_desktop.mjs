@@ -42,8 +42,12 @@ const files={
   '/usr/share/metainfo/app.cadpad.desktop.metainfo.xml':linux('app.cadpad.desktop.metainfo.xml'),
   '/usr/share/mime/packages/cadpad.xml':linux('cadpad-mime.xml'),
 };
+// Installed copies only accept an update signed with the updater key. Builds
+// without the key still make ordinary installers.
+const signed=windows&&!!process.env.TAURI_SIGNING_PRIVATE_KEY;
 const bundle={
   active:true,
+  createUpdaterArtifacts:signed,
   resources:{[`${slash(resources)}/`]:''},
   icon:['icons/32x32.png','icons/128x128.png','icons/128x128@2x.png','icons/icon.icns','icons/icon.ico'],
   category:'GraphicsAndDesign',
@@ -77,6 +81,7 @@ for(const [folder,extension,name] of windows
   const built=fs.readdirSync(directory).filter(file=>file.endsWith(extension)&&file.includes(version));
   if(built.length!==1)throw new Error(`Expected one ${extension} for ${version} in ${directory}, found ${built.length}`);
   fs.copyFileSync(path.join(directory,built[0]),path.join(output,name));
+  if(signed)fs.copyFileSync(path.join(directory,`${built[0]}.sig`),path.join(output,`${name}.sig`));
   sums.push(`${createHash('sha256').update(fs.readFileSync(path.join(output,name))).digest('hex')}  ${name}\n`);
 }
 // Each platform has its own file, so uploads to one release do not collide.

@@ -1290,6 +1290,10 @@ impl AgentService {
         saved?;
         self.conversation(workspace, None)
     }
+    /// Whether the assistant is working in any chat.
+    pub fn has_active_turns(&self) -> bool {
+        !self.inner.state.lock().unwrap().active.is_empty()
+    }
     pub fn turn(&self, id: &str) -> Result<Turn> {
         self.inner
             .state

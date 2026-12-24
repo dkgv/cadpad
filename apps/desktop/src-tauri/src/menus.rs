@@ -43,6 +43,7 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
             Ok(item)
         };
     let settings = action("settings", "Settings…", Some("CmdOrCtrl+,"))?;
+    let updates = action("check-updates", "Check for Updates…", None)?;
     let application = Submenu::with_items(
         app,
         "Cadpad",
@@ -57,6 +58,7 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
                     ..Default::default()
                 }),
             )?,
+            &updates,
             &PredefinedMenuItem::separator(app)?,
             &settings,
             &PredefinedMenuItem::separator(app)?,

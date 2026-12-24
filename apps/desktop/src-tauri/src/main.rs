@@ -20,6 +20,7 @@ mod hub;
 mod git_status;
 mod project_watch;
 mod subscriptions;
+mod updates;
 use agents::{
     approve_requirement, clean_cache, close_requirement_replay, complete_view, connect_activity,
     connect_motion, connect_view, cross_check_requirement, delete_requirement, disconnect_external,
@@ -379,9 +380,11 @@ fn main() {
     };
     builder
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .on_menu_event(menus::dispatch)
         .setup(|app| {
             menus::install(app)?;
+            updates::setup(app);
             #[cfg(not(target_os = "macos"))]
             launch::setup(app);
             app.manage(files::PendingProjectFolder::default());
@@ -403,6 +406,11 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             initialize,
+            updates::check_for_update,
+            updates::download_update,
+            updates::update_would_interrupt,
+            updates::install_update,
+            updates::open_update_page,
             retain_workspace_memory,
             subscriptions::disconnect_stream,
             project_watch::connect_project_files,

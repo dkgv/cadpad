@@ -14,6 +14,7 @@ import {AppAlert} from './app-alert';
 import {StatusBar} from './status-bar';
 import {toggleGridVisible,useGridVisible} from './grid-preference';
 import {MenuBar} from './menu-bar';
+import {UpdateNotice} from './update-notice';
 import {MAC,alreadyHandled,captureMenuCommand,menuCommand,menuShortcuts,shortcutCommand,useShortcuts} from './shortcuts';
 import './workbench.css';
 
@@ -132,6 +133,7 @@ export function Workbench(){
   const [opening,setOpening]=useState(false);
   const [layout,setLayout]=useState<Layout|null>(null),[failure,setFailure]=useState('');
   const [status,setStatus]=useState<HTMLElement|null>(null);
+  const [updateChecks,setUpdateChecks]=useState(0);
   const [selections,setSelections]=useState<Record<string,SelectionContext>>({});
   const [referenceOffset,setReferenceOffset]=useState(0);
   const [known,setKnown]=useState<{workspace_id:string;name:string;running:number;model_parent?:string;project_directory?:string|null}[]>([]);
@@ -752,6 +754,7 @@ export function Workbench(){
     if(!menuConnected.current){const bridge=menuBridge.current=new Channel<string>();const run=runMenu.current=(command:string)=>{
       if(command==='fullscreen'||command==='exit'){void invoke('window_command',{command}).catch(error=>setFailure(describeError(error)));return;}
       if(command==='open-requested'){void openRequestedFile();return;}
+      if(command==='check-updates'){setUpdateChecks(count=>count+1);return;}
       if(command==='close-tab'){closeActiveTab();return;}
       if(command==='next-tab'||command==='previous-tab'){const offset=command==='previous-tab'?-1:1;if(ctrlDown.current||switcherRef.current)advanceSwitcher(offset);else cycleImmediately(offset);return;}
       if(command==='grid'){toggleGridVisible();return;}
@@ -913,6 +916,7 @@ export function Workbench(){
       <span className="visually-hidden" role="status">{switcher.tabs[switcher.index]?.title}</span>
     </div>}
     <StatusBar barRef={setStatus}/>
+    <UpdateNotice asked={updateChecks}/>
     {layout.documents.filter(doc=>doc.opening||doc.failure).map(doc=>{
       const preview=previews.current.get(doc.id);
       return <DockContent key={`opening:${doc.id}`} host={host(doc.id)}>

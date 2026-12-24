@@ -5,9 +5,9 @@
 #      and apps/desktop/src-tauri/tauri.conf.json together.
 #   2. Merge the version bump to main, then tag that commit: git tag v0.2.0 && git push origin v0.2.0
 #
-# Current builds are ad-hoc signed.
-# Developer ID signing, notarization, and Tauri updater manifests are follow-ups
-# once APPLE_* secrets and a distribution identity exist.
+# The macOS app is signed with a Developer ID and notarized. Installed copies
+# find a release through its latest.json, once the draft is published.
+# .github/RELEASING.md lists the secrets this needs.
 name: Draft release
 
 on:
@@ -102,8 +102,42 @@ jobs:
       - name: Install JavaScript dependencies
         run: npm ci
 
+      - name: Load signing keys
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          CERTIFICATE="$RUNNER_TEMP/certificate.p12"
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$CERTIFICATE"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          # The build and notarization can take hours.
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$CERTIFICATE" -k "$KEYCHAIN" -f pkcs12 -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$CERTIFICATE"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)"
+          if [ -z "$IDENTITY" ]; then
+            echo "APPLE_CERTIFICATE holds no valid Developer ID Application certificate" >&2
+            exit 1
+          fi
+          printf '%s\n' "$APPLE_API_KEY_P8" > "$RUNNER_TEMP/notary.p8"
+          echo "APPLE_SIGNING_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+          echo "APPLE_API_KEY_PATH=$RUNNER_TEMP/notary.p8" >> "$GITHUB_ENV"
+
       - name: Build release app
         id: build
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           cargo build --locked --release -p cadpad-core -p cadpad-mcp -p cadpad-candidate-worker --bins
@@ -121,22 +155,30 @@ jobs:
           cp target/release/cadpad-mcp "$RES/mcp/cadpad-mcp"
           cp target/release/cadpad-worker-guard "$RES/cadpad-worker-guard"
 
+          # Tauri signs the app but not programs among its resources, and Apple
+          # only notarizes an app if everything in it is signed.
+          for helper in "$RES/worker/native/cadpad-native-worker" "$RES/mcp/cadpad-mcp" "$RES/cadpad-worker-guard"; do
+            codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$helper"
+          done
+
           cat > "$STAGE/tauri-release.json" <<EOF
           {"bundle": {"active": true, "targets": ["app"], "resources": {"$RES/": ""},
-                      "macOS": {"signingIdentity": null}}}
+                      "createUpdaterArtifacts": true}}
           EOF
+          # Signs, notarizes and staples the app, then packs it for the updater.
           npm run tauri -w @cadpad/desktop -- build --ci --bundles app --config "$STAGE/tauri-release.json"
 
           APP=target/release/bundle/macos/Cadpad.app
-          # Ad-hoc sign nested native code before the app itself.
-          find "$APP/Contents/Resources" -type f \( -name '*.dylib' -o -perm -u+x \) -print0 |
-            xargs -0 -n 1 /usr/bin/codesign --force --sign - --timestamp=none
-          /usr/bin/codesign --force --sign - --timestamp=none "$APP"
-          /usr/bin/codesign --verify --deep --strict "$APP"
+          codesign --verify --deep --strict "$APP"
+          xcrun stapler validate "$APP"
+          spctl --assess --type execute --verbose "$APP"
           echo "app=$PWD/$APP" >> "$GITHUB_OUTPUT"
 
       - name: Stage release assets
         id: assets
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         run: |
           set -euo pipefail
           VERSION='${{ steps.tag.outputs.version }}'
@@ -154,12 +196,20 @@ jobs:
           DMG="$OUT/Cadpad-$VERSION-macos-arm64.dmg"
           hdiutil create -srcfolder "$STAGE/contents" -volname "Cadpad $VERSION" \
             -fs HFS+ -format UDZO "$DMG"
+          codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$DMG"
+          xcrun notarytool submit "$DMG" --wait --timeout 60m \
+            --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER"
+          # Fails if Apple did not accept the image.
+          xcrun stapler staple "$DMG"
           hdiutil attach -readonly -nobrowse -mountpoint "$STAGE/mount" "$DMG"
           trap 'hdiutil detach "$STAGE/mount"' EXIT
           codesign --verify --deep --strict "$STAGE/mount/Cadpad.app"
           test "$(readlink "$STAGE/mount/Applications")" = /Applications
-          # Checksum of the uploaded bytes; nothing here is signed with a Developer ID.
-          (cd "$OUT" && shasum -a 256 "Cadpad-$VERSION-macos-arm64.dmg" > SHA256SUMS.txt)
+          # What installed copies download. latest.json is made from its signature.
+          UPDATE="Cadpad-$VERSION-macos-arm64.app.tar.gz"
+          cp "$APP.tar.gz" "$OUT/$UPDATE"
+          cp "$APP.tar.gz.sig" "$OUT/$UPDATE.sig"
+          (cd "$OUT" && shasum -a 256 "Cadpad-$VERSION-macos-arm64.dmg" "$UPDATE" > SHA256SUMS.txt)
           echo "dir=$OUT" >> "$GITHUB_OUTPUT"
           ls -lh "$OUT"
 
@@ -187,9 +237,8 @@ jobs:
 
           macOS arm64 candidate built from \`$TAG\`.
 
-          - Ad-hoc signed locally in CI (not Developer ID / notarized yet)
+          - Signed with a Developer ID and notarized by Apple
           - Open the disk image and drag Cadpad into Applications on Apple Silicon
-          - Auto-update notifications are not wired yet
 
           Built by GitHub Actions run ${{ github.run_id }}.
           EOF
@@ -200,6 +249,12 @@ jobs:
             --notes-file "$NOTES" \
             --verify-tag \
             "${{ steps.assets.outputs.dir }}"/*
+
+      - name: Remove signing keys
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary.p8"
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
 
       - name: Upload workflow artifacts
         if: github.event_name == 'workflow_dispatch'
@@ -264,6 +319,9 @@ jobs:
         run: npm ci
 
       - name: Build installers
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           cargo build --locked --release -p cadpad-core -p cadpad-mcp -p cadpad-candidate-worker --bins
@@ -308,9 +366,10 @@ jobs:
           path: release-assets/*
           if-no-files-found: error
 
-  # The macOS job writes the notes for macOS. This adds the other systems once.
-  other-platform-notes:
-    name: Release notes for Windows and Linux
+  # Runs last: a draft without latest.json is not finished, because installed
+  # copies would not be offered it. The notes for Windows and Linux are added once.
+  finish-draft:
+    name: Update manifest and release notes
     needs: other-platforms
     if: github.event_name == 'push'
     runs-on: ubuntu-22.04
@@ -320,7 +379,22 @@ jobs:
       GH_REPO: ${{ github.repository }}
       TAG: ${{ github.ref_name }}
     steps:
-      - run: |
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ github.ref_name }}
+          persist-credentials: false
+
+      - name: Add latest.json
+        run: |
+          set -euo pipefail
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+          gh release download "$TAG" --pattern '*.sig' --dir signatures
+          node scripts/update_manifest.mjs "$TAG" "$GH_REPO" signatures > latest.json
+          gh release upload "$TAG" latest.json --clobber
+
+      - name: Add notes for Windows and Linux
+        run: |
           set -euo pipefail
           test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
           gh release view "$TAG" --json body --jq .body > notes.md

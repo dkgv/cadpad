@@ -241,13 +241,11 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
     )?;
     let help = menu(
         "&Help",
-        &[&MenuItem::with_id(
-            app,
-            "cadpad.about",
-            "&About Cadpad",
-            true,
-            None::<&str>,
-        )?],
+        &[
+            &action("check-updates", "Check for &Updates…")?,
+            &line()?,
+            &MenuItem::with_id(app, "cadpad.about", "&About Cadpad", true, None::<&str>)?,
+        ],
     )?;
     // Never given to the window: Cadpad's header shows it, so the window has one
     // row for the menu and the toolbar. The page also runs the shortcuts.
