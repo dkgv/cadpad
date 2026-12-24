@@ -1001,8 +1001,10 @@ textarea,
 .app-status-bar .is-working .status-signal-dot{background:var(--blue);animation:pulse 1.3s ease-in-out infinite}
 .app-status-bar .is-warn .status-signal-dot{background:#d9822b}
 .app-status-bar .is-error .status-signal-dot{background:#d14343}
-.app-status-bar .footer-unit{flex:none;min-height:0;padding:2px 6px;border:1px solid var(--border);border-radius:5px;background:var(--surface);color:var(--text-strong);font:inherit;font-size:11px;font-weight:600;line-height:1.2}
-.app-status-bar .footer-unit:hover{background:var(--hover);border-color:var(--selected-border);color:var(--selected-text)}
+.app-status-bar .footer-unit{display:flex;flex:none;gap:1px;padding:2px;border-radius:6px;background:color-mix(in srgb,var(--text) 8%,transparent)}
+.app-status-bar .footer-unit button{min-height:0;padding:1px 7px;border:0;border-radius:4px;background:transparent;color:var(--muted);font:inherit;font-size:11px;font-weight:500;line-height:1.3}
+.app-status-bar .footer-unit button:hover{color:var(--text)}
+.app-status-bar .footer-unit button[aria-pressed="true"]{background:var(--surface);color:var(--text);box-shadow:0 1px 2px rgb(0 0 0/.16)}
 .app-status-bar .footer-left{display:flex;align-items:center;gap:8px;min-width:0;white-space:nowrap;overflow:hidden}
 .app-status-bar .footer-meta{font-variant-numeric:tabular-nums}
 .app-status-bar .footer-left>.footer-meta:not(.footer-timing){flex:none}
@@ -1014,7 +1016,7 @@ textarea,
 @media(prefers-color-scheme:dark){
 .app-status-bar{box-shadow:none}
 .app-status-bar .status-indicator-trigger{background:var(--chrome-2)}
-.app-status-bar .footer-unit{background:var(--chrome-2)}
+  .app-status-bar .footer-unit button[aria-pressed="true"]{background:color-mix(in srgb,var(--text) 18%,transparent);box-shadow:none}
 }
 .builder-status-slot{position:absolute;left:50%;bottom:16px;transform:translateX(-50%);z-index:9;display:flex;flex-direction:column;align-items:center;gap:6px;pointer-events:none}.builder-status-slot>*{pointer-events:auto}.builder-reconciling{font-size:11px;padding:3px 10px;border-radius:11px;background:color-mix(in srgb,var(--surface) 94%,transparent);border:1px solid var(--border)}.builder-notice{display:flex;align-items:center;gap:10px;padding:6px 8px 6px 14px;font-size:12px;color:var(--text);background:color-mix(in srgb,var(--surface) 94%,transparent);backdrop-filter:blur(20px);border:1px solid var(--border);border-radius:11px;box-shadow:var(--shadow);max-width:min(640px,calc(100% - 40px))}.builder-notice button{font-size:11px;min-height:24px;padding:2px 9px}.builder-info{color:var(--muted)}.builder-info .icon-button{border:0;background:transparent;min-height:22px;width:22px;padding:0}
 

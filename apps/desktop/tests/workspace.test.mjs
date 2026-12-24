@@ -887,11 +887,11 @@ test('settings consolidate provider and MCP settings in the Agent tab',async()=>
   assert.equal(tabs()[4].getAttribute('aria-selected'),'true','Arrow keys wrap to the last tab');
   assert.equal(panel('storage').hidden,false);assert.equal(panel('agent').hidden,true);
   await click(tabs()[1]);
-  const lengthSelect=panel('units').querySelector('select'),footerUnit=document.querySelector('.footer-unit');
-  assert.equal(lengthSelect.value,'mm');assert.equal(footerUnit.textContent,'Millimetres');
+  const lengthSelect=panel('units').querySelector('select'),footerUnit=()=>document.querySelector('.footer-unit [aria-pressed="true"]'),unitButton=unit=>document.querySelector(`.footer-unit [aria-label="${unit}"]`);
+  assert.equal(lengthSelect.value,'mm');assert.equal(footerUnit().textContent,'mm');
   await setValue(lengthSelect,'in','change');
-  assert.equal(footerUnit.textContent,'Inches','Settings and the footer share one length unit');
-  await click(footerUnit);
+  assert.equal(footerUnit().textContent,'in','Settings and the footer share one length unit');
+  await click(unitButton(footerUnit().textContent==='mm'?'Inches':'Millimetres'));
   assert.equal(lengthSelect.value,'mm','The footer toggle updates Settings');
   await click(document.querySelector('[aria-label="Close settings"]'));
   await act(async()=>harness.menu.onmessage('settings'));await flush(30);
