@@ -85,7 +85,7 @@ impl Core {
 fn bake_parameters(inputs: &mut Inputs, mut document: Document) -> Result<()> {
     let mut changed = false;
     for plain_only in [true, false] {
-        let compiled = serde_json::to_value(document.compile()?.parameters)?;
+        let compiled = serde_json::to_value(document.compile_with_sources(&inputs.files)?.parameters)?;
         let mut stale = inputs.parameters.clone();
         if let Some(values) = stale.as_object_mut() {
             values.retain(|name, value| {
@@ -205,6 +205,25 @@ mod tests {
         assert_eq!(values["w"]["value"], 14.0);
         assert_eq!(values["half"]["value"], 7.0);
         assert!(baked.parameters["half"].expression.is_some());
+    }
+
+    #[test]
+    fn writes_changed_parameters_into_a_model_with_a_generator() {
+        use crate::native_views::tests::{GENERATOR_SOURCE, generator_document};
+        let digest = portable::bytes_hash(GENERATOR_SOURCE.as_bytes());
+        let document = generator_document(&digest);
+        let text = String::from_utf8(document.to_bytes().unwrap()).unwrap();
+        let mut inputs = inputs(&[("model.cadpad", text)]);
+        inputs.files.insert(
+            crate::native::generator::managed_path(&digest),
+            GENERATOR_SOURCE.into(),
+        );
+        inputs.parameters = json!({"w": {"value": 14.0, "unit": "mm"}});
+        bake_parameters(&mut inputs, document).unwrap();
+        let baked = Document::parse(inputs.files["model.cadpad"].as_bytes()).unwrap();
+        let values = baked.compile_with_sources(&inputs.files).unwrap().parameters;
+        let values = serde_json::to_value(values).unwrap();
+        assert_eq!(values["w"]["value"], 14.0);
     }
 
     #[test]

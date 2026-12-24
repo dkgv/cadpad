@@ -669,7 +669,8 @@ fn publish_generator_sidecars(root: &Path, inputs: &Inputs) -> Result<BTreeSet<S
         let canonical = document.to_bytes()?;
         if path == inputs.entry_point && canonical.as_slice() == source.as_bytes() {
             crate::native::store::save_with_generators(
-                &root.join(&path),
+                root,
+                &path,
                 &document,
                 &inputs.files,
             )?;

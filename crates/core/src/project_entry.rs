@@ -104,10 +104,12 @@ fn catalog_files(sources: &std::collections::BTreeMap<String, String>) -> Vec<Va
         std::collections::BTreeMap<_, _>,
     ) = sources
         .iter()
+        // Generator sources back the models that use them; they are not rows.
+        .filter(|(path, _)| !crate::cadpack::is_managed_generator_path(path))
         .map(|(path, source)| (path.clone(), source.clone()))
         .partition(|(path, _)| crate::native::project::is_native_path(path));
     let mut files = legacy_catalog_entries(&legacy);
-    files.extend(native_catalog_files(&native));
+    files.extend(native_catalog_files(&native, sources));
     files.sort_by(|a, b| {
         a["path"]
             .as_str()
@@ -231,12 +233,16 @@ fn native_catalog_metadata(
     })
 }
 
-fn native_catalog_files(sources: &std::collections::BTreeMap<String, String>) -> Vec<Value> {
+/// `sources` also carries the generator sources the `native` models compile with.
+fn native_catalog_files(
+    native: &std::collections::BTreeMap<String, String>,
+    sources: &std::collections::BTreeMap<String, String>,
+) -> Vec<Value> {
     let mut files = Vec::new();
-    for (path, source) in sources {
+    for (path, source) in native {
         let entry = match crate::native::Document::parse(source.as_bytes()) {
             Ok(document) => {
-                let compile_error = document.compile().err();
+                let compile_error = document.compile_with_sources(sources).err();
                 let available = compile_error.is_none();
                 let diagnostic = compile_error.as_ref().map(|error| error.to_string());
                 let metadata = native_catalog_metadata(
@@ -612,7 +618,7 @@ impl Core {
         if crate::native::project::is_native_path(&entry) {
             let relative = entry.clone();
             let root = directory.clone();
-            let (document, digest) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let (document, compiled, digest) = tokio::task::spawn_blocking(move || -> Result<_> {
                 crate::validate_path(&relative)?;
                 let root = root.canonicalize()?;
                 let path = portable::checked_path(&root, &relative)?;
@@ -625,11 +631,18 @@ impl Core {
                 }
                 let bytes = std::fs::read(&path)?;
                 let digest = portable::bytes_hash(&bytes);
-                Ok((crate::native::Document::parse(&bytes)?, digest))
+                let document = crate::native::Document::parse(&bytes)?;
+                let mut sources = std::collections::BTreeMap::new();
+                crate::native::project::collect_generator_sources(
+                    std::slice::from_ref(&document),
+                    &root,
+                    &mut sources,
+                )?;
+                let compiled = document.compile_with_sources(&sources)?;
+                Ok((document, compiled, digest))
             })
             .await
             .map_err(|_| Error::domain("IO_ERROR", "Could not read native model"))??;
-            let compiled = document.compile()?;
             let option = json!({
                 "id": "$native",
                 "label": document.name,
@@ -702,14 +715,17 @@ impl Core {
             .collect::<Vec<_>>();
         let legacy = sources
             .iter()
-            .filter(|(path, _)| !crate::native::project::is_native_path(path))
+            .filter(|(path, _)| {
+                !crate::native::project::is_native_path(path)
+                    && !crate::cadpack::is_managed_generator_path(path)
+            })
             .map(|(path, source)| (path.clone(), source.clone()))
             .collect::<std::collections::BTreeMap<_, _>>();
         let mut files = Vec::new();
         for (path, source) in &native {
             match crate::native::Document::parse(source.as_bytes()) {
                 Ok(document) => {
-                    let compile_error = document.compile().err();
+                    let compile_error = document.compile_with_sources(&sources).err();
                     let available = compile_error.is_none();
                     let diagnostic = compile_error.as_ref().map(|error| error.to_string());
                     let metadata = native_catalog_metadata(
@@ -1652,7 +1668,7 @@ impl Core {
                         .files
                         .get(entry)
                         .and_then(|source| crate::native::Document::parse(source.as_bytes()).ok())
-                        .and_then(|document| document.compile().ok())
+                        .and_then(|document| document.compile_with_sources(&inputs.files).ok())
                         .and_then(|compiled| serde_json::to_value(compiled.parameters).ok())
                         .unwrap_or_else(|| json!({}));
                 }
@@ -1956,7 +1972,11 @@ impl Core {
             if fingerprint == Some(observed.as_str()) {
                 return Ok(json!({"unchanged":true,"fingerprint":observed}));
             }
-            let mut index = json!({"files": catalog_files(&sources)});
+            let indexed = sources.clone();
+            let files = tokio::task::spawn_blocking(move || catalog_files(&indexed))
+                .await
+                .map_err(|_| Error::domain("IO_ERROR", "Could not index project source"))?;
+            let mut index = json!({"files": files});
             // Preview the exact disk text that was indexed, including new files.
             if let Some(files) = index["files"].as_array_mut() {
                 for file in files {
@@ -1992,7 +2012,10 @@ impl Core {
     }
     pub async fn index_project_folder(&self, directory: PathBuf) -> Result<Value> {
         let sources = Self::catalog_sources(directory).await?;
-        Ok(json!({"files": catalog_files(&sources)}))
+        let files = tokio::task::spawn_blocking(move || catalog_files(&sources))
+            .await
+            .map_err(|_| Error::domain("IO_ERROR", "Could not index project source"))?;
+        Ok(json!({"files": files}))
     }
     async fn catalog_sources(
         directory: PathBuf,
@@ -2026,6 +2049,20 @@ impl Core {
                 !source.starts_with("# Generated Cadpad entry point.")
                     && source.as_str() != portable::PROJECT_BROWSER_SOURCE
             });
+            // The store is hidden from the scan above. A damaged store must not
+            // hide the catalog: the affected models report their own source.
+            let documents: Vec<_> = sources
+                .iter()
+                .filter(|(path, _)| crate::native::project::is_native_path(path))
+                .filter_map(|(_, source)| crate::native::Document::parse(source.as_bytes()).ok())
+                .collect();
+            for document in &documents {
+                let _ = crate::native::project::collect_generator_sources(
+                    std::slice::from_ref(document),
+                    &root,
+                    &mut sources,
+                );
+            }
             Ok(sources)
         })
         .await
@@ -2239,7 +2276,7 @@ mod native_catalog_tests {
             "import cadquery as cq\ndef build(context):\n    pass\n".into(),
         );
         sources.insert("broken.cadpad".into(), "{not json".into());
-        let files = native_catalog_files(&sources);
+        let files = native_catalog_files(&sources, &sources);
         let entry = files
             .iter()
             .find(|entry| entry["path"] == "cad/bracket.cadpad")

@@ -853,24 +853,43 @@ pub fn read_file_inputs(path: &Path) -> Result<Inputs> {
     read_file_inputs_with_blobs(path).map(|(inputs, _)| inputs)
 }
 
+/// Nearest folder at or above `directory` that holds a project manifest, or
+/// `directory` itself when the model is not part of a project.
+fn project_root(directory: &Path) -> &Path {
+    directory
+        .ancestors()
+        .find(|folder| folder.join(crate::cadpack::PROJECT_MANIFEST_PATH).is_file())
+        .unwrap_or(directory)
+}
+
 /// Include managed generator sidecars in the revision inputs so their bytes are
 /// captured, digested and archived with the model. Discovery still never
 /// executes them. Missing or changed bytes stay out of the map (or fail digest
 /// verification at compile), so nothing runs unverified.
-fn collect_generator_sources(
+///
+/// The store belongs to the project, which may be a parent of `directory` when
+/// a nested model is opened directly. A store beside the model is still read.
+pub(crate) fn collect_generator_sources(
     documents: &[Document],
-    root: &Path,
-    inputs: &mut Inputs,
+    directory: &Path,
+    files: &mut std::collections::BTreeMap<String, String>,
 ) -> Result<()> {
-    let store = super::store::ManagedStore::open(root)?;
-    for digest in super::store::referenced_digests(documents) {
+    let digests = super::store::referenced_digests(documents);
+    if digests.is_empty() {
+        return Ok(());
+    }
+    let root = project_root(directory);
+    let project = super::store::ManagedStore::open(root)?;
+    let local = super::store::ManagedStore::open(directory)?;
+    for digest in digests {
         let path = super::generator::managed_path(&digest);
-        if inputs.files.contains_key(&path) {
+        if files.contains_key(&path) {
             continue;
         }
+        let store = if project.contains(&digest) { &project } else { &local };
         match store.read(&digest) {
             Ok(text) => {
-                inputs.files.insert(path, text);
+                files.insert(path, text);
             }
             // Missing or changed bytes stay out of the revision: compile fails
             // closed with the digest mismatch instead of running new code.
@@ -933,7 +952,7 @@ pub fn read_file_inputs_with_blobs(
     }
     // Managed sidecars are captured before the entry compiles so generator
     // digests resolve against revision bytes.
-    collect_generator_sources(&documents, &root, &mut inputs)?;
+    collect_generator_sources(&documents, &root, &mut inputs.files)?;
     let compiled = document.compile_with_sources(&inputs.files)?;
     inputs.parameters = serde_json::to_value(compiled.parameters)?;
     inputs.dependencies = std::collections::BTreeMap::from([

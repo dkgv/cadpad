@@ -428,17 +428,18 @@ pub(crate) fn publish_managed_sources(
 /// Publish sidecars, then save the model JSON. Publishing dependencies first
 /// means an interruption leaves a complete old revision or a complete new one:
 /// a sidecar without a reference is an orphan to reclaim, never a broken model.
+///
+/// `root` is the project folder and `entry` the model's path inside it, so a
+/// nested model shares the project's store instead of creating its own.
 pub fn save_with_generators(
-    path: &Path,
+    root: &Path,
+    entry: &str,
     document: &Document,
     sources: &BTreeMap<String, String>,
 ) -> Result<Vec<String>> {
-    let root = path.parent().ok_or_else(|| {
-        Error::domain("INVALID_REQUEST", "Native document has no parent directory")
-    })?;
     let store = ManagedStore::open(root)?;
     let published = publish(&store, document, sources)?;
-    super::project::save(path, document)?;
+    super::project::save(&root.join(entry), document)?;
     Ok(published)
 }
 

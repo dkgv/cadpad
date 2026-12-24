@@ -265,7 +265,8 @@ impl crate::Core {
                 let canonical = document.to_bytes()?;
                 if has_generators && canonical.as_slice() == content.as_bytes() {
                     crate::native::store::save_with_generators(
-                        &root.join(&entry),
+                        &root,
+                        &entry,
                         &document,
                         &managed_sources,
                     )?;
@@ -460,6 +461,63 @@ pub(crate) mod tests {
         drop(all);
         // Nothing is left to save once the view matches the folder.
         assert!(!core.save_native_view(&opened.workspace_id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn nested_generator_model_uses_the_project_store_and_lists_as_available() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let entry = "tensioner/model.cadpad";
+        std::fs::create_dir_all(root.join("tensioner")).unwrap();
+        let starter = crate::native::project::starter("Model");
+        crate::native::project::save(&root.join(entry), &starter).unwrap();
+        portable::initialize_folder(&root, entry).unwrap();
+        let digest = portable::bytes_hash(GENERATOR_SOURCE.as_bytes());
+        let managed = crate::native::generator::managed_path(&digest);
+        let sources = std::collections::BTreeMap::from([(
+            managed.clone(),
+            GENERATOR_SOURCE.to_owned(),
+        )]);
+        crate::native::store::save_with_generators(
+            &root,
+            entry,
+            &generator_document(&digest),
+            &sources,
+        )
+        .unwrap();
+        assert!(root.join(&managed).is_file());
+        assert!(!root.join("tensioner/.cadpad").exists());
+
+        // Opening the nested file directly still finds the project's store.
+        let inputs = crate::native::project::read_file_inputs(&root.join(entry)).unwrap();
+        assert!(inputs.files.contains_key(&managed));
+
+        let core = Core::open(
+            temp.path().join("app"),
+            WorkerConfig::bundled("unused".into()),
+        )
+        .await
+        .unwrap();
+        let index = core.index_project_folder(root.clone()).await.unwrap();
+        let files = index["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1, "generator sources are not listed: {files:?}");
+        assert_eq!(files[0]["path"], entry);
+        assert_eq!(files[0]["diagnostic"], json!(null));
+        assert_eq!(files[0]["native"]["available"], true);
+        core.analyze_project_entry(root.clone(), entry.into())
+            .await
+            .unwrap();
+
+        // A source that really is missing is still reported.
+        std::fs::remove_file(root.join(&managed)).unwrap();
+        let index = core.index_project_folder(root.clone()).await.unwrap();
+        assert_eq!(index["files"][0]["native"]["available"], false);
+        assert!(
+            index["files"][0]["diagnostic"]
+                .as_str()
+                .unwrap()
+                .contains("is missing from this project")
+        );
     }
 
     #[tokio::test]
