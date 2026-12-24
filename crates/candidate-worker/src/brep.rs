@@ -1743,6 +1743,32 @@ pub(crate) fn bounds_inside(
     Ok(shared.map(|shared| crate::primitives::Shape::Brep(Box::new(shared)).bounds()))
 }
 
+/// Volume shared by `a` and `b`, with `b` turned and then moved into the frame
+/// of `a`. 0 when they share none.
+pub(crate) fn common_volume(
+    a: &crate::primitives::Shape,
+    b: &crate::primitives::Shape,
+    rotation: Mat3,
+    translation: [f64; 3],
+) -> Result<f64, WorkerError> {
+    let unsupported = |shape: &crate::primitives::Shape| {
+        WorkerError::new(
+            "UNSUPPORTED_OPERATION",
+            format!("a {} cannot be converted to a solid", shape.kind()),
+        )
+    };
+    let a_solid = crate::brep_build::to_brep(a).ok_or_else(|| unsupported(a))?;
+    let b_solid = crate::brep_build::to_placed_brep(b, rotation, translation)
+        .ok_or_else(|| unsupported(b))?;
+    let shared = try_brep_boolean(
+        &a_solid,
+        &b_solid,
+        cadpad_kernel::boolean::BooleanOp::Common,
+        "interference",
+    )?;
+    Ok(shared.map_or(0.0, |shared| shared.volume()))
+}
+
 /// Run a boolean on converted operands; `None` is an empty result.
 fn try_brep_boolean(
     a: &BrepShape,

@@ -212,3 +212,34 @@ fn candidate_thumbnail_returns_binary_stl_for_all_or_one_part() {
     assert_eq!(subset_parts.len(), 1);
     assert_eq!(subset_parts["b"], parts["b"]);
 }
+
+#[test]
+fn candidate_interference_pairs_use_the_requested_poses() {
+    let mut worker = Worker::new(temp_cache("pairs"), "gen-inspect-thumbnail".to_owned());
+    let build = request(
+        &mut worker,
+        "build",
+        json!({"plan": two_box_plan([30.0, 0.0, 0.0]), "generate_mesh": false}),
+    );
+    assert!(build.get("error").is_none(), "{build}");
+    let mut check = |poses: Value| {
+        let reply = request(
+            &mut worker,
+            "inspect",
+            json!({"query": "interference", "pairs": [["a", "b"]], "poses": poses, "pose_version": 1}),
+        );
+        assert!(reply.get("error").is_none(), "{reply}");
+        reply["result"]["pairs"][0].clone()
+    };
+    let still = check(json!({}));
+    assert_eq!(still["interfering"], false, "{still}");
+    assert!((still["distance_mm"].as_f64().unwrap() - 20.0).abs() < 1e-6);
+    // b turned a quarter about z covers x -10..0, then moves 15 along x.
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let moved = check(json!({
+        "b": {"position": [15.0, 0.0, 0.0], "quaternion": [0.0, 0.0, half, half]}
+    }));
+    assert_eq!(moved["interfering"], true, "{moved}");
+    let volume = moved["intersection_volume_mm3"].as_f64().unwrap();
+    assert!((volume - 500.0).abs() < 1e-3, "{moved}");
+}

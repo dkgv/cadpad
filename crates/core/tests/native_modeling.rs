@@ -7716,3 +7716,122 @@ async fn model_history_reopens_old_versions_without_changing_the_model() {
     assert_eq!(now["revision"], after["revision"]);
     assert_eq!(now["model"], after["model"]);
 }
+
+#[tokio::test]
+async fn check_interference_measures_pairs_on_the_real_solids() {
+    let temp = tempfile::tempdir().unwrap();
+    // A plate with a 20 mm hole. A 16 mm pin stands clear in the hole of one
+    // plate and is shifted 3 mm into the wall of the other.
+    let document = json!({
+        "schema":"cadpad.native/1","version":1,"name":"Fit","units":"mm",
+        "parts":[
+            {"id":"part:plate","name":"plate","features":[
+                {"id":"feat:base","kind":"box","params":{"size":[40,40,10],"anchor":"center"}},
+                {"id":"feat:pocket","kind":"hole","params":{"diameter":20,"at":[0,0]}}
+            ]},
+            {"id":"part:pin","name":"pin","features":[
+                {"id":"feat:pin","kind":"cylinder","params":{"diameter":16,"height":10,"at":[0,0,-5],"axis":"z"}}
+            ]}
+        ],
+        "occurrences":[
+            {"id":"occ:plate","name":"plate","part":"part:plate"},
+            {"id":"occ:clear_pin","name":"clear_pin","part":"part:pin"},
+            {"id":"occ:tight_pin","name":"tight_pin","part":"part:pin","position":[3,0,0]}
+        ],
+        "outputs":[{"id":"out:fit","occurrences":["occ:plate","occ:clear_pin","occ:tight_pin"]}]
+    });
+    let path = temp.path().join("fit.cadpad");
+    let document = cadpad_core::native::Document::from_value(document).unwrap();
+    cadpad_core::native::project::save(&path, &document).unwrap();
+    let core = core(temp.path()).await;
+    let opened = core.open_native(&path, "test").await.unwrap();
+    let job = build(
+        &core,
+        &opened.workspace_id,
+        &opened.base_revision,
+        &opened.draft.id,
+    )
+    .await;
+    let revision = job.resulting_revision.unwrap();
+    let context = cadpad_core::tools::ToolContext {
+        actor: "test".into(),
+    };
+    let check = |pairs: Value| {
+        core.dispatch(
+            &context,
+            "check_interference",
+            json!({"workspace_id":opened.workspace_id,"revision":revision,"pose_version":0,"pairs":pairs}),
+        )
+    };
+    // The repeated pair is checked once, and an occurrence ID names its instance.
+    let reply = check(json!([
+        ["plate", "clear_pin"],
+        ["occ:tight_pin", "plate"],
+        ["clear_pin", "plate"]
+    ]))
+    .await
+    .unwrap();
+    let pairs = reply["exact"]["pairs"].as_array().unwrap();
+    assert_eq!(pairs.len(), 2, "{reply}");
+    assert_eq!(pairs[0]["interfering"], false, "{reply}");
+    assert_eq!(pairs[0]["intersection_volume_mm3"], 0.0, "{reply}");
+    let gap = pairs[0]["distance_mm"].as_f64().unwrap();
+    assert!((gap - 2.0).abs() < 0.05, "{reply}");
+    assert_eq!(pairs[1]["instances"], json!(["tight_pin", "plate"]));
+    assert_eq!(pairs[1]["interfering"], true, "{reply}");
+    assert_eq!(pairs[1]["distance_mm"], 0.0, "{reply}");
+    // Pin area outside the hole: circles of radius 8 and 10, centres 3 apart.
+    let (r, h, d) = (8.0_f64, 10.0_f64, 3.0_f64);
+    let lens = r * r * ((d * d + r * r - h * h) / (2.0 * d * r)).acos()
+        + h * h * ((d * d + h * h - r * r) / (2.0 * d * h)).acos()
+        - 0.5 * ((-d + r + h) * (d + r - h) * (d - r + h) * (d + r + h)).sqrt();
+    let expected = (std::f64::consts::PI * r * r - lens) * 10.0;
+    let volume = pairs[1]["intersection_volume_mm3"].as_f64().unwrap();
+    assert!((volume - expected).abs() < 0.01, "{volume} vs {expected}");
+
+    let error = check(json!([["plate", "gear"]])).await.unwrap_err().to_string();
+    assert!(
+        error.contains("`gear`") && error.contains("`clear_pin`, `plate`, `tight_pin`"),
+        "{error}"
+    );
+    let error = check(json!([{"a":"plate","b":"clear_pin"}]))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(r#"[["frame", "gear"]]"#), "{error}");
+
+    // The inspect tool keeps the distance beside the entities it measured.
+    let distance = core
+        .dispatch(
+            &context,
+            "inspect",
+            json!({"workspace_id":opened.workspace_id,"revision":revision,"query":"distance","entities":[
+                {"revision":revision,"instance_id":"plate","entity_id":"part:0"},
+                {"revision":revision,"instance_id":"clear_pin","entity_id":"part:0"}
+            ]}),
+        )
+        .await
+        .unwrap();
+    assert!((distance["distance"].as_f64().unwrap() - 2.0).abs() < 0.05, "{distance}");
+
+    // A feature named without its `feat:` prefix is still found.
+    let native = core
+        .dispatch(
+            &context,
+            "get_native_document",
+            json!({"workspace_id":opened.workspace_id,"revision":revision}),
+        )
+        .await
+        .unwrap();
+    let edited = core
+        .dispatch(
+            &context,
+            "edit_native",
+            json!({"workspace_id":opened.workspace_id,"revision":revision,
+                "document_digest":native["document_digest"],
+                "edit":{"kind":"update_feature","part":"part:plate","feature":"pocket","params":{"diameter":24}}}),
+        )
+        .await
+        .unwrap();
+    assert!(edited["changes"].to_string().contains("feat:pocket"), "{edited}");
+}

@@ -795,26 +795,6 @@ fn support_world(shape: &Shape, pose: Pose, direction: [f64; 3]) -> [f64; 3] {
     pose.point(support_local(shape, local_direction))
 }
 
-pub(crate) fn occurrence_overlap_volume(
-    a: &BuiltOccurrence,
-    b: &BuiltOccurrence,
-) -> Result<f64, String> {
-    let a_entity = PlanEntity {
-        label: String::new(),
-        kind: EntityKind::Part,
-        occurrence: a,
-    };
-    let b_entity = PlanEntity {
-        label: String::new(),
-        kind: EntityKind::Part,
-        occurrence: b,
-    };
-    overlap_volume(&a_entity, &b_entity).map_err(|error| match error {
-        EvalError::UnsupportedPrimitive => "Unsupported overlap primitive".to_owned(),
-        EvalError::Message(message) => message,
-    })
-}
-
 fn norm(v: [f64; 3]) -> f64 {
     dot(v, v).sqrt()
 }

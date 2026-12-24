@@ -8,6 +8,7 @@
 pub mod booleans;
 pub mod brep;
 pub mod brep_build;
+pub(crate) mod clearance;
 pub mod compound;
 pub mod cpdb;
 pub mod extrude_cut;

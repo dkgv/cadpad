@@ -294,13 +294,16 @@ pub struct InspectedEntity {
 pub struct ExactPair {
     pub instances: [String; 2],
     pub distance_mm: f64,
-    pub intersection_volume_mm3: f64,
+    /// Null when the parts overlap but the shared volume could not be computed.
+    pub intersection_volume_mm3: Option<f64>,
     pub interfering: bool,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct InterferenceData {
     pub pairs: Vec<ExactPair>,
     pub kernel_tolerance_mm: f64,
+    /// Largest error of a distance measured on curved surfaces.
+    pub distance_tolerance_mm: f64,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct ExactInterference {
@@ -312,9 +315,20 @@ pub struct ExactInterference {
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum InspectionData {
-    Entities { entities: Vec<InspectedEntity> },
-    Distance { distance: f64 },
+    // Measurements also list their entities, so they are matched first.
+    Distance {
+        distance: f64,
+        /// Closest point on each entity, when known.
+        #[serde(default)]
+        points: Vec<[f64; 3]>,
+    },
+    Overlap {
+        interferes: bool,
+        /// Null when the parts overlap but the volume could not be computed.
+        overlap_volume: Option<f64>,
+    },
     Interference(InterferenceData),
+    Entities { entities: Vec<InspectedEntity> },
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct InspectionReply {

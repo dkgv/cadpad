@@ -96,6 +96,19 @@ impl LocalMesh {
         }
     }
 
+    /// The surface with corners shared between faces, for measuring.
+    pub(crate) fn welded(&self) -> cadpad_core::mates::types::Mesh {
+        let soup = self
+            .triangles
+            .chunks_exact(3)
+            .map(|triangle| {
+                [triangle[0], triangle[1], triangle[2]]
+                    .map(|index| self.vertices[index as usize].map(|value| value as f32))
+            })
+            .collect::<Vec<_>>();
+        cadpad_core::mates::types::Mesh::from_soup(&soup)
+    }
+
     fn add_oriented_triangle(&mut self, a: u32, b: u32, c: u32, desired: [f64; 3]) {
         let pa = self.vertices[a as usize];
         let pb = self.vertices[b as usize];

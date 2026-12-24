@@ -10587,8 +10587,12 @@
                 "type": "boolean"
               },
               "intersection_volume_mm3": {
+                "description": "Null when the parts overlap but the shared volume could not be computed.",
                 "format": "double",
-                "type": "number"
+                "type": [
+                  "number",
+                  "null"
+                ]
               }
             },
             "required": [
@@ -11161,6 +11165,56 @@
             "anyOf": [
               {
                 "properties": {
+                  "distance": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "points": {
+                    "default": [],
+                    "description": "Closest point on each entity, when known.",
+                    "items": {
+                      "items": {
+                        "format": "double",
+                        "type": "number"
+                      },
+                      "maxItems": 3,
+                      "minItems": 3,
+                      "type": "array"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "distance",
+                  "points"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "interferes": {
+                    "type": "boolean"
+                  },
+                  "overlap_volume": {
+                    "description": "Null when the parts overlap but the volume could not be computed.",
+                    "format": "double",
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "interferes",
+                  "overlap_volume"
+                ],
+                "type": "object"
+              },
+              {
+                "$ref": "#/$defs/InterferenceData"
+              },
+              {
+                "properties": {
                   "entities": {
                     "items": {
                       "$ref": "#/$defs/InspectedEntity"
@@ -11172,21 +11226,6 @@
                   "entities"
                 ],
                 "type": "object"
-              },
-              {
-                "properties": {
-                  "distance": {
-                    "format": "double",
-                    "type": "number"
-                  }
-                },
-                "required": [
-                  "distance"
-                ],
-                "type": "object"
-              },
-              {
-                "$ref": "#/$defs/InterferenceData"
               }
             ],
             "properties": {
@@ -11246,6 +11285,11 @@
           },
           "InterferenceData": {
             "properties": {
+              "distance_tolerance_mm": {
+                "description": "Largest error of a distance measured on curved surfaces.",
+                "format": "double",
+                "type": "number"
+              },
               "kernel_tolerance_mm": {
                 "format": "double",
                 "type": "number"
@@ -11259,7 +11303,8 @@
             },
             "required": [
               "pairs",
-              "kernel_tolerance_mm"
+              "kernel_tolerance_mm",
+              "distance_tolerance_mm"
             ],
             "type": "object"
           },
@@ -63277,7 +63322,7 @@
       }
     },
     {
-      "description": "Check 1..64 named instance pairs at an explicit revision and settled pose version. Exact BRep distances/intersection volumes are enabled by default. Optional conservative proxy results identify their clearance expansion and explicitly ignored pairs. Motion during the query invalidates the result; proxy contact is not proof of CAD interference.",
+      "description": "Check 1..64 instance pairs at an explicit revision and settled pose version. pairs is an array of two-name arrays, [[\"frame\",\"gear\"],[\"frame\",\"shaft\"]], using instance_id values from get_project; check all pairs in one call. pose_version comes from get_motion. Each pair returns distance_mm, intersection_volume_mm3 and interfering, measured on the real solids, so a part inside another's hole or pocket is clear. Volume is null if the overlap could not be computed. Optional conservative proxy results identify their clearance expansion and explicitly ignored pairs. Motion during the query invalidates the result; proxy contact is not proof of CAD interference.",
       "examples": [
         {
           "arguments": {
@@ -63320,6 +63365,7 @@
             "type": "boolean"
           },
           "pairs": {
+            "description": "One to 64 pairs, each an array of two instance_id strings from\nget_project, such as [[\"frame\", \"gear\"], [\"frame\", \"shaft\"]].",
             "items": {
               "items": {
                 "type": "string"
@@ -63331,6 +63377,7 @@
             "type": "array"
           },
           "pose_version": {
+            "description": "Current pose_version from get_motion; 0 for a model that has not moved.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -63393,6 +63440,11 @@
               "accuracy": {
                 "$ref": "#/$defs/Accuracy"
               },
+              "distance_tolerance_mm": {
+                "description": "Largest error of a distance measured on curved surfaces.",
+                "format": "double",
+                "type": "number"
+              },
               "kernel_tolerance_mm": {
                 "format": "double",
                 "type": "number"
@@ -63421,7 +63473,8 @@
               "accuracy",
               "units",
               "pairs",
-              "kernel_tolerance_mm"
+              "kernel_tolerance_mm",
+              "distance_tolerance_mm"
             ],
             "type": "object"
           },
@@ -63443,8 +63496,12 @@
                 "type": "boolean"
               },
               "intersection_volume_mm3": {
+                "description": "Null when the parts overlap but the shared volume could not be computed.",
                 "format": "double",
-                "type": "number"
+                "type": [
+                  "number",
+                  "null"
+                ]
               }
             },
             "required": [

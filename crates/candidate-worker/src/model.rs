@@ -394,6 +394,79 @@ struct PartDef {
     step_imports: Value,
 }
 
+/// The occurrence called `instance_id`. Its own name wins over IDs and over
+/// the name of a part that other occurrences share.
+fn find_instance<'a>(
+    model: &'a BuiltModel,
+    instance_id: &str,
+) -> Result<&'a BuiltOccurrence, WorkerError> {
+    model
+        .occurrences
+        .iter()
+        .find(|occurrence| occurrence.name == instance_id)
+        .or_else(|| {
+            model.occurrences.iter().find(|occurrence| {
+                occurrence.occurrence_id == instance_id
+                    || occurrence.plan_part_id == instance_id
+                    || occurrence.plan_part_name == instance_id
+            })
+        })
+        .ok_or_else(|| WorkerError::simple(format!("Unknown instance {instance_id}")))
+}
+
+fn measure_parts(
+    a: &BuiltOccurrence,
+    b: &BuiltOccurrence,
+    poses: Option<&Value>,
+) -> Result<crate::clearance::PairMeasure, WorkerError> {
+    use crate::clearance::{Placed, measure_pair, requested_pose};
+    measure_pair(
+        &Placed::new(a, requested_pose(a, poses)?)?,
+        &Placed::new(b, requested_pose(b, poses)?)?,
+    )
+}
+
+/// Distance and shared volume of each named instance pair at one pose.
+fn inspect_pairs(
+    model: &BuiltModel,
+    pairs: &Value,
+    poses: Option<&Value>,
+    revision: &str,
+    pose_version: u64,
+) -> Result<Value, WorkerError> {
+    use crate::clearance::{DISTANCE_TOLERANCE_MM, Placed, measure_pair, requested_pose};
+    let pairs: Vec<[String; 2]> = serde_json::from_value(pairs.clone())
+        .map_err(|_| WorkerError::simple("Interference pairs must be [name, name] arrays"))?;
+    // Prepare each instance once: one part is often checked against several.
+    let mut placed = BTreeMap::new();
+    for name in pairs.iter().flatten() {
+        if !placed.contains_key(name) {
+            let occurrence = find_instance(model, name)?;
+            let pose = requested_pose(occurrence, poses)?;
+            placed.insert(name.clone(), Placed::new(occurrence, pose)?);
+        }
+    }
+    let mut results = Vec::with_capacity(pairs.len());
+    for [a, b] in &pairs {
+        let measured = measure_pair(&placed[a], &placed[b])?;
+        results.push(json!({
+            "instances": [a, b],
+            "distance_mm": measured.distance,
+            "intersection_volume_mm3": measured.volume,
+            "interfering": measured.interfering,
+        }));
+    }
+    Ok(json!({
+        "pairs": results,
+        "kernel_tolerance_mm": TOL_MM,
+        "distance_tolerance_mm": DISTANCE_TOLERANCE_MM,
+        "revision": revision,
+        "pose_version": pose_version,
+        "accuracy": "exact",
+        "units": "mm",
+    }))
+}
+
 #[derive(Clone, Debug)]
 pub struct BuiltOccurrence {
     pub occurrence_id: String,
@@ -934,6 +1007,11 @@ impl WorkerState {
             .get("pose_version")
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        if query == "interference"
+            && let Some(pairs) = params.get("pairs")
+        {
+            return inspect_pairs(model, pairs, params.get("poses"), revision, pose_version);
+        }
         let refs = params
             .get("entities")
             .and_then(Value::as_array)
@@ -953,16 +1031,7 @@ impl WorkerState {
                 .get("entity_id")
                 .and_then(Value::as_str)
                 .unwrap_or("part:0");
-            let occurrence = model
-                .occurrences
-                .iter()
-                .find(|occurrence| {
-                    occurrence.name == instance_id
-                        || occurrence.occurrence_id == instance_id
-                        || occurrence.plan_part_id == instance_id
-                        || occurrence.plan_part_name == instance_id
-                })
-                .ok_or_else(|| WorkerError::simple(format!("Unknown instance {instance_id}")))?;
+            let occurrence = find_instance(model, instance_id)?;
             let labels = semantic_labels(occurrence, entity_id);
             let position = occurrence.pose.translation;
             if entity_id.starts_with("part:")
@@ -1050,7 +1119,8 @@ impl WorkerState {
             }
             let (distance, pair) = match (&measured[0], &measured[1]) {
                 (Measured::Part(a), Measured::Part(b)) => {
-                    crate::plan::occurrence_distance_points(a, b)
+                    let measured = measure_parts(a, b, params.get("poses"))?;
+                    (measured.distance, measured.points)
                 }
                 (a, b) => {
                     let (distance, point_a, point_b) =
@@ -1076,15 +1146,15 @@ impl WorkerState {
             if measured.len() != 2 {
                 return Err(WorkerError::simple("Interference needs two entities"));
             }
-            let volume = match (&measured[0], &measured[1]) {
-                (Measured::Part(a), Measured::Part(b)) => {
-                    crate::plan::occurrence_overlap_volume(a, b).map_err(WorkerError::simple)?
-                }
-                _ => 0.0,
+            let (Measured::Part(a), Measured::Part(b)) = (&measured[0], &measured[1]) else {
+                return Err(WorkerError::simple(
+                    "Interference compares whole parts; use entity_id part:0 for both entities",
+                ));
             };
+            let measured = measure_parts(a, b, params.get("poses"))?;
             return Ok(json!({
-                "interferes": volume > TOL_MM * TOL_MM * TOL_MM,
-                "overlap_volume": volume,
+                "interferes": measured.interfering,
+                "overlap_volume": measured.volume,
                 "entities": entities,
                 "revision": revision,
                 "pose_version": pose_version,

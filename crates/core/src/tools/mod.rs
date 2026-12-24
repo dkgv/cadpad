@@ -1029,7 +1029,7 @@ fn build_definitions() -> Vec<ToolSpec> {
         ),
         spec::<crate::motion::CheckInterference>(
             "check_interference",
-            "Check 1..64 named instance pairs at an explicit revision and settled pose version. Exact BRep distances/intersection volumes are enabled by default. Optional conservative proxy results identify their clearance expansion and explicitly ignored pairs. Motion during the query invalidates the result; proxy contact is not proof of CAD interference.",
+            "Check 1..64 instance pairs at an explicit revision and settled pose version. pairs is an array of two-name arrays, [[\"frame\",\"gear\"],[\"frame\",\"shaft\"]], using instance_id values from get_project; check all pairs in one call. pose_version comes from get_motion. Each pair returns distance_mm, intersection_volume_mm3 and interfering, measured on the real solids, so a part inside another's hole or pocket is clear. Volume is null if the overlap could not be computed. Optional conservative proxy results identify their clearance expansion and explicitly ignored pairs. Motion during the query invalidates the result; proxy contact is not proof of CAD interference.",
         ),
         spec::<Export>(
             "export",

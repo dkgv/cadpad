@@ -1198,7 +1198,15 @@ impl Core {
                 ))
             }
             "check_interference" => {
-                let args: crate::motion::CheckInterference = parse(arguments)?;
+                let args: crate::motion::CheckInterference =
+                    parse(arguments).map_err(|error| {
+                        Error::domain(
+                            error.code(),
+                            format!(
+                                "{error}. Send {{workspace_id, revision, pose_version, pairs}}, with each pair an array of two instance_id strings: \"pairs\": [[\"frame\", \"gear\"]]"
+                            ),
+                        )
+                    })?;
                 self.check_interference(&context.actor, args).await
             }
             "export" => {

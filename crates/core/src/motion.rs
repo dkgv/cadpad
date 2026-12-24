@@ -586,13 +586,74 @@ fn exact_default() -> bool {
 pub struct CheckInterference {
     pub workspace_id: String,
     pub revision: String,
+    /// Current pose_version from get_motion; 0 for a model that has not moved.
     pub pose_version: u64,
+    /// One to 64 pairs, each an array of two instance_id strings from
+    /// get_project, such as [["frame", "gear"], ["frame", "shaft"]].
     pub pairs: Vec<[String; 2]>,
     #[serde(default = "exact_default")]
     pub exact: bool,
 }
+/// Pairs by published instance name. An occurrence ID stands for its name, and
+/// a pair given twice (in either order) is checked once.
+fn instance_pairs(
+    pairs: Vec<[String; 2]>,
+    poses: &std::collections::BTreeMap<String, kinematics::Pose>,
+) -> Result<Vec<[String; 2]>> {
+    const LISTED: usize = 40;
+    let resolve = |name: String| {
+        if poses.contains_key(&name) {
+            return Ok(name);
+        }
+        if let Some(short) = name.strip_prefix("occ:")
+            && poses.contains_key(short)
+        {
+            return Ok(short.to_owned());
+        }
+        let listed = poses
+            .keys()
+            .take(LISTED)
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = poses.len().saturating_sub(LISTED);
+        let more = if more > 0 {
+            format!(" and {more} more in get_project")
+        } else {
+            String::new()
+        };
+        Err(Error::domain(
+            "INVALID_REQUEST",
+            format!("No instance is named `{name}`. Instances: {listed}{more}"),
+        ))
+    };
+    let mut unique = std::collections::HashSet::new();
+    let mut resolved = Vec::with_capacity(pairs.len());
+    for [a, b] in pairs {
+        let (a, b) = (resolve(a)?, resolve(b)?);
+        if a == b {
+            return Err(Error::domain(
+                "INVALID_REQUEST",
+                format!("A pair needs two different instances, but names `{a}` twice"),
+            ));
+        }
+        let key = if a < b {
+            (a.clone(), b.clone())
+        } else {
+            (b.clone(), a.clone())
+        };
+        if unique.insert(key) {
+            resolved.push([a, b]);
+        }
+    }
+    Ok(resolved)
+}
 impl Core {
-    pub async fn check_interference(&self, actor: &str, args: CheckInterference) -> Result<Value> {
+    pub async fn check_interference(
+        &self,
+        actor: &str,
+        mut args: CheckInterference,
+    ) -> Result<Value> {
         let _memory = self.pin_workspace(&args.workspace_id).await?;
         self.ensure_actor_active(actor)?;
         let snapshot = self.get_motion(&args.workspace_id, &args.revision).await?;
@@ -608,19 +669,7 @@ impl Core {
                 "Check 1..64 explicit instance pairs",
             ));
         }
-        let mut unique = std::collections::HashSet::new();
-        for [a, b] in &args.pairs {
-            if a == b
-                || !snapshot.evaluation.poses.contains_key(a)
-                || !snapshot.evaluation.poses.contains_key(b)
-                || !unique.insert(if a < b { (a, b) } else { (b, a) })
-            {
-                return Err(Error::domain(
-                    "INVALID_REQUEST",
-                    "Pairs must be unique distinct published instances",
-                ));
-            }
-        }
+        args.pairs = instance_pairs(args.pairs, &snapshot.evaluation.poses)?;
         let world = {
             let mut workspaces = self.workspace(&args.workspace_id).await?;
             let ws = workspaces.get_mut(&args.workspace_id).unwrap();

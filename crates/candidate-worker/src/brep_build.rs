@@ -2995,6 +2995,30 @@ fn convert_geometry(shape: &Shape) -> Option<(BrepShape, Vec<usize>)> {
     }
 }
 
+/// `shape` as a kernel solid, turned by `rotation` and then moved.
+pub(crate) fn to_placed_brep(
+    shape: &Shape,
+    rotation: Mat3,
+    translation: [f64; 3],
+) -> Option<BrepShape> {
+    if rotation.det() <= 0.0 {
+        return None;
+    }
+    let brep = to_brep(shape)?;
+    let placement = Transform3::from_translation_rotation(
+        v3(translation),
+        quaternion_from_matrix(&rotation)?,
+    );
+    let roles = face_role_map(&brep);
+    BrepShape::new_intermediate(
+        shape.feature_id(),
+        brep.topology.clone(),
+        brep.root.transformed(placement),
+        roles,
+    )
+    .ok()
+}
+
 fn face_role_map(brep: &BrepShape) -> BTreeMap<ShapeId, Vec<String>> {
     brep.faces
         .iter()
