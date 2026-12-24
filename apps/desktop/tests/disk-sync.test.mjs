@@ -114,7 +114,7 @@ beforeEach(()=>{
       if(command==='check_external')return {...this.scan,revision:this.project.revision};
       if(command==='reload_project')return this.onReload?.(args)??{id:'job-reload',state:'succeeded',diagnostics:null,actor:'local-user'};
       if(command==='rebuild')return this.onRebuild?.(args)??{id:'job-rebuild',state:'succeeded',diagnostics:null,actor:'local-user'};
-      if(command==='cancel_job')return this.onCancel?.(args)??{id:args.jobId,state:'cancelled',diagnostics:null,actor:'local-user'};
+      if(command==='stop')return this.onCancel?.(args)??{id:args.jobId,state:'cancelled',diagnostics:null,actor:'local-user'};
       if(command==='project_source_index')return this.onIndex?.(args)??{files:[],directories:[],fingerprint:'idx-1'};
       if(command==='cloud_settings')return {configured:false};
       if(command==='agent_list'||command==='agent_chats'||command==='external_sessions')return [];
@@ -207,7 +207,7 @@ test('repeated saves during a build cancel the superseded build so the latest ve
   harness.scan={changed:true,fingerprint:'fp-3',changes:{'bracket.cadpad':'modified'},conflicts:[]};
   await act(async()=>{harness.fileWatch.onmessage({kind:'changed'});});
   await flush(30);
-  assert.equal(harness.calls.filter(([c,a])=>c==='cancel_job'&&a.jobId==='job-1').length,1);
+  assert.equal(harness.calls.filter(([c,a])=>c==='stop'&&a.jobId==='job-1').length,1);
 
   // Job-1 finishes as cancelled -> latest fp-3 is reloaded and wins.
   await act(async()=>{harness.activity.onmessage({workspace_id:'ws-1',kind:'job',job:{id:'job-1',state:'cancelled',diagnostics:null,actor:'local-user'}});});

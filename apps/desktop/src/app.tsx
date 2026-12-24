@@ -2312,7 +2312,7 @@ export function App({host}:{host?:SessionHost}={}) {
     if(working){
       if(liveJob.current&&['queued','running'].includes(liveJob.current.state)&&liveJob.current.id===externalReloadJobId.current&&supersededCancelId.current!==liveJob.current.id&&!mutationBusy.current){
         supersededCancelId.current=liveJob.current.id;
-        void invoke('cancel_job',{workspace:project.workspace_id,jobId:liveJob.current.id}).catch(()=>{});
+        void invoke('stop',{workspace:project.workspace_id,jobId:liveJob.current.id}).catch(()=>{});
       }
       return;
     }
