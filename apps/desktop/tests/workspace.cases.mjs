@@ -5339,7 +5339,7 @@ test('revert confirmation dialog opens in hosted chrome even when the chrome ses
     header:slot(),rail:slot(),notices:slot(),
     tools:{model:slot(),move:slot(),simulate:slot(),test:slot(),image:slot(),assistant:assistantHost},
     visibleTools:['assistant'],showTool:()=>{},onOpen:()=>{},onOpenWorkspace:()=>{},onProject:()=>{},
-    connectMenu:async()=>{},connectView:async()=>{},
+    connectMenu:async()=>{},connectView:async()=>{},plans:[],namePlan:()=>{},
   };
   await act(async()=>root.unmount());
   root=createRoot(document.getElementById('root'));
