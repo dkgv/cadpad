@@ -417,6 +417,15 @@ test('Shift+Enter adds one visible line on the first press',async()=>{
   const pad2=editor().querySelector('br[data-pad]');
   assert.equal(afterSecond.anchorNode,editor());
   assert.equal(afterSecond.anchorOffset,[...editor().childNodes].indexOf(pad2));
+  // Cmd+A then Delete: WebKit swaps the content for its own <br>, which is not a typed newline.
+  await act(async()=>{editor().replaceChildren(document.createElement('br'));editor().dispatchEvent(new dom.window.Event('input',{bubbles:true}));});
+  assert.equal(latest,'');
+  assert.equal(editor().childNodes.length,0);
+  assert.ok(editor().hasAttribute('data-empty'),'the placeholder is back');
+  // A line break typed into an empty editor still counts.
+  await act(async()=>{const range=document.createRange();range.selectNodeContents(editor());range.collapse(false);const selection=dom.window.getSelection();selection.removeAllRanges();selection.addRange(range);});
+  await key('Enter',{shiftKey:true});
+  assert.equal(latest,'\n');
  }finally{
   dom.window.Range.prototype.insertNode=original;
   console.error=error;
@@ -562,7 +571,7 @@ test('Python model mentions can be filtered by model name and dropped as entry#b
   assert.equal(chip.dataset.kind,'model');
   assert.equal(chip.dataset.raw,'@towers/v3/modular_tower.py#cartridge_body');
   assert.equal(chip.dataset.thumbnail,'towers/v3/modular_tower.py#cartridge_body');
-  assert.equal(chip.querySelector('.req-chip-type').dataset.icon,'cube');
+  assert.equal(chip.querySelector('.req-chip-type').dataset.icon,'model');
 
   // Dropping a specific Python model from Explorer inserts that builder's chip, not the whole file.
   const drop=new dom.window.Event('drop',{bubbles:true,cancelable:true});
@@ -580,15 +589,15 @@ test('Python model mentions can be filtered by model name and dropped as entry#b
  }
 });
 
-test('a slash command that takes text stays in the composer to be finished',async()=>{
+test('choosing a slash command runs it, and one that cannot run keeps the text',async()=>{
  const {module:{MentionTextarea},cleanup}=await load('../src/mention-textarea.tsx');
  const dom=setupDom();
  const {createRoot}=await import('react-dom/client');
  const root=createRoot(document.getElementById('root'));
- let latest='',disabled=false;
+ let latest='',disabled=false,runs=0;
  function Harness(){
   const [value,setValue]=React.useState('');latest=value;
-  return React.createElement(MentionTextarea,{value,onValueChange:setValue,items:[],commands:[{id:'plan',name:'plan',description:'Plan',takesText:true,disabled,disabledReason:'Needs an API key'}],'aria-label':'Describe your model'});
+  return React.createElement(MentionTextarea,{value,onValueChange:setValue,items:[],commands:[{id:'plan',name:'plan',description:'Plan',run:()=>{runs++;},disabled,disabledReason:'Needs an API key'}],'aria-label':'Describe your model'});
  }
  const editor=()=>document.querySelector('[role=textbox]');
  const type=async text=>act(async()=>{
@@ -603,13 +612,86 @@ test('a slash command that takes text stays in the composer to be finished',asyn
   await act(async()=>{root.render(React.createElement(Harness));});
   await act(async()=>editor().focus());
   await type('/pl');await enter();
-  assert.equal(latest,'/plan ');
-  assert.equal(editor().textContent,'/plan ');
+  assert.equal(runs,1);
+  assert.equal(latest,'');
+  assert.equal(editor().textContent,'');
   assert.equal(document.querySelector('.slash-picker'),null);
   disabled=true;
   await type('/pl');
   assert.match(document.querySelector('.slash-picker').textContent,/Needs an API key/);
   await enter();
   assert.equal(latest,'/pl');
+  assert.equal(runs,1);
  }finally{console.error=error;await act(async()=>root.unmount());dom.window.close();await cleanup();}
+});
+
+test('part mentions use the model file or builder path and stay a single token',async()=>{
+ const {module:{projectPartMentions},cleanup}=await load('../src/mention-textarea.tsx');
+ try{
+  const part=(name,instance_id=name)=>({instance_id,name});
+  const file=projectPartMentions({entry:'clamps/string_clamp_v4.cadpad',builder:'$file',label:'String clamp'},[part('string_clamp_fixed_jaw','jaw'),part('M3 screw (long).','screw')]);
+  assert.deepEqual(file.map(item=>item.path),['clamps/string_clamp_v4.cadpad#M3%20screw%20(long%29%2E','clamps/string_clamp_v4.cadpad#string_clamp_fixed_jaw']);
+  assert.deepEqual(file.map(item=>item.label),['M3 screw (long).','string_clamp_fixed_jaw']);
+  assert.equal(file[1].note,'String clamp');
+  const built=projectPartMentions({entry:'towers/tower.py',builder:'shoe',label:'Shoe'},[part('pin','pin_1'),part('pin','pin_2'),part('cap')]);
+  assert.deepEqual(built.map(item=>item.path),['towers/tower.py#shoe/cap','towers/tower.py#shoe/pin_1','towers/tower.py#shoe/pin_2']);
+  assert.deepEqual(built.map(item=>item.label),['cap','pin (pin_1)','pin (pin_2)']);
+  assert.deepEqual(projectPartMentions(undefined,[part('cap')]),[]);
+ }finally{await cleanup();}
+});
+
+test('typing a part name offers the part and inserts it as a chip',async()=>{
+ const {module:{MentionTextarea,projectFileMentions,projectPartMentions},cleanup}=await load('../src/mention-textarea.tsx');
+ const dom=setupDom();
+ const {createRoot}=await import('react-dom/client');
+ const root=createRoot(document.getElementById('root'));
+ const items=[
+  ...projectPartMentions({entry:'clamps/string_clamp_v4.cadpad',label:'String clamp'},['string_clamp_moving_jaw','string_clamp_fixed_jaw'].map(name=>({instance_id:name,name}))),
+  ...projectFileMentions(['clamps/string_clamp_v4.cadpad']),
+ ];
+ let latest='';
+ function Harness(){
+  const [value,setValue]=React.useState('');latest=value;
+  return React.createElement(MentionTextarea,{value,onValueChange:setValue,items,'aria-label':'Describe your model'});
+ }
+ const editor=()=>document.querySelector('[role=textbox]');
+ const error=console.error;console.error=()=>{};
+ try{
+  await act(async()=>{root.render(React.createElement(Harness));});
+  await act(async()=>{
+   editor().replaceChildren(document.createTextNode('thicken @stringclampfixed'));
+   const range=document.createRange();range.selectNodeContents(editor().firstChild);range.collapse(false);
+   dom.window.getSelection().removeAllRanges();dom.window.getSelection().addRange(range);
+   editor().dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+  });
+  assert.equal(document.querySelector('[role=option] .mention-option-name').textContent,'string_clamp_fixed_jaw');
+  await act(async()=>{editor().dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));});
+  assert.equal(latest,'thicken @clamps/string_clamp_v4.cadpad#string_clamp_fixed_jaw ');
+  const chip=editor().querySelector('.req-chip');
+  assert.equal(chip.textContent,'string_clamp_fixed_jaw');
+  assert.equal(chip.dataset.kind,'part');
+  assert.equal(chip.querySelector('.req-chip-type').dataset.icon,'cube','a part and a whole model have different icons');
+ }finally{
+  console.error=error;
+  await act(async()=>root.unmount());dom.window.close();await cleanup();
+ }
+});
+
+test('a part mention of a model that is not open stays a chip',async()=>{
+ const {module:{MentionTextarea},cleanup}=await load('../src/mention-textarea.tsx');
+ const dom=setupDom();
+ const {createRoot}=await import('react-dom/client');
+ const root=createRoot(document.getElementById('root'));
+ const value='thicken @clamps/string_clamp_v4.cadpad#M3%20screw, please';
+ let changes=0;
+ try{
+  await act(async()=>{root.render(React.createElement(MentionTextarea,{value,onValueChange:()=>{changes++;},items:[{kind:'file',path:'door.py'}],'aria-label':'Describe your model'}));});
+  const chip=document.querySelector('.req-chip');
+  assert.equal(chip.textContent,'M3 screw');
+  assert.equal(chip.dataset.kind,'part');
+  assert.equal(chip.dataset.raw,'@clamps/string_clamp_v4.cadpad#M3%20screw');
+  assert.equal(changes,0);
+ }finally{
+  await act(async()=>root.unmount());dom.window.close();await cleanup();
+ }
 });

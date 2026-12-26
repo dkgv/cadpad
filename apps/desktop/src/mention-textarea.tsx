@@ -3,7 +3,7 @@ import {Channel} from '@tauri-apps/api/core';
 import {createPortal} from 'react-dom';
 import {connectNativeStream} from './native-stream';
 import {Icon} from './ui';
-import {MentionList,clampIndex,filterMentions,matchesMention,mentionPopupPosition,orderMentions,useMentionSelection,type MentionChoice} from './mention-list';
+import {clearLeftoverBreak,MentionList,clampIndex,filterMentions,matchesMention,mentionPopupPosition,orderMentions,useMentionSelection,type MentionChoice} from './mention-list';
 import {PART_FORMAT_ORDER,parsePartFile,partFileKey,partFileRank} from './part-files';
 import {StlThumbnail} from './stl-thumbnail';
 import {chipFilePath,useChipPreview} from './chip-preview';
@@ -38,7 +38,7 @@ export function projectFolders(files:string[]=[]):string[]{
   return [...folders].sort(byName);
 }
 
-export type MentionItem={kind:'folder'|'file'|'model';path:string;label?:string;note?:string;detail?:string;paths?:string[];thumbnail?:string};
+export type MentionItem={kind:'folder'|'file'|'model'|'step'|'part';path:string;label?:string;note?:string;detail?:string;paths?:string[];thumbnail?:string};
 export type ProjectModelEntry={entry:string;builder:string;label:string};
 
 function chipThumbnail(item:MentionItem):string|undefined{
@@ -49,7 +49,7 @@ function chipThumbnail(item:MentionItem):string|undefined{
 
 /** Shorthand chip label for an embedded file, model, or folder (basename, with full path in tooltip). */
 export function mentionShortLabel(item:MentionItem):string{
-  if(item.kind==='model'&&item.label)return item.label;
+  if((item.kind==='model'||item.kind==='step'||item.kind==='part')&&item.label)return item.label;
   const source=item.label??item.path;
   return source.split('/').at(-1)||source;
 }
@@ -75,6 +75,33 @@ export function projectModelMentions(models:ProjectModelEntry[]=[]):MentionItem[
     if(seen.has(path))continue;
     seen.add(path);
     items.push({kind:'model',path,label:model.label||builder,note:entry,detail:'model',thumbnail:path});
+  }
+  return items.sort((a,b)=>byName(a.label??a.path,b.label??b.path)||byName(a.path,b.path));
+}
+
+/** A mention ends at whitespace or `@` and sheds trailing punctuation, so those are percent-encoded in a part name. */
+function encodePart(part:string){
+  const hex=(text:string)=>[...text].map(char=>`%${char.charCodeAt(0).toString(16).toUpperCase().padStart(2,'0')}`).join('');
+  return part.replace(/[\s@%#]/g,char=>encodeURIComponent(char)).replace(/[.,:;)?!\/]+$/,hex);
+}
+
+/** Parts of the open model: `entry#part` for model files, `entry#builder/part` for Python builders. */
+export function projectPartMentions(model:{entry:string;builder?:string;label:string}|undefined,parts:{instance_id:string;name:string}[]=[]):MentionItem[]{
+  const entry=model?normalize(model.entry):'';
+  if(!model||!entry)return [];
+  const builder=model.builder?.trim();
+  const prefix=!builder||builder==='$file'||/\.cadpad$/i.test(entry)?`${entry}#`:`${entry}#${builder}/`;
+  const counts=new Map<string,number>();
+  for(const part of parts)counts.set(part.name,(counts.get(part.name)??0)+1);
+  const seen=new Set<string>();
+  const items:MentionItem[]=[];
+  for(const {instance_id,name} of parts){
+    const unique=!!name&&counts.get(name)===1;
+    const path=`${prefix}${encodePart(unique?name:instance_id)}`;
+    if(seen.has(path))continue;
+    seen.add(path);
+    const label=unique||name===instance_id?name:name?`${name} (${instance_id})`:instance_id;
+    items.push({kind:'part',path,label,note:model.label,detail:'part'});
   }
   return items.sort((a,b)=>byName(a.label??a.path,b.label??b.path)||byName(a.path,b.path));
 }
@@ -113,7 +140,9 @@ const CHIP_ICON_PATHS:Record<string,string[]>={
   folder:['M3 7V4h6l2 3h10v13H3Z'],
   file:['M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Z','M14 3v6h6'],
   cube:['M12 3 3 8v9l9 5 9-5V8Z','m3 8 9 5 9-5','M12 13v9','m7.5 5.5 9 5'],
+  model:['M2.97 12.92A2 2 0 0 0 2 14.63v3.24a2 2 0 0 0 .97 1.71l3 1.8a2 2 0 0 0 2.06 0L12 19v-5.5l-5-3-4.03 2.42Z','m7 16.5-4.74-2.85','m7 16.5 5-3','M7 16.5v5.17','M12 13.5V19l3.97 2.38a2 2 0 0 0 2.06 0l3-1.8a2 2 0 0 0 .97-1.71v-3.24a2 2 0 0 0-.97-1.71L17 10.5l-5 3Z','m17 16.5-5-3','m17 16.5 4.74-2.85','M17 16.5v5.17','M7.97 4.42A2 2 0 0 0 7 6.13v4.37l5 3 5-3V6.13a2 2 0 0 0-.97-1.71l-3-1.8a2 2 0 0 0-2.06 0l-3 1.8Z','M12 8 7.26 5.15','m12 8 4.74-2.85','M12 13.5V8'],
   image:['M3 5h18v14H3Z','M10 9.5a1.5 1.5 0 1 0-3 0 1.5 1.5 0 0 0 3 0','m21 15-5-5-11 9'],
+  step:['M9 5H6a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-3','M9 2h6v5H9Z','m8 14 3 3 5-6'],
   close:['m6 6 12 12','M18 6 6 18'],
 };
 const MESH_EXT=new Set(['stl','step','stp']);
@@ -128,7 +157,10 @@ function fileExtension(path:string){
 /** Folder, model/mesh, image, or plain file — the mark shown beside an embedded chip. */
 function chipIconName(item:MentionItem){
   if(item.kind==='folder')return 'folder';
-  if(item.kind==='model')return 'cube';
+  if(item.kind==='step')return 'step';
+  // As in Explorer: stacked boxes for a whole model, one cube for a part.
+  if(item.kind==='model')return 'model';
+  if(item.kind==='part')return 'cube';
   const extensions=(item.paths??[item.path]).map(fileExtension);
   if(extensions.some(extension=>MESH_EXT.has(extension)))return 'cube';
   if(extensions.some(extension=>IMAGE_EXT.has(extension)))return 'image';
@@ -160,8 +192,8 @@ function makeChip(item:MentionItem){
   chip.dataset.path=item.path;
   const thumbnail=chipThumbnail(item);
   if(thumbnail)chip.dataset.thumbnail=thumbnail;
-  chip.title=paths.join(' · ');
-  chip.setAttribute('aria-label',item.kind==='folder'?`Folder ${item.path}`:item.kind==='model'?`Model ${shown} (${item.path})`:`File ${paths.join(', ')}`);
+  chip.title=item.kind==='step'?label:paths.join(' · ');
+  chip.setAttribute('aria-label',item.kind==='step'?`Plan ${label}`:item.kind==='folder'?`Folder ${item.path}`:item.kind==='model'?`Model ${shown} (${item.path})`:item.kind==='part'?`Part ${shown} (${item.path})`:`File ${paths.join(', ')}`);
   const mark=document.createElement('span');
   mark.className='req-chip-mark';
   const type=document.createElement('span');
@@ -222,6 +254,14 @@ function revealCaret(root:HTMLElement|null){
   else if(rect.top<top)root.scrollTop-=Math.ceil(top-rect.top);
 }
 
+/** A part of a model file that is no longer open is not listed, but its mention stays a chip. */
+function unlistedPart(path:string):MentionItem|undefined{
+  if(!/\.cadpad#[^#]+$/i.test(path))return undefined;
+  let label=path.slice(path.lastIndexOf('#')+1);
+  try{label=decodeURIComponent(label);}catch{/* keep the text as typed */}
+  return {kind:'part',path,label};
+}
+
 /** Parse plain text with `@path` mentions into text nodes and inline shorthand chips. */
 function nodesFor(text:string,items:MentionItem[]):Node[]{
   if(!text)return [];
@@ -265,7 +305,7 @@ function nodesFor(text:string,items:MentionItem[]):Node[]{
         }
       }
     }
-    const found=singleByPath.get(normalized);
+    const found=singleByPath.get(normalized)??unlistedPart(normalized);
     if(!found)continue;
     if(atStart>last)nodes.push(...textNodes(text.slice(last,atStart)));
     nodes.push(makeChip(found));
@@ -467,7 +507,7 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
     const target=event.target as HTMLElement|null;
     if(target?.closest?.('.req-chip-remove')){preview.hide();return;}
     const chip=target?.closest?.('.req-chip');
-    if(!isChip(chip)||chip.dataset.kind==='folder'){preview.hide();return;}
+    if(!isChip(chip)||['folder','step'].includes(chip.dataset.kind??'')){preview.hide();return;}
     const caption=chipFilePath(chip);
     if(!chip.dataset.thumbnail&&!caption){preview.hide();return;}
     preview.show(chip,chip.dataset.thumbnail,caption);
@@ -497,6 +537,8 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
   // Files of open tabs (and their folders) come first until the user narrows the
   // list; then the closest match ranks on top.
   const openRank=(item:MentionItem)=>{
+    if(item.kind==='step')return openModels.length;
+    if(item.kind==='part')return openModels.length+1;
     let best=Number.MAX_SAFE_INTEGER;
     for(const path of item.paths??[item.path])openModels.forEach((entry,index)=>{if(entry===path||entry.startsWith(`${path}/`))best=Math.min(best,index);});
     return best;
@@ -507,8 +549,8 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
       key:`${item.kind}:${item.path}`,
       ...lines,
       detail:item.detail??item.kind,
-      title:(item.paths??[item.path]).join(' · '),
-      search:[...new Set([lines.label,lines.note,item.path.replaceAll('#',' '),item.path,...(item.paths??[])].filter((value):value is string=>!!value))].join(' '),
+      title:item.kind==='step'?item.label:(item.paths??[item.path]).join(' · '),
+      search:[...new Set([lines.label,item.kind==='step'?lines.label.replace(/^Step (\d+).*/s,'step$1'):undefined,lines.note,item.path.replaceAll('#',' '),item.path,...(item.paths??[])].filter((value):value is string=>!!value))].join(' '),
     };
   };
   // Only build rows while the picker is open; a large project index stays untouched otherwise.
@@ -516,8 +558,9 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
     const stl=item.kind==='file'&&workspace?(item.paths??[item.path]).find(path=>parsePartFile(path)?.extension==='stl'):undefined;
     const modelThumb=item.kind==='model'&&workspace?item.thumbnail:undefined;
     const step=!stl&&item.kind==='file'&&parsePartFile(item.path)?.format==='STEP';
-    const tile=item.kind==='folder'||item.kind==='model'||step;
-    const glyph=<Icon name={item.kind==='folder'?'folder':item.kind==='model'||step?'cube':'file'} size={tile?22:14}/>;
+    const solid=item.kind==='part'||step;
+    const tile=item.kind==='folder'||item.kind==='model'||solid;
+    const glyph=<Icon name={item.kind==='step'?'tests':item.kind==='folder'?'folder':item.kind==='model'?'model':solid?'cube':'file'} size={tile?22:14}/>;
     const thumb=stl??modelThumb;
     // 40 CSS px on a 2x display is 80 device px; 128 keeps a little extra detail when the browser scales it down.
     if(thumb)return <span className="mention-thumb"><StlThumbnail workspace={workspace!} path={thumb} pixels={128} fallback={glyph}/></span>;
@@ -549,14 +592,6 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
     const command=choice&&commandMatches.find(candidate=>`command:${candidate.id}`===choice.key);
     if(!command||command.disabled)return;
     const root=editor.current;
-    if(command.takesText&&root){
-      const next=`/${command.name} `;
-      fill(root,next);lastValue.current=next;setEmpty(false);preview.hide();
-      onValueChange(next);
-      root.focus();
-      const selection=window.getSelection();selection?.removeAllRanges();selection?.addRange(rangeAtEnd(root));
-      return;
-    }
     root?.replaceChildren();
     lastValue.current='';setEmpty(true);preview.hide();
     onValueChange('');
@@ -858,7 +893,7 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
       data-empty={empty||undefined} data-placeholder={placeholder}
       onMouseOver={hoverChip} onMouseLeave={preview.hide} onKeyDownCapture={preview.hide}
       onMouseDown={event=>{if((event.target as HTMLElement|null)?.closest?.('.req-chip-remove'))event.preventDefault();}}
-      onInput={()=>{emit();detect();}}
+      onInput={()=>{clearLeftoverBreak(editor.current);emit();detect();}}
       onKeyDown={handleKeyDown}
       onKeyUp={event=>{if(event.key!=='ArrowDown'&&event.key!=='ArrowUp')detect();}}
       onClick={event=>{
@@ -877,12 +912,12 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
       onFocus={event=>{setFocused(true);onFocus?.(event);}}
       onBlur={event=>{close();dismissed.current=null;setFocused(false);onBlur?.(event);}}/>
     {!open&&preview.node}
-    {open&&createPortal(<div ref={popup} id={id} className="mention-picker" role="dialog" aria-label="Project models, files and folders" style={position} onMouseDown={event=>event.preventDefault()}>
-      <div className="mention-picker-heading"><Icon name="search" size={14}/><span>Models, files and folders</span><small>Type to filter</small></div>
-      <MentionList id={`${id}-results`} label="Project models, files and folders" choices={choices} activeIndex={activeIndex} optionId={index=>`${id}-option-${index}`}
+    {open&&createPortal(<div ref={popup} id={id} className="mention-picker" role="dialog" aria-label="Project models, parts, files and folders" style={position} onMouseDown={event=>event.preventDefault()}>
+      <div className="mention-picker-heading"><Icon name="search" size={14}/><span>Models, parts, files and folders</span><small>Type to filter</small></div>
+      <MentionList id={`${id}-results`} label="Project models, parts, files and folders" choices={choices} activeIndex={activeIndex} optionId={index=>`${id}-option-${index}`}
         className="mention-picker-results" optionClass="mention-option" activeClass="highlighted" optionAs="button"
         selected={selected} onHover={hover} onChoose={chooseChoice}
-        empty={<p className="mention-picker-empty" role="status">{items.length?'No matching models, files or folders':'No project files yet'}</p>}/>
+        empty={<p className="mention-picker-empty" role="status">{items.length?'No matching models, parts, files or folders':'No project files yet'}</p>}/>
       <p className="mention-picker-hint">Enter or Tab adds the path. Esc closes.</p>
     </div>,document.body)}
     {slashOpen&&createPortal(<div ref={popup} id={id} className="mention-picker slash-picker" role="dialog" aria-label="Commands" style={position} onMouseDown={event=>event.preventDefault()}>

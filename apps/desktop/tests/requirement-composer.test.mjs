@@ -298,6 +298,10 @@ test('composer: Enter prepares while Shift+Enter adds a line',async()=>{
   const selection=window.getSelection();
   assert.equal(selection.anchorNode,editor());
   assert.equal(selection.anchorOffset,[...editor().childNodes].indexOf(pad));
+  // Select all and delete: WebKit's leftover <br> is not a typed newline.
+  await act(async()=>{editor().replaceChildren(document.createElement('br'));editor().dispatchEvent(new window.Event('input',{bubbles:true}));});
+  assert.equal(value,'');
+  assert.ok(editor().hasAttribute('data-empty'));
  }finally{
   console.error=error;
   await act(async()=>root.unmount());dom.window.close();await cleanup();

@@ -4,7 +4,7 @@ import {connectNativeStream} from './native-stream';
 import {createPortal} from 'react-dom';
 import type {RequirementModel} from './requirements';
 import {faceTargetOf,faceToken,parseTokens,pickWord,tokenFor,type PickGeometry} from './requirement-tokens';
-import {MentionList,clampIndex,filterMentions,matchesMention,mentionPopupPosition,orderMentions,useMentionSelection,type MentionChoice} from './mention-list';
+import {clearLeftoverBreak,MentionList,clampIndex,filterMentions,matchesMention,mentionPopupPosition,orderMentions,useMentionSelection,type MentionChoice} from './mention-list';
 import {PART_FORMAT_ORDER,parsePartFile,partFileKey} from './part-files';
 
 import {modelThumbnail} from './model-thumbnail';
@@ -526,7 +526,7 @@ export function RequirementComposer({workspace,id,value,onChange,models,parts=[]
         aria-activedescendant={open&&choices.length&&activeIndex>=0?optionId(activeIndex):undefined}
         contentEditable suppressContentEditableWarning spellCheck data-empty={empty||undefined} data-placeholder={placeholder}
         onMouseOver={hoverChip} onMouseLeave={preview.hide} onKeyDownCapture={preview.hide}
-        tabIndex={0} onInput={()=>{emit();detect();}} onKeyDown={onKeyDown} onPaste={onPaste} onCopy={onCopy} onCut={onCut}
+        tabIndex={0} onInput={()=>{clearLeftoverBreak(editor.current);emit();detect();}} onKeyDown={onKeyDown} onPaste={onPaste} onCopy={onCopy} onCut={onCut}
         onBlur={()=>{setMention(null);dismissed.current=null;}}/>
       {!open&&preview.node}
       {open&&createPortal(<MentionList id={listId} label="Models and parts in this project" choices={choices} activeIndex={activeIndex} optionId={optionId}

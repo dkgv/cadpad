@@ -15,7 +15,7 @@ export function chipThumbnailPath(target:{entry:string;builder:string;part?:stri
 
 /** Project-relative file path for an embedded chip: the model file, or every file the chip stands for. */
 export function chipFilePath(chip:HTMLElement):string|undefined{
-  if(chip.dataset.kind==='model'){
+  if(chip.dataset.kind==='model'||chip.dataset.kind==='part'){
     const file=(chip.dataset.path??'').split('#')[0]?.trim();
     return file||undefined;
   }

@@ -191,3 +191,12 @@ export function MentionList({id,label,choices,activeIndex,optionId,className,opt
     {choices.length?choices.map(render):empty}
   </div>;
 }
+
+/**
+ * WebKit leaves its own <br> in an editor whose content was all deleted. Call after native input
+ * only: a line break the user typed always has a spare `data-pad` break after it.
+ */
+export function clearLeftoverBreak(root:HTMLElement|null){
+  if(!root||root.textContent||root.querySelector('.req-chip,br[data-pad]'))return;
+  if(root.querySelectorAll('br').length===1)root.replaceChildren();
+}
