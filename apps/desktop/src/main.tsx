@@ -1,3 +1,4 @@
+import 'temml/dist/Temml-Local.css';
 import {createRoot} from 'react-dom/client';
 import {StartupBoundary} from './startup';
 

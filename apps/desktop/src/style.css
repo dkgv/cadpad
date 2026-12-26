@@ -208,6 +208,8 @@
 .markdown .md-heading{font-weight:650;color:#2f3845;margin:9px 0 3px}
 .markdown .md-link.is-action{display:inline;padding:0;margin:0;border:0;min-height:0;background:transparent;font:inherit;color:#1d6fc2;cursor:pointer;text-align:inherit}
 .markdown .md-link.is-action:hover{text-decoration:underline}
+.markdown .md-math{font-size:1.1em}
+.markdown .md-math.is-display{display:block;margin:8px 0;padding:2px 0;max-width:100%;overflow-x:auto;overflow-y:hidden}
 .markdown .md-table-wrap{margin:8px 0;max-width:100%;overflow-x:auto;border:1px solid var(--line);border-radius:8px;background:var(--surface)}
 .markdown table.md-table{width:max-content;min-width:100%;border-collapse:collapse;font-size:12px;line-height:1.35}
 .markdown .md-table th,.markdown .md-table td{padding:5px 9px;text-align:left;vertical-align:baseline;border-bottom:1px solid var(--line);white-space:nowrap}

@@ -2318,6 +2318,43 @@ test('finished reply can expand and collapse every nested steps disclosure',asyn
   assert.equal(toggle.textContent,'Expand all');
 });
 
+test('assistant replies render LaTeX math and leave prices, code and unfinished math as text',async()=>{
+  let messages=[];
+  const invoke=harness.invoke.bind(harness);
+  harness.invoke=async(command,args)=>command==='agent_conversation'?{messages,turn:null}:invoke(command,args);
+  messages=[
+    {role:'user',text:'Which gears fit?'},
+    {role:'assistant',text:String.raw`For module-2 gears:
+\[
+\text{centre distance}=\frac{2(N_\text{pinion}+N_\text{wheel})}
+{2}=48\text{ mm}
+\]
+Therefore \(N_1+N_2=48\) and $m=2$.
+
+They cost $5 and $10, or $5-$10. Run ${'`'}\(raw\)${'`'}.
+
+| Size | Value |
+|---|---|
+| \(|x|\) | 3 |
+
+Broken \(\frac{1\) stays.
+
+\[
+\frac{a}{b`},
+  ];
+  await act(async()=>{harness.agent.onmessage({kind:'turn_finished',workspace_id:'workspace-1',turn_id:'math-1'});await flush();});
+  const reply=[...document.querySelectorAll('#panel-assistant .chat-message.assistant')].pop();
+  const display=reply.querySelectorAll('.md-math.is-display');
+  assert.equal(display.length,1);
+  assert.ok(display[0].querySelector('math mfrac'));
+  assert.equal(reply.querySelectorAll('.md-math:not(.is-display) math').length,3);
+  assert.match(reply.textContent,/They cost \$5 and \$10, or \$5-\$10\./);
+  assert.equal(reply.querySelector('p code').textContent,String.raw`\(raw\)`);
+  assert.ok(reply.querySelector('td math'),'Pipes inside math do not split a table cell');
+  assert.equal(reply.querySelectorAll('tbody td').length,2);
+  assert.ok(reply.textContent.includes(String.raw`Broken \(\frac{1\) stays.`),'Invalid math shows its source');
+  assert.ok(reply.textContent.includes(String.raw`\frac{a}{b`),'Math still streaming shows its source');
+});
 test('assistant replies render markdown tables instead of raw pipes',async()=>{
   let messages=[];
   const panel=()=>document.getElementById('panel-assistant');

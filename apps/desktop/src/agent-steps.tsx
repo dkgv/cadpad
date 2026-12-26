@@ -1,4 +1,5 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
+import { ChatMath, readMath, unwrapMath } from './chat-math';
 
 /** Mirrors `runner::Step` in crates/agent. */
 export type AgentStep =
@@ -57,8 +58,9 @@ function ChatLink({ label, href, link }: { label: string; href: string; link?: M
 }
 
 function inline(text: string, key: string, link?: ModelLinkProps): React.ReactNode[] {
-  // `code`, **bold**, *em* / _em_, [label](url). Only `cadpad:` targets act; other links render as their label.
-  const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\s][^*\n]*\*|_[^_\s][^_\n]*_(?!\w)|\[[^\]\n]+\]\([^)\s]+\))/g;
+  // `code`, math, **bold**, *em* / _em_, [label](url). Only `cadpad:` targets act; other links render as their label.
+  // Single-dollar math must hug its content and not run into a digit, so "$5 and $10" stays text.
+  const pattern = /(`[^`\n]+`|\\\(.+?\\\)|\\\[.+?\\\]|\$\$[^$\n]+\$\$|(?<![\\$\w])\$(?![\s$])(?:\\.|[^$\\\n])*(?<!\s)\$(?![\d$])|\*\*[^*\n]+\*\*|\*[^*\s][^*\n]*\*|_[^_\s][^_\n]*_(?!\w)|\[[^\]\n]+\]\([^)\s]+\))/g;
   const out: React.ReactNode[] = [];
   let last = 0, match: RegExpExecArray | null, index = 0;
   while ((match = pattern.exec(text))) {
@@ -75,6 +77,7 @@ function inline(text: string, key: string, link?: ModelLinkProps): React.ReactNo
         out.push(<code key={k}>{code}</code>);
       }
     }
+    else if (unwrapMath(token)) out.push(<ChatMath key={k} {...unwrapMath(token)!} />);
     else if (token.startsWith('**')) out.push(<strong key={k}>{inline(token.slice(2, -2), k, link)}</strong>);
     else if (token.startsWith('[')) { const end = token.indexOf(']'); out.push(<ChatLink key={k} label={token.slice(1, end)} href={token.slice(end + 2, -1)} link={link} />); }
     else out.push(<em key={k}>{inline(token.slice(1, -1), k, link)}</em>);
@@ -84,7 +87,7 @@ function inline(text: string, key: string, link?: ModelLinkProps): React.ReactNo
   return out;
 }
 
-/** Split a GFM row on unescaped pipes that sit outside inline code. */
+/** Split a GFM row on unescaped pipes that sit outside inline code and \(math\). */
 function splitTableRow(line: string): string[] | null {
   const trimmed = line.trim();
   if (!trimmed.includes('|')) return null;
@@ -95,6 +98,10 @@ function splitTableRow(line: string): string[] | null {
   for (let i = 0; i < body.length; i++) {
     const ch = body[i];
     if (ch === '`') { code = !code; current += ch; continue; }
+    if (!code && ch === '\\' && body[i + 1] === '(') {
+      const close = body.indexOf('\\)', i + 2);
+      if (close > 0) { current += body.slice(i, close + 2); i = close + 1; continue; }
+    }
     if (!code && ch === '\\' && body[i + 1] === '|') { current += '|'; i++; continue; }
     if (!code && ch === '|') { cells.push(current.trim()); current = ''; continue; }
     current += ch;
@@ -174,6 +181,12 @@ export function Markdown({ text, resolveModel, onOpenModel }: { text: string } &
       blocks.push(<pre key={key++} className="md-code"><code>{body.join('\n')}</code></pre>);
       continue;
     }
+    const math = readMath(lines, i);
+    if (math) {
+      blocks.push(<ChatMath key={key++} tex={math.tex} source={math.source} display />);
+      i = math.next;
+      continue;
+    }
     const heading = line.match(/^(#{1,4})\s+(.*)$/);
     if (heading) {
       blocks.push(<p key={key++} className={`md-heading md-h${heading[1].length}`}>{inline(heading[2], `h${key}`, link)}</p>);
@@ -198,7 +211,7 @@ export function Markdown({ text, resolveModel, onOpenModel }: { text: string } &
       continue;
     }
     const paragraph: string[] = [];
-    while (i < lines.length && lines[i].trim() && !/^\s*```/.test(lines[i]) && !/^#{1,4}\s/.test(lines[i]) && !/^\s*([-*•]|\d+[.)])\s+/.test(lines[i]) && !startsTable(lines, i)) paragraph.push(lines[i++]);
+    while (i < lines.length && lines[i].trim() && !/^\s*```/.test(lines[i]) && !/^#{1,4}\s/.test(lines[i]) && !/^\s*([-*•]|\d+[.)])\s+/.test(lines[i]) && !startsTable(lines, i) && !readMath(lines, i)) paragraph.push(lines[i++]);
     blocks.push(<p key={key++}>{paragraph.flatMap((part, n) => n ? [<br key={`br${n}`} />, ...inline(part, `p${key}-${n}`, link)] : inline(part, `p${key}-${n}`, link))}</p>);
   }
   return <div className="markdown">{blocks}</div>;
