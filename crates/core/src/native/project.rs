@@ -721,6 +721,20 @@ pub fn starter_inputs(name: &str) -> Result<Inputs> {
     Ok(inputs)
 }
 
+/// Whether these are the inputs of a new project that nobody has edited yet.
+pub(crate) fn is_untouched_starter(inputs: &Inputs) -> bool {
+    // A starter is about a kilobyte; do not parse real models here.
+    const MAX_BYTES: usize = 4096;
+    let Some(source) = inputs.files.get("model.cadpad") else {
+        return false;
+    };
+    inputs.files.len() == 1
+        && source.len() <= MAX_BYTES
+        && Document::parse(source.as_bytes())
+            .and_then(|document| starter_inputs(&document.name))
+            .is_ok_and(|starter| starter == *inputs)
+}
+
 pub fn create(directory: &Path, name: &str) -> Result<(PathBuf, Document)> {
     let document = starter(name);
     let slug = name

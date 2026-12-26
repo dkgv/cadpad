@@ -130,6 +130,11 @@ pub(crate) trait Snapshot:
         self.summarize(input_summary(inputs, fingerprint))
     }
 }
+/// New projects are left out of the recent list until someone edits them.
+fn has_content(inputs: &Inputs) -> bool {
+    *inputs != Inputs::default() && !crate::native::project::is_untouched_starter(inputs)
+}
+
 fn input_summary(inputs: &Inputs, input_fingerprint: String) -> Summary {
     let source_hashes: SourceFiles = inputs
         .files
@@ -151,7 +156,7 @@ fn input_summary(inputs: &Inputs, input_fingerprint: String) -> Summary {
         source_hashes,
         assets: inputs.assets.clone(),
         parameters: inputs.parameters.clone(),
-        has_content: *inputs != Inputs::default(),
+        has_content: has_content(inputs),
         mesh_step: latest_mesh_step(inputs),
         ..Summary::default()
     }
@@ -187,7 +192,7 @@ impl Snapshot for Revision {
                 }
             }
         }
-        summary.has_content = self.inputs != Inputs::default() || summary.part_count > 0;
+        summary.has_content = has_content(&self.inputs) || summary.part_count > 0;
         summary.protected = (!crate::stl_model::is_mesh(&self.model)
             && crate::recovery::validate_publication(&self.model).is_err())
             || crate::recovery::validate_display_publication(&self.model).is_err();
@@ -1241,8 +1246,8 @@ mod tests {
         let after = open(&path).unwrap();
         assert!(after.drafts.contains_key(&draft.id));
         assert_eq!(
-            before.revisions.read(&rev).unwrap().inputs.files["model.py"],
-            Inputs::default().files["model.py"]
+            before.revisions.read(&rev).unwrap().inputs.files["model.cadpad"],
+            crate::native::project::starter_inputs("Untitled 1").unwrap().files["model.cadpad"]
         );
         assert!(after.revisions.entries.values().all(|e| e.value.is_none()));
         assert!(after.drafts.entries.values().all(|e| e.value.is_none()));

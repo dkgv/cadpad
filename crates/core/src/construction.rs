@@ -151,7 +151,7 @@ mod tests {
         let draft = draft(&core, &ws, &revision, actor).await;
         let persisted = root.join("workspaces").join(&ws).join("workspace.json");
         let before = std::fs::read(&persisted).unwrap();
-        let source_before = core.read_source(&ws, &draft.id, "model.py").await.unwrap();
+        let source_before = core.read_source(&ws, &draft.id, "model.cadpad").await.unwrap();
         let error = core
             .build(&ws, &revision, &draft.id, actor)
             .await
@@ -169,7 +169,7 @@ mod tests {
         );
         assert_eq!(core.get_project(&ws).await.unwrap()["revision"], revision);
         assert_eq!(
-            core.read_source(&ws, &draft.id, "model.py").await.unwrap(),
+            core.read_source(&ws, &draft.id, "model.cadpad").await.unwrap(),
             source_before
         );
         {
