@@ -1,5 +1,7 @@
 // CPU-only React interaction checks. No browser, WebGL, native app or provider.
-import test,{after,before,beforeEach,afterEach} from 'node:test';
+// Each workspace-N.test.mjs runs every sixth test of this file in its own process.
+// Import this file without ?shard to run all of them.
+import nodeTest,{after,before,beforeEach,afterEach} from 'node:test';
 import strictAssert,{AssertionError} from 'node:assert/strict';
 import {mkdtemp,mkdir,writeFile,rm} from 'node:fs/promises';
 import {fileURLToPath,pathToFileURL} from 'node:url';
@@ -16,6 +18,9 @@ const assert=new Proxy(strictAssert,{get(target,key){
   const want=!key.startsWith('not');
   return function guarded(actual,expected,message){if(Object.is(actual,expected)!==want)throw new AssertionError({actual:brief(actual),expected:brief(expected),operator:key,message,stackStartFn:guarded});};
 }});
+const [shard,shards]=(new URL(import.meta.url).searchParams.get('shard')??'1/1').split('/').map(Number);
+let registered=0;
+const test=(...args)=>{if(registered++%shards===shard-1)nodeTest(...args);};
 const repo=fileURLToPath(new URL('../../../',import.meta.url));
 let directory,App,Workbench,docking,createRoot,dom,root,harness;
 const fixture=()=>({workspace_id:'workspace-1',revision:'r1',name:'Rail assembly',dirty:true,saved_revision:null,external_tracking:false,activity:[],recordings:[],

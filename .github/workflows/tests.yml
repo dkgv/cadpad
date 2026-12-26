@@ -17,6 +17,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/tests.yml'
+      - '.github/workflows/rust-tests.yml'
       - '.config/nextest.toml'
   pull_request:
     branches: [main]
@@ -32,6 +33,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/tests.yml'
+      - '.github/workflows/rust-tests.yml'
       - '.config/nextest.toml'
 
 permissions:
@@ -43,215 +45,126 @@ concurrency:
   # always finish so every commit keeps its own result.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Accounts get few macOS runners at a time, and a job that waits 15 minutes for one
+# is cancelled. Only what needs macOS runs there; the rest runs on Linux.
 jobs:
-  build:
-    name: Build Rust tests
-    runs-on: macos-15
-    env:
-      # Keep line numbers in backtraces without generating full debug symbols.
-      CARGO_PROFILE_TEST_DEBUG: line-tables-only
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: nextest@0.9.151
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: rust-tests-opt-deps
-          # A late failure should not discard the dependency build.
-          cache-on-failure: true
-      # Compile the test binaries once; every test job runs from this archive.
-      # Dependencies are optimized (and cached): the physics reference tests
-      # run about three times faster than with an unoptimized solver.
-      - run: >-
-          cargo nextest archive --locked
-          --config 'profile.test.package."*".opt-level=3'
-          -p cadpad-core -p cadpad-agent -p cadpad-mcp
-          --archive-file nextest-archive.tar.zst
-      - uses: actions/upload-artifact@v4
-        with:
-          name: nextest-archive
-          path: nextest-archive.tar.zst
-          retention-days: 1
-          if-no-files-found: error
-      # Nextest does not run doctests. Keep Cargo's example compilation checks too.
-      - run: |
-          cargo test --locked --config 'profile.test.package."*".opt-level=3' -p cadpad-core -p cadpad-agent -p cadpad-mcp --doc
-          cargo test --locked --config 'profile.test.package."*".opt-level=3' -p cadpad-core -p cadpad-agent -p cadpad-mcp --examples --no-run
-
-  native:
-    name: Native worker
-    runs-on: macos-15
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: rust-native-worker
-      - run: npm run native:types:check
-      - run: node scripts/check_native_schema.mjs
-      - run: cargo build --locked -p cadpad-core --bins -p cadpad-candidate-worker --bins
-      - run: cargo test --locked -p cadpad-core --test integration native_modeling -- --test-threads=1
-      # M01: fixture round trips, migration fixture, registry parity and schema
-      # variant pairs read fixtures/procedural/** directly.
-      # Module filters contain `::`, which YAML reads as a mapping unless quoted.
-      - run: "cargo test --locked -p cadpad-core --test integration procedural_fixtures:: -- --test-threads=1"
-      # M01: generator lib tests, archive/closure exchange and mesh suites stay on the native runner.
-      - run: "cargo test --locked -p cadpad-core --lib native:: -- --test-threads=1"
-      - run: cargo test --locked -p cadpad-core --test integration mesh_ -- --test-threads=1
-      - run: "cargo test --locked -p cadpad-core --test integration cadpack:: -- --test-threads=1"
-      - run: "cargo test --locked -p cadpad-core --test integration tools:: -- --test-threads=1"
-
-  candidate-no-occt:
-    name: Candidate kernel (no OCCT)
-    runs-on: macos-15
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      # C1/C4: fresh target directory, OCCT env unset, any local target/occt
-      # hidden, candidate crates built/tested, candidate_slice forced through
-      # the candidate worker, and built binaries/dylibs scanned for OCCT/TK.
-      - run: bash scripts/check_no_occt.sh
-
-  rust:
-    name: Rust tests (${{ matrix.shard }}/4)
-    needs: build
-    runs-on: macos-15
-    strategy:
-      # One flaky shard should not hide the results of the others.
-      fail-fast: false
-      matrix:
-        # The suite is split across runners.
-        # Keep the count in sync with the name above and --partition below.
-        shard: [1, 2, 3, 4]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: nextest@0.9.151
-      - uses: actions/download-artifact@v4
-        with:
-          name: nextest-archive
-      # Extract into ./target so binaries sit where the build put them: tests
-      # find cadpad-worker-guard and cadpad-mcp under <repo>/target/debug.
-      # Two test slots across binaries; heavy suites reserve both (nextest.toml).
-      - run: >-
-          cargo nextest run --profile ci
-          --archive-file nextest-archive.tar.zst
-          --extract-to . --workspace-remap .
-          -E 'not test(=requirements_runs::results_are_identical_across_pool_sizes_and_caches)'
-          --partition slice:${{ matrix.shard }}/4
-
-  requirements-determinism:
-    name: Requirements determinism
-    needs: build
-    runs-on: macos-15
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: nextest@0.9.151
-      - uses: actions/download-artifact@v4
-        with:
-          name: nextest-archive
-      - run: >-
-          cargo nextest run --profile ci
-          --archive-file nextest-archive.tar.zst
-          --extract-to . --workspace-remap .
-          -E 'test(=requirements_runs::results_are_identical_across_pool_sizes_and_caches)'
-
-  ui:
-    name: Desktop UI tests
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-      - run: npm ci
-      - run: npm run test:ui
-      - run: npm run test:notices
-
-  viewer:
-    name: Viewer tests
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-      - run: npm ci
-      - run: npm run test:viewer
-
-  # Windows and Linux. The macOS jobs above do not depend on these.
   linux:
     name: Linux
-    # The oldest supported distribution.
-    runs-on: ubuntu-22.04
-    timeout-minutes: 120
+    uses: ./.github/workflows/rust-tests.yml
+    with:
+      # The oldest supported distribution.
+      os: ubuntu-22.04
+      shards: "[1, 2, 3]"
+      test-threads: 4
+
+  windows:
+    name: Windows
+    uses: ./.github/workflows/rust-tests.yml
+    with:
+      os: windows-2022
+      shards: "[1, 2, 3]"
+      test-threads: 4
+
+  macos:
+    name: macOS
+    uses: ./.github/workflows/rust-tests.yml
+    with:
+      os: macos-15
+      shards: "[1, 2, 3]"
+      test-threads: 2
+
+  # The Tauri shell, apart from the other crates so that they do not wait for it.
+  desktop:
+    name: Desktop shell (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-2022]
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
-      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
     steps:
       - uses: actions/checkout@v4
-      - run: |
+      - if: runner.os == 'Linux'
+        run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libdbus-1-dev libssl-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest@0.9.151
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-desktop
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo nextest run --locked --profile ci --test-threads 4 -p cadpad-desktop
+
+  javascript:
+    name: JavaScript tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: npm
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: rust-linux
-          cache-on-failure: true
       - run: npm ci
-      # Tests look for the worker, guardian and bridge next to each other.
-      - run: cargo build --locked -p cadpad-core -p cadpad-mcp -p cadpad-candidate-worker --bins
-      - run: cargo test --locked -p cadpad-core --test sandbox
-      - run: cargo nextest run --locked --profile ci -p cadpad-core -p cadpad-agent -p cadpad-mcp -p cadpad-desktop -E 'not binary(sandbox)'
-      - run: npm run test:ui
-      - run: npm run test:notices
       - run: npm run test:viewer
+      - run: npm run test:notices
+        if: ${{ !cancelled() }}
+      - run: npm run test:ui
+        if: ${{ !cancelled() }}
 
-  windows:
-    name: Windows
-    runs-on: windows-2022
-    timeout-minutes: 180
+  # What nextest does not cover: doctests, that examples compile, and that the
+  # generated TypeScript types, tool catalog and schemas match the Rust registry.
+  contracts:
+    name: Doctests and generated files
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
-      CARGO_PROFILE_TEST_DEBUG: line-tables-only
-      # The TLS library's assembly, without installing NASM.
-      AWS_LC_SYS_PREBUILT_NASM: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: nextest@0.9.151
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: rust-windows
+          shared-key: rust-contracts
           cache-on-failure: true
-      - run: npm ci
-      - run: cargo build --locked -p cadpad-core -p cadpad-mcp -p cadpad-candidate-worker --bins
-      # The AppContainer sandbox cannot be tested anywhere else.
-      - run: cargo test --locked -p cadpad-core --test sandbox
-      - run: cargo nextest run --locked --profile ci -p cadpad-core -p cadpad-agent -p cadpad-mcp -p cadpad-desktop -E 'not binary(sandbox)'
-      - run: npm run test:ui
-      - run: npm run test:notices
-      - run: npm run test:viewer
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: npm run native:types:check
+      - run: node scripts/check_native_schema.mjs
+      - run: cargo build --locked -p cadpad-core -p cadpad-agent -p cadpad-mcp --examples
+      - run: cargo test --locked -p cadpad-core -p cadpad-agent -p cadpad-mcp --doc
+
+  candidate-no-occt:
+    name: Candidate kernel (no OCCT)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # Only third-party crates are restored here. The audit builds Cadpad's own
+      # crates itself, and scans everything that ends up in this directory. The
+      # scan matches paths too, so the name must not contain "occt".
+      CADPAD_NO_OCCT_TARGET_DIR: ${{ github.workspace }}/target/audit
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-no-occt
+          workspaces: ". -> target/audit"
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # OCCT env unset, any local target/occt hidden, candidate crates
+      # built/tested, candidate_slice forced through the candidate worker, and
+      # built binaries scanned for OCCT/TK links.
+      - run: bash scripts/check_no_occt.sh

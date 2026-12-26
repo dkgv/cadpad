@@ -111,7 +111,7 @@ echo
 
 echo "-- test candidate crates --"
 test_log="$(mktemp "${TMPDIR:-/tmp}/cadpad-no-occt-test.XXXXXX")"
-run_env cargo test --locked -p cadpad-kernel -p cadpad-candidate-worker -- --test-threads=1 | tee "$test_log"
+run_env cargo test --locked -p cadpad-kernel -p cadpad-candidate-worker | tee "$test_log"
 result_lines="$(grep -c '^test result: ok\.' "$test_log" || true)"
 passed="$(awk '/^test result: ok\./ { for (i = 1; i <= NF; i++) if ($i == "passed;") sum += $(i - 1) } END { print sum + 0 }' "$test_log")"
 if grep -q '^test result: FAILED' "$test_log"; then
