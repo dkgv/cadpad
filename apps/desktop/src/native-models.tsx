@@ -23,6 +23,8 @@ export type NativeModelsTreeProps={
   /** Model open in the canvas; drives `aria-current` and active reveal. */
   active?:NativeSelection|null;
   opening?:NativeSelection|null;
+  /** Other open models with something selected in their canvas. */
+  selectedModels?:NativeSelection[];
   disabled?:boolean;
   /** Filter text; the tree renders its own field when this is undefined. */
   query?:string;
@@ -80,7 +82,7 @@ const expandable=(row:NativeCatalogNode)=>row.children.length>0;
 const startsOpen=(row:NativeCatalogNode)=>row.kind==='model'||row.kind==='output';
 
 export function NativeModelsTree({
-  mock,active,opening,disabled,query,status=IDLE_INDEX_STATUS,revealToken=0,rowLimit=400,
+  mock,active,opening,selectedModels=[],disabled,query,status=IDLE_INDEX_STATUS,revealToken=0,rowLimit=400,
   workspace,newItem,onOpen,onModelHistory,onPreview,onRelink,onMigrate,onNewModel,onReferenceFolder,git,repairs=[],onRepair,managedFiles=[],onManagedAction,onPartsHost,partsRevealToken,revealPath,onPathRevealed,
 }:NativeModelsTreeProps){
   const project=mock.project.id;
@@ -389,6 +391,9 @@ export function NativeModelsTree({
     return items;
   };
 
+  // A model inside a closed folder or file marks that row instead.
+  const holdsSelection=(row:NativeCatalogNode):boolean=>selectedModels.some(model=>sameSelection({file:row.file,entry:row.entry},model))
+    ||!openIds.has(row.id)&&row.children.some(holdsSelection);
   const renderRow=(row:NativeCatalogNode)=>{
     const open=openIds.has(row.id);
     const current=selectionId===row.id?'true':undefined;
@@ -419,7 +424,7 @@ export function NativeModelsTree({
       :<button type="button" className={`library-part-link${mark?` ${mark}`:''}`} data-native-row={row.id} data-row-id={row.id} aria-label={change?nativeRowName(row)+', '+GIT_LABEL[change]:nativeRowName(row)} title={change?`${row.path} · ${GIT_LABEL[change]}`:row.path} disabled={disabled&&!row.readOnlyReason}
         aria-current={current} aria-busy={busy||undefined} aria-pressed={preview===row.id?true:undefined}
         onClick={event=>choose(row,event.detail>1)}>{label}{mark?<i className="git-dot" aria-hidden="true"/>:null}</button>;
-    return <li key={row.id} tabIndex={-1} className={`native-row native-row-${row.kind}${current&&(!revealedRow||revealedRow===row.id)?' selected':''}${revealedRow===row.id?' is-revealed':''}${row.missing?' is-missing':''}${isBroken(row)?' is-broken':''}`}
+    return <li key={row.id} tabIndex={-1} className={`native-row native-row-${row.kind}${current&&(!revealedRow||revealedRow===row.id)?' selected':''}${selectedModels.length&&holdsSelection(row)?' has-selection':''}${revealedRow===row.id?' is-revealed':''}${row.missing?' is-missing':''}${isBroken(row)?' is-broken':''}`}
       data-row-id={row.id} data-depth={row.depth} data-kind={row.kind} style={{paddingLeft:`${row.depth*12}px`}}
       onBlur={revealedRow===row.id?event=>{if(!event.currentTarget.contains(event.relatedTarget))setRevealedRow(null);}:undefined}
       onContextMenu={event=>showFinderMenu(event,row)} {...rowDrag(row)}>

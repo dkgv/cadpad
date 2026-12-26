@@ -290,7 +290,7 @@ test('NativeAuthoring renders real parts, steps, assembly diagnostics and typed 
     assert.equal(partRow('Frame 1').querySelector('.native-part-shared'),null,'an independent part has no count');
     await click(partRow('Frame 1').querySelector('[aria-label="Isolate Frame 1"]'));
     assert.ok(partRow('Blade 1').classList.contains('is-hidden'),'isolating a part hides the others');
-    assert.match(document.querySelector('.native-parts-hidden').textContent,/2 hidden/);
+    assert.ok(partRow('Blade 2').classList.contains('is-hidden'),'isolating hides every other occurrence');
     assert.equal(partRow('Frame 1').querySelector('[aria-label="Unfocus Frame 1"]').getAttribute('aria-pressed'),'true');
     assert.equal(partRow('Frame 1').querySelector('[aria-label="Hide Frame 1"]'),null,'the focused part cannot be hidden');
     await act(async()=>{partRow('Frame 1').dispatchEvent(new dom.window.MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:4,clientY:4}));});
@@ -298,7 +298,6 @@ test('NativeAuthoring renders real parts, steps, assembly diagnostics and typed 
     assert.equal(focusedItems.some(item=>item.textContent==='Hide'),false,'the focused part menu omits Hide');
     await click(focusedItems.find(item=>item.textContent==='Unfocus'));
     assert.equal(partRow('Blade 1').classList.contains('is-hidden'),false,'unfocusing shows every part again');
-    assert.equal(document.querySelector('.native-parts-hidden'),null);
     await act(async()=>window.dispatchEvent(new CustomEvent('cadpad-canvas-visibility',{detail:{workspace:'native-ws',revision:'r1',hidden:['Blade 1','Blade 2'],source:'app'}})));
     assert.ok(partRow('Blade 1').classList.contains('is-hidden'),'canvas visibility changes sync into the tree');
     assert.ok(partRow('Frame 1').querySelector('[aria-label="Unfocus Frame 1"]'));
@@ -530,3 +529,25 @@ test('a placed part or group jumps to its own model file in Models',async()=>{
 });
 
 test.after(async()=>{await rm(directory,{recursive:true,force:true});});
+
+test('every part selected in the canvas is marked, and a closed group marks the ones inside it',async()=>{
+  const row=(id,name)=>({instance_id:id,name,accuracy:'exact',...partGroups(id,name)});
+  const parts=[row('occ:a/body','Brake/body'),row('occ:b/pin','Arm/pin'),row('occ:c','Bolt'),row('occ:d','Nut')];
+  const root=createRoot(document.getElementById('root'));
+  const noop=()=>{};
+  const render=ids=>act(async()=>root.render(React.createElement(NativeParts,{revision:'r1',parts,hidden:new Set(),selectedInstances:ids,
+    selected:ids.length?{kind:'part',id:ids.at(-1)}:null,onSelectPart:noop,onToggleVisibility:noop,onHiddenChange:noop,onShowAll:noop,onIsolate:noop})));
+  const marked=name=>[...document.querySelectorAll(`.${name}>.native-row-line .native-part-name`)].map(node=>node.textContent);
+  try{
+    await render(['occ:a/body','occ:c','occ:b/pin']);
+    assert.deepEqual(marked('selected'),['pin','Bolt']);
+    assert.deepEqual(marked('has-selection'),['Brake'],'only the closed group stands in for its part');
+    await click(partRow('Brake').querySelector('.export-toggle'));
+    assert.deepEqual(marked('selected'),['body','pin','Bolt']);
+    assert.deepEqual(marked('has-selection'),[]);
+    await render([]);
+    assert.deepEqual(marked('selected'),[]);
+  }finally{
+    await act(async()=>root.unmount());
+  }
+});

@@ -113,7 +113,7 @@ const sameSelection=(left:NativeSelection|null,right:NativeSelection|null)=>{
 };
 
 export function NativeParts({
-  revision,parts,steps=[],occurrences=[],hidden,selected,picked,disabled,footer,
+  revision,parts,steps=[],occurrences=[],hidden,selected,selectedInstances=[],picked,disabled,footer,
   definitionFor,onRename,onSelectPart,onClearSelection,onToggleVisibility,onHiddenChange,onShowAll,onIsolate,onOpenDefinition,onSeparate,onRepairSelection,
 }:{
   /** Model revision; a new revision keeps the selection while the id still exists. */
@@ -124,6 +124,8 @@ export function NativeParts({
   occurrences?:NativeOccurrenceRow[];
   hidden:ReadonlySet<string>;
   selected:NativeSelection|null;
+  /** Every part selected in the canvas; `selected` is the latest of them. */
+  selectedInstances?:string[];
   /** A pick that came from the viewport; highlights the matching row. */
   picked?:NativeSelection|null;
   disabled?:boolean;
@@ -221,7 +223,11 @@ export function NativeParts({
     <span>The selection from revision {lost.revision} is no longer in this model.</span>
     {onRepairSelection&&<button type="button" disabled={disabled} onClick={()=>{onRepairSelection(lost.selection);setLost(null);}}>Repair selection</button>}
   </li>);
-  const {children}=partTree(parts);
+  const {children,parents}=partTree(parts);
+  const selectedIds=new Set(selectedInstances);
+  // A closed row is marked when it holds a selected part, so none of the selection is out of sight.
+  const holdsSelection=new Set<string>();
+  for(const id of selectedIds)for(let key=parents.get(`part:${id}`);key&&!holdsSelection.has(key);key=parents.get(key))holdsSelection.add(key);
   function renderGroup(node:Extract<TreeNode,{members:NativePartRow[]}>,depth:number){
     const {group,path}=node;
     const members=new Set(node.members.map(part=>part.instance_id));
@@ -242,7 +248,7 @@ export function NativeParts({
       'separator',
       ...jumpItems(group.id),
     ];
-    rows.push(<li key={node.key} className={`native-row native-part native-part-group${isHidden?' is-hidden':''}`} style={{paddingLeft:depth*12}}
+    rows.push(<li key={node.key} className={`native-row native-part native-part-group${!open&&holdsSelection.has(node.key)?' has-selection':''}${isHidden?' is-hidden':''}`} style={{paddingLeft:depth*12}}
       onContextMenu={event=>menu.open(event,`Actions for ${path}`,items)}>
       <div className="native-row-line">
         <button type="button" className="export-toggle" aria-expanded={open} aria-label={`${open?'Hide':'Show'} contents of ${path}`} onClick={toggle}><Icon name="chevron" size={12}/></button>
@@ -251,9 +257,9 @@ export function NativeParts({
           <span className="native-part-name">{group.name}</span>
         </button>
         {onHiddenChange&&<button type="button" className="native-row-action native-row-icon" disabled={disabled} aria-pressed={focused||undefined} aria-label={`${focused?'Unfocus':'Isolate'} ${path}`} title={focused?'Unfocus · show all parts':'Isolate'} onClick={isolate}><Icon name="isolate" size={13}/></button>}
-        {onHiddenChange&&!focused&&<button type="button" className="native-row-action native-row-icon native-part-visibility" disabled={disabled} aria-label={`${isHidden?'Show':'Hide'} ${path}`} title={isHidden?'Show parts':'Hide parts'} onClick={toggleHidden}>
-          <Icon name={isHidden?'eyeOff':'eye'} size={13}/>
-        </button>}
+        {onHiddenChange&&(focused?<span className="native-row-slot" aria-hidden="true"/>:<button type="button" className="native-row-action native-row-icon native-part-visibility" disabled={disabled} aria-label={`${isHidden?'Show':'Hide'} ${path}`} title={isHidden?'Show parts':'Hide parts'} onClick={toggleHidden}>
+          <Icon name={isHidden?'eye':'eyeOff'} size={13}/>
+        </button>)}
       </div>
     </li>);
     if(open)renderBranch(node.key,depth+1);
@@ -268,9 +274,9 @@ export function NativeParts({
       const isHidden=hidden.has(part.instance_id);
       const focused=!isHidden&&hidden.size>0&&parts.every(item=>item.instance_id===part.instance_id||hidden.has(item.instance_id));
       const value:NativeSelection={kind:'part',id:part.instance_id};
-      const current=selected?.kind==='step'?selected.instance===part.instance_id:!!selected&&sameSelection(selected,value);
+      const current=selectedIds.has(part.instance_id)||(selected?.kind==='step'?selected.instance===part.instance_id:!!selected&&sameSelection(selected,value));
       const isPicked=!current&&!!picked&&sameSelection(picked,value);
-      rows.push(<li key={part.instance_id} className={`native-row native-part${current?' selected':''}${isPicked?' picked':''}${isHidden?' is-hidden':''}`}
+      rows.push(<li key={part.instance_id} className={`native-row native-part${current?' selected':branch&&!open&&holdsSelection.has(node.key)?' has-selection':''}${isPicked?' picked':''}${isHidden?' is-hidden':''}`}
         style={{paddingLeft:depth*12}} data-part-id={part.instance_id} onContextMenu={event=>menu.open(event,`Actions for ${part.name}`,partMenu(part))}>
         <div className="native-row-line">
           {branch&&<button type="button" className="export-toggle" aria-expanded={open}
@@ -298,8 +304,8 @@ export function NativeParts({
             {part.accuracy==='mesh'&&<small className="native-part-mesh">mesh</small>}
           </button>}
           <button type="button" className="native-row-action native-row-icon" disabled={disabled} aria-pressed={focused||undefined} aria-label={`${focused?'Unfocus':'Isolate'} ${part.name}`} title={focused?'Unfocus · show all parts':'Isolate'} onClick={()=>focused?onShowAll():onIsolate(part.instance_id)}><Icon name="isolate" size={13}/></button>
-          {!focused&&<button type="button" className="native-row-action native-row-icon native-part-visibility" disabled={disabled} aria-label={`${isHidden?'Show':'Hide'} ${part.name}`} title={isHidden?'Show part':'Hide part'} onClick={()=>onToggleVisibility(part.instance_id)}>
-            <Icon name={isHidden?'eyeOff':'eye'} size={13}/>
+          {focused?<span className="native-row-slot" aria-hidden="true"/>:<button type="button" className="native-row-action native-row-icon native-part-visibility" disabled={disabled} aria-label={`${isHidden?'Show':'Hide'} ${part.name}`} title={isHidden?'Show part':'Hide part'} onClick={()=>onToggleVisibility(part.instance_id)}>
+            <Icon name={isHidden?'eye':'eyeOff'} size={13}/>
           </button>}
         </div>
       </li>);
@@ -308,9 +314,6 @@ export function NativeParts({
   }
   renderBranch('',0);
   if(!parts.length&&!loading)rows.push(<li key="$empty" className="native-row native-parts-empty">No parts in this model.</li>);
-  if(hidden.size)rows.push(<li key="$hidden" className="native-row native-parts-hidden">
-    <button type="button" className="explorer-show-all" disabled={disabled} onClick={onShowAll}>{hidden.size} hidden · Show all</button>
-  </li>);
   if(footer)rows.push(<React.Fragment key="$footer">{footer}</React.Fragment>);
 
   const content=<>{rows}{menu.node}</>;

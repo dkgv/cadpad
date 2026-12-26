@@ -480,8 +480,8 @@ function NativeParameterRow({name,label,ariaLabel,value,unit,minimum,maximum,des
 }
 
 /** Loads the native document for Explorer. Silent when the workspace is Python. */
-export function NativeAuthoring({workspace,revision,disabled,failedFeature,failureMessage,canRollback,canUndo,onRollback,onUndo,onEdit,onOpenModel,onParameter}:{
-  workspace:string;revision:string;disabled?:boolean;failedFeature?:string|null;failureMessage?:string|null;canRollback?:boolean;canUndo?:boolean;
+export function NativeAuthoring({workspace,revision,selectedInstances=[],disabled,failedFeature,failureMessage,canRollback,canUndo,onRollback,onUndo,onEdit,onOpenModel,onParameter}:{
+  workspace:string;revision:string;/** Every part selected in the canvas. */selectedInstances?:string[];disabled?:boolean;failedFeature?:string|null;failureMessage?:string|null;canRollback?:boolean;canUndo?:boolean;
   onRollback?:()=>void;onUndo?:()=>void;onEdit:(args:{document_digest:string;edit:Record<string,unknown>})=>void;
   /** Open a linked definition in its own model tab (Open definition). */
   onOpenModel?:(entry:string,builder:string)=>void;
@@ -520,6 +520,11 @@ export function NativeAuthoring({workspace,revision,disabled,failedFeature,failu
   const parts=useMemo(()=>document?nativePartRows(document,partsList):[], [document,partsList]);
   const occurrences=useMemo(()=>document?nativeOccurrenceRows(document,partsList):[], [document,partsList]);
   const selectedInstance=selection?.kind==='part'?selection.id:selection?.instance;
+  /** The part row of a canvas instance; the canvas may name it by id or by name. */
+  const rowForInstance=(instanceId:string)=>{
+    const part=document?.parts.find(item=>item.id===instanceId||item.name===instanceId);
+    return parts.find(row=>row.instance_id===instanceId)??parts.find(row=>row.name===instanceId||row.name===part?.name);
+  };
   const partForFeature=(featureId:string|null)=>featureId&&document?document.parts.find(p=>p.features.some(f=>f.id===featureId))?.id??null:null;
   useEffect(()=>{
     let active=true;
@@ -565,8 +570,7 @@ export function NativeAuthoring({workspace,revision,disabled,failedFeature,failu
       if(selectingFeature.current||!detail||detail.workspace!==workspace||detail.revision!==revision||!document)return;
       const instanceId=detail.entity?.instance_id??detail.instanceId;
       if(!instanceId){setSelectedFeatures([]);setSelection(null);return;}
-      const part=document.parts.find(item=>item.id===instanceId||item.name===instanceId);
-      const partRow=parts.find(row=>row.instance_id===instanceId||row.name===instanceId||row.name===part?.name);
+      const partRow=rowForInstance(instanceId);
       if(partRow){setSelection({kind:'part',id:partRow.instance_id});setSelectedFeatures([]);}
     };
     window.addEventListener('cadpad-canvas-selection-changed',onCanvasSelect);
@@ -835,6 +839,7 @@ export function NativeAuthoring({workspace,revision,disabled,failedFeature,failu
       occurrences={occurrences}
       hidden={hiddenParts}
       selected={selection}
+      selectedInstances={selectedInstances.flatMap(id=>rowForInstance(id)?.instance_id??[])}
       disabled={disabled}
       footer={assemblyRow}
       definitionFor={row=>{

@@ -54,7 +54,7 @@ type ExplorerProps={
   /** Folder to open, scroll to and focus in Models; `onFolderRevealed` ends the request. */
   revealFolder?:{path:string}|null;
   onFolderRevealed?:()=>void;
-  workspace:string;revision:string;catalogWorkspace?:string;catalogRevision?:string;activeModel?:{entry:string;builder:string};openingModel?:{entry:string;builder:string};selectionPanel?:React.ReactNode;builderDisabled?:boolean;/** Opens a preview; `keep` (double-click) opens a normal tab. */onChooseBuilder:(path:string,builder:string,keep?:boolean)=>void;parameters?:React.ReactNode;tree?:React.ReactNode;parts:SceneModel['parts'];selected?:string;
+  workspace:string;revision:string;catalogWorkspace?:string;catalogRevision?:string;activeModel?:{entry:string;builder:string};openingModel?:{entry:string;builder:string};selectionPanel?:React.ReactNode;builderDisabled?:boolean;/** Opens a preview; `keep` (double-click) opens a normal tab. */onChooseBuilder:(path:string,builder:string,keep?:boolean)=>void;parameters?:React.ReactNode;tree?:React.ReactNode;parts:SceneModel['parts'];/** Every part selected in the canvas. */selected?:string[];/** Other open models with something selected in their canvas. */selectedModels?:{entry:string;builder:string}[];
   /** Attach an Explorer folder (project-relative path) to the next Assistant message. */
   onReferenceFolder?:(path:string)=>void;
   /** Open a starter model created from Explorer → New Model. */
@@ -93,7 +93,7 @@ export function ProjectExplorer(props:ExplorerProps){
   return <Explorer key={props.catalogWorkspace??props.workspace} {...props}/>;
 }
 
-function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision=revision,activeModel,openingModel,selectionPanel,builderDisabled,onChooseBuilder,parts,parameters,tree,selected,hidden,onSelect,onToggleVisibility,onShowAll,onReferenceFolder,onNewModel,onModelHistory,onUpgradeLegacy,nativeCatalog,nativeModel,nativeRepairs,onRepairLink,revealFolder,onFolderRevealed}:ExplorerProps){
+function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision=revision,activeModel,openingModel,selectionPanel,builderDisabled,onChooseBuilder,parts,parameters,tree,selected=[],selectedModels=[],hidden,onSelect,onToggleVisibility,onShowAll,onReferenceFolder,onNewModel,onModelHistory,onUpgradeLegacy,nativeCatalog,nativeModel,nativeRepairs,onRepairLink,revealFolder,onFolderRevealed}:ExplorerProps){
   const modelHistory=onModelHistory?(model:HistoryModel)=>onModelHistory(catalogWorkspace,model):undefined;
   const [query,setQuery]=useState('');
   const [reveal,setReveal]=useState(0);
@@ -201,7 +201,7 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
   const section=(name:string,title:string,content:React.ReactNode)=>{tabs[ids[name]]={id:ids[name],title};contents[ids[name]]=content;};
   const nativeSelection=(model?:{entry:string;builder:string}|null)=>model?{file:model.entry,entry:model.builder==='$file'?'$native':model.builder}:null;
   section('components','Models',effectiveNativeCatalog
-    ?<><div className="native-model-forms" ref={setFormsHost}/><NativeModelsTree newItem={newItem} mock={effectiveNativeCatalog} workspace={catalogWorkspace} active={nativeSelection(activeModel)} opening={nativeSelection(openingModel)} revealToken={reveal} partsRevealToken={partsReveal} revealPath={jump??revealFolder} onPathRevealed={jump?()=>setJump(null):onFolderRevealed} query={query} disabled={builderDisabled} onOpen={onChooseBuilder} onModelHistory={modelHistory} onReferenceFolder={onReferenceFolder} onNewModel={onNewModel} repairs={nativeRepairs} onRepair={onRepairLink} onMigrate={onUpgradeLegacy?()=>onUpgradeLegacy():undefined} onPartsHost={tree?setPartsHost:undefined}/></>
+    ?<><div className="native-model-forms" ref={setFormsHost}/><NativeModelsTree newItem={newItem} mock={effectiveNativeCatalog} workspace={catalogWorkspace} active={nativeSelection(activeModel)} opening={nativeSelection(openingModel)} selectedModels={selectedModels.map(model=>nativeSelection(model)!)} revealToken={reveal} partsRevealToken={partsReveal} revealPath={jump??revealFolder} onPathRevealed={jump?()=>setJump(null):onFolderRevealed} query={query} disabled={builderDisabled} onOpen={onChooseBuilder} onModelHistory={modelHistory} onReferenceFolder={onReferenceFolder} onNewModel={onNewModel} repairs={nativeRepairs} onRepair={onRepairLink} onMigrate={onUpgradeLegacy?()=>onUpgradeLegacy():undefined} onPartsHost={tree?setPartsHost:undefined}/></>
     :<SourceCatalog newItem={newItem} compact visible={!!search||expanded.includes(ids.components)} activeModel={activeModel} openingModel={openingModel} revealToken={reveal} onLoadingChange={loading=>setIndexing(values=>values[ids.components]===loading?values:{...values,[ids.components]:loading})} filterQuery={query} disabled={builderDisabled} workspace={catalogWorkspace} revision={catalogRevision} onChoose={onChooseBuilder} onModelHistory={modelHistory} onReferenceFolder={onReferenceFolder} onNewModel={onNewModel} onLegacyFilesChange={(files,openSource)=>setLegacyState({files,openSource})}/>);
   if(legacyState.files.length){
     section('legacy','Legacy models',<LegacyTree files={legacyState.files} onOpen={legacyState.openSource} forceOpen={!!search}/>);
@@ -213,9 +213,9 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
     {!!hidden.size&&<button className="explorer-show-all" onClick={onShowAll}>Show all parts</button>}
     {!!parts.length&&<ul className="explorer-parts" aria-label="Parts in this model">{visibleParts.map(part=>{
       const focused=!hidden.has(part.instance_id)&&hidden.size>0&&parts.every(item=>item.instance_id===part.instance_id||hidden.has(item.instance_id));
-      return <li className={`part-row ${selected===part.instance_id?'selected':''} ${hidden.has(part.instance_id)?'is-hidden':''}`} key={part.instance_id}>
-        <button className="part-select" aria-pressed={selected===part.instance_id} onClick={()=>onSelect(part.instance_id)}><Icon name="cube" size={17}/><span className="explorer-part-caption"><span>{part.name}</span><small>{part.accuracy==='exact'?'CAD geometry':'Mesh reference'}</small></span></button>
-        {!focused&&<button className="visibility-toggle" aria-label={`${hidden.has(part.instance_id)?'Show':'Hide'} ${part.name}`} title={hidden.has(part.instance_id)?'Show part':'Hide part'} onClick={()=>onToggleVisibility(part.instance_id)}><Icon name={hidden.has(part.instance_id)?'eyeOff':'eye'} size={17}/></button>}
+      return <li className={`part-row ${selected.includes(part.instance_id)?'selected':''} ${hidden.has(part.instance_id)?'is-hidden':''}`} key={part.instance_id}>
+        <button className="part-select" aria-pressed={selected.includes(part.instance_id)} onClick={()=>onSelect(part.instance_id)}><Icon name="cube" size={17}/><span className="explorer-part-caption"><span>{part.name}</span><small>{part.accuracy==='exact'?'CAD geometry':'Mesh reference'}</small></span></button>
+        {!focused&&<button className="visibility-toggle" aria-label={`${hidden.has(part.instance_id)?'Show':'Hide'} ${part.name}`} title={hidden.has(part.instance_id)?'Show part':'Hide part'} onClick={()=>onToggleVisibility(part.instance_id)}><Icon name={hidden.has(part.instance_id)?'eye':'eyeOff'} size={17}/></button>}
       </li>;
     })}</ul>}
   </div>:<p className="explorer-section-empty">No parts in the active model.</p>);

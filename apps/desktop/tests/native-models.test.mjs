@@ -449,3 +449,21 @@ test('a model that cannot be built stays clickable and explains why instead of o
     assert.match(preview.textContent,/polygon profile needs 3 to 256 points/);
   }finally{await act(async()=>root.unmount());}
 });
+
+test('other open models with a canvas selection are marked, through closed folders',async()=>{
+  localStorage.clear();
+  const root=createRoot(document.getElementById('root'));
+  const marked=()=>[...document.querySelectorAll('.native-row.has-selection')].map(item=>item.dataset.rowId.split('|')[1]);
+  const render=selectedModels=>act(async()=>root.render(React.createElement(NativeModelsTree,{mock:project('marks'),selectedModels,onOpen:()=>{}})));
+  try{
+    await render([{file:'cad/frame.cadpad',entry:'frame'}]);
+    assert.equal(marked().length,1);
+    assert.ok(marked()[0].startsWith('cad#'),'the closed folder is marked');
+    await click(rowOf('|cad').querySelector('[data-native-row]'));
+    assert.deepEqual(marked(),['cad/frame.cadpad#frame']);
+    await render([]);
+    assert.deepEqual(marked(),[]);
+  }finally{
+    await act(async()=>root.unmount());
+  }
+});
