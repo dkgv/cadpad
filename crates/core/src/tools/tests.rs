@@ -72,9 +72,13 @@ fn feature_faces_are_listed_in_pages_on_demand() {
     assert_eq!(last["entities"].as_array().unwrap().len(), 50);
     assert_eq!(last["entities"][49], "face:249");
     assert!(last.get("next_offset").is_none());
-    assert_eq!(
-        page(Some("feat:nope"), 0, 100).unwrap_err().code(),
-        "INVALID_REQUEST"
+    let unknown = page(Some("top"), 0, 100).unwrap_err();
+    assert_eq!(unknown.code(), "INVALID_REQUEST");
+    assert!(
+        unknown
+            .to_string()
+            .contains("Unknown feature `top` on this part. It has feat:cam/top, feat:cam/side"),
+        "{unknown}"
     );
     let validator = jsonschema::validator_for(
         definition("list_feature_faces")

@@ -36,6 +36,33 @@ pub(super) fn strip_derived_part_data(project: &mut Value) {
     }
 }
 
+/// Names the features that exist, the ones like the requested name first.
+fn unknown_feature(published: Option<&serde_json::Map<String, Value>>, name: &str) -> String {
+    const SHOWN: usize = 12;
+    let wanted = name.rsplit(':').next().unwrap_or(name);
+    let mut names = published
+        .into_iter()
+        .flat_map(|features| features.keys())
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    names.sort_by_key(|known| !known.contains(wanted));
+    let more = names.len().saturating_sub(SHOWN);
+    names.truncate(SHOWN);
+    format!(
+        "Unknown feature `{name}` on this part. It has {}{}",
+        if names.is_empty() {
+            "no named features".to_owned()
+        } else {
+            names.join(", ")
+        },
+        if more > 0 {
+            format!(" and {more} more; omit feature to list them")
+        } else {
+            String::new()
+        }
+    )
+}
+
 /// One page of a part's feature names, or of one feature's entity ids.
 pub(super) fn feature_faces_page(
     part: &Value,
@@ -50,10 +77,7 @@ pub(super) fn feature_faces_page(
                 .and_then(|features| features.get(name))
                 .and_then(Value::as_array)
                 .ok_or_else(|| {
-                    Error::domain(
-                        "INVALID_REQUEST",
-                        "Unknown feature on this part; omit feature to list the published names",
-                    )
+                    Error::domain("INVALID_REQUEST", unknown_feature(published, name))
                 })?;
             let page = ids
                 .iter()
