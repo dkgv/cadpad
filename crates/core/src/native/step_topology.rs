@@ -40,6 +40,7 @@ use super::step_geometry::{
     self, AssociatedGeometry, Curve, GeometryDecoder, Pcurve, Point3, Surface, Vector3,
     STEP_UNSUPPORTED_ENTITY,
 };
+use super::step_patch::{self, PatchLoop};
 use super::step_units::{self, StepError, StepMetadata, STEP_DANGLING_REFERENCE};
 
 /// A topology entity or parameter is malformed.
@@ -158,7 +159,8 @@ pub struct FaceBound {
     /// The STEP bound orientation: when false the loop is reversed relative to
     /// the stored loop order.
     pub orientation: bool,
-    /// True for `FACE_OUTER_BOUND`.
+    /// True for `FACE_OUTER_BOUND`, or for the largest loop of a planar face
+    /// whose file marks none.
     pub outer: bool,
 }
 
@@ -793,6 +795,28 @@ impl<'a> Decoder<'a> {
         }
 
         let surface = self.geometry.decode_surface(surface_id)?;
+        if let Surface::Plane(plane) = &surface
+            && bounds.len() > 1
+            && !bounds.iter().any(|bound| bound.outer)
+        {
+            // `FACE_BOUND`s come in any order, so the first may be a hole.
+            let area = |bound: &FaceBound| {
+                let uv: Vec<[f64; 2]> = self
+                    .topology
+                    .loop_points(bound.loop_id)
+                    .iter()
+                    .map(|point| {
+                        let offset = sub(*point, plane.origin);
+                        [dot(offset, plane.x_axis), dot(offset, plane.y_axis)]
+                    })
+                    .collect();
+                signed_area_2d(&uv).abs()
+            };
+            let areas: Vec<f64> = bounds.iter().map(area).collect();
+            if let Some(largest) = (0..areas.len()).max_by(|&a, &b| areas[a].total_cmp(&areas[b])) {
+                bounds[largest].outer = true;
+            }
+        }
         let face = Face {
             step_id: id,
             name: record_name(record),
@@ -1083,19 +1107,12 @@ impl Topology {
                     let Some(edge) = self.edges.get(oriented.edge) else {
                         continue;
                     };
-                    let segments = curve_segments(&edge.curve);
-                    let (start, end) = if oriented.orientation {
-                        (edge.start_parameter, edge.end_parameter)
-                    } else {
-                        (edge.end_parameter, edge.start_parameter)
-                    };
-                    for index in 0..=segments {
-                        let s = index as f64 / segments as f64;
-                        let t = start + (end - start) * s;
-                        let point = edge.curve.point_at(t);
-                        if point.iter().all(|value| value.is_finite()) {
-                            push_distinct(&mut points, point, tolerance);
-                        }
+                    let mut samples = self.edge_samples(edge, tolerance);
+                    if !oriented.orientation {
+                        samples.reverse();
+                    }
+                    for point in samples {
+                        push_distinct(&mut points, point, tolerance);
                     }
                 }
             }
@@ -1114,6 +1131,34 @@ impl Topology {
         }
         if points.len() > 1 && distance(points[0], points[points.len() - 1]) <= tolerance {
             points.pop();
+        }
+        points
+    }
+
+    /// Sample an edge from its start to its end vertex. Both faces of an edge
+    /// use these exact points, whichever way they traverse it.
+    fn edge_samples(&self, edge: &Edge, tolerance: f64) -> Vec<Point3> {
+        let span = edge.end_parameter - edge.start_parameter;
+        let segments = curve_segments(&edge.curve, span);
+        let snap = |vertex: VertexId, point: Point3| match self.vertices.get(vertex) {
+            Some(vertex) if distance(vertex.point, point) <= tolerance => vertex.point,
+            _ => point,
+        };
+        let mut points = Vec::with_capacity(segments + 1);
+        for index in 0..=segments {
+            let t = edge.start_parameter + span * (index as f64 / segments as f64);
+            let mut point = edge.curve.point_at(t);
+            if index == 0 {
+                point = snap(edge.start, point);
+            } else if index == segments {
+                point = snap(edge.end, point);
+                if points.len() > 1 && distance(points[points.len() - 1], point) <= tolerance {
+                    points.pop();
+                }
+            }
+            if point.iter().all(|value| value.is_finite()) {
+                push_distinct(&mut points, point, tolerance);
+            }
         }
         points
     }
@@ -1140,45 +1185,61 @@ impl Topology {
         for bound in &face.bounds {
             loops_points.push(self.bound_loop_points(face, bound));
         }
-        if loops_points[outer_index].len() < 3 {
-            return Vec::new();
-        }
         let surface = &face.surface;
-        let (periodic_u, _) = surface_periodicity(surface);
+        if loops_points[outer_index].len() < 3 {
+            // A whole sphere is bounded by a single vertex.
+            return match surface {
+                Surface::Sphere(_) if face.bounds.len() == 1 => {
+                    step_patch::triangulate(surface, &[whole_sphere(surface)], !face.same_sense)
+                }
+                _ => Vec::new(),
+            };
+        }
+        let (periodic_u, periodic_v) = surface_periodicity(surface);
         let mut uv_loops = Vec::with_capacity(loops_points.len());
-        for points in &loops_points {
-            let Some(unwrapped) = unwrap_loop_uv(surface, points, periodic_u) else {
+        for (index, points) in loops_points.into_iter().enumerate() {
+            // A vertex loop trims nothing away.
+            if index != outer_index && points.len() < 3 {
+                continue;
+            }
+            let Some(unwrapped) = unwrap_loop_uv(face, points, self.tolerance_mm) else {
                 return Vec::new();
             };
-            uv_loops.push(unwrapped);
+            // Keep the outer loop first.
+            if index == outer_index {
+                uv_loops.insert(0, unwrapped);
+            } else {
+                uv_loops.push(unwrapped);
+            }
         }
 
-        // Align hole loop u offsets to the outer loop when the surface is
-        // periodic in u so that ear clipping sees the holes inside.
-        if periodic_u {
-            let outer_mean = mean_u(&uv_loops[outer_index].uv);
-            for (index, loop_uv) in uv_loops.iter_mut().enumerate() {
-                if index == outer_index || loop_uv.wrapping {
+        // Move hole loops by whole turns to where the outer loop lies.
+        for (axis, periodic) in [(0, periodic_u), (1, periodic_v)] {
+            if !periodic {
+                continue;
+            }
+            let center = middle(&uv_loops[0].uv, axis);
+            for loop_uv in &mut uv_loops[1..] {
+                if loop_uv.wrapping {
                     continue;
                 }
-                let delta = nearest_periodic_delta(outer_mean, mean_u(&loop_uv.uv));
+                let turns = ((center - middle(&loop_uv.uv, axis)) / TAU).round();
                 for point in &mut loop_uv.uv {
-                    point[0] += delta;
+                    point[axis] += turns * TAU;
                 }
             }
         }
 
         let wrapping: Vec<bool> = uv_loops.iter().map(|loop_uv| loop_uv.wrapping).collect();
         if wrapping.iter().all(|value| !*value) {
-            let outer_uv: Vec<[f64; 2]> = uv_loops[outer_index].uv.clone();
-            let holes_uv: Vec<Vec<[f64; 2]>> = uv_loops
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| *index != outer_index)
-                .map(|(_, loop_uv)| loop_uv.uv.clone())
-                .filter(|points| points.len() >= 3)
+            let loops: Vec<PatchLoop> = uv_loops
+                .into_iter()
+                .map(|loop_uv| PatchLoop {
+                    uv: loop_uv.uv,
+                    points: loop_uv.points,
+                })
                 .collect();
-            return self.triangulate_uv_patch(face, &outer_uv, &holes_uv);
+            return step_patch::triangulate(surface, &loops, !face.same_sense);
         }
 
         // A periodic strip bounded by two wrapping loops (for example a full
@@ -1191,71 +1252,6 @@ impl Topology {
         }
 
         Vec::new()
-    }
-
-    fn triangulate_uv_patch(
-        &self,
-        face: &Face,
-        outer_uv: &[[f64; 2]],
-        holes_uv: &[Vec<[f64; 2]>],
-    ) -> Vec<[Point3; 3]> {
-        if outer_uv.len() < 3 {
-            return Vec::new();
-        }
-        let mut points_uv: Vec<[f64; 2]> = Vec::new();
-        let mut outer: Vec<PolyVertex> = outer_uv
-            .iter()
-            .map(|point| {
-                let id = points_uv.len() as u32;
-                points_uv.push(*point);
-                PolyVertex { point: *point, id }
-            })
-            .collect();
-        if signed_area_2d(outer_uv) < 0.0 {
-            outer.reverse();
-        }
-        let mut holes: Vec<Vec<PolyVertex>> = Vec::new();
-        for hole in holes_uv {
-            if hole.len() < 3 {
-                continue;
-            }
-            let mut vertices: Vec<PolyVertex> = hole
-                .iter()
-                .map(|point| {
-                    let id = points_uv.len() as u32;
-                    points_uv.push(*point);
-                    PolyVertex { point: *point, id }
-                })
-                .collect();
-            if signed_area_2d(hole) > 0.0 {
-                vertices.reverse();
-            }
-            holes.push(vertices);
-        }
-        let triangles = triangulate_with_holes(&outer, &holes);
-        let mut output = Vec::with_capacity(triangles.len());
-        for triangle in triangles {
-            let Some(a) = points_uv.get(triangle[0] as usize) else {
-                continue;
-            };
-            let Some(b) = points_uv.get(triangle[1] as usize) else {
-                continue;
-            };
-            let Some(c) = points_uv.get(triangle[2] as usize) else {
-                continue;
-            };
-            let uv = [*a, *b, *c];
-            let pa = face.surface.point_at(uv[0][0], uv[0][1]);
-            let pb = face.surface.point_at(uv[1][0], uv[1][1]);
-            let pc = face.surface.point_at(uv[2][0], uv[2][1]);
-            let centroid = [
-                (uv[0][0] + uv[1][0] + uv[2][0]) / 3.0,
-                (uv[0][1] + uv[1][1] + uv[2][1]) / 3.0,
-            ];
-            let normal = face_normal(face, centroid[0], centroid[1]);
-            push_oriented_triangle(&mut output, pa, pb, pc, normal);
-        }
-        output
     }
 
     fn triangulate_u_strip(
@@ -1318,43 +1314,38 @@ impl Topology {
     /// normals has positive volume; a correctly oriented void shell has
     /// negative volume.
     pub fn shell_signed_volume(&self, shell_id: ShellId) -> f64 {
-        let Some(shell) = self.shells.get(shell_id) else {
-            return 0.0;
-        };
-        let mut triangles = Vec::new();
-        for face_id in &shell.faces {
-            for triangle in self.triangulate_face(*face_id) {
-                triangles.push(if shell.orientation {
-                    triangle
-                } else {
-                    [triangle[0], triangle[2], triangle[1]]
-                });
-            }
-        }
-        signed_volume_of_triangles(&triangles)
+        signed_volume_of_triangles(&self.shell_triangles(shell_id))
     }
 
     /// Surface area of a shell.
     pub fn shell_area(&self, shell_id: ShellId) -> f64 {
-        let Some(shell) = self.shells.get(shell_id) else {
-            return 0.0;
-        };
-        shell
-            .faces
+        self.shell_triangles(shell_id)
             .iter()
-            .map(|face_id| self.face_area(*face_id))
+            .map(|triangle| triangle_area(*triangle))
             .sum()
     }
 
-    fn shell_bounds(&self, shell_id: ShellId) -> Option<(Point3, Point3)> {
-        let shell = self.shells.get(shell_id)?;
-        let mut bounds: Option<(Point3, Point3)> = None;
+    /// Triangles of every face of a shell, wound by the shell's orientation.
+    fn shell_triangles(&self, shell_id: ShellId) -> Vec<[Point3; 3]> {
+        let Some(shell) = self.shells.get(shell_id) else {
+            return Vec::new();
+        };
+        let mut triangles = Vec::new();
         for face_id in &shell.faces {
-            for triangle in self.triangulate_face(*face_id) {
-                for point in triangle {
-                    include_point(&mut bounds, point);
-                }
+            triangles.extend(self.triangulate_face(*face_id));
+        }
+        if !shell.orientation {
+            for triangle in &mut triangles {
+                triangle.swap(1, 2);
             }
+        }
+        triangles
+    }
+
+    fn shell_bounds(&self, shell_id: ShellId) -> Option<(Point3, Point3)> {
+        let mut bounds = None;
+        for point in self.shell_triangles(shell_id).iter().flatten() {
+            include_point(&mut bounds, *point);
         }
         bounds
     }
@@ -1364,18 +1355,16 @@ impl Topology {
     pub fn solid_properties(&self, solid_id: SolidId) -> Option<SolidProperties> {
         let solid = self.solids.get(solid_id)?;
         let outer = solid.outer?;
-        let mut volume = self.shell_signed_volume(outer);
-        let mut area = self.shell_area(outer);
-        let mut bounds = self.shell_bounds(outer);
-        for void in &solid.voids {
-            volume += self.shell_signed_volume(*void);
-            area += self.shell_area(*void);
-            if let Some(void_bounds) = self.shell_bounds(*void) {
-                if let Some(bounds) = &mut bounds {
-                    extend_bounds(bounds, void_bounds.0);
-                    extend_bounds(bounds, void_bounds.1);
-                } else {
-                    bounds = Some(void_bounds);
+        let mut volume = 0.0;
+        let mut area = 0.0;
+        let mut bounds = None;
+        for shell in std::iter::once(&outer).chain(&solid.voids) {
+            let triangles = self.shell_triangles(*shell);
+            volume += signed_volume_of_triangles(&triangles);
+            for triangle in triangles {
+                area += triangle_area(triangle);
+                for point in triangle {
+                    include_point(&mut bounds, point);
                 }
             }
         }
@@ -2059,292 +2048,20 @@ fn signed_area_2d(points: &[[f64; 2]]) -> f64 {
     0.5 * area
 }
 
-#[derive(Clone, Copy, Debug)]
-struct PolyVertex {
-    point: [f64; 2],
-    id: u32,
-}
-
-fn orient2_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
-    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
-}
-
-fn point_in_polygon_2d(point: [f64; 2], polygon: &[PolyVertex]) -> bool {
-    let count = polygon.len();
-    if count < 3 {
-        return false;
-    }
-    let mut inside = false;
-    let mut previous = polygon[count - 1].point;
-    for vertex in polygon {
-        let current = vertex.point;
-        if (current[1] > point[1]) != (previous[1] > point[1]) {
-            let x = previous[0]
-                + (point[1] - previous[1]) * (current[0] - previous[0])
-                    / (current[1] - previous[1]);
-            if point[0] < x {
-                inside = !inside;
-            }
-        }
-        previous = current;
-    }
-    inside
-}
-
-fn point_in_triangle_2d(
-    point: [f64; 2],
-    a: [f64; 2],
-    b: [f64; 2],
-    c: [f64; 2],
-    tolerance: f64,
-) -> bool {
-    let ab = orient2_2d(a, b, point);
-    let bc = orient2_2d(b, c, point);
-    let ca = orient2_2d(c, a, point);
-    ab >= -tolerance && bc >= -tolerance && ca >= -tolerance
-}
-
-fn segments_intersect_strictly_2d(
-    a: [f64; 2],
-    b: [f64; 2],
-    c: [f64; 2],
-    d: [f64; 2],
-) -> bool {
-    let o1 = orient2_2d(a, b, c);
-    let o2 = orient2_2d(a, b, d);
-    let o3 = orient2_2d(c, d, a);
-    let o4 = orient2_2d(c, d, b);
-    ((o1 > 0.0 && o2 < 0.0) || (o1 < 0.0 && o2 > 0.0))
-        && ((o3 > 0.0 && o4 < 0.0) || (o3 < 0.0 && o4 > 0.0))
-}
-
-fn segment_visible_2d(
-    from: PolyVertex,
-    to: PolyVertex,
-    outer: &[PolyVertex],
-    holes: &[Vec<PolyVertex>],
-) -> bool {
-    let a = from.point;
-    let b = to.point;
-    let outer_count = outer.len();
-    for index in 0..outer_count {
-        let c = outer[index];
-        let d = outer[(index + 1) % outer_count];
-        if c.id == from.id || c.id == to.id || d.id == from.id || d.id == to.id {
-            continue;
-        }
-        if segments_intersect_strictly_2d(a, b, c.point, d.point) {
-            return false;
-        }
-    }
-    for hole in holes {
-        let count = hole.len();
-        for index in 0..count {
-            let c = hole[index];
-            let d = hole[(index + 1) % count];
-            if c.id == from.id || c.id == to.id || d.id == from.id || d.id == to.id {
-                continue;
-            }
-            if segments_intersect_strictly_2d(a, b, c.point, d.point) {
-                return false;
-            }
-        }
-    }
-    let midpoint = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
-    if !point_in_polygon_2d(midpoint, outer) {
-        return false;
-    }
-    for hole in holes {
-        if point_in_polygon_2d(midpoint, hole) {
-            return false;
-        }
-    }
-    true
-}
-
-fn bridge_holes_2d(outer: &mut Vec<PolyVertex>, holes: &[Vec<PolyVertex>]) {
-    if holes.is_empty() {
-        return;
-    }
-    let mut order: Vec<usize> = (0..holes.len()).collect();
-    order.sort_by(|&a, &b| {
-        let ax = holes[a]
-            .iter()
-            .map(|vertex| vertex.point[0])
-            .fold(f64::NEG_INFINITY, f64::max);
-        let bx = holes[b]
-            .iter()
-            .map(|vertex| vertex.point[0])
-            .fold(f64::NEG_INFINITY, f64::max);
-        bx.total_cmp(&ax)
-    });
-
-    for hole_index in order {
-        let hole = &holes[hole_index];
-        if hole.len() < 3 {
-            continue;
-        }
-        let mut start = 0usize;
-        for (index, vertex) in hole.iter().enumerate() {
-            if vertex.point[0] > hole[start].point[0] {
-                start = index;
-            }
-        }
-        let mut rotated = Vec::with_capacity(hole.len());
-        for offset in 0..hole.len() {
-            rotated.push(hole[(start + offset) % hole.len()]);
-        }
-        let from = rotated[0];
-        let mut best: Option<(usize, f64)> = None;
-        for (index, candidate) in outer.iter().enumerate() {
-            if !segment_visible_2d(from, *candidate, outer, holes) {
-                continue;
-            }
-            let distance = ((candidate.point[0] - from.point[0]).powi(2)
-                + (candidate.point[1] - from.point[1]).powi(2))
-            .sqrt();
-            if best.map_or(true, |(_, best_distance)| distance < best_distance) {
-                best = Some((index, distance));
-            }
-        }
-        let outer_index = match best {
-            Some((index, _)) => index,
-            None => {
-                let mut fallback = 0usize;
-                let mut fallback_distance = f64::INFINITY;
-                for (index, candidate) in outer.iter().enumerate() {
-                    let distance = ((candidate.point[0] - from.point[0]).powi(2)
-                        + (candidate.point[1] - from.point[1]).powi(2))
-                    .sqrt();
-                    if distance < fallback_distance {
-                        fallback_distance = distance;
-                        fallback = index;
-                    }
-                }
-                fallback
-            }
-        };
-        let mut combined = Vec::with_capacity(outer.len() + rotated.len() + 2);
-        combined.extend_from_slice(&outer[..=outer_index]);
-        combined.extend_from_slice(&rotated);
-        combined.push(rotated[0]);
-        combined.extend_from_slice(&outer[outer_index..]);
-        *outer = combined;
-    }
-}
-
-fn ear_clip_2d(polygon: &mut Vec<PolyVertex>, tolerance: f64) -> Vec<[u32; 3]> {
-    let mut triangles = Vec::new();
-    let mut guard = polygon.len().saturating_mul(polygon.len()).saturating_mul(4) + 16;
-    while polygon.len() > 3 && guard > 0 {
-        guard -= 1;
-        let count = polygon.len();
-        let mut clipped = false;
-        for index in 0..count {
-            let prev_index = (index + count - 1) % count;
-            let next_index = (index + 1) % count;
-            let prev = polygon[prev_index];
-            let current = polygon[index];
-            let next = polygon[next_index];
-            if prev.id == current.id || current.id == next.id || prev.id == next.id {
-                continue;
-            }
-            let cross = orient2_2d(prev.point, current.point, next.point);
-            if cross <= tolerance {
-                continue;
-            }
-            let mut contains = false;
-            for (other_index, other) in polygon.iter().enumerate() {
-                if other_index == prev_index
-                    || other_index == index
-                    || other_index == next_index
-                {
-                    continue;
-                }
-                if other.id == prev.id || other.id == current.id || other.id == next.id {
-                    continue;
-                }
-                let near = |point: [f64; 2]| -> bool {
-                    ((other.point[0] - point[0]).powi(2)
-                        + (other.point[1] - point[1]).powi(2))
-                    .sqrt()
-                        <= 1e-9
-                };
-                if near(prev.point) || near(current.point) || near(next.point) {
-                    continue;
-                }
-                if point_in_triangle_2d(
-                    other.point,
-                    prev.point,
-                    current.point,
-                    next.point,
-                    tolerance,
-                ) {
-                    contains = true;
-                    break;
-                }
-            }
-            if contains {
-                continue;
-            }
-            triangles.push([prev.id, current.id, next.id]);
-            polygon.remove(index);
-            clipped = true;
-            break;
-        }
-        if clipped {
-            continue;
-        }
-        let mut removed = false;
-        let count = polygon.len();
-        for index in 0..count {
-            let prev = polygon[(index + count - 1) % count];
-            let current = polygon[index];
-            let next = polygon[(index + 1) % count];
-            let cross = orient2_2d(prev.point, current.point, next.point);
-            if prev.id == current.id || current.id == next.id || cross.abs() <= tolerance {
-                polygon.remove(index);
-                removed = true;
-                break;
-            }
-        }
-        if !removed {
-            break;
-        }
-    }
-    if polygon.len() == 3 {
-        let a = polygon[0];
-        let b = polygon[1];
-        let c = polygon[2];
-        if a.id != b.id
-            && b.id != c.id
-            && c.id != a.id
-            && orient2_2d(a.point, b.point, c.point) > tolerance
-        {
-            triangles.push([a.id, b.id, c.id]);
-        }
-    }
-    triangles
-}
-
-fn triangulate_with_holes(
-    outer: &[PolyVertex],
-    holes: &[Vec<PolyVertex>],
-) -> Vec<[u32; 3]> {
-    let mut polygon = outer.to_vec();
-    bridge_holes_2d(&mut polygon, holes);
-    ear_clip_2d(&mut polygon, 1e-10)
-}
-
-fn curve_segments(curve: &Curve) -> usize {
+/// Segments used to sample a curve over a parameter span.
+fn curve_segments(curve: &Curve, span: f64) -> usize {
     match curve {
         Curve::Line(_) => 1,
-        Curve::Circle(_) | Curve::Ellipse(_) => CIRCULAR_SEGMENTS,
+        // The same angular step for a short arc as for a full circle.
+        Curve::Circle(_) | Curve::Ellipse(_) => {
+            ((CIRCULAR_SEGMENTS as f64 * span.abs() / TAU).ceil() as usize)
+                .clamp(4, CIRCULAR_SEGMENTS)
+        }
         Curve::Polyline(polyline) => polyline.points.len().saturating_sub(1).max(1),
-        Curve::TrimmedCurve(trimmed) => curve_segments(trimmed.basis.as_ref()).max(1),
+        Curve::TrimmedCurve(trimmed) => curve_segments(trimmed.basis.as_ref(), span).max(1),
         Curve::BSplineCurve(_) => 128,
-        Curve::SurfaceCurve(surface_curve) => curve_segments(&surface_curve.curve_3d),
-        Curve::SeamCurve(seam_curve) => curve_segments(&seam_curve.curve_3d),
+        Curve::SurfaceCurve(surface_curve) => curve_segments(&surface_curve.curve_3d, span),
+        Curve::SeamCurve(seam_curve) => curve_segments(&seam_curve.curve_3d, span),
         Curve::Pcurve(_) => 64,
     }
 }
@@ -2633,64 +2350,130 @@ fn project_point_newton(surface: &Surface, point: Point3) -> Option<[f64; 2]> {
 
 struct UnwrappedLoopUv {
     uv: Vec<[f64; 2]>,
+    /// 3D sample of each `uv` entry.
+    points: Vec<Point3>,
     wrapping: bool,
 }
 
-fn unwrap_loop_uv(surface: &Surface, points: &[Point3], periodic_u: bool) -> Option<UnwrappedLoopUv> {
+/// Nearest value to `reference` that differs from `value` by whole turns.
+fn nearest_turn(value: f64, reference: f64) -> f64 {
+    value + ((reference - value) / TAU).round() * TAU
+}
+
+/// Whether `u` is undefined at a point: a sphere's pole or a cone's tip. The
+/// length of `du` is the distance from the axis, which a file states only to
+/// its own tolerance.
+fn is_pole(surface: &Surface, uv: [f64; 2], tolerance: f64) -> bool {
+    let (du, dv) = surface.first_derivatives(uv[0], uv[1]);
+    norm(du) <= tolerance.max(1e-6 * norm(dv))
+}
+
+/// The seam of a complete sphere, up one side and down the other.
+fn whole_sphere(surface: &Surface) -> PatchLoop {
+    // No other face shares this seam, so it needs no finer sampling.
+    let half = 128;
+    let latitude = |index: usize| PI * (index as f64 / half as f64 - 0.5);
+    let up = (0..=half).map(|index| (TAU, latitude(index)));
+    let down = (0..=half).rev().map(|index| (0.0, latitude(index)));
+    let (uv, points) = up
+        .chain(down)
+        .map(|(u, v)| ([u, v], surface.point_at(0.0, v)))
+        .unzip();
+    PatchLoop { uv, points }
+}
+
+fn unwrap_loop_uv(
+    face: &Face,
+    mut points: Vec<Point3>,
+    tolerance: f64,
+) -> Option<UnwrappedLoopUv> {
     if points.len() < 2 {
         return None;
     }
-    let mut uv = Vec::with_capacity(points.len());
-    for point in points {
-        uv.push(project_point_to_surface(surface, *point)?);
+    let surface = &face.surface;
+    let (periodic_u, periodic_v) = surface_periodicity(surface);
+    let mut projected = Vec::with_capacity(points.len());
+    for point in &points {
+        projected.push(project_point_to_surface(surface, *point)?);
     }
-    if periodic_u {
-        for index in 1..uv.len() {
-            let previous = uv[index - 1][0];
-            let mut value = uv[index][0];
-            while value - previous > PI {
-                value -= TAU;
-            }
-            while value - previous < -PI {
-                value += TAU;
-            }
-            uv[index][0] = value;
-        }
+    if !periodic_u && !periodic_v {
+        return Some(UnwrappedLoopUv {
+            uv: projected,
+            points,
+            wrapping: false,
+        });
     }
-    let wrapping = if periodic_u && uv.len() >= 2 {
-        let first = uv[0][0];
-        let last = uv[uv.len() - 1][0];
-        let mut closing = first - last;
-        while closing > PI {
-            closing -= TAU;
+    let mut poles: Vec<bool> = projected
+        .iter()
+        .map(|uv| periodic_u && is_pole(surface, *uv, tolerance))
+        .collect();
+    // Start away from a pole, so each pole has a known angle before it.
+    let start = poles.iter().position(|pole| !pole)?;
+    points.rotate_left(start);
+    projected.rotate_left(start);
+    poles.rotate_left(start);
+
+    let count = points.len();
+    let mut uv: Vec<[f64; 2]> = Vec::with_capacity(count + 2);
+    let mut samples = Vec::with_capacity(count + 2);
+    let mut crossed_pole = false;
+    // Angle at which the loop leaves a pole, seen from the angle it arrived at.
+    let leave_pole = |arrived: [f64; 2], pole: [f64; 2], next: [f64; 2]| {
+        // The face lies left of its loop, which fixes the turning direction.
+        let direction = if (pole[1] > arrived[1]) == face.same_sense {
+            -1.0
+        } else {
+            1.0
+        };
+        let mut turn = ((next[0] - arrived[0]) * direction).rem_euclid(TAU);
+        // Both sides of a seam have the same angle but are a full turn apart.
+        if !(1e-3..=TAU - 1e-3).contains(&turn) {
+            turn = TAU;
         }
-        while closing < -PI {
-            closing += TAU;
-        }
-        let span = (last + closing) - first;
-        span.abs() > PI
-    } else {
-        false
+        arrived[0] + turn * direction
     };
-    Some(UnwrappedLoopUv { uv, wrapping })
+    for index in 0..count {
+        let mut current = projected[index];
+        let previous = uv.last().copied();
+        if poles[index] {
+            let arrived = previous?;
+            let next = (1..count)
+                .map(|step| (index + step) % count)
+                .find(|&next| !poles[next])
+                .map(|next| projected[next])?;
+            uv.push([arrived[0], current[1]]);
+            uv.push([leave_pole(arrived, current, next), current[1]]);
+            samples.extend([points[index]; 2]);
+            crossed_pole = true;
+            continue;
+        }
+        if let Some(previous) = previous {
+            if periodic_u {
+                current[0] = nearest_turn(current[0], previous[0]);
+            }
+            if periodic_v {
+                current[1] = nearest_turn(current[1], previous[1]);
+            }
+        }
+        uv.push(current);
+        samples.push(points[index]);
+    }
+    let wrapping = periodic_u && !crossed_pole && {
+        let (first, last) = (uv[0][0], uv[uv.len() - 1][0]);
+        (nearest_turn(first, last) - first).abs() > PI
+    };
+    Some(UnwrappedLoopUv {
+        uv,
+        points: samples,
+        wrapping,
+    })
 }
 
-fn mean_u(uv: &[[f64; 2]]) -> f64 {
-    if uv.is_empty() {
-        return 0.0;
-    }
-    uv.iter().map(|point| point[0]).sum::<f64>() / uv.len() as f64
-}
-
-fn nearest_periodic_delta(reference: f64, value: f64) -> f64 {
-    let mut delta = reference - value;
-    while delta > PI {
-        delta -= TAU;
-    }
-    while delta < -PI {
-        delta += TAU;
-    }
-    delta
+/// Middle of a loop's extent along one parameter.
+fn middle(uv: &[[f64; 2]], axis: usize) -> f64 {
+    let low = uv.iter().map(|p| p[axis]).fold(f64::INFINITY, f64::min);
+    let high = uv.iter().map(|p| p[axis]).fold(f64::NEG_INFINITY, f64::max);
+    0.5 * (low + high)
 }
 
 fn periodic_v_samples(uv: &[[f64; 2]], u_ref: f64) -> Vec<(f64, f64)> {

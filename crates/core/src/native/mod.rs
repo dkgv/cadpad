@@ -14,6 +14,7 @@ pub mod step;
 pub mod step_assembly;
 pub mod step_geometry;
 pub mod step_heal;
+mod step_patch;
 pub mod step_roundtrip;
 pub mod step_topology;
 pub mod step_units;

@@ -1426,3 +1426,91 @@ fn step_corpus_generated_geometry_matches_analytic_values() {
     }
     assert!(verified > 0, "no generated fixtures carried analytic expectations");
 }
+
+// ---------------------------------------------------------------------------
+// Curved and trimmed faces
+// ---------------------------------------------------------------------------
+
+/// Decode and heal a file the way an import does.
+fn healed(text: &[u8]) -> Topology {
+    let topology = step_topology::parse_topology(text).expect("topology");
+    step_heal::heal(&topology).expect("healing").0
+}
+
+/// Triangle edges of a solid that no neighbouring triangle closes.
+fn open_edges(topology: &Topology, solid_id: usize) -> usize {
+    let mut uses: HashMap<[[u64; 3]; 2], i32> = HashMap::new();
+    for shell_id in topology.solids[solid_id].shell_ids() {
+        for &face_id in &topology.shells[shell_id].faces {
+            for triangle in topology.triangulate_face(face_id) {
+                let corners = triangle.map(|point| point.map(|value| (value + 0.0).to_bits()));
+                for index in 0..3 {
+                    let (from, to) = (corners[index], corners[(index + 1) % 3]);
+                    if from < to {
+                        *uses.entry([from, to]).or_default() += 1;
+                    } else if to < from {
+                        *uses.entry([to, from]).or_default() -= 1;
+                    }
+                }
+            }
+        }
+    }
+    uses.values().filter(|&&count| count != 0).count()
+}
+
+/// Solids written by OCCT 7.8, with the volume and area OCCT reports for them.
+#[test]
+fn occt_curved_solids_are_watertight_and_measure_correctly() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/kernel/step_surfaces");
+    for (name, volume, area) in [
+        ("cylinder", 1696.4600329384882, 791.681348704665),
+        ("sphere", 523.598775598299, 314.1592653589792),
+        ("torus", 1598.8759129765344, 1065.9172753177209),
+        ("cone_tip", 314.15926535876827, 282.74333882297793),
+        // Fillets, holes and arcs of a few hundredths of a millimetre.
+        ("tiny_bracket", 0.10001468376117906, 2.4520393941100256),
+    ] {
+        let text = std::fs::read(root.join(format!("{name}.step"))).expect("fixture");
+        let topology = healed(&text);
+        assert_eq!(topology.solids.len(), 1, "{name}");
+        let properties = topology.solid_properties(0).expect("properties");
+        let volume_error = (properties.volume / volume - 1.0).abs();
+        let area_error = (properties.area / area - 1.0).abs();
+        assert!(volume_error < 2e-3, "{name}: volume off by {volume_error:.2e}");
+        assert!(area_error < 1e-3, "{name}: area off by {area_error:.2e}");
+        assert_eq!(open_edges(&topology, 0), 0, "{name}: open edges");
+    }
+}
+
+/// `FACE_BOUND`s may list a hole before the outer boundary.
+#[test]
+fn unmarked_face_bounds_are_accepted_in_any_order() {
+    let text = std::fs::read_to_string(corpus_root().join("plate_with_hole.step")).unwrap();
+    let mut swapped = 0;
+    let reordered: Vec<String> = text
+        .replace("FACE_OUTER_BOUND", "FACE_BOUND")
+        .lines()
+        .map(|line| {
+            let Some((head, rest)) = line.split_once("(#").filter(|_| line.contains("ADVANCED_FACE"))
+            else {
+                return line.to_owned();
+            };
+            let (bounds, tail) = rest.split_once(')').expect("bound list");
+            let mut bounds: Vec<&str> = bounds.split(',').collect();
+            swapped += (bounds.len() > 1) as usize;
+            bounds.reverse();
+            let first = bounds[0].trim_start_matches('#').to_owned();
+            let others: String = bounds[1..]
+                .iter()
+                .map(|bound| format!(",#{}", bound.trim_start_matches('#')))
+                .collect();
+            format!("{head}(#{first}{others}){tail}")
+        })
+        .collect();
+    assert!(swapped >= 2, "the plate has two faces with a hole");
+    let expected = healed(text.as_bytes()).solid_properties(0).unwrap();
+    let topology = healed(reordered.join("\n").as_bytes());
+    let actual = topology.solid_properties(0).unwrap();
+    assert!((actual.volume / expected.volume - 1.0).abs() < 1e-9);
+    assert_eq!(open_edges(&topology, 0), 0);
+}
