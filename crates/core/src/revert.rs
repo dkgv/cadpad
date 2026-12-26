@@ -6,7 +6,7 @@
 //! three-way merge. Edits by other actors, before or after, are kept. When both
 //! touched the same lines or values the revert reports a conflict instead of
 //! guessing; the caller asks the user what to do.
-use crate::{Core, Error, Inputs, Job, Result};
+use crate::{Core, Error, Inputs, Job, Result, native::Document};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -23,7 +23,12 @@ pub fn unapply(
         &after.files,
         &current.files,
         &before.files,
-        |path, base, ours, theirs| diffy::merge(base, ours, theirs).map_err(|_| path.to_string()),
+        |path, base, ours, theirs| {
+            diffy::merge(base, ours, theirs)
+                .ok()
+                .or_else(|| merge_document(path, base, ours, theirs))
+                .ok_or_else(|| path.to_string())
+        },
     );
     match files {
         Ok(files) => merged.files = files.into(),
@@ -143,10 +148,80 @@ fn merge_map(
     }
 }
 
-/// Three-way merge of JSON: objects merge per key, anything else is atomic.
+/// Merge a native document by its structure when its lines overlap: two features
+/// added one after the other are neighbours in the file but independent edits.
+/// The build that follows still checks what depends on what was removed.
+fn merge_document(path: &str, base: &str, ours: &str, theirs: &str) -> Option<String> {
+    if !path.ends_with(".cadpad") {
+        return None;
+    }
+    let parse = |text: &str| serde_json::from_str::<Value>(text).ok();
+    let merged = merge_value(&parse(base)?, &parse(ours)?, &parse(theirs)?)?;
+    let document = Document::parse(&serde_json::to_vec(&merged).ok()?).ok()?;
+    String::from_utf8(document.to_bytes().ok()?).ok()
+}
+
+/// The entries of a list whose items are all objects with their own `id`.
+fn by_id(list: &[Value]) -> Option<Vec<(&str, &Value)>> {
+    let mut seen = HashSet::new();
+    list.iter()
+        .map(|item| {
+            let id = item.get("id")?.as_str()?;
+            seen.insert(id).then_some((id, item))
+        })
+        .collect()
+}
+
+/// Three-way merge of lists of items with an `id`. The current order is kept;
+/// a list whose order the undone change altered is a conflict.
+fn merge_list(base: &[Value], ours: &[Value], theirs: &[Value]) -> Option<Value> {
+    let (base, ours, theirs) = (by_id(base)?, by_id(ours)?, by_id(theirs)?);
+    let find = |list: &[(&str, &Value)], id: &str| {
+        list.iter()
+            .find(|(other, _)| *other == id)
+            .map(|(_, item)| (*item).clone())
+    };
+    let shared = |list: &[(&str, &Value)], other: &[(&str, &Value)]| {
+        list.iter()
+            .map(|(id, _)| id.to_string())
+            .filter(|id| other.iter().any(|(known, _)| known == id))
+            .collect::<Vec<_>>()
+    };
+    if shared(&base, &theirs) != shared(&theirs, &base) {
+        return None;
+    }
+    // Items the undone change removed come back after their former neighbour.
+    let mut order = ours.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+    for (at, (id, _)) in theirs.iter().enumerate() {
+        if !order.contains(id) {
+            let after = theirs[..at]
+                .iter()
+                .rev()
+                .find_map(|(id, _)| order.iter().position(|other| other == id));
+            order.insert(after.map_or(0, |at| at + 1), id);
+        }
+    }
+    let mut merged = Vec::new();
+    for id in order {
+        let (b, o, t) = (find(&base, id), find(&ours, id), find(&theirs, id));
+        let item = match (merge_scalar(&b, &o, &t), &b, &o, &t) {
+            (Some(item), ..) => item.clone(),
+            (None, Some(b), Some(o), Some(t)) => Some(merge_value(b, o, t)?),
+            _ => return None,
+        };
+        merged.extend(item);
+    }
+    Some(Value::Array(merged))
+}
+
+/// Three-way merge of JSON: objects merge per key and lists of items with an
+/// `id` per item; anything else is atomic.
 fn merge_value(base: &Value, ours: &Value, theirs: &Value) -> Option<Value> {
     if let Some(value) = merge_scalar(base, ours, theirs) {
         return Some(value.clone());
+    }
+    if let (Value::Array(b), Value::Array(o), Value::Array(t)) = (base, ours, theirs) {
+        return merge_list(b, o, t);
     }
     let (Value::Object(b), Value::Object(o), Value::Object(t)) = (base, ours, theirs) else {
         return None;
@@ -388,6 +463,29 @@ mod tests {
         assert_eq!(
             merged.files.keys().collect::<Vec<_>>(),
             vec!["model.py", "other.py"]
+        );
+    }
+    #[test]
+    fn neighbouring_features_are_undone_separately() {
+        let list = |ids: &[(&str, i32)]| {
+            Value::Array(ids.iter().map(|(id, r)| json!({"id": id, "r": r})).collect())
+        };
+        let (base, two, three) = (
+            list(&[("a", 1)]),
+            list(&[("a", 1), ("b", 1)]),
+            list(&[("a", 1), ("b", 1), ("c", 1)]),
+        );
+        assert_eq!(merge_value(&two, &three, &base), Some(list(&[("a", 1), ("c", 1)])));
+        // Undoing a removal puts the item back where it was.
+        assert_eq!(
+            merge_value(&list(&[("a", 1), ("c", 1)]), &list(&[("a", 2), ("c", 1)]), &three),
+            Some(list(&[("a", 2), ("b", 1), ("c", 1)]))
+        );
+        // A later edit of the same item, and a reorder, are conflicts.
+        assert_eq!(merge_value(&two, &list(&[("a", 1), ("b", 2)]), &base), None);
+        assert_eq!(
+            merge_value(&two, &three, &list(&[("b", 1), ("a", 1)])),
+            None
         );
     }
     #[test]
