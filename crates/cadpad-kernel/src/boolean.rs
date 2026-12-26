@@ -6882,7 +6882,9 @@ fn imprint_runs_along_items(imp: &CImprint, items: &[UvEdgeItem], tol: f64) -> b
     SAMPLES.iter().all(|&s| {
         let p = imp.curve.eval(imp.t0 + s * (imp.t1 - imp.t0));
         items.iter().any(|it| {
-            !it.degenerate_pole && it.curve.closest_param(p, it.t0, it.t1).1 <= tol * 4.0
+            !it.degenerate_pole
+                && !it.curve.hull_clear_of(p, tol * 8.0)
+                && it.curve.closest_param(p, it.t0, it.t1).1 <= tol * 4.0
         })
     })
 }

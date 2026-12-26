@@ -464,6 +464,23 @@ impl WCurve {
         }
     }
 
+    /// True when `p` is certainly farther than `gap` from this B-spline: it lies
+    /// that far outside the box of the control points, which contains the curve.
+    pub fn hull_clear_of(&self, p: Point3, gap: f64) -> bool {
+        let CurveGeom::BSpline(c) = &self.geom else {
+            return false;
+        };
+        if c.weights().is_some_and(|w| w.iter().any(|w| *w <= 0.0)) {
+            return false;
+        }
+        let points = c.control_points();
+        let clear = |at: fn(&Point3) -> f64| {
+            let v = at(&p);
+            points.iter().all(|q| at(q) > v + gap) || points.iter().all(|q| at(q) < v - gap)
+        };
+        clear(|q| q.x) || clear(|q| q.y) || clear(|q| q.z)
+    }
+
     fn closest_param_numeric(&self, p: Point3, lo: f64, hi: f64) -> (f64, f64) {
         let n = self.sample_count(lo, hi).max(16) * 2;
         let mut best_t = lo;
@@ -835,12 +852,37 @@ pub(crate) fn curve_curve_points(
         })
         .collect();
     let lengths: Vec<_> = pb.windows(2).map(|w| w[0].1.distance(w[1].1)).collect();
+    // Runs of `b` segments with their box and longest segment. A run clear of
+    // an `a` segment by the largest limit in it has no candidate.
+    const RUN: usize = 16;
+    let runs: Vec<([f64; 3], [f64; 3], f64)> = (0..nb)
+        .step_by(RUN)
+        .map(|start| {
+            let end = (start + RUN).min(nb);
+            let mut low = [f64::INFINITY; 3];
+            let mut high = [f64::NEG_INFINITY; 3];
+            for (_, q) in &pb[start..=end] {
+                for (axis, v) in [q.x, q.y, q.z].into_iter().enumerate() {
+                    low[axis] = low[axis].min(v);
+                    high[axis] = high[axis].max(v);
+                }
+            }
+            (low, high, lengths[start..end].iter().copied().fold(0.0, f64::max))
+        })
+        .collect();
     let mut out: Vec<(f64, f64)> = Vec::new();
     for i in 0..na {
         let (ta0, p0) = pa[i];
         let (ta1, p1) = pa[i + 1];
         let la = p0.distance(p1);
-        for j in 0..nb {
+        for j in (0..nb).filter(|j| {
+            let (low, high, longest) = &runs[j / RUN];
+            let limit = (la + longest) * 0.25 + TOL * 4.0;
+            [(p0.x, p1.x), (p0.y, p1.y), (p0.z, p1.z)]
+                .into_iter()
+                .enumerate()
+                .all(|(k, (u, v))| u.min(v) - high[k] <= limit && low[k] - u.max(v) <= limit)
+        }) {
             let (tb0, q0) = pb[j];
             let (tb1, q1) = pb[j + 1];
             let limit = (la + lengths[j]) * 0.25 + TOL * 4.0;
@@ -1593,6 +1635,53 @@ impl GeomSurface for BoundedSurf<'_> {
 mod tests {
     use super::*;
     use crate::surfaces::HelicalSurface;
+
+    fn wave(offset: Point3) -> WCurve {
+        let points: Vec<Point3> = (0..40)
+            .map(|i| {
+                let x = f64::from(i);
+                Point3::new(offset.x + x, offset.y + (x * 0.8).sin() * 2.0, offset.z)
+            })
+            .collect();
+        let mut knots = vec![0.0; 4];
+        knots.extend((1..37).map(|i| f64::from(i) / 37.0));
+        knots.extend([1.0; 4]);
+        WCurve::new(CurveGeom::BSpline(
+            crate::curves::BSplineCurve::new(3, knots, points).unwrap(),
+        ))
+    }
+
+    /// The box shortcut may only reject points beyond the gap.
+    #[test]
+    fn hull_rejection_never_drops_a_near_point() {
+        let curve = wave(Point3::new(0.0, 0.0, 0.0));
+        for i in 0..=200 {
+            let p = curve.eval(f64::from(i) / 200.0);
+            for (dy, dz) in [(0.0, 0.0), (0.009, 0.0), (0.0, -0.009)] {
+                assert!(!curve.hull_clear_of(Point3::new(p.x, p.y + dy, p.z + dz), 0.01));
+            }
+        }
+        assert!(curve.hull_clear_of(Point3::new(10.0, 0.0, 1.0), 0.01));
+    }
+
+    /// Skipping runs of distant segments keeps every crossing.
+    #[test]
+    fn a_line_meets_every_half_wave_of_a_long_spline() {
+        let curve = wave(Point3::new(0.0, 0.0, 0.0));
+        let line = WCurve::new(CurveGeom::Segment {
+            start: Point3::new(1.0, 0.0, 0.0),
+            end: Point3::new(38.0, 0.0, 0.0),
+        });
+        let signs: Vec<bool> = (0..=20_000)
+            .map(|i| curve.eval(f64::from(i) / 20_000.0))
+            .filter(|p| p.x > 1.0 && p.x < 38.0)
+            .map(|p| p.y > 0.0)
+            .collect();
+        let expected = signs.windows(2).filter(|w| w[0] != w[1]).count();
+        assert!(expected > 5);
+        assert_eq!(curve_curve_points(&line, 0.0, 1.0, &curve, 0.0, 1.0).len(), expected);
+        assert_eq!(curve_curve_points(&curve, 0.0, 1.0, &line, 0.0, 1.0).len(), expected);
+    }
 
     /// A ray near the axis of a long thread crosses one flank once per turn.
     #[test]
