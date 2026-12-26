@@ -438,6 +438,7 @@ async fn ensure_session(
         .post(url)
         .header(reqwest::header::AUTHORIZATION, sensitive_bearer(key))
         .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .headers(crate::provider::RequestHint::headers(request.hint))
         .json(&body);
     let response = match send_cancel(builder, cancel).await {
         Ok(response) => response,
@@ -1186,7 +1187,8 @@ pub(super) async fn response_error(response: Response) -> Error {
         .filter(|value| !value.is_empty());
     let mapped = match code {
         "insufficient_credits" | "credit_charge_failed" => "INSUFFICIENT_CREDITS",
-        "turn_token_budget" => "AGENT_LIMIT",
+        // The runner answers once without tools, then reports AGENT_LIMIT.
+        "turn_token_budget" => crate::runner::TURN_BUDGET,
         "llm_rate_limited" => "LLM_RATE_LIMITED",
         "unauthorized" if status == StatusCode::UNAUTHORIZED => "LLM_AUTHENTICATION_FAILED",
         "account_missing" => "LLM_FORBIDDEN",

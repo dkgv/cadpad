@@ -107,6 +107,10 @@ impl Compactor {
         Self::default()
     }
 
+    pub fn estimate(&self, request: &ProviderRequest) -> u64 {
+        estimate_tokens(request, &self.calibration)
+    }
+
     /// Update image/reasoning token estimates from provider-reported usage.
     pub fn calibrate(&mut self, request: &ProviderRequest, usage: Option<&TokenUsage>) {
         let Some(usage) = usage else {
@@ -201,16 +205,30 @@ fn compact_duplicate_reads(request: &mut ProviderRequest, names: &HashMap<String
     }
 }
 
-// A soft target for repeated CAD reads. Keep the latest batch intact for
-// the model to act on, and leave all images, failures and edit receipts alone.
-pub(super) fn compact_old_reads(request: &mut ProviderRequest, compactor: &Compactor, target: u64) {
+// Shrink repeated CAD reads once the prompt passes `trigger`, down to `target`.
+// Every rewrite loses the provider's prompt cache from there on, and a dropped
+// read is often read again, so this runs rarely and frees a lot at once. Reads
+// of replaced revisions go first. The latest batch stays intact for the model
+// to act on, and images, failures and edit receipts are left alone.
+pub(super) fn compact_old_reads(
+    request: &mut ProviderRequest,
+    compactor: &Compactor,
+    trigger: u64,
+    target: u64,
+) {
     let mut estimate = estimate_tokens(request, &compactor.calibration);
-    if estimate <= target {
+    if estimate <= trigger {
         return;
     }
     let names = tool_names(request);
+    let revisions = latest_revisions(request);
     let len = request.messages.len().saturating_sub(1);
-    for message in &mut request.messages[..len] {
+    let passes = [true, false];
+    for (replaced_only, message_index) in passes
+        .into_iter()
+        .flat_map(|pass| (0..len).map(move |index| (pass, index)))
+    {
+        let message = &mut request.messages[message_index];
         for block in &mut message.content {
             let Block::ToolResult {
                 tool_use_id,
@@ -232,6 +250,13 @@ pub(super) fn compact_old_reads(request: &mut ProviderRequest, compactor: &Compa
             {
                 continue;
             }
+            let current = result["workspace_id"]
+                .as_str()
+                .and_then(|workspace| revisions.get(workspace))
+                .is_none_or(|latest| result["revision"].as_str() == Some(latest));
+            if replaced_only && current {
+                continue;
+            }
             let size = result_text_len(result);
             if size < 8192 {
                 continue;
@@ -249,6 +274,145 @@ pub(super) fn compact_old_reads(request: &mut ProviderRequest, compactor: &Compa
             }
         }
     }
+}
+
+/// Whether replacing the rounds between the prompt and the latest exchange
+/// with a note would shrink the request to `target`.
+pub(super) fn can_condense(
+    request: &mut ProviderRequest,
+    prompt: usize,
+    compactor: &Compactor,
+    target: u64,
+) -> bool {
+    let Some(range) = condensable(request, prompt) else {
+        return false;
+    };
+    let start = range.start;
+    let earlier: Vec<_> = request.messages.drain(range).collect();
+    let left = compactor.estimate(request);
+    request.messages.splice(start..start, earlier);
+    left <= target
+}
+
+/// Everything after the prompt except the latest calls and their results.
+fn condensable(request: &ProviderRequest, prompt: usize) -> Option<std::ops::Range<usize>> {
+    let end = request.messages.len().checked_sub(2)?;
+    (end > prompt + 1 && request.messages[end].role == Role::Assistant).then_some(prompt + 1..end)
+}
+
+/// Drop the rounds a note now covers and return an exact record of them: what
+/// changed, what failed, and the IDs later calls need. The note is a model's
+/// recollection, so values that must be right are copied here instead.
+pub(super) fn condense(request: &mut ProviderRequest, prompt: usize) -> Vec<String> {
+    let Some(range) = condensable(request, prompt) else {
+        return vec![];
+    };
+    let inputs = tool_inputs(request);
+    let mut record = vec![];
+    for block in request
+        .messages
+        .drain(range)
+        .flat_map(|message| message.content)
+    {
+        let Block::ToolResult {
+            tool_use_id,
+            result,
+            is_error,
+        } = block
+        else {
+            continue;
+        };
+        let Some((name, input)) = inputs.get(&tool_use_id) else {
+            continue;
+        };
+        let job = [&result["observed_job"], &result["job"]]
+            .into_iter()
+            .find(|job| job.is_object())
+            .unwrap_or(&Value::Null);
+        let changes = matches!(
+            name.as_str(),
+            "edit_native"
+                | "build"
+                | "undo"
+                | "redo"
+                | "set_parameter"
+                | "set_annotation"
+                | "delete_annotation"
+                | "define_mechanism"
+                | "place_model"
+                | "replace_model"
+        ) || name.contains("_mesh_")
+            || name.ends_with("_mesh");
+        if is_error || job["state"] == "failed" {
+            let message = result["message"]
+                .as_str()
+                .or_else(|| job["error"]["message"].as_str())
+                .unwrap_or("no reason given");
+            record.push(format!(
+                "{name} {} FAILED: {}",
+                truncate_text(&input.to_string(), 400),
+                truncate_text(message, 300)
+            ));
+        } else if changes {
+            let mut ids = pick(&result, &["workspace_id", "revision", "draft_id"]);
+            for key in ["state", "resulting_revision"] {
+                if !job[key].is_null() {
+                    ids[key] = job[key].clone();
+                }
+            }
+            record.push(format!(
+                "{name} {} -> {ids}",
+                truncate_text(&input.to_string(), 1500)
+            ));
+        } else if matches!(
+            name.as_str(),
+            "open_native_model" | "create_native_model" | "capture_views"
+        ) {
+            let ids = pick(
+                &result,
+                &["workspace_id", "path", "revision", "document_digest", "capture_id"],
+            );
+            record.push(format!("{name} -> {ids}"));
+        }
+    }
+    record
+}
+
+fn pick(value: &Value, keys: &[&str]) -> Value {
+    Value::Object(
+        keys.iter()
+            .filter(|key| !value[**key].is_null())
+            .map(|key| ((*key).to_owned(), value[*key].clone()))
+            .collect(),
+    )
+}
+
+/// The newest revision each workspace's tool results mention.
+fn latest_revisions(request: &ProviderRequest) -> HashMap<String, String> {
+    let inputs = tool_inputs(request);
+    let mut latest = HashMap::new();
+    for block in request.messages.iter().flat_map(|message| &message.content) {
+        let Block::ToolResult {
+            tool_use_id,
+            result,
+            is_error: false,
+        } = block
+        else {
+            continue;
+        };
+        let workspace = result["workspace_id"].as_str().or_else(|| {
+            inputs
+                .get(tool_use_id)
+                .and_then(|(_, input)| input["workspace_id"].as_str())
+        });
+        let revision = result["observed_job"]["resulting_revision"]
+            .as_str()
+            .or_else(|| result["revision"].as_str());
+        if let (Some(workspace), Some(revision)) = (workspace, revision) {
+            latest.insert(workspace.to_owned(), revision.to_owned());
+        }
+    }
+    latest
 }
 
 pub(super) async fn fit(
@@ -468,7 +632,7 @@ pub(super) async fn fit(
     Err(Error::domain(
         "AGENT_LIMIT",
         format!(
-            "The current workspace and assistant request are too large even after compacting context ({}; {} bytes, ~{} tokens). Try {remedy}.",
+            "The current workspace and assistant request are too large even after compacting context ({}; {} bytes, ~{} tokens). Try this: {remedy}.",
             largest.0, outcome.bytes, outcome.token_estimate
         ),
     ))
@@ -1452,6 +1616,7 @@ mod tests {
             max_tokens: 100,
             conversation_id: None,
             turn_id: None,
+            hint: None,
         }
     }
     fn capture(r: &mut ProviderRequest, id: &str, data: String) {
@@ -1516,6 +1681,57 @@ mod tests {
             .map(|outcome| outcome.bytes)
     }
 
+    #[test]
+    fn old_reads_shrink_rarely_and_replaced_revisions_go_first() {
+        let read = |id: &str, revision: &str| {
+            [
+                Message {
+                    role: Role::Assistant,
+                    content: vec![Block::ToolUse {
+                        id: id.into(),
+                        name: "get_native_document".into(),
+                        input: json!({"workspace_id": "ws"}),
+                    }],
+                },
+                Message {
+                    role: Role::User,
+                    content: vec![Block::ToolResult {
+                        tool_use_id: id.into(),
+                        result: json!({"workspace_id":"ws","revision":revision,"targeted":id.repeat(20_000)}),
+                        is_error: false,
+                    }],
+                },
+            ]
+        };
+        let mut r = request();
+        // The oldest read is of the revision a later edit went back to.
+        for (id, revision) in [("a", "new"), ("b", "old"), ("c", "new"), ("d", "new")] {
+            r.messages.extend(read(id, revision));
+        }
+        let kept = |r: &ProviderRequest| {
+            r.messages
+                .iter()
+                .flat_map(|message| &message.content)
+                .filter_map(|block| match block {
+                    Block::ToolResult {
+                        tool_use_id,
+                        result,
+                        ..
+                    } if result.get("targeted").is_some() => Some(tool_use_id.as_str()),
+                    _ => None,
+                })
+                .collect::<String>()
+        };
+        let compactor = Compactor::new();
+        let size = estimate_tokens(&r, &compactor.calibration);
+        compact_old_reads(&mut r, &compactor, size, 0);
+        assert_eq!(kept(&r), "abcd", "below the trigger the cached prompt stays");
+        compact_old_reads(&mut r, &compactor, size - 1, size - 4000);
+        assert_eq!(kept(&r), "acd");
+        // Current reads only go when replaced ones do not free enough.
+        compact_old_reads(&mut r, &compactor, 1, 0);
+        assert_eq!(kept(&r), "d");
+    }
     #[tokio::test]
     async fn cloud_keeps_latest_capture_and_call_pairs() {
         let p = cloud();

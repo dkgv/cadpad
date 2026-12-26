@@ -107,6 +107,7 @@ fn request() -> ProviderRequest {
         max_tokens: 8192,
         conversation_id: None,
         turn_id: None,
+        hint: None,
     }
 }
 #[tokio::test]

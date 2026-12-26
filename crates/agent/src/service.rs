@@ -1,7 +1,11 @@
+#[path = "plan_runner.rs"]
+mod plan_runner;
+pub use plan_runner::PlanAction;
 use crate::{
     cli::{self, Backend, Bridge, StreamEvent},
     cloud::CloudService,
     credentials::{Credentials, Secret},
+    plan::{self, Ended, PauseReason, Plan, PlanState, TurnMode},
     provider::{
         Anthropic, Block, Message, OpenRouter, OutputClock, Provider, ProviderRequest, Role,
         StopReason, TokenUsage,
@@ -65,6 +69,8 @@ pub struct Turn {
     /// Live timeline of thinking, text segments and tool calls.
     #[serde(default)]
     pub steps: Vec<Step>,
+    #[serde(default, skip_serializing_if = "TurnMode::is_normal")]
+    pub mode: TurnMode,
     /// Whether the last text step may still grow (no segment break since).
     #[serde(skip)]
     text_open: bool,
@@ -76,6 +82,11 @@ pub struct AgentEvent {
     pub kind: String,
     pub delta: Option<String>,
     pub turn: Option<Turn>,
+    /// On a `plan` event: the chat and its plan as it now stands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<Plan>,
 }
 /// Where a chat was started from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +178,63 @@ struct State {
     active: HashMap<String, String>,
     conversations: HashMap<String, ChatBook>,
     changing_chats: HashSet<String>,
+    /// Plans being worked through, by chat. The chat is busy between steps too.
+    running_plans: HashMap<String, PlanRun>,
+}
+/// Turns that may run at once across all chats.
+const MAX_ACTIVE_TURNS: usize = 4;
+struct PlanRun {
+    workspace: String,
+    stop: bool,
+}
+impl State {
+    fn chat(&self, workspace: &str, chat_id: &str) -> Option<&Chat> {
+        self.conversations
+            .get(workspace)?
+            .chats
+            .iter()
+            .find(|chat| chat.id == chat_id)
+    }
+    fn chat_mut(&mut self, workspace: &str, chat_id: &str) -> Option<&mut Chat> {
+        self.conversations
+            .get_mut(workspace)?
+            .chats
+            .iter_mut()
+            .find(|chat| chat.id == chat_id)
+    }
+    /// Whether a turn or plan is running in the project, or in one chat of it.
+    fn busy(&self, workspace: &str, chat_id: Option<&str>) -> bool {
+        let here = |id: &str| chat_id.is_none_or(|chat| chat == id);
+        self.running_plans
+            .iter()
+            .any(|(id, run)| run.workspace == workspace && here(id))
+            || self
+                .active
+                .values()
+                .filter_map(|id| self.turns.get(id))
+                .any(|turn| turn.workspace_id == workspace && here(&turn.chat_id))
+    }
+}
+/// A turn that was accepted and recorded, ready to run.
+struct Prepared {
+    turn: Turn,
+    prompt: String,
+    history: Vec<ChatMessage>,
+    settings: Settings,
+    pending: PendingReferences,
+}
+struct TurnRequest {
+    workspace: String,
+    /// The message as the chat stores it.
+    prompt: String,
+    /// What the model gets instead of `prompt`.
+    sent: Option<String>,
+    attachments: Attachments,
+    chat_id: Option<String>,
+    model_workspace: Option<String>,
+    mode: TurnMode,
+    /// The user asked for a plan, rather than replying to one.
+    planning: bool,
 }
 pub trait ProviderFactory: Send + Sync {
     fn create(&self, settings: &Settings, key: Secret) -> Result<Arc<dyn Provider>>;
@@ -201,6 +269,7 @@ async fn prose_print_cross_check(
         max_tokens: 700,
         conversation_id: None,
         turn_id: None,
+        hint: None,
     };
     let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
     let emit: crate::provider::EmitText = Arc::new(|_| {});
@@ -377,7 +446,7 @@ impl AgentService {
             if let Ok(bytes) = tokio::fs::read(entry.path()).await
                 && let Ok(stored) = serde_json::from_slice::<StoredChats>(&bytes)
             {
-                let book = match stored {
+                let mut book = match stored {
                     StoredChats::Book(book)
                         if !book.chats.is_empty()
                             && book.chats.iter().any(|chat| chat.id == book.active_id) =>
@@ -393,6 +462,14 @@ impl AgentService {
                         book
                     }
                 };
+                for chat in &mut book.chats {
+                    if let Some(plan) = newest_plan(&mut chat.messages) {
+                        plan.recover(
+                            PauseReason::Restarted,
+                            "Cadpad closed while this plan was running.",
+                        );
+                    }
+                }
                 state.conversations.insert(workspace.into(), book);
             }
         }
@@ -508,6 +585,7 @@ impl AgentService {
             "credential_storage": if settings.backend.is_cli() {"local_cli"} else {"system_keychain"},
             "cli": detections,
             "bridge_available": self.inner.bridge.is_some(),
+            "plans_available": !settings.backend.is_cli(),
         }))
     }
     pub async fn configure(
@@ -689,15 +767,13 @@ impl AgentService {
                 "Sign out in Cadpad Cloud settings",
             ));
         }
-        let turns = self
-            .inner
-            .state
-            .lock()
-            .unwrap()
-            .active
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
+        let turns = {
+            let mut state = self.inner.state.lock().unwrap();
+            for run in state.running_plans.values_mut() {
+                run.stop = true;
+            }
+            state.active.values().cloned().collect::<Vec<_>>()
+        };
         for turn in turns {
             let _ = self.stop(&turn).await;
         }
@@ -817,7 +893,13 @@ impl AgentService {
     /// one chat, keeping changes from other chats and the user. The chat
     /// itself is unchanged; rewind it afterwards.
     pub async fn revert_chat(&self, workspace: &str, chat_id: &str, index: usize) -> Result<()> {
+        self.finish_saving(workspace).await;
         let messages = self.messages_from(workspace, chat_id, index)?;
+        self.revert_messages(workspace, messages).await
+    }
+
+    /// Undo the model changes of the turns these messages started.
+    async fn revert_messages(&self, workspace: &str, messages: Vec<ChatMessage>) -> Result<()> {
         let mut groups: HashMap<String, HashSet<String>> = HashMap::new();
         // Changed component models, by workspace.
         let mut components = BTreeMap::<String, String>::new();
@@ -956,6 +1038,7 @@ impl AgentService {
         revision: &str,
         target: Option<&str>,
     ) -> Result<()> {
+        self.finish_saving(workspace).await;
         let messages = self.messages_from(workspace, chat_id, index)?;
         let mut targets: Vec<(String, String, String)> = Vec::new();
         for change in messages.iter().flat_map(|m| &m.component_changes) {
@@ -1094,37 +1177,31 @@ impl AgentService {
         chat_id: &str,
         index: usize,
     ) -> Result<Vec<ChatMessage>> {
+        let mut messages = self.idle_messages(workspace, chat_id)?;
+        if !messages
+            .get(index)
+            .is_some_and(|message| message.role == "user")
+        {
+            return Err(Error::domain("INVALID_REQUEST", "Choose a user message"));
+        }
+        Ok(messages.split_off(index))
+    }
+
+    /// All messages of a chat, while the project is idle.
+    fn idle_messages(&self, workspace: &str, chat_id: &str) -> Result<Vec<ChatMessage>> {
         valid_workspace(workspace)?;
         let state = self.inner.state.lock().unwrap();
-        if state.changing_chats.contains(workspace)
-            || state
-                .active
-                .values()
-                .filter_map(|id| state.turns.get(id))
-                .any(|turn| turn.workspace_id == workspace)
-        {
+        if state.changing_chats.contains(workspace) || state.busy(workspace, None) {
             return Err(Error::domain(
                 "AGENT_BUSY",
                 "Wait for the assistant to finish or stop it first",
             ));
         }
         let chat = state
-            .conversations
-            .get(workspace)
-            .and_then(|book| {
-                book.chats
-                    .iter()
-                    .find(|chat| chat.id == chat_id && !chat.archived)
-            })
+            .chat(workspace, chat_id)
+            .filter(|chat| !chat.archived)
             .ok_or_else(|| Error::domain("INVALID_REQUEST", "Unknown chat"))?;
-        if !chat
-            .messages
-            .get(index)
-            .is_some_and(|message| message.role == "user")
-        {
-            return Err(Error::domain("INVALID_REQUEST", "Choose a user message"));
-        }
-        Ok(chat.messages[index..].to_vec())
+        Ok(chat.messages.clone())
     }
 
     async fn settle_job(&self, workspace: &str, mut job: cadpad_core::Job) -> Result<()> {
@@ -1137,6 +1214,29 @@ impl AgentService {
         }
         Ok(())
     }
+    /// Wait out turns that have ended but are still being saved. Their end is
+    /// already visible, so the user or the message queue may act on it, and
+    /// saving a long chat takes a while.
+    async fn finish_saving(&self, workspace: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while tokio::time::Instant::now() < deadline {
+            let saving = {
+                let state = self.inner.state.lock().unwrap();
+                state
+                    .active
+                    .values()
+                    .filter_map(|id| state.turns.get(id))
+                    .any(|turn| {
+                        turn.workspace_id == workspace
+                            && !matches!(turn.state, TurnState::Running | TurnState::Cancelling)
+                    })
+            };
+            if !saving {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
     pub async fn change_chat(
         &self,
         workspace: &str,
@@ -1144,6 +1244,7 @@ impl AgentService {
         chat_id: Option<&str>,
     ) -> Result<Value> {
         valid_workspace(workspace)?;
+        self.finish_saving(workspace).await;
         if !self.inner.core.has_workspace(workspace).await {
             return Err(Error::domain("APP_UNAVAILABLE", "Unknown workspace"));
         }
@@ -1151,15 +1252,7 @@ impl AgentService {
         let next = {
             let mut state = self.inner.state.lock().unwrap();
             if state.changing_chats.contains(workspace)
-                || (!matches!(action, "new" | "select")
-                    && state
-                        .active
-                        .values()
-                        .filter_map(|id| state.turns.get(id))
-                        .any(|turn| {
-                            turn.workspace_id == workspace
-                                && chat_id.is_none_or(|id| turn.chat_id == id)
-                        }))
+                || (!matches!(action, "new" | "select") && state.busy(workspace, chat_id))
             {
                 return Err(Error::domain(
                     "AGENT_BUSY",
@@ -1257,6 +1350,11 @@ impl AgentService {
                         return Err(Error::domain("INVALID_REQUEST", "Choose a user message"));
                     }
                     chat.messages.truncate(index);
+                    // The plan goes back to how it stood then, or away with its request.
+                    if let Some(plan) = newest_plan(&mut chat.messages) {
+                        plan.recover(PauseReason::Stopped, "The conversation was rewound.");
+                        plan.last_revision = None;
+                    }
                     if chat.messages.is_empty() {
                         chat.usage = TokenUsage::default();
                     }
@@ -1292,7 +1390,8 @@ impl AgentService {
     }
     /// Whether the assistant is working in any chat.
     pub fn has_active_turns(&self) -> bool {
-        !self.inner.state.lock().unwrap().active.is_empty()
+        let state = self.inner.state.lock().unwrap();
+        !state.active.is_empty() || !state.running_plans.is_empty()
     }
     pub fn turn(&self, id: &str) -> Result<Turn> {
         self.inner
@@ -1338,6 +1437,116 @@ impl AgentService {
         expected_chat: Option<String>,
         model_workspace: Option<String>,
     ) -> Result<Turn> {
+        self.start_in_mode(
+            workspace,
+            prompt,
+            attachments,
+            expected_chat,
+            model_workspace,
+            TurnMode::Normal,
+        )
+        .await
+    }
+    /// Start a normal or a planning turn. A reply in a chat with an open plan
+    /// is about that plan: it answers the question a step asked, or revises it.
+    pub async fn start_in_mode(
+        &self,
+        workspace: String,
+        prompt: String,
+        attachments: Attachments,
+        expected_chat: Option<String>,
+        model_workspace: Option<String>,
+        mode: TurnMode,
+    ) -> Result<Turn> {
+        let planning = match mode {
+            TurnMode::Normal | TurnMode::Compact => false,
+            TurnMode::Plan => true,
+            TurnMode::PlanStep { .. } => {
+                return Err(Error::domain(
+                    "INVALID_REQUEST",
+                    "Plan steps start from an approved plan",
+                ));
+            }
+        };
+        self.finish_saving(&workspace).await;
+        let mut request = TurnRequest {
+            workspace,
+            prompt,
+            sent: None,
+            attachments,
+            chat_id: expected_chat,
+            model_workspace,
+            mode,
+            planning,
+        };
+        let cli = self.inner.settings.lock().await.backend.is_cli();
+        if request.mode == TurnMode::Compact {
+            if cli {
+                return Err(Error::domain(
+                    "CAPABILITY_DISABLED",
+                    "This assistant manages its own context. Compacting needs Cadpad Cloud or an API key",
+                ));
+            }
+            let empty = {
+                let state = self.inner.state.lock().unwrap();
+                state.conversations.get(&request.workspace).is_none_or(|book| {
+                    let id = request.chat_id.as_deref().unwrap_or(&book.active_id);
+                    book.chats
+                        .iter()
+                        .find(|chat| chat.id == id)
+                        .is_none_or(|chat| chat.messages.is_empty())
+                })
+            };
+            if empty {
+                return Err(Error::domain(
+                    "INVALID_REQUEST",
+                    "There is nothing to compact in this chat yet",
+                ));
+            }
+            request.sent = Some(runner::COMPACT_REQUEST.into());
+        } else if cli {
+            if planning {
+                return Err(plan_runner::unsupported());
+            }
+        } else if request.attachments.origin == ChatOrigin::Assistant
+            && let Some((chat_id, plan)) =
+                self.open_plan(&request.workspace, request.chat_id.as_deref())
+        {
+            let asked = plan
+                .pause
+                .as_ref()
+                .filter(|pause| pause.reason == PauseReason::Question);
+            if let Some(asked) = asked
+                && !planning
+            {
+                let question = asked.message.clone();
+                return self.answer_plan(request, chat_id, plan, &question).await;
+            }
+            request.sent = Some(format!(
+                "{}{}",
+                plan::revision_note(&plan),
+                request.prompt
+            ));
+            request.mode = TurnMode::Plan;
+        }
+        let prepared = self.prepare_turn(request).await?;
+        let turn = prepared.turn.clone();
+        let service = self.clone();
+        tokio::spawn(async move { service.execute(prepared).await });
+        Ok(turn)
+    }
+    /// Check a request and record it as the chat's running turn.
+    async fn prepare_turn(&self, request: TurnRequest) -> Result<Prepared> {
+        let TurnRequest {
+            workspace,
+            prompt,
+            sent,
+            attachments,
+            chat_id: expected_chat,
+            model_workspace,
+            mode,
+            planning,
+        } = request;
         if std::env::var_os("CADPAD_DISABLE_AGENT").is_some() {
             return Err(Error::domain(
                 "CAPABILITY_DISABLED",
@@ -1464,6 +1673,7 @@ impl AgentService {
             started_at: now(),
             usage: TokenUsage::default(),
             steps: vec![],
+            mode: mode.clone(),
             text_open: false,
         };
         let (history, previous_chat) = {
@@ -1482,13 +1692,15 @@ impl AgentService {
                     .any(|turn| {
                         turn.workspace_id == workspace && Some(turn.chat_id.as_str()) == target_chat
                     })
+                || mode.step().is_none()
+                    && target_chat.is_some_and(|chat| state.running_plans.contains_key(chat))
             {
                 return Err(Error::domain(
                     "AGENT_BUSY",
                     "Stop or wait for the current agent turn in this workspace",
                 ));
             }
-            if state.active.len() >= 4 {
+            if state.active.len() >= MAX_ACTIVE_TURNS {
                 return Err(Error::domain(
                     "AGENT_BUSY",
                     "Four agent turns are already running; stop or wait for one to finish",
@@ -1524,9 +1736,17 @@ impl AgentService {
                         "The selected chat changed. Open it again before sending.",
                     ));
                 }
-                book.active_id = id.clone();
+                // A plan going on in the background does not change what is open.
+                if mode.step().is_none() {
+                    book.active_id = id.clone();
+                }
             }
-            let chat = book.current_mut();
+            let target = expected_chat.unwrap_or_else(|| book.active_id.clone());
+            let chat = book
+                .chats
+                .iter_mut()
+                .find(|chat| chat.id == target)
+                .expect("checked chat exists");
             turn.chat_id = chat.id.clone();
             let previous_chat = chat.clone();
             let history = chat.messages.clone();
@@ -1557,6 +1777,11 @@ impl AgentService {
                 state: None,
                 error: None,
                 saved: None,
+                plan: None,
+                plan_step: mode.step().cloned(),
+                note: None,
+                compacted: false,
+                planning,
             });
             if history.is_empty() {
                 chat.title = chat_title(&chat.messages);
@@ -1571,16 +1796,12 @@ impl AgentService {
             let mut state = self.inner.state.lock().unwrap();
             state.active.remove(&id);
             state.turns.remove(&id);
-            *state
-                .conversations
-                .get_mut(&workspace)
-                .unwrap()
-                .current_mut() = previous_chat;
+            if let Some(chat) = state.chat_mut(&workspace, &turn.chat_id) {
+                *chat = previous_chat;
+            }
             return Err(error);
         }
         self.emit(&turn, "turn_started", None);
-        let service = self.clone();
-        let task_turn = turn.clone();
         // Requirement face chips already carry fitted ids, model/part and
         // their position in the user's clause. Keep the attachments in
         // history and skip the source/geometry inspection before drafting.
@@ -1609,12 +1830,22 @@ impl AgentService {
             chips,
             images: all_images,
         };
-        tokio::spawn(async move {
-            service
-                .execute(task_turn, prompt, history, settings, pending)
-                .await;
-        });
-        Ok(turn)
+        // A step's prompt already carries the results of the earlier ones.
+        let history = if mode.step().is_some() {
+            history
+                .into_iter()
+                .filter(|message| message.plan_step.is_none())
+                .collect()
+        } else {
+            history
+        };
+        Ok(Prepared {
+            turn,
+            prompt: sent.unwrap_or(prompt),
+            history,
+            settings,
+            pending,
+        })
     }
     fn emit(&self, turn: &Turn, kind: &str, delta: Option<String>) {
         let _ = self.inner.events.send(AgentEvent {
@@ -1627,6 +1858,8 @@ impl AgentService {
             } else {
                 Some(turn.clone())
             },
+            chat_id: None,
+            plan: None,
         });
     }
     fn progress(&self, turn_id: &str, progress: Progress) {
@@ -1768,14 +2001,14 @@ impl AgentService {
             }
         }
     }
-    async fn execute(
-        &self,
-        turn: Turn,
-        prompt: String,
-        history: Vec<ChatMessage>,
-        settings: Settings,
-        pending: PendingReferences,
-    ) {
+    async fn execute(&self, prepared: Prepared) {
+        let Prepared {
+            turn,
+            prompt,
+            history,
+            settings,
+            pending,
+        } = prepared;
         let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let expired = timed_out.clone();
         let deadline_core = self.inner.core.clone();
@@ -1795,6 +2028,7 @@ impl AgentService {
         });
         let model_workspace = pending.workspace.clone();
         let opened = runner::OpenedWorkspaces::default();
+        let step_end = Arc::new(Mutex::new(runner::StepEnd::default()));
         let result = async {
             self.inner.core.ensure_actor_active(&turn.actor)?;
             let attachment = self.resolve_references(&turn, pending, true).await?;
@@ -2055,6 +2289,9 @@ impl AgentService {
                         history,
                         attachment,
                         opened: opened.clone(),
+                        mode: turn.mode.clone(),
+                        submit_plan: self.plan_submitter(&turn, &model_workspace).await,
+                        step_end: step_end.clone(),
                     },
                     provider.clone(),
                     limits,
@@ -2121,6 +2358,11 @@ impl AgentService {
         component_changes.sort_by(|a, b| a.path.cmp(&b.path));
         let mut saved = component_changes.iter().map(saved_line).collect::<Vec<_>>();
         saved.extend(self.open_model_change(&turn, &model_workspace).await);
+        let revision = if turn.mode.step().is_some() {
+            self.revision(&model_workspace).await
+        } else {
+            None
+        };
         let finished = {
             let mut state = self.inner.state.lock().unwrap();
             let stored = state.turns.get_mut(&turn.id).unwrap();
@@ -2150,7 +2392,12 @@ impl AgentService {
                         && let Some(message) = value["message"].as_str()
                     {
                         value["message"] =
-                            json!(with_saved_state(message, error.code(), !saved.is_empty()));
+                            json!(with_saved_state(
+                            message,
+                            error.code(),
+                            !saved.is_empty(),
+                            turn.mode.step().is_some(),
+                        ));
                     }
                     stored.error = Some(value);
                     stored.activity = if stored.state == TurnState::Cancelled {
@@ -2223,6 +2470,15 @@ impl AgentService {
             } else {
                 finished.text.clone()
             };
+            let compacted = turn.mode == TurnMode::Compact
+                && finished.state == TurnState::Succeeded
+                && step_end.lock().unwrap().cut_short.is_none();
+            let note = {
+                let mut end = step_end.lock().unwrap();
+                let unfinished =
+                    end.cut_short.is_some() || finished.state != TurnState::Succeeded;
+                end.note.take().filter(|_| unfinished)
+            };
             messages.push(ChatMessage {
                 turn_id: Some(finished.id.clone()),
                 rating: None,
@@ -2241,8 +2497,25 @@ impl AgentService {
                 steps: history_steps(&finished.steps),
                 state: (finished.state != TurnState::Succeeded).then_some(finished.state.clone()),
                 error,
-                saved: Some(saved),
+                saved: Some(saved.clone()),
+                plan: None,
+                plan_step: turn.mode.step().cloned(),
+                note,
+                compacted,
+                planning: false,
             });
+            if let Some(step) = turn.mode.step() {
+                let end = std::mem::take(&mut *step_end.lock().unwrap());
+                plan_runner::settle(&mut state, &finished, step, end, saved, revision);
+            } else if turn.mode == TurnMode::Plan {
+                // The plan belongs to the reply that presents it.
+                let at = messages.len() - 1;
+                if let Some(plan) = messages[at - 1].plan.take_if(|plan| {
+                    plan.turn_id.as_deref() == Some(finished.id.as_str())
+                }) {
+                    messages[at].plan = Some(plan);
+                }
+            }
             finished
         };
         if let Err(error) = self.persist_conversation(&turn.workspace_id).await
@@ -2309,10 +2582,17 @@ impl AgentService {
     pub async fn stop(&self, id: &str) -> Result<Turn> {
         let turn = {
             let mut state = self.inner.state.lock().unwrap();
+            let state = &mut *state;
             let turn = state
                 .turns
                 .get_mut(id)
                 .ok_or_else(|| Error::domain("INVALID_REQUEST", "Unknown agent turn"))?;
+            // Stopping a step stops its plan, also when the step just ended.
+            if turn.mode.step().is_some()
+                && let Some(run) = state.running_plans.get_mut(&turn.chat_id)
+            {
+                run.stop = true;
+            }
             if !matches!(turn.state, TurnState::Running | TurnState::Cancelling) {
                 return Ok(turn.clone());
             }
@@ -2328,8 +2608,10 @@ impl AgentService {
     }
 }
 /// A failed turn keeps what it already saved, so its message says which it was.
-fn with_saved_state(message: &str, code: &str, saved: bool) -> String {
-    let note = if saved {
+fn with_saved_state(message: &str, code: &str, saved: bool, step: bool) -> String {
+    let note = if saved && step {
+        "Changes saved before that were kept; use Undo step to remove them."
+    } else if saved {
         "Changes saved before that were kept; use Revert on your message to undo them."
     } else if code == "AGENT_LIMIT" {
         "No model changes were saved."
@@ -2343,6 +2625,13 @@ fn with_saved_state(message: &str, code: &str, saved: bool) -> String {
         "."
     };
     format!("{message}{stop} {note}")
+}
+/// The plan a chat's newest message with one carries.
+fn newest_plan(messages: &mut [ChatMessage]) -> Option<&mut Plan> {
+    messages
+        .iter_mut()
+        .rev()
+        .find_map(|message| message.plan.as_mut())
 }
 /// One file a turn saved, for the note later turns read.
 fn saved_line(change: &cadpad_core::native::component::ComponentChange) -> String {
@@ -2594,10 +2883,12 @@ impl AgentService {
             };
             let image = images.first().cloned();
             return Ok(references::Resolved {
-                text: if image.is_some() {
-                    "The user attached a reference image to the message below.\n".into()
-                } else {
-                    String::new()
+                text: match images.len() {
+                    0 => String::new(),
+                    1 => "The user attached a reference image to the message below.\n".into(),
+                    count => format!(
+                        "The user attached {count} reference images to the message below, in order.\n"
+                    ),
                 },
                 image,
                 images,
@@ -2652,6 +2943,7 @@ impl AgentService {
                     workspace: ws.clone(),
                     actor: turn.actor.clone(),
                     opened: Default::default(),
+                    planning: false,
                 };
                 let resolved = references::resolve(
                     &tools,
@@ -2752,6 +3044,8 @@ fn activity(tool: &str) -> String {
         "inspect" => "Measuring geometry",
         "get_selection" => "Looking at your selection",
         "references" => "Reading your selection",
+        plan::SUBMIT => "Writing the plan",
+        plan::FINISH => "Recording the step's result",
         "credentials" => crate::platform::KEYCHAIN_STEP,
         "capture_view" => "Looking at the view",
         "check_interference" => "Checking clearances",
@@ -2957,12 +3251,12 @@ mod cli_session_tests {
     fn a_failure_says_whether_model_changes_were_kept() {
         use super::with_saved_state;
         assert_eq!(
-            with_saved_state("Agent stopped", "AGENT_LIMIT", false),
+            with_saved_state("Agent stopped", "AGENT_LIMIT", false, false),
             "Agent stopped. No model changes were saved."
         );
-        assert!(with_saved_state("Offline.", "LLM_UNAVAILABLE", true)
+        assert!(with_saved_state("Offline.", "LLM_UNAVAILABLE", true, false)
             .starts_with("Offline. Changes saved before that were kept"));
-        assert_eq!(with_saved_state("Offline", "LLM_UNAVAILABLE", false), "Offline");
+        assert_eq!(with_saved_state("Offline", "LLM_UNAVAILABLE", false, false), "Offline");
     }
 
     #[test]

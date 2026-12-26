@@ -6,3 +6,4 @@ mod cli_backends;
 #[path = "loop.rs"]
 mod agent_loop;
 mod provider;
+mod plans;

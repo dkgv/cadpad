@@ -528,6 +528,7 @@ async fn policy_server(policy: Arc<dyn Provider>) -> (String, tokio::task::JoinH
                         max_tokens: body["max_tokens"].as_u64().unwrap() as u32,
                         conversation_id: None,
                         turn_id: None,
+                        hint: None,
                     },
                     cancel,
                     Arc::new(|_| {}),
@@ -1583,15 +1584,15 @@ impl Provider for MalformedToolThenFinish {
                 content: vec![Block::ToolUse {
                     id: "load-1".into(),
                     name: "load_tools".into(),
-                    input: json!({"names":["search_source"]}),
+                    input: json!({"names":["export_stl"]}),
                 }],
                 stop: StopReason::ToolUse,
                 usage: None,
             });
         }
         if *calls == 2 {
-            assert_eq!(last_result(&request)["enabled"], json!(["search_source"]));
-            assert!(request.tools.iter().any(|t| t.name == "search_source"));
+            assert_eq!(last_result(&request)["enabled"], json!(["export_stl"]));
+            assert!(request.tools.iter().any(|t| t.name == "export_stl"));
             assert!(
                 !request
                     .tools
@@ -2055,6 +2056,377 @@ async fn missing_usage_counts_a_view_as_an_image_instead_of_base64_text() {
     assert!((1200..50_000).contains(&finished.usage.input_tokens));
 }
 
+/// The server refuses the first request it is offered tools for after `accepted`.
+struct ServerBudget {
+    accepted: usize,
+    calls: std::sync::atomic::AtomicUsize,
+}
+#[async_trait]
+impl Provider for ServerBudget {
+    async fn respond(
+        &self,
+        request: ProviderRequest,
+        _: watch::Receiver<bool>,
+        _: EmitText,
+        _: OutputClock,
+    ) -> Result<ProviderReply> {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if call == self.accepted {
+            return Err(cadpad_core::Error::domain("TURN_BUDGET", "Over budget."));
+        }
+        let content = if call < self.accepted {
+            Block::ToolUse {
+                id: "read".into(),
+                name: "get_project".into(),
+                input: json!({}),
+            }
+        } else {
+            assert!(request.tools.is_empty());
+            assert!(request.max_tokens <= 8192);
+            assert_eq!(request.system.matches("last available round").count(), 1);
+            Block::Text {
+                text: "One check done.".into(),
+            }
+        };
+        Ok(ProviderReply {
+            stop: if matches!(content, Block::Text { .. }) {
+                StopReason::EndTurn
+            } else {
+                StopReason::ToolUse
+            },
+            content: vec![content],
+            usage: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_server_budget_refusal_ends_with_an_answer() {
+    for accepted in [1, 0] {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::open(temp.path().join("core"), config())
+            .await
+            .unwrap();
+        let ws = core.create_workspace("user").await.unwrap();
+        let service = AgentService::open(
+            core,
+            temp.path().join("agent"),
+            Arc::new(MemoryCredentials::default()),
+            Arc::new(Factory(Arc::new(ServerBudget {
+                accepted,
+                calls: Default::default(),
+            }))),
+            Limits::default(),
+        )
+        .await
+        .unwrap();
+        service
+            .configure(
+                "anthropic_api".into(),
+                "test-model".into(),
+                Some("private-api-key".into()),
+            )
+            .await
+            .unwrap();
+        let turn = service.start(ws, "Check it".into()).await.unwrap();
+        let finished = terminal(&service, &turn).await;
+        if accepted == 1 {
+            assert_eq!(finished.state, TurnState::Succeeded, "{:?}", finished.error);
+            assert_eq!(finished.text, "One check done.");
+        } else {
+            // Nothing happened yet, so there is nothing to report.
+            let error = finished.error.unwrap();
+            assert_eq!(error["code"], "AGENT_LIMIT");
+            let message = error["message"].as_str().unwrap();
+            assert!(message.starts_with("Over budget."), "{message}");
+        }
+    }
+}
+
+/// Reads with bulky calls until its rounds are condensed, then answers.
+struct LongTurn {
+    note: &'static str,
+    seen: Arc<Mutex<Vec<String>>>,
+}
+#[async_trait]
+impl Provider for LongTurn {
+    async fn respond(
+        &self,
+        request: ProviderRequest,
+        _: watch::Receiver<bool>,
+        _: EmitText,
+        _: OutputClock,
+    ) -> Result<ProviderReply> {
+        let mut seen = self.seen.lock().unwrap();
+        let last = format!("{:?}", request.messages.last().unwrap());
+        let all = format!("{:?}", request.messages);
+        // Tools stay offered so the provider's prompt cache still matches.
+        assert!(!request.tools.is_empty());
+        let (kind, block) = if last.contains("replaced by a note you write now") {
+            ("note", Block::Text { text: self.note.into() })
+        } else if all.contains("replaced by this note") || seen.len() >= 6 {
+            assert!(all.contains("Bend the lever"), "the request stays");
+            if all.contains("replaced by this note") {
+                assert!(all.contains("The cam stops allow 66 degrees"));
+                assert!(all.contains("FAILED"), "failures are recorded exactly");
+                assert!(!all.contains("wide-0"), "earlier rounds are gone");
+                assert_eq!(request.messages.len(), 4, "the latest exchange stays");
+            }
+            assert!(!all.contains("replaced by a note you write now"));
+            ("answer", Block::Text { text: "Bent.".into() })
+        } else {
+            let id = format!("wide-{}", seen.len());
+            let input = json!({"padding": "x".repeat(90_000)});
+            ("read", Block::ToolUse { id, name: "edit_native".into(), input })
+        };
+        seen.push(kind.into());
+        Ok(ProviderReply {
+            stop: if kind == "read" {
+                StopReason::ToolUse
+            } else {
+                StopReason::EndTurn
+            },
+            content: vec![block],
+            usage: None,
+        })
+    }
+}
+
+async fn long_turn(note: &'static str) -> (Turn, Vec<String>) {
+    let temp = tempfile::tempdir().unwrap();
+    let core = Core::open(temp.path().join("core"), config())
+        .await
+        .unwrap();
+    let ws = core.create_workspace("user").await.unwrap();
+    let seen = Arc::new(Mutex::new(vec![]));
+    let service = AgentService::open(
+        core,
+        temp.path().join("agent"),
+        Arc::new(MemoryCredentials::default()),
+        Arc::new(Factory(Arc::new(LongTurn {
+            note,
+            seen: seen.clone(),
+        }))),
+        Limits {
+            repair_attempts: 0,
+            ..Limits::default()
+        },
+    )
+    .await
+    .unwrap();
+    service
+        .configure(
+            "anthropic_api".into(),
+            "test-model".into(),
+            Some("private-api-key".into()),
+        )
+        .await
+        .unwrap();
+    let turn = service.start(ws, "Bend the lever".into()).await.unwrap();
+    let finished = terminal(&service, &turn).await;
+    let seen = seen.lock().unwrap().clone();
+    (finished, seen)
+}
+
+#[tokio::test]
+async fn a_long_turn_condenses_its_earlier_rounds_once() {
+    let (finished, seen) = long_turn("The cam stops allow 66 degrees.").await;
+    assert_eq!(finished.state, TurnState::Succeeded, "{:?}", finished.error);
+    assert_eq!(finished.text, "Bent.", "the note is not part of the reply");
+    assert_eq!(seen.iter().filter(|kind| *kind == "note").count(), 1);
+    assert_eq!(seen[seen.len() - 2..], ["note", "answer"], "{seen:?}");
+}
+
+#[tokio::test]
+async fn a_turn_goes_on_when_its_note_is_empty() {
+    let (finished, seen) = long_turn("").await;
+    assert_eq!(finished.state, TurnState::Succeeded, "{:?}", finished.error);
+    assert_eq!(finished.text, "Bent.");
+    assert_eq!(seen.iter().filter(|kind| *kind == "note").count(), 1);
+}
+
+/// Answers every message and records what it was sent.
+struct Recorder(Arc<Mutex<Vec<ProviderRequest>>>);
+#[async_trait]
+impl Provider for Recorder {
+    async fn respond(
+        &self,
+        request: ProviderRequest,
+        _: watch::Receiver<bool>,
+        _: EmitText,
+        _: OutputClock,
+    ) -> Result<ProviderReply> {
+        let mut seen = self.0.lock().unwrap();
+        seen.push(request);
+        Ok(ProviderReply {
+            content: vec![Block::Text {
+                text: if seen.len() == 2 {
+                    "Goal: a 40 mm lever.".into()
+                } else {
+                    "Old answer.".into()
+                },
+            }],
+            stop: StopReason::EndTurn,
+            usage: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn compacting_a_chat_starts_later_messages_from_the_summary() {
+    use cadpad_agent::{plan::TurnMode, references::Attachments};
+    let temp = tempfile::tempdir().unwrap();
+    let core = Core::open(temp.path().join("core"), config())
+        .await
+        .unwrap();
+    let ws = core.create_workspace("user").await.unwrap();
+    let seen = Arc::new(Mutex::new(vec![]));
+    let service = AgentService::open(
+        core,
+        temp.path().join("agent"),
+        Arc::new(MemoryCredentials::default()),
+        Arc::new(Factory(Arc::new(Recorder(seen.clone())))),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    service
+        .configure(
+            "anthropic_api".into(),
+            "test-model".into(),
+            Some("private-api-key".into()),
+        )
+        .await
+        .unwrap();
+    let compact = || {
+        service.start_in_mode(
+            ws.clone(),
+            "/compact".into(),
+            Attachments::default(),
+            None,
+            None,
+            TurnMode::Compact,
+        )
+    };
+    assert_eq!(compact().await.unwrap_err().code(), "INVALID_REQUEST");
+    let first = format!("Old question. {}", "word ".repeat(2000));
+    let turn = service.start(ws.clone(), first).await.unwrap();
+    let before = terminal(&service, &turn).await.usage.next_message_tokens;
+    let turn = compact().await.unwrap();
+    let done = terminal(&service, &turn).await;
+    assert_eq!(done.text, "Goal: a 40 mm lever.");
+    assert!(done.usage.next_message_tokens < before);
+    let turn = service.start(ws.clone(), "Go on".into()).await.unwrap();
+    terminal(&service, &turn).await;
+    let seen = seen.lock().unwrap();
+    assert!(seen[1].tools.is_empty());
+    let text = |at: usize| format!("{:?}", seen[at].messages);
+    assert!(text(1).contains("Old question") && text(1).contains("asked to compact"));
+    assert!(text(2).contains("a 40 mm lever") && text(2).contains("Go on"));
+    assert!(!text(2).contains("Old question") && !text(2).contains("/compact"));
+    // The user still sees the whole chat.
+    let chat = service.conversation(&ws, None).unwrap();
+    assert_eq!(chat["messages"].as_array().unwrap().len(), 6);
+    assert_eq!(chat["messages"][3]["compacted"], true);
+}
+
+/// Uses most of the budget on one read, then never gets to finish an answer.
+struct CutOffAnswer(&'static str);
+#[async_trait]
+impl Provider for CutOffAnswer {
+    async fn respond(
+        &self,
+        request: ProviderRequest,
+        _: watch::Receiver<bool>,
+        _: EmitText,
+        _: OutputClock,
+    ) -> Result<ProviderReply> {
+        let first = !matches!(
+            request.messages.last().unwrap().content[0],
+            Block::ToolResult { .. }
+        );
+        // 65k tokens are left: enough for a round, but not for an answer too.
+        assert_eq!(
+            request.tools.is_empty(),
+            !first,
+            "{} messages, last {:.300}",
+            request.messages.len(),
+            format!("{:?}", request.messages.last())
+        );
+        Ok(ProviderReply {
+            content: vec![if first {
+                Block::ToolUse {
+                    id: "read".into(),
+                    name: "get_project".into(),
+                    input: json!({}),
+                }
+            } else {
+                Block::Text {
+                    text: self.0.into(),
+                }
+            }],
+            stop: if first {
+                StopReason::ToolUse
+            } else {
+                StopReason::MaxTokens
+            },
+            usage: Some(TokenUsage {
+                input_tokens: if first { 935_000 } else { 27_000 },
+                output_tokens: if first { 0 } else { 8192 },
+                ..Default::default()
+            }),
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_cut_off_closing_answer_still_ends_the_turn_and_the_next_message_starts() {
+    for (said, expected) in [
+        ("The lever now", "The lever now\n\nI had to stop here"),
+        ("", "I had to stop here"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::open(temp.path().join("core"), config())
+            .await
+            .unwrap();
+        let ws = core.create_workspace("user").await.unwrap();
+        let service = AgentService::open(
+            core,
+            temp.path().join("agent"),
+            Arc::new(MemoryCredentials::default()),
+            Arc::new(Factory(Arc::new(CutOffAnswer(said)))),
+            Limits::default(),
+        )
+        .await
+        .unwrap();
+        service
+            .configure(
+                "anthropic_api".into(),
+                "test-model".into(),
+                Some("private-api-key".into()),
+            )
+            .await
+            .unwrap();
+        // A long message makes saving the chat slow enough to overlap.
+        let long = "x".repeat(60_000);
+        let turn = service.start(ws.clone(), long).await.unwrap();
+        let finished = loop {
+            let current = service.turn(&turn.id).unwrap();
+            if !matches!(current.state, TurnState::Running | TurnState::Cancelling) {
+                break current;
+            }
+            tokio::task::yield_now().await;
+        };
+        // As the message queue does, the moment the end is visible.
+        let next = service.start(ws, "Continue".into()).await.unwrap();
+        assert_eq!(finished.state, TurnState::Succeeded, "{:?}", finished.error);
+        assert_eq!(finished.rounds, 2);
+        assert!(finished.text.starts_with(expected), "{}", finished.text);
+        assert!(finished.text.contains("continue"));
+        terminal(&service, &next).await;
+    }
+}
+
 struct NearTurnLimit;
 
 #[async_trait]
@@ -2083,7 +2455,7 @@ impl Provider for NearTurnLimit {
             });
         }
         assert!(request.tools.is_empty());
-        assert_eq!(request.max_tokens, 2048);
+        assert!(request.max_tokens <= 8192);
         assert!(request.system.contains("without calling tools"));
         Ok(ProviderReply {
             content: vec![Block::Text {
@@ -2454,6 +2826,7 @@ async fn selection_on_an_assembly_names_the_component_file_and_feature() {
         workspace: assembly.view.clone(),
         actor: "user".into(),
         opened: Default::default(),
+        planning: false,
     };
     for (entity_id, has_feature) in [(face, true), ("part:0", false)] {
         let entities = [cadpad_core::tools::Entity {
@@ -2522,4 +2895,5 @@ async fn agent_reserves_a_tool_free_answer_near_the_turn_limit() {
     assert_eq!(finished.rounds, 2);
     assert_eq!(finished.text, "No changes made.");
     assert_eq!(finished.usage.total(), 127_100);
+    assert_eq!(finished.usage.turn_budget, Some(140_000));
 }

@@ -105,6 +105,47 @@ pub struct ProviderRequest {
     pub conversation_id: Option<String>,
     /// Assistant turn ID, sent to Cadpad Cloud to attach response feedback.
     pub turn_id: Option<String>,
+    /// What the turn is for, so Cadpad Cloud can choose a model for plan work.
+    pub hint: Option<RequestHint>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestHint {
+    /// `plan` or `plan_step`.
+    pub kind: &'static str,
+    /// An earlier attempt at the same step failed.
+    pub retry: bool,
+}
+impl RequestHint {
+    pub fn of(mode: &crate::plan::TurnMode) -> Option<Self> {
+        use crate::plan::TurnMode;
+        match mode {
+            TurnMode::Normal | TurnMode::Compact => None,
+            TurnMode::Plan => Some(Self {
+                kind: "plan",
+                retry: false,
+            }),
+            TurnMode::PlanStep { retry, .. } => Some(Self {
+                kind: "plan_step",
+                retry: *retry,
+            }),
+        }
+    }
+    /// Headers rather than body fields: a server that does not know them
+    /// ignores them, while an unknown body field is refused.
+    pub(crate) fn headers(hint: Option<Self>) -> reqwest::header::HeaderMap {
+        use reqwest::header::{HeaderMap, HeaderValue};
+        let mut headers = HeaderMap::new();
+        if let Some(hint) = hint {
+            headers.insert(
+                "x-cadpad-request-kind",
+                HeaderValue::from_static(hint.kind),
+            );
+            if hint.retry {
+                headers.insert("x-cadpad-request-retry", HeaderValue::from_static("true"));
+            }
+        }
+        headers
+    }
 }
 #[derive(Clone, Debug)]
 pub enum StopReason {
@@ -132,6 +173,9 @@ pub struct TokenUsage {
     /// The model's context window, when the backend reports it. Not summed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
+    /// What one message may use in uncached input plus output, when capped. Not summed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_budget: Option<u64>,
 }
 fn is_zero_u64(value: &u64) -> bool {
     *value == 0
@@ -155,6 +199,9 @@ impl TokenUsage {
         }
         if other.context_window.is_some() {
             self.context_window = other.context_window;
+        }
+        if other.turn_budget.is_some() {
+            self.turn_budget = other.turn_budget;
         }
     }
     /// This usage as one request's: its whole prompt is the context.

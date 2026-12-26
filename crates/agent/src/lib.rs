@@ -5,6 +5,7 @@ pub mod activity;
 pub mod cli;
 pub mod cloud;
 pub mod credentials;
+pub mod plan;
 mod platform;
 pub mod provider;
 pub mod references;

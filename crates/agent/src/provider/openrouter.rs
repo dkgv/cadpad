@@ -1,6 +1,6 @@
 use super::{
     Block, EmitText, EventDecoder, Message, OutputClock, Provider, ProviderReply, ProviderRequest,
-    Role, StopReason, TokenUsage, incremental,
+    RequestHint, Role, StopReason, TokenUsage, incremental,
 };
 use crate::credentials::Secret;
 use async_trait::async_trait;
@@ -684,6 +684,7 @@ impl Provider for OpenRouter {
             .post(self.endpoint.clone())
             .header(reqwest::header::AUTHORIZATION, key);
         if self.managed {
+            builder = builder.headers(RequestHint::headers(request.hint));
             for (name, raw) in [
                 (
                     "X-Cadpad-Conversation-ID",
@@ -969,6 +970,7 @@ mod tests {
             max_tokens: 10,
             conversation_id: Some("conv-test".into()),
             turn_id: Some("turn-test".into()),
+            hint: Some(RequestHint { kind: "plan_step", retry: true }),
         };
         let (_send, cancel) = tokio::sync::watch::channel(false);
         provider
@@ -978,6 +980,8 @@ mod tests {
         let headers = server.await.unwrap().to_lowercase();
         assert!(headers.contains("x-cadpad-conversation-id: conv-test"));
         assert!(headers.contains("x-cadpad-turn-id: turn-test"));
+        assert!(headers.contains("x-cadpad-request-kind: plan_step"));
+        assert!(headers.contains("x-cadpad-request-retry: true"));
     }
 
     mod incremental_tests {
@@ -1294,6 +1298,7 @@ mod tests {
                 max_tokens: 100,
                 conversation_id: Some("conv-inc".into()),
                 turn_id: Some("turn-inc".into()),
+                hint: None,
             }
         }
 
@@ -1415,7 +1420,8 @@ mod tests {
             )
             .unwrap();
             let payload = vec![7u8; 80_000];
-            let request = large_image_request(&payload);
+            let mut request = large_image_request(&payload);
+            request.hint = Some(RequestHint { kind: "plan", retry: false });
             let (_send, cancel) = tokio::sync::watch::channel(false);
             let reply = provider
                 .respond(
@@ -1440,6 +1446,13 @@ mod tests {
             provider.finish_turn().await;
 
             let requests = state.lock().unwrap().requests.clone();
+            let created = requests
+                .iter()
+                .find(|(method, path, ..)| method == "POST" && path == "/v1/chat/turns")
+                .unwrap();
+            let headers = created.2.to_lowercase();
+            assert!(headers.contains("x-cadpad-request-kind: plan"));
+            assert!(!headers.contains("x-cadpad-request-retry"));
             let count = |method: &str, path_check: &dyn Fn(&str) -> bool| {
                 requests
                     .iter()
@@ -1531,6 +1544,7 @@ mod tests {
                 max_tokens: 100,
                 conversation_id: Some("conv".into()),
                 turn_id: Some("turn".into()),
+                hint: None,
             };
             let (_send, cancel) = tokio::sync::watch::channel(false);
             provider
@@ -1759,6 +1773,7 @@ mod tests {
             max_tokens: 65536,
             conversation_id: None,
             turn_id: None,
+            hint: None,
         };
         let endpoint = "http://127.0.0.1:9/v1/chat/completions";
         let managed = OpenRouter::connect(endpoint, "cadpad-cloud".into(), key(), true).unwrap();
