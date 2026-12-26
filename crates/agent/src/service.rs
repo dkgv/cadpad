@@ -180,6 +180,8 @@ struct State {
     changing_chats: HashSet<String>,
     /// Plans being worked through, by chat. The chat is busy between steps too.
     running_plans: HashMap<String, PlanRun>,
+    /// What was last written to each plan's file, by plan.
+    plan_files: HashMap<String, String>,
 }
 /// Turns that may run at once across all chats.
 const MAX_ACTIVE_TURNS: usize = 4;
@@ -1252,7 +1254,9 @@ impl AgentService {
         let next = {
             let mut state = self.inner.state.lock().unwrap();
             if state.changing_chats.contains(workspace)
-                || (!matches!(action, "new" | "select") && state.busy(workspace, chat_id))
+                || (!matches!(action, "new" | "select")
+                    && !action.starts_with("fork:")
+                    && state.busy(workspace, chat_id))
             {
                 return Err(Error::domain(
                     "AGENT_BUSY",
@@ -1363,6 +1367,28 @@ impl AgentService {
                     chat.last_turn = None;
                     chat.updated_at = now();
                     book.active_id = id.into();
+                }
+                action if action.starts_with("fork:") => {
+                    let index = action[5..]
+                        .parse::<usize>()
+                        .map_err(|_| Error::domain("INVALID_REQUEST", "Invalid message"))?;
+                    let id =
+                        chat_id.ok_or_else(|| Error::domain("INVALID_REQUEST", "Choose a chat"))?;
+                    let source = book
+                        .chats
+                        .iter()
+                        .find(|chat| chat.id == id && !chat.archived)
+                        .ok_or_else(|| Error::domain("INVALID_REQUEST", "Unknown chat"))?;
+                    if !source
+                        .messages
+                        .get(index)
+                        .is_some_and(|message| message.role == "user")
+                    {
+                        return Err(Error::domain("INVALID_REQUEST", "Choose a user message"));
+                    }
+                    let fork = fork_chat(source, index);
+                    book.active_id = fork.id.clone();
+                    book.chats.push(fork);
                 }
                 _ => return Err(Error::domain("INVALID_REQUEST", "Unknown chat action")),
             }
@@ -1522,12 +1548,12 @@ impl AgentService {
                 let question = asked.message.clone();
                 return self.answer_plan(request, chat_id, plan, &question).await;
             }
-            request.sent = Some(format!(
-                "{}{}",
-                plan::revision_note(&plan),
-                request.prompt
-            ));
-            request.mode = TurnMode::Plan;
+            let note = if planning {
+                plan::revision_note(&plan)
+            } else {
+                plan::build_note(&plan)
+            };
+            request.sent = Some(format!("{note}{}", request.prompt));
         }
         let prepared = self.prepare_turn(request).await?;
         let turn = prepared.turn.clone();
@@ -1671,11 +1697,17 @@ impl AgentService {
             rounds: 0,
             artifacts: vec![],
             started_at: now(),
-            usage: TokenUsage::default(),
+            // Known before the first model call, so the app can show it at once.
+            usage: TokenUsage {
+                turn_budget: (!settings.backend.is_cli() && self.inner.limits.token_budget > 0)
+                    .then_some(self.inner.limits.token_budget),
+                ..TokenUsage::default()
+            },
             steps: vec![],
             mode: mode.clone(),
             text_open: false,
         };
+        let step_notes;
         let (history, previous_chat) = {
             let mut state = self.inner.state.lock().unwrap();
             let target_chat = expected_chat.as_deref().or_else(|| {
@@ -1741,6 +1773,13 @@ impl AgentService {
                     book.active_id = id.clone();
                 }
             }
+            step_notes = plan::mentioned_steps(
+                &prompt,
+                book.chats
+                    .iter()
+                    .flat_map(|chat| chat.messages.iter().rev())
+                    .flat_map(|message| message.plan.iter().chain(message.earlier_plans.iter().rev())),
+            );
             let target = expected_chat.unwrap_or_else(|| book.active_id.clone());
             let chat = book
                 .chats
@@ -1758,6 +1797,7 @@ impl AgentService {
                 model_workspace: (model_workspace != workspace).then(|| model_workspace.clone()),
                 model_checkpoint_revision: model_checkpoint,
                 component_changes: vec![],
+                model_changed: None,
                 image: all_images.first().cloned(),
                 images: if all_images.len() > 1 {
                     all_images.clone()
@@ -1773,11 +1813,13 @@ impl AgentService {
                     .filter(|text| !text.is_empty()),
                 references: chips.clone(),
                 folders: folders.clone(),
+                step_notes: step_notes.clone(),
                 steps: vec![],
                 state: None,
                 error: None,
                 saved: None,
                 plan: None,
+                earlier_plans: vec![],
                 plan_step: mode.step().cloned(),
                 note: None,
                 compacted: false,
@@ -1825,6 +1867,7 @@ impl AgentService {
         let pending = PendingReferences {
             project: workspace.clone(),
             folders,
+            steps: step_notes,
             workspace: model_workspace,
             entities,
             chips,
@@ -2357,7 +2400,15 @@ impl AgentService {
         }
         component_changes.sort_by(|a, b| a.path.cmp(&b.path));
         let mut saved = component_changes.iter().map(saved_line).collect::<Vec<_>>();
-        saved.extend(self.open_model_change(&turn, &model_workspace).await);
+        let model_changed = self
+            .inner
+            .core
+            .changed_by(&model_workspace, &turn.actor)
+            .await
+            .ok();
+        if model_changed != Some(false) {
+            saved.extend(self.open_model_change(&turn, &model_workspace).await);
+        }
         let revision = if turn.mode.step().is_some() {
             self.revision(&model_workspace).await
         } else {
@@ -2450,6 +2501,7 @@ impl AgentService {
                 .find(|message| message.actor.as_deref() == Some(turn.actor.as_str()))
             {
                 message.component_changes = component_changes;
+                message.model_changed = model_changed;
             }
             let error = if finished.state == TurnState::Failed {
                 Some(finished.error.clone().unwrap_or_else(|| {
@@ -2487,6 +2539,7 @@ impl AgentService {
                 model_workspace: None,
                 model_checkpoint_revision: None,
                 component_changes: vec![],
+                model_changed: None,
                 image: None,
                 images: vec![],
                 role: "assistant".into(),
@@ -2494,11 +2547,13 @@ impl AgentService {
                 display: None,
                 references: vec![],
                 folders: vec![],
+                step_notes: vec![],
                 steps: history_steps(&finished.steps),
                 state: (finished.state != TurnState::Succeeded).then_some(finished.state.clone()),
                 error,
                 saved: Some(saved.clone()),
                 plan: None,
+                earlier_plans: vec![],
                 plan_step: turn.mode.step().cloned(),
                 note,
                 compacted,
@@ -2577,7 +2632,48 @@ impl AgentService {
                 .join(format!("{workspace}.json")),
             &book,
         )
-        .await
+        .await?;
+        self.write_plans(workspace, &book).await;
+        Ok(())
+    }
+    /// Keep a readable copy of each plan in the project folder. The chat holds the
+    /// plan itself, so a copy that cannot be written stops nothing.
+    async fn write_plans(&self, workspace: &str, book: &ChatBook) {
+        let mut newest = Vec::<&plan::Plan>::new();
+        for chat in &book.chats {
+            for message in chat.messages.iter().rev() {
+                if let Some(plan) = &message.plan
+                    && !newest.iter().any(|known| known.id == plan.id)
+                {
+                    newest.push(plan);
+                }
+            }
+        }
+        for plan in newest {
+            let text = plan::markdown(plan);
+            // Only a change is written, so a copy the user deleted stays deleted.
+            let known = {
+                let mut state = self.inner.state.lock().unwrap();
+                match state.plan_files.insert(plan.id.clone(), text.clone()) {
+                    Some(old) if old == text => continue,
+                    old => old.is_some(),
+                }
+            };
+            let create = known || plan.open() || plan.state == plan::PlanState::Running;
+            let id = plan.id.chars().take(8).collect::<String>();
+            if let Err(error) = self
+                .inner
+                .core
+                .write_plan_file(workspace, &plan::file_name(plan), &id, text, create)
+                .await
+            {
+                self.inner.state.lock().unwrap().plan_files.remove(&plan.id);
+                // A project that was never saved has no folder yet.
+                if error.code() != "INVALID_REQUEST" {
+                    eprintln!("cadpad: could not write the plan's file: {error}");
+                }
+            }
+        }
     }
     pub async fn stop(&self, id: &str) -> Result<Turn> {
         let turn = {
@@ -2632,6 +2728,37 @@ fn newest_plan(messages: &mut [ChatMessage]) -> Option<&mut Plan> {
         .iter_mut()
         .rev()
         .find_map(|message| message.plan.as_mut())
+}
+/// A new chat with the messages of `source` before `index`. The provider's
+/// conversation is not shared, so the next turn sends the history again.
+fn fork_chat(source: &Chat, index: usize) -> Chat {
+    let mut messages = source.messages[..index].to_vec();
+    // The fork's plans go their own way, so they need their own IDs and files.
+    let mut ids = HashMap::<String, String>::new();
+    let mut renew = |id: &mut String| {
+        *id = ids
+            .entry(id.clone())
+            .or_insert_with(|| uuid::Uuid::new_v4().to_string())
+            .clone();
+    };
+    for message in &mut messages {
+        for plan in message.plan.iter_mut().chain(&mut message.earlier_plans) {
+            renew(&mut plan.id);
+        }
+        if let Some(step) = &mut message.plan_step {
+            renew(&mut step.plan_id);
+        }
+    }
+    if let Some(plan) = newest_plan(&mut messages) {
+        plan.recover(PauseReason::Stopped, "The conversation was forked.");
+        plan.last_revision = None;
+    }
+    let mut chat = Chat::default();
+    if !messages.is_empty() {
+        chat.title = format!("{} (fork)", source.title.trim_end_matches(" (fork)"));
+    }
+    chat.messages = messages;
+    chat
 }
 /// One file a turn saved, for the note later turns read.
 fn saved_line(change: &cadpad_core::native::component::ComponentChange) -> String {
@@ -2783,6 +2910,7 @@ struct PendingReferences {
     /// The chat's project workspace; Explorer folders resolve against its sources.
     project: String,
     folders: Vec<String>,
+    steps: Vec<String>,
     workspace: String,
     entities: Vec<AttachedReference>,
     chips: Vec<ChatReference>,
@@ -2846,6 +2974,7 @@ impl AgentService {
         image_supported: bool,
     ) -> Result<references::Resolved> {
         let folders = std::mem::take(&mut pending.folders);
+        let steps = std::mem::take(&mut pending.steps);
         let project = pending.project.clone();
         let mut resolved = self
             .resolve_geometry(turn, pending, image_supported)
@@ -2863,6 +2992,13 @@ impl AgentService {
             resolved.text = format!(
                 "{}{}",
                 references::folder_context(&folders, catalog),
+                resolved.text
+            );
+        }
+        if !steps.is_empty() {
+            resolved.text = format!(
+                "The user named these plan steps in the message below, as context. Naming a step does not ask you to carry it out.\n{}\n{}",
+                steps.join("\n"),
                 resolved.text
             );
         }
@@ -3107,6 +3243,7 @@ fn chat_title(messages: &[ChatMessage]) -> String {
                 .as_ref()
                 .unwrap_or(&message.text)
                 .split_whitespace()
+                .map(|word| if word.starts_with("@step:") { "step" } else { word })
                 .collect::<Vec<_>>()
                 .join(" ")
                 .chars()

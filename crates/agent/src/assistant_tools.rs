@@ -60,9 +60,14 @@ const PLANNING: &[&str] = &[
     "describe_model_faces",
 ];
 
+/// Whether a tool only looks at the project.
+pub fn read_only(name: &str) -> bool {
+    PLANNING.contains(&tools::canonical_name(name))
+}
+
 /// Refuse a call that a planning turn may not make.
 pub fn check_planning(name: &str) -> Result<()> {
-    if PLANNING.contains(&tools::canonical_name(name)) {
+    if read_only(name) {
         return Ok(());
     }
     Err(Error::domain(

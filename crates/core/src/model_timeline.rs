@@ -4,10 +4,11 @@
 //! merged from all of them and from the project's own revisions. Reading it
 //! never changes a model: a version whose display was collected is rebuilt in a
 //! disposable workspace.
-use crate::{Core, Error, Result, project_entry};
+use crate::{Core, Error, Inputs, Result, project_entry};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use tokio::sync::RwLockReadGuard;
 
 const TIMELINE_LIMIT: usize = 200;
 
@@ -205,9 +206,18 @@ impl Core {
                 temporary: false,
             });
         }
-        let view = self
-            .build_isolated_view(actor, snapshot.inputs.clone(), assets)
-            .await?;
+        self.build_model_version(actor, snapshot.inputs.clone(), assets)
+            .await
+    }
+
+    /// Build `inputs` in a disposable workspace for display.
+    pub(crate) async fn build_model_version(
+        &self,
+        actor: &str,
+        inputs: Inputs,
+        assets: RwLockReadGuard<'_, ()>,
+    ) -> Result<ModelVersion> {
+        let view = self.build_isolated_view(actor, inputs, assets).await?;
         let model = async {
             let all = self.workspace(&view.workspace).await?;
             let built = all

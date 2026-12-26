@@ -637,6 +637,42 @@ impl Core {
                 )
             })
     }
+    /// Write a readable copy of an assistant plan to `.cadpad/plans/<name>-<id>.md`.
+    /// A plan keeps its first file name when it is renamed. Without `create`, only
+    /// a file that already exists is updated.
+    pub async fn write_plan_file(
+        &self,
+        workspace: &str,
+        name: &str,
+        id: &str,
+        text: String,
+        create: bool,
+    ) -> Result<()> {
+        const FOLDER: &str = ".cadpad/plans";
+        let directory = self.project_directory(workspace).await?;
+        let ending = format!("-{id}.md");
+        let new = format!("{name}{ending}");
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let root = directory.canonicalize()?;
+            let folder = portable::checked_path(&root, FOLDER)?;
+            let existing = std::fs::read_dir(&folder)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .find(|file| file.ends_with(&ending));
+            if existing.is_none() && !create {
+                return Ok(());
+            }
+            let path = format!("{FOLDER}/{}", existing.unwrap_or(new));
+            if std::fs::read(portable::checked_path(&root, &path)?).is_ok_and(|old| old == text.as_bytes()) {
+                return Ok(());
+            }
+            portable::atomic_write(&root, &path, text.as_bytes())
+        })
+        .await
+        .map_err(|error| Error::domain("INTERNAL", error.to_string()))?
+    }
     pub async fn analyze_project_entry(&self, directory: PathBuf, entry: String) -> Result<Value> {
         if crate::native::project::is_native_path(&entry) {
             let relative = entry.clone();

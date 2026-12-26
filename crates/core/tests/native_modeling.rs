@@ -7725,6 +7725,79 @@ async fn model_history_reopens_old_versions_without_changing_the_model() {
 }
 
 #[tokio::test]
+async fn a_review_shows_one_turns_changes_beside_other_edits_to_the_same_part() {
+    async fn set(core: &Core, workspace: &str, name: &str, value: f64, actor: &str) -> String {
+        let revision = core.get_project(workspace).await.unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let job = core
+            .set_parameter(workspace, &revision, name, value, "mm", actor)
+            .await
+            .unwrap();
+        let job = core
+            .wait_job(workspace, &job.id, Duration::from_secs(120), "test")
+            .await
+            .unwrap();
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.diagnostics);
+        job.resulting_revision.unwrap()
+    }
+    let volume = |model: &Value| model["parts"][0]["volume"].as_f64().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let mut value = native_document::plate();
+    value["parameters"]["wide"] = json!({"value": 80.0, "unit": "mm"});
+    value["parts"][0]["features"][0]["params"]["size"][0] = json!("wide");
+    let document = cadpad_core::native::Document::from_value(value).unwrap();
+    let path = temp.path().join("plate.cadpad");
+    cadpad_core::native::project::save(&path, &document).unwrap();
+    let core = core(temp.path()).await;
+    let opened = core.open_native(&path, "test").await.unwrap();
+    let workspace = opened.workspace_id.clone();
+    let first = build(&core, &workspace, &opened.base_revision, &opened.draft.id)
+        .await
+        .resulting_revision
+        .unwrap();
+    assert!(!core.changed_by(&workspace, "mine").await.unwrap());
+
+    // Nobody else edited yet: the review compares with the earlier revision.
+    let mine = set(&core, &workspace, "hole", 8.0, "mine").await;
+    assert!(core.changed_by(&workspace, "mine").await.unwrap());
+    let before = core
+        .open_model_without(&workspace, &mine, "mine")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((before.revision, before.temporary), (first, false));
+
+    // Another chat widens the same part. Its edit is on both sides.
+    let current = set(&core, &workspace, "wide", 100.0, "other").await;
+    let now = core.get_project(&workspace).await.unwrap();
+    let before = core
+        .open_model_without(&workspace, &current, "mine")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(before.temporary);
+    let size = |model: &Value| model["parts"][0]["bounds"]["size"][0].as_f64().unwrap();
+    assert!((size(&before.model) - 100.0).abs() < 1e-6, "{}", before.model);
+    assert!((size(&now["model"]) - 100.0).abs() < 1e-6);
+    assert!(volume(&before.model) != volume(&now["model"]));
+    core.close_requirement_replay(&before.workspace).await.unwrap();
+    assert_eq!(core.get_project(&workspace).await.unwrap()["revision"], current);
+
+    // Someone who changed nothing has nothing to review.
+    assert!(core.open_model_without(&workspace, &current, "idle").await.unwrap().is_none());
+
+    // The other chat then edits the very value this turn set.
+    let current = set(&core, &workspace, "hole", 5.0, "other").await;
+    let error = core
+        .open_model_without(&workspace, &current, "mine")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "REVIEW_CONFLICT");
+}
+
+#[tokio::test]
 async fn check_interference_measures_pairs_on_the_real_solids() {
     let temp = tempfile::tempdir().unwrap();
     // A plate with a 20 mm hole. A 16 mm pin stands clear in the hole of one

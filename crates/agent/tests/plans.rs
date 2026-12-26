@@ -124,7 +124,10 @@ impl Provider for Scripted {
                 }
             });
         }
-        assert!(has("finish_step"));
+        if !has("finish_step") {
+            assert!(has("edit_native"));
+            return Ok(say("Built it."));
+        }
         let context: Value = serde_json::from_str(
             text_of(&request.messages[0].content[0])
                 .strip_prefix("Current authoritative workspace context:\n")
@@ -298,14 +301,20 @@ async fn planning_never_changes_the_model_and_versions_survive_a_restart() {
         (Some(1), Some("draft"))
     );
 
-    // A plain reply revises the plan, and the model sees the current one.
-    app.send("Use aluminium", TurnMode::Normal).await;
+    // Another message in Plan mode revises the plan, and the model sees the current one.
+    let step = &plan["steps"][1]["id"].as_str().unwrap()[..8];
+    app.send(&format!("Use aluminium for @step:{step}"), TurnMode::Plan)
+        .await;
     app.settled().await;
     assert_eq!(app.plan()["version"], 2);
     assert_eq!(app.plan()["id"], plan["id"]);
     assert_eq!(app.revision().await, before);
     let (prompt, hint) = app.model.turns.lock().unwrap().last().unwrap().clone();
     assert!(prompt.contains("current plan") && prompt.contains("Use aluminium"));
+    assert!(
+        prompt.contains("is step 2 of 2 in the plan"),
+        "the named step comes along: {prompt}"
+    );
     assert_eq!(
         hint,
         Some(RequestHint {
@@ -333,6 +342,54 @@ async fn planning_never_changes_the_model_and_versions_survive_a_restart() {
         (Some(2), Some("draft"))
     );
 
+    // The user's own edit keeps the version it replaces.
+    let draft = serde_json::from_value(json!({"title":"Plate","goal":"A thicker plate",
+        "steps":[{"title":"First","done_when":"a exists"}]}))
+    .unwrap();
+    app.service
+        .edit_plan(&app.ws, &chat, id, 2, draft)
+        .await
+        .unwrap();
+    let last = app.chat()["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (&last["plan"]["version"], &last["plan"]["title"]),
+        (&json!(3), &json!("Plate"))
+    );
+    assert_eq!(last["earlier_plans"][0]["version"], 2);
+    assert_eq!(last["earlier_plans"][0]["goal"], "A plate");
+
+    // A fork takes the earlier version under its own ID and leaves this chat alone.
+    let before = app.chat()["messages"].clone();
+    let fork = app
+        .service
+        .change_chat(&app.ws, "fork:2", Some(&chat))
+        .await
+        .unwrap();
+    assert_ne!(fork["active_chat_id"], json!(chat));
+    let copied = fork["messages"].as_array().unwrap();
+    assert_eq!(copied.len(), 2);
+    assert_eq!(copied[0]["text"], before[0]["text"]);
+    assert_eq!(copied[1]["plan"]["version"], 1);
+    assert_ne!(copied[1]["plan"]["id"], before[1]["plan"]["id"]);
+    assert!(
+        app.service
+            .change_chat(&app.ws, "fork:1", Some(&chat))
+            .await
+            .is_err(),
+        "Only a user message can be forked from"
+    );
+    let source = app
+        .service
+        .change_chat(&app.ws, "select", Some(&chat))
+        .await
+        .unwrap();
+    assert_eq!(source["messages"], before);
+
     // Rewinding to the revision request restores the version before it.
     app.service
         .change_chat(&app.ws, "rewind:2", Some(&chat))
@@ -344,6 +401,65 @@ async fn planning_never_changes_the_model_and_versions_survive_a_restart() {
         .await
         .unwrap();
     assert!(app.plan().is_null());
+}
+
+#[tokio::test]
+async fn a_build_message_beside_a_draft_can_change_the_model_and_keeps_the_plan() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = App::open(temp.path(), &[]).await;
+    let plan = app.draft().await;
+    let turn = app.send("Just do the first step", TurnMode::Normal).await;
+    app.settled().await;
+    assert_eq!(app.service.turn(&turn.id).unwrap().text, "Built it.");
+    let (prompt, hint) = app.model.turns.lock().unwrap().last().unwrap().clone();
+    assert!(prompt.contains("left Plan mode") && prompt.contains("Just do the first step"));
+    assert_eq!(hint, None);
+    assert_eq!(app.plan(), plan);
+}
+
+#[tokio::test]
+async fn a_saved_project_keeps_a_readable_copy_of_its_plan() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    let app = App::open(temp.path(), &[Act::Save("a"), Act::Save("b")]).await;
+    app.core
+        .save_project_folder(&app.ws, &app.revision().await, Some(project.clone()))
+        .await
+        .unwrap();
+    let plan = app.draft().await;
+    let id = plan["id"].as_str().unwrap();
+    let file = project.join(format!(".cadpad/plans/a-plate-{}.md", &id[..8]));
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        text.starts_with("# A plate\n\nVersion 1 · Not run yet\n"),
+        "{text}"
+    );
+    assert!(text.contains("### 2. Second\n\n**Done when:** b exists") && text.contains("- Steel"));
+    let scan = app.core.scan_external_changes(&app.ws).await.unwrap();
+    assert_eq!(scan["changed"], false, "{scan}");
+
+    app.act(PlanAction::Run).await.unwrap();
+    app.settled().await;
+    // The last save follows the plan's end.
+    let mut text = String::new();
+    for _ in 0..100 {
+        text = std::fs::read_to_string(&file).unwrap();
+        if text.contains("· Finished") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        text.contains("· Finished") && text.contains("### 1. First (done)"),
+        "{text}"
+    );
+    assert!(text.contains("**Saved:**"), "{text}");
+
+    // A deleted copy stays away until the plan changes again.
+    std::fs::remove_file(&file).unwrap();
+    app.send("Thanks", TurnMode::Normal).await;
+    app.settled().await;
+    assert!(!file.exists());
 }
 
 #[tokio::test]

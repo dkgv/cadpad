@@ -165,6 +165,19 @@ async fn open_model_version(
         .map(|version| json!(version))
         .map_err(error)
 }
+/// The current model without one assistant turn's changes, for reviewing them.
+#[tauri::command]
+async fn open_model_without(
+    core: State<'_, Core>,
+    workspace: String,
+    revision: String,
+    actor: String,
+) -> Result<Value, Value> {
+    core.open_model_without(&workspace, &revision, &actor)
+        .await
+        .map(|version| json!(version))
+        .map_err(error)
+}
 #[tauri::command]
 async fn model_version_artifact(
     core: State<'_, Core>,
@@ -419,6 +432,7 @@ fn main() {
             model_history,
             model_timeline,
             open_model_version,
+            open_model_without,
             model_version_artifact,
             native_document,
             edit_native,

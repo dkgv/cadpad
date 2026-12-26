@@ -6,7 +6,9 @@
 //! three-way merge. Edits by other actors, before or after, are kept. When both
 //! touched the same lines or values the revert reports a conflict instead of
 //! guessing; the caller asks the user what to do.
-use crate::{Core, Error, Inputs, Job, Result, native::Document};
+use crate::{
+    Core, Error, Inputs, Job, Result, model_timeline::ModelVersion, native::Document, portable,
+};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -333,6 +335,98 @@ impl Core {
                 inputs,
             }))
         }
+    }
+
+    /// Whether `actor` committed a change to `workspace`, also one undone since.
+    pub async fn changed_by(&self, workspace: &str, actor: &str) -> Result<bool> {
+        let _memory = self.pin_workspace(workspace).await?;
+        let all = self.workspace(workspace).await?;
+        let stored = &all[workspace].stored;
+        let mut cursor = Some(stored.current.as_str());
+        while let Some(header) = cursor.and_then(|id| stored.revisions.header(id)) {
+            let parent = header.parent.as_deref();
+            if header.actor == actor
+                && parent
+                    .and_then(|id| stored.revisions.header(id))
+                    .is_some_and(|parent| parent.input_fingerprint != header.input_fingerprint)
+            {
+                return Ok(true);
+            }
+            cursor = parent;
+        }
+        Ok(false)
+    }
+
+    /// The current model as it would be without `actor`'s changes, to compare
+    /// against: everyone else's edits are in both. The model itself is not
+    /// touched. `None` when nothing `actor` changed is still there.
+    pub async fn open_model_without(
+        &self,
+        workspace: &str,
+        revision: &str,
+        actor: &str,
+    ) -> Result<Option<ModelVersion>> {
+        let _memory = self.pin_workspace(workspace).await?;
+        let assets = self.blob_publication.read().await;
+        let plan = self
+            .plan_revert(workspace, revision, &HashSet::from([actor.to_owned()]))
+            .await
+            .map_err(|error| match error {
+                Error::Domain { code, details, .. } if code == "REVERT_CONFLICT" => {
+                    let names = details["conflicts"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    Error::Domain {
+                        code: "REVIEW_CONFLICT".into(),
+                        message: format!(
+                            "A later change also edited {names}, so this reply's changes cannot be shown on their own."
+                        ),
+                        details,
+                    }
+                }
+                error => error,
+            })?;
+        let Some(RevertPlan { inputs, .. }) = plan else {
+            return Ok(None);
+        };
+        // Usually nobody else edited the model, so this is an earlier revision.
+        let fingerprint = portable::fingerprint(&inputs)?;
+        let earlier = {
+            let all = self.workspace(workspace).await?;
+            let revisions = &all[workspace].stored.revisions;
+            let mut cursor = Some(revision.to_owned());
+            let mut found = None;
+            while let Some(id) = cursor {
+                let Some(header) = revisions.header(&id) else {
+                    break;
+                };
+                if header.input_fingerprint == fingerprint {
+                    found = Some(revisions.load(&id).await?);
+                    break;
+                }
+                cursor = header.parent.clone();
+            }
+            found
+        };
+        if let Some(earlier) = earlier
+            && self
+                .mesh_buffers_valid(workspace, &earlier.id, &earlier.model)
+                .await?
+        {
+            return Ok(Some(ModelVersion {
+                workspace: workspace.to_owned(),
+                revision: earlier.id.clone(),
+                model: earlier.model.clone(),
+                temporary: false,
+            }));
+        }
+        self.build_model_version("local-user", inputs, assets)
+            .await
+            .map(Some)
     }
 
     /// Build a planned revert. Refused if the model moved on since planning.

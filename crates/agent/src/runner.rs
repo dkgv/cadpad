@@ -157,6 +157,10 @@ pub struct ChatMessage {
     /// message reverts them too.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub component_changes: Vec<ComponentChange>,
+    /// Whether the turn this user message started changed the model it was
+    /// started on. Unset until the turn ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_changed: Option<bool>,
     pub role: String,
     pub text: String,
     /// The user's own words when `text` wraps them in app instructions; the chat shows this instead.
@@ -168,6 +172,9 @@ pub struct ChatMessage {
     /// Project folders the user referenced from the Explorer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folders: Vec<String>,
+    /// The plan steps the message names, described as they stood when it was sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_notes: Vec<String>,
     /// What an assistant turn did, in order: thinking, text segments and tools.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<Step>,
@@ -184,6 +191,9 @@ pub struct ChatMessage {
     /// The chat's plan as it stood once this message was the newest one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<Plan>,
+    /// Versions of `plan` that the user's own edits replaced, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier_plans: Vec<Plan>,
     /// The plan step whose turn this message belongs to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_step: Option<StepRef>,
@@ -514,7 +524,15 @@ fn plan_input<T: serde::de::DeserializeOwned>(input: Value) -> Result<T> {
 pub const DEFAULT_REPLY_TOKENS: u32 = 16384;
 /// The server refused a request because it may not fit the turn's token budget.
 pub(crate) const TURN_BUDGET: &str = "TURN_BUDGET";
-const LAST_ROUND: &str = "\nThis is the last available round. Answer from existing results without calling tools. State what was actually changed and verified, any unresolved failures, and the next useful step. Never claim an unverified edit succeeded. If work remains, tell the user to send another message to continue.";
+const STOPPED: &str = "Too many attempts failed, so Cadpad ended tool use for this message. Edits saved before that remain in the model.";
+/// Adds an instruction for the next reply after the newest tool results. It is not
+/// part of the system prompt, which Cadpad Cloud writes itself.
+fn instruct(request: &mut ProviderRequest, text: &str) {
+    if let Some(last) = request.messages.last_mut() {
+        last.content.push(Block::Text { text: text.into() });
+    }
+}
+const LAST_ROUND: &str = "This is the last available round. Answer from existing results without calling tools. State what was actually changed and verified, any unresolved failures, and the next useful step. Never claim an unverified edit succeeded. If work remains, tell the user to send another message to continue.";
 /// Reply cap for the closing answer of a turn whose token budget is used up.
 /// Reasoning counts towards it, so it is well above the length of an answer.
 const CLOSING_TOKENS: u32 = 8192;
@@ -563,6 +581,8 @@ pub type SubmitPlan = Arc<dyn Fn(PlanDraft) -> Result<Value> + Send + Sync>;
 pub struct StepEnd {
     pub report: Option<StepReport>,
     pub cut_short: Option<CutShort>,
+    /// Why the last tool call that failed did.
+    pub problem: Option<String>,
     /// The latest note a long turn condensed its earlier rounds into.
     pub note: Option<String>,
 }
@@ -813,6 +833,10 @@ pub async fn run(
             text.push('\n');
             text.push_str(&crate::references::folder_note(&message.folders));
         }
+        for note in &message.step_notes {
+            text.push('\n');
+            text.push_str(note);
+        }
         let images: Vec<String> = if !message.images.is_empty() {
             message.images
         } else {
@@ -867,6 +891,9 @@ pub async fn run(
     let mut cutoffs = 0;
     // Set once too many attempts failed: the next round reports, without tools.
     let mut stopped: Option<&'static str> = None;
+    // Lookups that failed with nothing working in between, and the round they began.
+    let mut lookups = 0;
+    let mut lookups_since = 0;
     // One draft chain per workspace, so editing a component and then the
     // assembly does not drop either one's staged edits.
     let mut native_edits = HashMap::<String, NativeEditChain>::new();
@@ -1061,9 +1088,9 @@ pub async fn run(
             });
             request.tools.clear();
             if stopped.is_some() {
-                request.system.push_str("\nToo many attempts failed, so Cadpad ended tool use for this message. Edits saved before that remain in the model.");
+                instruct(&mut request, STOPPED);
             }
-            request.system.push_str(LAST_ROUND);
+            instruct(&mut request, LAST_ROUND);
         }
         let reserve = if budget_spent {
             CLOSING_TOKENS as u64
@@ -1133,7 +1160,7 @@ pub async fn run(
                     final_answer = true;
                     step_end.lock().unwrap().cut_short = Some(CutShort::Budget);
                     request.tools.clear();
-                    request.system.push_str(LAST_ROUND);
+                    instruct(&mut request, LAST_ROUND);
                     request.max_tokens = request.max_tokens.min(CLOSING_TOKENS);
                     token_limit = input_limit(&limits, remaining, request.max_tokens);
                 }
@@ -1465,8 +1492,20 @@ pub async fn run(
                     if !is_error && made_progress(&name, &value) {
                         repairs = 0;
                     }
-                    if is_error {
+                    // A mistyped name in a lookup costs little and tells the model the
+                    // right one, so it only counts while lookups keep failing.
+                    if !failed {
+                        lookups = 0;
+                    } else if is_error && assistant_tools::read_only(&name) {
+                        if lookups == 0 {
+                            lookups_since = round;
+                        }
+                        lookups += 1;
+                    } else if is_error {
                         repairs += 1;
+                    }
+                    if failed && let Some(problem) = crate::activity::tool_error_message(&value) {
+                        step_end.lock().unwrap().problem = Some(problem);
                     }
                     if !is_error {
                         replies::trim(&name, &mut value);
@@ -1488,7 +1527,11 @@ pub async fn run(
                     });
                     if failures >= limits.build_failures {
                         stopped = Some("Agent stopped after repeated failed builds.");
-                    } else if limits.repair_attempts > 0 && repairs >= limits.repair_attempts {
+                    } else if limits.repair_attempts > 0
+                        && (repairs >= limits.repair_attempts
+                            // Lookups sent together all fail before the model sees why.
+                            || lookups >= limits.repair_attempts && lookups_since < round)
+                    {
                         stopped = Some("Agent stopped after too many failed attempts.");
                     }
                 }

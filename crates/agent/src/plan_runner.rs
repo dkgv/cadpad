@@ -66,6 +66,7 @@ pub(super) fn settle(
         TurnState::Succeeded => Ended::Finished {
             reply: &turn.text,
             cut_short: end.cut_short,
+            problem: end.problem.as_deref(),
         },
         TurnState::Cancelled => Ended::Stopped,
         _ => Ended::Error {
@@ -632,6 +633,9 @@ fn edit_refs(edit: &(String, String)) -> (&str, &str) {
     (&edit.0, &edit.1)
 }
 
+/// Most replaced versions kept on one message.
+const MAX_EARLIER: usize = 20;
+
 fn change_in(
     state: &mut State,
     workspace: &str,
@@ -645,6 +649,14 @@ fn change_in(
         .cloned()
         .ok_or_else(missing)?;
     change(&mut plan)?;
-    chat.messages.last_mut().ok_or_else(missing)?.plan = Some(plan.clone());
+    let message = chat.messages.last_mut().ok_or_else(missing)?;
+    if let Some(earlier) = message.plan.replace(plan.clone())
+        && earlier.version < plan.version
+    {
+        if message.earlier_plans.len() >= MAX_EARLIER {
+            message.earlier_plans.remove(0);
+        }
+        message.earlier_plans.push(earlier);
+    }
     Ok(plan)
 }

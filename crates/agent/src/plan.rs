@@ -98,6 +98,9 @@ pub struct Plan {
     pub id: String,
     pub version: u32,
     pub state: PlanState,
+    /// Empty in plans stored before plans had titles.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
     pub goal: String,
     #[serde(default)]
     pub assumptions: Vec<String>,
@@ -162,6 +165,9 @@ impl TurnMode {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanDraft {
+    /// Left out, the plan keeps the title it has.
+    #[serde(default)]
+    pub title: Option<String>,
     pub goal: String,
     #[serde(default)]
     pub assumptions: Vec<String>,
@@ -207,6 +213,8 @@ pub enum Ended<'a> {
         reply: &'a str,
         /// Why Cadpad ended tool use early, if it did.
         cut_short: Option<CutShort>,
+        /// Why the last failed tool call did.
+        problem: Option<&'a str>,
     },
     Stopped,
     Error {
@@ -249,6 +257,7 @@ impl Plan {
             id: uuid::Uuid::new_v4().to_string(),
             version: 0,
             state: PlanState::Draft,
+            title: String::new(),
             goal: String::new(),
             assumptions: vec![],
             questions: vec![],
@@ -279,6 +288,10 @@ impl Plan {
         if !self.open() {
             return Err(invalid("This plan can no longer be changed"));
         }
+        let title = match draft.title.as_deref().map(str::trim) {
+            None | Some("") => self.title.clone(),
+            Some(title) => text(title, "The title", MAX_TITLE)?,
+        };
         let goal = text(&draft.goal, "The goal", MAX_TEXT)?;
         let assumptions = list(&draft.assumptions, "assumptions")?;
         let questions = list(&draft.questions, "questions")?;
@@ -337,6 +350,7 @@ impl Plan {
             }
             steps.push(step);
         }
+        self.title = title;
         self.goal = goal;
         self.assumptions = assumptions;
         self.questions = questions;
@@ -416,7 +430,11 @@ impl Plan {
                 }
                 _ => fail(step, PauseReason::Failed, message.to_owned()),
             },
-            Ended::Finished { reply, cut_short } => {
+            Ended::Finished {
+                reply,
+                cut_short,
+                problem,
+            } => {
                 let said = summary.unwrap_or_else(|| shorten(reply));
                 match (cut_short, reported) {
                     (_, Some(Outcome::Question)) => {
@@ -424,9 +442,18 @@ impl Plan {
                         step.result = None;
                         Some((PauseReason::Question, said))
                     }
-                    (_, Some(Outcome::Failed)) | (Some(CutShort::Failures), _) => {
-                        fail(step, PauseReason::Failed, said)
-                    }
+                    (_, Some(Outcome::Failed)) => fail(step, PauseReason::Failed, said),
+                    // The reply then only narrates the attempts; the error says what was wrong.
+                    (Some(CutShort::Failures), _) => fail(
+                        step,
+                        PauseReason::Failed,
+                        match problem {
+                            Some(problem) => format!(
+                                "The assistant stopped after several failed attempts. The last problem was: {problem}"
+                            ),
+                            None => said,
+                        },
+                    ),
                     (Some(CutShort::Budget), None) => fail(step, PauseReason::Budget, said),
                     (_, Some(Outcome::AlreadyDone)) => {
                         step.status = StepStatus::Done;
@@ -530,8 +557,10 @@ impl Plan {
 }
 
 /// The first part of a reply, for a step that ended without a report.
+/// The end of a reply, where it says how things went. Before that it narrates the work.
 fn shorten(reply: &str) -> String {
     let reply = reply.trim();
+    let reply = reply.rsplit("\n\n").next().unwrap_or(reply).trim();
     let mut short = reply.chars().take(400).collect::<String>();
     if short.len() < reply.len() {
         short.push('…');
@@ -547,18 +576,162 @@ pub fn current(messages: &[ChatMessage]) -> Option<&Plan> {
         .find_map(|message| message.plan.as_ref())
 }
 
+/// The plan as a document to read outside Cadpad.
+pub fn markdown(plan: &Plan) -> String {
+    use std::fmt::Write;
+    let state = match plan.state {
+        PlanState::Draft => "Not run yet",
+        PlanState::Running => "Running",
+        PlanState::Paused => "Paused",
+        PlanState::Done => "Finished",
+        PlanState::Discarded => "Discarded",
+    };
+    let mut out = format!(
+        "# {}\n\nVersion {} · {state}\n\n{}\n",
+        name(plan),
+        plan.version,
+        plan.goal
+    );
+    let list = |out: &mut String, title: &str, items: &[String]| {
+        if !items.is_empty() {
+            let _ = writeln!(out, "\n## {title}\n");
+            for item in items {
+                let _ = writeln!(out, "- {item}");
+            }
+        }
+    };
+    list(&mut out, "Questions", &plan.questions);
+    out.push_str("\n## Steps\n");
+    for (at, step) in plan.steps.iter().enumerate() {
+        let status = match step.status {
+            StepStatus::Pending => "",
+            StepStatus::Running => " (running)",
+            StepStatus::Done => " (done)",
+            StepStatus::Failed => " (failed)",
+            StepStatus::Skipped => " (skipped)",
+        };
+        let _ = writeln!(out, "\n### {}. {}{status}\n", at + 1, step.title);
+        if !step.details.is_empty() {
+            let _ = writeln!(out, "{}\n", step.details);
+        }
+        let _ = writeln!(out, "**Done when:** {}", step.done_when);
+        if let Some(result) = &step.result {
+            let _ = writeln!(out, "\n**Result:** {result}");
+        }
+        if !step.saved.is_empty() {
+            out.push_str("\n**Saved:**\n\n");
+            for line in &step.saved {
+                let _ = writeln!(out, "- {line}");
+            }
+        }
+    }
+    list(&mut out, "Assumptions", &plan.assumptions);
+    if let Some(pause) = &plan.pause {
+        let _ = writeln!(out, "\n## Paused\n\n{}", pause.message);
+    }
+    out.push_str("\n---\nWritten by Cadpad from the plan in the chat. Changes made here are overwritten and do not change the plan.\n");
+    out
+}
+/// The plan's title, or the start of its goal for plans made before titles.
+fn name(plan: &Plan) -> String {
+    if !plan.title.is_empty() {
+        return plan.title.clone();
+    }
+    let mut out = String::new();
+    for word in plan.goal.split_whitespace() {
+        if out.chars().count() + word.chars().count() > 60 {
+            out.push('…');
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+/// The plan's name as the start of a file name.
+pub fn file_name(plan: &Plan) -> String {
+    let name = name(plan)
+        .to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .take(8)
+        .collect::<Vec<_>>()
+        .join("-");
+    match name
+        .chars()
+        .take(48)
+        .collect::<String>()
+        .trim_end_matches('-')
+    {
+        "" => "plan".into(),
+        name => name.into(),
+    }
+}
+
+const MENTION: &str = "@step:";
+/// Most steps one message can bring along.
+const MAX_MENTIONS: usize = 8;
+
+/// Describes the plan steps a message names as `@step:<start of the step's ID>`.
+/// `plans` comes newest first, so a step is described as it stands now.
+pub fn mentioned_steps<'a>(
+    text: &str,
+    plans: impl Iterator<Item = &'a Plan> + Clone,
+) -> Vec<String> {
+    let mut ids = Vec::<&str>::new();
+    for piece in text.split(MENTION).skip(1) {
+        let end = piece
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .unwrap_or(piece.len());
+        let id = &piece[..end];
+        if id.len() >= 8 && !ids.contains(&id) && ids.len() < MAX_MENTIONS {
+            ids.push(id);
+        }
+    }
+    ids.into_iter()
+        .map(|id| {
+            let found = plans.clone().find_map(|plan| {
+                let at = plan.steps.iter().position(|step| step.id.starts_with(id))?;
+                Some((plan, at))
+            });
+            let Some((plan, at)) = found else {
+                return format!("[{MENTION}{id} is a plan step that no longer exists.]");
+            };
+            let step = &plan.steps[at];
+            let name = if plan.title.is_empty() {
+                &plan.goal
+            } else {
+                &plan.title
+            };
+            format!(
+                "[{MENTION}{id} is step {} of {} in the plan \"{name}\", version {}: {}]",
+                at + 1,
+                plan.steps.len(),
+                plan.version,
+                json!({
+                    "title": step.title, "details": step.details, "done_when": step.done_when,
+                    "status": step.status, "result": step.result, "saved": step.saved,
+                })
+            )
+        })
+        .collect()
+}
+
 pub fn submit_schema() -> Value {
     json!({
-        "type": "object", "additionalProperties": false, "required": ["goal", "steps"],
+        "type": "object", "additionalProperties": false, "required": ["title", "goal", "steps"],
         "properties": {
-            "goal": {"type": "string", "description": "What the finished model must be, in one or two sentences with its key dimensions."},
+            "title": {"type": "string", "maxLength": MAX_TITLE, "description": "A name for the plan in two to six plain words."},
+            "goal": {"type": "string", "description": "What the finished model must be, in one short, plain sentence."},
             "assumptions": {"type": "array", "maxItems": MAX_LIST, "items": {"type": "string"}, "description": "Values and choices you filled in that the user did not state."},
             "questions": {"type": "array", "maxItems": MAX_LIST, "items": {"type": "string"}, "description": "Only questions whose answer would change the steps."},
             "steps": {"type": "array", "minItems": 1, "maxItems": MAX_STEPS, "items": {
                 "type": "object", "additionalProperties": false, "required": ["title", "done_when"],
                 "properties": {
-                    "title": {"type": "string", "maxLength": MAX_TITLE},
-                    "details": {"type": "string", "description": "Features, dimensions and parts involved."},
+                    "title": {"type": "string", "maxLength": MAX_TITLE, "description": "The visible result in a few plain words, without IDs."},
+                    "details": {"type": "string", "description": "Features, dimensions and parts involved, with exact IDs."},
                     "done_when": {"type": "string", "description": "A check that can be measured on the model."},
                     "changes_model": {"type": "boolean", "default": true, "description": "False for a step that only measures or checks."}
                 }
@@ -579,16 +752,30 @@ pub fn finish_schema() -> Value {
 /// Added to the system prompt of a planning turn.
 pub const PLANNING: &str = r#"
 You are planning, not modeling. Nothing you do in this turn may change the model or the project, and only read-only tools are available. Earlier instructions about editing, building and exporting describe the later steps, not this turn.
-Look at the current model first, as far as the request depends on it. Then call submit_plan once with the goal, the assumptions you made, and the steps in the order to do them. Each step is carried out later in its own turn by an assistant that sees the plan and the model but not your reasoning, so put every dimension, part and feature name it needs into the step. Make a step one coherent model change that can be checked and undone on its own; a small request needs one to three steps. Give each step a "done when" check that can be measured on the model.
+Look at the current model first, as far as the request depends on it. Then call submit_plan once with a short title, the goal, the assumptions you made, and the steps in the order to do them. Each step is carried out later in its own turn by an assistant that sees the plan and the model but not your reasoning, so put every dimension, part and feature name it needs into the step. Make a step one coherent model change that can be checked and undone on its own; a small request needs one to three steps. Give each step a "done when" check that can be measured on the model.
+The chat shows the user only the plan's title and progress; the plan's own tab shows everything in it. Write the goal as one short sentence and each title as the visible result, both in plain words without IDs, parameter names or file paths. Put the exact values in the details, and name every part the step works on by its ID there, such as part:lever: the app shows those IDs as links to the part.
 Choose sensible values yourself and list them as assumptions. Put something in questions only when the answer would change the steps and the model or conversation does not settle it. If you cannot draft useful steps without an answer, ask in your reply and do not submit a plan.
-When the chat already has a plan, the user's message is about that plan. If it asks for a change, submit the complete revised plan. Steps already done or skipped are kept automatically: submit only the remaining ones. If it only asks a question, answer it without submitting.
-The app shows the plan to the user, who can edit, run or discard it. Do not repeat the steps in your reply; say in one or two sentences what matters most or what you need to know. Never say that a change has been made."#;
+If the user only asks a question, answer it without submitting a plan. When the chat already has a plan, the user's message is about that plan. If it asks for a change, submit the complete revised plan. Steps already done or skipped are kept automatically: submit only the remaining ones.
+The app shows the plan to the user, who can edit, run or discard it. The chat stays in Plan mode until the user chooses Run plan or switches to Build mode; if they ask you to start, tell them that. Do not repeat the steps in your reply; say in one or two sentences what matters most or what you need to know. Never say that a change has been made."#;
 /// Added to the system prompt of a step's turn.
 pub const STEP: &str = r#"
 You are carrying out one step of a plan the user approved. Do this step only; later steps have their own turns. Save its changes with a successful build, measure the "done when" check on the built model, then call finish_step once and close with one short sentence. Use outcome done when the check passed, already_done when the model met it before you changed anything, failed when you could not meet it, and question when only the user can decide how to go on. Do not ask questions in plain text: only finish_step pauses the plan. Never report done for a check you did not measure."#;
 
 /// Describes the current plan to a planning turn.
 pub fn revision_note(plan: &Plan) -> String {
+    format!(
+        "The chat's current plan, which the user may have edited:\n{}\n\nThe user's message about it:\n",
+        describe(plan)
+    )
+}
+/// Describes a plan that was not finished to a turn that changes the model.
+pub fn build_note(plan: &Plan) -> String {
+    format!(
+        "The chat has a plan that is not finished:\n{}\n\nThe user left Plan mode, so carry out their message now. Follow the plan as far as the message is about it; it does not approve the other steps.\n\nThe user's message:\n",
+        describe(plan)
+    )
+}
+fn describe(plan: &Plan) -> Value {
     let steps = plan
         .steps
         .iter()
@@ -600,15 +787,13 @@ pub fn revision_note(plan: &Plan) -> String {
         })
         .collect::<Vec<_>>();
     let mut note = json!({
-        "version": plan.version, "goal": plan.goal, "assumptions": plan.assumptions,
+        "version": plan.version, "title": plan.title, "goal": plan.goal, "assumptions": plan.assumptions,
         "questions": plan.questions, "steps": steps,
     });
     if let Some(pause) = &plan.pause {
         note["paused"] = json!(pause);
     }
-    format!(
-        "The chat's current plan, which the user may have edited:\n{note}\n\nThe user's message about it:\n"
-    )
+    note
 }
 
 #[cfg(test)]
@@ -636,6 +821,7 @@ mod tests {
     const FINISHED: Ended<'static> = Ended::Finished {
         reply: "ok",
         cut_short: None,
+        problem: None,
     };
 
     #[test]
@@ -741,6 +927,7 @@ mod tests {
             let ended = Ended::Finished {
                 reply: "ok",
                 cut_short: Some(cut),
+                problem: None,
             };
             assert_eq!(settle(ended, None, &["a"]), (S::Failed, Some(reason)));
         }
@@ -758,6 +945,52 @@ mod tests {
                 (status, Some(reason))
             );
         }
+    }
+
+    #[test]
+    fn a_step_that_ran_out_of_attempts_says_what_went_wrong() {
+        let mut plan = plan(&["One"]);
+        let id = plan.steps[0].id.clone();
+        plan.settle(
+            &id,
+            Ended::Finished {
+                reply: "First I will look around.\n\nThen I will edit.",
+                cut_short: Some(CutShort::Failures),
+                problem: Some("Unknown material `petg`"),
+            },
+            None,
+            vec![],
+        );
+        assert!(
+            plan.pause
+                .unwrap()
+                .message
+                .ends_with("The last problem was: Unknown material `petg`")
+        );
+        assert_eq!(
+            shorten("I will look.\n\nThe slot is 5 mm."),
+            "The slot is 5 mm."
+        );
+    }
+
+    #[test]
+    fn a_message_brings_the_steps_it_names() {
+        let mut plan = plan(&["Base", "Hole"]);
+        plan.steps[1].status = StepStatus::Failed;
+        plan.steps[1].result = Some("It broke through".into());
+        let old = Plan {
+            version: 0,
+            ..plan.clone()
+        };
+        let id = &plan.steps[1].id[..8];
+        let notes = mentioned_steps(
+            &format!("Why did @step:{id}, fail? @step:{id} and @step:00000000 and @step:x"),
+            [&plan, &old].into_iter(),
+        );
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].contains("step 2 of 2 in the plan \"A bracket\", version 1"));
+        assert!(notes[0].contains("It broke through") && notes[0].contains("\"failed\""));
+        assert!(notes[1].contains("no longer exists"));
     }
 
     #[test]

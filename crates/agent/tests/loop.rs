@@ -75,10 +75,27 @@ impl Script {
     }
 }
 fn last_result(request: &ProviderRequest) -> Value {
-    match request.messages.last().unwrap().content.last().unwrap() {
-        Block::ToolResult { result, .. } => result.clone(),
-        _ => Value::Null,
-    }
+    let blocks = &request.messages.last().unwrap().content;
+    // Cadpad's own instructions may follow the results.
+    blocks
+        .iter()
+        .rev()
+        .find_map(|block| match block {
+            Block::ToolResult { result, .. } => Some(result.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+/// Text in the newest message, where Cadpad asks for a closing answer.
+fn last_text(request: &ProviderRequest) -> String {
+    let blocks = &request.messages.last().unwrap().content;
+    blocks
+        .iter()
+        .filter_map(|block| match block {
+            Block::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 #[async_trait]
 impl Provider for Script {
@@ -1761,7 +1778,7 @@ impl Provider for EndlessTools {
         let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         assert_eq!(request.tools.is_empty(), call == 3, "round {call}");
         if request.tools.is_empty() && !self.stubborn {
-            assert!(request.system.contains("last available round"));
+            assert!(last_text(&request).contains("last available round"));
             return Ok(ProviderReply {
                 content: vec![Block::Text {
                     text: "Two checks done; one is left.".into(),
@@ -1852,7 +1869,7 @@ impl Provider for RepeatedToolError {
         _: OutputClock,
     ) -> Result<ProviderReply> {
         if request.tools.is_empty() && !self.stubborn {
-            assert!(request.system.contains("Too many attempts failed"));
+            assert!(last_text(&request).contains("Too many attempts failed"));
             // Both calls of the last batch have a result; the second never ran.
             assert_eq!(last_result(&request)["code"], "AGENT_LIMIT");
             return Ok(ProviderReply {
@@ -1930,6 +1947,81 @@ async fn assert_repair_limit(stubborn: bool) {
         error["message"],
         "Agent stopped after too many failed attempts. No model changes were saved."
     );
+}
+
+/// Mistypes every other lookup, more often than failed attempts are allowed.
+struct ClumsyLookups(std::sync::atomic::AtomicU64);
+#[async_trait]
+impl Provider for ClumsyLookups {
+    async fn respond(
+        &self,
+        request: ProviderRequest,
+        _: watch::Receiver<bool>,
+        _: EmitText,
+        _: OutputClock,
+    ) -> Result<ProviderReply> {
+        assert!(!request.tools.is_empty(), "the turn was cut short");
+        let call = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let lookup = |part: usize, input: Value| Block::ToolUse {
+            id: format!("lookup-{call}-{part}"),
+            name: "get_project".into(),
+            input,
+        };
+        let wrong = || json!({"workspace_id": "other-workspace", "sections": []});
+        let content = match call {
+            // One batch may hold more mistakes than the limit.
+            0 => (0..4).map(|part| lookup(part, wrong())).collect(),
+            9 => vec![Block::Text {
+                text: "Looked around.".into(),
+            }],
+            _ if call % 2 == 0 => vec![lookup(0, wrong())],
+            _ => vec![lookup(0, json!({"sections": []}))],
+        };
+        Ok(ProviderReply {
+            stop: if call == 9 {
+                StopReason::EndTurn
+            } else {
+                StopReason::ToolUse
+            },
+            content,
+            usage: None,
+        })
+    }
+}
+#[tokio::test]
+async fn lookups_that_recover_do_not_end_the_turn() {
+    let temp = tempfile::tempdir().unwrap();
+    let core = Core::open(temp.path().join("core"), config())
+        .await
+        .unwrap();
+    let ws = core.create_workspace("user").await.unwrap();
+    let service = AgentService::open(
+        core,
+        temp.path().join("agent"),
+        Arc::new(MemoryCredentials::default()),
+        Arc::new(Factory(Arc::new(ClumsyLookups(Default::default())))),
+        Limits {
+            repair_attempts: 3,
+            ..Limits::default()
+        },
+    )
+    .await
+    .unwrap();
+    service
+        .configure(
+            "anthropic_api".into(),
+            "test-model".into(),
+            Some("private-api-key".into()),
+        )
+        .await
+        .unwrap();
+    let turn = service
+        .start(ws.clone(), "Look around".into())
+        .await
+        .unwrap();
+    let finished = terminal(&service, &turn).await;
+    assert_eq!(finished.state, TurnState::Succeeded, "{:?}", finished.error);
+    assert_eq!(finished.text, "Looked around.");
 }
 
 /// Records the reply cap of each request and ends the turn.
@@ -2083,7 +2175,7 @@ impl Provider for ServerBudget {
         } else {
             assert!(request.tools.is_empty());
             assert!(request.max_tokens <= 8192);
-            assert_eq!(request.system.matches("last available round").count(), 1);
+            assert_eq!(last_text(&request).matches("last available round").count(), 1);
             Block::Text {
                 text: "One check done.".into(),
             }
@@ -2456,7 +2548,7 @@ impl Provider for NearTurnLimit {
         }
         assert!(request.tools.is_empty());
         assert!(request.max_tokens <= 8192);
-        assert!(request.system.contains("without calling tools"));
+        assert!(last_text(&request).contains("without calling tools"));
         Ok(ProviderReply {
             content: vec![Block::Text {
                 text: "No changes made.".into(),
@@ -2705,6 +2797,8 @@ async fn turn_edits_an_opened_component_and_can_undo_it() {
         json!(["parts/pin.cadpad (changed part:pin/feat:body)"])
     );
     assert_eq!(conversation["messages"][1]["saved"], json!([]));
+    // The first turn changed nothing, so the chat offers no review for it.
+    assert_eq!(conversation["messages"][0]["model_changed"], false);
     let pin = changes[0]["workspace"].as_str().unwrap();
 
     // A last message that changed nothing leaves the model alone.
@@ -2890,6 +2984,7 @@ async fn agent_reserves_a_tool_free_answer_near_the_turn_limit() {
         .await
         .unwrap();
     let turn = service.start(ws, "Check the project".into()).await.unwrap();
+    assert_eq!(turn.usage.turn_budget, Some(140_000));
     let finished = terminal(&service, &turn).await;
     assert_eq!(finished.state, TurnState::Succeeded, "{:?}", finished.error);
     assert_eq!(finished.rounds, 2);
