@@ -1745,12 +1745,12 @@ mod tests {
         assert_eq!(size, serde_json::to_vec(&body).unwrap().len());
         assert!(size <= 1 << 20);
         let m = &body["messages"];
-        assert_eq!(m[4]["tool_call_id"], "old");
-        assert!(m[4]["content"].as_str().unwrap().contains("images_omitted"));
-        assert_eq!(m[6]["tool_call_id"], "new");
-        assert_eq!(m[7]["content"][0]["text"], "front");
+        assert_eq!(m[3]["tool_call_id"], "old");
+        assert!(m[3]["content"].as_str().unwrap().contains("images_omitted"));
+        assert_eq!(m[5]["tool_call_id"], "new");
+        assert_eq!(m[6]["content"][0]["text"], "front");
         assert!(
-            m[7]["content"][1]["image_url"]["url"]
+            m[6]["content"][1]["image_url"]["url"]
                 .as_str()
                 .unwrap()
                 .ends_with("BBBB")
@@ -1772,7 +1772,7 @@ mod tests {
         assert!(p.request_bytes(&r).unwrap() > budget);
         assert!(fit_default(&mut r, 1, &p, budget).await.unwrap() <= budget);
         let body = p.body(&r);
-        let url = body["messages"][5]["content"][1]["image_url"]["url"]
+        let url = body["messages"][4]["content"][1]["image_url"]["url"]
             .as_str()
             .unwrap();
         let (mime, data) = if let Some(data) = url.strip_prefix("data:image/jpeg;base64,") {
@@ -1818,11 +1818,11 @@ mod tests {
         fit_default(&mut r, 1, &p, 4096).await.unwrap();
         let body = p.body(&r);
         let old: Value =
-            serde_json::from_str(body["messages"][4]["content"].as_str().unwrap()).unwrap();
+            serde_json::from_str(body["messages"][3]["content"].as_str().unwrap()).unwrap();
         assert_eq!(old["revision"], 42);
         assert!(old.get("graph").is_none());
         assert!(
-            body["messages"][6]["content"]
+            body["messages"][5]["content"]
                 .as_str()
                 .unwrap()
                 .contains("invalid pose")
