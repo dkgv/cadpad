@@ -12,6 +12,8 @@ type Props={
   className?:string;
   disabled?:boolean;
   loading?:boolean;
+  /** Offers the search text itself as a value, for model IDs the catalog does not list. */
+  allowCustom?:boolean;
   onChange:(value:string)=>void;
 };
 
@@ -19,7 +21,7 @@ type Props={
  * Searchable model picker. The panel is fixed-positioned so it can escape the
  * composer's clipping and the settings sheet's scroll area.
  */
-export function SearchableModelSelect({ariaLabel,value,options,placeholder,className='',disabled=false,loading=false,onChange}:Props){
+export function SearchableModelSelect({ariaLabel,value,options,placeholder,className='',disabled=false,loading=false,allowCustom=false,onChange}:Props){
   const [open,setOpen]=useState(false);
   const [query,setQuery]=useState('');
   const [highlight,setHighlight]=useState(0);
@@ -32,14 +34,16 @@ export function SearchableModelSelect({ariaLabel,value,options,placeholder,class
   const normalized=query.trim().toLowerCase();
   const matches=useMemo(()=>{
     if(!normalized)return options;
+    const typed=query.trim();
+    const custom=allowCustom&&!/\s/.test(typed)&&!options.some(option=>option.value.toLowerCase()===normalized)?[{value:typed,label:`Use “${typed}”`}]:[];
     const ranked:{option:ModelOption;score:number;index:number}[]=[];
     options.forEach((option,index)=>{
       const scores=[fuzzyScore(normalized,option.label),fuzzyScore(normalized,option.value),option.detail?fuzzyScore(normalized,option.detail):null];
       const score=scores.reduce<number|null>((best,item)=>item!==null&&(best===null||item<best)?item:best,null);
       if(score!==null)ranked.push({option,score,index});
     });
-    return ranked.sort((left,right)=>left.score-right.score||left.index-right.index).map(item=>item.option);
-  },[options,normalized]);
+    return ranked.sort((left,right)=>left.score-right.score||left.index-right.index).map(item=>item.option).concat(custom);
+  },[options,normalized,query,allowCustom]);
 
   function close(refocus:boolean){
     setOpen(false);
@@ -126,7 +130,7 @@ export function SearchableModelSelect({ariaLabel,value,options,placeholder,class
       <Icon name="chevron" size={12}/>
     </button>
     {open&&<div className="searchable-select-panel" style={placement} onClick={event=>event.stopPropagation()}>
-      <div className="searchable-select-search"><Icon name="search" size={14}/><input ref={search} type="search" autoCorrect="off" autoComplete="off" autoCapitalize="off" spellCheck={false} aria-label="Search models" placeholder={`Search ${ariaLabel.toLowerCase()}…`} value={query} onChange={event=>{setQuery(event.target.value);setHighlight(0);}} onKeyDown={searchKeyDown} role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls={`${id}-options`} aria-activedescendant={matches[highlight]?`${id}-option-${highlight}`:undefined}/></div>
+      <div className="searchable-select-search"><Icon name="search" size={14}/><input ref={search} type="search" autoCorrect="off" autoComplete="off" autoCapitalize="off" spellCheck={false} aria-label="Search models" placeholder={allowCustom?'Search or enter a model ID…':`Search ${ariaLabel.toLowerCase()}…`} value={query} onChange={event=>{setQuery(event.target.value);setHighlight(0);}} onKeyDown={searchKeyDown} role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls={`${id}-options`} aria-activedescendant={matches[highlight]?`${id}-option-${highlight}`:undefined}/></div>
       <div className="searchable-select-list" role="listbox" id={`${id}-options`} aria-label={`${ariaLabel} options`}>
         {loading&&<p className="searchable-select-empty" role="status">Loading models…</p>}
         {matches.map((option,index)=><button key={option.value} id={`${id}-option-${index}`} type="button" role="option" aria-selected={option.value===value} tabIndex={-1} data-value={option.value} className={`searchable-select-option${index===highlight?' highlighted':''}`} onPointerMove={()=>setHighlight(index)} onClick={event=>{event.stopPropagation();choose(option);}}>

@@ -7,7 +7,7 @@ import {KEY_STORE} from './platform';
 import {accountInitials,accountPlanLabel,type CloudAccount} from './account-badge';
 
 export type CliDetection={backend:string;installed:boolean;authenticated:boolean;path?:string;detail:string};
-export type AgentSettings={provider:string;backend?:string;model:string;turn_timeout_minutes:number;max_reply_tokens?:number;configured:boolean;credential_storage:string;cli?:CliDetection[];bridge_available?:boolean};
+export type AgentSettings={provider:string;backend?:string;model:string;turn_timeout_minutes:number;max_reply_tokens?:number;configured:boolean;/** False for assistants that run in another program. */plans_available?:boolean;credential_storage:string;cli?:CliDetection[];bridge_available?:boolean};
 export type CloudSettings={base_url:string;configured:boolean;credential_storage:string};
 export type CloudDevice={id:string;device_id?:string;device_name?:string;name?:string;platform?:string;app_version?:string;last_used?:string;last_used_at?:string;current?:boolean};
 export type CloudDevicesResponse={devices?:CloudDevice[];max_devices?:number};
@@ -15,14 +15,14 @@ export type ModelChoice={id:string;label:string};
 export type McpSettings={config:unknown;bridge_installed:boolean;sessions:{id:string;client_name:string;connected:boolean;calls:number}[]};
 
 const providers:[string,string][]=[
+  ['anthropic_api','Anthropic API key'],
+  ['antigravity_cli','Antigravity CLI'],
+  ['cadpad_cloud','Cadpad Cloud'],
   ['claude_cli','Claude Code CLI'],
   ['codex_cli','Codex CLI'],
   ['cursor_cli','Cursor CLI'],
   ['opencode_cli','OpenCode CLI'],
-  ['antigravity_cli','Antigravity CLI'],
-  ['anthropic_api','Anthropic API key'],
   ['openrouter_api','OpenRouter API key'],
-  ['cadpad_cloud','Cadpad Cloud'],
 ];
 
 /** Closed composer label when a CLI keeps its own model, e.g. "Cursor CLI default". */
@@ -31,14 +31,13 @@ export function providerDefaultLabel(backend?:string){
   return name?`${name} default`:'Provider default';
 }
 
-type SettingsTab='agent'|'units'|'shortcuts'|'account'|'storage';
+type SettingsTab='agent'|'general'|'shortcuts'|'account';
 
 const settingsTabs:{id:SettingsTab;label:string;icon:IconName}[]=[
+  {id:'general',label:'General',icon:'settings'},
   {id:'agent',label:'Agent',icon:'sparkles'},
-  {id:'units',label:'Units',icon:'measure'},
   {id:'shortcuts',label:'Shortcuts',icon:'keyboard'},
   {id:'account',label:'Account',icon:'user'},
-  {id:'storage',label:'Storage',icon:'folder'},
 ];
 
 function StatusChip({tone,children}:{tone:'ok'|'warn'|'bad'|'neutral';children:React.ReactNode}){
@@ -111,7 +110,6 @@ export function SettingsDialog({
   onClose,onBackend,onModel,onApiKey,onSave,onSaveTurnTimeout,onSaveMaxReplyTokens,onForgetKey,onSignInCloud,onForgetCloudKey,onRevokeDevice,onRecheck,onCleanCache,onExternalOpen,onDisconnect,onError,
 }:Props){
   const [copied,setCopied]=useState(false);
-  const [customModel,setCustomModel]=useState(false);
   const [tab,setTab]=useState<SettingsTab>('agent');
   const [turnTimeoutDraft,setTurnTimeoutDraft]=useState<string|null>(null);
   const [savingTurnTimeout,setSavingTurnTimeout]=useState(false);
@@ -135,24 +133,15 @@ export function SettingsDialog({
   const mcpJson=mcpSettings?JSON.stringify(mcpSettings.config,null,2):'';
 
   useEffect(()=>{if(!copied)return;const timer=window.setTimeout(()=>setCopied(false),1600);return()=>window.clearTimeout(timer);},[copied]);
-  useEffect(()=>{setCustomModel(false);},[agentBackend]);
-  // Each opening starts on the primary tab; leaving the dialog releases the live MCP session feed.
+  // Each opening starts on the Agent tab; leaving the dialog releases the live MCP session feed.
   useEffect(()=>{if(!open){setTab('agent');setTurnTimeoutDraft(null);setReplyTokensDraft(null);}},[open]);
   useEffect(()=>{onExternalOpen(open&&tab==='agent');},[open,tab,onExternalOpen]);
   const catalog=models??[];
   const known=!!modelId&&catalog.some(model=>model.id===modelId);
-  const showCustom=customModel||(!!modelId&&models!==null&&!known);
-  const selectValue=showCustom?'__custom__':modelId;
-  function chooseModel(value:string){
-    if(value==='__custom__'){setCustomModel(true);return;}
-    setCustomModel(false);
-    onModel(value);
-  }
   const modelOptions:ModelOption[]=[
     ...(!api?[{value:'',label:'Provider default'}]:[]),
-    ...(!!modelId&&selectValue===modelId&&!known?[{value:modelId,label:modelId}]:[]),
+    ...(!!modelId&&!known?[{value:modelId,label:modelId}]:[]),
     ...catalog.map(model=>({value:model.id,label:model.label,detail:model.id===model.label?undefined:model.id})),
-    {value:'__custom__',label:'Custom model ID…'},
   ];
 
   function selectTab(next:SettingsTab){
@@ -235,10 +224,9 @@ export function SettingsDialog({
             </div>}
             {!managed&&<>
             <div className="provider-settings-field">Model
-              <SearchableModelSelect ariaLabel="Model" value={selectValue} options={modelOptions} placeholder={api?'Choose a model':'Provider default'} className="settings-model-trigger" loading={models===null} onChange={chooseModel}/>
+              <SearchableModelSelect ariaLabel="Model" value={modelId} options={modelOptions} allowCustom placeholder={api?'Choose a model':'Provider default'} className="settings-model-trigger" loading={models===null} onChange={onModel}/>
             </div>
             {models===null&&<p className="muted">Loading models…</p>}
-            {(api||showCustom)&&<label>Model ID<input aria-label="Model ID" value={modelId} placeholder={api?'Model ID from your API account':'Exact model ID'} onChange={event=>onModel(event.target.value)} autoComplete="off"/></label>}
             <p className="muted">{api?`This model is sent with each ${apiLabel} request.`:'New assistant turns use this model. Provider default keeps the CLI’s own choice.'}</p>
             {!api&&<div className="settings-status" role="status">
               <div className="settings-status-row">
@@ -313,7 +301,7 @@ export function SettingsDialog({
             </>}
           </section>
         </div>
-        <div className="settings-panel" role="tabpanel" id="settings-panel-units" aria-labelledby="settings-tab-units" hidden={tab!=='units'}>
+        <div className="settings-panel" role="tabpanel" id="settings-panel-general" aria-labelledby="settings-tab-general" hidden={tab!=='general'}>
           <section className="provider-settings settings-section">
             <header className="settings-section-header">
               <strong>Units</strong>
@@ -324,6 +312,15 @@ export function SettingsDialog({
                 {(Object.keys(LENGTH_UNIT_LABEL) as LengthUnit[]).map(unit=><option key={unit} value={unit}>{LENGTH_UNIT_LABEL[unit]} ({unit})</option>)}
               </select>
             </label>
+          </section>
+          <section className="settings-section">
+            <header className="settings-section-header">
+              <strong>Storage</strong>
+              <p>Remove unused caches and trim stored display data. Models, history, recordings and active exports are preserved. Display data can be restored when needed.</p>
+            </header>
+            <div className="settings-row-action">
+              <button type="button" disabled={cleaningCache} onClick={onCleanCache}>{cleaningCache?'Cleaning cache…':'Clean cache'}</button>
+            </div>
           </section>
         </div>
         <div className="settings-panel" role="tabpanel" id="settings-panel-shortcuts" aria-labelledby="settings-tab-shortcuts" hidden={tab!=='shortcuts'}>
@@ -385,16 +382,6 @@ export function SettingsDialog({
               </div>
               <p className="muted">Opens cadpad.app in your browser to sign in. Cadpad finishes setup once you approve.</p>
             </>}
-          </section>
-        </div>
-        <div className="settings-panel" role="tabpanel" id="settings-panel-storage" aria-labelledby="settings-tab-storage" hidden={tab!=='storage'}>
-          <section className="settings-section">
-            <header className="settings-section-header">
-              <p>Remove unused caches and trim stored display data. Models, history, recordings and active exports are preserved. Display data can be restored when needed.</p>
-            </header>
-            <div className="settings-row-action">
-              <button type="button" disabled={cleaningCache} onClick={onCleanCache}>{cleaningCache?'Cleaning cache…':'Clean cache'}</button>
-            </div>
           </section>
         </div>
       </div>

@@ -767,7 +767,7 @@ test('agent settings lists provider models and saves the selected one',async()=>
   assert.equal(document.querySelector('[aria-label="Assistant model"] .searchable-select-label').textContent,'Cursor CLI default');
   const model=document.querySelector('[aria-label="Model"]');
   await click(model);
-  assert.deepEqual([...document.querySelectorAll('.searchable-select-option')].map(option=>option.dataset.value),['','gpt-5.6-sol-high','composer-2.5','__custom__']);
+  assert.deepEqual([...document.querySelectorAll('.searchable-select-option')].map(option=>option.dataset.value),['','gpt-5.6-sol-high','composer-2.5']);
   await click(modelOption('composer-2.5'));
   assert.equal(document.querySelector('.searchable-select-panel'),null);
   assert.equal(model.getAttribute('aria-expanded'),'false');
@@ -784,8 +784,9 @@ test('agent settings lists provider models and saves the selected one',async()=>
   assert.deepEqual(harness.calls.findLast(([name])=>name==='configure_agent')[1],{backend:'cursor_cli',model:'gpt-5.6-sol-high',apiKey:null});
   await act(async()=>harness.menu.onmessage('settings'));await flush(30);
   assert.equal(document.querySelector('[aria-label="Model"]').dataset.value,'gpt-5.6-sol-high');
-  await chooseModel(document.querySelector('[aria-label="Model"]'),'__custom__');
-  await setValue(document.querySelector('[aria-label="Model ID"]'),'gpt-5.6-sol-xhigh');
+  await click(document.querySelector('[aria-label="Model"]'));
+  await setValue(document.querySelector('.searchable-select-search input'),'gpt-5.6-sol-xhigh');
+  await click(modelOption('gpt-5.6-sol-xhigh'));
   await click(button('Save settings'));await flush();
   assert.equal(harness.calls.findLast(([name])=>name==='configure_agent')[1].model,'gpt-5.6-sol-xhigh');
   assert.equal(picker.dataset.value,'gpt-5.6-sol-xhigh');
@@ -804,9 +805,9 @@ test('OpenCode settings discovers models and saves a custom variant',async()=>{
   assert.ok(harness.calls.some(([name,args])=>name==='agent_models'&&args.backend==='opencode_cli'));
   const model=document.querySelector('[aria-label="Model"]');
   await click(model);
-  assert.deepEqual([...document.querySelectorAll('.searchable-select-option')].map(option=>option.dataset.value),['','openrouter/openai/test','__custom__']);
-  await click(modelOption('__custom__'));
-  await setValue(document.querySelector('[aria-label="Model ID"]'),'openrouter/openai/test#high');
+  assert.deepEqual([...document.querySelectorAll('.searchable-select-option')].map(option=>option.dataset.value),['','openrouter/openai/test']);
+  await setValue(document.querySelector('.searchable-select-search input'),'openrouter/openai/test#high');
+  await click(modelOption('openrouter/openai/test#high'));
   await click(button('Save settings'));await flush();
   const saved=harness.calls.findLast(([name])=>name==='configure_agent')[1];
   assert.equal(saved.backend,'opencode_cli');
@@ -829,11 +830,13 @@ test('model search filters OpenRouter catalogs and selects by label or id',async
   const trigger=document.querySelector('[aria-label="Model"]');
   await click(trigger);
   assert.deepEqual([...document.querySelectorAll('.searchable-select-option')].map(option=>option.dataset.value),
-    ['anthropic/claude-sonnet','openai/gpt-5','google/gemini','__custom__']);
+    ['anthropic/claude-sonnet','openai/gpt-5','google/gemini']);
   const search=document.querySelector('.searchable-select-search input');
   await setValue(search,'claude');
-  assert.deepEqual([...document.querySelectorAll('.searchable-select-option')].map(option=>option.dataset.value),['anthropic/claude-sonnet']);
+  assert.deepEqual([...document.querySelectorAll('.searchable-select-option')].map(option=>option.dataset.value),['anthropic/claude-sonnet','claude']);
   await setValue(search,'gpt-5');
+  assert.deepEqual([...document.querySelectorAll('.searchable-select-option')].map(option=>option.dataset.value),['openai/gpt-5','gpt-5']);
+  await setValue(search,'openai/gpt-5');
   assert.deepEqual([...document.querySelectorAll('.searchable-select-option')].map(option=>option.dataset.value),['openai/gpt-5']);
   await click(modelOption('openai/gpt-5'));
   assert.equal(trigger.dataset.value,'openai/gpt-5');
@@ -852,7 +855,7 @@ test('settings Account tab consolidates Cadpad Cloud with signed-in account deta
   };
   await act(async()=>harness.menu.onmessage('settings'));await flush(30);
   const tabs=[...document.querySelectorAll('.settings-tabs [role="tab"]')];
-  assert.deepEqual(tabs.map(tab=>tab.textContent),['Agent','Units','Shortcuts','Account','Storage']);
+  assert.deepEqual(tabs.map(tab=>tab.textContent),['General','Agent','Shortcuts','Account']);
   assert.equal(document.querySelector('#settings-tab-agent svg path').getAttribute('d'),'m12 3 2.3 6.7L21 12l-6.7 2.3L12 21l-2.3-6.7L3 12l6.7-2.3Z');
   assert.equal(document.querySelector('#settings-tab-account svg path').getAttribute('d'),'M12 4a4 4 0 1 0 0 8 4 4 0 0 0 0-8');
   await click(document.querySelector('[data-settings-tab="account"]'));
@@ -878,16 +881,16 @@ test('settings consolidate provider and MCP settings in the Agent tab',async()=>
   await act(async()=>harness.menu.onmessage('settings'));await flush(30);
   const tabs=()=>[...document.querySelectorAll('.settings-tabs [role="tab"]')];
   const panel=id=>document.getElementById(`settings-panel-${id}`);
-  assert.deepEqual(tabs().map(tab=>tab.textContent),['Agent','Units','Shortcuts','Account','Storage']);
-  assert.equal(tabs()[0].getAttribute('aria-selected'),'true');
-  assert.equal(panel('agent').hidden,false);assert.equal(panel('storage').hidden,true);
+  assert.deepEqual(tabs().map(tab=>tab.textContent),['General','Agent','Shortcuts','Account']);
+  assert.equal(tabs()[1].getAttribute('aria-selected'),'true');
+  assert.equal(panel('agent').hidden,false);assert.equal(panel('general').hidden,true);
   assert.ok(mcpCalls()>beforeOpen,'Opening Agent starts the live MCP feed');
   assert.equal(panel('agent').querySelector('[aria-label="MCP client configuration"]').value,'{}');
-  await act(async()=>{tabs()[0].dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'ArrowLeft',bubbles:true}));});
-  assert.equal(tabs()[4].getAttribute('aria-selected'),'true','Arrow keys wrap to the last tab');
-  assert.equal(panel('storage').hidden,false);assert.equal(panel('agent').hidden,true);
-  await click(tabs()[1]);
-  const lengthSelect=panel('units').querySelector('select'),footerUnit=()=>document.querySelector('.footer-unit [aria-pressed="true"]'),unitButton=unit=>document.querySelector(`.footer-unit [aria-label="${unit}"]`);
+  for(const index of [1,0])await act(async()=>{tabs()[index].dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'ArrowLeft',bubbles:true}));});
+  assert.equal(tabs()[3].getAttribute('aria-selected'),'true','Arrow keys wrap to the last tab');
+  assert.equal(panel('account').hidden,false);assert.equal(panel('agent').hidden,true);
+  await click(tabs()[0]);
+  const lengthSelect=panel('general').querySelector('select'),footerUnit=()=>document.querySelector('.footer-unit [aria-pressed="true"]'),unitButton=unit=>document.querySelector(`.footer-unit [aria-label="${unit}"]`);
   assert.equal(lengthSelect.value,'mm');assert.equal(footerUnit().textContent,'mm');
   await setValue(lengthSelect,'in','change');
   assert.equal(footerUnit().textContent,'in','Settings and the footer share one length unit');
@@ -895,7 +898,7 @@ test('settings consolidate provider and MCP settings in the Agent tab',async()=>
   assert.equal(lengthSelect.value,'mm','The footer toggle updates Settings');
   await click(document.querySelector('[aria-label="Close settings"]'));
   await act(async()=>harness.menu.onmessage('settings'));await flush(30);
-  assert.equal(tabs()[0].getAttribute('aria-selected'),'true','Reopening starts on the primary tab');
+  assert.equal(tabs()[1].getAttribute('aria-selected'),'true','Reopening starts on the Agent tab');
   await click(document.querySelector('[aria-label="Close settings"]'));
 });
 
@@ -1371,7 +1374,7 @@ test('renderer startup retry loads the focused document and rejects stale callba
 
 test('cache cleanup explains display eviction and retains a matching presented scene on refresh',async()=>{
   const invoke=harness.invoke.bind(harness);harness.invoke=async(command,args)=>{if(command==='clean_cache'){harness.calls.push([command,args]);return {bytes_removed:1048576,already_running:false,retained_unmanaged:0,errors:[],evicted_display_revisions:2,display_budget_exceeded:true};}return invoke(command,args);};
-  await act(async()=>harness.menu.onmessage('settings'));await click(document.querySelector('[data-settings-tab="storage"]'));await click(button('Clean cache'));await click(document.querySelector('[aria-label="Close settings"]'));
+  await act(async()=>harness.menu.onmessage('settings'));await click(document.querySelector('[data-settings-tab="general"]'));await click(button('Clean cache'));await click(document.querySelector('[aria-label="Close settings"]'));
   assert.match(document.querySelector('.notice').textContent,/Display data for 2 workspace/);assert.match(document.querySelector('.notice').textContent,/above the cache target/);
   const loads=harness.viewer.filter(([name])=>name==='load').length;harness.project.display_error={code:'DISPLAY_CACHE_MISSING',message:'Restore display data'};harness.project.display_generation='evicted';
   await act(async()=>harness.activity.onmessage({workspace_id:'workspace-1',kind:'refresh'}));await flush();assert.equal(harness.viewer.filter(([name])=>name==='load').length,loads);assert.ok(button('Restore display'));assert.equal(harness.calls.filter(([name])=>name==='repair_display').length,1,'Missing display files are regenerated once');assert.equal(harness.calls.some(([name])=>name==='rebuild'),false,'The model source is never rebuilt automatically');
