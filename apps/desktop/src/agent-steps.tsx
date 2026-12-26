@@ -259,19 +259,47 @@ function ToolRow({ step, now }: { step: ToolStep; now: number }) {
   </li>;
 }
 
+const SHOWN_DETAILS = 6;
+
+/** Several calls in a row that did the same thing, as one row naming what they covered. */
+function RepeatedRow({ steps }: { steps: ToolStep[] }) {
+  const totalMs = steps.reduce((sum, step) => sum + (step.started_at && step.finished_at ? Math.max(0, step.finished_at - step.started_at) : 0), 0);
+  const details = [...new Set(steps.map(step => step.detail?.trim()).filter((detail): detail is string => !!detail))];
+  const more = details.length - SHOWN_DETAILS;
+  return <li className="step-tool is-done" title={details.length ? details.join('\n') : steps[0].name}>
+    <span className="step-icon" aria-hidden="true">✓</span>
+    <span className="step-label">{steps[0].label} <span className="step-count">×{steps.length}</span></span>
+    {steps.some(step => !!step.started_at) && <span className="step-time">{duration(totalMs)}</span>}
+    {!!details.length && <span className="step-detail">{details.slice(0, SHOWN_DETAILS).join(' · ')}{more > 0 ? ` · ${more} more` : ''}</span>}
+    <span className="visually-hidden"> (done)</span>
+  </li>;
+}
+
+/** Joins finished calls in a row with the same label. Running and failed calls keep their own row. */
+function repeats(group: ToolStep[]): ToolStep[][] {
+  const runs: ToolStep[][] = [];
+  for (const step of group) {
+    const last = runs[runs.length - 1];
+    if (last && step.state === 'done' && last[0].state === 'done' && last[0].label === step.label) last.push(step);
+    else runs.push([step]);
+  }
+  return runs;
+}
+
 function Thinking({ step, live }: { step: Extract<AgentStep, { kind: 'thinking' }>; live: boolean }) {
-  if (live && !step.done) return <div className="step-thinking is-active" role="status">
-    <span className="thinking-label">Thinking</span>
-    {step.text.trim() && <p className="thinking-hint">{tail(step.text, 180)}</p>}
-  </div>;
   if (!step.text.trim()) return null;
+  if (live && !step.done) return <div className="step-thinking is-active" role="status">
+    <span className="thinking-label">Thinking…</span>
+    <p className="thinking-hint">{tail(step.text, 180)}</p>
+  </div>;
   return <details className="step-thinking"><summary>Thought</summary><p>{step.text.trim()}</p></details>;
 }
 
 function ToolGroup({ group, live, now, idKey }: { group: ToolStep[]; live: boolean; now: number; idKey: number }) {
-  const list = <ul className="step-tools">{group.map((tool, n) => <ToolRow key={tool.id ?? `${idKey}-${n}`} step={tool} now={now} />)}</ul>;
+  // Rows are keyed by their first call's place in the group, which holds as calls are added.
+  const list = <ul className="step-tools">{repeats(group).map(run => { const key = `${idKey}-${group.indexOf(run[0])}`; return run.length > 1 ? <RepeatedRow key={key} steps={run} /> : <ToolRow key={key} step={run[0]} now={now} />; })}</ul>;
   // A finished reply is already behind the steps summary, so its calls are listed directly.
-  if (!live || group.length <= 1 || group.some(tool => tool.state === 'running')) return list;
+  if (!live || group.length <= 1) return list;
   const hasTiming = group.some(tool => (tool.started_at ?? 0) > 0);
   const totalMs = group.reduce((sum, tool) => sum + (tool.started_at && tool.finished_at ? Math.max(0, tool.finished_at - tool.started_at) : 0), 0);
   const failed = group.filter(tool => tool.state === 'failed').length;
@@ -281,6 +309,18 @@ function ToolGroup({ group, live, now, idKey }: { group: ToolStep[]; live: boole
   </details>;
 }
 
+/** The calls grouped from `start`, and the index after them. Thinking without text shows nothing, so it does not split them. */
+function toolRun(steps: AgentStep[], start: number) {
+  const group: ToolStep[] = [];
+  let end = start;
+  for (; end < steps.length; end++) {
+    const step = steps[end];
+    if (step.kind === 'tool') group.push(step);
+    else if (step.kind !== 'thinking' || step.text.trim()) break;
+  }
+  return { group, end };
+}
+
 /** Thinking, narration and tool calls in the order they happened. */
 export function StepList({ steps, live, resolveModel, onOpenModel }: { steps: AgentStep[]; live: boolean } & ModelLinkProps) {
   const now = useNow(live && steps.some(step => step.kind === 'tool' && step.state === 'running'));
@@ -288,10 +328,10 @@ export function StepList({ steps, live, resolveModel, onOpenModel }: { steps: Ag
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i];
     if (step.kind === 'tool') {
-      const group: ToolStep[] = [];
-      while (i < steps.length && steps[i].kind === 'tool') group.push(steps[i++] as ToolStep);
-      i--;
+      const { group, end } = toolRun(steps, i);
+      // Keyed by where the group starts, so it stays mounted (and open) as calls are added.
       out.push(<ToolGroup key={`tools${i}`} group={group} live={live} now={now} idKey={i} />);
+      i = end - 1;
     } else if (step.kind === 'thinking') out.push(<Thinking key={`think${i}`} step={step} live={live} />);
     else if (step.text.trim()) out.push(<Markdown key={`text${i}`} text={step.text} resolveModel={resolveModel} onOpenModel={onOpenModel} />);
   }
@@ -351,17 +391,28 @@ function useElapsed(since?: number) {
 }
 
 /**
- * The in-progress reply: live steps plus, at the bottom, a "Thinking" line when
- * nothing above shows progress. A running tool row or an open thinking step
- * already says what is happening, so the line never repeats it.
+ * The in-progress reply: live steps plus, at the bottom, a status line for
+ * progress not visible above. It names a running call hidden in a collapsed
+ * group, and stays empty beside a running row or open thinking text.
  */
 export function LiveReply({ steps, activity, startedAt, stopping, resolveModel, onOpenModel }: { steps: AgentStep[]; activity: string; startedAt?: number; stopping?: boolean } & ModelLinkProps) {
   const elapsed = useElapsed(startedAt);
-  const shown = steps.some(step => (step.kind === 'tool' && step.state === 'running') || (step.kind === 'thinking' && !step.done));
+  let shown = steps.some(step => step.kind === 'thinking' && !step.done && !!step.text.trim());
+  let hidden = '';
+  for (let i = 0; i < steps.length; i++) {
+    if (steps[i].kind !== 'tool') continue;
+    const { group, end } = toolRun(steps, i);
+    for (const tool of group) {
+      if (tool.state !== 'running') continue;
+      if (group.length === 1) shown = true;
+      else hidden = tool.label;
+    }
+    i = end - 1;
+  }
   // Before the first step the activity (e.g. "Starting") is the only progress shown.
-  const hint = stopping ? 'Stopping' : shown ? '' : steps.length ? 'Thinking' : activity || 'Thinking';
+  const hint = stopping ? 'Stopping' : shown ? '' : hidden || (steps.length ? 'Thinking' : activity || 'Thinking');
   return <>
     <StepList steps={steps} live resolveModel={resolveModel} onOpenModel={onOpenModel} />
-    {hint && <p className="agent-status" role="status"><i aria-hidden="true" />{hint.replace(/…$/, '')}…{elapsed && <span>{elapsed}</span>}</p>}
+    {hint && <p className="agent-status" role="status"><span className="thinking-label">{hint.replace(/…$/, '')}…</span>{elapsed && <span className="agent-elapsed">{elapsed}</span>}</p>}
   </>;
 }

@@ -86,8 +86,21 @@ pub fn hygiene_error_message(raw: &str) -> String {
 fn looks_like_source(line: &str) -> bool {
     let trimmed = line.trim_start();
     [
-        "def ", "class ", "function ", "const ", "let ", "var ", "import ", "from ", "return ",
-        "if ", "for (", "while ", "cad.", "<script", "{\"",
+        "def ",
+        "class ",
+        "function ",
+        "const ",
+        "let ",
+        "var ",
+        "import ",
+        "from ",
+        "return ",
+        "if ",
+        "for (",
+        "while ",
+        "cad.",
+        "<script",
+        "{\"",
     ]
     .iter()
     .any(|prefix| trimmed.starts_with(prefix))
@@ -152,11 +165,11 @@ pub fn describe(tool: &str, input: Option<&Value>) -> Described {
         "read_source" => read_source(input),
         "native_schema" => Described {
             label: Some("Reading the native operation schema".into()),
-            detail: None,
+            detail: named(input, &["operation"]),
         },
         "get_native_document" => Described {
             label: Some("Reading the native model".into()),
-            detail: None,
+            detail: named(input, &["feature", "occurrence", "part", "parameter"]),
         },
         "native_graph" => Described {
             label: Some("Reading the native dependency graph".into()),
@@ -171,7 +184,68 @@ pub fn describe(tool: &str, input: Option<&Value>) -> Described {
                 .map(|name| name.trim_start_matches("gen:").to_owned()),
         },
         "inspect" => inspect(input),
+        "list_feature_faces" => detail(named(input, &["feature", "instance_id"])),
+        "set_parameter" => detail(named(input, &["parameter_id"])),
+        "search_source" => detail(text(input, "query").map(|query| {
+            // Searches of a model file quote its JSON; the quotes only add noise.
+            let bare = query.replace(['"', '\\'], "");
+            clamp(if bare.trim().is_empty() { query } else { &bare }, 48)
+        })),
+        "open_native_model" => detail(text(input, "path").map(|path| clamp(path, 96))),
+        "capture_views" => detail(
+            input
+                .and_then(|input| input.get("views")?.as_array())
+                .map(|views| {
+                    let names = views.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+                    clamp(&names.join(", "), 96)
+                })
+                .filter(|names| !names.is_empty()),
+        ),
+        "check_interference" => detail(interference_pairs(input)),
         _ => Described::default(),
+    }
+}
+
+/// Keeps the tool's default label.
+fn detail(detail: Option<String>) -> Described {
+    Described {
+        label: None,
+        detail,
+    }
+}
+
+fn text<'a>(input: Option<&'a Value>, key: &str) -> Option<&'a str> {
+    input?
+        .get(key)?
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
+}
+
+/// The first of these inputs that is set, as a readable name.
+fn named(input: Option<&Value>, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| text(input, key)).map(readable)
+}
+
+/// `feat:skin_0/side` reads as `skin 0 side`. The author chose these names, so
+/// they say what a call is about; opaque IDs are never passed here.
+fn readable(id: &str) -> String {
+    let name = ["feat:", "occ:", "part:", "param:", "gen:"]
+        .iter()
+        .find_map(|prefix| id.strip_prefix(prefix))
+        .unwrap_or(id);
+    clamp(&name.replace(['_', '/'], " "), 64)
+}
+
+fn interference_pairs(input: Option<&Value>) -> Option<String> {
+    let pairs = input?.get("pairs")?.as_array()?;
+    match pairs.as_slice() {
+        [] => None,
+        [pair] => Some(format!(
+            "{} and {}",
+            readable(pair.get(0)?.as_str()?),
+            readable(pair.get(1)?.as_str()?)
+        )),
+        pairs => Some(format!("{} pairs", pairs.len())),
     }
 }
 
@@ -189,6 +263,8 @@ fn edit_native(input: Option<&Value>) -> Described {
         "suppress_feature" => "Suppressing a native feature",
         "reorder_feature" => "Reordering native features",
         "rename_part" => "Renaming a native part",
+        "set_material" => "Updating a material",
+        "set_part_material" => "Changing a part's material",
         "set_description" => "Updating the model description",
         "set_reference" => "Repairing a native reference",
         "add_occurrence" | "update_occurrence" | "remove_occurrence" | "duplicate_occurrence" => {
@@ -204,7 +280,7 @@ fn edit_native(input: Option<&Value>) -> Described {
             .and_then(|feature| feature.as_str().or_else(|| feature.get("id")?.as_str()))
             .or_else(|| edit.get("name").and_then(Value::as_str))
             .or_else(|| edit.get("part").and_then(Value::as_str))
-            .map(str::to_owned)
+            .map(readable)
     });
     Described {
         label: Some(label.into()),
@@ -305,11 +381,25 @@ fn inspect(input: Option<&Value>) -> Described {
     if count == 0 {
         return Described::default();
     }
+    // Entity numbers mean nothing to the user; the part they are on does.
+    let mut parts = input
+        .and_then(|input| input.get("entities"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entity| entity.get("instance_id")?.as_str())
+        .collect::<Vec<_>>();
+    parts.sort_unstable();
+    parts.dedup();
+    let on = match parts.as_slice() {
+        [part] => format!(" on {}", readable(part)),
+        _ => String::new(),
+    };
     Described {
         label: None,
         detail: Some(match count {
-            1 => "1 entity".into(),
-            count => format!("{count} entities"),
+            1 => format!("1 entity{on}"),
+            count => format!("{count} entities{on}"),
         }),
     }
 }
@@ -350,6 +440,67 @@ mod tests {
         let run = describe("start_requirement_run", Some(&json!({"id": "lid-clear"})));
         assert_eq!(run.label.as_deref(), Some("Running a requirement"));
         assert_eq!(run.detail.as_deref(), Some("lid-clear"));
+    }
+
+    #[test]
+    fn repeated_reads_say_what_each_one_is_about() {
+        let detail = |tool: &str, input: Value| describe(tool, Some(&input)).detail;
+        let ids = json!({"workspace_id": "5d6072bc-434a", "revision": "86b292cb-3e98"});
+        for tool in [
+            "get_native_document",
+            "list_feature_faces",
+            "check_interference",
+        ] {
+            assert_eq!(
+                detail(tool, ids.clone()),
+                None,
+                "{tool} never shows opaque IDs"
+            );
+        }
+        for (tool, input, expected) in [
+            (
+                "get_native_document",
+                json!({"feature": "feat:skin_5"}),
+                "skin 5",
+            ),
+            (
+                "get_native_document",
+                json!({"occurrence": "occ:fixed_jaw"}),
+                "fixed jaw",
+            ),
+            (
+                "list_feature_faces",
+                json!({"feature": "feat:skin_0/side", "instance_id": "jaw"}),
+                "skin 0 side",
+            ),
+            (
+                "search_source",
+                json!({"query": "\"material\":"}),
+                "material:",
+            ),
+            (
+                "check_interference",
+                json!({"pairs": [["lever", "post"]]}),
+                "lever and post",
+            ),
+            (
+                "check_interference",
+                json!({"pairs": [["a", "b"], ["a", "c"]]}),
+                "2 pairs",
+            ),
+            (
+                "capture_views",
+                json!({"views": ["iso", "top"]}),
+                "iso, top",
+            ),
+            (
+                "inspect",
+                json!({"entities": [{"entity_id": "face:1", "instance_id": "moving_jaw"}]}),
+                "1 entity on moving jaw",
+            ),
+        ] {
+            assert_eq!(detail(tool, input).as_deref(), Some(expected), "{tool}");
+        }
     }
 
     #[test]
@@ -409,7 +560,7 @@ mod tests {
             described.label.as_deref(),
             Some("Updating a native feature")
         );
-        assert_eq!(described.detail.as_deref(), Some("feat:hole"));
+        assert_eq!(described.detail.as_deref(), Some("hole"));
     }
 
     #[test]
@@ -420,8 +571,7 @@ mod tests {
             Some("RuntimeError: Unknown feature `feat:hole`")
         );
         assert_eq!(
-            tool_error_message(&json!({"message": "def build(context):\n    return 1"}))
-                .as_deref(),
+            tool_error_message(&json!({"message": "def build(context):\n    return 1"})).as_deref(),
             Some("Model or tool error details withheld")
         );
         let vertices = "vertices: [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]]";
