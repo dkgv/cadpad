@@ -59,7 +59,8 @@ export function managedFileRows(owners:readonly ManagedFileOwner[],observations:
     owned.set(owner.digest,list);
   }
   const rows:ManagedFileRow[]=[];
-  for(const [digest,list] of [...owned].sort(([left],[right])=>left.localeCompare(right))){
+  // Plain order: a locale can sort hex digests oddly (Danish and Norwegian file "aa" after "z").
+  for(const [digest,list] of [...owned].sort(([left],[right])=>left<right?-1:left>right?1:0)){
     const seen=observations.find(observation=>observation.digest===digest);
     const state:ManagedFileState=seen?.conflict?'conflict':!seen||!seen.present?'missing':seen.modified?'modified':'ok';
     rows.push({
