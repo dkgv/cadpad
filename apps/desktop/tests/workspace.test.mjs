@@ -778,7 +778,6 @@ test('agent settings lists provider models and saves the selected one',async()=>
   await flush();
   const picker=document.querySelector('[aria-label="Assistant model"]');
   assert.equal(picker.dataset.value,'composer-2.5');
-  assert.equal(picker.closest('.composer-options').querySelector('button').textContent,'Settings');
   await chooseModel(picker,'gpt-5.6-sol-high');await flush();
   assert.equal(picker.dataset.value,'gpt-5.6-sol-high');
   assert.deepEqual(harness.calls.findLast(([name])=>name==='configure_agent')[1],{backend:'cursor_cli',model:'gpt-5.6-sol-high',apiKey:null});
@@ -790,6 +789,41 @@ test('agent settings lists provider models and saves the selected one',async()=>
   await click(button('Save settings'));await flush();
   assert.equal(harness.calls.findLast(([name])=>name==='configure_agent')[1].model,'gpt-5.6-sol-xhigh');
   assert.equal(picker.dataset.value,'gpt-5.6-sol-xhigh');
+});
+
+test('Settings comes first in the assistant picker for every provider and while it works',async()=>{
+  const original=harness.invoke.bind(harness);
+  let backend='cadpad_cloud',turn=null;
+  harness.invoke=async(command,args)=>{
+    if(command==='agent_models')return backend==='cadpad_cloud'?[]:[{id:'model-a',label:'Model A'},{id:'model-b',label:'Model B'}];
+    if(command==='agent_settings')return {provider:backend,backend,model:backend&&backend!=='cadpad_cloud'?'model-a':'',configured:!!backend,credential_storage:'system_keychain'};
+    if(command==='agent_conversation')return {active_chat_id:'c1',chats:[],messages:[],turn};
+    return original(command,args);
+  };
+  const picker=()=>document.querySelector('[aria-label="Assistant model"]');
+  const open=async(next,working)=>{
+    backend=next;turn=working?{...agentTurn('busy','workspace-1'),chat_id:'c1'}:null;
+    await act(async()=>root.unmount());
+    root=createRoot(document.getElementById('root'));
+    await act(async()=>{root.render(React.createElement(App));});await flush(30);
+    if(!document.getElementById('model-prompt'))await click(document.getElementById('tab-assistant'));
+    await flush(20);
+    assert.ok(![...document.querySelectorAll('.composer-options>button')].some(item=>item.textContent==='Settings'),'Settings is not a button of its own');
+    await click(picker());
+    assert.equal(document.querySelector('.searchable-select-panel').firstElementChild.textContent,'Settings');
+  };
+  for(const [next,working,label] of [['cadpad_cloud',false,'Cadpad Cloud'],['openrouter_api',false,'Model A'],['cursor_cli',true,'Model A'],['',false,'Configure assistant']]){
+    await open(next,working);
+    assert.equal(picker().querySelector('.searchable-select-label').textContent,label);
+    assert.equal(!!document.querySelector('.searchable-select-search'),next.includes('_')&&next!=='cadpad_cloud','one choice needs no search');
+    if(working){
+      await click(modelOption('model-b'));
+      assert.equal(harness.calls.some(([name])=>name==='configure_agent'),false,'the model cannot change during a reply');
+    }
+    await click(document.querySelector('.searchable-select-settings'));
+    assert.ok(document.querySelector('.settings-dialog[open]'));
+    assert.equal(document.querySelector('.composer .searchable-select-panel'),null);
+  }
 });
 
 test('OpenCode settings discovers models and saves a custom variant',async()=>{
@@ -1021,23 +1055,42 @@ test('/compact summarizes the chat and marks the summary',async()=>{
   assert.equal(document.getElementById('model-prompt').textContent,'');
 });
 
-test('the token counter shows the message budget while working and the context after',async()=>{
+for(const managed of [true,false])test(`the token counter shows the message budget while working, then ${managed?'nothing':'the context'}`,async()=>{
   const invoke=harness.invoke.bind(harness);
-  const usage={input_tokens:700000,cached_input_tokens:100000,output_tokens:20000,context_tokens:80000,next_message_tokens:23200,context_window:200000,turn_budget:1000000};
-  let turn=null;
+  // A turn starts out knowing only its budget; assistants in another program have none.
+  const none={input_tokens:0,output_tokens:0,...(managed?{turn_budget:1000000}:{})};
+  const usage={input_tokens:700000,cached_input_tokens:100000,output_tokens:20000,context_tokens:80000,next_message_tokens:23200,context_window:200000,...(managed?{turn_budget:1000000}:{})};
+  let turn=null,starting=Promise.resolve();
   harness.invoke=async(command,args)=>{
     if(command==='agent_conversation')return {messages:[],turn,active_chat_id:'c1',usage:turn?.state==='succeeded'?usage:undefined};
-    if(command==='agent_start'){harness.calls.push([command,args]);return turn={...agentTurn('first','workspace-1'),chat_id:'c1',usage};}
+    if(command==='agent_start'){harness.calls.push([command,args]);await starting;return turn={...agentTurn(turn?'second':'first','workspace-1'),chat_id:'c1',usage:none};}
     return invoke(command,args);
   };
+  const settings=await invoke('agent_settings',{});
+  const change=detail=>act(async()=>{window.dispatchEvent(new dom.window.CustomEvent('cadpad-agent-settings-changed',{detail}));});
+  await change({...settings,plans_available:managed});
   await submitPrompt('Bend it');
   await flush(20);
   const label=()=>document.querySelector('.composer-tokens')?.textContent;
-  assert.equal(label(),'620k / 1M this message');
+  assert.equal(label(),managed?'0 / 1M this message':undefined,'The budget shows from the start');
+  turn={...turn,usage};
+  await act(async()=>{harness.agent.onmessage({kind:'progress',workspace_id:'workspace-1',turn_id:'first',turn});});
+  assert.equal(label(),managed?'620k / 1M this message':'80k / 200k context');
   turn={...turn,state:'succeeded',text:'Done'};
   await act(async()=>{harness.agent.onmessage({kind:'turn_finished',workspace_id:'workspace-1',turn_id:'first',turn});});
   await flush(20);
-  assert.equal(label(),'23.2k / 200k context');
+  assert.equal(label(),managed?undefined:'23.2k / 200k context');
+  if(!managed)return change(settings);
+  let started;starting=new Promise(resolve=>{started=resolve;});
+  await submitPrompt('Again');await flush();
+  assert.equal(label(),'0 / 1M this message','The previous message is not counted while the next one is sent');
+  started();await flush(20);
+  usage.next_message_tokens=150000;
+  turn={...turn,usage,state:'succeeded',text:'Done'};
+  await act(async()=>{harness.agent.onmessage({kind:'turn_finished',workspace_id:'workspace-1',turn_id:'second',turn});});
+  await flush(20);
+  assert.equal(label(),'150k / 200k context','A context that fills up is still shown');
+  await change(settings);
 });
 
 test('a queued message can be removed before it starts',async()=>{
@@ -1736,6 +1789,47 @@ test('assistant chat tabs can split beside each other like other panes',async()=
   }
 });
 
+test('a reply in an unselected split pane streams, stops and lands there',async()=>{
+  const chats=[{id:'chat-1',title:'Rail',created_at:1,updated_at:2,message_count:1},{id:'chat-2',title:'Motor',created_at:3,updated_at:4,message_count:1}];
+  const messages={'chat-1':[{role:'user',text:'Make the rail longer'}],'chat-2':[{role:'user',text:'Set up the motor'}]};
+  const turns={'chat-1':null,'chat-2':{...agentTurn('motor-turn','workspace-1'),chat_id:'chat-2'}};
+  const original=harness.invoke.bind(harness),stopped=[];
+  harness.invoke=async(command,args)=>{
+    if(command==='agent_conversation'){const id=args.chatId||'chat-1';return structuredClone({active_chat_id:'chat-1',chats,messages:messages[id],turn:turns[id]});}
+    if(command==='agent_stop'){stopped.push(args.turnId);return {...turns['chat-2'],state:'cancelling'};}
+    return original(command,args);
+  };
+  const send=event=>act(async()=>{harness.agent.onmessage({workspace_id:'workspace-1',turn_id:'motor-turn',...event});});
+  await act(async()=>harness.agent.onmessage({kind:'refresh'}));await flush();
+  const tab=document.querySelector('#panel-assistant-dock .dock-tab [data-tab="chat-2"]').closest('.dock-tab');
+  const body=document.querySelector('#panel-assistant-dock .dock-body');
+  body.getBoundingClientRect=()=>({left:0,top:0,width:400,height:600,right:400,bottom:600});
+  const transfer={types:['application/x-cadpad-tab'],getData:()=>JSON.stringify({tab:'chat-2',area:'chats'}),setData(){},effectAllowed:'move',dropEffect:'move'};
+  await act(async()=>{for(const [target,type] of [[tab,'dragstart'],[body,'dragover'],[body,'drop']]){
+    const event=new dom.window.Event(type,{bubbles:true,cancelable:true});
+    Object.defineProperties(event,{dataTransfer:{value:transfer},clientX:{value:200},clientY:{value:580}});
+    target.dispatchEvent(event);
+  }});
+  await flush();
+  const pane=id=>document.querySelector(`.assistant-chat-pane[data-chat-id="${id}"]`);
+  assert.ok(pane('chat-1')&&pane('chat-2'),'Both chats are visible');
+  assert.ok(pane('chat-2').querySelector('.streaming'),'A reply already running shows when its pane opens');
+  turns['chat-2']={...turns['chat-2'],text:'Placing',steps:[{kind:'text',text:'Placing'}]};
+  await send({kind:'progress',turn:turns['chat-2']});
+  await send({kind:'text_delta',delta:' the motor'});
+  assert.match(pane('chat-2').querySelector('.streaming').textContent,/Placing the motor/);
+  assert.ok(!pane('chat-1').querySelector('.streaming'),'The selected chat stays idle');
+  assert.ok(!pane('chat-1').querySelector('[aria-label="Stop assistant"]'));
+  await click(pane('chat-2').querySelector('[aria-label="Stop assistant"]'));
+  assert.deepEqual(stopped,['motor-turn'],'Stop acts on its own pane');
+  messages['chat-2'].push({role:'assistant',text:'Motor placed.'});
+  turns['chat-2']={...turns['chat-2'],state:'succeeded'};
+  await send({kind:'turn_finished',turn:turns['chat-2']});await flush();
+  assert.match(pane('chat-2').textContent,/Motor placed\./);
+  assert.ok(!pane('chat-2').querySelector('.streaming'));
+  assert.doesNotMatch(pane('chat-1').textContent,/Motor placed/);
+});
+
 
 test('requirement model tokens in a chat message render as reference chips',async()=>{
   const original=harness.invoke.bind(harness);
@@ -2367,6 +2461,33 @@ test('agent replies stream thinking, tool hints and markdown, then collapse into
   assert.equal(panel().querySelector('.agent-status'),null,'No live status after the turn ends');
 });
 
+test('the same call made several times in a row takes one row that names what it covered',async()=>{
+  const read=(detail,extra={})=>({kind:'tool',name:'get_native_document',label:'Reading the native model',detail,state:'done',started_at:100,finished_at:110,...extra});
+  const messages=[{role:'user',text:'Fix the jaw'},{role:'assistant',text:'Done.',steps:[
+    read('skin 0'),{kind:'thinking',text:'',done:true},read('skin 0'),read('lever'),
+    read('post',{state:'failed',error:'Unknown feature'}),
+    read('knob'),
+    {kind:'tool',name:'check_interference',label:'Checking clearances',state:'done'},
+    ...['a','b','c','d','e','f','g','h'].map(name=>read(name)),
+    // Replies saved before calls had names still fold.
+    {kind:'tool',name:'search_source',label:'Searching the source',state:'done'},{kind:'tool',name:'search_source',label:'Searching the source',state:'done'},
+  ]}];
+  const invoke=harness.invoke.bind(harness);
+  harness.invoke=async(command,args)=>command==='agent_conversation'?{messages,turn:null}:invoke(command,args);
+  await act(async()=>{harness.agent.onmessage({kind:'turn_finished',workspace_id:'workspace-1',turn_id:'repeats'});await flush();});
+  const reply=[...document.querySelectorAll('#panel-assistant .chat-message.assistant')].pop();
+  const rows=[...reply.querySelectorAll('.step-tool')].map(row=>[row.querySelector('.step-label').textContent,row.querySelector('.step-time')?.textContent,row.querySelector('.step-detail')?.textContent]);
+  assert.deepEqual(rows,[
+    ['Reading the native model ×3','30ms','skin 0 · lever'],
+    ['Reading the native model','10ms','Unknown feature'],
+    ['Reading the native model','10ms','knob'],
+    ['Checking clearances',undefined,undefined],
+    ['Reading the native model ×8','80ms','a · b · c · d · e · f · 2 more'],
+    ['Searching the source ×2',undefined,undefined],
+  ]);
+  assert.equal(reply.querySelector('.step-summary-label').textContent,'16 steps · 1 needed another try','every call still counts');
+});
+
 test('finished reply can expand and collapse every nested steps disclosure',async()=>{
   let messages=[];
   const panel=()=>document.getElementById('panel-assistant');
@@ -2621,6 +2742,38 @@ test('Assistant creates fresh chats and resumes old messages and per-chat drafts
   assert.equal(harness.calls.findLast(([name])=>name==='agent_start')[1].chatId,'chat-2');
 });
 
+test('forking a message opens a new chat with the earlier history and the message as a draft',async()=>{
+  const image='iVBORw0KGgo=';
+  const chats=[{id:'chat-1',title:'Rail',created_at:1,updated_at:2,message_count:4}];
+  const messages={'chat-1':[{role:'user',text:'Make a rail'},{role:'assistant',text:'Rail made.'},{role:'user',text:'Make it longer',image},{role:'assistant',text:'Rail lengthened.'}]};
+  let activeId='chat-1';const original=harness.invoke.bind(harness);
+  const reply=()=>({active_chat_id:activeId,chats:structuredClone(chats),messages:structuredClone(messages[activeId]),turn:null});
+  harness.invoke=async(command,args)=>{
+    if(command==='agent_conversation')return reply();
+    if(command==='agent_chat'){
+      harness.calls.push([command,args]);
+      if(args.action==='fork:2'){activeId='chat-2';messages[activeId]=messages[args.chatId].slice(0,2);chats.push({id:'chat-2',title:'Rail (fork)',created_at:3,updated_at:3,message_count:2});}
+      else activeId=args.chatId;
+      return reply();
+    }
+    return original(command,args);
+  };
+  await act(async()=>harness.agent.onmessage({kind:'refresh'}));await flush();
+  const forks=[...document.querySelectorAll('.user-message-actions .message-revert')].filter(button=>button.textContent==='Fork');
+  assert.equal(forks.length,2);
+  await click(forks[1]);await flush(20);
+  assert.deepEqual(harness.calls.filter(([name])=>name==='agent_chat').map(([,args])=>[args.action,args.chatId]),[['fork:2','chat-1']]);
+  const conversation=document.querySelector('.conversation').textContent;
+  assert.match(conversation,/Rail made/);
+  assert.doesNotMatch(conversation,/Rail lengthened/);
+  assert.equal(document.getElementById('model-prompt').textContent,'Make it longer');
+  assert.equal(document.querySelectorAll('#panel-assistant-dock .dock-tab').length,2,'The original chat stays open');
+  await click(document.querySelector('[aria-label="Send message"]'));await flush();
+  const start=harness.calls.findLast(([name])=>name==='agent_start')[1];
+  assert.equal(start.chatId,'chat-2');
+  assert.equal(start.image,image);
+});
+
 test('chat selection failures retain messages and draft, and running work prevents chat changes',async()=>{
   const original=harness.invoke.bind(harness);let running=null;
   const newChat=()=>document.querySelector('#panel-assistant-dock [aria-label="New chat"]');
@@ -2637,12 +2790,12 @@ test('chat selection failures retain messages and draft, and running work preven
   assert.equal(newChat().disabled,false,'Other chats can still be opened while a turn runs');
 });
 
-test('removing the active chat clears history and Undo restores it without changing the model',async()=>{
+test('closing the active chat leaves it in the history to reopen without changing the model',async()=>{
   const summary={id:'chat-remove',title:'Rail conversation',created_at:1,updated_at:2,message_count:2};
   const history=[{role:'user',text:'Review the rail'},{role:'assistant',text:'Rail reviewed.'}];
   let activeId=summary.id,removed=false;
   const original=harness.invoke.bind(harness);
-  const reply=()=>({active_chat_id:activeId,chats:removed?[]:[summary],messages:activeId===summary.id?history:[],turn:null});
+  const reply=()=>({active_chat_id:activeId,chats:[{...summary,archived:removed}],messages:activeId===summary.id?history:[],turn:null});
   harness.invoke=async(command,args)=>{
     if(command==='agent_conversation')return reply();
     if(command==='agent_chat'){
@@ -2658,8 +2811,9 @@ test('removing the active chat clears history and Undo restores it without chang
   await click(document.querySelector('[aria-label="Close Rail conversation tab"]'));
   assert.equal(document.querySelectorAll('#panel-assistant-dock .dock-tab button[role=tab]').length,0);
   assert.equal(document.querySelector('.conversation .chat-message'),null);
-  assert.ok(button('Undo'));
-  await click(button('Undo'));
+  assert.doesNotMatch(document.querySelector('#panel-assistant-dock').textContent,/removed|Undo/,'closing a tab needs no notice');
+  await click(document.querySelector('.chat-history-trigger'));
+  await click(document.querySelector('.chat-history-row'));await flush();
   assert.deepEqual([...document.querySelectorAll('#panel-assistant-dock .dock-tab button[role=tab]')].map(b=>b.textContent.trim()),['Rail conversation']);
   await click([...document.querySelectorAll('#panel-assistant-dock .dock-tab button[role=tab]')].find(b=>b.textContent.trim()==='Rail conversation'));
   assert.match(document.querySelector('.conversation').textContent,/Rail reviewed/);
@@ -3010,7 +3164,8 @@ test('canvas tabs retain independent sessions and focus routes save to the selec
   assert.equal(harness.calls.findLast(([name])=>name==='save_project')[1].workspace,'workspace-2');
   await click(document.querySelector('[aria-label="Close Rail assembly tab"]'));await flush();
   assert.deepEqual(canvasTabs().map(tab=>tab.textContent),['Clamp']);
-  await click(document.querySelector('.composer-settings'));
+  await click(document.querySelector('[aria-label="Assistant model"]'));
+  await click(document.querySelector('.searchable-select-settings'));
   assert.ok(document.querySelector('.settings-dialog[open]'));
   await click(document.querySelector('[aria-label="Close settings"]'));
   assert.equal(document.querySelector('.settings-dialog[open]'),null);
@@ -5000,7 +5155,7 @@ test('a finished agent turn can be reviewed as a red/green geometry diff',async(
     for(const [a,b,c2,d] of [[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]])t.push(a,b,c2,a,c2,d);
     return {vertices:new Float32Array(v).buffer,triangles:new Uint32Array(t).buffer};
   };
-  // Snapshots are kept per revision for the session; unique ids keep this test independent.
+  // The engine builds the model without this turn's changes in a temporary workspace.
   const meshes={'review-r1':box(10),'review-r2':box(16)};
   const hash=(name)=>name.padEnd(64,'0');
   const model=(revision,volume)=>({parts:[{id:'rail',instance_id:'rail',name:'rail',position:[0,0,0],bounds:{min:[0,0,0],max:[10,10,10],size:[10,10,10]},volume,area:600,
@@ -5013,21 +5168,24 @@ test('a finished agent turn can be reviewed as a red/green geometry diff',async(
       if(args.revision!==revision)throw {code:'STALE_ENTITY',message:'Artifact revision is no longer active'};
       const mesh=meshes[args.revision];return args.handle===`${hash(revision+'a')}.bin`?mesh.vertices:mesh.triangles;
     }
+    if(command==='open_model_without'){harness.calls.push([command,args]);return {workspace:'without-turn',revision:'review-r1',model:model('review-r1',1000),temporary:true};}
+    if(command==='model_version_artifact'){assert.equal(args.workspace,'without-turn');return args.handle===`${hash('review-r1a')}.bin`?meshes['review-r1'].vertices:meshes['review-r1'].triangles;}
+    if(command==='close_requirement_replay'){harness.calls.push([command,args]);return true;}
     if(command==='project'||command==='initialize')return {...structuredClone(harness.project),revision,model:model(revision,revision==='review-r1'?1000:1600)};
     if(command==='agent_conversation')return {active_chat_id:'review-chat',chats:[{id:'review-chat',title:'Taller',message_count:messages.length}],messages,turn:null};
-    if(command==='agent_start'){messages=[{role:'user',text:args.prompt,checkpoint_revision:'review-r1'},{role:'assistant',text:'Made it taller.'}];revision='review-r2';}
+    if(command==='agent_start'){messages=[{role:'user',text:args.prompt,checkpoint_revision:'review-r1',actor:'turn-actor',model_changed:true},{role:'assistant',text:'Made it taller.'}];revision='review-r2';}
     return original(command,args);
   };
-  // Adopt the first revision with mesh buffers so the pre-turn surface can be captured while it is current.
   await act(async()=>harness.agent.onmessage({kind:'turn_finished',workspace_id:'workspace-1',turn_id:'seed',turn:null}));await flush(20);
   assert.ok(harness.viewport.hasScene('workspace-1','review-r1'),'the pre-turn model is presented');
   await submitPrompt('Make it taller');await flush(20);
-  assert.ok(harness.calls.some(([name,args])=>name==='artifact'&&args.revision==='review-r1'),'the pre-turn surface is captured before the turn');
   await act(async()=>harness.agent.onmessage({kind:'turn_finished',workspace_id:'workspace-1',turn_id:'turn-1',turn:null}));await flush(30);
   assert.ok(harness.viewport.hasScene('workspace-1','review-r2'),'the changed model is presented');
   const reviewButton=[...document.querySelectorAll('.message-review')].find(active);
   assert.ok(reviewButton,'the last reply offers a review');
   await click(reviewButton);await flush(60);
+  assert.deepEqual(harness.calls.find(([name])=>name==='open_model_without')[1],{workspace:'workspace-1',revision:'review-r2',actor:'turn-actor'},'only this turn is taken out of the comparison');
+  assert.ok(harness.calls.some(([name,args])=>name==='close_requirement_replay'&&args.workspace==='without-turn'),'the temporary model is released');
   const diff=harness.viewport.review;
   assert.ok(diff&&!diff.identical,'the viewport receives a geometry diff');
   assert.ok(diff.added.length>0&&diff.removed.length>0);
@@ -5036,17 +5194,21 @@ test('a finished agent turn can be reviewed as a red/green geometry diff',async(
   await act(async()=>{window.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Escape'}));});await flush();
   assert.equal(document.querySelector('.review-banner'),null,'Escape leaves review');
   assert.equal(harness.viewport.review,null);
+  // Another chat can have changed the model meanwhile; a turn that did not offers no review.
+  messages=[{...messages[0],model_changed:false},messages[1]];
+  await act(async()=>harness.agent.onmessage({kind:'refresh'}));await flush(20);
+  assert.equal(document.querySelector('.message-review'),null);
 });
 
 test('the project Assistant reviews changes in the model tab it edited',async()=>{
   const original=harness.invoke.bind(harness);
   const workspace='review-model-view',before='review-model-before',after='review-model-after';
   const entry='cad/bracket.py',builder='bracket';
-  let revision=before,messages=[],capturedBeforeTurn=false;
+  let revision=before,messages=[];
   const triangles=new Uint32Array([0,1,2]).buffer;
   const vertices=height=>new Float32Array([0,0,height,10,0,height,0,10,height]).buffer;
-  const model=()=>{
-    const project=fixture(),height=revision===before?10:16,part=project.model.parts[0];
+  const model=(shown=revision)=>{
+    const project=fixture(),height=shown===before?10:16,part=project.model.parts[0];
     return {...project,workspace_id:workspace,revision,model_parent:project.workspace_id,model_entry:{entry,builder},
       motion:{...project.motion,workspace_id:workspace,revision},
       model:{parts:[{...part,volume:height*100,mesh:{...part.mesh,buffers:{
@@ -5059,10 +5221,14 @@ test('the project Assistant reviews changes in the model tab it edited',async()=
       builders:[{id:builder,label:'bracket()',kind:'geometry_candidate',available:true,reason:'',line:1}]}]};
     if(command==='open_project_model')return {project:model(),job:{id:'build-bracket',state:'succeeded',diagnostics:{}}};
     if(command==='project'&&args.workspace===workspace)return model();
+    if(command==='open_model_without'){
+      assert.deepEqual(args,{workspace,revision:after,actor:'turn-actor'});
+      return {workspace,revision:before,model:model(before).model,temporary:false};
+    }
+    if(command==='model_version_artifact')return args.handle==='vertices'?vertices(10):triangles;
     if(command==='artifact'&&args.workspace===workspace){
       assert.equal(args.revision,revision,'only current mesh artifacts are available');
       if(args.handle==='vertices'){
-        capturedBeforeTurn||=revision===before;
         return vertices(revision===before?10:16);
       }
       return triangles;
@@ -5073,7 +5239,7 @@ test('the project Assistant reviews changes in the model tab it edited',async()=
       assert.equal(args.workspace,harness.project.workspace_id);
       assert.equal(args.modelWorkspace,workspace);
       messages=[{role:'user',text:args.prompt,checkpoint_revision:harness.project.revision,
-        model_workspace:workspace,model_checkpoint_revision:before},{role:'assistant',text:'Made it taller.'}];
+        model_workspace:workspace,model_checkpoint_revision:before,actor:'turn-actor',model_changed:true},{role:'assistant',text:'Made it taller.'}];
       revision=after;
     }
     return original(command,args);
@@ -5099,7 +5265,6 @@ test('the project Assistant reviews changes in the model tab it edited',async()=
   await act(async()=>finishLoad());await flush(20);
   assert.equal(viewport.rebuilding,false);
   assert.ok(viewport.hasScene(workspace,after),'the model tab is showing the edited revision');
-  assert.ok(capturedBeforeTurn,'the model mesh was captured before the turn changed it');
   const reviewButton=button('Review changes');
   assert.ok(reviewButton,'the shared Assistant offers a review for the model edit');
   await click(reviewButton);await flush(60);
@@ -5450,13 +5615,15 @@ async function openPlanChat(state){
   };
   await act(async()=>root.unmount());
   root=createRoot(document.getElementById('root'));
-  await act(async()=>{root.render(React.createElement(App));});await flush(30);
+  await act(async()=>{root.render(React.createElement(Workbench));});await flush(30);
   if(!document.getElementById('model-prompt'))await click(document.getElementById('tab-assistant'));
   await flush();
 }
 const planFixture=(change={})=>({id:'plan-1',version:1,state:'draft',goal:'A bracket with two holes',assumptions:['Steel, 4 mm'],questions:[],steps:[
   {id:'s1',title:'Base plate',details:'60 x 40 mm',done_when:'the plate exists',changes_model:true,status:'pending'},
   {id:'s2',title:'Mounting holes',details:'',done_when:'two holes exist',changes_model:true,status:'pending'}],...change});
+const planPage=()=>document.querySelector('.plan-page');
+const openPlanPage=async()=>{await click(button('Open'));await flush();return planPage();};
 const planEntry=(plan,change={})=>({role:'assistant',text:'Review the plan.',plan,...change});
 const sendComposer=async()=>{await click(document.querySelector('[aria-label="Send message"]'));await flush(20);};
 const calls=name=>harness.calls.filter(([command])=>command===name).map(([,args])=>args);
@@ -5477,9 +5644,72 @@ test('/plan sends a planning request and shows why it is unavailable',async()=>{
   assert.equal(calls('agent_start').length,1);
   assert.equal(calls('agent_start')[0].prompt,'Make a bracket');
   assert.deepEqual(calls('agent_start')[0].mode,{kind:'plan'});
-  await setValue(document.getElementById('model-prompt'),'Make it thicker');
-  await sendComposer();
-  assert.equal(calls('agent_start')[1].mode,undefined);
+});
+test('the chat shows a short plan card and the tab the whole plan, with part IDs as references',async()=>{
+  const plan=planFixture({model_entry:'clamp.cadpad',model_workspace:'gone',last_revision:'r9',goal:'Grip harder. '.repeat(30),steps:[
+    {id:'s1',title:'Enlarge the knob',details:'In part:lever widen feat:grip and feat:shared to grip_length = 9 mm; keep the post. Add part:sleeve/feat:rib_*.',done_when:'clamp_fixed_jaw is clear',status:'pending'},
+    {id:'s2',title:'Check everything',details:'Measure it',done_when:'nothing collides',status:'pending'}]});
+  const state={messages:[{role:'user',text:'Plan it',planning:true},planEntry(plan)]};
+  const reads=[],original=harness.invoke.bind(harness);
+  harness.invoke=async(command,args)=>{
+    if(command==='native_document'){
+      reads.push(args);
+      const part=(id,name,features=[])=>({id:`part:${id}`,name,features:[...features,'shared'].map(item=>({id:`feat:${item}`}))});
+      return {document:{parts:[part('post','clamp_post'),part('fixed_jaw','clamp_fixed_jaw'),part('lever','clamp_lever',['grip']),part('knob','clamp_knob')],
+        occurrences:['post','fixed_jaw','lever','knob'].map(id=>({id:`occ:${id}`,name:`clamp_${id}`,part:`part:${id}`}))},parts_list:[]};
+    }
+    return original(command,args);
+  };
+  await openPlanChat(state);
+  const card=document.querySelector('.plan-card');
+  assert.match(card.textContent,/Grip harder.*Version 1 · Not run yet.*2 steps to run/);
+  assert.doesNotMatch(card.textContent,/Enlarge the knob|Done when|Steel/);
+  assert.ok(button('Run plan')&&button('Revise plan'));
+  const page=await openPlanPage(),steps=[...page.querySelectorAll('.plan-step')];
+  assert.deepEqual(reads.at(-1),{workspace:'gone',revision:'r9'});
+  const refs=[...steps[0].querySelectorAll('.plan-ref')].map(item=>[item.textContent,item.tagName]);
+  assert.deepEqual(refs,[['lever','BUTTON'],['grip','BUTTON'],['shared','SPAN'],['sleeve','SPAN'],['rib *','SPAN'],['fixed jaw','BUTTON']],'IDs read as names; a shared feature and a part that does not exist yet lead nowhere');
+  assert.match(steps[0].querySelector('.plan-step-text').textContent,/In lever widen grip and shared to grip_length = 9 mm; keep the post\. Add sleeve\/rib \*\..*Done when: fixed jaw is clear/);
+  assert.doesNotMatch(page.textContent,/part:|feat:/);
+  assert.match(page.textContent,/Assumptions.*Steel, 4 mm/);
+  assert.ok(page.querySelector('.plan-goal.is-short'));
+  await click(button('Show more'));
+  assert.equal(page.querySelector('.plan-goal.is-short'),null);
+});
+test('a chat stays in Plan mode until the user switches or runs the plan',async()=>{
+  const state={messages:[]};
+  state.reply=(command,args)=>{
+    if(command==='agent_start')state.messages.push({role:'user',text:args.prompt,...(args.mode?.kind==='plan'?{planning:true}:{})},args.mode?planEntry(planFixture()):{role:'assistant',text:'Built.'});
+    if(command==='agent_plan_action'){const plan=planFixture({state:'running'});state.messages.at(-1).plan=plan;return plan;}
+  };
+  await openPlanChat(state);
+  const mode=()=>document.querySelector('.composer-mode').textContent;
+  const send=async text=>{await setValue(document.getElementById('model-prompt'),text);await sendComposer();return calls('agent_start').at(-1);};
+  const shiftTab=()=>act(async()=>{document.getElementById('model-prompt').dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Tab',shiftKey:true,bubbles:true,cancelable:true}));});
+  assert.equal(mode(),'Build');
+  // Choosing the command only switches; nothing is sent yet.
+  await setValue(document.getElementById('model-prompt'),'/plan');await pressEnter();await flush();
+  assert.equal(mode(),'Plan');
+  assert.equal(calls('agent_start').length,0);
+  assert.equal(document.getElementById('model-prompt').textContent,'');
+  assert.deepEqual((await send('Make a bracket')).mode,{kind:'plan'});
+  assert.deepEqual((await send('Make it thicker')).mode,{kind:'plan'},'the next message still plans');
+  await shiftTab();
+  assert.equal(mode(),'Build');
+  assert.equal((await send('Just add the plate')).mode,undefined);
+  await click(document.querySelector('.composer-mode'));
+  assert.equal(mode(),'Plan');
+  await send('Two holes');
+  await click(button('Run plan'));await flush(20);
+  assert.equal(mode(),'Build','running the plan leaves Plan mode');
+
+  // The messages say the mode after a restart.
+  state.messages=[{role:'user',text:'Make a bracket',planning:true},planEntry(planFixture())];
+  await openPlanChat(state);
+  assert.equal(mode(),'Plan');
+  state.available=false;
+  await openPlanChat(state);
+  assert.equal(document.querySelector('.composer-mode'),null,'assistants without plans have no modes');
 });
 test('a plan is edited and approved at the version on screen',async()=>{
   const state={messages:[{role:'user',text:'Make a bracket',planning:true},planEntry(planFixture())]};
@@ -5492,15 +5722,16 @@ test('a plan is edited and approved at the version on screen',async()=>{
   };
   await openPlanChat(state);
   const card=()=>document.querySelector('.plan-card');
-  assert.match(document.querySelector('.chat-message.user').textContent,/\/plan Make a bracket/);
+  await openPlanPage();
+  assert.match(document.querySelector('.chat-message.user').textContent,/Plan · Make a bracket/);
   assert.match(card().textContent,/Version 1/);
   assert.match(card().textContent,/2 steps to run\. Each step makes several model calls/);
   await click(button('Edit steps'));
-  await click(card().querySelector('[aria-label="Move step 2 up"]'));
+  await click(planPage().querySelector('[aria-label="Move step 2 up"]'));
   await click(button('Add step'));
   assert.equal(button('Save changes').disabled,true,'an empty step cannot be saved');
-  await click(card().querySelector('[aria-label="Remove step 3"]'));
-  await setValue(card().querySelector('fieldset input'),'Two M5 holes');
+  await click(planPage().querySelector('[aria-label="Remove step 3"]'));
+  await setValue(planPage().querySelector('fieldset input'),'Two M5 holes');
   await click(button('Save changes'));await flush(20);
   const edit=calls('agent_edit_plan')[0];
   assert.equal(edit.version,1);
@@ -5508,8 +5739,64 @@ test('a plan is edited and approved at the version on screen',async()=>{
   assert.match(card().textContent,/Version 2/);
   await click(button('Run plan'));await flush(20);
   assert.deepEqual([calls('agent_plan_action')[0].action,calls('agent_plan_action')[0].version],['run',2]);
-  assert.match(card().textContent,/0 of 2 steps done/);
-  assert.ok(button('Stop plan'));
+  assert.match(card().textContent,/0 of 2 done/);
+  assert.ok(document.querySelector('[aria-label="Stop assistant"]'),'the main stop button stops the plan');
+});
+test('a plan opens in its own tab, where older versions can be read',async()=>{
+  const state={messages:[{role:'user',text:'Make a bracket',planning:true}]};
+  state.reply=(command,args)=>{
+    if(command!=='agent_edit_plan')return undefined;
+    const old=state.messages.at(-1).plan,plan={...old,version:3,title:args.draft.title};
+    state.messages.at(-1).plan=plan;state.messages.at(-1).earlier_plans=[old];return plan;
+  };
+  await openPlanChat(state);
+  const page=()=>document.querySelector('.plan-page'),tab=name=>canvasTabs().find(item=>item.textContent===name);
+  const event=async plan=>{await act(async()=>{harness.agent.onmessage({kind:'plan',workspace_id:'workspace-1',turn_id:'',chat_id:'chat-1',plan});});await flush(20);};
+  const first=planFixture({title:'Two-hole bracket'});
+  state.messages.push(planEntry(first));await event(first);
+  assert.equal(tab('Two-hole bracket')?.getAttribute('aria-selected'),'true','a new plan opens by itself');
+  assert.match(page().textContent,/Two-hole bracket.*Version 1.*Not run yet.*60 x 40 mm.*Done when: the plate exists.*Assumptions.*Steel, 4 mm/);
+  assert.equal(page().querySelector('details'),null,'nothing is folded in the document');
+
+  await act(async()=>harness.menu.onmessage('close-tab'));await flush();
+  assert.equal(tab('Two-hole bracket'),undefined);
+  const second={...first,version:2,goal:'A bracket with three holes'};
+  state.messages.push({role:'user',text:'Three holes',planning:true},planEntry(second));await event(second);
+  assert.equal(page()?.isConnected??false,false,'a closed plan stays closed when it changes');
+  await click(button('Open'));
+  assert.match(page().textContent,/Version 2 of 2.*three holes/);
+  const inPage=name=>[...page().querySelectorAll('button')].find(item=>item.textContent===name);
+  await click(page().querySelector('[aria-label="Older version"]'));
+  assert.match(page().textContent,/Version 1 of 2.*Replaced by version 2.*two holes/);
+  assert.equal(inPage('Run plan'),undefined,'an old version cannot be run');
+  await click(page().querySelector('[aria-label="Newer version"]'));
+  assert.ok(inPage('Run plan'));
+
+  await click(inPage('Edit steps'));
+  await setValue(page().querySelector('.plan-editor input'),'Drilled bracket');
+  await click(inPage('Save changes'));await flush(20);
+  assert.ok(tab('Drilled bracket'),'the tab takes the new title');
+  assert.match(page().textContent,/Version 3 of 3/);
+  await click(page().querySelector('[aria-label="Older version"]'));
+  assert.match(page().textContent,/Two-hole bracket.*Version 2 of 3/,'the version an edit replaced is kept');
+});
+test('plan steps can be mentioned in the chat',async()=>{
+  globalThis.CSS??={escape:String};
+  const steps=planFixture().steps.map((step,index)=>({...step,id:`${index+1}aaaaaaa-1111-2222`}));
+  const state={messages:[{role:'user',text:'Make a bracket',planning:true},planEntry(planFixture({title:'Two-hole bracket',steps})),{role:'user',text:'Why does @step:2aaaaaaa, matter?'}]};
+  await openPlanChat(state);
+  assert.match([...document.querySelectorAll('.chat-message.user')].at(-1).textContent,/Why does Step 2: Mounting holes, matter\?/);
+  await openPlanPage();
+  await click(document.querySelector('[aria-label="Mention step 1 in chat"]'));await flush();
+  const prompt=document.getElementById('model-prompt');
+  assert.equal(prompt.querySelector('.req-chip').textContent,'Step 1: Base plate');
+  await sendComposer();
+  assert.equal(calls('agent_start').at(-1).prompt.trim(),'@step:1aaaaaaa');
+  await setValue(document.getElementById('model-prompt'),'@step2');await flush();
+  const options=[...document.querySelectorAll('[data-mention-index]')];
+  assert.match(options[0].textContent,/Step 2: Mounting holes.*Two-hole bracket/);
+  await pressEnter();await flush();
+  assert.equal(document.getElementById('model-prompt').querySelector('.req-chip').dataset.raw,'@step:2aaaaaaa');
 });
 test('a running plan shows its step live and holds other messages until it is finished',async()=>{
   const running=planFixture({state:'running',steps:planFixture().steps.map((step,index)=>({...step,status:index?'running':'done',result:index?undefined:'Added the plate',saved:index?[]:['model.cadpad: added plate']}))});
@@ -5520,10 +5807,18 @@ test('a running plan shows its step live and holds other messages until it is fi
       steps:[{kind:'tool',name:'edit_native',label:'Adding holes',state:'running'}]}};
   await openPlanChat(state);
   const card=()=>document.querySelector('.plan-card');
+  await openPlanPage();
   assert.equal(document.querySelectorAll('.plan-card').length,1);
-  assert.equal(document.querySelectorAll('.chat-message').length,2,'step messages stay inside the card');
-  assert.match(card().querySelector('.plan-step.is-running').textContent,/Adding holes/);
-  assert.match(card().querySelector('.plan-step.is-done').textContent,/added plate/);
+  assert.equal(document.querySelectorAll('.chat-message:not(.streaming)').length,2,'step messages show in the tab, not the chat');
+  assert.match(planPage().querySelector('.plan-step.is-running').textContent,/Mounting holes.*Running/);
+  const work=document.querySelector('.chat-message.streaming');
+  assert.match(work.textContent,/Step 2 of 2: Mounting holes.*Adding holes/);
+  assert.ok(card().compareDocumentPosition(work)&dom.window.Node.DOCUMENT_POSITION_FOLLOWING,'progress shows below the card');
+  assert.doesNotMatch(card().textContent,/Adding holes/);
+  assert.match(planPage().querySelector('.plan-step.is-done').textContent,/added plate/);
+
+  assert.match(card().textContent,/1 of 2 done/);
+  assert.equal(button('Stop'),undefined);
 
   await setValue(document.getElementById('model-prompt'),'Then paint it red');
   await sendComposer();
@@ -5535,15 +5830,18 @@ test('a running plan shows its step live and holds other messages until it is fi
   state.messages=[...state.messages.slice(0,4),step('s2','user','Step 2 of 2: Mounting holes'),step('s2','assistant','The holes overlap.',{state:'failed',plan:paused})];
   await act(async()=>{harness.agent.onmessage({kind:'plan',workspace_id:'workspace-1',turn_id:'',chat_id:'chat-1',plan:paused});});await flush(20);
   assert.match(card().textContent,/The holes overlap/);
-  assert.ok(button('Retry')&&button('Skip')&&button('Revise plan')&&button('Undo step'));
+  assert.equal(document.querySelector('.chat-message.streaming'),null);
+  assert.match(card().textContent,/Step 2 didn’t finish\. The holes overlap\./);
+  assert.match(card().textContent,/Try step 2 again, skip it, or choose Revise plan/);
+  assert.ok(button('Retry step 2')&&button('Skip step 2')&&button('Revise plan')&&button('Undo step'));
   assert.equal(calls('agent_start').length,0,'a paused plan still holds the message');
 
   const done={...paused,state:'done',pause:undefined,steps:[running.steps[0],{...running.steps[1],status:'skipped'}]};
   state.messages.at(-1).plan=done;
   state.reply=command=>command==='agent_plan_action'?done:undefined;
-  await click(button('Skip'));await flush(40);
+  await click(button('Skip step 2'));await flush(40);
   assert.equal(calls('agent_plan_action')[0].action,'skip');
-  const summary=card().querySelector('.plan-summary').textContent;
+  const summary=planPage().querySelector('.plan-summary').textContent;
   assert.match(summary,/Changedmodel\.cadpad: added plate/);
   assert.match(summary,/SkippedMounting holes/);
   assert.deepEqual(calls('agent_start').map(args=>args.prompt),['Then paint it red']);

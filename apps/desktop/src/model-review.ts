@@ -2,11 +2,6 @@ import type {ReviewPart,ReviewSnapshot,SceneModel} from '@cadpad/viewer';
 import {fromMm,type LengthUnit} from './units';
 
 type Loader=(handle:string)=>Promise<ArrayBuffer>;
-/** Display meshes of past revisions are collected, so the "before" side of a review is captured while it is still current. */
-const MAX_SNAPSHOTS=8;
-const snapshots=new Map<string,ReviewSnapshot>();
-const key=(workspace:string,revision:string)=>`${workspace}:${revision}`;
-
 export async function captureSurfaces(workspace:string,revision:string,model:SceneModel,load:Loader):Promise<ReviewSnapshot>{
   const parts=await Promise.all(model.parts.map(async(part):Promise<ReviewPart|null>=>{
     const {vertices,triangles}=part.mesh.buffers;
@@ -17,12 +12,6 @@ export async function captureSurfaces(workspace:string,revision:string,model:Sce
   }));
   return {workspace,revision,parts:parts.filter((part):part is ReviewPart=>!!part)};
 }
-export function rememberSnapshot(snapshot:ReviewSnapshot){
-  const id=key(snapshot.workspace,snapshot.revision);
-  snapshots.delete(id);snapshots.set(id,snapshot);
-  while(snapshots.size>MAX_SNAPSHOTS)snapshots.delete(snapshots.keys().next().value!);
-}
-export function reviewSnapshot(workspace:string,revision:string){return snapshots.get(key(workspace,revision))??null;}
 
 /** Signed volume change of a cubic-millimetre model, in the display unit. */
 export function volumeChange(before:number|null,after:number|null,unit:LengthUnit='mm'){

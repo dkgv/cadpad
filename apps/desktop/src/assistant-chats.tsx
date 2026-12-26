@@ -105,14 +105,12 @@ export function AssistantChatDock({
   },[panelOpen,ids.length,busy,onNew]);
   useEffect(()=>{dock.current?.dispatchEvent(new CustomEvent('cadpad-chat-tabs-change',{bubbles:true,detail:{count:ids.length}}));},[ids.length,workspaceKey]);
   const [tree,setTree]=useState<DockNode>(()=>group(ids,activeId&&ids.includes(activeId)?activeId:ids[0]??null));
-  const [removed,setRemoved]=useState<string|null>(null);
   const [focusedGroup,setFocusedGroup]=useState<string|undefined>();
   // The pane a new chat should open in: the one whose + was pressed, or the focused one.
   const newChatGroup=useRef<string|undefined>(undefined);
   const [unseen,setUnseen]=useState<Set<string>>(()=>new Set());
   const seenRef=useRef<(id:string)=>boolean>(()=>false);
-  useEffect(()=>{setEmptyClosed(false);setClosingIds([]);closingInFlight.current=0;closeQueue.current=Promise.resolve();setTree(current=>syncChatDock(current,ids,activeId));setRemoved(null);setFocusedGroup(undefined);setUnseen(new Set());},[workspaceKey]);
-  useEffect(()=>{if(!removed)return;const timer=window.setTimeout(()=>setRemoved(null),6000);return()=>window.clearTimeout(timer);},[removed]);
+  useEffect(()=>{setEmptyClosed(false);setClosingIds([]);closingInFlight.current=0;closeQueue.current=Promise.resolve();setTree(current=>syncChatDock(current,ids,activeId));setFocusedGroup(undefined);setUnseen(new Set());},[workspaceKey]);
   useEffect(()=>{setTree(current=>syncChatDock(current,ids,activeId,newChatGroup.current));},[ids.join('\0'),activeId]);
   const visibleIds=groups(tree).flatMap(pane=>pane.active&&ids.includes(pane.active)?[pane.active]:[]);
   const visibleKey=JSON.stringify(visibleIds);
@@ -186,7 +184,6 @@ export function AssistantChatDock({
           if(workspaceRef.current!==workspace)return;
           if(ok){
             setClosingIds(current=>current.filter(id=>id!==tab));
-            setRemoved(tab);
           }else{
             const remaining=new Set(persisted.slice(index));
             setClosingIds(current=>current.filter(id=>!remaining.has(id)));
@@ -199,12 +196,12 @@ export function AssistantChatDock({
       }
     });
   }
-  async function startNew(groupId?:string){
+  async function startNew(groupId?:string,open=onNew){
     if(busy)return;
     const target=groupId??focusedGroup??groups(tree).find(pane=>pane.tabs.includes(activeId||''))?.id;
     newChatGroup.current=target;
     if(target)setFocusedGroup(target);
-    if(await onNew())setEmptyClosed(false);
+    if(await open())setEmptyClosed(false);
   }
   const handlersRef=useRef({closeMany,startNew,visibleIds});
   handlersRef.current={closeMany,startNew,visibleIds};
@@ -218,11 +215,12 @@ export function AssistantChatDock({
       if(dock.current?.contains(event.target as Node)&&id&&handlersRef.current.visibleIds.includes(id))handlersRef.current.closeMany([id]);
     };
     // Slash commands (`/new`, `/clear`) in a chat composer start a chat exactly like the + button.
+    // A fork passes `open` to fill the new chat, and lands in the pane it came from.
     const create=(event:Event)=>{
       if(!dock.current?.contains(event.target as Node))return;
       const chatId=Object.entries(hostsRef.current).find(([,host])=>host.contains(event.target as Node))?.[0];
       const owner=chatId?groups(treeRef.current).find(pane=>pane.tabs.includes(chatId))?.id:undefined;
-      void handlersRef.current.startNew(owner);
+      void handlersRef.current.startNew(owner,(event as CustomEvent<{open?:()=>Promise<boolean>}|null>).detail?.open);
     };
     document.addEventListener('cadpad-close-chat',handler);
     document.addEventListener('cadpad-new-chat',create);
@@ -240,9 +238,8 @@ export function AssistantChatDock({
         onChange={setTree}
         onDrop={(tab,source,groupId,edge,before)=>drop(tab,source,groupId,edge,before)}
         onClose={ids=>{void closeMany(ids);}}
-        extra={pane=><><button type="button" className="icon-button" disabled={busy} title="New chat" aria-label="New chat" onClick={()=>void startNew(pane.id)}><Icon name="plus" size={14}/></button><ChatHistory key={workspaceKey} chats={chats} activeId={activeId} busy={busy} onSelect={async id=>{const owner=groups(tree).find(pane=>pane.tabs.includes(id));if(owner)return focus(owner.id,id);if(!chats.some(chat=>chat.id===id&&chat.archived))return false;if(!await onRestore(id))return false;setRemoved(current=>current===id?null:current);return onSelect(id);}}/></>}
+        extra={pane=><><button type="button" className="icon-button" disabled={busy} title="New chat" aria-label="New chat" onClick={()=>void startNew(pane.id)}><Icon name="plus" size={14}/></button><ChatHistory key={workspaceKey} chats={chats} activeId={activeId} busy={busy} onSelect={async id=>{const owner=groups(tree).find(pane=>pane.tabs.includes(id));if(owner)return focus(owner.id,id);if(!chats.some(chat=>chat.id===id&&chat.archived))return false;if(!await onRestore(id))return false;return onSelect(id);}}/></>}
       />
-      <div className="chat-removal" hidden={!removed}>Chat removed. <button type="button" disabled={busy} onClick={async()=>{if(removed&&await onRestore(removed))setRemoved(null);}}>Undo</button></div>
       {busy&&<span className="visually-hidden">Wait for the assistant to finish or stop it before changing chats.</span>}
       {visibleIds.map(id=>hosts[id]&&<DockContent key={`${workspaceKey}:${id}`} host={hosts[id]}>{renderChat(id)}</DockContent>)}
     </div>

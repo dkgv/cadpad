@@ -14,7 +14,7 @@ export type FacePickCanvas={
   /** `mode` is what a click selects: a face, an edge, or a whole object (`part`). */
   begin:(faces:RequirementFace[],pick:(entity:Entity,part:string,keepPicking:boolean)=>RequirementFace[],mode:SelectionMode)=>void|(()=>void);
 };
-export type SelectionContext={workspace:string;revision:string;entities:AttachedEntity[];omitted:Set<string>;parts?:Project['model']['parts'];modelLabel?:string;capture:()=>string|null;toggleOmitted:(entity:Entity)=>void;clear:()=>void;faceCanvas?:FacePickCanvas;/** Visible canvas whose model is not ready to pick yet. */canvasLoading?:boolean};
+export type SelectionContext={workspace:string;revision:string;entities:AttachedEntity[];omitted:Set<string>;parts?:Project['model']['parts'];modelLabel?:string;/** The project model these entities belong to, when it is one. */model?:{entry:string;builder:string};capture:()=>string|null;toggleOmitted:(entity:Entity)=>void;clear:()=>void;faceCanvas?:FacePickCanvas;/** Visible canvas whose model is not ready to pick yet. */canvasLoading?:boolean};
 export type ToolTab='model'|'test'|'image'|'assistant';
 export type SessionHost={
   workspaceId:string;modelEntry?:{entry:string;builder:string};/** `preview` opens a tab that the next previewed model replaces until the user works with it. */
@@ -51,6 +51,9 @@ export type SessionHost={
   onOpeningSettled?:()=>void;
   openTiming?:(stage:OpenStage)=>ModelOpenFrame|undefined;
   changes:HTMLElement;openChanges:()=>void;closeChanges:()=>void;
+  /** Plans open in their own tabs, and where each is drawn. */
+  plans:{chatId:string;planId:string;host:HTMLElement}[];
+  openPlan:(chatId:string,planId:string,title:string)=>void;namePlan:(planId:string,title:string)=>void;
   header:HTMLElement;rail:HTMLElement;notices:HTMLElement;tools:Record<ToolTab,HTMLElement>;
   status:HTMLElement|null;
   visibleTools:ToolTab[];

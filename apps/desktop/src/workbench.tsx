@@ -21,7 +21,8 @@ import './workbench.css';
 
 type Area='canvas'|'left'|'right';
 /** `preview`: opened by browsing Explorer; the next model browsed in the same pane replaces it. */
-type DocumentTab={preview?:boolean;kind?:'changes';id:string;workspace:string;name:string;dirty:boolean;projectHome?:boolean;pending?:boolean;opening?:boolean;failure?:string;checkingSource?:boolean;modelEntry?:{entry:string;builder:string;project:string}};
+type DocumentTab={preview?:boolean;kind?:'changes'|'plan';/** The plan a `plan` tab shows. */plan?:{chatId:string;planId:string};id:string;workspace:string;name:string;dirty:boolean;projectHome?:boolean;pending?:boolean;opening?:boolean;failure?:string;checkingSource?:boolean;modelEntry?:{entry:string;builder:string;project:string}};
+const tabHost=(doc:DocumentTab)=>doc.kind==='changes'?'$changes':doc.kind==='plan'?`$plan:${doc.plan!.planId}`:doc.id;
 type ModelOpen={identity:string;cancelled:boolean;dropped:boolean;reused:boolean;docClosed:boolean;workspace:string;jobId:string;docId:string;promise:Promise<void>};
 function modelJob(job:unknown):{id:string;state:string}|undefined{
   if(!job||typeof job!=='object')return;
@@ -93,7 +94,7 @@ function restore(project:Project,known:Set<string>):Layout{
   try{
     const text=localStorage.getItem(key)??localStorage.getItem('cadpad.dock-layout.v1');if(!text||text.length>64000)return fallback;
     const saved=JSON.parse(text) as Layout;
-    const documents=Array.isArray(saved.documents)?saved.documents.filter(doc=>!doc.pending&&doc.kind!=='changes'&&typeof doc.id==='string'&&typeof doc.name==='string'&&/^[\w-]+$/.test(doc.id)&&known.has(doc.workspace)&&(saved.projectWorkspace?known.has(saved.projectWorkspace):doc.workspace===project.workspace_id)).slice(0,32):[];
+    const documents=Array.isArray(saved.documents)?saved.documents.filter(doc=>!doc.pending&&!doc.kind&&typeof doc.id==='string'&&typeof doc.name==='string'&&/^[\w-]+$/.test(doc.id)&&known.has(doc.workspace)&&(saved.projectWorkspace?known.has(saved.projectWorkspace):doc.workspace===project.workspace_id)).slice(0,32):[];
     const base=fallback.documents[0];
     const savedRoot=documents.find(doc=>doc.workspace===project.workspace_id&&!doc.modelEntry);
     if(saved.projectWorkspace&&!documents.some(doc=>doc.workspace===project.workspace_id)&&!(base.projectHome&&saved.projectWorkspace===project.workspace_id))return fallback;
@@ -143,7 +144,7 @@ export function Workbench(){
   const [known,setKnown]=useState<{workspace_id:string;name:string;running:number;model_parent?:string;project_directory?:string|null}[]>([]);
   const state=useRef(layout);state.current=layout;
   const activePane=useRef<HTMLElement|null>(null);
-  type SwitcherTab={id:string;title:string;dirty:boolean;icon:'cube'|'file'|'chat';area:'canvas'|'chats';groupId:string};
+  type SwitcherTab={id:string;title:string;dirty:boolean;icon:'cube'|'file'|'chat'|'tests';area:'canvas'|'chats';groupId:string};
   type Switcher={tabs:SwitcherTab[];index:number;origin:string;originArea:'canvas'|'chats'};
   const [switcher,setSwitcher]=useState<Switcher|null>(null);
   const switcherRef=useRef<Switcher|null>(null);
@@ -158,6 +159,8 @@ export function Workbench(){
   const hosts=useRef(new Map<string,HTMLElement>());
   const mounted=useRef(new Set<string>());
   const chromeId=useRef<string|null>(null);
+  /** The model tab that was in front last. */
+  const lastModel=useRef('');
   const chromeDocument=useRef<{project:string;document:DocumentTab}|null>(null);
   const previews=useRef(new Map<string,{stream:StlPreviewStream;onFrame:()=>void}>());
   const openTimings=useRef(new Map<string,ReturnType<typeof measureModelOpen>>());
@@ -176,7 +179,7 @@ export function Workbench(){
     const project=projectWorkspace||documents[0].workspace;
     // Sidebar ownership lasts for the project, independently of canvas tabs.
     if(chromeDocument.current?.project===project)return chromeDocument.current.document.id;
-    const root=documents.find(doc=>doc.kind!=='changes'&&doc.workspace===project&&!doc.modelEntry);
+    const root=documents.find(doc=>!doc.kind&&doc.workspace===project&&!doc.modelEntry);
     const document=root??{id:dockId(),workspace:project,name:projects.current.get(project)?.name||'Project',dirty:false};
     chromeDocument.current={project,document};
     return document.id;
@@ -255,11 +258,11 @@ export function Workbench(){
       const doc=projectDocument(project);
       if(options?.replace||!current.documents.length){
         // Reuse the sidebar host session when reopening the same project after closing its canvas tab.
-        const kept=current.documents.length===1?current.documents.find(item=>item.workspace===project.workspace_id):undefined;
+        const kept=current.documents.length===1?current.documents.find(item=>!item.kind&&item.workspace===project.workspace_id):undefined;
         if(kept)return {...current,projectWorkspace:project.workspace_id,documents:[{...doc,id:kept.id}],canvas:group(doc.projectHome?[]:[kept.id]),focus:kept.id};
         chatTabs.current=0;return {...current,projectWorkspace:project.workspace_id,documents:[doc],canvas:group(doc.projectHome?[]:[doc.id]),focus:doc.id};
       }
-      const existing=current.documents.find(item=>item.kind!=='changes'&&item.workspace===project.workspace_id);
+      const existing=current.documents.find(item=>!item.kind&&item.workspace===project.workspace_id);
       if(existing?.projectHome&&doc.projectHome)return current;
       if(existing){const owner=groups(current.canvas).find(g=>g.tabs.includes(existing.id));return {...current,focus:existing.id,canvas:owner?updateGroup(current.canvas,owner.id,g=>({...g,active:existing.id})):placeTab(current.canvas,existing.id,groups(current.canvas)[0].id)};}
       const target=groups(current.canvas).find(g=>g.tabs.includes(current.focus))||groups(current.canvas)[0];
@@ -515,6 +518,15 @@ export function Workbench(){
     const doc=existing??{id:dockId(),kind:'changes' as const,workspace:current.projectWorkspace||current.documents[0].workspace,name:'Files changed',dirty:false};
     return {...current,documents:existing?current.documents:[...current.documents,doc],canvas:placeTab(current.canvas,doc.id,target.id),focus:doc.id};
   });}
+  function openPlan(chatId:string,planId:string,name:string){update(current=>{
+    if(!current.documents.length)return current;
+    const existing=current.documents.find(doc=>doc.plan?.planId===planId);
+    const target=groups(current.canvas).find(pane=>pane.tabs.includes(existing?.id||current.focus))||groups(current.canvas)[0];
+    const doc:DocumentTab=existing??{id:dockId(),kind:'plan',plan:{chatId,planId},workspace:current.projectWorkspace||current.documents[0].workspace,name,dirty:false};
+    return {...current,documents:existing?current.documents:[...current.documents,doc],canvas:existing&&target.tabs.includes(doc.id)?updateGroup(current.canvas,target.id,pane=>({...pane,active:doc.id})):placeTab(current.canvas,doc.id,target.id),focus:doc.id};
+  });}
+  function namePlan(planId:string,name:string){update(current=>current.documents.some(doc=>doc.plan?.planId===planId&&doc.name!==name)
+    ?{...current,documents:current.documents.map(doc=>doc.plan?.planId===planId?{...doc,name}:doc)}:current);}
   function closeChanges(){const doc=state.current?.documents.find(doc=>doc.kind==='changes');if(doc)closeTabs('canvas',[doc.id]);}
   function closeTabs(area:Area,ids:string[]){if(!ids.length)return;cancelClosedBuilds(ids);update(current=>{
     const owner=groups(current.canvas).find(pane=>pane.tabs.includes(current.focus));
@@ -555,7 +567,7 @@ export function Workbench(){
     const focusedCanvas=area==='canvas'&&dock?.dataset.dockGroup?groups(current.canvas).find(group=>group.id===dock.dataset.dockGroup):undefined;
     const owner=focusedCanvas??groups(current.canvas).find(group=>group.tabs.includes(current.focus));
     const canvasSelected=owner?((focusedCanvas?.active&&owner.tabs.includes(focusedCanvas.active)?focusedCanvas.active:undefined)??(owner.tabs.includes(current.focus)?current.focus:owner.active??owner.tabs[0])??''):'';
-    const canvasTabs:SwitcherTab[]=owner&&canvasSelected?owner.tabs.map(id=>{const doc=current.documents.find(item=>item.id===id);return {id,title:doc?.name||'Tab',dirty:!!doc?.dirty,icon:doc?.kind==='changes'?'file':'cube',area:'canvas',groupId:owner.id};}):[];
+    const canvasTabs:SwitcherTab[]=owner&&canvasSelected?owner.tabs.map(id=>{const doc=current.documents.find(item=>item.id===id);return {id,title:doc?.name||'Tab',dirty:!!doc?.dirty,icon:doc?.kind==='plan'?'tests':doc?.kind?'file':'cube',area:'canvas',groupId:owner.id};}):[];
     let origin:{id:string;area:'canvas'|'chats'}|null=null;
     if(focusedChat?.selected)origin={id:focusedChat.selected,area:'chats'};
     else if(canvasSelected)origin={id:canvasSelected,area:'canvas'};
@@ -679,7 +691,7 @@ export function Workbench(){
       const owner=groups(current[area]).find(g=>g.id===target)!;
       // Dragging the only model tab to an edge creates a second camera view.
       if(area==='canvas'&&edge!=='center'&&payload?.kind!=='group'&&incoming.length===1&&owner.tabs.length===1&&owner.tabs[0]===active){
-        const original=current.documents.find(doc=>doc.id===active);if(!original||original.kind==='changes'||current.documents.length>=32)return current;
+        const original=current.documents.find(doc=>doc.id===active);if(!original||original.kind||current.documents.length>=32)return current;
         const duplicate={...original,id:dockId()};
         return {...current,documents:[...current.documents,duplicate],canvas:placeTab(current.canvas,duplicate.id,target,edge),focus:duplicate.id};
       }
@@ -698,7 +710,7 @@ export function Workbench(){
       const owner=groups(current[area]).find(g=>g.id===groupId);if(!owner?.active)return current;
       const edge=axis==='horizontal'?'right':'bottom';
       if(area==='canvas'){
-        const source=current.documents.find(doc=>doc.id===owner.active);if(!source||source.kind==='changes'||current.documents.length>=32)return current;
+        const source=current.documents.find(doc=>doc.id===owner.active);if(!source||source.kind||current.documents.length>=32)return current;
         const doc={...source,id:dockId(),preview:false};return {...current,documents:[...current.documents.map(item=>item.id===source.id&&item.preview?{...item,preview:false}:item),doc],canvas:placeTab(current.canvas,doc.id,groupId,edge),focus:doc.id};
       }
       return current;
@@ -874,11 +886,14 @@ export function Workbench(){
   if(!layout)return failure?<StartupFailure title="Cadpad couldn’t open your workspace" message={failure}/>:<div className="cadpad-startup" role="status"><div className="cadpad-loading"><span className="cadpad-loading-mark" aria-hidden="true"/><span>Opening your workspace…</span></div></div>;
   const activeGroups=groups(layout.canvas),visible=new Set(activeGroups.map(g=>g.active));
   const visibleTools=layout.expanded.filter(id=>groups(layout.left).concat(groups(layout.right)).some(g=>g.tabs.includes(id)));
-  const docs=Object.fromEntries(layout.documents.map(doc=>[doc.id,{id:doc.id,title:doc.name,dirty:doc.dirty,preview:doc.preview,icon:doc.kind==='changes'?'file' as const:'cube' as const}]));
+  const docs=Object.fromEntries(layout.documents.map(doc=>[doc.id,{id:doc.id,title:doc.name,dirty:doc.dirty,preview:doc.preview,icon:doc.kind==='plan'?'tests' as const:doc.kind?'file' as const:'cube' as const}]));
   const toolHosts=Object.fromEntries(toolIds.map(id=>[id,host(id)])) as Record<ToolTab,HTMLElement>;
-  const canvasHosts=Object.fromEntries(layout.documents.map(doc=>[doc.id,host(doc.kind==='changes'?'$changes':doc.id)]));
+  const canvasHosts=Object.fromEntries(layout.documents.map(doc=>[doc.id,host(tabHost(doc))]));
+  // While a plan is in front, the assistant and Explorer stay on the model behind it.
+  if(focusDoc&&!focusDoc.kind)lastModel.current=focusDoc.id;
+  const contextDoc=focusDoc?.kind==='plan'?layout.documents.find(doc=>doc.id===lastModel.current)??focusDoc:focusDoc;
   const projectWorkspace=layout.projectWorkspace||focusDoc?.workspace||'';
-  const focusWorkspace=focusDoc?.workspace||projectWorkspace;
+  const focusWorkspace=contextDoc?.workspace||projectWorkspace;
   chromeId.current=pickChrome(layout.documents,layout.projectWorkspace);
   const area=(name:Area)=>{
     if(name==='canvas')return <DockArea area="canvas" tree={layout.canvas} tabs={docs} hosts={canvasHosts} focused={activeGroups.find(g=>g.tabs.includes(layout.focus))?.id} onFocus={(group,tab)=>focus('canvas',group,tab)} onChange={tree=>update(current=>({...current,canvas:tree}))} onDrop={(tab,source,group,edge,before)=>drop('canvas',tab,source,group,edge,before)} onClose={ids=>closeTabs('canvas',ids)} onKeep={keepTab}/>;
@@ -892,7 +907,7 @@ export function Workbench(){
   const seenSelectionWorkspaces=new Set<string>();
   const allSelections:SelectionContext[]=[];
   for(const item of layout.documents){
-    if(item.pending||item.kind==='changes')continue;
+    if(item.pending||item.kind)continue;
     if(item.workspace!==projectWorkspace&&item.modelEntry?.project!==projectWorkspace)continue;
     if(seenSelectionWorkspaces.has(item.workspace))continue;
     const ctx=selections[item.workspace];
@@ -903,7 +918,7 @@ export function Workbench(){
   const faceCanvases:FacePickCanvas[]=[];
   let facePickWaiting=false;
   for(const item of layout.documents){
-    if(item.kind==='changes')continue;
+    if(item.kind)continue;
     if(item.workspace!==projectWorkspace&&item.modelEntry?.project!==projectWorkspace)continue;
     // A tab that is still opening, or a visible canvas whose scene is not ready, cannot take a pick.
     if(item.pending||item.opening||item.checkingSource||selections[item.workspace]?.canvasLoading)facePickWaiting=true;
@@ -940,7 +955,7 @@ export function Workbench(){
       </DockContent>;
     })}
     {[...layout.documents,...(chromeDocument.current&&!layout.documents.some(doc=>doc.id===chromeId.current)?[chromeDocument.current.document]:[])].filter(doc=>{
-      if(doc.pending||doc.kind==='changes')return false;
+      if(doc.pending||doc.kind)return false;
       if(visible.has(doc.id)||doc.id===chromeId.current)mounted.current.add(doc.id);
       return mounted.current.has(doc.id);
     }).map(doc=>{
@@ -950,13 +965,14 @@ export function Workbench(){
         modelViews:knownModelViews,ensureModelView,
         openTiming:openTimings.current.get(doc.id),
         active:doc.id===layout.focus,chrome:doc.id===chromeId.current,visible:visible.has(doc.id),
-        projectWorkspace,focusWorkspace,focusModelEntry:focusDoc?.modelEntry,openingModel:focusDoc?.opening||focusDoc?.checkingSource?focusDoc.modelEntry:undefined,focusSelection:selections[focusWorkspace],allSelections,faceCanvases,facePickWaiting,referenceOffset,onReferenceOffset:setReferenceOffset,
+        projectWorkspace,focusWorkspace,focusModelEntry:contextDoc?.modelEntry,openingModel:contextDoc?.opening||contextDoc?.checkingSource?contextDoc.modelEntry:undefined,focusSelection:selections[focusWorkspace],allSelections,faceCanvases,facePickWaiting,referenceOffset,onReferenceOffset:setReferenceOffset,
         onSelection:context=>{
           // Selected geometry is offered to the Assistant, so browsing on must not close its canvas.
           if(context.entities.length)keepTabs(item=>item.workspace===context.workspace);
           setSelections(current=>({...current,[context.workspace]:context}));
         },initialProject:projects.current.get(doc.workspace),
         changes:host('$changes'),openChanges,closeChanges,
+        plans:layout.documents.flatMap(item=>item.plan?[{...item.plan,host:host(tabHost(item))}]:[]),openPlan,namePlan,
         header,rail,notices,status,tools:toolHosts,visibleTools,showTool,onOpen:openProject,onOpenWorkspace:workspace=>void openWorkspace(workspace),
         onOpeningSettled:doc.opening?()=>update(current=>({
           ...current,documents:current.documents.map(item=>item.id===doc.id&&item.workspace===doc.workspace?{...item,opening:false}:item),
@@ -984,7 +1000,7 @@ export function Workbench(){
             const entryChanged=!!(followed&&prior.modelEntry&&modelEntry&&prior.modelEntry.entry!==modelEntry.entry);
             if(!showModel&&prior.name===name&&prior.dirty===dirty&&!entryChanged)return current;
             const documents=current.documents.map(item=>{
-              if(item.workspace!==project.workspace_id||item.kind==='changes')return item;
+              if(item.workspace!==project.workspace_id||item.kind)return item;
               const next={...item,name,dirty,preview:item.preview&&!dirty,projectHome:showModel?false:item.projectHome};
               return item.id===doc.id&&modelEntry?{...next,modelEntry}:next;
             });

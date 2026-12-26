@@ -15,7 +15,7 @@ import { CadViewport, diffSurfaces, type ReviewDiff, sceneEntity, sameEntity, re
 import './style.css';
 import {Icon,humanLabel,errorSummary,ModelOpening,PropertySummary,type IconName} from './ui';
 import {Requirements,useProjectModels} from './requirements';
-import {ChipText,QuestionFlow} from './requirement-cards';
+import {ChipText,PlanSteps,QuestionFlow} from './requirement-cards';
 import {ChipPreviewWorkspace} from './chip-preview';
 import {useRequirementCatalog} from './requirement-catalog';
 import {placementAffected,placementNotice,type PlacementsScan} from './placement-review';
@@ -25,7 +25,7 @@ import {PanelResizeHandle,usePanelSizes} from './panel-resize';
 import {AssistantChatDock,chatTabIds,type ChatOrigin,type ChatSummary} from './assistant-chats';
 import {BuildDiagnostics,buildErrorInfo} from './build-diagnostics';
 import {ModelHistory} from './model-history';
-import {captureSurfaces,rememberSnapshot,reviewSnapshot,volumeChange} from './model-review';
+import {captureSurfaces,volumeChange} from './model-review';
 import {ExternalChangesPanel} from './external-changes';
 import {StatusIndicator,type StatusSignal} from './process-panel';
 import {BuilderNotice,BuilderReconciling,type BuilderStatus} from './builder-status';
@@ -42,7 +42,7 @@ import {ParameterControl} from './parameter-control';
 import {NativeAuthoring} from './native-authoring';
 import {FOLDER_DRAG_TYPE,loadSourceIndex,refreshSourceIndex} from './source-catalog';
 import {modelFileKey,modelFileKeys,replacementModel,splitModelKey} from './replacement-model';
-import {MentionTextarea,projectFileMentions,projectFiles,projectFolders,projectModelMentions,type MentionItem} from './mention-textarea';
+import {MentionTextarea,projectFileMentions,projectFiles,projectFolders,projectModelMentions,projectPartMentions,type MentionItem} from './mention-textarea';
 import type {SlashCommand} from './slash-commands';
 import {resetSourceCatalogCache} from './source-catalog';
 import {QuickModelSelector} from './quick-model';
@@ -53,7 +53,8 @@ import {ExportDialog,type ExportChoice,type ExportFormat,type PlatePart} from '.
 import {PublishDialog,type PublishTarget} from './publish-dialog';
 import {CloudVariantsDialog,modelFileStem,uniqueModelPath,type CloudDestination,type CloudFeedback,type CloudVariant} from './cloud-variants-dialog';
 import {MigrationAssistant,buildMigrationPrompt,type LegacyProjectScan,type MigrationDestination,type MigrationStage} from './migration-assistant';
-import {PlanCard,currentPlan,planCards,planHoldsQueue,planRequest,type Plan,type PlanAction,type PlanDraft,type PlanStep,type StepRef} from './plan-card';
+import type {PlanModel} from './plan-parts';
+import {PlanCard,PlanDocument,PlanStepHeading,chatModeOf,currentPlan,planCards,planTitle,planVersions,plansIn,stepMention,planHoldsQueue,planRequest,type ChatMode,type Plan,type PlanAction,type PlanDraft,type PlanStep,type StepRef} from './plan-card';
 import {LiveReply,FinishedReply,Markdown,ChatLinks,type AgentStep} from './agent-steps';
 import {useDockDrag} from './dock-drag';
 import {ViewCube,type ViewCubeDirection} from './view-cube';
@@ -113,11 +114,17 @@ function withTurnUsage(saved?:TokenUsage,turn?:TokenUsage,live=false):TokenUsage
   const add=(key:'input_tokens'|'output_tokens'|'cached_input_tokens')=>(saved?.[key]??0)+(live?turn[key]??0:0);
   return {
     input_tokens:add('input_tokens'),output_tokens:add('output_tokens'),cached_input_tokens:add('cached_input_tokens'),
-    context_tokens:turn.context_tokens||saved?.context_tokens,next_message_tokens:(live?0:turn.next_message_tokens)||turn.context_tokens||saved?.next_message_tokens,context_window:turn.context_window??saved?.context_window,
+    context_tokens:turn.context_tokens||saved?.context_tokens,next_message_tokens:(live?0:turn.next_message_tokens)||turn.context_tokens||saved?.next_message_tokens,context_window:turn.context_window??saved?.context_window,turn_budget:turn.turn_budget??saved?.turn_budget,
   };
 }
-/** Composer label and tooltip: the limit that matters now. A running reply can use up its budget; between replies it is how full the context is. Token totals stay in the tooltip: they count the resent context once per request, so they say little at a glance. */
-function tokenGauge(usage?:TokenUsage,turn?:TokenUsage,live=false){
+/** Add streamed text to a turn's last step; a new step always arrives as a full turn. */
+function withText(turn:AgentTurn,delta:string):AgentTurn{
+  const steps=[...(turn.steps||[])],last=steps[steps.length-1];
+  if(last?.kind==='text')steps[steps.length-1]={...last,text:last.text+delta};
+  return {...turn,steps,text:turn.text+delta};
+}
+/** Composer label and tooltip: the limit that matters now. A running reply can use up its budget. Between replies only the context can fill up, and where Cadpad trims it (`managed`) that is only worth showing when it does. Token totals stay in the tooltip: they count the resent context once per request, so they say little at a glance. */
+function tokenGauge(usage?:TokenUsage,turn?:TokenUsage,live=false,managed=true,sending=false){
   if(!usage)return null;
   const n=(value:number)=>value.toLocaleString();
   const sums=(value:TokenUsage)=>`${n(Math.max(0,value.input_tokens-(value.cached_input_tokens??0)))} new input · ${n(value.output_tokens)} output${value.cached_input_tokens?` · ${n(value.cached_input_tokens)} reread from cache`:''}`;
@@ -127,18 +134,21 @@ function tokenGauge(usage?:TokenUsage,turn?:TokenUsage,live=false){
   const context=usage.next_message_tokens||usage.context_tokens||0,window=usage.context_window??0;
   const contextLine=context?`Context: about ${n(context)}${window?` of ${n(window)} tokens (${Math.round(context/window*100)}%)`:' tokens'}\n`:'';
   const levelOf=(share:number)=>share>=0.9?' is-full':share>=0.7?' is-high':'';
-  if(live&&turn?.turn_budget){
-    const used=Math.max(0,turn.input_tokens-(turn.cached_input_tokens??0))+turn.output_tokens,share=used/turn.turn_budget;
+  const budget=turn?.turn_budget??usage.turn_budget;
+  if(live&&managed&&budget){
+    // While a message is being sent, `turn` is still the one before it.
+    const used=turn&&!sending?Math.max(0,turn.input_tokens-(turn.cached_input_tokens??0))+turn.output_tokens:0,share=used/budget;
     return {
-      label:`${formatTokenCount(used)} / ${formatTokenCount(turn.turn_budget)} this message`,
-      title:`This message: ${n(used)} of ${n(turn.turn_budget)} tokens (${Math.round(share*100)}%). Near the limit the assistant wraps up, and your next message starts a new budget.\n${contextLine}${spent}`,
+      label:`${formatTokenCount(used)} / ${formatTokenCount(budget)} this message`,
+      title:`This message: ${n(used)} of ${n(budget)} tokens (${Math.round(share*100)}%). Near the limit the assistant wraps up, and your next message starts a new budget.\n${contextLine}${spent}`,
       level:levelOf(share),
     };
   }
+  const share=window?context/window:0;
+  if(managed&&share<0.7)return null;
   if(!context){
     return total>0?{label:`${formatTokenCount(total)} used`,title:spent,level:''}:null;
   }
-  const share=window?context/window:0;
   return {
     label:`${formatTokenCount(context)}${window?` / ${formatTokenCount(window)}`:''} context`,
     title:`${contextLine}${spent}`,
@@ -154,8 +164,10 @@ function formatTokenCount(total:number){
 type AgentTurn = {id:string;workspace_id:string;chat_id?:string;state:'running'|'cancelling'|'cancelled'|'succeeded'|'failed';text:string;activity:string;error:{code:string;message:string}|null;artifacts:{handle:string;format:string;revision:string}[];steps?:AgentStep[];started_at?:number;usage?:TokenUsage;/** Present on planning turns and plan steps. */mode?:{kind:'plan'}|({kind:'plan_step';retry:boolean}&StepRef)};
 type PendingAgentStart={workspace:string;cancelRequested:boolean;turn?:AgentTurn;stopping?:Promise<AgentTurn>};
 type AttachedEntity=Entity&{workspace_id?:string;fill_entities?:Entity[]};
-type ChatMessage = {/** This reply is a summary that later messages start from. */compacted?:boolean;turn_id?:string;rating?:-1|1;image?:string;images?:string[];checkpoint_revision?:string;model_workspace?:string;model_checkpoint_revision?:string;/** The turn's actor; present when the chat can undo only its own changes. */actor?:string;role:string;text:string;/** The user's own words when `text` wraps them in app instructions. */display?:string;references?:ChatReference[];folders?:string[];steps?:AgentStep[];state?:AgentTurn['state'];error?:AgentTurn['error'];component_changes?:ComponentChange[];plan?:Plan;plan_step?:StepRef;/** Sent with /plan. */planning?:boolean};
-type ReviewTarget={workspace:string;before:string;after:string};
+type ChatMessage = {/** This reply is a summary that later messages start from. */compacted?:boolean;turn_id?:string;rating?:-1|1;image?:string;images?:string[];checkpoint_revision?:string;model_workspace?:string;model_checkpoint_revision?:string;/** The turn's actor; present when the chat can undo only its own changes. */actor?:string;role:string;text:string;/** The user's own words when `text` wraps them in app instructions. */display?:string;references?:ChatReference[];folders?:string[];steps?:AgentStep[];state?:AgentTurn['state'];error?:AgentTurn['error'];component_changes?:ComponentChange[];/** Whether this message's turn changed the model it was started on. */model_changed?:boolean;plan?:Plan;/** Versions the user's own edits replaced. */earlier_plans?:Plan[];plan_step?:StepRef;/** Sent with /plan. */planning?:boolean};
+/** One turn's own changes to a model: `after` is the current revision, compared with the same model without that turn. */
+type ReviewTarget={workspace:string;actor:string;after:string};
+function sameReview(a:ReviewTarget|null|undefined,b:ReviewTarget|null|undefined){return !!a&&!!b&&a.workspace===b.workspace&&a.actor===b.actor&&a.after===b.after;}
 /** A message's geometry references not already shown as face chips in its text (as requirement drafts write them). */
 function unlistedReferences(message:ChatMessage):ChatReference[]{
   if(!message.references?.length)return [];
@@ -263,10 +275,9 @@ export function App({host}:{host?:SessionHost}={}) {
   function removeFolderReference(path:string){setFolderReferences(current=>current.filter(item=>item!==path));}
   function setReferences(next:AttachedEntity[]){referencesNow.current=next;updateReferences(next);}
   function choosePrimary(entity:Entity|null){const current=currentProject.current;selectionIntent.current=entity&&current?{workspace:current.workspace_id,entity}:null;updateSelection(entity);if(current)window.dispatchEvent(new CustomEvent('cadpad-canvas-selection-changed',{detail:{workspace:current.workspace_id,revision:current.revision,entity}}));}
-  /** Replaces the selection, keeping the reference set when `entity` already belongs to it. */
+  /** Replaces the selection, keeping the reference set when `entity` already belongs to it. A closed Explorer stays closed. */
   function setSelection(entity:Entity|null,replace=false){
     choosePrimary(entity);
-    if(entity&&!toolPanelOpen.current){if(hostRef.current)hostRef.current.showTool('model');else setModelOpen(true);}
     const now=referencesNow.current;
     setReferences(!entity?[]:!replace&&now.some(item=>sameEntity(item,entity)||(item.fill_entities??[]).some(face=>sameEntity(face,entity)))?now.filter(item=>item.revision===entity.revision):[entity]);
   }
@@ -308,7 +319,6 @@ export function App({host}:{host?:SessionHost}={}) {
     else {setAssistantOpen(true);requestAnimationFrame(()=>document.getElementById('model-prompt')?.focus());}
   }
   const [motionTask,setMotionTask]=useState<MotionTask>('test');
-  const toolPanelOpen=useRef(motionOpen);toolPanelOpen.current=motionOpen;
   // Mount Requirements on first open; it stays mounted afterwards so closing keeps drafts.
   const requirementsMounted=useRef(false);if(motionOpen)requirementsMounted.current=true;
   function openMotionTool(task:MotionTask,toggle=false){
@@ -479,6 +489,12 @@ export function App({host}:{host?:SessionHost}={}) {
     :remoteSelection
       ?(focusedSelection?[focusedSelection]:[])
       :(project&&references.length?[{workspace:project.workspace_id,revision:project.revision,entities:references,omitted,parts:project.model.parts,modelLabel:host?.modelEntry?.entry.split('/').at(-1)||project.name||undefined,capture:referenceView,toggleOmitted,clear:()=>{setSelection(null);viewer.current?.selectEntity(null);setOmitted(new Set());}}]:[]);
+  // Explorer marks everything selected: parts of the model it lists, and the other open models.
+  const explorerSelectedParts=[...new Set([
+    ...selectionContexts.filter(ctx=>ctx.workspace===explorer?.workspace_id&&ctx.revision===explorer?.revision).flatMap(ctx=>ctx.entities.map(entity=>entity.instance_id)),
+    ...(explorerSelection?[explorerSelection.instance_id]:[]),
+  ])];
+  const explorerSelectedModels=selectionContexts.flatMap(ctx=>ctx.model&&ctx.workspace!==explorer?.workspace_id&&ctx.entities.length?[ctx.model]:[]);
   const composerSelections=selectionContexts.flatMap(ctx=>ctx.entities.map(entity=>({
     entity,workspace:ctx.workspace,omitted:ctx.omitted.has(entityKey(entity)),
     parts:ctx.parts??(ctx.workspace===displayProject?.workspace_id?displayProject.model.parts:[]),
@@ -503,11 +519,15 @@ export function App({host}:{host?:SessionHost}={}) {
   const [chatList,setChatList]=useState<ChatSummary[]>([]),[activeChatId,setActiveChatId]=useState<string|null>(null),[chatBusy,setChatBusy]=useState(false);
   const [chatMessages,setChatMessages]=useState<Record<string,ChatMessage[]>>({});
   const [chatUsage,setChatUsage]=useState<Record<string,TokenUsage>>({});
+  /** The latest turn of each chat shown in a split pane. `agentTurn` is the selected chat's. */
+  const [paneTurns,setPaneTurns]=useState<Record<string,AgentTurn>>({});
+  const paneTurnsRef=useRef(paneTurns);
   const [scrollTrigger,setScrollTrigger]=useState(0);
   const [,bumpChatDrafts]=useState(0);
   const conversationRef=useRef<HTMLDivElement>(null);
   const chatHosts=useRef(new Map<string,HTMLElement>());
   const [visibleChatIds,setVisibleChatIds]=useState<string[]>([]);
+  const visibleChatIdsRef=useRef(visibleChatIds);visibleChatIdsRef.current=visibleChatIds;
   const chatMessagesRef=useRef(chatMessages);chatMessagesRef.current=chatMessages;
   const focusPromptPending=useRef(false);
   const selectedChat=useRef<{workspace:string;id:string|null}|null>(null),chatDrafts=useRef(new Map<string,string>()),chatChangePending=useRef<string|null>(null);
@@ -596,8 +616,9 @@ export function App({host}:{host?:SessionHost}={}) {
   const agentModels=agentCatalog?.backend===agentBackend?agentCatalog.models:null;
   const composerModels=agentCatalog&&agentCatalog.backend===savedBackend?agentCatalog.models:[];
   const savedBackendIsDirect=savedBackend==='anthropic_api'||savedBackend==='openrouter_api';
-  const composerDefaultLabel=providerDefaultLabel(savedBackend);
-  const composerModelOptions:ModelOption[]=[
+  const composerDefaultLabel=savedBackend==='cadpad_cloud'?'Cadpad Cloud':savedBackend?providerDefaultLabel(savedBackend):'Configure assistant';
+  // Cadpad Cloud picks the model itself.
+  const composerModelOptions:ModelOption[]=!savedBackend?[]:savedBackend==='cadpad_cloud'?[{value:'',label:composerDefaultLabel}]:[
     ...(!savedBackendIsDirect?[{value:'',label:composerDefaultLabel}]:[]),
     ...(savedModel&&!composerModels.some(model=>model.id===savedModel)?[{value:savedModel,label:savedModel}]:[]),
     ...composerModels.map(model=>({value:model.id,label:model.label,detail:model.id===model.label?undefined:model.id})),
@@ -618,6 +639,14 @@ export function App({host}:{host?:SessionHost}={}) {
     return chatMessagesRef.current[chatId&&chatId!=='new'?chatId:selected??'']??[];
   }
   function chatPlan(chatId?:string|null){return currentPlan(messagesOf(chatId));}
+  /** Modes the user chose, by chat. Any other chat is in the mode its messages say. */
+  const [chatModes,setChatModes]=useState<Record<string,ChatMode>>({});
+  function modeOf(chatId:string|undefined,messages:ChatMessage[]):ChatMode{
+    return planUnavailable?'build':chatModes[chatId||'new']??chatModeOf(messages);
+  }
+  function setMode(chatId:string|undefined,mode?:ChatMode){
+    setChatModes(({[chatId||'new']:_old,...rest})=>mode?{...rest,[chatId||'new']:mode}:rest);
+  }
   const planNow=useRef(new Set<string>());
   const [planBusy,setPlanBusy]=useState(false);
   /** Show a plan's new state at once; the chat reload that follows brings its messages. */
@@ -639,7 +668,7 @@ export function App({host}:{host?:SessionHost}={}) {
   }
   function planAction(chatId:string,plan:Plan,action:PlanAction){
     const modelWorkspace=(displayProject??currentProject.current)?.workspace_id;
-    if(action==='run'||action==='retry'||action==='skip')queueBlocked.current.delete(chatScope()??'');
+    if(action==='run'||action==='retry'||action==='skip'){queueBlocked.current.delete(chatScope()??'');setMode(chatId,'build');}
     return planCall(chatId,workspace=>invoke<Plan|null>('agent_plan_action',{workspace,chatId,planId:plan.id,version:plan.version,action,modelWorkspace:modelWorkspace??null}));
   }
   function editPlan(chatId:string,plan:Plan,draft:PlanDraft){
@@ -702,13 +731,34 @@ export function App({host}:{host?:SessionHost}={}) {
   function resetChatAttention(){
     pendingTurnChat.current.clear();settledTurns.current.clear();setPendingChatIds([]);setLandedChat(null);
   }
+  /** The turn to show after an update, or null when the update is older than what is shown. */
+  function nextTurn(old:AgentTurn|null|undefined,turn:AgentTurn):AgentTurn|null{
+    if(old?.id!==turn.id)return turn;
+    if(!['running','cancelling'].includes(old.state)&&['running','cancelling'].includes(turn.state))return null;
+    return old.state==='cancelling'&&turn.state==='running'?{...turn,state:'cancelling',activity:'Stopping…'}:turn;
+  }
   function showTurn(turn:AgentTurn|null){
-    const old=liveTurn.current;
-    if(turn&&old?.id===turn.id){
-      if(!['running','cancelling'].includes(old.state)&&['running','cancelling'].includes(turn.state))return;
-      if(old.state==='cancelling'&&turn.state==='running')turn={...turn,state:'cancelling',activity:'Stopping…'};
-    }
-    liveTurn.current=turn;setAgentTurn(turn);
+    const next=turn&&nextTurn(liveTurn.current,turn);
+    if(turn&&!next)return;
+    liveTurn.current=next;setAgentTurn(next);
+    // The chat keeps its turn on screen when another pane is selected.
+    if(next?.chat_id)storePaneTurns({...paneTurnsRef.current,[next.chat_id]:next});
+  }
+  function storePaneTurns(next:Record<string,AgentTurn>){paneTurnsRef.current=next;setPaneTurns(next);}
+  /** Update a visible chat that is not the selected one. */
+  function showPaneTurn(turn:AgentTurn){
+    const id=turn.chat_id;if(!id||!visibleChatIdsRef.current.includes(id))return;
+    const next=nextTurn(paneTurnsRef.current[id],turn);
+    if(next)storePaneTurns({...paneTurnsRef.current,[id]:next});
+  }
+  /** Read a visible chat that is not the selected one. */
+  async function loadPane(workspace:string,chatId:string){
+    const result=await invoke<{messages:ChatMessage[];turn?:AgentTurn|null}>('agent_conversation',{workspace,chatId});
+    if(chatScope()!==workspace||!visibleChatIdsRef.current.includes(chatId)||!Array.isArray(result.messages))return;
+    setChatMessages(current=>({...current,[chatId]:result.messages}));
+    const turn=result.turn,shown=paneTurnsRef.current[chatId];
+    // Streamed text can be ahead of this reply.
+    if(turn&&!(shown?.id===turn.id&&['running','cancelling'].includes(turn.state)))showPaneTurn({...turn,chat_id:chatId});
   }
   function acceptChat(workspace:string,result:{messages:ChatMessage[];turn:AgentTurn|null;active_chat_id?:string;usage?:TokenUsage;chats?:ChatSummary[]}){
     if(!result||!Array.isArray(result.messages))throw new Error('The conversation reply is invalid. Your project is unchanged.');
@@ -755,7 +805,7 @@ export function App({host}:{host?:SessionHost}={}) {
     }catch(error){setError(message(error));}
     finally{setRatingBusy(null);}
   }
-  async function changeChat(action:'new'|'select'|'remove'|'restore',id?:string):Promise<boolean>{
+  async function changeChat(action:'new'|'select'|'remove'|'restore'|`fork:${number}`,id?:string):Promise<boolean>{
     const workspace=chatScope();if(!workspace||chatChangePending.current||pendingAgentStarts.current.has(workspace))return false;
     chatChangePending.current=workspace;setChatBusy(true);chatEpoch.current++;setError('');
     try{
@@ -765,6 +815,19 @@ export function App({host}:{host?:SessionHost}={}) {
       acceptChat(workspace,result);if(action==='remove'&&id)updateQueued(list=>{const next=list.filter(item=>item.chatId!==id);if(!next.some(item=>item.workspace===workspace))queueBlocked.current.delete(workspace);return next;});if(action==='new'&&result.active_chat_id!==previousChatId)setAttachedImages([]);setOmitted(new Set());focusPromptPending.current=true;if(result.active_chat_id===previousChatId)requestAnimationFrame(()=>{const input=document.getElementById('model-prompt');if(input){focusPromptPending.current=false;input.focus();}});return true;
     }catch(error){if(chatScope()===workspace)setError(message(error));return false;}
     finally{chatChangePending.current=null;setChatBusy(false);}
+  }
+  /** Continue in a new chat from just before message `index`, with that message back in the composer. The model is left as it is. */
+  async function forkChat(chatId:string,index:number,entry:ChatMessage):Promise<boolean>{
+    setQuestionDismissedInNew(true);
+    if(!await changeChat(`fork:${index}`,chatId))return false;
+    const id=selectedChat.current?.id;
+    if(!id)return false;
+    setDraft(id,entry.display??entry.text);
+    setMode(id,entry.planning?'plan':'build');
+    setFolderReferences(entry.folders??[]);
+    const images=entry.images?.length?entry.images:entry.image?[entry.image]:[];
+    setAttachedImages(addAttachedImages([],images.map(data=>({data,preview:`data:image/png;base64,${data}`,name:'reference.png'}))));
+    return true;
   }
   function starting(workspace:string,state?:'starting'|'cancelling'){
     setAgentStarts(current=>{const next={...current};if(state)next[workspace]=state;else delete next[workspace];return next;});
@@ -865,31 +928,20 @@ export function App({host}:{host?:SessionHost}={}) {
     }finally{setEditingMessageBusy(false);}
   }
   const loadArtifact=(workspace:string,revision:string)=>(handle:string)=>invoke<ArrayBuffer>('artifact',{workspace,revision,handle});
-  /** Display meshes of past revisions are collected; keep this one so the finished turn can be reviewed. */
-  async function rememberBeforeTurn(current:Project){
-    if(current.display_error||reviewSnapshot(current.workspace_id,current.revision))return;
-    let timer:ReturnType<typeof setTimeout>|undefined;
-    try{
-      const snapshot=await Promise.race([
-        captureSurfaces(current.workspace_id,current.revision,current.model,loadArtifact(current.workspace_id,current.revision)),
-        new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error('Snapshot timed out')),3000);}),
-      ]);
-      rememberSnapshot(snapshot);
-    }catch{/* Review is optional; the turn starts without a baseline. */}
-    finally{clearTimeout(timer);}
-  }
   async function startReview(target:ReviewTarget){
     const current=currentProject.current;
     if(current?.workspace_id!==target.workspace||current.revision!==target.after)return;
-    const baseline=reviewSnapshot(target.workspace,target.before);
-    if(!baseline)return;
     const request=++reviewRequest.current;
     viewer.current?.setReview(null);setReview({...target,diff:null});
     try{
-      const after=await captureSurfaces(target.workspace,target.after,current.model,loadArtifact(target.workspace,target.after));
+      const without=await invoke<{workspace:string;revision:string;model:Project['model'];temporary:boolean}|null>('open_model_without',{workspace:target.workspace,revision:target.after,actor:target.actor});
+      const [after,baseline]=await Promise.all([
+        captureSurfaces(target.workspace,target.after,current.model,loadArtifact(target.workspace,target.after)),
+        without&&captureSurfaces(without.workspace,without.revision,without.model,handle=>invoke<ArrayBuffer>('model_version_artifact',{workspace:without.workspace,revision:without.revision,handle})),
+      ]).finally(()=>{if(without?.temporary)void invoke('close_requirement_replay',{workspace:without.workspace}).catch(()=>{});});
       // Let the banner paint "Comparing…" before the synchronous diff.
       await new Promise(resolve=>setTimeout(resolve,16));
-      const diff=diffSurfaces(baseline.parts,after.parts);
+      const diff=diffSurfaces((baseline??after).parts,after.parts);
       const now=currentProject.current,viewport=viewer.current;
       if(!sessionAlive.current||request!==reviewRequest.current||now?.workspace_id!==target.workspace||now.revision!==target.after)return;
       if(!viewport?.hasScene(target.workspace,target.after))throw new Error('The model view is not ready.');
@@ -914,12 +966,16 @@ export function App({host}:{host?:SessionHost}={}) {
     const targetChat=chatId??selectedChat.current?.id??activeChatId??undefined;
     const typed=submission??(targetChat?draftFor(targetChat):prompt);
     const planText=submission===undefined?planRequest(typed):null;
-    const planning=planText!==null||!!(queued??options).planning;
+    const fromComposer=submission===undefined&&!queued&&!edit;
+    const planning=planText!==null||!!(queued??options).planning||fromComposer&&modeOf(targetChat,targetChat?messagesOf(targetChat):chat)==='plan';
     const submitted=planText??typed;
     if(queued&&queued.workspace!==workspace)return false;
     if(agentConfigPending.current||chatChangePending.current||chatBusy||!current||!workspace||!typed.trim())return false;
-    if(!submitted.trim()){setError('Describe what to plan after /plan.');return false;}
     if(planning&&planUnavailable){setError(planUnavailable);return false;}
+    if(planText!==null)setMode(targetChat,'plan');
+    if(!submitted.trim()){clearDraft(targetChat,typed);return false;}
+    // The chat this message starts gets its own ID and takes its mode from the message.
+    if(fromComposer&&(!targetChat||targetChat==='new'))setMode('new');
     if(!queued)queueBlocked.current.delete(workspace);
     const busy=chatPlan(targetChat)?.state==='running'||!!pendingAgentStarts.current.has(workspace)||!!(liveTurn.current?.workspace_id===workspace&&['running','cancelling'].includes(liveTurn.current.state));
     const foreign=!!modelWorkspace&&modelWorkspace!==current.workspace_id;
@@ -990,10 +1046,7 @@ export function App({host}:{host?:SessionHost}={}) {
       if(!queued)setScrollTrigger(n=>n+1);
     }
     if(!edit&&!queued)clearDraft(targetChat,typed);
-    const targetWorkspace=modelWorkspace??current.workspace_id;
     try{
-      if(targetWorkspace===current.workspace_id)await rememberBeforeTurn(current);
-      else await invoke<Project>('project',{workspace:targetWorkspace}).then(rememberBeforeTurn).catch(()=>{});
       hostRef.current?.keepPreview?.(modelWorkspace??current.workspace_id);
       const turn=await invoke<AgentTurn>('agent_start',{workspace,...((modelWorkspace??current.workspace_id)!==workspace?{modelWorkspace:modelWorkspace??current.workspace_id}:{}),prompt:submitted,references:attached,image,...(images.length>1?{images}:{}),folders,...(display?{display}:{}),...(planning?{mode:{kind:'plan'}}:options.compact?{mode:{kind:'compact'}}:{}),...(origin?{origin}:{}),...(requirementEditId?{requirementEditId}:{}),...(targetChat&&targetChat!=='new'?{chatId:targetChat}:{})});
       if(turn.workspace_id!==workspace)throw new Error('Agent reply belongs to another workspace');
@@ -1001,7 +1054,7 @@ export function App({host}:{host?:SessionHost}={}) {
       pending.turn=turn;options.onTurn?.(turn);
       dropPendingStart(pendingTab);
       if(turn.chat_id){if(['succeeded','failed','cancelled'].includes(turn.state))noteSettledChat(turn.chat_id,turn.id);else notePendingChat(turn.chat_id,turn.id);}
-      if(chatScope()===workspace&&(!liveTurn.current||liveTurn.current.id===turn.id||liveTurn.current.id===previousId))showTurn(turn);
+      if(chatScope()===workspace&&(!liveTurn.current||liveTurn.current.id===turn.id||liveTurn.current.id===previousId)){if(turn.chat_id&&selectedChat.current?.id&&turn.chat_id!==selectedChat.current.id)showPaneTurn(turn);else showTurn(turn);}
       if(pending.cancelRequested)await cancelAcceptedStart(pending);
       if(chatScope()===workspace){
         if(pending.cancelRequested){
@@ -1142,6 +1195,26 @@ export function App({host}:{host?:SessionHost}={}) {
     showTurn({...previous,state:'cancelling',activity:'Stopping…'});
     try{const turn=await invoke<AgentTurn>('agent_stop',{turnId:previous.id});if(activeWorkspace.current===workspace&&liveTurn.current?.id===previous.id){showTurn(turn);if(['succeeded','failed','cancelled'].includes(turn.state))await refreshChat(workspace);}}
     catch(error){if(activeWorkspace.current===workspace&&liveTurn.current?.id===previous.id&&liveTurn.current.state==='cancelling'){const restored={...liveTurn.current,state:previous.state,activity:previous.activity};liveTurn.current=restored;setAgentTurn(restored);setError(message(error));}}
+  }
+  /** Stop the reply in one chat. Stopping from another split pane must not stop the selected chat. */
+  async function stopChat(chatId:string){
+    const workspace=chatScope(),turn=paneTurnsRef.current[chatId];
+    if(!workspace||chatId===(selectedChat.current?.id??'new'))return stopAgent();
+    const plan=chatPlan(chatId),live=!!turn&&['running','cancelling'].includes(turn.state);
+    if(live)showPaneTurn({...turn,state:'cancelling',activity:'Stopping…'});
+    if(plan?.state==='running'){await planAction(chatId,plan,'stop');return;}
+    if(!live)return;
+    try{
+      const stopped=await invoke<AgentTurn>('agent_stop',{turnId:turn.id});
+      if(chatScope()!==workspace)return;
+      showPaneTurn(stopped);
+      if(['succeeded','failed','cancelled'].includes(stopped.state))await loadPane(workspace,chatId);
+    }catch(error){
+      if(chatScope()!==workspace)return;
+      const shown=paneTurnsRef.current[chatId];
+      if(shown?.id===turn.id&&shown.state==='cancelling')storePaneTurns({...paneTurnsRef.current,[chatId]:{...shown,state:turn.state,activity:turn.activity}});
+      setError(message(error));
+    }
   }
   async function saveProvider(composerModel?:string){
     const fromComposer=composerModel!==undefined;
@@ -1332,7 +1405,7 @@ export function App({host}:{host?:SessionHost}={}) {
     if(!chatWorkspace)return;
     pruneChatHosts(new Set());
     resetChatAttention();
-    setChat([]);setChatList([]);setActiveChatId(null);setChatMessages({});setAgentActivity('');setAttachedImages([]);setFolderReferences([]);setImageDropDepth(0);showTurn(null);
+    setChat([]);setChatList([]);setActiveChatId(null);setChatMessages({});storePaneTurns({});setAgentActivity('');setAttachedImages([]);setFolderReferences([]);setImageDropDepth(0);showTurn(null);
     refreshChat(chatWorkspace).catch(e=>setError(message(e)));
   },[chatWorkspace]);
   useEffect(()=>{
@@ -1351,15 +1424,12 @@ export function App({host}:{host?:SessionHost}={}) {
       const next=Object.fromEntries(Object.entries(current).filter(([id])=>visible.has(id)));
       return Object.keys(next).length===Object.keys(current).length?current:next;
     });
-    let cancelled=false;
+    const turns=Object.entries(paneTurnsRef.current),shown=turns.filter(([id])=>visible.has(id));
+    if(shown.length!==turns.length)storePaneTurns(Object.fromEntries(shown));
     for(const id of visible){
       if(!id||id==='new'||id===activeChatId||chatMessagesRef.current[id])continue;
-      void invoke<{messages:ChatMessage[]}>('agent_conversation',{workspace:chatWorkspace,chatId:id}).then(result=>{
-        if(cancelled||chatScope()!==chatWorkspace||!Array.isArray(result.messages))return;
-        setChatMessages(current=>current[id]?current:{...current,[id]:result.messages});
-      }).catch(()=>{});
+      void loadPane(chatWorkspace,id).catch(()=>{});
     }
-    return()=>{cancelled=true;};
   },[chatWorkspace,visibleChatKey,activeChatId]);
   const selectedPlanState=currentPlan(chat)?.state;
   useEffect(()=>{
@@ -1498,28 +1568,41 @@ export function App({host}:{host?:SessionHost}={}) {
     const channel=new Channel<{kind:string;workspace_id:string;turn_id:string;delta?:string;turn?:AgentTurn;chat_id?:string;plan?:Plan}>();
     channel.onmessage=event=>{
       const workspace=activeWorkspace.current;if(!workspace)return;
-      if(event.kind==='refresh'){refreshChat(workspace).catch(e=>setError(message(e)));return;}
+      const otherPanes=()=>visibleChatIdsRef.current.filter(id=>id!=='new'&&id!==selectedChat.current?.id);
+      if(event.kind==='refresh'){
+        refreshChat(workspace).catch(e=>setError(message(e)));
+        for(const id of otherPanes())void loadPane(workspace,id).catch(()=>{});
+        return;
+      }
       if(event.workspace_id!==workspace)return;
       if(event.kind==='plan'){
         const chatId=event.chat_id,plan=event.plan;if(!chatId||!plan)return;
+        // A new plan opens as a document, once; later versions only change it.
+        if(plan.state==='draft'&&plan.version===1&&selectedChat.current?.id===chatId&&!planVersions(messagesOf(chatId),plan.id).length)hostRef.current?.openPlan(chatId,plan.id,planTitle(plan));
         showPlan(chatId,plan);
         if(selectedChat.current?.id===chatId)refreshChat(workspace).catch(e=>setError(message(e)));
-        else if(chatMessagesRef.current[chatId])void invoke<{messages:ChatMessage[]}>('agent_conversation',{workspace,chatId}).then(result=>{
-          if(chatScope()===workspace&&Array.isArray(result.messages))setChatMessages(current=>({...current,[chatId]:result.messages}));
-        }).catch(()=>{});
+        else if(otherPanes().includes(chatId))void loadPane(workspace,chatId).catch(()=>{});
         return;
       }
       if(event.turn?.chat_id&&event.kind==='turn_started')notePendingChat(event.turn.chat_id,event.turn.id||event.turn_id);
       if(event.turn?.chat_id&&event.kind==='turn_finished')noteSettledChat(event.turn.chat_id,event.turn.id||event.turn_id);
-      if(event.turn?.chat_id&&selectedChat.current?.id&&event.turn.chat_id!==selectedChat.current.id){void refreshChat(workspace).catch(e=>setError(message(e)));return;}
-      if(event.kind==='text_delta'||event.kind==='thinking_delta'){
+      // Text arrives without its turn, so the turn it extends says which chat it is for.
+      const paneTurn=Object.values(paneTurnsRef.current).find(turn=>turn.id===event.turn_id);
+      const eventChat=event.turn?.chat_id??paneTurn?.chat_id;
+      if(eventChat&&selectedChat.current?.id&&eventChat!==selectedChat.current.id){
+        if(event.turn)showPaneTurn(event.turn);
+        else if(event.kind==='text_delta'&&paneTurn&&['running','cancelling'].includes(paneTurn.state))showPaneTurn(withText(paneTurn,event.delta||''));
+        if((event.kind==='turn_started'||event.kind==='turn_finished')&&otherPanes().includes(eventChat))void loadPane(workspace,eventChat).catch(()=>{});
+      }else if(event.kind==='text_delta'||event.kind==='thinking_delta'){
         // Deltas extend the last step of their kind; a new step always arrives as a full turn.
         const current=liveTurn.current,delta=event.delta||'';
         if(current?.id===event.turn_id&&['running','cancelling'].includes(current.state)){
-          const steps=[...(current.steps||[])],last=steps[steps.length-1];
-          if(event.kind==='text_delta'&&last?.kind==='text')steps[steps.length-1]={...last,text:last.text+delta};
-          if(event.kind==='thinking_delta'&&last?.kind==='thinking')steps[steps.length-1]={...last,text:last.text+delta};
-          showTurn({...current,steps,text:event.kind==='text_delta'?current.text+delta:current.text});
+          if(event.kind==='text_delta')showTurn(withText(current,delta));
+          else{
+            const steps=[...(current.steps||[])],last=steps[steps.length-1];
+            if(last?.kind==='thinking')steps[steps.length-1]={...last,text:last.text+delta};
+            showTurn({...current,steps});
+          }
         }
       }else if(event.turn){if(liveTurn.current&&liveTurn.current.id!==event.turn.id&&event.kind!=='turn_started')return;showTurn(event.turn);}
       if(event.kind==='turn_started'||event.kind==='turn_finished')refreshChat(workspace).catch(e=>setError(message(e)));
@@ -1650,7 +1733,7 @@ export function App({host}:{host?:SessionHost}={}) {
           let next=remove?now.filter(item=>!overlaps(item)):[...now.filter(item=>!overlaps(item)),aggregated];
           if(next.length>MAX_REFERENCES){setSelectionNotice(`Select up to ${MAX_REFERENCES} references per message.`);next=next.slice(-MAX_REFERENCES);}
           const primary=remove?next[next.length-1]??null:entity;
-          setReferences(next);choosePrimary(primary);viewport.selectEntity(primary);if(primary&&!toolPanelOpen.current)setModelOpen(true);return;
+          setReferences(next);choosePrimary(primary);viewport.selectEntity(primary);return;
         }
         if(origin==='marquee'||origin==='marquee-add'){
           const hits=(batch??[]).filter(item=>current&&item.revision===current.revision);
@@ -1658,7 +1741,7 @@ export function App({host}:{host?:SessionHost}={}) {
           for(const hit of hits){if(!next.some(item=>sameEntity(item,hit)))next.push(hit);}
           if(next.length>MAX_REFERENCES){setSelectionNotice(`Select up to ${MAX_REFERENCES} references per message.`);next=next.slice(0,MAX_REFERENCES);}
           const primary=next[next.length-1]??null;
-          setReferences(next);choosePrimary(primary);viewport.selectEntity(primary);if(primary&&!toolPanelOpen.current)setModelOpen(true);return;
+          setReferences(next);choosePrimary(primary);viewport.selectEntity(primary);return;
         }
         if(origin==='replacement'&&current&&intendedSelection(current))return;setSelection(entity,origin!=='replacement');},item=>{if(!active||!item.parameter)return;const current=currentProject.current;if(!current||!viewport.hasScene(current.workspace_id,current.revision))return;setPanel('model');requestAnimationFrame(()=>document.getElementById(`parameter:${item.parameter}`)?.focus());},state=>{if(!active)return;graphicsLostRef.current=state==='lost';setGraphicsLost(state==='lost');if(state==='restored')setViewAttempt(attempt=>attempt+1);},()=>hostRef.current?.openTiming?.('pick'));
       hostRef.current?.openTiming?.('renderer');
@@ -1743,7 +1826,7 @@ export function App({host}:{host?:SessionHost}={}) {
     const publish=(target:ReviewTarget|null)=>window.dispatchEvent(new CustomEvent('cadpad-canvas-review-changed',{detail:{workspace:project.workspace_id,target}}));
     publish(review);
     return()=>{if(review)publish(null);};
-  },[host?.active,host?.chrome,project?.workspace_id,review?.before,review?.after]);
+  },[host?.active,host?.chrome,project?.workspace_id,review?.actor,review?.after]);
   useEffect(()=>{
     if(!review)return;
     const leave=(event:KeyboardEvent)=>{
@@ -2599,9 +2682,9 @@ export function App({host}:{host?:SessionHost}={}) {
     if(!project||!hostRef.current?.onSelection)return;
     const modelLabel=hostRef.current.modelEntry?.entry.split('/').at(-1)||project.name||undefined;
     hostRef.current.onSelection({workspace:project.workspace_id,revision:project.revision,entities:references,omitted,
-      parts:project.model.parts,modelLabel,faceCanvas,canvasLoading,
+      parts:project.model.parts,modelLabel,model:hostRef.current.modelEntry,faceCanvas,canvasLoading,
       capture:referenceView,toggleOmitted,clear:()=>{setSelection(null);viewer.current?.selectEntity(null);setOmitted(new Set());}});
-  },[references,omitted,project?.workspace_id,project?.revision,project?.model.parts,project?.name,!!faceCanvas,canvasLoading]);
+  },[references,omitted,project?.workspace_id,project?.revision,project?.model.parts,project?.name,host?.modelEntry?.entry,host?.modelEntry?.builder,!!faceCanvas,canvasLoading]);
   const [modelHistory,setModelHistory]=useState<{label?:string;revision:string;restored:boolean;initial:boolean;actor:string;parts:number;created_at?:number}[]>([]);
   useEffect(()=>{
     if(!project)return;
@@ -2675,7 +2758,10 @@ export function App({host}:{host?:SessionHost}={}) {
     const hash=normalized.indexOf('#');
     if(hash>0){
       const entry=normalized.slice(0,hash),builder=normalized.slice(hash+1);
-      return requirementModels.find(item=>item.model.entry===entry&&item.model.builder===builder)?.model;
+      const named=(name:string)=>requirementModels.find(item=>item.model.entry===entry&&item.model.builder===name)?.model;
+      // A part mention: `entry#builder/part`, or `file.cadpad#part`.
+      return named(builder)??(builder.includes('/')?named(builder.split('/')[0]):undefined)
+        ??(entry.endsWith('.cadpad')?requirementModels.find(item=>item.model.entry===entry)?.model:undefined);
     }
     return requirementModels.find(item=>item.model.entry===normalized)?.model;
   }
@@ -2704,6 +2790,61 @@ export function App({host}:{host?:SessionHost}={}) {
   }
   const openReferencedModel=(entry:string,builder:string)=>{void openModelEntry(entry,builder);};
   // `cadpad:export/<revision>/<handle>` links in replies save the agent's export through the same dialog as File › Export.
+  /** What is running in a chat now. */
+  function chatTurn(chatId:string){
+    const activePane=chatId===activeChatId||(!activeChatId&&chatId==='new');
+    const turn=activePane?(!agentTurn?.chat_id||agentTurn.chat_id===chatId?agentTurn:null):paneTurns[chatId]??null;
+    const turnWorking=!!turn&&['running','cancelling'].includes(turn.state);
+    const sendingHere=agentSending&&activePane&&(!!turn||!agentTurn),stoppingHere=agentStartCancelling&&activePane;
+    const live=turnWorking||sendingHere;
+    return {activePane,turn,turnWorking,sendingHere,stoppingHere,live};
+  }
+  /** The step of `plan` that the chat works on now. */
+  function liveStepOf(chatId:string,plan?:Plan){
+    const {live,turn}=chatTurn(chatId);
+    return live&&turn?.mode?.kind==='plan_step'&&turn.mode.plan_id===plan?.id?turn.mode:undefined;
+  }
+  const planModel=(of:Plan):PlanModel|undefined=>{
+    const entry=of.model_entry;
+    if(!entry)return undefined;
+    // The open model is the most current; the plan's own workspace is gone once the project was reopened.
+    const shown=(host?.focusModelEntry??host?.modelEntry??displayProject?.model_entry)?.entry===entry&&displayProject;
+    const views=[...(shown?[{workspace:shown.workspace_id,revision:shown.revision}]:[]),...(of.model_workspace&&of.last_revision?[{workspace:of.model_workspace,revision:of.last_revision}]:[])];
+    return views.length?{entry,views,onOpenPart:instances=>{
+      requestPartFocus({project:host?.projectWorkspace||project!.workspace_id,entry,instances});
+      void openModelEntry(entry,'$native');
+    }}:undefined;
+  };
+  /** Bring a chat's message box to the front, after `change`. */
+  async function writeTo(chatId:string,change:()=>void){
+    host?.showTool('assistant');
+    if(chatId!==activeChatId&&chatId!=='new')await changeChat('select',chatId);
+    change();
+    requestAnimationFrame(()=>document.querySelector<HTMLElement>(`.assistant-chat-pane[data-chat-id="${CSS.escape(chatId)}"] .prompt-form [role="textbox"]`)?.focus());
+  }
+  /** What a plan needs to be shown and controlled, in the chat and in its own tab alike. */
+  function planProps(chatId:string,plan:Plan){
+    const {live,turn}=chatTurn(chatId),step=liveStepOf(chatId,plan);
+    return {locked:live||busy||chatBusy||savingProvider,busy:planBusy,unavailable:planUnavailable,
+      live:step&&turn?{step_id:step.step_id}:undefined,
+      cost:savedBackend==='cadpad_cloud'?'Each step makes several model calls, and every call uses credits.':'Each step makes several model calls, billed by your provider.',
+      onAction:(action:PlanAction)=>void planAction(chatId,plan,action),
+      onRevise:()=>void writeTo(chatId,()=>setMode(chatId,'plan'))};
+  }
+  function planDocumentProps(chatId:string,plan:Plan){
+    return {onEdit:(draft:PlanDraft)=>editPlan(chatId,plan,draft),onUndo:(step:PlanStep)=>void undoPlanStep(chatId,plan,step),
+      onMention:(step:PlanStep)=>void writeTo(chatId,()=>{
+        const draft=draftFor(chatId);
+        setDraft(chatId,`${draft}${draft&&!/\s$/.test(draft)?' ':''}@${stepMention(step)} `);
+      }),
+      resolveModel:resolveModelForFile,onOpenModel:openReferencedModel,model:planModel(plan)};
+  }
+  const planTabs=host?.chrome?host.plans.map(tab=>{
+    const messages=tab.chatId===activeChatId?chat:chatMessages[tab.chatId]??[],plan=planVersions(messages,tab.planId).at(-1);
+    return {...tab,messages,plan,title:plan&&planTitle(plan)};
+  }):[];
+  const planTitles=JSON.stringify(planTabs.map(tab=>[tab.planId,tab.title]));
+  useEffect(()=>{for(const [id,title] of JSON.parse(planTitles) as [string,string|undefined][])if(title)hostRef.current?.namePlan(id,title);},[planTitles]);
   const chatLinks={onSaveExport:(revision:string,handle:string)=>{
     const workspace=project?.workspace_id;
     if(workspace)void saveExport({workspace,revision,handle,format:handle.toLowerCase().endsWith('.step')?'STEP':'STL'});
@@ -2739,7 +2880,16 @@ export function App({host}:{host?:SessionHost}={}) {
     }
     return undefined;
   };
+  const mentionPlans=Object.entries({...chatMessages,...(activeChatId?{[activeChatId]:chat}:{})})
+    .sort(([a],[b])=>Number(b===activeChatId)-Number(a===activeChatId))
+    .flatMap(([chatId,messages])=>plansIn([messages]).filter(plan=>plan.state!=='discarded').map(plan=>({chatId,plan})));
+  const planSteps=new Map(mentionPlans.flatMap(({chatId,plan})=>plan.steps.map((step,index)=>[stepMention(step).slice(5),{label:`Step ${index+1}: ${step.title}`,open:host?()=>host.openPlan(chatId,plan.id,planTitle(plan)):undefined}] as const)));
+  const partsEntry=explorer?.model_entry?.entry??explorer?.entry_point;
+  const partsBuilder=explorer?.model_entry?.builder;
+  const partsModel=partsEntry?{entry:partsEntry,builder:partsBuilder,label:requirementModels.find(item=>item.model.entry===partsEntry&&(!partsBuilder||item.model.builder===partsBuilder))?.label??partsEntry.split('/').at(-1)??partsEntry}:undefined;
   const mentionItems:MentionItem[]=[
+    ...mentionPlans.flatMap(({plan})=>plan.steps.map((step,index)=>({kind:'step' as const,path:stepMention(step),label:`Step ${index+1}: ${step.title}`,note:planTitle(plan)}))),
+    ...projectPartMentions(partsModel,explorer?.model.parts),
     ...folderOptions.map(path=>({kind:'folder' as const,path})),
     ...projectModelMentions(requirementModels.map(item=>({entry:item.model.entry,builder:item.model.builder,label:item.label}))),
     ...projectFileMentions(projectPaths).map(item=>{
@@ -2753,7 +2903,7 @@ export function App({host}:{host?:SessionHost}={}) {
             {!host&&<PanelResizeHandle panel="model" value={panelSizes.model} onChange={value=>resizePanel('model',value)}/>}
             {!host&&<header className="dock-heading"><strong>Explorer</strong><button className="icon-button" aria-label="Close Explorer" onClick={()=>{setModelOpen(false);requestAnimationFrame(()=>document.getElementById('tab-model')?.focus());}}><Icon name="close" size={16}/></button></header>}
             <div className="model-browser-content">
-          {explorer?<ProjectExplorer catalogWorkspace={host?.chrome?project?.workspace_id:undefined} catalogRevision={host?.chrome?project?.revision:undefined} activeModel={host?.chrome?host.focusModelEntry:host?.modelEntry} openingModel={host?.openingModel} tree={nativeExplorer?<NativeAuthoring workspace={explorer.workspace_id} revision={explorer.revision} disabled={working} failedFeature={nativeJobFailure(explorer.activity).feature} failureMessage={nativeJobFailure(explorer.activity).message} canRollback={!!explorer.activity.some(job=>job.state==='succeeded')} canUndo={!!explorer.activity.some(job=>job.state==='succeeded')} onRollback={()=>void run('undo')} onUndo={()=>void run('undo')} onEdit={args=>void run('edit_native',args)} onParameter={(name,value,unit)=>void run('parameter',{parameter:name,value,unit})} onOpenModel={(entry,builder)=>void openModelEntry(entry,builder)}/>:null} selectionPanel={explorerSelection?<div><p className="selection-name">{explorer.model.parts.find(part=>part.instance_id===explorerSelection.instance_id)?.name||explorerSelection.instance_id}<span>{explorerSelection.entity_id.startsWith('part:')?'Object':selectedMesh&&explorerSelection.entity_id.startsWith('face:')?'Surface':humanLabel(explorerSelection.entity_id.split(':')[0])}</span></p>{selectedMesh&&<p className="muted">Measured from STL triangles.</p>}{inspectStatus?<><p className="muted">{inspectStatus}</p><button disabled={working} onClick={()=>run('rebuild')}>Rebuild as new revision</button></>:<> <PropertySummary inspection={properties}/> {!selectedMesh&&['face','edge'].some(kind=>explorerSelection.entity_id.startsWith(`${kind}:`))&&<button disabled={historyTraceBusy||working} onClick={()=>void traceSelectedHistory()}>{historyTraceBusy?'Tracing CAD history…':'Trace CAD history'}</button>}{properties?.entities?.[0]?.history_references?.length?<ul className="history-reference-list">{properties.entities[0].history_references.map(reference=><li key={reference.name}><code>{reference.name}</code><small>{reference.positional?'Positional name · exact hash required':reference.basis.replaceAll('_',' ')}</small></li>)}</ul>:properties?.entities?.[0]?.history_references_status==='unavailable'&&<p className="muted">{properties.entities[0].history_references_reason||'No reliable history name is available.'}</p>}</>}</div>:undefined} workspace={explorer.workspace_id} revision={explorer.revision} builderDisabled={modelPickerBusy} onChooseBuilder={(entry,builder,keep)=>void openModelEntry(entry,builder,!keep)} revealFolder={revealFolder} onFolderRevealed={()=>setRevealFolder(null)} onReferenceFolder={referenceFolder} onNewModel={path=>void openModelEntry(path,path.endsWith('.cadpad')?'$native':'model')} onUpgradeLegacy={()=>void openMigrationPlan()} onModelHistory={(workspace,model)=>setTimelineModel({workspace,model})} parts={generatedProjectView&&explorer.workspace_id===project?.workspace_id&&!host?.focusModelEntry?[]:explorer.model.parts} parameters={Object.entries(explorer.parameters).map(([name,p])=><ParameterControl key={`${explorer.revision}:${name}`} name={name} label={humanLabel(name)} value={p.value} unit={p.unit} minimum={p.minimum} maximum={p.maximum} description={p.description} disabled={working} onCommit={value=>run('parameter',{parameter:name,value,unit:p.unit})}/>)} selected={explorerSelection?.instance_id} hidden={hidden} onShowAll={showAllParts} onSelect={id=>{const entity={revision:explorer.revision,instance_id:id,entity_id:'part:0'};if(viewer.current?.hasScene(explorer.workspace_id,explorer.revision))viewer.current.select(id);else window.dispatchEvent(new CustomEvent('cadpad-canvas-select',{detail:{workspace:explorer.workspace_id,revision:explorer.revision,instanceId:id}}));setSelection(entity);}} onToggleVisibility={id=>{const current=hiddenIntent.current;if(!current.has(id)&&current.size>0&&explorer.model.parts.every(part=>part.instance_id===id||current.has(part.instance_id)))return;const next=new Set(current);if(next.has(id))next.delete(id);else next.add(id);applyVisibility(next);window.dispatchEvent(new CustomEvent('cadpad-canvas-visibility',{detail:{workspace:explorer.workspace_id,hidden:[...next]}}));}}/>:<div className="panel-empty"><h3>No project open</h3><p>Open a project to browse its models and parts.</p><button disabled={working} onClick={()=>open('open_project')}>Open a project</button></div>}
+          {explorer?<ProjectExplorer catalogWorkspace={host?.chrome?project?.workspace_id:undefined} catalogRevision={host?.chrome?project?.revision:undefined} activeModel={host?.chrome?host.focusModelEntry:host?.modelEntry} openingModel={host?.openingModel} tree={nativeExplorer?<NativeAuthoring workspace={explorer.workspace_id} revision={explorer.revision} selectedInstances={explorerSelectedParts} disabled={working} failedFeature={nativeJobFailure(explorer.activity).feature} failureMessage={nativeJobFailure(explorer.activity).message} canRollback={!!explorer.activity.some(job=>job.state==='succeeded')} canUndo={!!explorer.activity.some(job=>job.state==='succeeded')} onRollback={()=>void run('undo')} onUndo={()=>void run('undo')} onEdit={args=>void run('edit_native',args)} onParameter={(name,value,unit)=>void run('parameter',{parameter:name,value,unit})} onOpenModel={(entry,builder)=>void openModelEntry(entry,builder)}/>:null} selectionPanel={explorerSelection?<div><p className="selection-name">{explorer.model.parts.find(part=>part.instance_id===explorerSelection.instance_id)?.name||explorerSelection.instance_id}<span>{explorerSelection.entity_id.startsWith('part:')?'Object':selectedMesh&&explorerSelection.entity_id.startsWith('face:')?'Surface':humanLabel(explorerSelection.entity_id.split(':')[0])}</span></p>{selectedMesh&&<p className="muted">Measured from STL triangles.</p>}{inspectStatus?<><p className="muted">{inspectStatus}</p><button disabled={working} onClick={()=>run('rebuild')}>Rebuild as new revision</button></>:<> <PropertySummary inspection={properties}/> {!selectedMesh&&['face','edge'].some(kind=>explorerSelection.entity_id.startsWith(`${kind}:`))&&<button disabled={historyTraceBusy||working} onClick={()=>void traceSelectedHistory()}>{historyTraceBusy?'Tracing CAD history…':'Trace CAD history'}</button>}{properties?.entities?.[0]?.history_references?.length?<ul className="history-reference-list">{properties.entities[0].history_references.map(reference=><li key={reference.name}><code>{reference.name}</code><small>{reference.positional?'Positional name · exact hash required':reference.basis.replaceAll('_',' ')}</small></li>)}</ul>:properties?.entities?.[0]?.history_references_status==='unavailable'&&<p className="muted">{properties.entities[0].history_references_reason||'No reliable history name is available.'}</p>}</>}</div>:undefined} workspace={explorer.workspace_id} revision={explorer.revision} builderDisabled={modelPickerBusy} onChooseBuilder={(entry,builder,keep)=>void openModelEntry(entry,builder,!keep)} revealFolder={revealFolder} onFolderRevealed={()=>setRevealFolder(null)} onReferenceFolder={referenceFolder} onNewModel={path=>void openModelEntry(path,path.endsWith('.cadpad')?'$native':'model')} onUpgradeLegacy={()=>void openMigrationPlan()} onModelHistory={(workspace,model)=>setTimelineModel({workspace,model})} parts={generatedProjectView&&explorer.workspace_id===project?.workspace_id&&!host?.focusModelEntry?[]:explorer.model.parts} parameters={Object.entries(explorer.parameters).map(([name,p])=><ParameterControl key={`${explorer.revision}:${name}`} name={name} label={humanLabel(name)} value={p.value} unit={p.unit} minimum={p.minimum} maximum={p.maximum} description={p.description} disabled={working} onCommit={value=>run('parameter',{parameter:name,value,unit:p.unit})}/>)} selected={explorerSelectedParts} selectedModels={explorerSelectedModels} hidden={hidden} onShowAll={showAllParts} onSelect={id=>{const entity={revision:explorer.revision,instance_id:id,entity_id:'part:0'};if(viewer.current?.hasScene(explorer.workspace_id,explorer.revision))viewer.current.select(id);else window.dispatchEvent(new CustomEvent('cadpad-canvas-select',{detail:{workspace:explorer.workspace_id,revision:explorer.revision,instanceId:id}}));setSelection(entity);}} onToggleVisibility={id=>{const current=hiddenIntent.current;if(!current.has(id)&&current.size>0&&explorer.model.parts.every(part=>part.instance_id===id||current.has(part.instance_id)))return;const next=new Set(current);if(next.has(id))next.delete(id);else next.add(id);applyVisibility(next);window.dispatchEvent(new CustomEvent('cadpad-canvas-visibility',{detail:{workspace:explorer.workspace_id,hidden:[...next]}}));}}/>:<div className="panel-empty"><h3>No project open</h3><p>Open a project to browse its models and parts.</p><button disabled={working} onClick={()=>open('open_project')}>Open a project</button></div>}
 
         </div>
             {timelineModel&&<ModelTimelineDialog key={JSON.stringify(timelineModel)} workspace={timelineModel.workspace} model={timelineModel.model} restoreWorkspace={explorer?.workspace_id} busy={working||jobRunning(explorer?.workspace_id)} onRestore={target=>void run('restore_checkpoint',{target})} onClose={()=>setTimelineModel(null)}/>}
@@ -2859,11 +3009,11 @@ export function App({host}:{host?:SessionHost}={}) {
           onRestore={id=>changeChat('restore',id)}
           renderChat={chatId=>{
             const messages=chatId===(activeChatId||'new')?chat:chatMessages[chatId]||[];
-            const live=!!((agentSending||agentWorking)&&(agentTurn?.chat_id?agentTurn.chat_id===chatId:chatId===(activeChatId||'new')));
             const draft=draftFor(chatId);
-            const activePane=chatId===activeChatId||(!activeChatId&&chatId==='new');
-            const usage=withTurnUsage(chatUsage[chatId],agentTurn?.chat_id===chatId?agentTurn.usage:undefined,agentWorking);
-            const gauge=tokenGauge(usage,agentTurn?.chat_id===chatId?agentTurn.usage:undefined,live);
+            const mode=modeOf(chatId,messages),toggleMode=()=>setMode(chatId,mode==='plan'?'build':'plan');
+            const {activePane,turn,turnWorking:working,sendingHere,stoppingHere,live}=chatTurn(chatId),turnWorking=!!turn&&working;
+            const usage=withTurnUsage(chatUsage[chatId],turn?.usage,turnWorking);
+            const gauge=tokenGauge(usage,turn?.usage,live,providerSettings?.plans_available!==false,sendingHere&&!turnWorking);
             const queued=queuedPrompts.filter(item=>item.workspace===chatWorkspace&&(item.chatId?item.chatId===chatId:chatId===(activeChatId||'new')));
             // A requirement's questions stay in its own chat. If that chat was closed they move to a fresh one, never into an unrelated conversation.
             const questionClosed=!!questionChatId&&!openChatIds.includes(questionChatId);
@@ -2871,13 +3021,10 @@ export function App({host}:{host?:SessionHost}={}) {
             const emptyChat=!messages.length&&!live&&!queued.length&&!showQuestion;
             const lastUser=[...messages].reverse().find(entry=>entry.role==='user');
             const reviewWorkspace=lastUser?.model_workspace??project?.workspace_id;
-            const reviewBase=lastUser?.model_workspace?lastUser.model_checkpoint_revision:lastUser?.checkpoint_revision;
-            const reviewTarget=!live&&displayProject&&displayProject.workspace_id===reviewWorkspace&&reviewBase&&
-              reviewBase!==displayProject.revision&&reviewSnapshot(displayProject.workspace_id,reviewBase)
-              ?{workspace:displayProject.workspace_id,before:reviewBase,after:displayProject.revision}:null;
+            const reviewTarget=!live&&displayProject&&displayProject.workspace_id===reviewWorkspace&&lastUser?.actor&&lastUser.model_changed!==false
+              ?{workspace:displayProject.workspace_id,actor:lastUser.actor,after:displayProject.revision}:null;
             const activeReview=reviewTarget?.workspace===project?.workspace_id?review:remoteReview;
-            const reviewing=!!reviewTarget&&activeReview?.workspace===reviewTarget.workspace&&
-              activeReview.before===reviewTarget.before&&activeReview.after===reviewTarget.after;
+            const reviewing=sameReview(activeReview,reviewTarget);
             const visibleFolders=folderReferences.filter(path=>!textMentionsFolder(draft,path));
             const chatCommands:SlashCommand[]=[
               {id:'new-chat',name:'clear',aliases:['new'],description:'Start a new chat',icon:'plus',disabled:!project||chatBusy||agentSending,disabledReason:'Wait for the assistant to finish or stop it first',run:()=>{
@@ -2886,7 +3033,8 @@ export function App({host}:{host?:SessionHost}={}) {
                 if(pane)pane.dispatchEvent(new CustomEvent('cadpad-new-chat',{bubbles:true}));
                 else{setQuestionDismissedInNew(true);void changeChat('new');}
               }},
-              {id:'plan',name:'plan',description:'Plan the change in steps before anything is built',icon:'tests',takesText:true,disabled:!!planUnavailable,disabledReason:planUnavailable},
+              {id:'plan',name:'plan',description:'Switch to Plan mode: agree on the steps before anything is built',icon:'tests',disabled:!!planUnavailable,disabledReason:planUnavailable,run:()=>setMode(chatId,'plan')},
+              ...(mode==='plan'?[{id:'build',name:'build',description:'Switch to Build mode: messages change the model',icon:'cube' as const,run:()=>setMode(chatId,'build')}]:[]),
               {id:'compact',name:'compact',description:'Summarize this chat and go on from the summary',icon:'history',
                 disabled:!project||!messages.length||live||busy||chatBusy||agentSending||currentPlan(messages)?.state==='running'||!!planUnavailable,
                 disabledReason:planUnavailable?'Compacting needs Cadpad Cloud or an API key':!messages.length?'Nothing to compact yet':'Wait for the assistant to finish or stop it first',
@@ -2894,52 +3042,51 @@ export function App({host}:{host?:SessionHost}={}) {
             ];
             const cards=planCards(messages);
             const plan=currentPlan(messages),planRunning=plan?.state==='running';
-            const liveStep=live&&agentTurn?.mode?.kind==='plan_step'&&agentTurn.mode.plan_id===plan?.id?agentTurn.mode:undefined;
+            const liveStep=liveStepOf(chatId,plan);
             return <div className={`assistant-chat-pane${emptyChat?' is-empty':''}`} data-chat-id={chatId} tabIndex={-1} onPointerDown={event=>{if(!(event.target as HTMLElement).closest('button,input,textarea,select,a,summary,[contenteditable="true"]'))event.currentTarget.focus({preventScroll:true});}}>
-              <ChatLinks.Provider value={chatLinks}><ConversationScroll key={`${project?.workspace_id}:${chatId}`} ref={activePane?conversationRef:undefined} scrollTrigger={activePane?scrollTrigger:0}>
+              <ChatLinks.Provider value={chatLinks}><PlanSteps.Provider value={planSteps}><ConversationScroll key={`${project?.workspace_id}:${chatId}`} ref={activePane?conversationRef:undefined} scrollTrigger={activePane?scrollTrigger:0}>
                 <div className="inspector-page" id={activePane?'panel-assistant':undefined} role="region" aria-label="Assistant conversation">
                   {messages.map((entry,index)=>{
                     const cardPlan=cards.get(index);
-                    const card=cardPlan&&<PlanCard plan={cardPlan} messages={messages} locked={live||busy||chatBusy||savingProvider} busy={planBusy} unavailable={planUnavailable}
-                      live={liveStep&&agentTurn&&liveStep.plan_id===cardPlan.id?{step_id:liveStep.step_id,steps:agentTurn.steps??[],activity:agentTurn.activity,startedAt:agentTurn.started_at,stopping:agentTurn.state==='cancelling'}:undefined}
-                      cost={savedBackend==='cadpad_cloud'?'Each step makes several model calls, and every call uses credits.':'Each step makes several model calls, billed by your provider.'}
-                      onAction={action=>void planAction(chatId,cardPlan,action)} onEdit={draft=>editPlan(chatId,cardPlan,draft)} onUndo={step=>void undoPlanStep(chatId,cardPlan,step)}
-                      onRevise={()=>document.querySelector<HTMLElement>(`.assistant-chat-pane[data-chat-id="${CSS.escape(chatId)}"] .prompt-form [role="textbox"]`)?.focus()}
-                      resolveModel={resolveModelForFile} onOpenModel={openReferencedModel}/>;
-                    // A step's messages show inside the plan's card.
+                    const card=cardPlan&&<PlanCard plan={cardPlan} {...planProps(chatId,cardPlan)} onOpen={host?()=>host.openPlan(chatId,cardPlan.id,planTitle(cardPlan)):undefined}/>;
+                    // A step's messages show in the plan's tab.
                     if(entry.plan_step)return card?<React.Fragment key={`${project?.workspace_id}:${chatId}:${index}`}>{card}</React.Fragment>:null;
                     const summaryFolders=(entry.folders??[]).filter(path=>!textMentionsFolder(entry.text,path));
                     const knownFolders=entry.folders?.length?[...new Set([...folderOptions,...entry.folders])]:folderOptions;
-                    return <React.Fragment key={`${project?.workspace_id}:${chatId}:${index}`}><div className={`chat-message ${entry.role}`}>{entry.role==='user'?<span className="visually-hidden">You</span>:<strong>Cadpad</strong>}{entry.role==='user'?<>{editingMessage?.chatId===chatId&&editingMessage.index===index?<div className="message-edit"><textarea aria-label="Edit message" onKeyDown={event=>{if(event.key==='Escape'&&!editingMessageBusy){event.preventDefault();setEditingMessage(null);requestAnimationFrame(()=>document.getElementById('model-prompt')?.focus());}else if(event.key==='Enter'&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();if(!editingMessageBusy&&editingMessage.text.trim())void submitMessageEdit();}}} value={editingMessage.text} onChange={event=>setEditingMessage({...editingMessage,text:event.target.value})}/><p>Sending replaces this message and removes all later replies and messages.</p><button disabled={editingMessageBusy} onClick={()=>setEditingMessage(null)}>Cancel</button><button className="primary-button" disabled={editingMessageBusy||!editingMessage.text.trim()} onClick={()=>void submitMessageEdit()}>{editingMessageBusy?'Restoring…':'Send'}</button></div>:<p>{entry.planning&&<span className="plan-prefix">/plan </span>}<ChipPreviewWorkspace.Provider value={project?.workspace_id}><ChipText raw={entry.display??entry.text} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel} knownFiles={projectPaths} knownFolders={knownFolders}/></ChipPreviewWorkspace.Provider></p>}<MessageImages message={entry}/></>:(()=>{const failureMessage=entry.state==='failed'||entry.error?(entry.error?.message||'The agent could not finish this change.'):'';const cancelled=entry.state==='cancelled';const replyText=failureMessage&&entry.text.trim()===failureMessage.trim()?'':cancelled&&entry.text.trim()==='Stopped.'?'':entry.text;return <><FinishedReply text={replyText} steps={entry.steps} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel}/>{failureMessage&&<p className="agent-failure" title={entry.error?.code||undefined}>{failureMessage}</p>}{entry.error?.code==='AGENT_LIMIT'&&index===messages.length-1&&!live&&<button type="button" className="message-review" disabled={busy||chatBusy||savingProvider||!!draft.trim()} onClick={()=>void sendPrompt('Continue where you left off.',chatId,undefined,undefined,undefined,{references:[]})}>Continue</button>}{entry.compacted&&<p className="muted">Cadpad goes on from this summary. The earlier messages stay here for you to read.</p>}{cancelled&&<p className="muted">Stopped. The last committed model is still available.</p>}{reviewTarget&&index===messages.length-1&&<button className="message-review" aria-pressed={reviewing} onClick={()=>toggleReview(reviewTarget,!reviewing)}><Icon name="history" size={13}/>{reviewing?'Exit review':'Review changes'}</button>}{(()=>{const rows=replyComponentChanges(messages,index).flatMap(change=>{
+                    return <React.Fragment key={`${project?.workspace_id}:${chatId}:${index}`}><div className={`chat-message ${entry.role}`}>{entry.role==='user'?<span className="visually-hidden">You</span>:<strong>Cadpad</strong>}{entry.role==='user'?<>{editingMessage?.chatId===chatId&&editingMessage.index===index?<div className="message-edit"><textarea aria-label="Edit message" onKeyDown={event=>{if(event.key==='Escape'&&!editingMessageBusy){event.preventDefault();setEditingMessage(null);requestAnimationFrame(()=>document.getElementById('model-prompt')?.focus());}else if(event.key==='Enter'&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();if(!editingMessageBusy&&editingMessage.text.trim())void submitMessageEdit();}}} value={editingMessage.text} onChange={event=>setEditingMessage({...editingMessage,text:event.target.value})}/><p>Sending replaces this message and removes all later replies and messages.</p><button disabled={editingMessageBusy} onClick={()=>setEditingMessage(null)}>Cancel</button><button className="primary-button" disabled={editingMessageBusy||!editingMessage.text.trim()} onClick={()=>void submitMessageEdit()}>{editingMessageBusy?'Restoring…':'Send'}</button></div>:<p>{entry.planning&&<span className="plan-prefix">Plan · </span>}<ChipPreviewWorkspace.Provider value={project?.workspace_id}><ChipText raw={entry.display??entry.text} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel} knownFiles={projectPaths} knownFolders={knownFolders}/></ChipPreviewWorkspace.Provider></p>}<MessageImages message={entry}/></>:(()=>{const failureMessage=entry.state==='failed'||entry.error?(entry.error?.message||'The agent could not finish this change.'):'';const cancelled=entry.state==='cancelled';const replyText=failureMessage&&entry.text.trim()===failureMessage.trim()?'':cancelled&&entry.text.trim()==='Stopped.'?'':entry.text;return <><FinishedReply text={replyText} steps={entry.steps} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel}/>{failureMessage&&<p className="agent-failure" title={entry.error?.code||undefined}>{failureMessage}</p>}{entry.error?.code==='AGENT_LIMIT'&&index===messages.length-1&&!live&&<button type="button" className="message-review" disabled={busy||chatBusy||savingProvider||!!draft.trim()} onClick={()=>void sendPrompt('Continue where you left off.',chatId,undefined,undefined,undefined,{references:[],planning:mode==='plan'})}>Continue</button>}{entry.compacted&&<p className="muted">Cadpad goes on from this summary. The earlier messages stay here for you to read.</p>}{cancelled&&<p className="muted">Stopped. The last committed model is still available.</p>}{reviewTarget&&index===messages.length-1&&<button className="message-review" aria-pressed={reviewing} onClick={()=>toggleReview(reviewTarget,!reviewing)}><Icon name="history" size={13}/>{reviewing?'Exit review':'Review changes'}</button>}{(()=>{const rows=replyComponentChanges(messages,index).flatMap(change=>{
                       const breaks=brokenPinText(change);
-                      const target=!live&&index===messages.length-1&&displayProject?.workspace_id===change.workspace&&change.before!==displayProject.revision&&reviewSnapshot(change.workspace,change.before)?{workspace:change.workspace,before:change.before,after:displayProject.revision}:null;
+                      const target=!live&&index===messages.length-1&&displayProject?.workspace_id===change.workspace&&lastUser?.actor?{workspace:change.workspace,actor:lastUser.actor,after:displayProject.revision}:null;
                       const shown=target?.workspace===project?.workspace_id?review:remoteReview;
-                      const comparing=!!target&&shown?.workspace===target.workspace&&shown.before===target.before&&shown.after===target.after;
+                      const comparing=sameReview(shown,target);
                       // The reply already names the file; a row is only worth showing with something to act on.
                       if(!target&&!breaks)return [];
                       return [<li key={change.workspace}><button type="button" className="reference-chip is-link" title={`Open ${change.path}`} onClick={()=>openReferencedModel(change.path,'$native')}><span className="reference-part">{change.path}</span></button>{target&&<button type="button" className="message-review" aria-pressed={comparing} onClick={()=>toggleReview(target,!comparing)}><Icon name="history" size={13}/>{comparing?'Exit review':'Review changes'}</button>}{breaks&&<span className="component-warning">{breaks}</span>}</li>];
-                    });return !!rows.length&&<ul className="message-components" aria-label="Changed components">{rows}</ul>;})()}{!entry.state&&!entry.error&&savedBackend==='cadpad_cloud'&&!!entry.turn_id&&<div className="message-rating" role="group" aria-label="Rate this response"><button type="button" className={`message-rating-button${entry.rating===1?' is-selected':''}`} title="Helpful" aria-label="Helpful" aria-pressed={entry.rating===1} disabled={ratingBusy===`${chatScope()}:${chatId}:${index}`} onClick={()=>void rateMessage(chatId,index,entry.rating,1)}><Icon name="thumbsUp" size={13}/></button><button type="button" className={`message-rating-button${entry.rating===-1?' is-selected':''}`} title="Not helpful" aria-label="Not helpful" aria-pressed={entry.rating===-1} disabled={ratingBusy===`${chatScope()}:${chatId}:${index}`} onClick={()=>void rateMessage(chatId,index,entry.rating,-1)}><Icon name="thumbsDown" size={13}/></button></div>}</>;})()}<SentReferences references={unlistedReferences(entry)} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel}/>{!!summaryFolders.length&&<ul className="message-references" aria-label="Referenced folders">{summaryFolders.map(path=><li key={path} className="reference-chip folder-chip" title={path}><Icon name="folder" size={12}/><span className="reference-part">{path}</span></li>)}</ul>}</div>{entry.role==='user'&&!(editingMessage?.chatId===chatId&&editingMessage.index===index)&&<div className="user-message-actions"><button className="message-revert" disabled={busy||working||agentWorking||agentSending||editingMessageBusy} onClick={()=>setEditingMessage({...entry,text:entry.display??entry.text,wrapped:entry.display?entry.text:undefined,chatId,index})}><Icon name="edit" size={12}/>Edit</button>{(entry.checkpoint_revision||entry.actor)&&<button className="message-revert" title="Revert this chat's model changes from this message on" disabled={busy||working||agentWorking||agentSending||restoringMessage} onClick={()=>setPendingRestore({checkpoint_revision:entry.checkpoint_revision,chatId,index})}><Icon name="undo" size={12}/>Revert</button>}</div>}{card}</React.Fragment>;
+                    });return !!rows.length&&<ul className="message-components" aria-label="Changed components">{rows}</ul>;})()}{!entry.state&&!entry.error&&savedBackend==='cadpad_cloud'&&!!entry.turn_id&&<div className="message-rating" role="group" aria-label="Rate this response"><button type="button" className={`message-rating-button${entry.rating===1?' is-selected':''}`} title="Helpful" aria-label="Helpful" aria-pressed={entry.rating===1} disabled={ratingBusy===`${chatScope()}:${chatId}:${index}`} onClick={()=>void rateMessage(chatId,index,entry.rating,1)}><Icon name="thumbsUp" size={13}/></button><button type="button" className={`message-rating-button${entry.rating===-1?' is-selected':''}`} title="Not helpful" aria-label="Not helpful" aria-pressed={entry.rating===-1} disabled={ratingBusy===`${chatScope()}:${chatId}:${index}`} onClick={()=>void rateMessage(chatId,index,entry.rating,-1)}><Icon name="thumbsDown" size={13}/></button></div>}</>;})()}<SentReferences references={unlistedReferences(entry)} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel}/>{!!summaryFolders.length&&<ul className="message-references" aria-label="Referenced folders">{summaryFolders.map(path=><li key={path} className="reference-chip folder-chip" title={path}><Icon name="folder" size={12}/><span className="reference-part">{path}</span></li>)}</ul>}</div>{entry.role==='user'&&!(editingMessage?.chatId===chatId&&editingMessage.index===index)&&<div className="user-message-actions"><button className="message-revert" disabled={busy||working||agentWorking||turnWorking||agentSending||editingMessageBusy} onClick={()=>setEditingMessage({...entry,text:entry.display??entry.text,wrapped:entry.display?entry.text:undefined,chatId,index})}><Icon name="edit" size={12}/>Edit</button><button className="message-revert" title="Start a new chat from before this message. This chat and the model stay as they are." disabled={!project||chatBusy||agentSending||editingMessageBusy} onClick={event=>{
+                      const open=()=>forkChat(chatId,index,entry);
+                      const pane=event.currentTarget.closest('.assistant-chat-pane');
+                      if(pane)pane.dispatchEvent(new CustomEvent('cadpad-new-chat',{bubbles:true,detail:{open}}));else void open();
+                    }}><Icon name="fork" size={12}/>Fork</button>{(entry.checkpoint_revision||entry.actor)&&<button className="message-revert" title="Revert this chat's model changes from this message on" disabled={busy||working||agentWorking||turnWorking||agentSending||restoringMessage} onClick={()=>setPendingRestore({checkpoint_revision:entry.checkpoint_revision,chatId,index})}><Icon name="undo" size={12}/>Revert</button>}</div>}{card}</React.Fragment>;
                   })}
                   {activePane&&!!agentChromeStatus&&<span className="visually-hidden" data-agent-chrome-status role="status">{agentChromeStatus}</span>}
-                  {live&&!liveStep&&<div className="chat-message assistant streaming" aria-live="polite"><strong>Cadpad</strong>{agentWorking&&agentTurn.steps?.length?<LiveReply steps={agentTurn.steps} activity={agentTurn.activity} startedAt={agentTurn.started_at} stopping={agentStartCancelling||agentTurn.state==='cancelling'} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel}/>:agentWorking&&agentTurn.text?<><Markdown text={agentTurn.text} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel}/><LiveReply steps={[]} activity={agentTurn.activity} startedAt={agentTurn.started_at} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel}/></>:<LiveReply steps={[]} activity={agentStartCancelling?'Stopping':agentWorking?agentTurn.activity:'Starting'} startedAt={agentWorking?agentTurn.started_at:undefined} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel}/>}</div>}
-                  {!live&&agentTurn&&(agentTurn.chat_id?agentTurn.chat_id===chatId:chatId===(activeChatId||'new'))&&agentTurn.state==='failed'&&!messages[messages.length-1]?.error&&messages[messages.length-1]?.state!=='failed'&&<p className="agent-failure" title={agentTurn.error?.code||undefined}>{agentTurn.error?.message||'The agent could not finish this change.'}</p>}
-                  {!live&&agentTurn&&(agentTurn.chat_id?agentTurn.chat_id===chatId:chatId===(activeChatId||'new'))&&agentTurn.state==='cancelled'&&messages[messages.length-1]?.state!=='cancelled'&&<p className="muted">Stopped. The last committed model is still available.</p>}
-                  {live&&!!agentTurn?.artifacts.length&&<section className="agent-artifacts">{agentTurn.artifacts.map(artifact=><button key={artifact.handle} onClick={()=>saveAgentArtifact(artifact)}>Save {artifact.format} export</button>)}</section>}
-                  {queued.map(item=><div key={`queued:${item.id}`} className="chat-message user queued" aria-label="Queued message">{editingQueued?.id===item.id?<div className="message-edit"><textarea aria-label="Edit queued message" value={editingQueued.text} onChange={event=>setEditingQueued({id:item.id,text:event.target.value})} onKeyDown={event=>{if(event.key==='Escape'){event.preventDefault();setEditingQueued(null);}else if(event.key==='Enter'&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();saveQueuedEdit(item);}}}/><p>This message stays queued. Send it now or let it go out when the assistant finishes.</p><button type="button" onClick={()=>setEditingQueued(null)}>Cancel</button><button type="button" className="primary-button" disabled={!editingQueued.text.trim()} onClick={()=>saveQueuedEdit(item)}>Save</button></div>:<><p>{item.planning&&<span className="plan-prefix">/plan </span>}<ChipText raw={item.message.display??item.message.text} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel} knownFiles={projectPaths} knownFolders={item.message.folders?.length?[...new Set([...folderOptions,...item.message.folders])]:folderOptions}/></p><MessageImages message={item.message}/><div className="queued-footer"><span className="queued-label">{planHoldsQueue(messages)?'Queued until the plan is finished':'Queued'}</span><div className="message-actions" role="group" aria-label="Queued message actions"><button type="button" className="message-action" title="Send now" aria-label="Send now" onClick={()=>void sendQueuedNow(item)}><Icon name="arrowUp" size={13}/></button><button type="button" className="message-action" title="Delete message" aria-label="Delete message" onClick={()=>removeQueued(item)}><Icon name="trash" size={13}/></button><button type="button" className="message-action" title="Edit message" aria-label="Edit message" onClick={()=>setEditingQueued({id:item.id,text:item.message.display??item.message.text})}><Icon name="edit" size={13}/></button></div></div></>}</div>)}
+                  {live&&<div className="chat-message assistant streaming" aria-live="polite"><strong>Cadpad</strong>{liveStep&&plan&&<PlanStepHeading plan={plan} step={liveStep.step_id}/>}{turnWorking&&turn.steps?.length?<LiveReply steps={turn.steps} activity={turn.activity} startedAt={turn.started_at} stopping={stoppingHere||turn.state==='cancelling'} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel}/>:turnWorking&&turn.text?<><Markdown text={turn.text} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel}/><LiveReply steps={[]} activity={turn.activity} startedAt={turn.started_at} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel}/></>:<LiveReply steps={[]} activity={stoppingHere?'Stopping':turnWorking?turn.activity:'Starting'} startedAt={turnWorking?turn.started_at:undefined} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel}/>}</div>}
+                  {!live&&turn&&turn.state==='failed'&&!messages[messages.length-1]?.error&&messages[messages.length-1]?.state!=='failed'&&<p className="agent-failure" title={turn.error?.code||undefined}>{turn.error?.message||'The agent could not finish this change.'}</p>}
+                  {!live&&turn&&turn.state==='cancelled'&&messages[messages.length-1]?.state!=='cancelled'&&<p className="muted">Stopped. The last committed model is still available.</p>}
+                  {live&&!!turn?.artifacts.length&&<section className="agent-artifacts">{turn.artifacts.map(artifact=><button key={artifact.handle} onClick={()=>saveAgentArtifact(artifact)}>Save {artifact.format} export</button>)}</section>}
+                  {queued.map(item=><div key={`queued:${item.id}`} className="chat-message user queued" aria-label="Queued message">{editingQueued?.id===item.id?<div className="message-edit"><textarea aria-label="Edit queued message" value={editingQueued.text} onChange={event=>setEditingQueued({id:item.id,text:event.target.value})} onKeyDown={event=>{if(event.key==='Escape'){event.preventDefault();setEditingQueued(null);}else if(event.key==='Enter'&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();saveQueuedEdit(item);}}}/><p>This message stays queued. Send it now or let it go out when the assistant finishes.</p><button type="button" onClick={()=>setEditingQueued(null)}>Cancel</button><button type="button" className="primary-button" disabled={!editingQueued.text.trim()} onClick={()=>saveQueuedEdit(item)}>Save</button></div>:<><p>{item.planning&&<span className="plan-prefix">Plan · </span>}<ChipText raw={item.message.display??item.message.text} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel} knownFiles={projectPaths} knownFolders={item.message.folders?.length?[...new Set([...folderOptions,...item.message.folders])]:folderOptions}/></p><MessageImages message={item.message}/><div className="queued-footer"><span className="queued-label">{planHoldsQueue(messages)?'Queued until the plan is finished':'Queued'}</span><div className="message-actions" role="group" aria-label="Queued message actions"><button type="button" className="message-action" title="Send now" aria-label="Send now" onClick={()=>void sendQueuedNow(item)}><Icon name="arrowUp" size={13}/></button><button type="button" className="message-action" title="Delete message" aria-label="Delete message" onClick={()=>removeQueued(item)}><Icon name="trash" size={13}/></button><button type="button" className="message-action" title="Edit message" aria-label="Edit message" onClick={()=>setEditingQueued({id:item.id,text:item.message.display??item.message.text})}><Icon name="edit" size={13}/></button></div></div></>}</div>)}
                   {showQuestion&&askingRequirement&&<QuestionFlow info={askingRequirement} questions={questionsOf(askingRequirement)} agentBusy={agentWorking||agentSending} mentionItems={mentionItems} mentionWorkspace={mentionWorkspace} openModels={openMentionModels} onSend={(prompt,display)=>{if(questionClosed&&chatId!=='new')setQuestionChatId(chatId);return askAboutRequirement(prompt,mentionedModels(askingRequirement.text),display);}}/>}
                 </div>
-              </ConversationScroll></ChatLinks.Provider>
+              </ConversationScroll></PlanSteps.Provider></ChatLinks.Provider>
               {activePane&&cloudReauthMessage&&<div className="error-banner cloud-reauth-banner" role="alert"><div><strong>Sign in to Cadpad Cloud</strong><p>{cloudReauthMessage}</p></div><div className="cloud-reauth-actions"><button type="button" className="primary-button" disabled={signingInCloud} onClick={()=>void signInCloud()}>{signingInCloud?'Waiting for browser…':'Sign in again'}</button><button type="button" className="icon-button" aria-label="Dismiss sign-in notice" onClick={()=>setCloudReauthMessage('')}><Icon name="close" size={14}/></button></div></div>}
-              <form className="prompt-form" onSubmit={event=>{event.preventDefault();setPanel('assistant');void sendPrompt(undefined,chatId==='new'?undefined:chatId);}}><div className="composer">{activePane&&selectionNotice&&<div className="composer-notice" role="status">{selectionNotice}<button type="button" className="icon-button" aria-label="Dismiss selection notice" onClick={()=>setSelectionNotice('')}><Icon name="close" size={12}/></button></div>}{activePane&&!!composerReferences.length&&<ComposerReferences references={referenceChips().map(chip=>({...chip,id:`${chip.workspace}:${entityKey(chip.entity)}`}))}/>}{activePane&&!!visibleFolders.length&&<ul className="composer-references composer-folder-references" aria-label="Folders sent with your message">{visibleFolders.map(path=><li key={path} className="reference-chip folder-chip" title={path}><Icon name="folder" size={12}/><span className="reference-part">{path}</span><button type="button" className="reference-remove" aria-label={`Remove folder ${path}`} onClick={()=>removeFolderReference(path)}><Icon name="close" size={11}/></button></li>)}</ul>}{activePane&&!!attachedImages.length&&<ComposerImages images={attachedImages} onRemove={image=>setAttachedImages(current=>current.filter(item=>item!==image))}/>}<MentionTextarea id={activePane?'model-prompt':undefined} aria-label="Describe your model" placeholder={plan?.pause?.reason==='question'&&plan.state==='paused'?'Answer the question to continue the plan…':plan&&(plan.state==='draft'||plan.state==='paused')?'Say what to change in the plan…':activePane&&composerReferences.length?(composerReferences.length>1?'Ask about A, B…  Type @ to add files or folders':'Ask about this selection…  Type @ to add files or folders'):activePane&&attachedImages.length?(attachedImages.length>1?'Ask about these images…  Type @ to add files or folders':'Ask about this image…  Type @ to add files or folders'):activePane&&visibleFolders.length?(visibleFolders.length>1?'Ask about these folders…  Type @ to add more':'Ask about this folder…  Type @ to add more'):'Ask for a part or a change…  Type @ to add files or folders'} value={draft} items={mentionItems} commands={chatCommands} workspace={mentionWorkspace} openModels={openMentionModels} onValueChange={value=>setDraft(chatId,value)} onPaste={event=>{
+              <form className="prompt-form" onSubmit={event=>{event.preventDefault();setPanel('assistant');void sendPrompt(undefined,chatId==='new'?undefined:chatId);}}><div className="composer">{activePane&&selectionNotice&&<div className="composer-notice" role="status">{selectionNotice}<button type="button" className="icon-button" aria-label="Dismiss selection notice" onClick={()=>setSelectionNotice('')}><Icon name="close" size={12}/></button></div>}{activePane&&!!composerReferences.length&&<ComposerReferences references={referenceChips().map(chip=>({...chip,id:`${chip.workspace}:${entityKey(chip.entity)}`}))}/>}{activePane&&!!visibleFolders.length&&<ul className="composer-references composer-folder-references" aria-label="Folders sent with your message">{visibleFolders.map(path=><li key={path} className="reference-chip folder-chip" title={path}><Icon name="folder" size={12}/><span className="reference-part">{path}</span><button type="button" className="reference-remove" aria-label={`Remove folder ${path}`} onClick={()=>removeFolderReference(path)}><Icon name="close" size={11}/></button></li>)}</ul>}{activePane&&!!attachedImages.length&&<ComposerImages images={attachedImages} onRemove={image=>setAttachedImages(current=>current.filter(item=>item!==image))}/>}<MentionTextarea id={activePane?'model-prompt':undefined} aria-label="Describe your model" placeholder={plan?.pause?.reason==='question'&&plan.state==='paused'?'Answer the question to continue the plan…':mode==='plan'?(plan&&(plan.state==='draft'||plan.state==='paused')?'Say what to change in the plan…':'Describe what to plan…  Type @ to add files or folders'):plan?.state==='draft'?'Say what to build, or run the plan above…':activePane&&composerReferences.length?(composerReferences.length>1?'Ask about A, B…  Type @ to add files or folders':'Ask about this selection…  Type @ to add files or folders'):activePane&&attachedImages.length?(attachedImages.length>1?'Ask about these images…  Type @ to add files or folders':'Ask about this image…  Type @ to add files or folders'):activePane&&visibleFolders.length?(visibleFolders.length>1?'Ask about these folders…  Type @ to add more':'Ask about this folder…  Type @ to add more'):'Ask for a part or a change…  Type @ to add files or folders'} value={draft} items={mentionItems} commands={chatCommands} workspace={mentionWorkspace} openModels={openMentionModels} onValueChange={value=>setDraft(chatId,value)} onPaste={event=>{
                 const text=event.clipboardData.getData('text/plain');
                 const pasted=[...event.clipboardData.files].filter(item=>item.type.startsWith('image/'));
                 if(!text&&pasted.length){event.preventDefault();attachImages(pasted);}
-              }} onFocus={()=>{setPanel('assistant');if(chatId!==activeChatId&&chatId!=='new')void changeChat('select',chatId);}} onKeyDown={event=>{if(event.key==='Enter'&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();setPanel('assistant');void sendPrompt(undefined,chatId==='new'?undefined:chatId);}}}/>
+              }} onFocus={()=>{setPanel('assistant');if(chatId!==activeChatId&&chatId!=='new')void changeChat('select',chatId);}} onKeyDown={event=>{if(event.key==='Tab'&&event.shiftKey&&!planUnavailable){event.preventDefault();toggleMode();return;}if(event.key==='Enter'&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();setPanel('assistant');void sendPrompt(undefined,chatId==='new'?undefined:chatId);}}}/>
 <div className="composer-actions"><div className="composer-options">
-                <button type="button" className="composer-settings" disabled={savingProvider} onClick={()=>setProviderOpen(true)}><Icon name="sliders" size={14}/>Settings</button>
-                {savedBackend==='cadpad_cloud'?<span className="composer-model">Cadpad Cloud</span>:<SearchableModelSelect className="composer-model" ariaLabel="Assistant model" value={savedModel} options={composerModelOptions} placeholder={savedBackendIsDirect?'Choose a model':composerDefaultLabel} loading={!!savedBackend&&agentCatalog?.backend!==savedBackend} disabled={!savedBackend||savingProvider||agentSending||agentWorking} onChange={value=>void saveProvider(value)}/>}
+                {!planUnavailable&&<button type="button" className={`composer-mode is-${mode}`} aria-label={`Mode: ${mode==='plan'?'Plan':'Build'}`} title={`${mode==='plan'?'Plan mode: the assistant plans with you and changes nothing. Click to switch to Build.':'Build mode: the assistant changes the model. Click to switch to Plan.'} (${MAC?'⇧Tab':'Shift+Tab'})`} onClick={toggleMode}><Icon name={mode==='plan'?'tests':'cube'} size={13}/>{mode==='plan'?'Plan':'Build'}</button>}
+                <SearchableModelSelect className="composer-model" ariaLabel="Assistant model" value={savedModel} options={composerModelOptions} placeholder={savedBackendIsDirect?'Choose a model':composerDefaultLabel} loading={!!savedBackend&&savedBackend!=='cadpad_cloud'&&agentCatalog?.backend!==savedBackend} disabled={savingProvider} locked={!savedBackend||agentSending||agentWorking} onSettings={()=>setProviderOpen(true)} onChange={value=>void saveProvider(value)}/>
                 {gauge&&<span className={`composer-tokens${gauge.level}`} title={gauge.title}>{gauge.label}</span>}
-              </div>{agentWorking||agentSending||planRunning?<div className="composer-send-actions">{!!draft.trim()&&<button className="send-prompt" title="Send message" aria-label="Send message" disabled={!project||chatBusy||savingProvider} type="submit"><Icon name="arrowUp" size={18}/></button>}<button className="send-prompt" title="Stop assistant" aria-label="Stop assistant" disabled={agentStartCancelling||agentTurn?.state==='cancelling'} type="button" onClick={()=>void stopAgent()}><span className="stop-glyph" aria-hidden="true"/></button></div>:<button className="send-prompt" title="Send message" aria-label="Send message" disabled={!project||!draft.trim()||chatBusy||savingProvider} type="submit"><Icon name="arrowUp" size={18}/></button>}</div></div></form>
+              </div>{live||planRunning?<div className="composer-send-actions">{!!draft.trim()&&<button className="send-prompt" title="Send message" aria-label="Send message" disabled={!project||chatBusy||savingProvider} type="submit"><Icon name="arrowUp" size={18}/></button>}<button className="send-prompt" title="Stop assistant" aria-label="Stop assistant" disabled={stoppingHere||turn?.state==='cancelling'} type="button" onClick={()=>void stopChat(chatId)}><span className="stop-glyph" aria-hidden="true"/></button></div>:<button className="send-prompt" title="Send message" aria-label="Send message" disabled={!project||!draft.trim()||chatBusy||savingProvider} type="submit"><Icon name="arrowUp" size={18}/></button>}</div></div></form>
             </div>;
           }}
         />
@@ -3120,7 +3267,7 @@ export function App({host}:{host?:SessionHost}={}) {
     {host.chrome&&exportNote&&createPortal(<Toast message={exportNote} onDismiss={()=>setExportNote('')}/>,document.body)}
     {host.chrome&&host.status&&createPortal(statusIndicator,host.status)}
     {host.active&&host.visible&&host.status&&createPortal(modelStatus,host.status)}
-    {canvasPanel}{host.chrome&&createPortal(externalReview,host.changes)}{host.active&&dialogs}{host.chrome&&quickModel}{host.active&&importSetup&&createPortal(importSetup,document.body)}
+    {canvasPanel}{host.chrome&&createPortal(externalReview,host.changes)}{planTabs.map(tab=>createPortal(<ChatLinks.Provider value={chatLinks}>{tab.plan?<PlanDocument planId={tab.planId} messages={tab.messages} {...planProps(tab.chatId,tab.plan)} {...planDocumentProps(tab.chatId,tab.plan)}/>:<section className="plan-page" aria-label="Plan document"><p className="muted">This plan’s chat is not open. Open the chat to see the plan again.</p></section>}</ChatLinks.Provider>,tab.host,tab.planId))}{host.active&&dialogs}{host.chrome&&quickModel}{host.active&&importSetup&&createPortal(importSetup,document.body)}
     {/* Shared chrome can outlive the canvas tab that owns its settings. */}
     {(host.active||host.chrome)&&createPortal(restoreDialog,document.body)}
     {(host.active||host.chrome)&&createPortal(providerDialog,document.body)}

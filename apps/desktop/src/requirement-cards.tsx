@@ -1,4 +1,4 @@
-import React,{useCallback,useEffect,useMemo,useRef,useState} from 'react';
+import React,{useCallback,useEffect,useMemo,useRef,useState,createContext,useContext} from 'react';
 import {MentionTextarea,type MentionItem} from './mention-textarea';
 import {parseTokens,pickWord,type PickGeometry} from './requirement-tokens';
 import {useChipHover} from './chip-preview';
@@ -80,12 +80,20 @@ export function FaceChip({letter,part,geometry,...hover}:{letter:string;part:str
 }
 
 /** Requirement text with `@[Label](entry#builder)` tokens (and optional `@path` model/file/folder mentions) drawn as chips. */
+/** Plan steps a message can name as `@step:<start of the step's ID>`. */
+export const PlanSteps=createContext<Map<string,{label:string;open?:()=>void}>>(new Map());
+function StepChip({id}:{id:string}){
+  const step=useContext(PlanSteps).get(id);
+  return step?.open?<button type="button" className="req-chip is-link" title="Open the plan" onClick={step.open}>{step.label}</button>:<span className="req-chip">{step?.label??'Plan step'}</span>;
+}
+const STEP_MENTION=/(?<=^|\s)@step:([\w-]{2,})/;
+
 export function ChipText({raw,resolveModel,onOpenModel,knownFiles,knownFolders}:{raw:string;resolveModel?:(path:string)=>ModelTarget|undefined;onOpenModel?:(entry:string,builder:string)=>void;knownFiles?:string[];knownFolders?:string[]}){
   const fileSet=useMemo(()=>knownFiles?.length?new Set(knownFiles.map(normalizeMentionPath)):undefined,[knownFiles]);
   const folderSet=useMemo(()=>knownFolders?.length?new Set(knownFolders.map(normalizeMentionPath)):undefined,[knownFolders]);
   const {hover,node}=useChipHover();
   return <>{parseTokens(raw).map((segment,index)=>segment.kind==='text'
-    ?<React.Fragment key={index}>{renderTextWithMentions(segment.text,resolveModel,onOpenModel,fileSet,folderSet,`seg-${index}`,hover)}</React.Fragment>
+    ?<React.Fragment key={index}>{segment.text.split(STEP_MENTION).map((piece,at)=>at%2?<StepChip key={at} id={piece}/>:<React.Fragment key={at}>{renderTextWithMentions(piece,resolveModel,onOpenModel,fileSet,folderSet,`seg-${index}-${at}`,hover)}</React.Fragment>)}</React.Fragment>
     :segment.kind==='face'
       ?<FaceChip key={index} letter={segment.letter} part={segment.label} geometry={segment.geometry} {...hover(segment.target)}/>
     :onOpenModel
