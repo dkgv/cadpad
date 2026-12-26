@@ -17,7 +17,10 @@ export type SlashCommand={
   disabled?:boolean;
   /** Why the command is disabled, shown in place of the description. */
   disabledReason?:string;
-  run:()=>void;
+  /** Takes text: choosing it leaves `/name ` in the composer for the user to finish. */
+  takesText?:boolean;
+  /** Runs a command that takes no text. */
+  run?:()=>void;
 };
 
 /** The command query when the whole message is a single `/token`, otherwise null. */

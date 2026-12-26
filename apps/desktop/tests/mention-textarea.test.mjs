@@ -579,3 +579,37 @@ test('Python model mentions can be filtered by model name and dropped as entry#b
   await act(async()=>root.unmount());dom.window.close();await cleanup();
  }
 });
+
+test('a slash command that takes text stays in the composer to be finished',async()=>{
+ const {module:{MentionTextarea},cleanup}=await load('../src/mention-textarea.tsx');
+ const dom=setupDom();
+ const {createRoot}=await import('react-dom/client');
+ const root=createRoot(document.getElementById('root'));
+ let latest='',disabled=false;
+ function Harness(){
+  const [value,setValue]=React.useState('');latest=value;
+  return React.createElement(MentionTextarea,{value,onValueChange:setValue,items:[],commands:[{id:'plan',name:'plan',description:'Plan',takesText:true,disabled,disabledReason:'Needs an API key'}],'aria-label':'Describe your model'});
+ }
+ const editor=()=>document.querySelector('[role=textbox]');
+ const type=async text=>act(async()=>{
+  editor().replaceChildren(document.createTextNode(text));
+  const range=document.createRange();range.selectNodeContents(editor());range.collapse(false);
+  dom.window.getSelection().removeAllRanges();dom.window.getSelection().addRange(range);
+  editor().dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+ });
+ const enter=async()=>act(async()=>{editor().dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));});
+ const error=console.error;console.error=()=>{};
+ try{
+  await act(async()=>{root.render(React.createElement(Harness));});
+  await act(async()=>editor().focus());
+  await type('/pl');await enter();
+  assert.equal(latest,'/plan ');
+  assert.equal(editor().textContent,'/plan ');
+  assert.equal(document.querySelector('.slash-picker'),null);
+  disabled=true;
+  await type('/pl');
+  assert.match(document.querySelector('.slash-picker').textContent,/Needs an API key/);
+  await enter();
+  assert.equal(latest,'/pl');
+ }finally{console.error=error;await act(async()=>root.unmount());dom.window.close();await cleanup();}
+});

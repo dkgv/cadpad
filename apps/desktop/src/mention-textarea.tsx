@@ -191,6 +191,37 @@ function textNodes(text:string):Node[]{
   return nodes;
 }
 
+/**
+ * Scroll the editor so a caret placed by script is visible; browsers only do this for native
+ * typing. The caret sits between nodes here, where a collapsed range has no box in WebKit, so
+ * its line is measured from the neighbouring node.
+ */
+function revealCaret(root:HTMLElement|null){
+  const selection=window.getSelection();
+  if(!root||!selection?.rangeCount||root.scrollHeight<=root.clientHeight)return;
+  const caret=selection.getRangeAt(0),{startContainer:node,startOffset:offset}=caret;
+  if(!root.contains(node))return;
+  let rect:DOMRect|undefined;
+  if(node.nodeType===Node.TEXT_NODE)rect=caret.getClientRects()[0];
+  else{
+    const blank=(item:Node|null)=>item?.nodeType===Node.TEXT_NODE&&!item.textContent;
+    let next:Node|null=node.childNodes[offset]??null,previous:Node|null=node.childNodes[offset-1]??null;
+    while(next&&blank(next))next=next.nextSibling;
+    while(previous&&blank(previous))previous=previous.previousSibling;
+    const rects=(item:Node)=>{
+      if(item instanceof Element)return [...item.getClientRects()];
+      const range=document.createRange();range.selectNodeContents(item);return [...range.getClientRects()];
+    };
+    rect=next?rects(next)[0]:previous?rects(previous).at(-1):undefined;
+  }
+  if(!rect)return;
+  const box=root.getBoundingClientRect(),style=getComputedStyle(root);
+  const top=box.top+root.clientTop+(parseFloat(style.paddingTop)||0);
+  const bottom=box.top+root.clientTop+root.clientHeight-(parseFloat(style.paddingBottom)||0);
+  if(rect.bottom>bottom)root.scrollTop+=Math.ceil(rect.bottom-bottom);
+  else if(rect.top<top)root.scrollTop-=Math.ceil(top-rect.top);
+}
+
 /** Parse plain text with `@path` mentions into text nodes and inline shorthand chips. */
 function nodesFor(text:string,items:MentionItem[]):Node[]{
   if(!text)return [];
@@ -517,10 +548,19 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
   function runCommand(choice:MentionChoice|undefined){
     const command=choice&&commandMatches.find(candidate=>`command:${candidate.id}`===choice.key);
     if(!command||command.disabled)return;
-    editor.current?.replaceChildren();
+    const root=editor.current;
+    if(command.takesText&&root){
+      const next=`/${command.name} `;
+      fill(root,next);lastValue.current=next;setEmpty(false);preview.hide();
+      onValueChange(next);
+      root.focus();
+      const selection=window.getSelection();selection?.removeAllRanges();selection?.addRange(rangeAtEnd(root));
+      return;
+    }
+    root?.replaceChildren();
     lastValue.current='';setEmpty(true);preview.hide();
     onValueChange('');
-    command.run();
+    command.run?.();
   }
 
   /** Keep a spare <br> after a trailing newline: browsers do not draw an empty last line otherwise. */
@@ -641,7 +681,7 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
     // The space after each chip gives the caret a text position to rest in.
     const nodes=picks.flatMap(item=>[makeChip(item),document.createTextNode(' ')]);
     insertAt(range,nodes);
-    close();dismissed.current=null;emit();
+    close();dismissed.current=null;emit();revealCaret(editor.current);
     picks.forEach(item=>onMention?.(item));
   }
 
@@ -715,6 +755,7 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
           after.collapse(true);
           selection.removeAllRanges();selection.addRange(after);
         }
+        revealCaret(editor.current);
       }else emit();
     }
   }
@@ -727,7 +768,7 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
     const selection=window.getSelection();
     if(!text||!selection?.rangeCount)return;
     insertAt(selection.getRangeAt(0),nodesFor(text,items));
-    emit();detect();
+    emit();revealCaret(editor.current);detect();
   }
 
   // Copy a selection as raw `@path` mentions, so pasting elsewhere (or back) keeps the chips.

@@ -304,7 +304,11 @@ details.step-summary[open]>.agent-steps{margin-top:3px;padding:0 8px 5px;clear:b
 .assistant-chat-host,.assistant-chat-pane{display:flex;flex-direction:column;height:100%;min-height:0;min-width:0}
 .assistant-chat-pane .conversation{flex:1;min-height:0;min-width:0;overflow:auto}
 .assistant-chat-pane .prompt-form{flex:none}
-.assistant-chat-pane.is-empty .prompt-form{order:-1}
+/* The first message can grow with its text until it fills the pane, then the editor scrolls. */
+.assistant-chat-pane.is-empty .prompt-form{order:-1;flex:0 1 auto;min-height:0;display:flex;flex-direction:column}
+.assistant-chat-pane.is-empty .composer{flex:0 1 auto;min-height:0;display:flex;flex-direction:column}
+.assistant-chat-pane.is-empty .composer>*{flex:none}
+.assistant-chat-pane.is-empty .composer>.mention-editor{flex:0 1 auto;max-height:none}
 
 .chat-removal{font-size:11px;color:var(--muted);padding:5px 10px;border-top:1px solid var(--line)}.chat-removal button{min-height:22px;padding:1px 4px;border:0;background:transparent;color:#0b63c5;font-size:11px}
 .chat-removal[hidden]{display:none}
