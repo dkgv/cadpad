@@ -29,9 +29,9 @@ export type NativeModelsTreeProps={
   status?:IndexStatus;
   /** Bump to scroll to and focus the active row, like Explorer's scope button. */
   revealToken?:number;
-  /** Folder to open, scroll to and focus; `onFolderRevealed` ends the request. */
-  revealFolder?:{path:string}|null;
-  onFolderRevealed?:()=>void;
+  /** Folder or file to scroll to and focus, opening the folders around it; `onPathRevealed` ends the request. */
+  revealPath?:{path:string}|null;
+  onPathRevealed?:()=>void;
   /** Rows rendered before "Show more"; large projects render a bounded list. */
   rowLimit?:number;
   /** `keep`: double-clicked, so open a normal tab instead of a preview. */
@@ -81,7 +81,7 @@ const startsOpen=(row:NativeCatalogNode)=>row.kind==='model'||row.kind==='output
 
 export function NativeModelsTree({
   mock,active,opening,disabled,query,status=IDLE_INDEX_STATUS,revealToken=0,rowLimit=400,
-  workspace,newItem,onOpen,onModelHistory,onPreview,onRelink,onMigrate,onNewModel,onReferenceFolder,git,repairs=[],onRepair,managedFiles=[],onManagedAction,onPartsHost,partsRevealToken,revealFolder,onFolderRevealed,
+  workspace,newItem,onOpen,onModelHistory,onPreview,onRelink,onMigrate,onNewModel,onReferenceFolder,git,repairs=[],onRepair,managedFiles=[],onManagedAction,onPartsHost,partsRevealToken,revealPath,onPathRevealed,
 }:NativeModelsTreeProps){
   const project=mock.project.id;
   const roots=useMemo(()=>buildNativeCatalog(mock),[mock]);
@@ -92,8 +92,8 @@ export function NativeModelsTree({
   const [menu,setMenu]=useState<string|null>(null);
   const [preview,setPreview]=useState<string|null>(null);
   const [limit,setLimit]=useState(rowLimit);
-  /** Folder row highlighted by a reveal, until focus leaves it. */
-  const [revealedFolder,setRevealedFolder]=useState<string|null>(null);
+  /** Row highlighted by a reveal, until focus leaves it. It replaces the open model's highlight meanwhile. */
+  const [revealedRow,setRevealedRow]=useState<string|null>(null);
   const scroller=useRef<HTMLDivElement>(null);
   const superseded=useRef<NativeSelection[]>([]);
   const savedScroll=useRef(0);
@@ -244,43 +244,47 @@ export function NativeModelsTree({
     visit(roots);
     return taken;
   };
-  const findFolder=(nodes:NativeCatalogNode[],path:string):NativeCatalogNode|null=>{
+  /** Topmost row of a folder or file. */
+  const findPath=(nodes:NativeCatalogNode[],path:string):NativeCatalogNode|null=>{
     for(const node of nodes){
-      if(node.kind==='folder'&&node.path===path)return node;
-      const found=findFolder(node.children,path);
+      if(node.path===path)return node;
+      const found=findPath(node.children,path);
       if(found)return found;
     }
     return null;
   };
   const openFolder=(path:string)=>{
     if(!path)return;
-    const folder=findFolder(roots,path);
-    if(!folder)return;
+    const folder=findPath(roots,path);
+    if(folder?.kind!=='folder')return;
     const ids=[...(nativeAncestors(roots,folder.id)??[]).map(row=>row.id),folder.id];
     setState(current=>({...current,openRows:[...new Set([...current.openRows,...ids])],collapsedRows:current.collapsedRows.filter(id=>!ids.includes(id))}));
   };
   // Runs after every commit: the row appears only once the filter is cleared, its
   // branch is open and the Explorer panel and Models section are visible.
   useEffect(()=>{
-    if(!revealFolder||filtering)return;
-    const folder=findFolder(roots,revealFolder.path);
-    if(!folder){onFolderRevealed?.();return;}
-    if(!openIds.has(folder.id)){openFolder(folder.path);return;}
+    if(!revealPath||filtering)return;
+    const target=findPath(roots,revealPath.path);
+    if(!target){onPathRevealed?.();return;}
+    const branch=(nativeAncestors(roots,target.id)??[]).map(row=>row.id);
+    if(target.kind==='folder')branch.push(target.id);
+    if(!branch.every(id=>openIds.has(id))){openRowIds(branch);return;}
     const node=scroller.current;
-    const row=[...node?.querySelectorAll<HTMLElement>('.native-row')??[]].find(item=>item.dataset.rowId===folder.id);
-    const button=row?.querySelector<HTMLElement>('[data-native-row]');
+    const row=[...node?.querySelectorAll<HTMLElement>('.native-row')??[]].find(item=>item.dataset.rowId===target.id);
+    const button=row?.querySelector<HTMLButtonElement>('button[data-native-row]');
     if(!node||!row||!button){
       if(rows.hidden>0)setLimit(value=>value+rowLimit);
-      else openFolder(folder.path);
       return;
     }
+    // A model row is disabled while the project is busy; its list item still takes focus.
+    const focusTarget=button.disabled?row:button;
     // Focus is refused while the panel or section is still hidden; the next commit retries.
-    button.focus({preventScroll:true});
-    if(document.activeElement!==button)return;
+    focusTarget.focus({preventScroll:true});
+    if(document.activeElement!==focusTarget)return;
     const pane=node.getBoundingClientRect(),line=button.getBoundingClientRect();
     node.scrollTop=Math.max(0,node.scrollTop+(line.top+line.bottom)/2-(pane.top+pane.bottom)/2);
-    setRevealedFolder(folder.id);
-    onFolderRevealed?.();
+    setRevealedRow(target.id);
+    onPathRevealed?.();
   });
   const startDraft=(type:'folder'|'model',path:string,kind:'file'|'folder')=>{
     setFinderMenu(null);
@@ -415,9 +419,9 @@ export function NativeModelsTree({
       :<button type="button" className={`library-part-link${mark?` ${mark}`:''}`} data-native-row={row.id} data-row-id={row.id} aria-label={change?nativeRowName(row)+', '+GIT_LABEL[change]:nativeRowName(row)} title={change?`${row.path} · ${GIT_LABEL[change]}`:row.path} disabled={disabled&&!row.readOnlyReason}
         aria-current={current} aria-busy={busy||undefined} aria-pressed={preview===row.id?true:undefined}
         onClick={event=>choose(row,event.detail>1)}>{label}{mark?<i className="git-dot" aria-hidden="true"/>:null}</button>;
-    return <li key={row.id} tabIndex={-1} className={`native-row native-row-${row.kind}${current?' selected':''}${revealedFolder===row.id?' is-revealed':''}${row.missing?' is-missing':''}${isBroken(row)?' is-broken':''}`}
+    return <li key={row.id} tabIndex={-1} className={`native-row native-row-${row.kind}${current&&(!revealedRow||revealedRow===row.id)?' selected':''}${revealedRow===row.id?' is-revealed':''}${row.missing?' is-missing':''}${isBroken(row)?' is-broken':''}`}
       data-row-id={row.id} data-depth={row.depth} data-kind={row.kind} style={{paddingLeft:`${row.depth*12}px`}}
-      onBlur={revealedFolder===row.id?event=>{if(!event.currentTarget.contains(event.relatedTarget))setRevealedFolder(null);}:undefined}
+      onBlur={revealedRow===row.id?event=>{if(!event.currentTarget.contains(event.relatedTarget))setRevealedRow(null);}:undefined}
       onContextMenu={event=>showFinderMenu(event,row)} {...rowDrag(row)}>
       <div className="native-row-line">
         {disclosure}

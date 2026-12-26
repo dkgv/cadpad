@@ -9,7 +9,7 @@ import {SidebarSections} from './sidebar-sections';
 import {createPortal} from 'react-dom';
 import type {DockTab} from './dock-layout';
 import {NativeModelsTree} from './native-models';
-import {nativeCatalogFromIndex,type NativeCatalogMock} from './native-catalog';
+import {nativeCatalogFromIndex,placedModelFile,type NativeCatalogMock} from './native-catalog';
 import {SourcePreview} from './source-preview';
 import {useContextMenu} from './context-menu';
 import {NativeExplorerHosts} from './native-parts';
@@ -115,8 +115,17 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
     setSections(current=>current.expanded.includes('components')?current:{...current,expanded:[...current.expanded,'components']});
     setPartsReveal(value=>value+1);
   },[]);
+  /** Model file to show in Models, asked for from a placed part. */
+  const [jump,setJump]=useState<{path:string}|null>(null);
+  const jumpToModel=useCallback((path:string)=>{
+    setQuery('');
+    setSections(current=>current.expanded.includes('components')?current:{...current,expanded:[...current.expanded,'components']});
+    setJump({path});
+  },[]);
+  const activeEntry=activeModel?.entry;
+  const modelFileOf=useCallback((occurrence:string)=>liveIndex&&activeEntry?placedModelFile(liveIndex.files,activeEntry,occurrence):null,[liveIndex,activeEntry]);
   const nativeOpening=!!openingModel;
-  const nativeHosts=useMemo(()=>({parts:partsHost,selection:selectionHost,parameters:parametersHost,actions:actionsHost,forms:formsHost,revealParts,opening:nativeOpening}),[partsHost,selectionHost,parametersHost,actionsHost,formsHost,revealParts,nativeOpening]);
+  const nativeHosts=useMemo(()=>({parts:partsHost,selection:selectionHost,parameters:parametersHost,actions:actionsHost,forms:formsHost,revealParts,modelFileOf,jumpToModel,opening:nativeOpening}),[partsHost,selectionHost,parametersHost,actionsHost,formsHost,revealParts,modelFileOf,jumpToModel,nativeOpening]);
   const [sourcePreview,setSourcePreview]=useState<{path:string;source?:string}|null>(null);
   const catalogEpoch=useSourceCatalogEpoch();
   const prefix=useId();
@@ -192,7 +201,7 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
   const section=(name:string,title:string,content:React.ReactNode)=>{tabs[ids[name]]={id:ids[name],title};contents[ids[name]]=content;};
   const nativeSelection=(model?:{entry:string;builder:string}|null)=>model?{file:model.entry,entry:model.builder==='$file'?'$native':model.builder}:null;
   section('components','Models',effectiveNativeCatalog
-    ?<><div className="native-model-forms" ref={setFormsHost}/><NativeModelsTree newItem={newItem} mock={effectiveNativeCatalog} workspace={catalogWorkspace} active={nativeSelection(activeModel)} opening={nativeSelection(openingModel)} revealToken={reveal} partsRevealToken={partsReveal} revealFolder={revealFolder} onFolderRevealed={onFolderRevealed} query={query} disabled={builderDisabled} onOpen={onChooseBuilder} onModelHistory={modelHistory} onReferenceFolder={onReferenceFolder} onNewModel={onNewModel} repairs={nativeRepairs} onRepair={onRepairLink} onMigrate={onUpgradeLegacy?()=>onUpgradeLegacy():undefined} onPartsHost={tree?setPartsHost:undefined}/></>
+    ?<><div className="native-model-forms" ref={setFormsHost}/><NativeModelsTree newItem={newItem} mock={effectiveNativeCatalog} workspace={catalogWorkspace} active={nativeSelection(activeModel)} opening={nativeSelection(openingModel)} revealToken={reveal} partsRevealToken={partsReveal} revealPath={jump??revealFolder} onPathRevealed={jump?()=>setJump(null):onFolderRevealed} query={query} disabled={builderDisabled} onOpen={onChooseBuilder} onModelHistory={modelHistory} onReferenceFolder={onReferenceFolder} onNewModel={onNewModel} repairs={nativeRepairs} onRepair={onRepairLink} onMigrate={onUpgradeLegacy?()=>onUpgradeLegacy():undefined} onPartsHost={tree?setPartsHost:undefined}/></>
     :<SourceCatalog newItem={newItem} compact visible={!!search||expanded.includes(ids.components)} activeModel={activeModel} openingModel={openingModel} revealToken={reveal} onLoadingChange={loading=>setIndexing(values=>values[ids.components]===loading?values:{...values,[ids.components]:loading})} filterQuery={query} disabled={builderDisabled} workspace={catalogWorkspace} revision={catalogRevision} onChoose={onChooseBuilder} onModelHistory={modelHistory} onReferenceFolder={onReferenceFolder} onNewModel={onNewModel} onLegacyFilesChange={(files,openSource)=>setLegacyState({files,openSource})}/>);
   if(legacyState.files.length){
     section('legacy','Legacy models',<LegacyTree files={legacyState.files} onOpen={legacyState.openSource} forceOpen={!!search}/>);

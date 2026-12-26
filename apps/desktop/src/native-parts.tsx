@@ -10,11 +10,17 @@ import {Icon} from './ui';
 import {useContextMenu,type ContextMenuItem} from './context-menu';
 
 export type NativeStep={id:string;name:string;kind:'feature'|'generator'|'imported'};
+/** A model file placed inside this one; its parts are listed under it. */
+export type NativePartGroup={id:string;name:string;/** Part this placement is attached to. */parent?:string};
 export type NativePartRow={instance_id:string;parent?:string;occurrenceId?:string;name:string;accuracy:'exact'|'mesh';step?:string;
   /** Occurrences that share this part's definition, this one included. */
   shared?:number;
   /** Plain-language kind and measured quantity, shown as the row tooltip. */
   detail?:string;
+  /** Placed models this part sits in, outermost first. */
+  groups?:NativePartGroup[];
+  /** Name inside the innermost group; `name` stays the full, unique one. */
+  label?:string;
 };
 export type NativeOccurrenceRow={id:string;name:string;definition:{file:string;entry?:string}};
 
@@ -27,8 +33,60 @@ export type NativeSelection={kind:'part'|'step';id:string;instance?:string};
 export const NativeExplorerHosts=createContext<{actions?:HTMLElement|null;forms?:HTMLElement|null;parts?:HTMLElement|null;selection?:HTMLElement|null;parameters?:HTMLElement|null;
   /** Expands the Models section and the open model's row so its parts list is on screen. */
   revealParts?:()=>void;
+  /** Model file a placed part or group comes from; null when it belongs to the open model. */
+  modelFileOf?:(occurrence:string)=>string|null;
+  /** Shows a model file in the Models tree without opening it. */
+  jumpToModel?:(path:string)=>void;
   /** The focused model is still opening; its parts are temporarily unavailable. */
   opening?:boolean}|null>(null);
+
+/**
+ * Placing a whole model file expands it to parts with ids `placement/child` and names
+ * `Placement/Child`. The id says how deep a part sits, so a slash that only belongs
+ * to a part's own name never creates a group.
+ */
+export function partGroups(id:string,name:string,parentOf?:(placement:string)=>string|undefined):{groups?:NativePartGroup[];label?:string}{
+  const ids=id.split('/'),names=name.split('/');
+  const depth=ids.length-1;
+  if(!depth||names.length<=depth)return {};
+  return {
+    groups:names.slice(0,depth).map((label,index)=>({
+      id:ids.slice(0,index+1).join('/'),name:label,parent:index?undefined:parentOf?.(ids[0]),
+    })),
+    label:names.slice(depth).join('/'),
+  };
+}
+
+/** Parts and groups by the row that holds them; top-level rows are under ''. */
+type TreeNode={key:string;part:NativePartRow;group?:undefined}|{key:string;group:NativePartGroup;path:string;members:NativePartRow[];part?:undefined};
+function partTree(parts:NativePartRow[]){
+  const byId=new Map(parts.map(part=>[part.occurrenceId??part.instance_id,part]));
+  const partKey=(id?:string)=>{const part=id?byId.get(id):undefined;return part?`part:${part.instance_id}`:undefined;};
+  const children=new Map<string,TreeNode[]>();
+  const parents=new Map<string,string>();
+  const groups=new Map<string,Extract<TreeNode,{members:NativePartRow[]}>>();
+  const add=(parent:string,node:TreeNode)=>{
+    parents.set(node.key,parent);
+    children.set(parent,[...(children.get(parent)??[]),node]);
+  };
+  for(const part of parts){
+    let container='',path='';
+    for(const group of part.groups??[]){
+      const key=`group:${group.id}`;
+      path=path?`${path}/${group.name}`:group.name;
+      let node=groups.get(key);
+      if(!node){
+        node={key,group,path,members:[]};
+        groups.set(key,node);
+        add(container||partKey(group.parent)||'',node);
+      }
+      node.members.push(part);
+      container=key;
+    }
+    add(partKey(part.parent)??container,{key:`part:${part.instance_id}`,part});
+  }
+  return {children,parents};
+}
 
 /** How many other occurrences share this occurrence's definition. */
 /** Other placements of the same part definition. */
@@ -56,7 +114,7 @@ const sameSelection=(left:NativeSelection|null,right:NativeSelection|null)=>{
 
 export function NativeParts({
   revision,parts,steps=[],occurrences=[],hidden,selected,picked,disabled,footer,
-  definitionFor,onRename,onSelectPart,onToggleVisibility,onShowAll,onIsolate,onOpenDefinition,onSeparate,onRepairSelection,
+  definitionFor,onRename,onSelectPart,onClearSelection,onToggleVisibility,onHiddenChange,onShowAll,onIsolate,onOpenDefinition,onSeparate,onRepairSelection,
 }:{
   /** Model revision; a new revision keeps the selection while the id still exists. */
   revision:string;
@@ -74,7 +132,11 @@ export function NativeParts({
   definitionFor?:(row:NativePartRow)=>{id:string;name:string}|undefined;
   onRename?:(id:string,name:string)=>void;
   onSelectPart:(instance:string)=>void;
+  /** Drops the selection when the user jumps to another model file. */
+  onClearSelection?:()=>void;
   onToggleVisibility:(instance:string)=>void;
+  /** Replaces the hidden set, for actions on a whole group. */
+  onHiddenChange?:(hidden:Set<string>)=>void;
   onShowAll:()=>void;
   onIsolate:(instance:string)=>void;
   onOpenDefinition?:(occurrence:NativeOccurrenceRow)=>void;
@@ -83,6 +145,8 @@ export function NativeParts({
   onRepairSelection?:(selection:NativeSelection)=>void;
 }){
   const [collapsed,setCollapsed]=useState(new Set<string>());
+  // Groups start closed, so a model made of many placed models stays short.
+  const [openGroups,setOpenGroups]=useState(new Set<string>());
   const [renaming,setRenaming]=useState<string|null>(null);
   const [lost,setLost]=useState<{selection:NativeSelection;revision:string}|null>(null);
   const menu=useContextMenu();
@@ -108,14 +172,12 @@ export function NativeParts({
   const selectedPart=selected?.kind==='step'?selected.instance??null:selected?.id??null;
   useEffect(()=>{
     if(!selectedPart)return;
-    const byKey=new Map(parts.map(part=>[part.occurrenceId??part.instance_id,part]));
-    const ancestors:string[]=[];
-    const seen=new Set<string>();
-    for(let part=parts.find(row=>row.instance_id===selectedPart);part?.parent&&!seen.has(part.parent);){
-      seen.add(part.parent);
-      part=byKey.get(part.parent);
-      if(part)ancestors.push(part.instance_id);
-    }
+    const {parents}=partTree(parts);
+    const keys=new Set<string>();
+    for(let key=parents.get(`part:${selectedPart}`);key&&!keys.has(key);key=parents.get(key))keys.add(key);
+    const idsOf=(prefix:string)=>[...keys].filter(key=>key.startsWith(prefix)).map(key=>key.slice(prefix.length));
+    const ancestors=idsOf('part:'),groups=idsOf('group:');
+    setOpenGroups(current=>groups.every(id=>current.has(id))?current:new Set([...current,...groups]));
     setCollapsed(current=>ancestors.some(id=>current.has(id))?new Set([...current].filter(id=>!ancestors.includes(id))):current);
     pendingReveal.current=selectedPart;
     hosts?.revealParts?.();
@@ -133,6 +195,10 @@ export function NativeParts({
 
   const occurrenceOf=(part:NativePartRow)=>occurrences.find(item=>item.id===part.instance_id||item.name===part.name);
 
+  const jumpItems=(occurrence:string):ContextMenuItem[]=>{
+    const file=hosts?.modelFileOf?.(occurrence),jump=hosts?.jumpToModel;
+    return file&&jump?[{label:`Jump to ${fileName(file)}`,onSelect:()=>{onClearSelection?.();jump(file);}}]:[];
+  };
   const partMenu=(part:NativePartRow):ContextMenuItem[]=>{
     const isHidden=hidden.has(part.instance_id);
     const focused=!isHidden&&hidden.size>0&&parts.every(item=>item.instance_id===part.instance_id||hidden.has(item.instance_id));
@@ -144,6 +210,7 @@ export function NativeParts({
       ...(focused?[]:[{label:isHidden?'Show':'Hide',disabled,onSelect:()=>onToggleVisibility(part.instance_id)}]),
       ...(hidden.size?[{label:'Show all parts',disabled,onSelect:onShowAll}]:[]),
       'separator',
+      ...jumpItems(part.occurrenceId??part.instance_id),
       ...(occurrence&&file&&onOpenDefinition?[{label:`Open ${fileName(file)}`,disabled,onSelect:()=>onOpenDefinition(occurrence)}]:[]),
       ...(occurrence&&!file&&onSeparate&&otherCopies(occurrence,occurrences).length?[{label:'Separate from Other Copies',disabled,onSelect:()=>onSeparate(occurrence)}]:[]),
     ];
@@ -154,18 +221,49 @@ export function NativeParts({
     <span>The selection from revision {lost.revision} is no longer in this model.</span>
     {onRepairSelection&&<button type="button" disabled={disabled} onClick={()=>{onRepairSelection(lost.selection);setLost(null);}}>Repair selection</button>}
   </li>);
-  const byId=new Map(parts.map(part=>[part.occurrenceId??part.instance_id,part]));
-  const children=new Map<NativePartRow|undefined,NativePartRow[]>();
-  for(const part of parts){
-    const parent=part.parent?byId.get(part.parent):undefined;
-    const siblings=children.get(parent)??[];
-    siblings.push(part);
-    children.set(parent,siblings);
+  const {children}=partTree(parts);
+  function renderGroup(node:Extract<TreeNode,{members:NativePartRow[]}>,depth:number){
+    const {group,path}=node;
+    const members=new Set(node.members.map(part=>part.instance_id));
+    const open=openGroups.has(group.id);
+    const isHidden=[...members].every(id=>hidden.has(id));
+    const focused=hidden.size>0&&parts.every(part=>members.has(part.instance_id)!==hidden.has(part.instance_id));
+    const toggle=()=>setOpenGroups(previous=>{
+      const next=new Set(previous);
+      if(!next.delete(group.id))next.add(group.id);
+      return next;
+    });
+    const isolate=()=>focused?onShowAll():onHiddenChange?.(new Set(parts.filter(part=>!members.has(part.instance_id)).map(part=>part.instance_id)));
+    const toggleHidden=()=>onHiddenChange?.(new Set(isHidden?[...hidden].filter(id=>!members.has(id)):[...hidden,...members]));
+    const items:ContextMenuItem[]=[
+      ...(onHiddenChange?[{label:focused?'Unfocus':'Isolate',disabled,onSelect:isolate}]:[]),
+      ...(onHiddenChange&&!focused?[{label:isHidden?'Show':'Hide',disabled,onSelect:toggleHidden}]:[]),
+      ...(hidden.size?[{label:'Show all parts',disabled,onSelect:onShowAll}]:[]),
+      'separator',
+      ...jumpItems(group.id),
+    ];
+    rows.push(<li key={node.key} className={`native-row native-part native-part-group${isHidden?' is-hidden':''}`} style={{paddingLeft:depth*12}}
+      onContextMenu={event=>menu.open(event,`Actions for ${path}`,items)}>
+      <div className="native-row-line">
+        <button type="button" className="export-toggle" aria-expanded={open} aria-label={`${open?'Hide':'Show'} contents of ${path}`} onClick={toggle}><Icon name="chevron" size={12}/></button>
+        <button type="button" style={{marginLeft:0}} className="native-part-row" data-native-row={node.key} aria-expanded={open} title={path} onClick={toggle}>
+          <Icon name="model" size={13}/>
+          <span className="native-part-name">{group.name}</span>
+        </button>
+        {onHiddenChange&&<button type="button" className="native-row-action native-row-icon" disabled={disabled} aria-pressed={focused||undefined} aria-label={`${focused?'Unfocus':'Isolate'} ${path}`} title={focused?'Unfocus · show all parts':'Isolate'} onClick={isolate}><Icon name="isolate" size={13}/></button>}
+        {onHiddenChange&&!focused&&<button type="button" className="native-row-action native-row-icon native-part-visibility" disabled={disabled} aria-label={`${isHidden?'Show':'Hide'} ${path}`} title={isHidden?'Show parts':'Hide parts'} onClick={toggleHidden}>
+          <Icon name={isHidden?'eyeOff':'eye'} size={13}/>
+        </button>}
+      </div>
+    </li>);
+    if(open)renderBranch(node.key,depth+1);
   }
-  function renderBranch(parent:NativePartRow|undefined,depth:number){
-    for(const part of children.get(parent)??[]){
+  function renderBranch(parent:string,depth:number){
+    for(const node of children.get(parent)??[]){
+      if(node.group){renderGroup(node,depth);continue;}
+      const part=node.part;
       const definition=definitionFor?.(part);
-      const branch=children.has(part);
+      const branch=children.has(node.key);
       const open=!collapsed.has(part.instance_id);
       const isHidden=hidden.has(part.instance_id);
       const focused=!isHidden&&hidden.size>0&&parts.every(item=>item.instance_id===part.instance_id||hidden.has(item.instance_id));
@@ -195,7 +293,7 @@ export function NativeParts({
             }}/>:<button type="button" style={branch?{marginLeft:0}:undefined} className="native-part-row" data-native-row={`part:${part.instance_id}`} disabled={disabled}
             aria-pressed={current} title={part.detail} onClick={()=>onSelectPart(part.instance_id)}>
             <Icon name="cube" size={13}/>
-            <span className="native-part-name">{part.name}</span>
+            <span className="native-part-name">{part.label??part.name}</span>
             {(part.shared??0)>1&&<small className="native-part-shared" title={`${part.shared} instances share this part`}>×{part.shared}</small>}
             {part.accuracy==='mesh'&&<small className="native-part-mesh">mesh</small>}
           </button>}
@@ -205,10 +303,10 @@ export function NativeParts({
           </button>}
         </div>
       </li>);
-      if(branch&&open)renderBranch(part,depth+1);
+      if(branch&&open)renderBranch(node.key,depth+1);
     }
   }
-  renderBranch(undefined,0);
+  renderBranch('',0);
   if(!parts.length&&!loading)rows.push(<li key="$empty" className="native-row native-parts-empty">No parts in this model.</li>);
   if(hidden.size)rows.push(<li key="$hidden" className="native-row native-parts-hidden">
     <button type="button" className="explorer-show-all" disabled={disabled} onClick={onShowAll}>{hidden.size} hidden · Show all</button>

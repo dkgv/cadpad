@@ -324,6 +324,37 @@ const MODEL_KINDS=new Set(['geometry_candidate','part','assembly','model_file'])
 const CAD_KINDS=new Set(['geometry_candidate','part','assembly']);
 const isCadpadPath=(path:string)=>path.toLocaleLowerCase().endsWith('.cadpad');
 
+/** File that defines `id` in `file`, following links to other model files. */
+function partSource(files:ReadonlyMap<string,SourceFileLike>,file:string,id:string,depth=0):string{
+  const list=files.get(file)?.native?.part_list??[];
+  const exact=list.find(part=>part.id===id);
+  // Parts of a linked whole file are addressed as `alias/part`.
+  const [alias,...rest]=id.split('/');
+  const link=(exact??list.find(part=>part.id===alias))?.link;
+  if(!link||depth>32)return file;
+  const target=normalize(link.path),inner=(exact?'':rest.join('/'))||link.part;
+  return inner?partSource(files,target,inner,depth+1):target;
+}
+
+/**
+ * Model file behind a placement of the open model `entry`, or null when it is
+ * defined in `entry` itself or not in the project. `id` is an occurrence id;
+ * placed whole models nest as `placement/child`, and copies end in `[n]`.
+ */
+export function placedModelFile(files:readonly SourceFileLike[],entry:string,id:string):string|null{
+  const byPath=new Map(files.map(file=>[normalize(file.path),file]));
+  const start=normalize(entry);
+  let current=start;
+  const segments=id.split('/');
+  for(const [index,segment] of segments.entries()){
+    const base=segment.replace(/\[\d+\]$/,'');
+    const placed=byPath.get(current)?.native?.occurrences?.find(item=>item.id===segment||item.id===base);
+    if(placed?.part)current=partSource(byPath,current,placed.part);
+    else if(index<segments.length-1)return null;
+  }
+  return current!==start&&byPath.has(current)?current:null;
+}
+
 /** Plain label for a named native output: supplied name, else a humanised id. */
 export function nativeOutputLabel(id:string,name?:string){
   if(name?.trim())return name.trim();

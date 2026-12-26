@@ -1,7 +1,7 @@
 import React,{useContext,useEffect,useMemo,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
 import {invoke} from '@tauri-apps/api/core';
-import {NativeParts,NativeExplorerHosts,copiesText,fileName,linkedFile,otherCopies,type NativeOccurrenceRow,type NativePartRow,type NativeSelection,type NativeStep} from './native-parts';
+import {NativeParts,NativeExplorerHosts,copiesText,fileName,linkedFile,otherCopies,partGroups,type NativeOccurrenceRow,type NativePartRow,type NativeSelection,type NativeStep} from './native-parts';
 import {ParameterControl} from './parameter-control';
 import {modelLevelParameters,parameterGroups,parameterScopes,parameterTargets,type ParameterGroup,type ParameterTarget} from './native-parameter-scope';
 import {
@@ -409,7 +409,10 @@ export function nativeStepPlan(document:NativeDocument):NativeStepPlan{
 }
 
 function nativePartRows(document:NativeDocument,listed:PartsListRow[]):NativePartRow[]{
+  // Copies of one placement get ids like `placement[1]`; the document has only the base id.
+  const placementParent=(id:string)=>document.occurrences?.find(item=>item.id===id.split('[')[0])?.parent;
   if(listed.length)return listed.map(row=>({
+    ...partGroups(row.occurrence_id??row.instance_id,row.name,placementParent),
     instance_id:row.instance_id,name:row.name,
     parent:document.occurrences?.find(item=>item.id===(row.occurrence_id??row.instance_id))?.parent,
     occurrenceId:row.occurrence_id??row.instance_id,accuracy:row.accuracy==='mesh'?'mesh':'exact',
@@ -584,6 +587,11 @@ export function NativeAuthoring({workspace,revision,disabled,failedFeature,failu
     setSelectedFeatures([]);
     // Canvas and the Explorer Selection section follow the part picked in the tree.
     window.dispatchEvent(new CustomEvent('cadpad-native-select',{detail:{workspace,revision,featureIds:[],partId:instance}}));
+  };
+  const clearSelection=()=>{
+    setSelection(null);
+    setSelectedFeatures([]);
+    window.dispatchEvent(new CustomEvent('cadpad-native-select',{detail:{workspace,revision,featureIds:[],partId:null,clear:true}}));
   };
   const handleSelectFeatures=(ids:string[])=>{
     setSelectedFeatures(ids);
@@ -835,6 +843,7 @@ export function NativeAuthoring({workspace,revision,disabled,failedFeature,failu
       }}
       onRename={(part,name)=>onEdit({document_digest:digest,edit:{kind:'rename_part',part,name}})}
       onSelectPart={selectPart}
+      onClearSelection={clearSelection}
       onToggleVisibility={instance=>{
         const others=parts.filter(part=>part.instance_id!==instance).map(part=>part.instance_id);
         const focused=hiddenParts.size>0&&!hiddenParts.has(instance)&&others.every(id=>hiddenParts.has(id));
@@ -843,6 +852,7 @@ export function NativeAuthoring({workspace,revision,disabled,failedFeature,failu
         if(next.has(instance))next.delete(instance);else next.add(instance);
         applyHidden(next);
       }}
+      onHiddenChange={applyHidden}
       onShowAll={()=>applyHidden(new Set())}
       onIsolate={instance=>{
         const others=parts.filter(part=>part.instance_id!==instance).map(part=>part.instance_id);

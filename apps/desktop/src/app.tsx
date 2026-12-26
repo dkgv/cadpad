@@ -345,8 +345,10 @@ export function App({host}:{host?:SessionHost}={}) {
       viewer.current?.setCandidateHighlight?.(detail.candidate);
     };
     const onNativeSelect=(event:Event)=>{
-      const detail=(event as CustomEvent<{workspace:string;revision:string;featureIds:string[];partId?:string|null}>).detail;
-      if(!isCurrentNativeEvent(detail)||!detail.partId)return;
+      const detail=(event as CustomEvent<{workspace:string;revision:string;featureIds:string[];partId?:string|null;clear?:boolean}>).detail;
+      if(!isCurrentNativeEvent(detail))return;
+      if(detail.clear){setSelection(null);viewer.current?.selectEntity(null);return;}
+      if(!detail.partId)return;
       const part=project.model.parts.find(item=>item.instance_id===detail.partId||item.name===detail.partId);
       const instanceId=part?.instance_id??detail.partId;
       if(viewer.current?.hasScene(detail.workspace,detail.revision))viewer.current.select(instanceId);
