@@ -1200,9 +1200,10 @@ export function App({host}:{host?:SessionHost}={}) {
         }else if(!current || activeWorkspace.current!==request.workspace_id || current.workspace_id!==request.workspace_id)throw {code:'APP_UNAVAILABLE',message:'Open the requested workspace in Cadpad to capture or change its viewport'};
         else if(current.revision!==request.revision)throw {code:'STALE_ENTITY',message:'The requested revision is not displayed'};
         else if(request.command==='capture'){
-          if(graphicsLostRef.current)throw {code:'VIEW_NOT_READY',message:'Graphics context is restoring. Retry after graphics recovery.'};
+          const background=!!hostRef.current&&!hostRef.current.visible;
+          if(graphicsLostRef.current&&!background)throw {code:'VIEW_NOT_READY',message:'Graphics context is restoring. Retry after graphics recovery.'};
           // A background tab may have dropped its mesh under the resident budget.
-          const readyForCapture=viewStatusRef.current?.workspace===request.workspace_id&&viewStatusRef.current?.revision===request.revision&&viewStatusRef.current?.phase==='ready';
+          const readyForCapture=!graphicsLostRef.current&&viewStatusRef.current?.workspace===request.workspace_id&&viewStatusRef.current?.revision===request.revision&&viewStatusRef.current?.phase==='ready';
           if(readyForCapture&&viewer.current&&!viewer.current.hasScene(request.workspace_id,request.revision)){
             const browseGenerated=!hostRef.current?.modelEntry&&!!current.model_entry;
             const model=current.display_error||browseGenerated?{parts:[]}:current.model;
@@ -1212,9 +1213,14 @@ export function App({host}:{host?:SessionHost}={}) {
             }),current.workspace_id);
             noteMeshBytes(viewer.current,viewer.current.hasScene(current.workspace_id,current.revision)?incoming:0);
           }
-          if(!viewer.current?.hasScene(request.workspace_id,request.revision))throw {code:'VIEW_NOT_READY',message:'The requested scene has no displayed geometry yet. Build or restore its display, then retry.'};
-          if(request.arguments?.motion)receiveMotion(request.arguments.motion);
-          reply={data:viewer.current.capture(request.arguments)};
+          const drawn=viewer.current?.hasScene(request.workspace_id,request.revision);
+          // Background tabs do not draw new revisions until they are shown.
+          if(!drawn&&background)reply={data:await hostRef.current!.captureOffscreen(request)};
+          else{
+            if(!drawn)throw {code:'VIEW_NOT_READY',message:'The requested scene has no displayed geometry yet. Build or restore its display, then retry.'};
+            if(request.arguments?.motion)receiveMotion(request.arguments.motion);
+            reply={data:viewer.current!.capture(request.arguments)};
+          }
         }
         else if(request.command==='dimensions'){
           viewer.current?.setDimensions(request.arguments!.visible,request.arguments!.scope);setDimensions(request.arguments!.visible);setScope(request.arguments!.scope);

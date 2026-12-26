@@ -1,7 +1,8 @@
 export type MessageSink<T>={onmessage:(message:T)=>void};
 import type {Project} from './app';
 import type {ModelOpenFrame,OpenStage} from './model-open-timing';
-import type {Entity,SelectionMode} from '@cadpad/viewer';
+import type {CadViewport,Entity,SelectionMode} from '@cadpad/viewer';
+import type {CaptureRequest} from './offscreen-capture';
 export type AttachedEntity=Entity&{workspace_id?:string;fill_entities?:Entity[]};
 export const MAX_REFERENCES=64;
 /** A face picked for a requirement; `letter` (A, B…) is its chip in the text and its badge on the canvas. */
@@ -57,4 +58,6 @@ export type SessionHost={
   showTool:(tool:ToolTab,toggle?:boolean)=>void;
   connectMenu:(channel:MessageSink<string>)=>Promise<void>;
   connectView:(channel:MessageSink<any>)=>Promise<string>;
+  /** Draw a capture without a canvas, for a background tab that has not drawn this revision. */
+  captureOffscreen:(request:CaptureRequest)=>Promise<ReturnType<CadViewport['capture']>>;
 };

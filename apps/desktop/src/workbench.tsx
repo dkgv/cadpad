@@ -12,6 +12,7 @@ import {rememberRecentModel} from './quick-model';
 import {SidebarSections} from './sidebar-sections';
 import {AppAlert} from './app-alert';
 import {StatusBar} from './status-bar';
+import {OffscreenCapture} from './offscreen-capture';
 import {toggleGridVisible,useGridVisible} from './grid-preference';
 import {MenuBar} from './menu-bar';
 import {UpdateNotice} from './update-notice';
@@ -163,6 +164,8 @@ export function Workbench(){
   const openingModels=useRef(new Map<string,ModelOpen>());
   const memoryPolicy=useRef(Promise.resolve());
   const menuBridge=useRef<Channel<string>|null>(null),viewBridge=useRef<Channel<any>|null>(null);
+  const offscreen=useRef<OffscreenCapture|null>(null);
+  function captureOffscreen(request:Parameters<OffscreenCapture['capture']>[0]){return (offscreen.current??=new OffscreenCapture()).capture(request);}
   const modelViews=useRef(new Map<string,{workspace:string;sourceRevision:string}>());
   /** Model-view workspaces already sent for repair, so a failed repair cannot loop. */
   const repairedViews=useRef(new Set<string>());
@@ -767,10 +770,15 @@ export function Workbench(){
     };bridge.onmessage=command=>{if(!captureMenuCommand(command)&&!alreadyHandled(command,'menu'))run(command);};menuConnected.current=invoke<void>('connect_native_menu',{channel:bridge});}
     return menuConnected.current;
   }
+  // Captures need no canvas, so agents can reach the window before a model is open.
+  useEffect(()=>{if(layout)void ensureView().catch(error=>setFailure(describeError(error)));},[!!layout]);
   useEffect(()=>{if(layout)void ensureMenu().then(openRequestedFile).catch(error=>setFailure(describeError(error)));},[!!layout]);
   useEffect(()=>{const save=()=>{if(state.current)try{localStorage.setItem(key,JSON.stringify(state.current));}catch{}};window.addEventListener('pagehide',save);return()=>{window.removeEventListener('pagehide',save);save();};},[]);
   function connectView(id:string,channel:MessageSink<any>){
     views.current.set(id,channel);
+    return ensureView();
+  }
+  function ensureView(){
     if(!viewConnected.current){const bridge=viewBridge.current=new Channel<any>();bridge.onmessage=request=>{
       const current=state.current;
       const visible=new Set(current?groups(current.canvas).map(g=>g.active):[]);
@@ -787,8 +795,10 @@ export function Workbench(){
       const doc=candidates.find(doc=>doc.id===current?.focus)||candidates[0]
         ||(request.command==='open_model'?current?.documents.find(doc=>doc.id===chromeId.current&&inProject(doc)):undefined);
       const target=doc?views.current.get(doc.id):null;
+      const answer=(reply:{data?:unknown;error?:{code:string;message:string}})=>void viewConnected.current?.then(token=>invoke('complete_view',{token,requestId:request.id,reply})).catch(()=>{});
       if(target)target.onmessage(request);
-      else void viewConnected.current?.then(token=>invoke('complete_view',{token,requestId:request.id,reply:{error:{code:'APP_UNAVAILABLE',message:request.command==='open_model'?'Open the project in Cadpad to show that model':'Show the requested model in a canvas pane first'}}}));
+      else if(request.command==='capture')void captureOffscreen(request).then(data=>answer({data}),error=>answer({error:{code:error?.code||'VIEW_NOT_READY',message:describeError(error)}}));
+      else answer({error:{code:'APP_UNAVAILABLE',message:request.command==='open_model'?'Open the project in Cadpad to show that model':'Show the requested model in a canvas pane first'}});
     };viewConnected.current=invoke<string>('connect_view',{channel:bridge});}
     return viewConnected.current;
   }
@@ -837,6 +847,7 @@ export function Workbench(){
     if(menuBridge.current)menuBridge.current.onmessage=()=>{};
     const view=viewBridge.current;
     if(view){view.onmessage=()=>{};void viewConnected.current?.then(()=>invoke('disconnect_stream',{subscriptionId:view.id})).catch(()=>{});}
+    offscreen.current?.dispose();offscreen.current=null;
     menus.current.clear();views.current.clear();projects.current.clear();modelViews.current.clear();hosts.current.clear();mounted.current.clear();
   },[]);
   const visibleWorkspaces=layout?JSON.stringify([...new Set(groups(layout.canvas).flatMap(pane=>layout.documents.filter(doc=>doc.id===pane.active).map(doc=>doc.workspace)))]):null;
@@ -983,7 +994,7 @@ export function Workbench(){
             return {...current,documents,canvas,focus:target.active?current.focus:prior.id};
           });
         },
-        connectMenu:channel=>connectMenu(doc.id,channel),connectView:channel=>connectView(doc.id,channel),
+        connectMenu:channel=>connectMenu(doc.id,channel),connectView:channel=>connectView(doc.id,channel),captureOffscreen,
       };
       return <DockContent key={doc.id} host={host(doc.id)}><App key={doc.workspace} host={sessionHost}/></DockContent>;
     })}

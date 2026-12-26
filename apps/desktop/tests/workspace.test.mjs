@@ -85,7 +85,7 @@ before(async()=>{
            hasScene(workspace,revision){return this.presented?.workspace===workspace&&this.presented?.revision===revision;} sceneState(workspace,revision){return this.logical?.workspace===workspace&&this.logical?.revision===revision?{hidden:[...this.hidden],selection:this.selection}:null;} cancelLoad(){this.sequence=(this.sequence||0)+1;} suspend(){this.cancelLoad();this.presented=null;this.call('suspend');} call(name,...args){globalThis.__cadpadUiHarness.viewer.push([name,...args]);}
            setStatusContainer(...a){this.call('statusContainer',...a);} setLengthUnit(...a){this.call('lengthUnit',...a);} setGrid(...a){this.call('grid',...a);} setDimensions(...a){this.call('dimensions',...a);} setRuler(...a){this.call('ruler',...a);} dismissRuler(){return false;} setTransparent(...a){this.call('transparent',...a);} redraw(){this.call('redraw');} setMotion(...a){} setSelectionMode(...a){this.call('selectionMode',...a);} setFillSelection(...a){this.call('fillSelection',...a);} setManipulation(...a){this.call('manipulation',...a);} setReview(diff){this.review=diff;this.call('review',diff);} dispose(){this.cancelLoad();this.presented=null;this.logical=null;this.call('dispose');}
            beginFacePicking(faces,pick,mode='face'){this.facePickMode=mode;this.faceBadges=faces;const click=(entity,keepPicking=false)=>{const picked=pick(entity,keepPicking);if(this.pickFace===click)this.faceBadges=picked;};this.pickFace=click;return ()=>{this.pickFace=null;this.faceBadges=[];};}
-           selectEntity(entity){this.selection=entity;this.call('selectEntity',entity);} setReferences(...a){this.references=a[0];this.referenceLabels=a[2];this.call('references',...a);} select(...a){this.selection=a[0]?{revision:this.presented?.revision,instance_id:a[0],entity_id:'part:0'}:null;this.call('select',...a);} setVisible(...a){a[1]?this.hidden.delete(a[0]):this.hidden.add(a[0]);this.call('visible',...a);} view(...a){this.call('view',...a);} cameraQuaternion(){return [0,0,0,1];} capture(){globalThis.__cadpadUiHarness.captureCalls=(globalThis.__cadpadUiHarness.captureCalls||0)+1;throw new Error('Unexpected fixture capture');} resetView(){this.call('fit');} setAdvancedTools(...a){this.call('advanced',...a);} previewCoordinate(...a){this.call('preview',...a);}
+           selectEntity(entity){this.selection=entity;this.call('selectEntity',entity);} setReferences(...a){this.references=a[0];this.referenceLabels=a[2];this.call('references',...a);} select(...a){this.selection=a[0]?{revision:this.presented?.revision,instance_id:a[0],entity_id:'part:0'}:null;this.call('select',...a);} setVisible(...a){a[1]?this.hidden.delete(a[0]):this.hidden.add(a[0]);this.call('visible',...a);} view(...a){this.call('view',...a);} cameraQuaternion(){return [0,0,0,1];} capture(){globalThis.__cadpadUiHarness.captureCalls=(globalThis.__cadpadUiHarness.captureCalls||0)+1;const drawn=globalThis.__cadpadUiHarness.capture?.(this);if(drawn)return drawn;throw new Error('Unexpected fixture capture');} resetView(){this.call('fit');} setAdvancedTools(...a){this.call('advanced',...a);} previewCoordinate(...a){this.call('preview',...a);}
          }`}));
     }
   }]});
@@ -3241,6 +3241,49 @@ test('clicking inside an inactive portaled canvas focuses its pane and viewport 
   assert.equal(reply.data.workspace_id,'workspace-2');
   assert.equal(reply.data.revision,'r2');
   assert.match(document.querySelector('.workbench-header-slot').textContent,/Rail assembly/);
+});
+
+test('a capture of a model without a canvas is drawn offscreen and leaves the tabs alone',async()=>{
+  const original=harness.invoke.bind(harness),unopened=fixture();unopened.workspace_id='workspace-2';unopened.revision='r2';unopened.motion={...unopened.motion,workspace_id:'workspace-2',revision:'r2'};
+  harness.invoke=async(command,args)=>{
+    if(command==='project'&&args?.workspace==='workspace-2'){harness.calls.push([command,args]);return structuredClone(unopened);}
+    return original(command,args);
+  };
+  harness.capture=viewport=>({image:'png',revision:viewport.presented.revision});
+  await mountWorkbench();
+  const tabs=canvasTabs().map(tab=>tab.textContent),viewers=harness.constructions;
+  const send=(id,revision)=>harness.view.onmessage({id,workspace_id:'workspace-2',revision,command:'capture',arguments:{width:640,height:480,motion:unopened.motion}});
+  const reply=id=>harness.calls.find(([name,args])=>name==='complete_view'&&args.requestId===id)[1].reply;
+  await act(async()=>{send('first-angle','r2');send('second-angle','r2');});await flush(20);
+  for(const id of ['first-angle','second-angle'])assert.equal(reply(id).data?.revision,'r2',reply(id).error?.message);
+  assert.equal(harness.constructions,viewers+1,'one viewer serves every angle');
+  assert.equal(harness.viewer.filter(call=>call[0]==='load'&&call[4]==='workspace-2').length,1,'the scene is loaded once');
+  assert.deepEqual(canvasTabs().map(tab=>tab.textContent),tabs);
+  await act(async()=>send('old-revision','r1'));await flush(20);
+  assert.equal(reply('old-revision').error.code,'STALE_ENTITY');
+  assert.ok(document.querySelector('.offscreen-capture'));
+  await act(async()=>root.render(null));
+  assert.equal(document.querySelector('.offscreen-capture'),null,'closing the window releases the viewer');
+});
+
+test('a capture of a background tab draws a revision the tab has not shown yet',async()=>{
+  const original=harness.invoke.bind(harness),second=fixture();second.workspace_id='workspace-2';second.name='Clamp';second.revision='r2';second.motion={...second.motion,workspace_id:'workspace-2',revision:'r2'};
+  harness.invoke=async(command,args)=>{
+    if(command==='new_scratchpad')return structuredClone(second);
+    if(command==='project'&&args?.workspace==='workspace-2')return structuredClone(second);
+    return original(command,args);
+  };
+  harness.capture=viewport=>({image:'png',revision:viewport.presented.revision});
+  await mountWorkbench();
+  await act(async()=>harness.menu.onmessage('new-model'));await flush(30);
+  await click(canvasTabs().find(tab=>tab.textContent==='Rail assembly'));await flush(20);
+  second.revision='r3';second.motion={...second.motion,revision:'r3'};
+  await act(async()=>{for(const stream of harness.streams.values())stream.onmessage?.({workspace_id:'workspace-2',kind:'refresh'});});await flush(30);
+  await act(async()=>harness.view.onmessage({id:'background-view',workspace_id:'workspace-2',revision:'r3',command:'capture',arguments:{width:640,height:480,motion:second.motion}}));await flush(20);
+  const reply=harness.calls.findLast(([name,args])=>name==='complete_view'&&args.requestId==='background-view')[1].reply;
+  assert.equal(reply.data?.revision,'r3',reply.error?.message);
+  assert.ok(document.querySelector('.offscreen-capture'));
+  assert.equal(canvasTabs().find(tab=>tab.getAttribute('aria-selected')==='true').textContent,'Rail assembly');
 });
 
 test('viewport capture routes to a model tab that is open but not frontmost',async()=>{
