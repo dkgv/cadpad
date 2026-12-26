@@ -26,6 +26,7 @@ export type {Inspection} from './references';
 import {framedZoom,projectedHalfExtent} from './fit-zoom';
 import {mountOverlay,seatMatrix,type MountSeat} from './mount-overlay';
 import {GroundGrid} from './ground-grid';
+import {OrbitPivot} from './orbit-pivot';
 import {meshOriginOffset,placeAtOrigin} from './mesh-origin';
 export type {MountSeat} from './mount-overlay';
 export {MOUNT_COLORS} from './mount-overlay';
@@ -213,6 +214,7 @@ export class CadViewport {
   private preparingRender=false;
   private pointerStart: Vec3 = [0, 0, 0];
   private raycaster = new THREE.Raycaster();
+  private orbitPivot=new OrbitPivot();
   private onSelect: SelectHandler;
   private facePicker:{pick:(entity:Entity,keepPicking:boolean)=>FaceBadge[];faces:FaceBadge[];mode:SelectionMode}|null=null;
   private motion:MotionSnapshot|null=null;
@@ -429,7 +431,7 @@ export class CadViewport {
   suspend(){
     if(this.disposed||this.suspended)return;
     if(this.presented){this.rememberCamera();this.rememberFrame();}
-    this.suspended=true;this.presented=false;this.cancelLoad();this.cancelCameraFrame();
+    this.suspended=true;this.presented=false;this.orbitPivot.end();this.cancelLoad();this.cancelCameraFrame();
     this.clearRebuildIndicator();
     this.clearPressMarker();this.cancelDrag();this.cancelSimulationFrame();this.cancelHover();
     this.hovered=null;this.parameterTargets=null;this.clearHighlights();this.releaseHoverOverlay();this.clearBadges();this.clearAnnotations();this.clearReview();
@@ -454,7 +456,7 @@ export class CadViewport {
     if(this.disposed||this.contextLost)return;
     if(this.presented){this.rememberCamera();this.rememberFrame();}
     this.clearRebuildIndicator();
-    this.contextLost=true;this.presented=false;this.cancelLoad();this.cancelCameraFrame();
+    this.contextLost=true;this.presented=false;this.orbitPivot.end();this.cancelLoad();this.cancelCameraFrame();
     this.clearPressMarker();this.cancelDrag();this.cancelSimulationFrame();this.cancelHover();this.hovered=null;
     if(this.viewer.hasAnimationLoop)this.viewer.toggleAnimationLoop(false);
     this.parameterTargets=null;this.clearHighlights();this.clearBadges();this.clearAnnotations();this.clearReview();
@@ -524,7 +526,7 @@ export class CadViewport {
     const retainedSelection=retained.selection;
     const clearSelection=retained.clear;
     this.clearRebuildIndicator();
-    this.presented=false;this.cancelCameraFrame();
+    this.presented=false;this.orbitPivot.end();this.cancelCameraFrame();
     this.clearHighlights();this.clearBadges();this.cancelHover();
     if(revision!==this.revision||workspace!==this.pickingWorkspace)this.parameterTargets=null;
     // References are revision scoped; the owner re-sends whatever survives.
@@ -560,7 +562,7 @@ export class CadViewport {
     this.presented=true;
     const controls=this.viewer.rendered.controls;
     controls.removeChangeListener();
-    controls.addChangeListener(this.queueCameraFrame);
+    controls.addChangeListener(this.cameraChanged);
     this.viewer.scene.add(this.annotationGroup);
     this.viewer.scene.add(this.rulerGroup);
     this.groundGrid.visible=this.grid;
@@ -935,6 +937,15 @@ export class CadViewport {
       if(this.presented)this.viewer.update(true);
     });
   };
+  // The controls report a change before the frame is drawn, so the correction never shows as a jump.
+  private cameraChanged=()=>{
+    if(this.presented)this.orbitPivot.change(this.viewer.camera.getCamera(),this.viewer.rendered.controls.getTarget());
+    this.queueCameraFrame();
+  };
+  private beginOrbit(event:PointerEvent){
+    if(event.isPrimary===false||event.target!==this.viewer.renderer.domElement)return;
+    this.orbitPivot.begin(this.viewer.camera.getCamera(),this.viewer.rendered.controls.getTarget(),this.pickSurface(event)?.world??null);
+  }
   private cancelCameraFrame(){
     if(this.cameraFrame!==null)cancelAnimationFrame(this.cameraFrame);
     this.cameraFrame=null;
@@ -970,7 +981,7 @@ export class CadViewport {
     this.cancelHover();this.setHover(null);
     this.pointerStart = [event.clientX,event.clientY,performance.now()];
     if(!(event.target as Element).closest?.('button,input,select,.tcv_cad_toolbar,.tcv_cad_navigation'))this.showPressMarker(event);
-    if(this.facePicker)return;
+    if(this.facePicker){this.beginOrbit(event);return;}
     // Bambu-style: Shift + left drag draws a selection rectangle. Capture early so
     // the orbit controller does not rotate the view for the same gesture.
     if(event.button===0&&event.shiftKey&&this.parts.length){
@@ -979,7 +990,7 @@ export class CadViewport {
       this.marquee={pointer:event.pointerId,startX:event.clientX,startY:event.clientY,currentX:event.clientX,currentY:event.clientY,active:false,additive:event.metaKey||event.ctrlKey};
       return;
     }
-    if(!this.manipulate||event.button!==0||!this.motion||this.motion.mode!=='manipulate'||this.motion.playback){this.tryRulerDown(event);return;}
+    if(!this.manipulate||event.button!==0||!this.motion||this.motion.mode!=='manipulate'||this.motion.playback){this.tryRulerDown(event);if(!this.rulerDrag)this.beginOrbit(event);return;}
     // Move mode owns primary dragging, including misses. Never silently hand a
     // failed part pick to the camera controller. Topology filters are for inspect.
     event.preventDefault();event.stopPropagation();
@@ -1055,6 +1066,7 @@ export class CadViewport {
   };
   private pointerUp = (event: PointerEvent) => {
     if(this.pressedPointer===event.pointerId)this.clearPressMarker();
+    if(event.isPrimary!==false)this.orbitPivot.end();
     if(!this.presented)return;
     if((event.target as Element).closest?.('.dimension-inspect'))return;
     if(this.finishRulerGesture(event))return;
@@ -1090,6 +1102,7 @@ export class CadViewport {
   };
   private pointerCancel=(event:PointerEvent)=>{
     if(this.pressedPointer===event.pointerId)this.clearPressMarker();
+    if(event.isPrimary!==false)this.orbitPivot.end();
     if(this.rulerDrag?.pointer===event.pointerId){const moved=this.rulerDrag.moved;this.cancelRulerGesture();if(moved){this.syncRuler();this.paintMeasure();}return;}
     if(this.marquee?.pointer===event.pointerId){this.cancelMarquee();return;}
     if(this.drag?.pointer===event.pointerId){const drag=this.drag;this.cancelDrag();this.onJointTarget(drag.joint.id,drag.target,drag.joint.unit,true);if(this.motion)this.applyPoses(this.motion.poses);}
@@ -1317,12 +1330,14 @@ export class CadViewport {
       direction=directions[direction];
     }
     const current=this.viewer.getCameraLocationSettings();
-    const target=new THREE.Vector3(...current.target);
-    const distance=new THREE.Vector3(...current.position).distanceTo(target);
+    const orbited=new THREE.Vector3(...current.target);
+    const distance=new THREE.Vector3(...current.position).distanceTo(orbited);
+    // Presets centre the original orbit center, not where a component orbit left the target.
+    const target=this.orbitPivot.center(orbited);
     const position=new THREE.Vector3(...direction).normalize().multiplyScalar(distance).add(target);
     const rotation=new THREE.Matrix4().lookAt(position,target,new THREE.Vector3(0,0,1));
     const quaternion=new THREE.Quaternion().setFromRotationMatrix(rotation);
-    this.viewer.setCameraLocationSettings(position.toArray(),quaternion.toArray(),current.target as Vec3,null);
+    this.viewer.setCameraLocationSettings(position.toArray(),quaternion.toArray(),target.toArray(),null);
   }
   /** Live camera rotation for chrome that mirrors the view (ViewCube). */
   cameraQuaternion():[number,number,number,number]|null{
