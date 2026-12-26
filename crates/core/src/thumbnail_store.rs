@@ -1,0 +1,117 @@
+//! Rendered model previews kept between app runs.
+//!
+//! Drawing a preview takes milliseconds, but the exact build before it can take
+//! many seconds. A key covers the compiled geometry and the worker executable,
+//! so edits elsewhere in the project keep an entry and a kernel change does not.
+use crate::{mesh_thumbnail::Thumbnail, native::doc::Plan, part_cache, portable};
+use serde_json::json;
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+/// List rows and the large export preview. One build stores both.
+pub(crate) const SIZES: [u32; 2] = [80, 256];
+/// About 70 MB when every model has both sizes.
+const MAX_ENTRIES: usize = 1_000;
+
+/// Identifies a plan's geometry, or `None` when the worker cannot be read.
+pub(crate) fn plan_key(plan: &Plan, worker: &Path) -> Option<String> {
+    let parts: Vec<_> = plan
+        .parts
+        .iter()
+        // `key` also covers the bytes of imported STEP assets.
+        .map(|part| json!([part.id, part.key, part.features]))
+        .collect();
+    let key = json!([
+        "cadpad-thumbnail-v1",
+        part_cache::worker_digest(worker)?,
+        parts,
+        plan.occurrences
+    ]);
+    Some(portable::bytes_hash(key.to_string().as_bytes()))
+}
+
+fn entry(directory: &Path, plan: &str, part: Option<&str>, size: u32) -> PathBuf {
+    let key = portable::bytes_hash(json!([plan, part, size]).to_string().as_bytes());
+    directory.join(format!("{key}.thumb"))
+}
+
+pub(crate) fn load(
+    directory: &Path,
+    plan: &str,
+    part: Option<&str>,
+    size: u32,
+) -> Option<Thumbnail> {
+    let path = entry(directory, plan, part, size);
+    let pixels = fs::read(&path).ok()?;
+    if pixels.len() != size as usize * size as usize * 2 {
+        return None;
+    }
+    // The least recently used entries are removed first.
+    if let Ok(file) = fs::OpenOptions::new().write(true).open(&path) {
+        let _ = file.set_modified(SystemTime::now());
+    }
+    Some(Thumbnail { size, pixels })
+}
+
+/// Keep a preview. A failure only means it is built again.
+pub(crate) fn store(directory: &Path, plan: &str, part: Option<&str>, thumbnail: &Thumbnail) {
+    let write = || -> io::Result<()> {
+        fs::create_dir_all(directory)?;
+        let temporary = directory.join(format!(".{}.tmp", crate::id()));
+        let written = fs::write(&temporary, &thumbnail.pixels).and_then(|()| {
+            crate::platform::rename(&temporary, &entry(directory, plan, part, thumbnail.size))
+        });
+        if written.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        written?;
+        prune(directory, MAX_ENTRIES)
+    };
+    let _ = write();
+}
+
+fn prune(directory: &Path, limit: usize) -> io::Result<()> {
+    let mut entries: Vec<_> = fs::read_dir(directory)?
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|e| e == "thumb"))
+        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+        .collect();
+    if entries.len() > limit {
+        entries.sort();
+        for (_, path) in &entries[..entries.len() - limit] {
+            let _ = fs::remove_file(path);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previews_are_kept_per_target_and_size_and_stay_bounded() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("thumbnails");
+        let thumbnail = Thumbnail {
+            size: 8,
+            pixels: vec![7; 128],
+        };
+        store(&directory, "plan", None, &thumbnail);
+        assert_eq!(load(&directory, "plan", None, 8), Some(thumbnail.clone()));
+        assert_eq!(load(&directory, "plan", Some("a"), 8), None);
+        assert_eq!(load(&directory, "plan", None, 16), None);
+        assert_eq!(load(&directory, "other", None, 8), None);
+
+        fs::write(entry(&directory, "plan", None, 8), [1; 5]).unwrap();
+        assert_eq!(load(&directory, "plan", None, 8), None);
+
+        store(&directory, "plan", Some("a"), &thumbnail);
+        prune(&directory, 1).unwrap();
+        assert_eq!(load(&directory, "plan", Some("a"), 8), Some(thumbnail));
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+    }
+}

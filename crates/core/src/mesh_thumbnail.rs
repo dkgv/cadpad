@@ -1,15 +1,14 @@
 //! Quick STL thumbnails: a CPU z-buffer render with flat shading from a fixed
 //! isometric camera. It never builds topology or keeps the mesh, so it is cheap
-//! enough for picker rows.
+//! enough for picker rows. Every triangle is drawn: leaving some out would open
+//! holes in the surface.
 use crate::{Result, portable};
 
 /// Largest thumbnail edge the renderer accepts, in output pixels.
 pub const MAX_THUMBNAIL_SIZE: u32 = 256;
 const SUPERSAMPLE: usize = 3;
-const MAX_THUMBNAIL_TRIANGLES: usize = 6_000;
 /// Largest edge of a posed (placement) preview, which is shown large.
 pub const MAX_POSED_SIZE: u32 = 512;
-const MAX_POSED_TRIANGLES: usize = 40_000;
 /// Room kept around the highlighted part of a posed preview, as a share of
 /// its largest extent on each side.
 const FOCUS_MARGIN: f64 = 0.6;
@@ -79,42 +78,29 @@ impl Camera {
     }
 }
 
-fn binary_stl_sample(bytes: &[u8]) -> Option<(V3, V3, Vec<[V3; 3]>)> {
-    if bytes.len() < 84 {
-        return None;
+fn include(min: &mut V3, max: &mut V3, triangle: &[V3; 3]) {
+    for point in triangle {
+        for axis in 0..3 {
+            min[axis] = min[axis].min(point[axis]);
+            max[axis] = max[axis].max(point[axis]);
+        }
     }
-    let count = u32::from_le_bytes(bytes[80..84].try_into().ok()?) as usize;
+}
+
+/// Triangle records of a binary STL, or `None` for any other content.
+fn binary_stl_records(bytes: &[u8]) -> Option<&[u8]> {
+    let count = u32::from_le_bytes(bytes.get(80..84)?.try_into().ok()?) as usize;
     let needed = 84usize.checked_add(count.checked_mul(50)?)?;
     if count == 0 || needed > bytes.len() || (bytes.starts_with(b"solid") && needed != bytes.len())
     {
         return None;
     }
-    let stride = (count / MAX_THUMBNAIL_TRIANGLES).max(1);
-    let f32_at = |off: usize| -> f64 {
-        f64::from(f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()))
-    };
-    let mut min = [f64::INFINITY; 3];
-    let mut max = [f64::NEG_INFINITY; 3];
-    let mut sampled = Vec::with_capacity(count.min(MAX_THUMBNAIL_TRIANGLES));
-    for i in (0..count).step_by(stride) {
-        let base = 84 + i * 50 + 12;
-        let tri = [
-            [f32_at(base), f32_at(base + 4), f32_at(base + 8)],
-            [f32_at(base + 12), f32_at(base + 16), f32_at(base + 20)],
-            [f32_at(base + 24), f32_at(base + 28), f32_at(base + 32)],
-        ];
-        for p in tri {
-            if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
-                return None;
-            }
-            for axis in 0..3 {
-                min[axis] = min[axis].min(p[axis]);
-                max[axis] = max[axis].max(p[axis]);
-            }
-        }
-        sampled.push(tri);
-    }
-    Some((min, max, sampled))
+    Some(&bytes[84..needed])
+}
+
+fn record_triangle(record: &[u8]) -> [V3; 3] {
+    let value = |at: usize| f64::from(f32::from_le_bytes(record[at..at + 4].try_into().unwrap()));
+    [12, 24, 36].map(|at| [value(at), value(at + 4), value(at + 8)])
 }
 
 /// Dropping the awaiting request closes the receiver, including while a blocking
@@ -150,30 +136,32 @@ pub(crate) fn render_stl_checked(
     size: u32,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Thumbnail> {
-    if let Some((min, max, sampled)) = binary_stl_sample(bytes) {
-        return render_triangles(min, max, size, check, |emit| {
-            for tri in sampled {
-                emit(tri)?;
-            }
-            Ok(())
-        });
+    if let Some(records) = binary_stl_records(bytes) {
+        let triangles = || records.chunks_exact(50).map(record_triangle);
+        let mut min = [f64::INFINITY; 3];
+        let mut max = [f64::NEG_INFINITY; 3];
+        let mut finite = true;
+        for triangle in triangles() {
+            finite &= triangle.iter().flatten().all(|value| value.is_finite());
+            include(&mut min, &mut max, &triangle);
+        }
+        if finite {
+            return render_triangles(min, max, size, check, |emit| {
+                triangles().try_for_each(&mut *emit)
+            });
+        }
     }
     let summary = portable::visit_stl(bytes, |_| check())?;
-    let stride = (summary.triangles as usize / MAX_THUMBNAIL_TRIANGLES).max(1);
     render_triangles(summary.min, summary.max, size, check, |emit| {
         let mut world = [[0.0; 3]; 3];
         let mut filled = 0;
-        let mut tri_index = 0usize;
         portable::visit_stl(bytes, |point| {
             check()?;
             world[filled] = point;
             filled += 1;
             if filled == 3 {
                 filled = 0;
-                if tri_index.is_multiple_of(stride) {
-                    emit(world)?;
-                }
-                tri_index += 1;
+                emit(world)?;
             }
             Ok(())
         })
@@ -201,43 +189,32 @@ pub(crate) fn render_indexed_checked(
             f64::from(f32::from_le_bytes(slice[8..12].try_into().ok()?)),
         ])
     };
-    let total_tris: usize = meshes.iter().map(|&(_, tris)| tris.len() / 12).sum();
-    let stride = total_tris.div_ceil(MAX_THUMBNAIL_TRIANGLES).max(1);
+    let triangles = || {
+        meshes.iter().flat_map(|&(verts, tris)| {
+            tris.chunks_exact(12).filter_map(move |chunk| {
+                let corner = |at: usize| {
+                    let index = u32::from_le_bytes(chunk[at..at + 4].try_into().unwrap());
+                    vertex(verts, index as usize)
+                };
+                Some([corner(0)?, corner(4)?, corner(8)?])
+            })
+        })
+    };
     let mut min = [f64::INFINITY; 3];
     let mut max = [f64::NEG_INFINITY; 3];
-    let mut sampled = Vec::with_capacity(total_tris.min(MAX_THUMBNAIL_TRIANGLES));
-    let mut tri_index = 0usize;
-    for &(verts, tris) in meshes {
-        let skip = (stride - tri_index % stride) % stride;
-        for chunk in tris.chunks_exact(12).skip(skip).step_by(stride) {
-            let i0 = u32::from_le_bytes(chunk[0..4].try_into().unwrap()) as usize;
-            let i1 = u32::from_le_bytes(chunk[4..8].try_into().unwrap()) as usize;
-            let i2 = u32::from_le_bytes(chunk[8..12].try_into().unwrap()) as usize;
-            if let (Some(a), Some(b), Some(c)) =
-                (vertex(verts, i0), vertex(verts, i1), vertex(verts, i2))
-            {
-                for p in [a, b, c] {
-                    for axis in 0..3 {
-                        min[axis] = min[axis].min(p[axis]);
-                        max[axis] = max[axis].max(p[axis]);
-                    }
-                }
-                sampled.push([a, b, c]);
-            }
-        }
-        tri_index += tris.len() / 12;
+    let mut empty = true;
+    for triangle in triangles() {
+        include(&mut min, &mut max, &triangle);
+        empty = false;
     }
-    if sampled.is_empty() {
+    if empty {
         return Err(crate::Error::domain(
             "INVALID_GEOMETRY",
             "Mesh has no triangles",
         ));
     }
     render_triangles(min, max, size, check, |emit| {
-        for tri in sampled {
-            emit(tri)?;
-        }
-        Ok(())
+        triangles().try_for_each(&mut *emit)
     })
 }
 
@@ -467,41 +444,27 @@ pub(crate) fn render_posed_checked(
             high >= lo[axis] && low <= hi[axis]
         }),
     };
-    let per_part = (MAX_POSED_TRIANGLES / parts.len().max(1)).max(1);
     let mut min = [f64::INFINITY; 3];
     let mut max = [f64::NEG_INFINITY; 3];
-    let mut triangles: Vec<([V3; 3], bool)> = Vec::new();
+    let mut empty = true;
     for part in parts {
-        // Only triangles in view count against the budget.
-        let mut count = 0usize;
-        each(part, &mut |t| {
-            count += inside(&t) as usize;
-            Ok(())
-        })?;
-        let stride = (count / per_part).max(1);
-        let mut index = 0usize;
-        each(part, &mut |t| {
-            if !inside(&t) {
+        each(part, &mut |mut triangle| {
+            if !inside(&triangle) {
                 return Ok(());
             }
-            if index.is_multiple_of(stride) {
-                for p in t {
+            if let Some((lo, hi)) = &focus {
+                for point in &mut triangle {
                     for axis in 0..3 {
-                        let value = match &focus {
-                            Some((lo, hi)) => p[axis].clamp(lo[axis], hi[axis]),
-                            None => p[axis],
-                        };
-                        min[axis] = min[axis].min(value);
-                        max[axis] = max[axis].max(value);
+                        point[axis] = point[axis].clamp(lo[axis], hi[axis]);
                     }
                 }
-                triangles.push((t, part.highlighted));
             }
-            index += 1;
+            include(&mut min, &mut max, &triangle);
+            empty = false;
             Ok(())
         })?;
     }
-    if triangles.is_empty() {
+    if empty {
         return Err(crate::Error::domain(
             "INVALID_GEOMETRY",
             "Mesh has no triangles",
@@ -545,23 +508,24 @@ pub(crate) fn render_posed_checked(
     // highlighted one (so the rasterizer's depth test decides both).
     let mut depth = vec![f64::NEG_INFINITY; render * render];
     let mut shade = vec![0u8; render * render];
-    for (world, highlighted) in &triangles {
-        check()?;
-        let screen = [
-            to_screen(world[0]),
-            to_screen(world[1]),
-            to_screen(world[2]),
-        ];
-        let normal = normalize(cross(sub(world[1], world[0]), sub(world[2], world[0])));
-        let lit = dot(normal, camera.light).abs();
-        let level = (1.0 + 126.0 * lit).round().clamp(1.0, 127.0) as u8;
-        rasterize(
-            &screen,
-            level + if *highlighted { 127 } else { 0 },
-            render,
-            &mut depth,
-            &mut shade,
-        );
+    for part in parts {
+        let tint = if part.highlighted { 127 } else { 0 };
+        each(part, &mut |world| {
+            if !inside(&world) {
+                return Ok(());
+            }
+            let normal = normalize(cross(sub(world[1], world[0]), sub(world[2], world[0])));
+            let lit = dot(normal, camera.light).abs();
+            let level = (1.0 + 126.0 * lit).round().clamp(1.0, 127.0) as u8;
+            rasterize(
+                &world.map(to_screen),
+                level + tint,
+                render,
+                &mut depth,
+                &mut shade,
+            );
+            Ok(())
+        })?;
     }
     let size = size as usize;
     let samples = (SUPERSAMPLE * SUPERSAMPLE) as u32;
@@ -651,6 +615,55 @@ mod tests {
         shades.sort_unstable();
         shades.dedup();
         assert!(shades.len() >= 3, "{shades:?}");
+    }
+
+    /// A flat square of `steps` × `steps` × 2 triangles.
+    fn dense_square(steps: usize) -> Vec<[V3; 3]> {
+        let at = |x: usize, y: usize| [x as f64, y as f64, 0.0];
+        (0..steps * steps)
+            .flat_map(|cell| {
+                let (x, y) = (cell % steps, cell / steps);
+                let (a, b) = (at(x, y), at(x + 1, y));
+                let (c, d) = (at(x + 1, y + 1), at(x, y + 1));
+                [[a, b, c], [a, c, d]]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dense_meshes_are_drawn_without_holes() {
+        let coarse = render_stl_thumbnail(&binary_stl(&dense_square(1)), 64).unwrap();
+        let covered = |pixels: &[u8]| pixels.chunks(2).filter(|p| p[1] == 255).count();
+        let expected = covered(&coarse.pixels);
+
+        let square = dense_square(200);
+        let stl = render_stl_thumbnail(&binary_stl(&square), 64).unwrap();
+        assert_eq!(covered(&stl.pixels), expected);
+
+        let vertices: Vec<u8> = square
+            .iter()
+            .flatten()
+            .flatten()
+            .flat_map(|value| (*value as f32).to_le_bytes())
+            .collect();
+        let indices: Vec<u8> = (0..square.len() as u32 * 3)
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let indexed = render_indexed_mesh_thumbnail(&[(&vertices, &indices)], 64).unwrap();
+        assert_eq!(covered(&indexed.pixels), expected);
+
+        let posed = |triangles: &[[V3; 3]]| {
+            let bytes = binary_stl(triangles);
+            let part = PosedStl {
+                bytes: &bytes,
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                translation: [0.0; 3],
+                highlighted: false,
+            };
+            let picture = render_posed_stl_thumbnail(&[part], 64).unwrap();
+            picture.pixels.chunks(3).filter(|p| p[1] == 255).count()
+        };
+        assert_eq!(posed(&square), posed(&dense_square(1)));
     }
 
     #[test]

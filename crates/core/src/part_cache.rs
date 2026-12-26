@@ -31,7 +31,7 @@ impl Drop for Offer {
 }
 
 /// Content digest of the worker executable, read again only when it changes.
-fn worker_digest(executable: &Path) -> Option<String> {
+pub(crate) fn worker_digest(executable: &Path) -> Option<String> {
     static LAST: Mutex<Option<(WorkerBinary, String)>> = Mutex::new(None);
     let binary = WorkerBinary::capture(executable)?;
     let mut last = LAST.lock().unwrap();

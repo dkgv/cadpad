@@ -511,6 +511,28 @@ impl Core {
         Ok(created.path)
     }
 
+    /// Write an STL into a saved project as a new model file. Existing files are never replaced.
+    pub async fn create_mesh_model(
+        &self,
+        workspace_id: String,
+        path: String,
+        bytes: Vec<u8>,
+    ) -> Result<String> {
+        validate_project_path(&path)?;
+        if portable::model_file_format(&path) != Some("stl") {
+            return Err(Error::domain(
+                "INVALID_REQUEST",
+                "New mesh models must end in .stl",
+            ));
+        }
+        self.edit_project_folder(&workspace_id, "local-user", move |root| {
+            crate::stl_model::validate_stl(&bytes)?;
+            native::create_file(root, &path, &bytes)?;
+            Ok(path)
+        })
+        .await
+    }
+
     pub(crate) async fn create_project_model(
         &self,
         args: CreateModel,

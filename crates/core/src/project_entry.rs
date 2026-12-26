@@ -1,5 +1,5 @@
 //! Desktop-authorized entry adapters. Analysis parses source without running it.
-use crate::{Core, Error, Result, portable};
+use crate::{Core, Error, Result, portable, thumbnail_store};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -13,6 +13,15 @@ pub(crate) type ThumbnailCache = std::collections::VecDeque<(String, ThumbnailCe
 
 type ScanCell = tokio::sync::OnceCell<portable::Loaded>;
 pub(crate) type ThumbnailScans = std::collections::HashMap<PathBuf, std::sync::Weak<ScanCell>>;
+
+fn thumbnail_reply(path: &str, thumb: &crate::mesh_thumbnail::Thumbnail) -> Value {
+    use base64::Engine;
+    json!({
+        "path": path,
+        "size": thumb.size,
+        "pixels": base64::engine::general_purpose::STANDARD.encode(&thumb.pixels),
+    })
+}
 
 fn model_file_asset(entry: &str) -> String {
     if let Some(asset) = entry.strip_prefix("assets/") {
@@ -53,6 +62,20 @@ fn set_builder_entry(inputs: &mut crate::Inputs, adapter: String) {
     };
     inputs.files.insert(name.clone(), adapter);
     inputs.entry_point = name;
+}
+
+/// Path of the mesh inside an untitled model made by `create_mesh_workspace`.
+pub const UNTITLED_MESH_ENTRY: &str = "assets/model.stl";
+
+/// Inputs of a model that only shows the stored STL blob `digest`.
+pub(crate) fn mesh_inputs(digest: String) -> Result<crate::Inputs> {
+    let asset = model_file_asset(UNTITLED_MESH_ENTRY);
+    let adapter = model_file_adapter(UNTITLED_MESH_ENTRY, &asset, "stl")?;
+    let mut inputs = crate::Inputs::default();
+    inputs.files.clear();
+    inputs.assets.insert(asset, digest);
+    set_builder_entry(&mut inputs, adapter);
+    Ok(inputs)
 }
 
 pub(crate) fn model_entry_asset(inputs: &crate::Inputs) -> Option<(String, String, &'static str)> {
@@ -870,6 +893,16 @@ impl Core {
     ) -> Result<Value> {
         let root = self.requirement_owner(workspace).await?;
         let entry = path.split('#').next().unwrap_or(path);
+        // Nothing is on disk yet for an unsaved model: draw what it built.
+        if self.workspace_metadata(&root).await?[&root]
+            .stored
+            .project
+            .is_none()
+        {
+            return self
+                .render_project_thumbnail(workspace, path, size, None, None)
+                .await;
+        }
         if entry.to_ascii_lowercase().ends_with(".stl") {
             let bytes = self.read_project_mesh(&root, entry, "preview").await?;
             let key = format!("stl:{}:{size}", portable::bytes_hash(&bytes));
@@ -884,15 +917,6 @@ impl Core {
             let mut reply = result.clone();
             reply["path"] = json!(path);
             return Ok(reply);
-        }
-        if self.workspace_metadata(&root).await?[&root]
-            .stored
-            .project
-            .is_none()
-        {
-            return self
-                .render_project_thumbnail(workspace, path, size, None, None)
-                .await;
         }
         let directory = self.project_directory(&root).await?;
         let scan = {
@@ -1000,10 +1024,45 @@ impl Core {
         let (builder, part) = target
             .split_once('/')
             .map_or((target, None), |(b, p)| (b, Some(p)));
+        if !crate::native::project::is_native_path(entry) {
+            return Err(crate::legacy_python_error());
+        }
+        let source = inputs.files.get(entry).ok_or_else(|| {
+            Error::domain(
+                "NOT_FOUND",
+                "The native model is no longer in this revision",
+            )
+        })?;
+        let document = crate::native::Document::parse(source.as_bytes())?;
+        let plan = crate::native::project::compile_entry(&document, entry, &inputs)?.plan;
+        let config = crate::native::worker_config(&self.config).ok_or_else(|| {
+            Error::domain(
+                "WORKER_UNAVAILABLE",
+                "Native previews require the native worker",
+            )
+        })?;
+        let size = size.clamp(8, crate::mesh_thumbnail::MAX_THUMBNAIL_SIZE);
+        let store = self.root.join("thumbnails");
+        let (plan, plan_key, stored) = {
+            let (store, part) = (store.clone(), part.map(str::to_owned));
+            let executable = config.executable.clone();
+            tokio::task::spawn_blocking(move || {
+                let key = thumbnail_store::plan_key(&plan, &executable);
+                let stored = key
+                    .as_deref()
+                    .and_then(|key| thumbnail_store::load(&store, key, part.as_deref(), size));
+                (plan, key, stored)
+            })
+            .await
+            .map_err(|_| Error::domain("IO_ERROR", "Could not read stored previews"))?
+        };
+        if let Some(thumb) = stored {
+            return Ok(thumbnail_reply(path, &thumb));
+        }
         // One build publishes every part of a builder, so the model row and each
-        // of its part rows share a single interpreter and build.
+        // of its part rows share a single worker and build.
         let key = portable::bytes_hash(&serde_json::to_vec(&(
-            fingerprint,
+            plan_key.as_deref().unwrap_or(fingerprint),
             asset,
             entry,
             builder,
@@ -1012,13 +1071,7 @@ impl Core {
         let meshes = self
             .thumbnail_cell(key)
             .await
-            .get_or_try_init(|| async {
-                if !crate::native::project::is_native_path(entry) {
-                    return Err(crate::legacy_python_error());
-                }
-                self.build_native_thumbnail_meshes(entry, inputs, directory, part)
-                    .await
-            })
+            .get_or_try_init(|| self.build_native_thumbnail_meshes(&config, &plan, directory))
             .await?
             .clone();
         use base64::Engine;
@@ -1048,61 +1101,52 @@ impl Core {
                 combined
             }
         };
+        let part = part.map(str::to_owned);
         let thumb = crate::mesh_thumbnail::background(move |check| {
-            crate::mesh_thumbnail::render_stl_checked(&bytes, size, check)
+            let thumb = crate::mesh_thumbnail::render_stl_checked(&bytes, size, check)?;
+            if let Some(key) = plan_key {
+                thumbnail_store::store(&store, &key, part.as_deref(), &thumb);
+                // The other size would otherwise need this build again.
+                for other in thumbnail_store::SIZES {
+                    if other != size {
+                        let other = crate::mesh_thumbnail::render_stl_checked(&bytes, other, check)?;
+                        thumbnail_store::store(&store, &key, part.as_deref(), &other);
+                    }
+                }
+            }
+            Ok(thumb)
         })
         .await?;
-        Ok(
-            json!({"path":path, "size":thumb.size, "pixels":base64::engine::general_purpose::STANDARD.encode(thumb.pixels)}),
-        )
+        Ok(thumbnail_reply(path, &thumb))
     }
 
     /// Native preview through the pure-Rust native worker. No Python interpretation.
     async fn build_native_thumbnail_meshes(
         &self,
-        entry: &str,
-        inputs: crate::Inputs,
+        config: &crate::WorkerConfig,
+        plan: &crate::native::doc::Plan,
         directory: PathBuf,
-        part: Option<&str>,
     ) -> Result<Value> {
-        let source = inputs.files.get(entry).ok_or_else(|| {
-            Error::domain(
-                "NOT_FOUND",
-                "The native model is no longer in this revision",
-            )
-        })?;
-        let document = crate::native::Document::parse(source.as_bytes())?;
-        let compiled = crate::native::project::compile_entry(&document, entry, &inputs)?;
-        let config = crate::native::worker_config(&self.config).ok_or_else(|| {
-            Error::domain(
-                "WORKER_UNAVAILABLE",
-                "Native previews require the native worker",
-            )
-        })?;
         let (_send, cancel) = tokio::sync::watch::channel(false);
         let (admission, slot) = self.native_construction(cancel.clone()).await?;
         let scratch = tempfile::tempdir()?;
+        let cache = scratch.path().join("cache");
         let mut worker =
-            crate::Worker::spawn_admitted(&config, scratch.path().join("cache"), None, admission)
-                .await?;
-        let result = async {
-            worker
-                .request(
-                    "native-thumbnail",
-                    "build",
-                    json!({"plan":compiled.plan,"generate_mesh":false,"source_root":directory}),
-                    cancel.clone(),
-                )
-                .await?;
-            let thumbnail = match part {
-                Some(part) => json!({"instance_id": part}),
-                None => json!({}),
-            };
-            worker
-                .request("native-thumbnail", "thumbnail", thumbnail, cancel)
-                .await
-        }
-        .await;
+            crate::Worker::spawn_admitted(config, cache.clone(), None, admission).await?;
+        let mut params = json!({"plan":plan,"generate_mesh":false,"source_root":directory});
+        let parts = self.offer_parts(&cache, &mut params).await;
+        let built = worker
+            .request("native-thumbnail", "build", params, cancel.clone())
+            .await;
+        self.collect_parts(parts).await;
+        let result = match built {
+            Ok(_) => {
+                worker
+                    .request("native-thumbnail", "thumbnail", json!({}), cancel)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
         let _ = worker.stop().await;
         drop(slot);
         Ok(result?["data"].clone())

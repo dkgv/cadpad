@@ -1932,6 +1932,81 @@ impl Core {
         Ok(workspace_id)
     }
 
+    /// An untitled model that shows one STL mesh, built and ready to display.
+    /// A native document cannot hold a mesh, so the STL file itself is the model
+    /// entry, exactly as when a project's STL is opened.
+    pub async fn create_mesh_workspace(
+        &self,
+        actor: &str,
+        title: &str,
+        bytes: Vec<u8>,
+    ) -> Result<String> {
+        let bytes = blocking(move || {
+            crate::stl_model::validate_stl(&bytes)?;
+            Ok(bytes)
+        })
+        .await?;
+        let workspace_id = self.create_workspace(actor).await?;
+        let built = self
+            .build_mesh_workspace(&workspace_id, actor, title, bytes)
+            .await;
+        if let Err(failure) = built {
+            let _ = self.forget_workspace(&workspace_id).await;
+            return Err(failure);
+        }
+        Ok(workspace_id)
+    }
+
+    async fn build_mesh_workspace(
+        &self,
+        workspace_id: &str,
+        actor: &str,
+        title: &str,
+        bytes: Vec<u8>,
+    ) -> Result<()> {
+        let (base_revision, draft) = {
+            // The blob must not be collected before the draft that uses it is durable.
+            let _publication = self.blob_publication.read().await;
+            let digest = self.store_asset_blob(bytes).await?;
+            let inputs = crate::project_entry::mesh_inputs(digest)?;
+            self.validate_asset_budget(&inputs).await?;
+            crate::portable::validate_inputs(&inputs)?;
+            let mut workspaces = self.workspace(workspace_id).await?;
+            let ws = workspaces
+                .get_mut(workspace_id)
+                .ok_or_else(|| Error::domain("APP_UNAVAILABLE", "Unknown workspace"))?;
+            let base_revision = ws.stored.current.clone();
+            let draft = Self::input_draft(inputs, &base_revision, actor);
+            let mut next = ws.stored.clone();
+            next.title = Some(title.to_string());
+            next.drafts.insert(draft.id.clone(), draft.clone());
+            self.persist(&next).await?;
+            ws.stored = next;
+            (base_revision, draft)
+        };
+        let job = self
+            .build(workspace_id, &base_revision, &draft.id, actor)
+            .await?;
+        let job = self
+            .wait_job(
+                workspace_id,
+                &job.id,
+                std::time::Duration::from_secs(180),
+                actor,
+            )
+            .await?;
+        if job.state != crate::JobState::Succeeded {
+            return Err(Error::domain(
+                "BUILD_FAILED",
+                job.diagnostics["message"]
+                    .as_str()
+                    .unwrap_or("The mesh could not be displayed")
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Open a native document as a staged revision. The document is validated
     /// and compiled before any OCCT worker starts.
     pub async fn open_native(&self, entry: &Path, actor: &str) -> Result<OpenedProject> {

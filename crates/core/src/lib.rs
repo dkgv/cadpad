@@ -45,6 +45,7 @@ mod native_views;
 pub mod obj;
 pub mod origins;
 mod part_cache;
+mod thumbnail_store;
 pub mod paths;
 pub mod placements;
 pub mod platform;

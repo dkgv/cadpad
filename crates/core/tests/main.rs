@@ -17,6 +17,7 @@ mod kinematics;
 mod malformed_projects;
 mod mesh_edit_steps;
 mod mesh_extend_edits;
+mod mesh_models;
 mod mesh_reconcile;
 mod mesh_selection_edits;
 mod mesh_step_edits;
