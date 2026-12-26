@@ -109,6 +109,13 @@ mod tests {
         fs::write(entry(&directory, "plan", None, 8), [1; 5]).unwrap();
         assert_eq!(load(&directory, "plan", None, 8), None);
 
+        // Both writes can fall into one timestamp tick, which leaves the order open.
+        fs::File::options()
+            .write(true)
+            .open(entry(&directory, "plan", None, 8))
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
         store(&directory, "plan", Some("a"), &thumbnail);
         prune(&directory, 1).unwrap();
         assert_eq!(load(&directory, "plan", Some("a"), 8), Some(thumbnail));

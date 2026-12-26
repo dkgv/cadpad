@@ -63,7 +63,7 @@ fn probe(cache: &Path, outside: &Path) {
         "publish": error(publish()),
         "threads": std::thread::Builder::new().name("part".into()).spawn(|| 7).unwrap().join().unwrap(),
         "parallelism": std::thread::available_parallelism().map_or(0, usize::from),
-        "home": std::env::home_dir().map(|home| home.starts_with(cache.canonicalize().unwrap())),
+        "home": std::env::home_dir().map(|home| home.starts_with(resolved(cache))),
         "random": uuid::Uuid::new_v4().to_string(),
         // Must not.
         "escapes": {
@@ -106,6 +106,17 @@ fn probe(cache: &Path, outside: &Path) {
     fs::rename(cache.join("report.partial"), cache.join(REPORT)).unwrap();
     // Stay alive so the test can check what the worker's leases still protect.
     std::thread::sleep(Duration::from_secs(60));
+}
+
+/// The cache as the host spells it in the worker's environment.
+fn resolved(cache: &Path) -> PathBuf {
+    // An AppContainer may not ask Windows for the canonical path, and the host
+    // passes the ordinary form of the path it resolved itself.
+    if cfg!(windows) {
+        std::env::current_dir().unwrap()
+    } else {
+        cache.canonicalize().unwrap()
+    }
 }
 
 #[cfg(unix)]

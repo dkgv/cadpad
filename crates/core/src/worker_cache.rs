@@ -210,7 +210,10 @@ mod tests {
         let mut pids = Vec::new();
         for id in [&visible, &hidden] {
             let marker = temp.path().join(format!("{id}.pid"));
-            let code = format!("echo $$ > '{}'; exec sleep 30", marker.display());
+            let code = format!(
+                "echo $$ > '{0}.partial'; mv '{0}.partial' '{0}'; exec sleep 30",
+                marker.display()
+            );
             config.args = vec!["-c".into(), code];
             let worker = crate::Worker::spawn(&config, temp.path().join(id))
                 .await
@@ -227,6 +230,7 @@ mod tests {
             pids.push(
                 std::fs::read_to_string(marker)
                     .unwrap()
+                    .trim()
                     .parse::<i32>()
                     .unwrap(),
             );

@@ -263,6 +263,13 @@ mod tests {
         assert!(links(root, &models, &edited)["part.stl"].stale);
         // STL overwritten with other bytes of the same length.
         fs::write(root.join("part.stl"), b"solid y\nendsolid y\n").unwrap();
+        // Both writes can fall into one millisecond, which looks unchanged.
+        fs::File::options()
+            .write(true)
+            .open(root.join("part.stl"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))
+            .unwrap();
         assert!(links(root, &models, &sources)["part.stl"].stale);
         // Source removed: no link.
         assert!(links(root, &models, &BTreeMap::new()).is_empty());

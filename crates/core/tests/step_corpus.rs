@@ -1462,14 +1462,15 @@ fn open_edges(topology: &Topology, solid_id: usize) -> usize {
 #[test]
 fn occt_curved_solids_are_watertight_and_measure_correctly() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/kernel/step_surfaces");
-    for (name, volume, area) in [
+    let solids = [
         ("cylinder", 1696.4600329384882, 791.681348704665),
         ("sphere", 523.598775598299, 314.1592653589792),
         ("torus", 1598.8759129765344, 1065.9172753177209),
         ("cone_tip", 314.15926535876827, 282.74333882297793),
         // Fillets, holes and arcs of a few hundredths of a millimetre.
         ("tiny_bracket", 0.10001468376117906, 2.4520393941100256),
-    ] {
+    ];
+    let check = |(name, volume, area): (&str, f64, f64)| {
         let text = std::fs::read(root.join(format!("{name}.step"))).expect("fixture");
         let topology = healed(&text);
         assert_eq!(topology.solids.len(), 1, "{name}");
@@ -1479,7 +1480,12 @@ fn occt_curved_solids_are_watertight_and_measure_correctly() {
         assert!(volume_error < 2e-3, "{name}: volume off by {volume_error:.2e}");
         assert!(area_error < 1e-3, "{name}: area off by {area_error:.2e}");
         assert_eq!(open_edges(&topology, 0), 0, "{name}: open edges");
-    }
+    };
+    std::thread::scope(|scope| {
+        for solid in solids {
+            scope.spawn(move || check(solid));
+        }
+    });
 }
 
 /// `FACE_BOUND`s may list a hole before the outer boundary.
