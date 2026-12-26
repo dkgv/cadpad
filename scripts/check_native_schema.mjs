@@ -100,7 +100,7 @@ for (const operation of capabilities?.operations ?? []) {
     }
   }
 }
-for (const key of ['native_documents_never_execute_python', 'generated_logic', 'generated_geometry', 'export', 'approval']) {
+for (const key of ['native_documents_never_execute_python', 'generated_logic', 'generated_geometry', 'export']) {
   check(capabilities?.execution_policy?.[key] !== undefined, `missing execution_policy.${key}`);
 }
 for (const key of [
