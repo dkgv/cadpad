@@ -624,3 +624,90 @@ fn native_files_open_with_the_native_builder() {
     assert!(model_builder("parts/knob.py", None).is_err());
     assert!(model_builder("../screw.cadpad", None).is_err());
 }
+
+#[test]
+fn native_schema_is_an_overview_until_details_are_asked_for() {
+    let size = |value: &Value| value.to_string().len();
+    let overview = native_schema_reply(None, None).unwrap();
+    assert!(size(&overview) < 20_000, "{}", size(&overview));
+    assert!(overview.get("schema").is_none());
+    let operations = overview["capabilities"]["operations"].as_array().unwrap();
+    assert_eq!(operations.len(), crate::native::registry::OPERATIONS.len());
+    let cylinder = operations.iter().find(|item| item["kind"] == "cylinder").unwrap();
+    assert_eq!(cylinder["params"]["diameter"], "length, required");
+    let axis = cylinder["params"]["axis"].as_str().unwrap();
+    assert!(axis.starts_with("axis, default \"z\", one of "), "{axis}");
+
+    // Everything a detailed reply refers to is in it.
+    let detail = native_schema_reply(Some("extrude, fillet"), None).unwrap();
+    assert!(size(&detail) < 20_000, "{}", size(&detail));
+    let described = detail["capabilities"]["operations"].as_array().unwrap();
+    assert_eq!(described.len(), 2);
+    assert!(described[0]["examples"].is_array());
+    assert_eq!(detail["schema"]["features"].as_array().unwrap().len(), 2);
+    assert!(detail["schema"]["$defs"]["profile"].is_object());
+
+    for section in overview["sections"].as_array().unwrap() {
+        let section = section.as_str().unwrap();
+        let reply = native_schema_reply(None, Some(section)).unwrap();
+        let mut names = Vec::new();
+        schema_references(&reply["schema"], &mut names);
+        for name in names {
+            assert!(reply["schema"]["$defs"][&name].is_object(), "{section} lacks {name}");
+        }
+    }
+    let generators = native_schema_reply(None, Some("generators")).unwrap();
+    assert!(generators["capabilities"]["generators"]["helpers"].is_object());
+    assert!(generators["capabilities"]["generator_examples"].is_object());
+
+    for (operation, section, listed) in [
+        (Some("extrood"), None, "extrude"),
+        (None, Some("mats"), "mate"),
+    ] {
+        let error = native_schema_reply(operation, section).unwrap_err();
+        assert_eq!(error.code(), "INVALID_REQUEST");
+        assert!(error.to_string().contains(listed), "{error}");
+    }
+    eprintln!("overview {} extrude+fillet {} generators {}", size(&overview), size(&detail), size(&generators));
+}
+
+#[test]
+fn a_large_model_opens_as_an_outline_with_every_id() {
+    let outline = super::exec::document_outline(&json!({
+        "schema": "cadpad.native/1", "version": 0, "name": "Clamp", "description": "", "units": "mm",
+        "parameters": {
+            "bore": {"value": 8.6, "unit": "mm", "minimum": 8.2, "description": "long text"},
+            "swing": {"expression": "bore * 2", "unit": "deg"},
+        },
+        "parts": [
+            {"id": "part:arm", "name": "arm", "features": [
+                {"id": "feat:body", "kind": "extrude", "operation": "add", "params": {"depth": 4}},
+                {"id": "feat:round", "kind": "fillet", "suppressed": true, "params": {}},
+            ]},
+            {"id": "part:pin", "name": "pin", "link": {"path": "pin.cadpad"}, "features": []},
+        ],
+        "occurrences": [
+            {"id": "occ:arm", "name": "arm", "part": "part:arm", "position": [0, 0, "bore"], "rotation": [], "visible": true},
+            {"id": "occ:pin", "name": "pin", "part": "part:pin", "position": [], "visible": false},
+        ],
+        "mates": [{"id": "mate:hinge", "kind": "revolute"}],
+        "generators": {"gen:teeth": {"source": "long"}},
+        "constraints": [],
+    }));
+    assert_eq!(
+        outline,
+        json!({
+            "name": "Clamp", "description": "", "units": "mm",
+            "parameters": {"bore": "8.6 mm", "swing": "bore * 2 deg"},
+            "parts": [
+                {"id": "part:arm", "name": "arm", "features": ["feat:body extrude add", "feat:round fillet (suppressed)"]},
+                {"id": "part:pin", "name": "pin", "link": {"path": "pin.cadpad"}, "features": []},
+            ],
+            "occurrences": [
+                {"id": "occ:arm", "part": "part:arm", "position": [0, 0, "bore"]},
+                {"id": "occ:pin", "part": "part:pin", "visible": false},
+            ],
+            "also_has": {"mates": ["mate:hinge"], "generators": ["gen:teeth"]},
+        })
+    );
+}

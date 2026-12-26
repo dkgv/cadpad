@@ -885,7 +885,7 @@ async fn typed_native_edits_and_schema_are_served_to_agents() {
         .dispatch(
             &context,
             "native_schema",
-            json!({"operation":"hole_pattern"}),
+            json!({"operation":"hole_pattern","section":"document"}),
         )
         .await
         .unwrap();
@@ -1221,6 +1221,13 @@ async fn linked_parts_name_their_component_file_part_and_feature() {
         full["component_sources"],
         json!({"part:one": source, "part:lib/part:pin": source})
     );
+    assert!(full.get("plan").is_none(), "the plan is only sent when asked for");
+    let planned = call(
+        "get_native_document",
+        json!({"workspace_id": view, "revision": revision, "plan": true}),
+    )
+    .await;
+    assert!(planned["plan"]["parts"].is_array());
     for (filter, expected) in [
         (
             json!({"occurrence": "occ:one"}),

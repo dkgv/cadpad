@@ -479,25 +479,7 @@ impl Core {
             }
             "native_schema" => {
                 let args: NativeSchemaArgs = parse(arguments)?;
-                let mut reply = json!({
-                    "schema": crate::native::schema(),
-                    "capabilities": native_capabilities(),
-                    "document_version": crate::native::doc::VERSION,
-                    "plan_version": crate::native::doc::PLAN_VERSION,
-                    "tool_schema_version": NATIVE_TOOL_SCHEMA_VERSION,
-                    "capability_switches": capability_switches(),
-                });
-                if let Some(operation) = args.operation {
-                    reply["capabilities"]["operations"] = reply["capabilities"]["operations"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|item| item["kind"] == operation)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .into();
-                }
-                Ok(reply)
+                native_schema_reply(args.operation.as_deref(), args.section.as_deref())
             }
             "get_native_document" => {
                 let args: NativeDocumentArgs = parse(arguments)?;
@@ -516,7 +498,11 @@ impl Core {
                 let mut reply = self
                     .native_document_targeted(&args.workspace_id, &args.revision, &filter)
                     .await?;
-                reply["capabilities"] = native_capabilities();
+                if !args.plan.unwrap_or(false)
+                    && let Some(reply) = reply.as_object_mut()
+                {
+                    reply.remove("plan");
+                }
                 Ok(reply)
             }
             "native_graph" => {
@@ -535,17 +521,14 @@ impl Core {
                 };
                 let offset = args.offset.unwrap_or(0);
                 let limit = args.limit.unwrap_or(100);
-                let mut reply = self
-                    .native_graph_targeted(
-                        &args.workspace_id,
-                        &args.revision,
-                        offset,
-                        limit,
-                        &filter,
-                    )
-                    .await?;
-                reply["capabilities"] = native_capabilities();
-                Ok(reply)
+                self.native_graph_targeted(
+                    &args.workspace_id,
+                    &args.revision,
+                    offset,
+                    limit,
+                    &filter,
+                )
+                .await
             }
             "edit_native" => {
                 let args: EditNativeArgs = parse(arguments)?;
@@ -1709,6 +1692,111 @@ pub(super) fn stl_face_triangles(
     ))
 }
 
+/// Opening a model replies with its whole document up to this many bytes.
+const MAX_OPENED_DOCUMENT: usize = 8 * 1024;
+
+/// What a document contains, by the IDs that reads and edits take.
+pub(super) fn document_outline(document: &Value) -> Value {
+    let named = |item: &Value, keys: &[&str]| {
+        let mut kept = serde_json::Map::new();
+        for key in keys {
+            let empty = match &item[*key] {
+                Value::Null => true,
+                Value::Array(items) => items.is_empty(),
+                Value::Bool(value) => *value == (*key == "visible"),
+                _ => false,
+            };
+            if !empty {
+                kept.insert((*key).to_owned(), item[*key].clone());
+            }
+        }
+        kept
+    };
+    let text = |value: &Value| value.as_str().map_or_else(|| value.to_string(), str::to_owned);
+    let mut outline = named(document, &["name", "description", "units"]);
+    let parameters: serde_json::Map<String, Value> = document["parameters"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(name, parameter)| {
+            let value = ["expression", "value"]
+                .iter()
+                .map(|key| &parameter[*key])
+                .find(|value| !value.is_null())
+                .map_or_else(String::new, text);
+            let unit = parameter["unit"].as_str().unwrap_or_default();
+            (name.clone(), json!(format!("{value} {unit}").trim()))
+        })
+        .collect();
+    outline.insert("parameters".into(), Value::Object(parameters));
+    let parts: Vec<Value> = document["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|part| {
+            let mut kept = named(part, &["id", "name", "material", "link"]);
+            let features: Vec<String> = part["features"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|feature| {
+                    let mut line = text(&feature["id"]);
+                    for key in ["kind", "operation"] {
+                        if let Some(word) = feature[key].as_str() {
+                            line.push(' ');
+                            line.push_str(word);
+                        }
+                    }
+                    if feature["suppressed"] == true {
+                        line.push_str(" (suppressed)");
+                    }
+                    line
+                })
+                .collect();
+            kept.insert("features".into(), json!(features));
+            Value::Object(kept)
+        })
+        .collect();
+    outline.insert("parts".into(), json!(parts));
+    let occurrences: Vec<Value> = document["occurrences"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| Value::Object(named(item, &["id", "part", "position", "rotation", "visible"])))
+        .collect();
+    outline.insert("occurrences".into(), json!(occurrences));
+    // Mates, joints, generators and the rest: that they exist, and their IDs.
+    let mut other = serde_json::Map::new();
+    for (key, value) in document.as_object().into_iter().flatten() {
+        if outline.contains_key(key) || matches!(key.as_str(), "schema" | "version") {
+            continue;
+        }
+        let ids: Vec<Value> = match value {
+            Value::Array(items) => items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| {
+                    ["id", "name"]
+                        .iter()
+                        .map(|key| &item[*key])
+                        .find(|id| id.is_string())
+                        .cloned()
+                        .unwrap_or(json!(index))
+                })
+                .collect(),
+            Value::Object(items) => items.keys().map(|id| json!(id)).collect(),
+            _ => continue,
+        };
+        if !ids.is_empty() {
+            other.insert(key.clone(), json!(ids));
+        }
+    }
+    if !other.is_empty() {
+        outline.insert("also_has".into(), Value::Object(other));
+    }
+    Value::Object(outline)
+}
+
 impl Core {
     /// Open (or reuse) the model workspace of a project `.cadpad` file and return what
     /// `edit_native` needs: its workspace, revision, digest and document.
@@ -1739,6 +1827,12 @@ impl Core {
             .to_owned();
         let reply = self.native_document(&model_ws, &model_rev).await?;
         let used_by = self.component_used_by(&model_ws, None).await;
+        let document = reply["document"].clone();
+        let (document, outline) = if document.to_string().len() > MAX_OPENED_DOCUMENT {
+            (None, Some(document_outline(&document)))
+        } else {
+            (Some(document), None)
+        };
         Ok(json!(CreateNativeModelReply {
             used_by,
             path: path.to_owned(),
@@ -1748,7 +1842,8 @@ impl Core {
                 .as_str()
                 .unwrap_or_default()
                 .to_owned(),
-            document: reply["document"].clone(),
+            document,
+            outline,
         }))
     }
 }

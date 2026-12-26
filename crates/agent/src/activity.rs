@@ -189,6 +189,7 @@ fn edit_native(input: Option<&Value>) -> Described {
         "suppress_feature" => "Suppressing a native feature",
         "reorder_feature" => "Reordering native features",
         "rename_part" => "Renaming a native part",
+        "set_description" => "Updating the model description",
         "set_reference" => "Repairing a native reference",
         "add_occurrence" | "update_occurrence" | "remove_occurrence" | "duplicate_occurrence" => {
             "Editing a native occurrence"

@@ -56,6 +56,10 @@ pub enum Edit {
         part: String,
         name: String,
     },
+    /// Replace the document description: what the model is for. Empty clears it.
+    SetDescription {
+        description: String,
+    },
     SetReference {
         part: String,
         reference: Reference,
@@ -904,7 +908,8 @@ fn edit_subjects(edit: &Edit) -> Value {
             occurrence,
             ..
         } => json!({"part": part, "id": id, "occurrence": occurrence}),
-        Edit::SetAnnotations { .. }
+        Edit::SetDescription { .. }
+        | Edit::SetAnnotations { .. }
         | Edit::SetMates { .. }
         | Edit::SetJoints { .. }
         | Edit::SetConstraints { .. }
@@ -1142,6 +1147,10 @@ fn apply(
             let part = part_mut(document, part)?;
             part.name = name.clone();
             vec![format!("part:rename:{part}", part = part.id)]
+        }
+        Edit::SetDescription { description } => {
+            document.description = description.trim().to_owned();
+            vec!["document:description".into()]
         }
         Edit::AddOccurrence { occurrence } => {
             if document
@@ -2450,6 +2459,23 @@ mod tests {
                 .iter()
                 .any(|feature| feature.generated.is_some())
         );
+    }
+
+    #[test]
+    fn set_description_changes_only_the_document_description() {
+        let mut session = Session::new(plate()).unwrap();
+        let before = session.document().clone();
+        let edit: Edit = serde_json::from_value(json!({
+            "kind": "set_description",
+            "description": " Motor mount for the feed axis "
+        }))
+        .unwrap();
+        session.commit(session.revision(), edit).unwrap();
+        let mut expected = before.clone();
+        expected.description = "Motor mount for the feed axis".into();
+        assert_eq!(session.document(), &expected);
+        session.undo().unwrap();
+        assert_eq!(session.document(), &before);
     }
 
     #[test]

@@ -1161,7 +1161,6 @@ impl Core {
                 "parameters": compiled.parameters,
                 "plan": compiled.plan,
                 "plan_version": crate::native::doc::PLAN_VERSION,
-                "capabilities": crate::native::capabilities(),
                 "parts_list": parts_list,
             });
             if let Some(assembly) = assembly {
@@ -1292,7 +1291,6 @@ impl Core {
             "document_digest": compiled.digest,
             "linkable_files": files,
             "plan_version": crate::native::doc::PLAN_VERSION,
-            "capabilities": crate::native::capabilities(),
             "parts_list": filtered_parts_list,
             "filtered_by": filter.summary(),
             "targeted": {
@@ -1437,7 +1435,6 @@ impl Core {
             "parameters": parameters,
             "face_roles": face_roles,
             "plan_version": crate::native::doc::PLAN_VERSION,
-            "capabilities": crate::native::capabilities(),
         });
         if !truncated_face_roles.is_empty() {
             reply["truncated_face_roles"] = json!(truncated_face_roles);
