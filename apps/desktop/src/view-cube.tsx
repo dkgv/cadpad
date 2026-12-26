@@ -49,13 +49,20 @@ export function ViewCube({getQuaternion,onView}:Props){
   readQuaternion.current=getQuaternion;
 
   useEffect(()=>{
-    let frame=0;
+    let frame=0,cube:number|null=null,drawn:readonly number[]|null=null;
+    // Only the window size changes --cube (a media query). Reading it every
+    // frame forces a style recalculation of the whole page.
+    const resized=()=>{cube=null;drawn=null;};
     const tick=()=>{
       const quaternion=readQuaternion.current();
-      if(quaternion){
+      // Writing an unchanged pose still makes the system recomposite the window.
+      if(quaternion&&!(drawn&&quaternion.every((value,index)=>value===drawn![index]))){
+        drawn=quaternion;
+        if(cube===null){
+          const measured=orient.current&&typeof getComputedStyle==='function'?Number.parseFloat(getComputedStyle(orient.current).getPropertyValue('--cube')):48;
+          cube=Number.isFinite(measured)?measured:48;
+        }
         if(orient.current)orient.current.style.transform=cameraToCssMatrix(...quaternion);
-        const measured=orient.current&&typeof getComputedStyle==='function'?Number.parseFloat(getComputedStyle(orient.current).getPropertyValue('--cube')):48;
-        const cube=Number.isFinite(measured)?measured:48;
         const anchor=axisAnchor(...quaternion,cube);
         if(axes.current)axes.current.style.transform=place(anchor,'(var(--cube-half) + var(--axis-out))');
         for(const name of axisNames){
@@ -75,8 +82,9 @@ export function ViewCube({getQuaternion,onView}:Props){
       }
       frame=requestAnimationFrame(tick);
     };
+    window.addEventListener('resize',resized);
     frame=requestAnimationFrame(tick);
-    return()=>cancelAnimationFrame(frame);
+    return()=>{window.removeEventListener('resize',resized);cancelAnimationFrame(frame);};
   },[]);
 
   return <div className="view-cube" role="group" aria-label="View orientation" onPointerDown={event=>event.stopPropagation()}>
