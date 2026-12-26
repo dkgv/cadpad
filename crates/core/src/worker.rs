@@ -33,6 +33,9 @@ impl WorkerConfig {
             Some("deps" | "examples")
         ) {
             directory = directory.parent().unwrap_or(directory);
+        } else if directory.file_name().is_some_and(|name| name == "out") {
+            // Cargo 1.101 and later: debug/build/<package>/<hash>/out/<test>.
+            directory = directory.ancestors().nth(4).unwrap_or(directory);
         }
         let sibling = directory.join(crate::platform::executable_name("cadpad-worker-guard"));
         if sibling.is_file() {
@@ -886,7 +889,9 @@ impl Worker {
                 message: format!("{message}: {text}"),
                 details,
             },
-            other => other,
+            // Writing to a worker that has just ended fails with a pipe error,
+            // which says nothing about why it ended.
+            other => Error::domain("WORKER_UNAVAILABLE", format!("{other}: {text}")),
         }
     }
     pub async fn stop(&mut self) -> Result<()> {
@@ -1043,8 +1048,9 @@ mod framing_tests {
     }
     #[tokio::test]
     async fn oversized_and_invalid_replies_are_bounded_and_reaped() {
+        let oversized = format!("head -c {} /dev/zero; sleep 60", MAX_METADATA_BYTES + 1);
         for code in [
-            "head -c 9000000 /dev/zero | tr '\\0' x; sleep 60",
+            oversized.as_str(),
             "printf 'not-json\\n'; sleep 60",
             "printf partial",
         ] {
