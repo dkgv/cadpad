@@ -96,7 +96,10 @@ impl OpenRouter {
 
     pub fn body(&self, request: &ProviderRequest) -> Value {
         let mut messages = Vec::with_capacity(request.messages.len() + 1);
-        messages.push(json!({"role": "system", "content": request.system}));
+        // Cadpad Cloud writes its own system prompt.
+        if !self.managed {
+            messages.push(json!({"role": "system", "content": request.system}));
+        }
         for message in &request.messages {
             messages.extend(wire_message(message));
         }
@@ -984,6 +987,31 @@ mod tests {
         assert!(headers.contains("x-cadpad-request-retry: true"));
     }
 
+    #[test]
+    fn only_cadpad_cloud_gets_no_system_prompt() {
+        let request = ProviderRequest {
+            system: "system".into(),
+            messages: vec![Message::text(Role::User, "hi".into())],
+            tools: vec![],
+            max_tokens: 10,
+            conversation_id: None,
+            turn_id: None,
+            hint: None,
+        };
+        for (managed, roles) in [(true, vec!["user"]), (false, vec!["system", "user"])] {
+            let provider = OpenRouter::connect(
+                "http://127.0.0.1:9/v1/chat/completions",
+                "model".into(),
+                Secret::new("test-secret".into()).unwrap(),
+                managed,
+            )
+            .unwrap();
+            let body = provider.body(&request);
+            let sent = body["messages"].as_array().unwrap();
+            assert_eq!(sent.iter().map(|m| m["role"].as_str().unwrap()).collect::<Vec<_>>(), roles);
+        }
+    }
+
     mod incremental_tests {
         use super::*;
         use base64::{Engine, engine::general_purpose::STANDARD};
@@ -1397,7 +1425,7 @@ mod tests {
                         .filter(|(_, path, _, _)| path.ends_with("/rounds"))
                     {
                         let manifest: Value = serde_json::from_slice(body).unwrap();
-                        assert!(manifest["messages"][1]["json_part"].is_string());
+                        assert!(manifest["messages"][0]["json_part"].is_string());
                         assert!(body.len() < 1024);
                     }
                 } else {
