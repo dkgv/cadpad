@@ -1228,6 +1228,7 @@ mod tests {
 
     /// The real mesh's step face between a 1 mm lip and the body behind it.
     #[test]
+    #[ignore = "needs fixtures/mesh/lip_step.stl, which is not in the repository"]
     fn the_real_lip_step_closes_to_zero_area() {
         let bytes = std::fs::read(lip_step_fixture()).expect("read the lip step fixture");
         let mesh = Mesh::from_binary_stl(&bytes).unwrap();

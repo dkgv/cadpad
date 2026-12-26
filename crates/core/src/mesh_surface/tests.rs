@@ -789,6 +789,7 @@ fn a_round_too_big_for_the_faces_is_rejected() {
 }
 
 #[test]
+#[ignore = "needs fixtures/mesh/crown_original.stl, which is not in the repository"]
 fn diagnose_real_crown_round_corner() {
     let bytes = std::fs::read(crown_path()).expect("read the crown fixture");
     let mesh = Mesh::from_binary_stl(&bytes).expect("parse stl");
@@ -911,6 +912,7 @@ fn crown_path() -> std::path::PathBuf {
 }
 
 #[test]
+#[ignore = "needs fixtures/mesh/crown_original.stl, which is not in the repository"]
 fn diagnose_real_crown_drop() {
     let bytes = std::fs::read(crown_path()).expect("read the crown fixture");
     let Some(mesh) = Mesh::from_binary_stl(&bytes) else {
@@ -987,6 +989,7 @@ fn flushing_a_recessed_end_bay_welds_away_the_collapsed_step() {
 }
 
 #[test]
+#[ignore = "needs fixtures/mesh/crown_end_bay.stl, which is not in the repository"]
 fn diagnose_real_crown_flush_end_bay() {
     // The wall's rounded end retreats up to 0.06 mm behind the plane, so
     // the flushed bay overshoots it and the cap outline crosses itself:
@@ -1049,6 +1052,7 @@ fn flush_real_end_bay(fixture: &str, strict: bool) {
 }
 
 #[test]
+#[ignore = "needs fixtures/mesh/crown_original.stl, which is not in the repository"]
 fn diagnose_real_crown_ledge_round() {
     let bytes = std::fs::read(crown_path()).expect("read the crown fixture");
     let Some(mesh) = Mesh::from_binary_stl(&bytes) else {
@@ -1195,6 +1199,7 @@ fn repair_folds_leaves_a_clean_mesh_alone() {
 }
 
 #[test]
+#[ignore = "needs fixtures/mesh/crown_folded.stl and crown_folded_b.stl, which are not in the repository"]
 fn repair_folds_removes_the_real_folds() {
     for fixture in ["crown_folded.stl", "crown_folded_b.stl"] {
         let bytes = std::fs::read(mesh_fixture(fixture)).expect("read the folded fixture");
