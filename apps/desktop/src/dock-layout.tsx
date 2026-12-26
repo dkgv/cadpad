@@ -64,9 +64,36 @@ export function closeEmptyGroup(node:DockNode,id:string):DockNode|null{
   const first=closeEmptyGroup(node.first,id),second=closeEmptyGroup(node.second,id);
   return !first?second:!second?first:{...node,first,second};
 }
+const clampRatio=(ratio:number)=>Math.max(.15,Math.min(.85,ratio));
+const markDragging=(on:boolean)=>document.body.classList.toggle('is-divider-dragging',on);
+/** Divider drags write the DOM once per frame and commit once, because a state update per pointermove re-renders every mounted app. */
+export function useDividerDrag(){
+  const drag=useRef<{element:Element;x:number;y:number;initial:number;value:number;moved:boolean;frame:number;at:(event:React.PointerEvent)=>number;apply:(value:number)=>void}|null>(null);
+  useEffect(()=>()=>{if(drag.current){cancelAnimationFrame(drag.current.frame);markDragging(false);}},[]);
+  return {
+    start(event:React.PointerEvent,initial:number,at:(event:React.PointerEvent)=>number,apply:(value:number)=>void){
+      if(drag.current)cancelAnimationFrame(drag.current.frame);
+      drag.current={element:event.currentTarget,x:event.clientX,y:event.clientY,initial,value:initial,moved:false,frame:0,at,apply};
+      event.currentTarget.setPointerCapture(event.pointerId);
+    },
+    move(event:React.PointerEvent){
+      const current=drag.current;if(!current||current.element!==event.currentTarget||!current.moved&&event.clientX===current.x&&event.clientY===current.y)return;
+      if(!current.moved)markDragging(true);
+      current.moved=true;current.value=current.at(event);
+      if(!current.frame)current.frame=requestAnimationFrame(()=>{current.frame=0;current.apply(current.value);});
+    },
+    end(commit:(value:number)=>void){
+      const current=drag.current;if(!current)return;
+      drag.current=null;cancelAnimationFrame(current.frame);markDragging(false);
+      if(!current.moved)return;
+      current.apply(current.value);
+      if(current.value!==current.initial)commit(current.value);
+    },
+  };
+}
 export function resizeSplit(node:DockNode,id:string,ratio:number):DockNode{
   if(node.kind==='group')return node;
-  return node.id===id?{...node,ratio:Math.max(.15,Math.min(.85,ratio))}:{...node,first:resizeSplit(node.first,id,ratio),second:resizeSplit(node.second,id,ratio)};
+  return node.id===id?{...node,ratio:clampRatio(ratio)}:{...node,first:resizeSplit(node.first,id,ratio),second:resizeSplit(node.second,id,ratio)};
 }
 export function validateDock(value:unknown,allowed:Set<string>,depth=0,seen=new Set<string>()):DockNode|null{
   if(!value||typeof value!=='object'||depth>64)return null;
@@ -154,12 +181,13 @@ export function DockArea({tree,tabs,hosts,area,focused,onFocus,onChange,onDrop,o
     }
     setMenu({tab,x,y});
   }
-  const start=useRef<{id:string;axis:string;bounds:DOMRect}|null>(null);
+  const divider=useDividerDrag();
   const rootRef=useRef<HTMLDivElement>(null);
   function decode(event:React.DragEvent){try{return JSON.parse(event.dataTransfer.getData(dragType)) as {tab:string;area:string};}catch{return null;}}
   function render(node:DockNode):ReactNode{
+    const commitRatio=node.kind==='split'?(ratio:number)=>onChange(resizeSplit(tree,node.id,ratio)):null;
     if(node.kind==='split')return <div key={node.id} className={`dock-split ${node.axis}`} style={{'--dock-ratio':`${node.ratio*100}%`} as React.CSSProperties}>
-      <div className="dock-branch">{render(node.first)}</div><div className="dock-divider" role="separator" tabIndex={0} aria-label={`Resize ${area} split`} aria-orientation={node.axis==='horizontal'?'vertical':'horizontal'} aria-valuemin={15} aria-valuemax={85} aria-valuenow={Math.round(node.ratio*100)} onDoubleClick={()=>onChange(resizeSplit(tree,node.id,.5))} onPointerDown={event=>{if(event.button!==0)return;event.preventDefault();start.current={id:node.id,axis:node.axis,bounds:event.currentTarget.parentElement!.getBoundingClientRect()};event.currentTarget.setPointerCapture(event.pointerId);}} onPointerMove={event=>{const drag=start.current;if(!drag||drag.id!==node.id)return;const ratio=drag.axis==='horizontal'?(event.clientX-drag.bounds.left)/drag.bounds.width:(event.clientY-drag.bounds.top)/drag.bounds.height;onChange(resizeSplit(tree,node.id,ratio));}} onPointerUp={()=>{start.current=null;}} onPointerCancel={()=>{start.current=null;}} onLostPointerCapture={()=>{start.current=null;}} onKeyDown={event=>{if(event.key==='Enter'){onChange(resizeSplit(tree,node.id,.5));return;}const delta=['ArrowRight','ArrowDown'].includes(event.key)?0.05:['ArrowLeft','ArrowUp'].includes(event.key)?-.05:0;if(delta){event.preventDefault();onChange(resizeSplit(tree,node.id,node.ratio+delta));}}}/><div className="dock-branch">{render(node.second)}</div>
+      <div className="dock-branch">{render(node.first)}</div><div className="dock-divider" role="separator" tabIndex={0} aria-label={`Resize ${area} split`} aria-orientation={node.axis==='horizontal'?'vertical':'horizontal'} aria-valuemin={15} aria-valuemax={85} aria-valuenow={Math.round(node.ratio*100)} onDoubleClick={event=>{event.currentTarget.parentElement!.style.setProperty('--dock-ratio','50%');event.currentTarget.setAttribute('aria-valuenow','50');onChange(resizeSplit(tree,node.id,.5));}} onPointerDown={event=>{if(event.button!==0)return;event.preventDefault();const handle=event.currentTarget,split=handle.parentElement!,bounds=split.getBoundingClientRect(),horizontal=node.axis==='horizontal';divider.start(event,node.ratio,move=>clampRatio(horizontal?(move.clientX-bounds.left)/bounds.width:(move.clientY-bounds.top)/bounds.height),ratio=>{split.style.setProperty('--dock-ratio',`${ratio*100}%`);handle.setAttribute('aria-valuenow',String(Math.round(ratio*100)));});}} onPointerMove={divider.move} onPointerUp={()=>divider.end(commitRatio!)} onPointerCancel={()=>divider.end(commitRatio!)} onLostPointerCapture={()=>divider.end(commitRatio!)} onKeyDown={event=>{if(event.key==='Enter'){onChange(resizeSplit(tree,node.id,.5));return;}const delta=['ArrowRight','ArrowDown'].includes(event.key)?0.05:['ArrowLeft','ArrowUp'].includes(event.key)?-.05:0;if(delta){event.preventDefault();onChange(resizeSplit(tree,node.id,node.ratio+delta));}}}/><div className="dock-branch">{render(node.second)}</div>
     </div>;
     const hover=pointerDrag?.drag?.target?.area===area&&pointerDrag.drag.target.group===node.id?pointerDrag.drag.target:!pointerDrag?.drag&&drop?.group===node.id?drop:null;
     return <section key={node.id} className={`dock-group ${focused===node.id?'focused':''}`} data-dock-group={node.id}>

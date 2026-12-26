@@ -88,6 +88,8 @@
 .assistant-welcome>p{margin:0 0 10px;font-size:12px;line-height:1.45}
 
 .chat-message{margin:10px 0;font-size:13px;line-height:1.5;color:#2c3138}
+/* Off-screen messages keep their last height while a divider moves, so a long chat is not re-wrapped every frame. */
+.chat-message{contain-intrinsic-size:auto 120px}.is-divider-dragging .chat-message{content-visibility:auto}
 .chat-message>strong{letter-spacing:0;text-transform:none;font-size:11px;color:var(--muted)}
 .chat-message.user{position:relative;padding:7px 9px}
 .chat-message.user>p{margin:0;line-height:1.35}

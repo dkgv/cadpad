@@ -1,7 +1,7 @@
 import React,{useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {Channel,invoke} from '@tauri-apps/api/core';
 import {App,hasUnsavedChanges,type Project} from './app';
-import {DockArea,DockContent,group,groups,placeTab,placeTabs,removeTab,updateGroup,validateDock,dockId,type DockNode,type DockTab,type DockEdge} from './dock-layout';
+import {DockArea,DockContent,group,groups,placeTab,placeTabs,removeTab,updateGroup,validateDock,dockId,useDividerDrag,type DockNode,type DockTab,type DockEdge} from './dock-layout';
 import {DockDragProvider,DockOuterTarget,type DockDragPayload} from './dock-drag';
 import type {SessionHost,ToolTab,MessageSink,SelectionContext,FacePickCanvas} from './session-host';
 import {Icon,ModelOpening,ModelOpenFailure} from './ui';
@@ -125,9 +125,12 @@ function Slot({host,className}:{host:HTMLElement;className:string}){
   const ref=useRef<HTMLDivElement>(null);useLayoutEffect(()=>{ref.current?.appendChild(host);return()=>host.remove();},[host]);return <div ref={ref} className={className}/>;
 }
 function WidthDivider({side,value,onChange}:{side:'left'|'right';value:number;onChange:(width:number)=>void}){
-  const start=useRef<{x:number;width:number}|null>(null);
-  const resize=(width:number)=>onChange(Math.max(220,Math.min(640,window.innerWidth*.45,width)));
-  return <div className="workbench-width-divider" role="separator" tabIndex={0} aria-label={`Resize ${side} sidebar`} aria-orientation="vertical" aria-valuemin={220} aria-valuemax={640} aria-valuenow={Math.round(value)} onDoubleClick={()=>onChange(320)} onPointerDown={event=>{if(event.button!==0)return;event.preventDefault();start.current={x:event.clientX,width:value};event.currentTarget.setPointerCapture(event.pointerId);}} onPointerMove={event=>{if(start.current)resize(start.current.width+(event.clientX-start.current.x)*(side==='left'?1:-1));}} onPointerUp={()=>{start.current=null;}} onPointerCancel={()=>{start.current=null;}} onLostPointerCapture={()=>{start.current=null;}} onKeyDown={event=>{const delta=event.key==='ArrowRight'?10:event.key==='ArrowLeft'?-10:0;if(delta){event.preventDefault();resize(value+delta*(side==='left'?1:-1));}if(event.key==='Enter')onChange(320);}}/>;
+  const drag=useDividerDrag();
+  const clamp=(width:number)=>Math.max(220,Math.min(640,window.innerWidth*.45,width));
+  const resize=(width:number)=>onChange(clamp(width));
+  const sidebarOf=(divider:Element)=>(side==='left'?divider.previousElementSibling:divider.nextElementSibling) as HTMLElement;
+  const show=(divider:Element,width:number)=>{sidebarOf(divider).style.width=`${width}px`;divider.setAttribute('aria-valuenow',String(Math.round(width)));};
+  return <div className="workbench-width-divider" role="separator" tabIndex={0} aria-label={`Resize ${side} sidebar`} aria-orientation="vertical" aria-valuemin={220} aria-valuemax={640} aria-valuenow={Math.round(value)} onDoubleClick={event=>{show(event.currentTarget,320);onChange(320);}} onPointerDown={event=>{if(event.button!==0)return;event.preventDefault();const divider=event.currentTarget,x=event.clientX;drag.start(event,value,move=>clamp(value+(move.clientX-x)*(side==='left'?1:-1)),width=>show(divider,width));}} onPointerMove={drag.move} onPointerUp={()=>drag.end(onChange)} onPointerCancel={()=>drag.end(onChange)} onLostPointerCapture={()=>drag.end(onChange)} onKeyDown={event=>{const delta=event.key==='ArrowRight'?10:event.key==='ArrowLeft'?-10:0;if(delta){event.preventDefault();resize(value+delta*(side==='left'?1:-1));}if(event.key==='Enter')onChange(320);}}/>;
 }
 export function Workbench(){
   const [opening,setOpening]=useState(false);
