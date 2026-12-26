@@ -5,9 +5,10 @@ mod builtin;
 mod frontend_assets;
 mod menus;
 use builtin::{
-    agent_chat, agent_conversation, agent_models, agent_rate_message, agent_restore_chat,
+    agent_chat, agent_conversation, agent_edit_plan, agent_models, agent_plan_action,
+    agent_undo_plan_step, agent_rate_message, agent_restore_chat,
     agent_revert_chat, agent_settings, agent_start, agent_stop, agent_turn, cloud_account,
-    cloud_cancel_generate, cloud_devices, cloud_generate, cloud_history, cloud_import_variant, cloud_job,
+    cloud_cancel_generate, cloud_create_mesh_model, cloud_devices, cloud_generate, cloud_history, cloud_import_variant, cloud_job,
     cloud_prepare_variants, cloud_rate_generation, cloud_revoke_device, cloud_settings,
     cloud_sign_in,
     configure_agent, connect_agent, forget_agent_key, forget_cloud_key, set_agent_max_reply_tokens,
@@ -496,6 +497,9 @@ fn main() {
             forget_agent_key,
             agent_start,
             agent_stop,
+            agent_plan_action,
+            agent_edit_plan,
+            agent_undo_plan_step,
             agent_turn,
             agent_conversation,
             agent_chat,
@@ -514,6 +518,7 @@ fn main() {
             cloud_cancel_generate,
             cloud_job,
             cloud_prepare_variants,
+            cloud_create_mesh_model,
             cloud_import_variant,
             cloud_rate_generation,
             hub::hub_listing,

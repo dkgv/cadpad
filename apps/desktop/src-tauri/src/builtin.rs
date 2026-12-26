@@ -1,6 +1,8 @@
 use cadpad_agent::cloud::CloudService;
 use cadpad_agent::service::AgentService;
-use crate::files::{decode_base64, import_generated, native_project_entry};
+use crate::files::{
+    ImportKind, decode_base64, import_generated, native_project_entry, pick_generated_geometry,
+};
 use cadpad_core::{Core, Error, error_value};
 use serde_json::{Value, json};
 use tauri::{State, ipc::Channel};
@@ -101,9 +103,10 @@ pub async fn agent_start(
     display: Option<String>,
     origin: Option<cadpad_agent::service::ChatOrigin>,
     requirement_edit_id: Option<String>,
+    mode: Option<cadpad_agent::plan::TurnMode>,
 ) -> Result<Value, Value> {
     agent
-        .start_in_chat_for_model(
+        .start_in_mode(
             workspace,
             prompt,
             cadpad_agent::references::Attachments {
@@ -117,6 +120,7 @@ pub async fn agent_start(
             },
             chat_id,
             model_workspace,
+            mode.unwrap_or_default(),
         )
         .await
         .map(|turn| json!(turn))
@@ -128,6 +132,57 @@ pub async fn agent_stop(agent: State<'_, AgentService>, turn_id: String) -> Resu
         .stop(&turn_id)
         .await
         .map(|turn| json!(turn))
+        .map_err(error)
+}
+/// Run, retry, skip a step of, discard or stop the plan in a chat. Not an
+/// agent tool: only the user approves a plan.
+#[tauri::command]
+pub async fn agent_plan_action(
+    agent: State<'_, AgentService>,
+    workspace: String,
+    chat_id: String,
+    plan_id: String,
+    version: u32,
+    action: cadpad_agent::service::PlanAction,
+    model_workspace: Option<String>,
+) -> Result<Value, Value> {
+    agent
+        .plan_action(
+            &workspace,
+            &chat_id,
+            &plan_id,
+            version,
+            action,
+            model_workspace.as_deref(),
+        )
+        .await
+        .map_err(error)
+}
+#[tauri::command]
+pub async fn agent_edit_plan(
+    agent: State<'_, AgentService>,
+    workspace: String,
+    chat_id: String,
+    plan_id: String,
+    version: u32,
+    draft: cadpad_agent::plan::PlanDraft,
+) -> Result<Value, Value> {
+    agent
+        .edit_plan(&workspace, &chat_id, &plan_id, version, draft)
+        .await
+        .map_err(error)
+}
+#[tauri::command]
+pub async fn agent_undo_plan_step(
+    agent: State<'_, AgentService>,
+    workspace: String,
+    chat_id: String,
+    plan_id: String,
+    step_id: String,
+) -> Result<Value, Value> {
+    agent
+        .undo_plan_step(&workspace, &chat_id, &plan_id, &step_id)
+        .await
         .map_err(error)
 }
 #[tauri::command]
@@ -490,12 +545,21 @@ pub async fn cloud_prepare_variants(
         let core = core.clone();
         let title = title.clone();
         let handle = tauri::async_runtime::spawn(async move {
+            // A mesh cannot live in a native model, so it is staged as its own STL model.
+            let (_, kind, bytes) = pick_generated_geometry(&variant, &label)?;
+            if kind == ImportKind::Stl {
+                let workspace = core
+                    .create_mesh_workspace("local-user", &title, bytes)
+                    .await
+                    .map_err(error)?;
+                return Ok((workspace, true));
+            }
             let workspace = core
                 .create_native_workspace("local-user", &title)
                 .await
                 .map_err(error)?;
             match stage_variant(&core, &workspace, &variant, &label, None, true).await {
-                Ok(()) => Ok(workspace),
+                Ok(()) => Ok((workspace, false)),
                 Err(failure) => {
                     let _ = core.forget_workspace(&workspace).await;
                     Err(failure)
@@ -507,7 +571,12 @@ pub async fn cloud_prepare_variants(
     let mut prepared = Vec::new();
     for (mut meta, handle) in staged {
         match handle.await {
-            Ok(Ok(workspace)) => meta["workspace"] = json!(workspace),
+            Ok(Ok((workspace, mesh))) => {
+                meta["workspace"] = json!(workspace);
+                if mesh {
+                    meta["mesh_entry"] = json!(cadpad_core::project_entry::UNTITLED_MESH_ENTRY);
+                }
+            }
             Ok(Err(failure)) => {
                 meta["error"] = failure
                     .get("message")
@@ -519,6 +588,27 @@ pub async fn cloud_prepare_variants(
         prepared.push(meta);
     }
     Ok(Value::Array(prepared))
+}
+
+/// Save a chosen mesh variant as a new STL file in the project. Fails if `path` is taken.
+#[tauri::command]
+pub async fn cloud_create_mesh_model(
+    core: State<'_, Core>,
+    workspace: String,
+    path: String,
+    variant: Value,
+) -> Result<Value, Value> {
+    let (_, kind, bytes) = pick_generated_geometry(&variant, "")?;
+    if kind != ImportKind::Stl {
+        return Err(error(Error::domain(
+            "INVALID_REQUEST",
+            "This option is not a mesh",
+        )));
+    }
+    core.create_mesh_model(workspace, path, bytes)
+        .await
+        .map(|path| json!({ "path": path }))
+        .map_err(error)
 }
 
 /// Import the chosen variant into a project model that was just created, as its own part.

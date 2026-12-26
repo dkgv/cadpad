@@ -532,7 +532,7 @@ async fn stage_imported_asset(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum ImportKind {
+pub(crate) enum ImportKind {
     Step,
     Stl,
 }
@@ -604,11 +604,16 @@ async fn import_native_file(
             .import_native_step_bytes(workspace, revision, &name, bytes, "local-user")
             .await
             .map_err(error_value_owned),
-        ImportKind::Stl => core
-            .import_native_stl_bytes(workspace, revision, &name, bytes, "local-user")
-            .await
-            .map_err(error_value_owned),
+        ImportKind::Stl => Err(mesh_in_native_model()),
     }
+}
+
+/// A `.cadpad` model has no feature that can hold a mesh.
+fn mesh_in_native_model() -> Value {
+    error_value_owned(cadpad_core::Error::domain(
+        "UNSUPPORTED_OPERATION",
+        "An STL mesh can't be added to an editable Cadpad model. Copy the STL file into your project folder and open it there instead.",
+    ))
 }
 
 async fn build_import(
@@ -792,7 +797,7 @@ pub(crate) fn decode_base64(value: &str) -> Result<Vec<u8>, cadpad_core::Error> 
 /// The first STEP/STL asset of a cloud generation result (winner or variant),
 /// as a unique file name (`generated-<label>.<ext>`), its kind and its bytes.
 /// The CadQuery `source` wrapper in the result is ignored.
-fn pick_generated_geometry(
+pub(crate) fn pick_generated_geometry(
     generated: &Value,
     label: &str,
 ) -> Result<(String, ImportKind, Vec<u8>), Value> {
@@ -868,10 +873,7 @@ pub(crate) async fn import_generated(
                 core.import_native_step_bytes(workspace, &revision, &name, bytes, "cloud-generate")
                     .await
             }
-            ImportKind::Stl => {
-                core.import_native_stl_bytes(workspace, &revision, &name, bytes, "cloud-generate")
-                    .await
-            }
+            ImportKind::Stl => return Err(mesh_in_native_model()),
         }
         .map_err(error_value_owned);
     }
