@@ -72,3 +72,33 @@ for(const [name,create] of Object.entries(cameras)){
     for(let i=0;i<3;i++){step(view);assertFixed(view.camera,home,before);}
   });
 }
+
+/** What the controls do on a wheel step: scale the view about the target, then report the change. */
+function zoomStep({camera,target,orbit}:ReturnType<typeof scene>,scale:number,hit:THREE.Vector3|null){
+  orbit.beginZoom(camera,target,hit);
+  if(camera instanceof THREE.OrthographicCamera){camera.zoom/=scale;camera.updateProjectionMatrix();}
+  else camera.position.sub(target).multiplyScalar(scale).add(target);
+  camera.updateMatrixWorld();orbit.change(camera,target);orbit.end();
+}
+for(const [name,create] of Object.entries(cameras)){
+  test(`${name} zoom keeps the hovered point fixed and the original center`,()=>{
+    const view=scene(create()),hit=new THREE.Vector3(4,1,2),before=hit.clone().project(view.camera);
+    for(const scale of [0.8,0.8,0.8,1.25,0.7]){zoomStep(view,scale,hit);assertFixed(view.camera,hit,before);}
+    assert.ok(view.target.length()>0.1);
+    assert.ok(view.orbit.center(view.target).length()<1e-9);
+  });
+  test(`${name} zoom over empty space keeps a visible center fixed`,()=>{
+    const view=scene(create()),home=view.target.clone();
+    zoomStep(view,0.8,new THREE.Vector3(4,1,2));
+    const before=home.clone().project(view.camera);
+    assert.ok(Math.hypot(before.x,before.y)>0.01);
+    zoomStep(view,0.9,null);assertFixed(view.camera,home,before);
+  });
+  test(`${name} zoom over empty space uses the view center once the center is off screen`,()=>{
+    const view=scene(create()),hit=new THREE.Vector3(4,1,2);
+    for(let i=0;i<20;i++)zoomStep(view,0.8,hit);
+    const target=view.target.clone();
+    zoomStep(view,1.25,null);
+    assert.ok(view.target.distanceTo(target)<1e-9);
+  });
+}

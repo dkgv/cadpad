@@ -215,6 +215,8 @@ export class CadViewport {
   private pointerStart: Vec3 = [0, 0, 0];
   private raycaster = new THREE.Raycaster();
   private orbitPivot=new OrbitPivot();
+  private wheelZooming=false;
+  private zoomAnchor:{x:number;y:number;time:number;point:THREE.Vector3|null}|null=null;
   private onSelect: SelectHandler;
   private facePicker:{pick:(entity:Entity,keepPicking:boolean)=>FaceBadge[];faces:FaceBadge[];mode:SelectionMode}|null=null;
   private motion:MotionSnapshot|null=null;
@@ -301,6 +303,7 @@ export class CadViewport {
       container.addEventListener('pointercancel',this.pointerCancel,true);
       container.addEventListener('pointerleave',this.pointerLeave,true);
       container.addEventListener('wheel',this.wheel,{capture:true,passive:true});
+      container.addEventListener('wheel',this.wheelEnd,{passive:true});
       container.addEventListener('lostpointercapture',this.pointerCancel,true);
       this.resize = allocatedResize = new ResizeObserver(() => this.containerResized());
       this.resize.observe(container);
@@ -526,7 +529,7 @@ export class CadViewport {
     const retainedSelection=retained.selection;
     const clearSelection=retained.clear;
     this.clearRebuildIndicator();
-    this.presented=false;this.orbitPivot.end();this.cancelCameraFrame();
+    this.presented=false;this.orbitPivot.end();this.zoomAnchor=null;this.cancelCameraFrame();
     this.clearHighlights();this.clearBadges();this.cancelHover();
     if(revision!==this.revision||workspace!==this.pickingWorkspace)this.parameterTargets=null;
     // References are revision scoped; the owner re-sends whatever survives.
@@ -950,9 +953,25 @@ export class CadViewport {
     if(this.cameraFrame!==null)cancelAnimationFrame(this.cameraFrame);
     this.cameraFrame=null;
   }
-  private wheel=()=>{
+  private wheel=(event:WheelEvent)=>{
     this.cancelHover();
     if(this.hovered)this.setHover(null,this.queueCameraFrame);
+    this.beginWheelZoom(event);
+  };
+  /** Runs before the controls see the wheel event; they zoom within it and wheelEnd closes it. */
+  private beginWheelZoom(event:WheelEvent){
+    if(!this.presented||this.orbitPivot.active||event.target!==this.viewer.renderer.domElement)return;
+    // One scroll keeps its anchor, even when a part grows under a cursor that started on empty space.
+    const last=this.zoomAnchor;
+    const same=last&&last.x===event.clientX&&last.y===event.clientY&&event.timeStamp-last.time<200;
+    const point=same?last.point:this.pickSurface(event)?.world??null;
+    this.zoomAnchor={x:event.clientX,y:event.clientY,time:event.timeStamp,point};
+    this.wheelZooming=true;
+    this.orbitPivot.beginZoom(this.viewer.camera.getCamera(),this.viewer.rendered.controls.getTarget(),point);
+  }
+  private wheelEnd=()=>{
+    if(!this.wheelZooming)return;
+    this.wheelZooming=false;this.orbitPivot.end();
   };
   private setHover(entity:Entity|null,paint=()=>this.viewer.update(true,false)){
     if(entity?.instance_id===this.hovered?.instance_id&&entity?.entity_id===this.hovered?.entity_id)return;
@@ -1779,7 +1798,7 @@ export class CadViewport {
     const matrix=this.entityMatrix(point.instance);
     return matrix?point.local.clone().applyMatrix4(matrix):null;
   }
-  private pickSurface(event:PointerEvent):SurfaceHit|null{
+  private pickSurface(event:MouseEvent):SurfaceHit|null{
     if(!this.presented)return null;
     const rect=this.viewer.renderer.domElement.getBoundingClientRect();
     if(rect.width<=0||rect.height<=0)return null;
@@ -1959,6 +1978,7 @@ export class CadViewport {
     this.container.removeEventListener('pointercancel',this.pointerCancel,true);
     this.container.removeEventListener('pointerleave',this.pointerLeave,true);
     this.container.removeEventListener('wheel',this.wheel,true);
+    this.container.removeEventListener('wheel',this.wheelEnd);
     this.container.removeEventListener('lostpointercapture',this.pointerCancel,true);
   }
 
