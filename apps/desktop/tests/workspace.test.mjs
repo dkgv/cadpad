@@ -1887,9 +1887,9 @@ test('resending an edited chat message keeps its image and geometry references',
   assert.equal(start.chatId,'edit-chat');
   assert.equal(start.image,image);
   assert.deepEqual(start.references,[{revision:'restored',instance_id:'rail',entity_id:'face:2'}]);
-  assert.equal(document.querySelector('.message-image')?.getAttribute('src'),`data:image/png;base64,${image}`);
+  assert.equal(document.querySelector('.message-images img')?.getAttribute('src'),`data:image/png;base64,${image}`);
   assert.match(document.querySelector('.message-references')?.textContent,/railTop/);
-  const expand=document.querySelector('button[aria-label="Expand attached image"]');
+  const expand=document.querySelector('.message-images .image-chip-open');
   await click(expand);
   const preview=document.querySelector('dialog[aria-label="Attached image preview"]');
   assert.ok(preview?.open);
@@ -1901,30 +1901,38 @@ test('resending an edited chat message keeps its image and geometry references',
   assert.equal(document.querySelector('dialog[aria-label="Attached image preview"]'),null);
 });
 
-test('dropping an image onto the assistant pane attaches it to the next prompt',async()=>{
+test('dropping images onto the assistant pane attaches them all to the next prompt',async()=>{
   const originalCreate=globalThis.createImageBitmap;
   const originalGetContext=dom.window.HTMLCanvasElement.prototype.getContext;
   const originalToDataURL=dom.window.HTMLCanvasElement.prototype.toDataURL;
   globalThis.createImageBitmap=async()=>({width:8,height:8,close(){}});
   dom.window.HTMLCanvasElement.prototype.getContext=()=>({clearRect(){},drawImage(){}});
-  dom.window.HTMLCanvasElement.prototype.toDataURL=()=>'data:image/png;base64,iVBORw0KGgo=';
+  const encoded=['iVBORw0KGgo=','iVBORw0KGgp=','iVBORw0KGgq='];let next=0;
+  dom.window.HTMLCanvasElement.prototype.toDataURL=()=>`data:image/png;base64,${encoded[next++]}`;
   try{
     const pane=document.getElementById('panel-assistant-dock');
     assert.ok(pane);
     const file=new dom.window.File([Uint8Array.of(1,2,3)],'bracket.png',{type:'image/png'});
-    const transfer={types:['Files'],files:[file],items:[{kind:'file',type:'image/png',getAsFile:()=>file}],dropEffect:'none'};
+    const second=new dom.window.File([Uint8Array.of(4,5,6)],'bracket.png',{type:'image/png'});
+    const transfer={types:['Files'],files:[file,second],items:[file,second].map(item=>({kind:'file',type:'image/png',getAsFile:()=>item})),dropEffect:'none'};
     const fire=(type)=>{const event=new dom.window.Event(type,{bubbles:true,cancelable:true});Object.defineProperty(event,'dataTransfer',{value:transfer});pane.dispatchEvent(event);};
     await act(async()=>{fire('dragenter');fire('dragover');await new Promise(resolve=>setTimeout(resolve,5));});
     assert.ok(pane.classList.contains('is-image-drop'));
-    assert.match(pane.textContent,/Drop image to attach/);
+    assert.match(pane.textContent,/Drop images to attach/);
     await act(async()=>{fire('drop');await new Promise(resolve=>setTimeout(resolve,30));});
-    assert.ok(document.querySelector('.composer-image'));
-    assert.match(document.querySelector('.composer-image').textContent,/bracket\.png/);
+    const names=()=>[...document.querySelectorAll('.composer-images .reference-part')].map(node=>node.textContent);
+    assert.deepEqual(names(),['bracket.png','bracket 2.png']);
+    transfer.files=[file];
+    await act(async()=>{fire('drop');await new Promise(resolve=>setTimeout(resolve,30));});
+    assert.deepEqual(names(),['bracket.png','bracket 2.png','bracket 3.png'],'A later drop adds to the attached images');
+    await click(document.querySelector('button[aria-label="Remove attached image bracket 2.png"]'));
+    assert.deepEqual(names(),['bracket.png','bracket 3.png']);
     await submitPrompt('Match this bracket silhouette');await flush();
     const start=harness.calls.findLast(([name])=>name==='agent_start')?.[1];
     assert.equal(start.image,'iVBORw0KGgo=');
+    assert.deepEqual(start.images,['iVBORw0KGgo=','iVBORw0KGgq=']);
     assert.deepEqual(start.references,[]);
-    assert.equal(document.querySelector('.composer-image'),null,'Sending clears the attached image');
+    assert.equal(document.querySelector('.composer-images'),null,'Sending clears the attached images');
   }finally{
     if(originalCreate)globalThis.createImageBitmap=originalCreate;else delete globalThis.createImageBitmap;
     dom.window.HTMLCanvasElement.prototype.getContext=originalGetContext;
@@ -2144,6 +2152,7 @@ test('an expired Cadpad Cloud key clears the session and prompts a fresh sign-in
   harness.invoke=async(command,args)=>{
     if(command==='cloud_settings')return {base_url:'https://api.cadpad.app',configured:signedIn,credential_storage:'system_keychain'};
     if(command==='cloud_account')return signedIn?{email:'ada@example.com'}:Promise.reject({code:'LLM_NOT_CONFIGURED',message:'Your Cadpad Cloud session expired. Sign in again.'});
+    if(command==='choose_image')return {name:'bracket.png',mime_type:'image/png',image_base64:'iVBORw0KGgo='};
     if(command==='cloud_generate'){
       harness.calls.push([command,args]);
       signedIn=false;
@@ -2151,35 +2160,19 @@ test('an expired Cadpad Cloud key clears the session and prompts a fresh sign-in
     }
     return originalInvoke(command,args);
   };
-  const originalCreate=globalThis.createImageBitmap;
-  const originalGetContext=dom.window.HTMLCanvasElement.prototype.getContext;
-  const originalToDataURL=dom.window.HTMLCanvasElement.prototype.toDataURL;
-  globalThis.createImageBitmap=async()=>({width:8,height:8,close(){}});
-  dom.window.HTMLCanvasElement.prototype.getContext=()=>({clearRect(){},drawImage(){}});
-  dom.window.HTMLCanvasElement.prototype.toDataURL=()=>'data:image/png;base64,iVBORw0KGgo=';
-  try{
-    const pane=document.getElementById('panel-assistant-dock');
-    const file=new dom.window.File([Uint8Array.of(1,2,3)],'bracket.png',{type:'image/png'});
-    const transfer={types:['Files'],files:[file],items:[{kind:'file',type:'image/png',getAsFile:()=>file}],dropEffect:'none'};
-    const fire=(type)=>{const event=new dom.window.Event(type,{bubbles:true,cancelable:true});Object.defineProperty(event,'dataTransfer',{value:transfer});pane.dispatchEvent(event);};
-    await act(async()=>{fire('dragenter');fire('dragover');fire('drop');await new Promise(resolve=>setTimeout(resolve,30));});
-    assert.ok(document.querySelector('.composer-image'));
-    await click(document.querySelector('.composer-image-action'));
-    await flush(30);
-    const call=harness.calls.findLast(([name])=>name==='cloud_generate');
-    assert.ok(call,'the image is sent to Cadpad Cloud');
-    assert.match(document.querySelector('.app-alert-toast')?.textContent??'',/session expired/i);
-    assert.ok(document.querySelector('.composer-image'),'the attached image stays available for retry after signing in');
-    const settings=document.querySelector('dialog.settings-dialog');
-    assert.ok(settings?.open,'Settings opens on the session error');
-    await click(settings.querySelector('[data-settings-tab="account"]'));
-    assert.match(document.getElementById('settings-panel-account')?.textContent??'',/Sign in with browser/);
-    assert.equal(document.getElementById('settings-panel-account')?.querySelector('.settings-account-card'),null,'the account is shown as signed out');
-  }finally{
-    if(originalCreate)globalThis.createImageBitmap=originalCreate;else delete globalThis.createImageBitmap;
-    dom.window.HTMLCanvasElement.prototype.getContext=originalGetContext;
-    dom.window.HTMLCanvasElement.prototype.toDataURL=originalToDataURL;
-  }
+  await mountWorkbench();
+  await click(document.getElementById('tab-image'));await flush(30);
+  await click([...document.querySelectorAll('#panel-image button')].find(button=>button.textContent==='Choose image…'));await flush(30);
+  await click(document.querySelector('.image-model-generate'));await flush(30);
+  const call=harness.calls.findLast(([name])=>name==='cloud_generate');
+  assert.ok(call,'the image is sent to Cadpad Cloud');
+  assert.match(document.querySelector('.app-alert-toast')?.textContent??'',/session expired/i);
+  assert.ok(document.querySelector('.image-model-drop.has-image'),'the chosen image stays available for retry after signing in');
+  const settings=document.querySelector('dialog.settings-dialog');
+  assert.ok(settings?.open,'Settings opens on the session error');
+  await click(settings.querySelector('[data-settings-tab="account"]'));
+  assert.match(document.getElementById('settings-panel-account')?.textContent??'',/Sign in with browser/);
+  assert.equal(document.getElementById('settings-panel-account')?.querySelector('.settings-account-card'),null,'the account is shown as signed out');
 });
 
 test('outbound user messages stay visible while a streamed reply is in flight',async()=>{
@@ -3898,7 +3891,7 @@ test('focused canvas selections attach to the shared Assistant and send the mode
   ]);
   assert.equal(start.image,'iVBORw0KGgoAAA==','primary image comes from the first referenced canvas');
   assert.deepEqual(start.images,['iVBORw0KGgoAAA==','iVBORw0KGgoBBB=='],'captures from every referenced canvas are attached');
-  assert.equal(document.querySelectorAll('.chat-message.user .message-image').length,2,'chat bubble renders preview images for every referenced model');
+  assert.equal(document.querySelectorAll('.chat-message.user .message-images .image-chip').length,2,'chat bubble renders preview images for every referenced model');
   assert.equal(chips().length,0,'sending clears references across all contributing canvases');
   assert.equal(wheel.selection,null);
   assert.equal(pin.selection,null);

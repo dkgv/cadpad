@@ -1,5 +1,22 @@
 export const MAX_ATTACHED_IMAGE=1024*1024;
 export type AttachedImage={data:string;preview:string;name:string};
+/** Images one message can carry. Together they stay below the 12 MiB frame a CLI agent reads them through. */
+export const MAX_ATTACHED_IMAGES=8;
+
+/** Append images in order, skipping ones already attached and numbering repeated names (pasted screenshots are all `image.png`). */
+export function addAttachedImages(current:AttachedImage[],added:AttachedImage[]):AttachedImage[]{
+  const next=[...current];
+  for(const image of added){
+    if(next.length>=MAX_ATTACHED_IMAGES)break;
+    if(next.some(item=>item.data===image.data))continue;
+    const dot=image.name.lastIndexOf('.'),stem=dot>0?image.name.slice(0,dot):image.name,extension=dot>0?image.name.slice(dot):'';
+    let name=image.name;
+    for(let number=2;next.some(item=>item.name===name);number++)name=`${stem} ${number}${extension}`;
+    next.push({...image,name});
+  }
+  return next;
+}
+
 /** Encode a dropped laptop image as a bounded base64 PNG for agent_start. */
 export async function encodeReferenceImage(file:File):Promise<AttachedImage>{
   if(!file.type.startsWith('image/'))throw new Error('Drop an image file to attach it to your next message.');

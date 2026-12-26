@@ -1,8 +1,8 @@
 import {updateThumbnailRevision} from './stl-thumbnail';
 import {meshBytes,noteMeshBytes,reclaimHiddenMeshes,releaseMesh,trackMesh} from './mesh-residency';
-import {ChatImage} from './chat-image';
+import {ComposerImages,MessageImages} from './chat-image';
 import {ComposerReferences,SentReferences,type ChatReference} from './reference-list';
-import {encodeReferenceImage,MAX_ATTACHED_IMAGE,type AttachedImage} from './reference-image';
+import {addAttachedImages,encodeReferenceImage,MAX_ATTACHED_IMAGE,MAX_ATTACHED_IMAGES,type AttachedImage} from './reference-image';
 import type {ModelOpenFrame} from './model-open-timing';
 import {watchProjectFiles,reconnectProjectFiles} from './project-files';
 import {connectNativeStream,messageChannel} from './native-stream';
@@ -234,7 +234,7 @@ export function App({host}:{host?:SessionHost}={}) {
   // primary entity the inspector acts on (the latest click).
   const [references,updateReferences]=useState<AttachedEntity[]>([]),referencesNow=useRef<AttachedEntity[]>([]);
   const [omitted,setOmitted]=useState<Set<string>>(new Set());
-  const [attachedImage,setAttachedImage]=useState<AttachedImage|null>(null);
+  const [attachedImages,setAttachedImages]=useState<AttachedImage[]>([]);
   const [imageDropDepth,setImageDropDepth]=useState(0);
   // Versions from the last image→CAD generation; `staged` indexes the one in the model.
   const [cloudChoice,setCloudChoice]=useState<CloudChoice|null>(null);
@@ -544,10 +544,11 @@ export function App({host}:{host?:SessionHost}={}) {
     if(chatId){if(!draftFor(chatId))setDraft(chatId,text);}
     else setPrompt(value=>value||text);
   }
-  function clearComposerAttachments(folders:string[],foreign:boolean){
+  function clearComposerAttachments(folders:string[],foreign:boolean,images:string[]){
     setFolderReferences(current=>current.filter(path=>!folders.includes(path)));
     if(!foreign){
-      setAttachedImage(null);
+      // Images added while the message was being sent belong to the next one.
+      setAttachedImages(current=>current.filter(item=>!images.includes(item.data)));
       if(selectionContexts.length){
         const cleared=new Set<string>();
         for(const ctx of selectionContexts){if(!cleared.has(ctx.workspace)){cleared.add(ctx.workspace);ctx.clear();}}
@@ -717,7 +718,7 @@ export function App({host}:{host?:SessionHost}={}) {
       const result=await invoke<{messages:ChatMessage[];turn:AgentTurn|null;active_chat_id:string;chats:ChatSummary[]}>('agent_chat',{workspace,action,chatId:id??null});
       if(chatScope()!==workspace)return false;
       const previousChatId=selectedChat.current?.id;
-      acceptChat(workspace,result);if(action==='remove'&&id)updateQueued(list=>{const next=list.filter(item=>item.chatId!==id);if(!next.some(item=>item.workspace===workspace))queueBlocked.current.delete(workspace);return next;});if(action==='new'&&result.active_chat_id!==previousChatId)setAttachedImage(null);setOmitted(new Set());focusPromptPending.current=true;if(result.active_chat_id===previousChatId)requestAnimationFrame(()=>{const input=document.getElementById('model-prompt');if(input){focusPromptPending.current=false;input.focus();}});return true;
+      acceptChat(workspace,result);if(action==='remove'&&id)updateQueued(list=>{const next=list.filter(item=>item.chatId!==id);if(!next.some(item=>item.workspace===workspace))queueBlocked.current.delete(workspace);return next;});if(action==='new'&&result.active_chat_id!==previousChatId)setAttachedImages([]);setOmitted(new Set());focusPromptPending.current=true;if(result.active_chat_id===previousChatId)requestAnimationFrame(()=>{const input=document.getElementById('model-prompt');if(input){focusPromptPending.current=false;input.focus();}});return true;
     }catch(error){if(chatScope()===workspace)setError(message(error));return false;}
     finally{chatChangePending.current=null;setChatBusy(false);}
   }
@@ -922,9 +923,9 @@ export function App({host}:{host?:SessionHost}={}) {
         ?(edit.references??[]).map(({instance_id,entity_id,workspace_id})=>({revision:current.revision,instance_id,entity_id,...(workspace_id?{workspace_id}:{})}))
         :selectedNow.attached;
     const images=queued
-      ?(current.revision===queued.revision?queued.images:queued.imageIsReference&&queued.image?[queued.image]:[])
+      ?(current.revision===queued.revision||queued.imagesAreReferences?queued.images:[])
       :edit?(edit.images?.length?edit.images:edit.image?[edit.image]:[])
-      :referenceImage?[referenceImage]:attached.length?selectedNow.captureAll():[];
+      :referenceImages.length?referenceImages:attached.length?selectedNow.captureAll():[];
     const image=images[0]??null;
     const folders=queued?queued.folders:edit?edit.folders??[]:submission===undefined?[...new Set([...folderReferences,...mentionedFolders(submitted)])].slice(0,MAX_FOLDERS):[];
     const hadConversation=((!targetChat||targetChat===activeChatId?chat:chatMessages[targetChat]||[]).length)>0;
@@ -1027,6 +1028,15 @@ export function App({host}:{host?:SessionHost}={}) {
     }
     return null;
   }
+  function attachImages(files:File[]){
+    const room=MAX_ATTACHED_IMAGES-attachedImages.length;
+    void Promise.allSettled(files.slice(0,Math.max(0,room)).map(encodeReferenceImage)).then(results=>{
+      const encoded=results.flatMap(result=>result.status==='fulfilled'?[result.value]:[]);
+      const failed=results.find(result=>result.status==='rejected');
+      if(encoded.length)setAttachedImages(current=>addAttachedImages(current,encoded));
+      setError(files.length>room?`Attach up to ${MAX_ATTACHED_IMAGES} images per message.`:failed?message(failed.reason):'');
+    });
+  }
   function imageDrag(event:React.DragEvent,phase:'enter'|'over'|'leave'|'drop'){
     const types=[...event.dataTransfer.types];
     if(types.includes(FOLDER_DRAG_TYPE)){
@@ -1041,9 +1051,9 @@ export function App({host}:{host?:SessionHost}={}) {
     if(phase==='enter'){setImageDropDepth(depth=>depth+1);return;}
     if(phase==='leave'){setImageDropDepth(depth=>Math.max(0,depth-1));return;}
     setImageDropDepth(0);
-    const file=[...event.dataTransfer.files].find(item=>item.type.startsWith('image/'));
-    if(!file){setError('Drop an image file to attach it to your next message.');return;}
-    void encodeReferenceImage(file).then(image=>{setAttachedImage(image);setPanel('assistant');setError('');}).catch(error=>setError(message(error)));
+    const files=[...event.dataTransfer.files].filter(item=>item.type.startsWith('image/'));
+    if(!files.length){setError('Drop an image file to attach it to your next message.');return;}
+    setPanel('assistant');attachImages(files);
   }
   const activeChatReferenceOffset=(activeChatId==='new'?[]:chat).reduce((sum,entry)=>sum+(entry.references?.length??0),0)
     +queuedPrompts.filter(item=>item.workspace===chatScope()&&(item.chatId===activeChatId||(!item.chatId&&activeChatId==='new'))).reduce((sum,item)=>sum+item.references.length,0);
@@ -1253,7 +1263,7 @@ export function App({host}:{host?:SessionHost}={}) {
     if(!chatWorkspace)return;
     pruneChatHosts(new Set());
     resetChatAttention();
-    setChat([]);setChatList([]);setActiveChatId(null);setChatMessages({});setAgentActivity('');setAttachedImage(null);setFolderReferences([]);setImageDropDepth(0);showTurn(null);
+    setChat([]);setChatList([]);setActiveChatId(null);setChatMessages({});setAgentActivity('');setAttachedImages([]);setFolderReferences([]);setImageDropDepth(0);showTurn(null);
     refreshChat(chatWorkspace).catch(e=>setError(message(e)));
   },[chatWorkspace]);
   useEffect(()=>{
@@ -1976,13 +1986,6 @@ export function App({host}:{host?:SessionHost}={}) {
   function requestImageToModel(){
     if(hostRef.current&&!hostRef.current.chrome){window.dispatchEvent(new CustomEvent('cadpad-image-to-model'));return;}
     void pickImageForCad(true);
-  }
-  /** Composer: turn the attached image (with the draft as guidance) into a model. */
-  async function attachedImageToCad(chatId:string){
-    const image=attachedImage;if(!image)return;
-    if(await generateFromImage({data:image.data,mime:'image/png',name:image.name},draftFor(chatId))){
-      setAttachedImage(current=>current===image?null:current);setDraft(chatId,'');
-    }
   }
   async function openModelEntry(entry:string,builder:string,preview=false){
     const resolved=builder&&entry.toLocaleLowerCase().endsWith('.cadpad')&&!['$native','$file',''].includes(builder)?'$native':builder;
@@ -2835,7 +2838,7 @@ export function App({host}:{host?:SessionHost}={}) {
             </div>;
           }}
         />
-        {!!imageDropDepth&&<div className="assistant-image-drop" aria-hidden="true">Drop image to attach</div>}
+        {!!imageDropDepth&&<div className="assistant-image-drop" aria-hidden="true">Drop images to attach</div>}
       </aside>);
   const externalReview=(<>{(host?.chrome||externalReviewOpen)&&<ExternalChangesPanel changes={external?.changed?external.changes:{}} conflicts={external?.changed?external.conflicts:[]} resolutions={externalResolutions} reloadFailed={externalReloadFailed} busy={working||agentSending||agentWorking} onResolve={(path,value)=>setExternalResolutions(values=>({...values,[path]:value}))} onClose={()=>{if(host)host.closeChanges();else setExternalReviewOpen(false);}} onReload={()=>{void reloadExternal();}}/>}</>);
   const [migrationState,setMigrationState]=useState<{scan:LegacyProjectScan;stage:MigrationStage}|null>(null);
