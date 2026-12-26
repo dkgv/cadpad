@@ -142,6 +142,10 @@ export class CadViewport {
   /** Review overlay: added surfaces in green, removed surfaces as a red ghost. */
   private reviewGroup = new THREE.Group();
   private resize: ResizeObserver;
+  private resizeTimer:ReturnType<typeof setTimeout>|undefined;
+  private resizedAt=-Infinity;
+  private drawnWidth=0;
+  private drawnHeight=0;
   private parts: Part[] = [];
   private mountDrawing:{group:THREE.Group;dispose():void}|null=null;
   private paths = new Map<string, Part>();
@@ -296,7 +300,7 @@ export class CadViewport {
       container.addEventListener('pointerleave',this.pointerLeave,true);
       container.addEventListener('wheel',this.wheel,{capture:true,passive:true});
       container.addEventListener('lostpointercapture',this.pointerCancel,true);
-      this.resize = allocatedResize = new ResizeObserver(() => this.resizeViewport());
+      this.resize = allocatedResize = new ResizeObserver(() => this.containerResized());
       this.resize.observe(container);
       this.groundGrid = new GroundGrid(() => {
         if (!this.presented) return null;
@@ -318,9 +322,23 @@ export class CadViewport {
     }
   }
 
+  /** Reallocating the drawing buffer every frame makes sidebar drags stutter, so a run of width changes keeps the drawn image centered and redraws once it settles. */
+  private containerResized(){
+    const width=this.container.clientWidth,now=performance.now(),first=now-this.resizedAt>120;
+    this.resizedAt=now;
+    if(first||!this.viewer.ready||width<2||this.drawnWidth<2||this.container.clientHeight!==this.drawnHeight){this.resizeViewport();return;}
+    this.shiftLayers((width-this.drawnWidth)/2);
+    clearTimeout(this.resizeTimer);
+    this.resizeTimer=setTimeout(()=>this.resizeViewport(),120);
+  }
+  private shiftLayers(x:number){
+    for(const layer of [this.host,this.overlay,this.badgeLayer,this.rulerMark,this.rulerLabel])if(layer)layer.style.translate=x?`${x}px`:'';
+  }
   private resizeViewport(){
+    clearTimeout(this.resizeTimer);this.shiftLayers(0);
     if(this.contextLost||this.suspended)return;
     const width=Math.max(1,this.container.clientWidth),height=Math.max(1,this.container.clientHeight);
+    this.drawnWidth=width;this.drawnHeight=height;
     // Viewer chrome floats over the scene. Reserving a band for it, or leaving
     // the viewer toolbar in normal flow, clips the model.
     if(!this.viewer.ready){this.display.setSizes({cadWidth:width,height,glass:true,tools:false});return;}
@@ -347,6 +365,8 @@ export class CadViewport {
   }
 
   hasScene(workspace:string,revision:string){return this.presented&&workspace===this.pickingWorkspace&&revision===this.revision;}
+  /** Any revision of this workspace is on screen, such as the previous one while its replacement loads. */
+  showsWorkspace(workspace:string){return this.presented&&workspace===this.pickingWorkspace;}
   /** Logical state can outlive its graphics context. Readiness uses hasScene. */
   sceneState(workspace:string,revision:string){
     return !this.disposed&&this.parts.length>0&&workspace===this.pickingWorkspace&&revision===this.revision?{selection:this.selectedEntity?{...this.selectedEntity}:null,hidden:this.parts.filter(part=>!this.visible.has(part.instance_id)).map(part=>part.instance_id)}:null;
@@ -408,7 +428,7 @@ export class CadViewport {
   /** Hidden tabs retain interaction state, not mesh arrays, BVHs or GPU geometry. */
   suspend(){
     if(this.disposed||this.suspended)return;
-    if(this.presented)this.rememberCamera();
+    if(this.presented){this.rememberCamera();this.rememberFrame();}
     this.suspended=true;this.presented=false;this.cancelLoad();this.cancelCameraFrame();
     this.clearRebuildIndicator();
     this.clearPressMarker();this.cancelDrag();this.cancelSimulationFrame();this.cancelHover();
@@ -428,10 +448,11 @@ export class CadViewport {
     const camera=this.viewer.getCameraLocationSettings();
     this.repairCamera={position:[...camera.position] as Vec3,quaternion:[...camera.quaternion] as [number,number,number,number],target:[...camera.target] as Vec3,zoom:camera.zoom,orthographic:this.viewer.ortho};
   }
+  private rememberFrame(){this.keptFrame={origin:this.meshOrigin,radius:this.viewer.bb_radius};}
   private graphicsLost=(event:Event)=>{
     event.preventDefault();
     if(this.disposed||this.contextLost)return;
-    if(this.presented)this.rememberCamera();
+    if(this.presented){this.rememberCamera();this.rememberFrame();}
     this.clearRebuildIndicator();
     this.contextLost=true;this.presented=false;this.cancelLoad();this.cancelCameraFrame();
     this.clearPressMarker();this.cancelDrag();this.cancelSimulationFrame();this.cancelHover();this.hovered=null;
@@ -447,7 +468,7 @@ export class CadViewport {
   };
 
   /** Keep the current view of the world when the next load shows a different revision, instead of reframing. */
-  keepCameraOnNextLoad(){this.keepNextCamera=true;}
+  keepCameraOnNextLoad(keep=true){this.keepNextCamera=keep;}
 
   async load(model: SceneModel, revision: string, artifact: ArtifactLoader, workspace:string|null=null, onStage?:(stage:'buffers'|'draw')=>void) {
     if(this.contextLost)throw new Error('The graphics connection is unavailable. Wait for it to return before retrying the view.');
@@ -491,7 +512,7 @@ export class CadViewport {
     const keep=this.keepNextCamera&&!preserve;this.keepNextCamera=false;
     if(keep){
       // With nothing presented (an empty revision), the earlier kept camera carries over.
-      if(this.presented){this.rememberCamera();this.keptFrame={origin:this.meshOrigin,radius:this.viewer.bb_radius};}
+      if(this.presented){this.rememberCamera();this.rememberFrame();}
       else if(!this.keptFrame)this.repairCamera=null;
     }else{
       this.keptFrame=null;
@@ -554,9 +575,14 @@ export class CadViewport {
         // Display = world + origin, and zoom 1 frames the radius: keep the same world view at the same scale.
         const shift=origin.map((value,axis)=>value-frame.origin[axis]) as Vec3;
         position=placeAtOrigin(position,shift);target=placeAtOrigin(target,shift);
-        zoom*=this.viewer.bb_radius/frame.radius;
+        const growth=this.viewer.bb_radius/frame.radius;
+        zoom*=growth;
+        // Orthographic distance does not change the picture. Back away from a larger model so it cannot cross the near plane.
+        if(camera.orthographic&&growth>1)position=position.map((value,axis)=>target[axis]+(value-target[axis])*growth) as Vec3;
       }
       this.viewer.switchCamera(camera.orthographic);this.viewer.setCameraLocationSettings(position,camera.quaternion,target,zoom);
+      // A model that moved or shrank out of the kept view would leave an empty canvas.
+      if(frame&&!this.modelInView()){this.viewer.presetCamera('iso');this.frameVisible();}
       this.keptFrame=null;
     }
     else this.viewer.presetCamera('iso');
@@ -1254,8 +1280,7 @@ export class CadViewport {
     this.viewer.reset();
     this.frameVisible();
   }
-  /** Aim the home view at the visible parts and zoom until they fill the canvas. */
-  private frameVisible(){
+  private visibleBox(){
     const box=new THREE.Box3();
     this.viewer.nestedGroup.rootGroup?.updateMatrixWorld(true);
     for(const [path,part] of this.paths){
@@ -1263,6 +1288,18 @@ export class CadViewport {
       const group=this.viewer.nestedGroup.groups[path];
       if(group)box.expandByObject(group);
     }
+    return box;
+  }
+  private modelInView(){
+    const box=this.visibleBox();
+    if(box.isEmpty())return true;
+    const camera=this.viewer.camera.getCamera();
+    camera.updateMatrixWorld(true);
+    return new THREE.Frustum().setFromProjectionMatrix(new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse)).intersectsBox(box);
+  }
+  /** Aim the home view at the visible parts and zoom until they fill the canvas. */
+  private frameVisible(){
+    const box=this.visibleBox();
     if(box.isEmpty())return;
     const center=box.getCenter(new THREE.Vector3());
     const location=this.viewer.getCameraLocationSettings();
@@ -1919,7 +1956,7 @@ export class CadViewport {
     this.renderedBuffers?.dispose();this.renderedBuffers=null;
     this.clearHighlights();this.releaseHoverOverlay();for(const item of this.pickGeometry.values())item.dispose();this.pickGeometry.clear();
     for(const material of this.materials.values())material.dispose();this.materials.clear();
-    this.resize.disconnect(); this.clearAnnotations();this.clearReview();this.groundGrid?.dispose();
+    this.resize.disconnect();clearTimeout(this.resizeTimer); this.clearAnnotations();this.clearReview();this.groundGrid?.dispose();
     this.cancelDrag();this.cancelMarquee();this.disposeRuler();
     this.detachListeners();
     this.hoverStatusElement?.remove();this.hoverStatusElement=null;this.motionStatusElement?.remove();this.motionStatusElement=null;

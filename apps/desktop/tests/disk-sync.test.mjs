@@ -69,6 +69,7 @@ before(async()=>{
               export class CadViewport{
                 constructor(container,onSelect){this.onSelect=onSelect;this.hidden=new Set();this.selection=null;globalThis.__cadpadUiHarness.viewport=this;}
                 async load(model,rev,loader,ws){this.logical={workspace:ws,revision:rev};this.presented=model.parts.length?this.logical:null;}
+                keepCameraOnNextLoad(){} showsWorkspace(ws){return this.presented?.workspace===ws;}
                 hasScene(ws,rev){return this.presented?.workspace===ws&&this.presented?.revision===rev;}
                 sceneState(ws,rev){return this.logical?.workspace===ws&&this.logical?.revision===rev?{hidden:[...this.hidden],selection:this.selection}:null;}
                 cancelLoad(){} suspend(){} dispose(){} resize(){} selectEntity(e){this.selection=e;} select(){} setVisible(){} setMotion(){} resetView(){} view(){} cameraQuaternion(){return [0,0,0,1];} redraw(){}

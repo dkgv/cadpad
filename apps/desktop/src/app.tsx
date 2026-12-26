@@ -287,6 +287,8 @@ export function App({host}:{host?:SessionHost}={}) {
   const [review,setReview]=useState<(ReviewTarget&{diff:ReviewDiff|null;error?:string})|null>(null);
   const [remoteReview,setRemoteReview]=useState<ReviewTarget|null>(null);
   const reviewRequest=useRef(0);
+  /** Model the canvas last displayed. A new revision of it keeps the user's view; another model is framed afresh. */
+  const viewedModel=useRef('');
   const cameraIntent=useRef<{workspace:string;revision:string;action:CameraAction}|null>(null);
   const [properties,setProperties] = useState<Inspection|null>(null);
   const [inspectStatus,setInspectStatus]=useState('');
@@ -1605,12 +1607,15 @@ export function App({host}:{host?:SessionHost}={}) {
     if(viewport.hasScene(project.workspace_id,project.revision)&&viewStatus?.phase==='ready'&&viewStatus.workspace===project.workspace_id&&viewStatus.revision===project.revision&&viewStatus.generation===project.display_generation){noteMeshBytes(viewport,incoming);return;}
     reclaimHiddenMeshes(incoming,viewport);
     status('loading');
+    // A model tab stays on one model, even when its source file is renamed.
+    const modelKey=JSON.stringify([project.workspace_id,host?.modelEntry?null:project.model_entry??null]);
+    viewport.keepCameraOnNextLoad(viewedModel.current===modelKey);
     viewport.load(model,project.revision,handle=>invoke<ArrayBuffer>('artifact',{
       workspace:project.workspace_id,revision:project.revision,handle,
     }),project.workspace_id,stage=>{if(scoped())hostRef.current?.openTiming?.(stage);}).then(()=>{
       if(!scoped())return;
       noteMeshBytes(viewport,viewport.hasScene(project.workspace_id,project.revision)?incoming:0);
-      displayRetry.current=false;
+      displayRetry.current=false;viewedModel.current=modelKey;
       for(const part of project.model.parts)viewport.setVisible(part.instance_id,!hiddenIntent.current.has(part.instance_id));
       const selected=intendedSelection(project);viewport.selectEntity(selected);setSelection(selected);
       if(currentMotion.current)viewport.setMotion(currentMotion.current);
@@ -1783,7 +1788,12 @@ export function App({host}:{host?:SessionHost}={}) {
   const working = busy || !!job && ['queued','running'].includes(job.state);
   // A rebuild keeps the previous revision on screen. Tint that model so the canvas
   // itself says it is a preview while the next revision is on its way.
-  const modelRebuilding=!!project?.model.parts.length&&(
+  // Once the new revision lands its meshes still have to load. The viewer keeps the
+  // previous scene until then, so the tint continues instead of an opening overlay.
+  const sceneUpdating=!!project?.model.parts.length&&!project.display_error&&!startupError&&!graphicsLost&&
+    !!viewer.current?.showsWorkspace(project.workspace_id)&&!viewer.current.hasScene(project.workspace_id,project.revision)&&
+    !(viewStatus?.phase==='failed'&&viewStatus.workspace===project.workspace_id&&viewStatus.revision===project.revision&&viewStatus.generation===project.display_generation);
+  const modelRebuilding=!!project?.model.parts.length&&(sceneUpdating||
     (!!job&&['queued','running'].includes(job.state)&&(liveJobWorkspace.current??project.workspace_id)===project.workspace_id)
     ||busy&&mutationBusy.current);
   useEffect(()=>{viewer.current?.setRebuilding(modelRebuilding);},[modelRebuilding,project?.workspace_id,project?.revision,viewportAttempt]);
@@ -2483,7 +2493,7 @@ export function App({host}:{host?:SessionHost}={}) {
     });
     return()=>cancelAnimationFrame(frame);
   },[managedOpening,scenePhase,retainedView,host?.visible,project?.revision,project?.model.parts.length]);
-  const localModelOpening=!!host?.modelEntry&&!managedOpening&&!viewProblem&&!retainedView&&(modelBuildPending||scenePhase==='loading');
+  const localModelOpening=!!host?.modelEntry&&!managedOpening&&!viewProblem&&!retainedView&&!sceneUpdating&&(modelBuildPending||scenePhase==='loading');
   const agentChromeStatus=agentStartCancelling?'Stopping…':agentWorking?agentTurn.activity:agentSending?'Starting request…':'';
   const projectBound=!!project&&(project.saved_revision!=null||project.external_tracking);
   const generatedProjectView=!host?.modelEntry&&!!project?.model_entry;
@@ -2707,7 +2717,7 @@ export function App({host}:{host?:SessionHost}={}) {
         <span className="canvas-makeover-pill"><Icon name="sparkles" size={13}/>Updated</span>
         {[1,2,3,4,5,6].map(index=><span key={index} className={`canvas-sparkle sparkle-${index}`}/>)}
       </div>}
-      {(scenePhase==='lost'||scenePhase==='loading'&&!viewProblem&&!host?.modelEntry||scenePhase==='failed'||scenePhase==='missing'&&!retainedView)&&<div className={`view-recovery ${retainedView?'retained-view':''}`}><div className="view-recovery-card" role={scenePhase==='failed'?'alert':'status'}>
+      {(scenePhase==='lost'||scenePhase==='loading'&&!viewProblem&&!sceneUpdating&&!host?.modelEntry||scenePhase==='failed'||scenePhase==='missing'&&!retainedView)&&<div className={`view-recovery ${retainedView?'retained-view':''}`}><div className="view-recovery-card" role={scenePhase==='failed'?'alert':'status'}>
         <strong>{startupError?'Unable to start the 3D view':scenePhase==='lost'?'Waiting for graphics…':scenePhase==='loading'?'Loading model…':scenePhase==='missing'?'Display data needs restoring':'Unable to display this model'}</strong>
         {scenePhase==='lost'?<p>The graphics connection was interrupted. Your model is still available to save or export. The view will reload when graphics return.</p>:scenePhase!=='loading'&&<p>{startupError||viewStatus?.message||project?.display_error?.message}</p>}
         {scenePhase==='failed'&&<button onClick={()=>{displayRetry.current=false;if(!viewer.current)setViewportAttempt(attempt=>attempt+1);else setViewAttempt(attempt=>attempt+1);}}>Retry view</button>}
@@ -2720,7 +2730,7 @@ export function App({host}:{host?:SessionHost}={}) {
         <p>{buildErrorInfo(failedModelJob.diagnostics).summary}</p>
         <button disabled={working} onClick={()=>void run('rebuild')}>Retry</button>
       </div></div>}
-      {working&&!!project?.model.parts.length&&<div className="build-preview-label" role="status">Showing the last verified revision while the new build completes.</div>}
+      {modelRebuilding&&<div className="visually-hidden" role="status">Rebuilding model…</div>}
       {!host&&importSetup}
       {localModelOpening&&<ModelOpening/>}
       {!!project&&!(host?.modelEntry&&(modelBuildPending||localModelOpening||managedOpening&&!viewProblem))&&(generatedProjectView||!project.model.parts.length)&&job?.state!=='failed'&&(project?.external_tracking&&(project.files?.length??0)>1&&!host?.modelEntry?<div className="empty">

@@ -65,6 +65,7 @@ beforeEach(()=>{
           this.state.set('ortho',true);this.rendered={nestedGroup,camera,controls,gridHelper:{scaleLabels(){},update(){}}};this.ready=true;notify({target0:[0,0,0]});
         },
         update(){if(this.rendered){this.camera.getCamera().updateMatrixWorld(true);for(const object of Object.values(this.nestedGroup.groups))object.updateMatrixWorld(true);}},
+        bb_radius:100,
         presetCamera(){this.isoCalls++;this.setCameraLocationSettings([100,100,100],null,[0,0,0],1);},
         showTools(){},glassMode(){},resize(){if(!this.ready||!this.rendered)throw new TypeError("Cannot read properties of null (reading 'camera')");},resizeCadView(width,tree,height,glass){if(!this.ready||!this.rendered)throw new TypeError("Cannot read properties of null (reading 'camera')");this.lastSize={width,tree,height,glass};},clear(){if(this.failClear){this.failClear=false;throw new Error('Synthetic clear failure');}this.rendered?.nestedGroup.dispose();this.rendered=null;this.ready=false;this.scene.clear();},dispose(){this.clear();},
         ...dependency.cameraApi,
@@ -145,6 +146,30 @@ for(const orthographic of [true,false])test(`same revision repair preserves ${or
   assert.equal(group('carriage').front.material.visible,false);assert.equal(group('carriage').edgeMaterial.visible,false);assert.equal(group('rail').front.material.visible,true);
   assert.deepEqual(viewport.selectedEntity,entity);assert.ok(viewport.highlights.length);assert.deepEqual(selected,[]);near(group('rail').position.toArray(),[40,0,0]);
   assert.equal(viewport.hasScene('workspace-1','r1'),true);
+});
+
+for(const orthographic of [true,false])for(const suspended of [false,true])test(`a new revision keeps the ${orthographic?'orthographic':'perspective'} view${suspended?' of a suspended tab':''}`,async()=>{
+  const initial=model(),next=model(true);await viewport.load(initial.scene,'r1',initial.artifact,'workspace-1');
+  viewer.switchCamera(orthographic);viewer.setCameraLocationSettings([120,-80,60],null,[15,2,3],2.5);const camera=viewer.getCameraLocationSettings(),iso=viewer.isoCalls;
+  if(suspended)viewport.suspend();
+  viewport.keepCameraOnNextLoad();await viewport.load(next.scene,'r2',next.artifact,'workspace-1');
+  assert.equal(viewport.hasScene('workspace-1','r2'),true);assert.equal(viewer.ortho,orthographic);cameraEqual(viewer.getCameraLocationSettings(),camera);assert.equal(viewer.isoCalls,iso);
+});
+
+test('a much larger revision keeps the orthographic scale and backs the camera away',async()=>{
+  const initial=model(),next=model(true);await viewport.load(initial.scene,'r1',initial.artifact,'workspace-1');
+  viewer.switchCamera(true);viewer.setCameraLocationSettings([115,2,3],null,[15,2,3],2);
+  const render=viewer.render;viewer.render=function(...args){render.apply(this,args);this.bb_radius=1000;};
+  viewport.keepCameraOnNextLoad();await viewport.load(next.scene,'r2',next.artifact,'workspace-1');
+  const camera=viewer.getCameraLocationSettings();
+  near(camera.position,[1015,2,3]);near(camera.target,[15,2,3]);assert.equal(camera.zoom,20);
+});
+
+test('a new revision outside the kept view is framed again',async()=>{
+  const initial=model(),next=model(true);await viewport.load(initial.scene,'r1',initial.artifact,'workspace-1');
+  const iso=viewer.isoCalls;for(const part of next.scene.parts)part.position=[5000,5000,0];
+  viewport.keepCameraOnNextLoad();await viewport.load(next.scene,'r2',next.artifact,'workspace-1');
+  assert.equal(viewer.isoCalls,iso+1);assert.ok(viewer.getCameraLocationSettings().target[0]>4000);
 });
 
 test('changes made while buffers are pending are captured at the actual replacement',async()=>{

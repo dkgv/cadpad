@@ -81,7 +81,7 @@ before(async()=>{
          export {MOUNT_COLORS} from ${JSON.stringify(path.join(repo,'packages/viewer/src/mount-overlay.ts'))};
          export class CadViewport{constructor(container,onSelect,onAnnotation,onGraphics){const host=globalThis.__cadpadUiHarness;host.constructions=(host.constructions||0)+1;(host.viewports??=[]).push(this);if(host.startupFailures){host.startupFailures--;throw new Error('Synthetic WebGL initialization failure');}globalThis.__cadpadUiHarness.graphics=state=>{if(state==='lost'){this.presented=null;this.cancelLoad();}onGraphics(state);};this.onSelect=onSelect;this.hidden=new Set();this.selection=null;globalThis.__cadpadUiHarness.viewport=this;globalThis.__cadpadUiHarness.select=entity=>{this.selection=entity;onSelect(entity);};globalThis.__cadpadUiHarness.annotation=onAnnotation;}
            async load(...args){const sequence=this.sequence=(this.sequence||0)+1;this.call('load',...args);await globalThis.__cadpadUiHarness.load?.(...args);if(sequence===this.sequence){if(!args[0].parts.length||!this.sceneState(args[3],args[1])){this.hidden.clear();this.selection=null;this.onSelect(null,'replacement');}this.logical=args[0].parts.length?{workspace:args[3],revision:args[1]}:null;this.presented=this.logical;}}
-           setRebuilding(){} keepCameraOnNextLoad(){this.call('keepCamera');}
+           showsWorkspace(workspace){return this.presented?.workspace===workspace;} setRebuilding(active){this.rebuilding=active;} keepCameraOnNextLoad(keep=true){this.keepCamera=keep;this.call('keepCamera',keep);}
            hasScene(workspace,revision){return this.presented?.workspace===workspace&&this.presented?.revision===revision;} sceneState(workspace,revision){return this.logical?.workspace===workspace&&this.logical?.revision===revision?{hidden:[...this.hidden],selection:this.selection}:null;} cancelLoad(){this.sequence=(this.sequence||0)+1;} suspend(){this.cancelLoad();this.presented=null;this.call('suspend');} call(name,...args){globalThis.__cadpadUiHarness.viewer.push([name,...args]);}
            setStatusContainer(...a){this.call('statusContainer',...a);} setLengthUnit(...a){this.call('lengthUnit',...a);} setGrid(...a){this.call('grid',...a);} setDimensions(...a){this.call('dimensions',...a);} setRuler(...a){this.call('ruler',...a);} dismissRuler(){return false;} setTransparent(...a){this.call('transparent',...a);} redraw(){this.call('redraw');} setMotion(...a){} setSelectionMode(...a){this.call('selectionMode',...a);} setFillSelection(...a){this.call('fillSelection',...a);} setManipulation(...a){this.call('manipulation',...a);} setReview(diff){this.review=diff;this.call('review',diff);} dispose(){this.cancelLoad();this.presented=null;this.logical=null;this.call('dispose');}
            beginFacePicking(faces,pick,mode='face'){this.facePickMode=mode;this.faceBadges=faces;const click=(entity,keepPicking=false)=>{const picked=pick(entity,keepPicking);if(this.pickFace===click)this.faceBadges=picked;};this.pickFace=click;return ()=>{this.pickFace=null;this.faceBadges=[];};}
@@ -4951,12 +4951,21 @@ test('the project Assistant reviews changes in the model tab it edited',async()=
   await click(document.querySelector('#panel-model .library-part-link'));await flush(25);
   const viewport=harness.viewports.find(view=>view.hasScene(workspace,before));
   assert.ok(viewport,'the model tab is showing the starting revision');
+  let finishLoad;
+  harness.load=(_model,loading)=>loading===after?new Promise(resolve=>{finishLoad=resolve;}):undefined;
   await submitPrompt('Make the bracket taller');await flush(20);
   await act(async()=>{
     for(const [command,args] of harness.calls){
       if(command==='connect_activity')args.channel.onmessage({kind:'refresh',workspace_id:workspace});
     }
   });await flush(40);
+  assert.ok(finishLoad,'the edited revision is loading');
+  assert.ok(viewport.hasScene(workspace,before),'the previous revision stays on the canvas while its replacement loads');
+  assert.equal(document.querySelector('.model-opening'),null,'the opening overlay does not cover the previous revision');
+  assert.equal(viewport.rebuilding,true,'the rebuild tint runs until the replacement is drawn');
+  assert.equal(viewport.keepCamera,true,'the edited revision keeps the view the user had');
+  await act(async()=>finishLoad());await flush(20);
+  assert.equal(viewport.rebuilding,false);
   assert.ok(viewport.hasScene(workspace,after),'the model tab is showing the edited revision');
   assert.ok(capturedBeforeTurn,'the model mesh was captured before the turn changed it');
   const reviewButton=button('Review changes');
