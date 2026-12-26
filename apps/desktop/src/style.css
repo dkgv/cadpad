@@ -1411,3 +1411,41 @@ button.reference-group-title.is-link:hover .reference-group-part{text-decoration
 .timeline-details strong{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .timeline-details small{color:var(--muted);font-variant-numeric:tabular-nums}
 .timeline-details label{display:inline-flex;align-items:center;gap:6px;font-size:12px;white-space:nowrap}
+.plan-card{margin:8px 0 12px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--surface);font-size:12px;line-height:1.45;overflow-wrap:anywhere}
+.plan-card>header{display:flex;flex-wrap:wrap;gap:8px;align-items:baseline;color:var(--muted)}
+.plan-card>header strong{color:var(--text)}
+.plan-card>header [role=status]{margin-left:auto}
+.plan-card p{margin:4px 0}
+.plan-card .plan-goal{font-size:13px}
+.plan-notes h4{margin:8px 0 2px;font-size:11px;font-weight:600;color:var(--muted)}
+.plan-notes ul,.plan-saved{margin:0;padding-left:16px}
+.plan-steps{display:flex;flex-direction:column;gap:8px;list-style:none;margin:10px 0;padding:0}
+.plan-step{display:flex;gap:8px;min-width:0}
+.plan-step-mark{flex:none;width:18px;color:var(--muted);text-align:right;font-variant-numeric:tabular-nums}
+.plan-step.is-running .plan-step-mark{color:var(--blue)}
+.plan-step-body{flex:1;min-width:0}
+.plan-card .plan-step-title{margin:0;font-weight:600}
+.plan-step.is-skipped .plan-step-title{color:var(--muted)}
+.plan-step-status{margin-left:6px;font-weight:400;color:var(--muted)}
+.plan-card .plan-step-details{margin:1px 0;color:var(--muted)}
+.plan-saved{color:var(--muted)}
+.plan-work>summary{color:var(--muted);cursor:pointer}
+.plan-card .message-revert{min-height:20px;height:20px;padding:0 5px;gap:3px;font-size:11px;border-color:transparent;background:transparent;color:var(--muted)}
+.plan-card .plan-question{font-weight:600}
+.plan-question span{font-weight:400;color:var(--muted)}
+.plan-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.plan-actions button,.plan-editor>button{font-size:12px;min-height:26px;padding:3px 9px}
+.plan-summary{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;margin:8px 0 0}
+.plan-summary dt{color:var(--muted)}
+.plan-summary dd{margin:0}
+.plan-card.is-discarded{opacity:.65}
+.plan-editor{display:flex;flex-direction:column;gap:8px;margin-top:8px}
+.plan-editor fieldset{display:flex;flex-direction:column;gap:5px;min-width:0;margin:0;padding:8px;border:1px solid var(--border);border-radius:6px}
+.plan-editor label{display:flex;flex-direction:column;gap:2px;font-size:11px;color:var(--muted)}
+.plan-editor :is(textarea,input:not([type=checkbox])){width:100%;padding:5px 7px;border:1px solid var(--line);border-radius:5px;background:var(--surface);color:var(--text);font-size:12px;resize:vertical}
+.plan-editor label.plan-editor-check{flex-direction:row;align-items:center;gap:6px}
+.plan-editor-heading{display:flex;align-items:center;gap:2px}
+.plan-editor-heading strong{margin-right:auto}
+.plan-editor .is-up svg{transform:rotate(-90deg)}
+.plan-editor .is-down svg{transform:rotate(90deg)}
+.plan-prefix{color:var(--muted)}

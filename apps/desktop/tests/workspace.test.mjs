@@ -954,6 +954,92 @@ test('composer clears immediately and queues a message while the assistant is bu
   await flush(20);
 });
 
+test('a queued message is sent again when the assistant was still busy',async()=>{
+  const invoke=harness.invoke.bind(harness);let turn=null,starts=0;
+  harness.invoke=async(command,args)=>{
+    if(command==='agent_conversation')return {messages:[],turn};
+    if(command==='agent_start'){
+      harness.calls.push([command,args]);starts++;
+      if(starts===1)return turn=agentTurn('first','workspace-1');
+      if(starts===2)throw {code:'AGENT_BUSY',message:'Stop or wait for the current agent turn in this workspace'};
+      return turn={...agentTurn('queued','workspace-1'),state:'succeeded',text:'Done'};
+    }
+    return invoke(command,args);
+  };
+  await submitPrompt('First request');
+  await flush(20);
+  await setValue(document.getElementById('model-prompt'),'Second request');
+  await pressEnter();
+  turn={...turn,state:'failed',error:{code:'AGENT_LIMIT',message:'Out of budget'}};
+  await act(async()=>{harness.agent.onmessage({kind:'turn_finished',workspace_id:'workspace-1',turn_id:'first',turn});});
+  await flush(20);
+  assert.equal(starts,2);
+  assert.ok(document.querySelector('.chat-message.queued'),'The message stays queued while the assistant is busy');
+  await act(async()=>{await new Promise(resolve=>setTimeout(resolve,2100));});
+  await flush(20);
+  assert.equal(starts,3,'The queue tries again by itself');
+  assert.equal(harness.calls.filter(([name])=>name==='agent_start').at(-1)[1].prompt,'Second request');
+  assert.equal(document.querySelector('.chat-message.queued'),null);
+});
+
+test('a reply that hit its limit offers to continue',async()=>{
+  const invoke=harness.invoke.bind(harness);
+  const messages=[{role:'user',text:'Bend it'},{role:'assistant',text:'Working on it.',state:'failed',error:{code:'AGENT_LIMIT',message:'Out of budget'}}];
+  harness.invoke=async(command,args)=>{
+    if(command==='agent_conversation')return {messages,turn:null};
+    if(command==='agent_start'){harness.calls.push([command,args]);return agentTurn('next','workspace-1');}
+    return invoke(command,args);
+  };
+  await submitPrompt('Go on');
+  await flush(20);
+  harness.agent.onmessage({kind:'turn_finished',workspace_id:'workspace-1',turn_id:'next',turn:{...agentTurn('next','workspace-1'),state:'failed'}});
+  await flush(20);
+  const button=[...document.querySelectorAll('.conversation button')].find(item=>item.textContent==='Continue');
+  assert.ok(button,'The last limited reply can be continued');
+  await click(button);
+  await flush(20);
+  assert.equal(harness.calls.filter(([name])=>name==='agent_start').at(-1)[1].prompt,'Continue where you left off.');
+});
+
+test('/compact summarizes the chat and marks the summary',async()=>{
+  const invoke=harness.invoke.bind(harness);
+  const messages=[{role:'user',text:'Bend it'},{role:'assistant',text:'Bent.'},{role:'user',text:'/compact'},{role:'assistant',text:'Goal: a bent lever.',compacted:true}];
+  harness.invoke=async(command,args)=>{
+    if(command==='agent_conversation')return {messages,turn:null};
+    if(command==='agent_start'){harness.calls.push([command,args]);return {...agentTurn('sent','workspace-1'),state:'succeeded',text:'Done'};}
+    return invoke(command,args);
+  };
+  await submitPrompt('Hello');
+  await flush(20);
+  assert.match(document.querySelector('.conversation').textContent,/goes on from this summary/);
+  await setValue(document.getElementById('model-prompt'),'/compact');
+  await pressEnter();
+  await flush(20);
+  const sent=harness.calls.filter(([name])=>name==='agent_start').at(-1)[1];
+  assert.equal(sent.prompt,'/compact');
+  assert.deepEqual(sent.mode,{kind:'compact'});
+  assert.equal(document.getElementById('model-prompt').textContent,'');
+});
+
+test('the token counter shows the message budget while working and the context after',async()=>{
+  const invoke=harness.invoke.bind(harness);
+  const usage={input_tokens:700000,cached_input_tokens:100000,output_tokens:20000,context_tokens:80000,next_message_tokens:23200,context_window:200000,turn_budget:1000000};
+  let turn=null;
+  harness.invoke=async(command,args)=>{
+    if(command==='agent_conversation')return {messages:[],turn,active_chat_id:'c1',usage:turn?.state==='succeeded'?usage:undefined};
+    if(command==='agent_start'){harness.calls.push([command,args]);return turn={...agentTurn('first','workspace-1'),chat_id:'c1',usage};}
+    return invoke(command,args);
+  };
+  await submitPrompt('Bend it');
+  await flush(20);
+  const label=()=>document.querySelector('.composer-tokens')?.textContent;
+  assert.equal(label(),'620k / 1M this message');
+  turn={...turn,state:'succeeded',text:'Done'};
+  await act(async()=>{harness.agent.onmessage({kind:'turn_finished',workspace_id:'workspace-1',turn_id:'first',turn});});
+  await flush(20);
+  assert.equal(label(),'23.2k / 200k context');
+});
+
 test('a queued message can be removed before it starts',async()=>{
   const starts=[],invoke=harness.invoke.bind(harness);let turn=null;
   harness.invoke=async(command,args)=>{
@@ -5346,4 +5432,136 @@ test('Cadpad Cloud assistant responses can be rated helpful or not helpful',asyn
   }finally{
     harness.invoke=original;
   }
+});
+/** Serve one chat whose messages the test changes, then open the assistant on it. */
+async function openPlanChat(state){
+  const original=harness.invoke.bind(harness);
+  harness.invoke=async(command,args)=>{
+    if(command==='agent_settings')return {provider:'fixture',model:'test-model',configured:true,plans_available:state.available!==false,credential_storage:'fixture'};
+    if(command==='agent_conversation')return structuredClone({active_chat_id:'chat-1',messages:state.messages,turn:state.turn??null,chats:[{id:'chat-1',title:'Plan chat',created_at:1,updated_at:1,message_count:state.messages.length}]});
+    if(command.startsWith('agent_')&&command!=='agent_models'){
+      harness.calls.push([command,structuredClone(args)]);
+      const reply=await state.reply?.(command,args);
+      if(reply!==undefined)return structuredClone(reply);
+      if(command==='agent_start')return {id:`turn-${harness.calls.length}`,workspace_id:'workspace-1',chat_id:'chat-1',state:'succeeded',text:'',activity:'Ready',artifacts:[]};
+      return null;
+    }
+    return original(command,args);
+  };
+  await act(async()=>root.unmount());
+  root=createRoot(document.getElementById('root'));
+  await act(async()=>{root.render(React.createElement(App));});await flush(30);
+  if(!document.getElementById('model-prompt'))await click(document.getElementById('tab-assistant'));
+  await flush();
+}
+const planFixture=(change={})=>({id:'plan-1',version:1,state:'draft',goal:'A bracket with two holes',assumptions:['Steel, 4 mm'],questions:[],steps:[
+  {id:'s1',title:'Base plate',details:'60 x 40 mm',done_when:'the plate exists',changes_model:true,status:'pending'},
+  {id:'s2',title:'Mounting holes',details:'',done_when:'two holes exist',changes_model:true,status:'pending'}],...change});
+const planEntry=(plan,change={})=>({role:'assistant',text:'Review the plan.',plan,...change});
+const sendComposer=async()=>{await click(document.querySelector('[aria-label="Send message"]'));await flush(20);};
+const calls=name=>harness.calls.filter(([command])=>command===name).map(([,args])=>args);
+
+test('/plan sends a planning request and shows why it is unavailable',async()=>{
+  const state={messages:[],available:false};
+  await openPlanChat(state);
+  await setValue(document.getElementById('model-prompt'),'/plan Make a bracket');
+  await sendComposer();
+  assert.equal(calls('agent_start').length,0);
+  assert.match(document.body.textContent,/Plans need Cadpad Cloud or an API key/);
+  assert.match(document.getElementById('model-prompt').textContent,/Make a bracket/,'the request is kept');
+
+  state.available=true;
+  await openPlanChat(state);
+  await setValue(document.getElementById('model-prompt'),'/plan Make a bracket');
+  await sendComposer();
+  assert.equal(calls('agent_start').length,1);
+  assert.equal(calls('agent_start')[0].prompt,'Make a bracket');
+  assert.deepEqual(calls('agent_start')[0].mode,{kind:'plan'});
+  await setValue(document.getElementById('model-prompt'),'Make it thicker');
+  await sendComposer();
+  assert.equal(calls('agent_start')[1].mode,undefined);
+});
+test('a plan is edited and approved at the version on screen',async()=>{
+  const state={messages:[{role:'user',text:'Make a bracket',planning:true},planEntry(planFixture())]};
+  state.reply=(command,args)=>{
+    if(command==='agent_edit_plan'){
+      const plan=planFixture({version:2,steps:args.draft.steps.map((step,index)=>({...step,id:step.id??`new-${index}`,status:'pending'}))});
+      state.messages[1].plan=plan;return plan;
+    }
+    if(command==='agent_plan_action'){const plan={...state.messages[1].plan,state:'running'};state.messages[1].plan=plan;return plan;}
+  };
+  await openPlanChat(state);
+  const card=()=>document.querySelector('.plan-card');
+  assert.match(document.querySelector('.chat-message.user').textContent,/\/plan Make a bracket/);
+  assert.match(card().textContent,/Version 1/);
+  assert.match(card().textContent,/2 steps to run\. Each step makes several model calls/);
+  await click(button('Edit steps'));
+  await click(card().querySelector('[aria-label="Move step 2 up"]'));
+  await click(button('Add step'));
+  assert.equal(button('Save changes').disabled,true,'an empty step cannot be saved');
+  await click(card().querySelector('[aria-label="Remove step 3"]'));
+  await setValue(card().querySelector('fieldset input'),'Two M5 holes');
+  await click(button('Save changes'));await flush(20);
+  const edit=calls('agent_edit_plan')[0];
+  assert.equal(edit.version,1);
+  assert.deepEqual(edit.draft.steps.map(step=>[step.id,step.title]),[['s2','Two M5 holes'],['s1','Base plate']]);
+  assert.match(card().textContent,/Version 2/);
+  await click(button('Run plan'));await flush(20);
+  assert.deepEqual([calls('agent_plan_action')[0].action,calls('agent_plan_action')[0].version],['run',2]);
+  assert.match(card().textContent,/0 of 2 steps done/);
+  assert.ok(button('Stop plan'));
+});
+test('a running plan shows its step live and holds other messages until it is finished',async()=>{
+  const running=planFixture({state:'running',steps:planFixture().steps.map((step,index)=>({...step,status:index?'running':'done',result:index?undefined:'Added the plate',saved:index?[]:['model.cadpad: added plate']}))});
+  const step=(id,role,text,change={})=>({role,text,plan_step:{plan_id:'plan-1',step_id:id},...change});
+  const state={messages:[{role:'user',text:'Make a bracket',planning:true},planEntry(planFixture()),
+    step('s1','user','Step 1 of 2: Base plate'),step('s1','assistant','Plate done.'),step('s2','user','Step 2 of 2: Mounting holes',{plan:running})],
+    turn:{id:'turn-s2',workspace_id:'workspace-1',chat_id:'chat-1',state:'running',text:'',activity:'Working',artifacts:[],mode:{kind:'plan_step',plan_id:'plan-1',step_id:'s2',retry:false},
+      steps:[{kind:'tool',name:'edit_native',label:'Adding holes',state:'running'}]}};
+  await openPlanChat(state);
+  const card=()=>document.querySelector('.plan-card');
+  assert.equal(document.querySelectorAll('.plan-card').length,1);
+  assert.equal(document.querySelectorAll('.chat-message').length,2,'step messages stay inside the card');
+  assert.match(card().querySelector('.plan-step.is-running').textContent,/Adding holes/);
+  assert.match(card().querySelector('.plan-step.is-done').textContent,/added plate/);
+
+  await setValue(document.getElementById('model-prompt'),'Then paint it red');
+  await sendComposer();
+  assert.equal(calls('agent_start').length,0);
+  assert.match(document.querySelector('.queued').textContent,/Queued until the plan is finished/);
+
+  const paused={...running,state:'paused',pause:{reason:'failed',message:'The holes overlap.'},steps:[running.steps[0],{...running.steps[1],status:'failed',failures:1}]};
+  state.turn={...state.turn,state:'failed',steps:[]};
+  state.messages=[...state.messages.slice(0,4),step('s2','user','Step 2 of 2: Mounting holes'),step('s2','assistant','The holes overlap.',{state:'failed',plan:paused})];
+  await act(async()=>{harness.agent.onmessage({kind:'plan',workspace_id:'workspace-1',turn_id:'',chat_id:'chat-1',plan:paused});});await flush(20);
+  assert.match(card().textContent,/The holes overlap/);
+  assert.ok(button('Retry')&&button('Skip')&&button('Revise plan')&&button('Undo step'));
+  assert.equal(calls('agent_start').length,0,'a paused plan still holds the message');
+
+  const done={...paused,state:'done',pause:undefined,steps:[running.steps[0],{...running.steps[1],status:'skipped'}]};
+  state.messages.at(-1).plan=done;
+  state.reply=command=>command==='agent_plan_action'?done:undefined;
+  await click(button('Skip'));await flush(40);
+  assert.equal(calls('agent_plan_action')[0].action,'skip');
+  const summary=card().querySelector('.plan-summary').textContent;
+  assert.match(summary,/Changedmodel\.cadpad: added plate/);
+  assert.match(summary,/SkippedMounting holes/);
+  assert.deepEqual(calls('agent_start').map(args=>args.prompt),['Then paint it red']);
+});
+test('sending a held message now stops the plan first',async()=>{
+  const running=planFixture({state:'running'});
+  const state={messages:[{role:'user',text:'Make a bracket',planning:true},planEntry(running)]};
+  state.reply=command=>{
+    if(command!=='agent_plan_action')return undefined;
+    const plan={...running,state:'paused',pause:{reason:'stopped',message:'You stopped the plan.'}};
+    state.messages[1].plan=plan;return plan;
+  };
+  await openPlanChat(state);
+  await setValue(document.getElementById('model-prompt'),'Use aluminium');
+  await sendComposer();
+  assert.equal(calls('agent_start').length,0);
+  await click(document.querySelector('[aria-label="Send now"]'));await flush(40);
+  const order=harness.calls.map(([name,args])=>name==='agent_plan_action'?args.action:name).filter(name=>['stop','agent_start'].includes(name));
+  assert.deepEqual(order,['stop','agent_start']);
+  assert.equal(button('Continue').disabled,false);
 });
