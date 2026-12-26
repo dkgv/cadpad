@@ -56,6 +56,16 @@ pub enum Edit {
         part: String,
         name: String,
     },
+    /// Add or replace a named material. Null removes one that no part uses.
+    SetMaterial {
+        name: String,
+        material: Option<super::doc::Material>,
+    },
+    /// Make a part of one of the document's materials. Null clears it.
+    SetPartMaterial {
+        part: String,
+        material: Option<String>,
+    },
     /// Replace the document description: what the model is for. Empty clears it.
     SetDescription {
         description: String,
@@ -886,7 +896,10 @@ fn edit_subjects(edit: &Edit) -> Value {
         | Edit::ReorderFeature { part, feature, .. } => {
             json!({"part": part, "feature": feature})
         }
-        Edit::RenamePart { part, .. } | Edit::RemovePart { part } => json!({"part": part}),
+        Edit::RenamePart { part, .. }
+        | Edit::RemovePart { part }
+        | Edit::SetPartMaterial { part, .. } => json!({"part": part}),
+        Edit::SetMaterial { name, .. } => json!({"material": name}),
         Edit::SetReference { part, reference } => json!({
             "part": part,
             "feature": reference.feature,
@@ -929,6 +942,25 @@ fn edit_subjects(edit: &Edit) -> Value {
             part, parameter, ..
         } => json!({"part": part, "parameter": parameter, "operation": "set_part_parameter"}),
     }
+}
+
+fn unknown_material(document: &Document, name: &str) -> Error {
+    let known = document
+        .materials
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    Error::domain(
+        "UNKNOWN_REFERENCE",
+        format!(
+            "Unknown material `{name}`. The document has {}. Add one with set_material first",
+            if known.is_empty() {
+                "none".to_owned()
+            } else {
+                known.join(", ")
+            }
+        ),
+    )
 }
 
 fn with_edit_context(error: Error, edit: &Edit) -> Error {
@@ -1147,6 +1179,44 @@ fn apply(
             let part = part_mut(document, part)?;
             part.name = name.clone();
             vec![format!("part:rename:{part}", part = part.id)]
+        }
+        Edit::SetMaterial { name, material } => {
+            if name.trim().is_empty() || name.chars().count() > 128 {
+                return Err(invalid("Material names must be 1 to 128 characters"));
+            }
+            match material {
+                Some(material) => {
+                    document.materials.insert(name.clone(), material.clone());
+                }
+                None => {
+                    let users = document
+                        .parts
+                        .iter()
+                        .filter(|part| part.material.as_ref() == Some(name))
+                        .map(|part| part.id.as_str())
+                        .collect::<Vec<_>>();
+                    if !users.is_empty() {
+                        return Err(invalid(&format!(
+                            "Material `{name}` is still used by {}",
+                            users.join(", ")
+                        )));
+                    }
+                    if document.materials.remove(name).is_none() {
+                        return Err(unknown_material(document, name));
+                    }
+                }
+            }
+            vec![format!("material:{name}")]
+        }
+        Edit::SetPartMaterial { part, material } => {
+            if let Some(name) = material
+                && !document.materials.contains_key(name)
+            {
+                return Err(unknown_material(document, name));
+            }
+            let part = part_mut(document, part)?;
+            part.material = material.clone();
+            vec![format!("part:material:{}", part.id)]
         }
         Edit::SetDescription { description } => {
             document.description = description.trim().to_owned();
@@ -2459,6 +2529,45 @@ mod tests {
                 .iter()
                 .any(|feature| feature.generated.is_some())
         );
+    }
+
+    #[test]
+    fn materials_can_be_added_assigned_and_removed() {
+        let mut session = Session::new(plate()).unwrap();
+        let before = session.document().clone();
+        let part = before.parts[0].id.clone();
+        let edit = |value: Value| serde_json::from_value::<Edit>(value).unwrap();
+        let assign = json!({"kind": "set_part_material", "part": part, "material": "petg_cf"});
+        let error = session
+            .commit(session.revision(), edit(assign.clone()))
+            .unwrap_err();
+        assert!(error.to_string().contains("set_material first"), "{error}");
+        session
+            .commit(
+                session.revision(),
+                edit(json!({"kind": "batch", "edits": [
+                    {"kind": "set_material", "name": "petg_cf", "material": {"density_kg_m3": 1290.0}},
+                    assign,
+                ]})),
+            )
+            .unwrap();
+        assert_eq!(session.document().parts[0].material.as_deref(), Some("petg_cf"));
+        assert_eq!(session.document().parts[0].features, before.parts[0].features);
+        let remove = json!({"kind": "set_material", "name": "petg_cf", "material": null});
+        let error = session
+            .commit(session.revision(), edit(remove.clone()))
+            .unwrap_err();
+        assert!(error.to_string().contains("still used by"), "{error}");
+        assert!(
+            session
+                .commit(
+                    session.revision(),
+                    edit(json!({"kind": "set_material", "name": "bad", "material": {"density_kg_m3": 0.0}})),
+                )
+                .is_err()
+        );
+        session.undo().unwrap();
+        assert_eq!(session.document(), &before);
     }
 
     #[test]

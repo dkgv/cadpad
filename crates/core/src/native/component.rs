@@ -432,12 +432,15 @@ fn summarize_change(before: &str, after: &str) -> Vec<String> {
             _ => {}
         }
     }
+    if before["materials"] != after["materials"] {
+        lines.push("changed the list of materials".into());
+    }
     // Keyed by part and feature ID; the part itself is keyed without a feature.
     let items = |document: &Value| {
         let mut items = BTreeMap::new();
         for part in document["parts"].as_array().into_iter().flatten() {
             let id = part["id"].as_str().unwrap_or_default();
-            items.insert(id.to_owned(), Value::Null);
+            items.insert(id.to_owned(), part["material"].clone());
             for feature in part["features"].as_array().into_iter().flatten() {
                 let feature_id = feature["id"].as_str().unwrap_or_default();
                 items.insert(format!("{id}/{feature_id}"), feature.clone());
@@ -448,6 +451,12 @@ fn summarize_change(before: &str, after: &str) -> Vec<String> {
     let (old, new) = (items(&before), items(&after));
     for id in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
         match (old.get(id), new.get(id)) {
+            // A part's own entry holds its material.
+            (Some(a), Some(b)) if a != b && !id.contains('/') => lines.push(format!(
+                "{id} material {} -> {}",
+                a.as_str().unwrap_or("none"),
+                b.as_str().unwrap_or("none")
+            )),
             (Some(a), Some(b)) if a != b => lines.push(format!("changed {id}")),
             (None, Some(_)) => lines.push(format!("added {id}")),
             (Some(_), None) => lines.push(format!("removed {id}")),
@@ -636,5 +645,27 @@ impl Core {
         };
         source.feature = component_feature(&stored.inputs, &source, published, entity_ids);
         Ok(Some(source))
+    }
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_material_change_is_listed_with_its_part() {
+        let before = json!({"materials": {"tpu": {"density_kg_m3": 1220.0}},
+            "parts": [{"id": "part:skin", "material": "tpu", "features": [{"id": "feat:pad"}]}]});
+        let mut after = before.clone();
+        after["materials"]["petg_cf"] = json!({"density_kg_m3": 1290.0});
+        after["parts"][0]["material"] = json!("petg_cf");
+        assert_eq!(
+            summarize_change(&before.to_string(), &after.to_string()),
+            [
+                "changed the list of materials",
+                "part:skin material tpu -> petg_cf"
+            ]
+        );
     }
 }

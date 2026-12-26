@@ -1383,12 +1383,12 @@ fn misplaced_edit_field(edit: &Value) -> Option<String> {
         "update_feature" | "remove_feature" | "suppress_feature" | "reorder_feature"
         | "detach_generator" => &["part", "feature"],
         "rename_part" => &["part", "name"],
-        "remove_part" => &["part"],
+        "remove_part" | "set_part_material" => &["part"],
         "duplicate_part" => &["part", "id", "name", "occurrence", "occurrence_name"],
         "set_reference" => &["part"],
         "set_part_parameter" => &["part", "parameter"],
         "set_parameter" | "add_parameter" | "remove_parameter" | "set_generator"
-        | "remove_generator" => &["name"],
+        | "remove_generator" | "set_material" => &["name"],
         _ => return None,
     };
     fields.iter().find_map(|field| {
