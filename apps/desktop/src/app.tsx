@@ -1894,13 +1894,17 @@ export function App({host}:{host?:SessionHost}={}) {
     const tried:string[]=[];
     let created='';
     for(let attempt=0;attempt<10&&!created;attempt++){
-      const path=uniqueModelPath(destination.folder,destination.name,[...projectPaths,...tried]);
+      const path=uniqueModelPath(destination.folder,destination.name,[...projectPaths,...tried],variant.mesh_entry?'stl':'cadpad');
       tried.push(path);
-      try{created=(await invoke<{path:string}>('create_project_model',{workspace:root,path})).path;}
+      try{created=(await (variant.mesh_entry
+        ?invoke<{path:string}>('cloud_create_mesh_model',{workspace:root,path,variant:generated})
+        :invoke<{path:string}>('create_project_model',{workspace:root,path}))).path;}
       catch(e){if(!/already exists/i.test(message(e)))throw e;}
     }
     if(!created)throw new Error('Could not find a free file name. Choose another name.');
     resetSourceCatalogCache();
+    // A mesh is the model file itself, so there is nothing to import into it.
+    if(variant.mesh_entry){await openModelEntry(created,'$file');return;}
     const args={entry:created,variant:generated,label:variant.option_id};
     const host=hostRef.current;
     if(host?.ensureModelView){

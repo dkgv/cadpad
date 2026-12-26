@@ -5,8 +5,8 @@ import {thumbnailPath} from './model-thumbnail';
 import {StlThumbnail} from './stl-thumbnail';
 import type {ModelImage} from './image-to-model';
 
-/** One staged generation option. `workspace` is its hidden scratch model; `error` marks an option that did not import. */
-export type CloudVariant={option_id:string;label:string;workspace?:string;error?:string};
+/** One staged generation option. `workspace` is its hidden scratch model; `error` marks an option that did not import. `mesh_entry` is set when it is an STL mesh, not editable CAD. */
+export type CloudVariant={option_id:string;label:string;workspace?:string;error?:string;mesh_entry?:string};
 export type CloudDestination={kind:'scratch'}|{kind:'project';folder:string;name:string};
 export type CloudFeedback={ranking:string[];preview_failures:string[];unavailable_options:string[]};
 
@@ -18,12 +18,12 @@ export function modelFileStem(name:string){
   const stem=name.replace(/\.[^./]*$/,'').replace(/[^A-Za-z0-9._-]+/g,'-').replace(/^[-.]+|[-.]+$/g,'').slice(0,60);
   return stem||'generated-model';
 }
-/** `folder/name.cadpad`, with `-2`, `-3`… added while the path is taken. */
-export function uniqueModelPath(folder:string,name:string,taken:Iterable<string>){
+/** `folder/name.cadpad` (or another extension), with `-2`, `-3`… added while the path is taken. */
+export function uniqueModelPath(folder:string,name:string,taken:Iterable<string>,extension='cadpad'){
   const used=new Set(taken);
   const join=(file:string)=>folder?`${folder}/${file}`:file;
-  let path=join(`${name}.cadpad`),n=2;
-  while(used.has(path))path=join(`${name}-${n++}.cadpad`);
+  let path=join(`${name}.${extension}`),n=2;
+  while(used.has(path))path=join(`${name}-${n++}.${extension}`);
   return path;
 }
 
@@ -43,9 +43,9 @@ function FolderRows({parent,folders,selected,open,toggle,onSelect}:{parent:strin
 }
 
 function VariantPreview({variant,preparing,pixels}:{variant:CloudVariant;preparing:boolean;pixels:number}){
-  if(variant.error)return <p className="cloud-variant-failed" role="status">Preview unavailable — this option could not be imported</p>;
+  if(variant.error)return <p className="cloud-variant-failed" role="status">Preview unavailable — this option could not be imported<small>{variant.error}</small></p>;
   if(!variant.workspace)return preparing?<span className="model-opening-spinner" role="status" aria-label="Preparing preview"/>:<p className="cloud-variant-failed" role="status">Option unavailable</p>;
-  return <StlThumbnail workspace={variant.workspace} path={SCRATCH_PREVIEW} pixels={pixels} fallback={<Icon name="cube" size={42}/>} loading={<span className="model-opening-spinner"/>}/>;
+  return <StlThumbnail workspace={variant.workspace} path={variant.mesh_entry??SCRATCH_PREVIEW} pixels={pixels} fallback={<Icon name="cube" size={42}/>} loading={<span className="model-opening-spinner"/>}/>;
 }
 
 /** Variant choice for a finished image→model generation, then where the new model goes. */
@@ -87,10 +87,11 @@ export function CloudVariantsDialog({image,preparing,variants,failure,projectNam
     const first=variants.find(variant=>!variant.error&&variant.workspace);
     if(first)cards.current[first.option_id]?.focus();
   },[step,busy,preparing,variants]);
-  const cleanName=name.trim().replace(/\.cadpad$/i,'');
+  const extension=chosen?.mesh_entry?'stl':'cadpad';
+  const cleanName=name.trim().replace(/\.(cadpad|stl)$/i,'');
   const nameError=!cleanName?'Enter a file name':/[\\/]/.test(cleanName)||cleanName==='.'||cleanName==='..'?'Use a file name without slashes':'';
-  const path=useMemo(()=>uniqueModelPath(folder,cleanName,takenPaths),[folder,cleanName,takenPaths]);
-  const renamed=!nameError&&path!==(folder?`${folder}/${cleanName}.cadpad`:`${cleanName}.cadpad`);
+  const path=useMemo(()=>uniqueModelPath(folder,cleanName,takenPaths,extension),[folder,cleanName,takenPaths,extension]);
+  const renamed=!nameError&&path!==(folder?`${folder}/${cleanName}.${extension}`:`${cleanName}.${extension}`);
   const toggleFolder=(value:string)=>setOpenFolders(current=>{const next=new Set(current);if(next.has(value))next.delete(value);else next.add(value);return next;});
   const canCreate=!!chosen&&!busy&&(target==='scratch'||(!!projectName&&!nameError));
   function toggleRank(optionId:string){
@@ -112,7 +113,7 @@ export function CloudVariantsDialog({image,preparing,variants,failure,projectNam
   }
   function create(){
     if(!chosen||!canCreate)return;
-    onCreate(chosen,target==='project'?{kind:'project',folder,name:path.split('/').pop()!.replace(/\.cadpad$/,'')}:{kind:'scratch'},feedback());
+    onCreate(chosen,target==='project'?{kind:'project',folder,name:path.split('/').pop()!.replace(/\.(cadpad|stl)$/,'')}:{kind:'scratch'},feedback());
   }
   return createPortal(<div className="export-dialog-backdrop" role="presentation" onMouseDown={event=>{if(!busy&&event.target===event.currentTarget)onClose();}}>
     <div className="export-dialog cloud-variants-dialog" role="dialog" aria-modal="true" aria-labelledby={titleId}>
@@ -138,7 +139,7 @@ export function CloudVariantsDialog({image,preparing,variants,failure,projectNam
             }}>
               <span className="cloud-variant-stage"><VariantPreview variant={variant} preparing={preparing} pixels={512}/></span>
               <strong>{variant.label}{selected&&<small className="cloud-variant-badge">Rank {rank+1}</small>}</strong>
-              {variant.error?<small className="cloud-variant-state">Preview unavailable</small>:!variant.workspace&&!preparing?<small className="cloud-variant-state">Unavailable</small>:null}
+              {variant.error?<small className="cloud-variant-state">Preview unavailable</small>:!variant.workspace&&!preparing?<small className="cloud-variant-state">Unavailable</small>:variant.mesh_entry?<small>Mesh (STL), not editable CAD</small>:null}
             </button>;
           })}
           <button type="button" role="checkbox" aria-checked={none} disabled={busy} className={`cloud-variant-card cloud-variant-none-card${none?' is-selected':''}`} onClick={chooseNone}>
@@ -164,7 +165,7 @@ export function CloudVariantsDialog({image,preparing,variants,failure,projectNam
                   <ul><FolderRows parent="" folders={folders} selected={folder} open={openFolders} toggle={toggleFolder} onSelect={setFolder}/></ul></li>
               </ul>
             </div>
-            <label className="cloud-file-name"><span>File name</span><span className="cloud-file-field"><input type="text" value={name} disabled={busy} aria-invalid={!!nameError} onChange={event=>setName(event.target.value)} onKeyDown={event=>{if(event.key==='Enter'){event.preventDefault();create();}}}/><em>.cadpad</em></span></label>
+            <label className="cloud-file-name"><span>File name</span><span className="cloud-file-field"><input type="text" value={name} disabled={busy} aria-invalid={!!nameError} onChange={event=>setName(event.target.value)} onKeyDown={event=>{if(event.key==='Enter'){event.preventDefault();create();}}}/><em>.{extension}</em></span></label>
             {nameError&&<p className="export-empty" role="alert">{nameError}</p>}
             {renamed&&<p className="export-empty" role="status">That name is taken. It will be saved as {path.split('/').pop()}.</p>}
           </>}

@@ -2059,6 +2059,43 @@ test('Cadpad Cloud variant dialog ranks multiple options in presented order and 
   assert.deepEqual(rated[1].unavailableOptions,[]);
 });
 
+test('a chosen mesh option is saved as an STL model and never imported into a CAD model',async()=>{
+  harness.project.project_directory='/projects/rail';
+  const original=harness.invoke.bind(harness);
+  const mesh={option_id:'opt_0',format:'cadquery',geometry_format:'stl',entry_point:'model.py',source:'',assets:[{path:'assets/generated.stl',content_base64:'AA=='}]};
+  harness.invoke=async(command,args)=>{
+    if(command==='cloud_settings')return {base_url:'https://api.cadpad.app',configured:true,credential_storage:'system_keychain'};
+    if(command==='cloud_history')return [{id:'job-mesh',prompt:'mesh option',status:'succeeded',created_at:'2026-12-24T17:33:00Z'}];
+    if(command==='cloud_job')return {job_id:'job-mesh',...mesh,alternates:[{option_id:'opt_1',format:'cadquery',entry_point:'model.py',source:'',assets:[]}],presented_order:['opt_0','opt_1']};
+    if(command==='cloud_prepare_variants')return [{option_id:'opt_0',label:'Option 1',workspace:'w-mesh',mesh_entry:'assets/model.stl'},{option_id:'opt_1',label:'Option 2',error:'The file has no solid'}];
+    if(command==='cloud_create_mesh_model'){harness.calls.push([command,args]);return {path:args.path};}
+    if(command==='cloud_rate_generation')return {};
+    if(command==='forget_workspace')return {};
+    return original(command,args);
+  };
+  await mountWorkbench();await flush(20);
+  await click(document.getElementById('tab-image'));await flush(30);
+  await click(document.querySelector('.image-model-history-heading button'));await flush(10);
+  await click(document.querySelector('.image-model-history-item'));await flush(30);
+  const dialog=document.querySelector('.cloud-variants-dialog');
+  const cards=[...dialog.querySelectorAll('.cloud-variant-card:not(.cloud-variant-none-card)')];
+  assert.equal(cards[0].disabled,false,'a mesh can be chosen');
+  assert.match(cards[0].textContent,/Mesh \(STL\)/);
+  assert.match(cards[1].textContent,/The file has no solid/,'the reason an option failed is shown');
+  await click(cards[0]);
+  await click([...dialog.querySelectorAll('button')].find(button=>button.textContent==='Continue'));
+  const project=dialog.querySelectorAll('input[name="cloud-destination"]')[1];
+  assert.ok(project,'a saved project is a destination');
+  await click(project);
+  assert.equal(dialog.querySelector('.cloud-file-field em').textContent,'.stl');
+  await click([...dialog.querySelectorAll('button')].find(button=>button.textContent.includes('Create model')));await flush(30);
+  const saved=harness.calls.find(([name])=>name==='cloud_create_mesh_model');
+  assert.ok(saved,'the mesh is written to the project');
+  assert.match(saved[1].path,/\.stl$/);
+  assert.equal(saved[1].variant.option_id,'opt_0');
+  assert.equal(harness.calls.some(([name])=>name==='create_project_model'||name==='cloud_import_variant'),false);
+});
+
 test('Cadpad Cloud variant dialog supports keyboard selection and none-fit with skipped options',async()=>{
   const original=harness.invoke.bind(harness);
   harness.invoke=async(command,args)=>{
