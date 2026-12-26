@@ -2422,6 +2422,8 @@ fn describe_node(
 
 /// Resolve the node IDs relevant to a filter: the matching seeds plus their
 /// upstream dependencies and downstream dependents. `None` means unfiltered.
+/// The two directions are walked separately: turning around at a shared
+/// parameter or occurrence would pull in the whole assembly.
 fn included_node_ids(
     compiled: &crate::native::doc::Compiled,
     filter: &NativeReadFilter,
@@ -2474,19 +2476,32 @@ fn included_node_ids(
             }
         }
     }
+    let mut upstream = std::collections::BTreeSet::new();
+    let mut stack: Vec<String> = seeds.iter().cloned().collect();
+    while let Some(id) = stack.pop() {
+        if !upstream.insert(id.clone()) {
+            continue;
+        }
+        // An occurrence placed against another one needs its placement, not
+        // the features of its part.
+        if id.starts_with("occurrence:") && !seeds.contains(&id) {
+            continue;
+        }
+        if let Some(node) = compiled.nodes.iter().find(|node| node.id == id) {
+            stack.extend(node.dependencies.iter().cloned());
+        }
+    }
     let mut included = std::collections::BTreeSet::new();
     let mut stack: Vec<String> = seeds.into_iter().collect();
     while let Some(id) = stack.pop() {
         if !included.insert(id.clone()) {
             continue;
         }
-        if let Some(node) = compiled.nodes.iter().find(|node| node.id == id) {
-            stack.extend(node.dependencies.iter().cloned());
-        }
         if let Some(dependents) = compiled.reverse.get(&id) {
             stack.extend(dependents.iter().cloned());
         }
     }
+    included.extend(upstream);
     Some(included)
 }
 
@@ -2593,4 +2608,62 @@ fn graph_diagnostics(
         }
     }
     diagnostics
+}
+
+#[cfg(test)]
+mod native_read_filter_tests {
+    use super::*;
+
+    /// Two unrelated parts that share a parameter, the second placed on the first.
+    fn compiled() -> crate::native::doc::Compiled {
+        let part = |name: &str| {
+            json!({"id": format!("part:{name}"), "name": name, "features": [
+                {"id": format!("feat:{name}_base"), "kind": "box",
+                 "params": {"size": ["width", 10, 10]}},
+                {"id": format!("feat:{name}_hole"), "kind": "hole",
+                 "params": {"diameter": 2, "at": [5, 5]}}
+            ]})
+        };
+        crate::native::Document::from_value(json!({
+            "schema": crate::native::doc::SCHEMA, "version": 1, "name": "Pair", "units": "mm",
+            "parameters": {"width": {"value": 20.0, "unit": "mm"}},
+            "parts": [part("one"), part("two")],
+            "occurrences": [
+                {"id": "occ:one", "name": "one", "part": "part:one"},
+                {"id": "occ:two", "name": "two", "part": "part:two", "parent": "occ:one"}
+            ],
+            "outputs": [{"id": "out:main", "occurrences": ["occ:one", "occ:two"], "formats": ["step"]}]
+        }))
+        .unwrap()
+        .compile()
+        .unwrap()
+    }
+
+    #[test]
+    fn a_shared_parameter_does_not_widen_a_targeted_read() {
+        let compiled = compiled();
+        let read = |filter: NativeReadFilter| included_node_ids(&compiled, &filter).unwrap();
+        let feature = read(NativeReadFilter {
+            feature: Some("feat:two_hole".into()),
+            ..Default::default()
+        });
+        for id in ["parameter:width", "feature:part:two/feat:two_base", "part:part:two", "occurrence:occ:two"] {
+            assert!(feature.contains(id), "{id} missing: {feature:?}");
+        }
+        assert!(!feature.iter().any(|id| id.contains("part:one")), "{feature:?}");
+
+        let occurrence = read(NativeReadFilter {
+            occurrence: Some("occ:two".into()),
+            ..Default::default()
+        });
+        assert!(occurrence.contains("occurrence:occ:one"), "{occurrence:?}");
+        assert!(occurrence.contains("feature:part:two/feat:two_hole"));
+        assert!(!occurrence.iter().any(|id| id.contains("part:one")), "{occurrence:?}");
+
+        let parameter = read(NativeReadFilter {
+            parameter: Some("width".into()),
+            ..Default::default()
+        });
+        assert!(parameter.contains("part:part:one") && parameter.contains("part:part:two"));
+    }
 }
