@@ -3,6 +3,10 @@
 use std::collections::HashMap;
 
 const MAX_TRIANGLES: usize = 5_000_000;
+const PLATE_GAP_MM: f64 = 10.0;
+const IDENTITY_TRANSFORM: [f64; 12] = [
+    1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+];
 
 /// One part on a slicer plate. The mesh is part-local; `transform` is the
 /// published pose in the 3MF column order (rotation, then translation in mm).
@@ -24,12 +28,13 @@ pub fn package_stl(stl: &[u8]) -> Result<Vec<u8>, &'static str> {
     Ok(store_zip(&files))
 }
 
-/// One 3MF whose build items are the selected parts, assigned to plate 1.
+/// One 3MF whose build items are the selected parts as separate objects on plate 1.
 ///
-/// The mesh stays part-local. The build-item transform is the published pose,
-/// so a slicer opens each part where the model placed it. `model_settings.config`
-/// is the plate membership Bambu Studio and OrcaSlicer read; the file stays a
-/// core 3MF, so other slicers use the build items.
+/// Each mesh stays part-local. Each object is grounded to `z = 0` and spaced apart
+/// along +X whenever its XY bounding box overlaps an already-placed object, so
+/// slicers open them as independent objects instead of prompting to merge them.
+/// `model_settings.config` is the plate membership Bambu Studio and OrcaSlicer
+/// read; the file stays a core 3MF, so other slicers use the build items.
 pub fn package_plate(parts: &[PlatePart<'_>]) -> Result<Vec<u8>, &'static str> {
     if parts.is_empty() || parts.len() > 64 {
         return Err("Choose 1 to 64 parts for the plate");
@@ -42,6 +47,7 @@ pub fn package_plate(parts: &[PlatePart<'_>]) -> Result<Vec<u8>, &'static str> {
         let (points, indices) = mesh_from_stl(part.stl)?;
         objects.push((xml_text(part.name), points, indices, part.transform));
     }
+    arrange_plate_objects(&mut objects);
     let model = plate_model_xml(&objects);
     let settings = plate_settings_xml(&objects);
     let files = [
@@ -51,6 +57,156 @@ pub fn package_plate(parts: &[PlatePart<'_>]) -> Result<Vec<u8>, &'static str> {
         ("Metadata/model_settings.config", settings.as_bytes()),
     ];
     Ok(store_zip(&files))
+}
+
+/// One 3MF combining all selected parts into a single object at their published poses.
+pub fn package_plate_combined(name: &str, parts: &[PlatePart<'_>]) -> Result<Vec<u8>, &'static str> {
+    if parts.is_empty() || parts.len() > 64 {
+        return Err("Choose 1 to 64 parts for the plate");
+    }
+    let mut vertices: HashMap<[u8; 12], u32> = HashMap::new();
+    let mut points: Vec<[f32; 3]> = Vec::new();
+    let mut indices: Vec<[u32; 3]> = Vec::new();
+    for part in parts {
+        if !part.transform.iter().all(|value| value.is_finite()) {
+            return Err("3MF pose is not finite");
+        }
+        let tris = triangles(part.stl)?;
+        if indices.len().saturating_add(tris.len()) > MAX_TRIANGLES {
+            return Err("3MF mesh is too large");
+        }
+        for triangle in tris {
+            let mut corner = [0u32; 3];
+            for (slot, point) in triangle.into_iter().enumerate() {
+                if !point.iter().all(|value| value.is_finite()) {
+                    return Err("3MF coordinates are not finite");
+                }
+                let world = apply_transform(point, &part.transform);
+                let placed = [world[0] as f32, world[1] as f32, world[2] as f32];
+                if !placed.iter().all(|value| value.is_finite()) {
+                    return Err("3MF coordinates are not finite");
+                }
+                let key = placed.map(f32::to_le_bytes).concat_bytes();
+                let index = if let Some(index) = vertices.get(&key) {
+                    *index
+                } else {
+                    let index = u32::try_from(points.len()).map_err(|_| "3MF mesh is too large")?;
+                    vertices.insert(key, index);
+                    points.push(placed);
+                    index
+                };
+                corner[slot] = index;
+            }
+            if corner[0] != corner[1] && corner[1] != corner[2] && corner[0] != corner[2] {
+                indices.push(corner);
+            }
+        }
+    }
+    if indices.is_empty() {
+        return Err("3MF mesh has no triangles");
+    }
+    let objects = [(xml_text(name), points, indices, IDENTITY_TRANSFORM)];
+    let model = plate_model_xml(&objects);
+    let settings = plate_settings_xml(&objects);
+    let files = [
+        ("[Content_Types].xml", PLATE_CONTENT_TYPES.as_bytes()),
+        ("_rels/.rels", RELATIONSHIPS.as_bytes()),
+        ("3D/3dmodel.model", model.as_bytes()),
+        ("Metadata/model_settings.config", settings.as_bytes()),
+    ];
+    Ok(store_zip(&files))
+}
+
+/// Concatenate multiple binary STL meshes into a single binary STL file.
+pub fn combine_binary_stls(stls: &[&[u8]]) -> Result<Vec<u8>, &'static str> {
+    if stls.is_empty() {
+        return Err("Choose at least one STL to combine");
+    }
+    let mut total_triangles = 0usize;
+    for stl in stls {
+        if stl.len() < 84 {
+            return Err("STL is incomplete");
+        }
+        let count = u32::from_le_bytes(stl[80..84].try_into().unwrap()) as usize;
+        if count == 0 || count > MAX_TRIANGLES {
+            return Err("STL is empty or too large to combine");
+        }
+        let expected = 84usize
+            .checked_add(count.checked_mul(50).ok_or("STL is too large to combine")?)
+            .ok_or("STL is too large to combine")?;
+        if stl.len() != expected {
+            return Err("STL is not a complete binary mesh");
+        }
+        total_triangles = total_triangles
+            .checked_add(count)
+            .ok_or("STL is too large to combine")?;
+        if total_triangles > MAX_TRIANGLES {
+            return Err("Combined STL exceeds maximum triangle limit");
+        }
+    }
+    let total_u32 = u32::try_from(total_triangles).map_err(|_| "STL is too large to combine")?;
+    let payload_size = total_triangles
+        .checked_mul(50)
+        .ok_or("STL is too large to combine")?;
+    let mut combined = Vec::with_capacity(84 + payload_size);
+    let mut header = [0u8; 80];
+    let label = b"Cadpad binary STL";
+    header[..label.len()].copy_from_slice(label);
+    combined.extend_from_slice(&header);
+    combined.extend_from_slice(&total_u32.to_le_bytes());
+    for stl in stls {
+        combined.extend_from_slice(&stl[84..]);
+    }
+    Ok(combined)
+}
+
+fn apply_transform(point: [f32; 3], t: &[f64; 12]) -> [f64; 3] {
+    let x = f64::from(point[0]);
+    let y = f64::from(point[1]);
+    let z = f64::from(point[2]);
+    [
+        t[0] * x + t[3] * y + t[6] * z + t[9],
+        t[1] * x + t[4] * y + t[7] * z + t[10],
+        t[2] * x + t[5] * y + t[8] * z + t[11],
+    ]
+}
+
+fn transformed_bounds(points: &[[f32; 3]], t: &[f64; 12]) -> ([f64; 3], [f64; 3]) {
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for &point in points {
+        let world = apply_transform(point, t);
+        for axis in 0..3 {
+            min[axis] = min[axis].min(world[axis]);
+            max[axis] = max[axis].max(world[axis]);
+        }
+    }
+    (min, max)
+}
+
+fn arrange_plate_objects(objects: &mut [(String, Vec<[f32; 3]>, Vec<[u32; 3]>, [f64; 12])]) {
+    let mut placed: Vec<[f64; 4]> = Vec::with_capacity(objects.len());
+    let mut cursor_max_x = f64::NEG_INFINITY;
+    for (_, points, _, transform) in objects.iter_mut() {
+        let (mut min, mut max) = transformed_bounds(points, transform);
+        if min[2].abs() > 1e-6 {
+            transform[11] -= min[2];
+        }
+        let overlaps = placed.iter().any(|box_xy| {
+            min[0] < box_xy[1] + 1e-3
+                && max[0] > box_xy[0] - 1e-3
+                && min[1] < box_xy[3] + 1e-3
+                && max[1] > box_xy[2] - 1e-3
+        });
+        if overlaps {
+            let dx = cursor_max_x + PLATE_GAP_MM - min[0];
+            transform[9] += dx;
+            min[0] += dx;
+            max[0] += dx;
+        }
+        cursor_max_x = cursor_max_x.max(max[0]);
+        placed.push([min[0], max[0], min[1], max[1]]);
+    }
 }
 
 /// 3MF transform for a pose. Quaternion is xyzw, matching the motion snapshot.
@@ -525,6 +681,86 @@ mod tests {
             r#"<assemble_item object_id="2" instance_id="0" transform="1 0 0 0 1 0 0 0 1 30 0 0" offset="0 0 0"/>"#
         ));
         assert!(package_plate(&[]).is_err());
+    }
+
+    #[test]
+    fn overlapping_and_elevated_plate_parts_separate_flat_on_plate_one() {
+        let package = package_plate(&[
+            PlatePart {
+                name: "lower",
+                stl: &triangle_stl(),
+                transform: pose_transform([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]).unwrap(),
+            },
+            PlatePart {
+                name: "upper",
+                stl: &triangle_stl(),
+                transform: pose_transform([0.0, 0.0, 15.0], [0.0, 0.0, 0.0, 1.0]).unwrap(),
+            },
+        ])
+        .unwrap();
+        let xml = String::from_utf8(entry(&package, "3D/3dmodel.model")).unwrap();
+        assert_eq!(xml.matches("<object ").count(), 2);
+        assert_eq!(xml.matches("<item ").count(), 2);
+        assert!(xml.contains(
+            r#"<item objectid="1" transform="1 0 0 0 1 0 0 0 1 0 0 0" printable="1"/>"#
+        ));
+        assert!(xml.contains(
+            r#"<item objectid="2" transform="1 0 0 0 1 0 0 0 1 11 0 0" printable="1"/>"#
+        ));
+        let settings =
+            String::from_utf8(entry(&package, "Metadata/model_settings.config")).unwrap();
+        assert!(settings.contains(
+            r#"<assemble_item object_id="2" instance_id="0" transform="1 0 0 0 1 0 0 0 1 11 0 0" offset="0 0 0"/>"#
+        ));
+    }
+
+    #[test]
+    fn combined_plate_merges_parts_into_one_object_at_published_poses() {
+        let package = package_plate_combined(
+            "assembly",
+            &[
+                PlatePart {
+                    name: "base",
+                    stl: &triangle_stl(),
+                    transform: pose_transform([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]).unwrap(),
+                },
+                PlatePart {
+                    name: "lid",
+                    stl: &triangle_stl(),
+                    transform: pose_transform([30.0, 0.0, 15.0], [0.0, 0.0, 0.0, 1.0]).unwrap(),
+                },
+            ],
+        )
+        .unwrap();
+        let xml = String::from_utf8(entry(&package, "3D/3dmodel.model")).unwrap();
+        assert_eq!(xml.matches("<object ").count(), 1);
+        assert_eq!(xml.matches("<item ").count(), 1);
+        assert!(xml.contains(r#"name="assembly""#));
+        assert!(xml.contains(r#"<vertex x="0" y="0" z="0"/>"#));
+        assert!(xml.contains(r#"<vertex x="30" y="0" z="15"/>"#));
+        assert!(xml.contains(r#"<vertex x="31" y="0" z="15"/>"#));
+        assert!(xml.contains(r#"<vertex x="30" y="1" z="15"/>"#));
+        assert_eq!(xml.matches("<triangle ").count(), 2);
+        let settings =
+            String::from_utf8(entry(&package, "Metadata/model_settings.config")).unwrap();
+        assert_eq!(settings.matches("<object ").count(), 1);
+        assert!(package_plate_combined("empty", &[]).is_err());
+    }
+
+    #[test]
+    fn combine_binary_stls_concatenates_triangles_and_rejects_invalid() {
+        let a = triangle_stl();
+        let mut b = triangle_stl();
+        let x = 20.0f32.to_le_bytes();
+        b[84 + 12..84 + 16].copy_from_slice(&x);
+        let combined = combine_binary_stls(&[&a, &b]).unwrap();
+        assert_eq!(combined.len(), 84 + 2 * 50);
+        assert_eq!(u32::from_le_bytes(combined[80..84].try_into().unwrap()), 2);
+        assert_eq!(&combined[84..84 + 50], &a[84..]);
+        assert_eq!(&combined[84 + 50..], &b[84..]);
+        assert!(combine_binary_stls(&[]).is_err());
+        assert!(combine_binary_stls(&[&a[..10]]).is_err());
+        assert!(combine_binary_stls(&[&vec![0u8; 84]]).is_err());
     }
 
     #[test]
