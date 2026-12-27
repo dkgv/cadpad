@@ -11,7 +11,7 @@ import type {SessionHost,ToolTab} from './session-host';
 import {MAX_REFERENCES,type FacePickCanvas,type RequirementFace} from './session-host';
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { invoke, Channel } from '@tauri-apps/api/core';
-import { CadViewport, diffSurfaces, type ReviewDiff, sceneEntity, sameEntity, referenceLetter, recordedFrameAt, type Inspection, type Entity, type SceneModel, type SelectionMode, type Scope, type MotionSnapshot, type NativeParameterTarget } from '@cadpad/viewer';
+import { CadViewport, diffSurfaces, type ReviewDiff, sceneEntity, sameEntity, referenceLetter, recordedFrameAt, type Inspection, type Entity, type SceneModel, type SelectionMode, type Scope, type MotionSnapshot, type NativeParameterTarget, type ViewDirection, type Callout } from '@cadpad/viewer';
 import './style.css';
 import {Icon,humanLabel,errorSummary,ModelOpening,PropertySummary,type IconName} from './ui';
 import {Requirements,useProjectModels} from './requirements';
@@ -49,8 +49,9 @@ import {resetSourceCatalogCache} from './source-catalog';
 import {QuickModelSelector} from './quick-model';
 import {MAC,shortcutCommand} from './shortcuts';
 import {graphicsHelp} from './platform';
+import {CALLOUT_EVENT,calloutColor,requestCallout,type CalloutRequest} from './callouts';
 import {PART_FOCUS_EVENT,requestPartFocus,takePartFocus} from './part-focus';
-import {ExportDialog,type ExportChoice,type ExportFormat,type PlatePart} from './export-dialog';
+import {ExportDialog,defaultExportFormat,type ExportChoice,type ExportFormat,type ExportGrouping,type ExportSeed,type ExportSeedItem,type PlatePart} from './export-dialog';
 import {PublishDialog,type PublishTarget} from './publish-dialog';
 import {CloudVariantsDialog,modelFileStem,uniqueModelPath,type CloudDestination,type CloudFeedback,type CloudVariant} from './cloud-variants-dialog';
 import {MigrationAssistant,buildMigrationPrompt,type LegacyProjectScan,type MigrationDestination,type MigrationStage} from './migration-assistant';
@@ -299,6 +300,8 @@ export function App({host}:{host?:SessionHost}={}) {
   const viewStatusRef=useRef<ViewStatus|null>(null);
   // Geometry review compares a captured pre-turn surface with the presented revision.
   const [review,setReview]=useState<(ReviewTarget&{diff:ReviewDiff|null;error?:string})|null>(null);
+  const reviewRef=useRef(review);
+  function updateReview(next:(ReviewTarget&{diff:ReviewDiff|null;error?:string})|null){reviewRef.current=next;setReview(next);}
   const [remoteReview,setRemoteReview]=useState<ReviewTarget|null>(null);
   const reviewRequest=useRef(0);
   /** Model the canvas last displayed. A new revision of it keeps the user's view; another model is framed afresh. */
@@ -393,6 +396,33 @@ export function App({host}:{host?:SessionHost}={}) {
     };
     window.addEventListener('cadpad-canvas-redraw',onRedraw);
     return()=>window.removeEventListener('cadpad-canvas-redraw',onRedraw);
+  },[]);
+  /** What the assistant points out on the canvas, and the revision it is drawn on; it goes away with that revision. */
+  const [pointed,setPointed]=useState<{revision:string;marks:(Callout&{off?:boolean})[]}|null>(null);
+  const pointedRef=useRef(pointed);
+  function updatePointed(next:{revision:string;marks:(Callout&{off?:boolean})[]}|null){pointedRef.current=next;setPointed(next);}
+  function clearCallouts(){viewer.current?.setCallouts([]);updatePointed(null);}
+  /** Hide or show one label and its highlight. The camera and the part stay as they are. */
+  function toggleCallout(label:string){
+    const active=pointedRef.current;
+    if(!active)return;
+    const marks=active.marks.map(mark=>mark.label===label?{...mark,off:!mark.off}:mark);
+    if(!reviewRef.current)viewer.current?.setCallouts(marks.filter(mark=>!mark.off));
+    updatePointed({...active,marks});
+  }
+  useEffect(()=>{
+    const onCallout=(event:Event)=>{
+      const {revision,callout}=(event as CustomEvent<CalloutRequest>).detail,current=currentProject.current,viewport=viewer.current;
+      if(event.defaultPrevented||hostRef.current&&!hostRef.current.visible)return;
+      if(!current||current.revision!==revision||!viewport?.hasScene(current.workspace_id,revision))return;
+      event.preventDefault();
+      if(reviewRef.current){reviewRequest.current++;viewport.setReview(null);updateReview(null);}
+      const missing=viewport.setCallouts([callout],{frame:true});
+      updatePointed(missing.length?null:{revision,marks:[callout]});
+      if(missing.length)setError(`“${callout.label}” is on a hidden part. Show the part to see it.`);
+    };
+    window.addEventListener(CALLOUT_EVENT,onCallout);
+    return()=>window.removeEventListener(CALLOUT_EVENT,onCallout);
   },[]);
   const [advancedView,setAdvancedView]=useState(false);
   const [editing,setEditing]=useState(false);
@@ -933,24 +963,37 @@ export function App({host}:{host?:SessionHost}={}) {
     const current=currentProject.current;
     if(current?.workspace_id!==target.workspace||current.revision!==target.after)return;
     const request=++reviewRequest.current;
-    viewer.current?.setReview(null);setReview({...target,diff:null});
+    viewer.current?.setReview(null);
+    if(pointedRef.current?.revision===current.revision)viewer.current?.setCallouts([]);
+    updateReview({...target,diff:null});
     try{
       const without=await invoke<{workspace:string;revision:string;model:Project['model'];temporary:boolean}|null>('open_model_without',{workspace:target.workspace,revision:target.after,actor:target.actor});
+      if(!without)throw new Error("No edits from this reply remain in the current model.");
       const [after,baseline]=await Promise.all([
         captureSurfaces(target.workspace,target.after,current.model,loadArtifact(target.workspace,target.after)),
-        without&&captureSurfaces(without.workspace,without.revision,without.model,handle=>invoke<ArrayBuffer>('model_version_artifact',{workspace:without.workspace,revision:without.revision,handle})),
-      ]).finally(()=>{if(without?.temporary)void invoke('close_requirement_replay',{workspace:without.workspace}).catch(()=>{});});
+        captureSurfaces(without.workspace,without.revision,without.model,handle=>invoke<ArrayBuffer>('model_version_artifact',{workspace:without.workspace,revision:without.revision,handle})),
+      ]).finally(()=>{if(without.temporary)void invoke('close_requirement_replay',{workspace:without.workspace}).catch(()=>{});});
       // Let the banner paint "Comparing…" before the synchronous diff.
       await new Promise(resolve=>setTimeout(resolve,16));
-      const diff=diffSurfaces((baseline??after).parts,after.parts);
+      const diff=diffSurfaces(baseline.parts,after.parts);
       const now=currentProject.current,viewport=viewer.current;
       if(!sessionAlive.current||request!==reviewRequest.current||now?.workspace_id!==target.workspace||now.revision!==target.after)return;
       if(!viewport?.hasScene(target.workspace,target.after))throw new Error('The model view is not ready.');
       viewport.setReview(diff);
-      setReview({...target,diff});
-    }catch(error){if(sessionAlive.current&&request===reviewRequest.current)setReview({...target,diff:null,error:message(error)});}
+      updateReview({...target,diff});
+    }catch(error){if(sessionAlive.current&&request===reviewRequest.current)updateReview({...target,diff:null,error:message(error)});}
   }
-  function endReview(){reviewRequest.current++;viewer.current?.setReview(null);setReview(null);}
+  function endReview(){
+    const wasReviewing=!!reviewRef.current;
+    reviewRequest.current++;
+    viewer.current?.setReview(null);
+    updateReview(null);
+    const current=currentProject.current,active=pointedRef.current;
+    if(wasReviewing&&active&&current&&active.revision===current.revision&&viewer.current?.hasScene(current.workspace_id,current.revision)){
+      const visible=active.marks.filter(mark=>!mark.off);
+      if(visible.length)viewer.current.setCallouts(visible);
+    }
+  }
   function toggleReview(target:ReviewTarget,open:boolean){
     if(currentProject.current?.workspace_id===target.workspace){
       if(open)void startReview(target);else endReview();
@@ -1318,7 +1361,7 @@ export function App({host}:{host?:SessionHost}={}) {
     return connectNativeStream('connect_activity',channel,e=>setError(message(e)));
   },[]);
   useEffect(()=>{
-    const channel=messageChannel<{id:string;workspace_id:string;revision:string;command:string;arguments:Parameters<CadViewport['capture']>[0]&{visible:boolean;scope:Scope;motion?:MotionSnapshot;entry?:string;builder?:string}}>(!!hostRef.current);
+    const channel=messageChannel<{id:string;workspace_id:string;revision:string;command:string;arguments:Parameters<CadViewport['capture']>[0]&{visible:boolean;scope:Scope;motion?:MotionSnapshot;entry?:string;builder?:string;items?:ExportSeedItem[];format?:ExportFormat;marks?:{label:string;entities:Entity[]}[];view?:ViewDirection|null}}>(!!hostRef.current);
     const token=hostRef.current?hostRef.current.connectView(channel):invoke<string>('connect_view',{channel});
     channel.onmessage=async request=>{
       let reply: {data?:unknown;error?:{code:string;message:string}};
@@ -1360,6 +1403,15 @@ export function App({host}:{host?:SessionHost}={}) {
         else if(request.command==='dimensions'){
           viewer.current?.setDimensions(request.arguments!.visible,request.arguments!.scope);setDimensions(request.arguments!.visible);setScope(request.arguments!.scope);
           reply={data:{visible:request.arguments!.visible,scope:request.arguments!.scope,revision:current.revision,workspace_id:current.workspace_id}};
+        }else if(request.command==='point_out'){
+          if(hostRef.current&&!hostRef.current.visible)throw {code:'APP_UNAVAILABLE',message:'The user cannot see this model now. Call open_model to bring it to the front, then retry.'};
+          if(graphicsLostRef.current||!viewer.current?.hasScene(request.workspace_id,request.revision))throw {code:'VIEW_NOT_READY',message:'The requested scene has no displayed geometry yet. Build or restore its display, then retry.'};
+          if(reviewRef.current){reviewRequest.current++;viewer.current.setReview(null);updateReview(null);}
+          const marks=(request.arguments?.marks??[]).map((mark,index)=>({...mark,color:calloutColor(index+1)}));
+          const missing=viewer.current.setCallouts(marks,{frame:true,view:request.arguments?.view});
+          const shown=marks.filter(mark=>!missing.includes(mark.label));
+          updatePointed(shown.length?{revision:current.revision,marks:shown}:null);
+          reply={data:{workspace_id:current.workspace_id,revision:current.revision,missing}};
         }else if(request.command==='redraw'){
           if(graphicsLostRef.current)throw {code:'VIEW_NOT_READY',message:'Graphics context is restoring. Retry after graphics recovery.'};
           if(!viewer.current?.hasScene(request.workspace_id,request.revision))throw {code:'VIEW_NOT_READY',message:'The requested scene has no displayed geometry yet. Build or restore its display, then retry.'};
@@ -1841,17 +1893,19 @@ export function App({host}:{host?:SessionHost}={}) {
   },[!!review]);
   useEffect(() => { viewer.current?.setDimensions(dimensions,scope); },[dimensions,scope,viewportAttempt]);
   useEffect(() => { viewer.current?.setRuler(ruler); },[ruler,viewportAttempt]);
+  const showingCallouts=!!pointed&&pointed.revision===project?.revision;
   useEffect(()=>{
     const leave=(event:KeyboardEvent)=>{
       if(event.key!=='Escape'||event.defaultPrevented)return;
       if((event.target as Element|null)?.closest?.('input,textarea,select,[contenteditable="true"]'))return;
       if(viewer.current?.dismissRuler()){event.preventDefault();return;}
       if(review)return;
+      if(showingCallouts&&(!host||host.visible)){event.preventDefault();clearCallouts();return;}
       if(ruler){event.preventDefault();setRuler(false);}
     };
     window.addEventListener('keydown',leave);
     return()=>window.removeEventListener('keydown',leave);
-  },[ruler,review]);
+  },[ruler,review,showingCallouts,host?.visible]);
   useEffect(() => { viewer.current?.setTransparent(seeThrough); },[seeThrough,viewportAttempt]);
   useEffect(()=>{viewer.current?.setSelectionMode(selectionMode);},[selectionMode,viewportAttempt]);
   useEffect(()=>{viewer.current?.setFillSelection(fillSelection);},[fillSelection,viewportAttempt]);
@@ -2919,6 +2973,8 @@ export function App({host}:{host?:SessionHost}={}) {
   const chatLinks={onSaveExport:(revision:string,handle:string)=>{
     const workspace=project?.workspace_id;
     if(workspace)void saveExport({workspace,revision,handle,format:handle.toLowerCase().endsWith('.step')?'STEP':'STL'});
+  },onPointOut:(request:CalloutRequest)=>{
+    if(!requestCallout(request))setError(`Cadpad can’t show “${request.callout.label}”. Its model is not on screen, or it has changed since this reply.`);
   }};
   const requirementCatalog=useRequirementCatalog(project?.workspace_id);
   const askingRequirement=requirementCatalog.requirements.find(item=>item.approval!=='approved'&&questionsOf(item).length>0);
@@ -3011,6 +3067,10 @@ export function App({host}:{host?:SessionHost}={}) {
           :review.diff.identical?<span className="muted">No geometry changes</span>
           :<>{!!review.diff.added.length&&<span className="review-key added">Added</span>}{!!review.diff.removed.length&&<span className="review-key removed">Removed</span>}{volumeChange(review.diff.volumeBefore,review.diff.volumeAfter,lengthUnit)&&<span className="muted">{volumeChange(review.diff.volumeBefore,review.diff.volumeAfter,lengthUnit)}</span>}</>}
         <button onClick={endReview} title="Leave review (Esc)">Done</button>
+      </div>}
+      {showingCallouts&&!review&&modelInCanvas&&<div className="review-banner callout-banner" role="status" aria-label="Labels in the model">
+        <span className="callout-names">{pointed!.marks.map(mark=><button type="button" key={mark.label} className="review-key" aria-pressed={!mark.off} title={mark.off?'Show in the model':'Hide in the model'} style={{'--review-color':mark.color} as React.CSSProperties} onClick={()=>toggleCallout(mark.label)}>{mark.label}</button>)}</span>
+        <button type="button" className="clear-callouts" onClick={clearCallouts} title="Remove these labels (Esc)">Clear labels</button>
       </div>}
       {!!makeover&&<div className="canvas-makeover" key={makeover} aria-hidden="true">
         <span className="canvas-makeover-pill"><Icon name="sparkles" size={13}/>Updated</span>

@@ -90,6 +90,7 @@ before(async()=>{
            hasScene(workspace,revision){return this.presented?.workspace===workspace&&this.presented?.revision===revision;} sceneState(workspace,revision){return this.logical?.workspace===workspace&&this.logical?.revision===revision?{hidden:[...this.hidden],selection:this.selection}:null;} cancelLoad(){this.sequence=(this.sequence||0)+1;} suspend(){this.cancelLoad();this.presented=null;this.call('suspend');} call(name,...args){globalThis.__cadpadUiHarness.viewer.push([name,...args]);}
            setStatusContainer(...a){this.call('statusContainer',...a);} setLengthUnit(...a){this.call('lengthUnit',...a);} setGrid(...a){this.call('grid',...a);} setDimensions(...a){this.call('dimensions',...a);} setRuler(...a){this.call('ruler',...a);} dismissRuler(){return false;} setTransparent(...a){this.call('transparent',...a);} redraw(){this.call('redraw');} setMotion(...a){} setSelectionMode(...a){this.call('selectionMode',...a);} setFillSelection(...a){this.call('fillSelection',...a);} setManipulation(...a){this.call('manipulation',...a);} setReview(diff){this.review=diff;this.call('review',diff);} dispose(){this.cancelLoad();this.presented=null;this.logical=null;this.call('dispose');}
            beginFacePicking(faces,pick,mode='face'){this.facePickMode=mode;this.faceBadges=faces;const click=(entity,keepPicking=false)=>{const picked=pick(entity,keepPicking);if(this.pickFace===click)this.faceBadges=picked;};this.pickFace=click;return ()=>{this.pickFace=null;this.faceBadges=[];};}
+           setCallouts(callouts,options){this.call('callouts',callouts,options);return [];}
            selectEntity(entity){this.selection=entity;this.call('selectEntity',entity);} setReferences(...a){this.references=a[0];this.referenceLabels=a[2];this.call('references',...a);} select(...a){this.selection=a[0]?{revision:this.presented?.revision,instance_id:a[0],entity_id:'part:0'}:null;this.call('select',...a);} setVisible(...a){a[1]?this.hidden.delete(a[0]):this.hidden.add(a[0]);this.call('visible',...a);} view(...a){this.call('view',...a);} cameraQuaternion(){return [0,0,0,1];} capture(){globalThis.__cadpadUiHarness.captureCalls=(globalThis.__cadpadUiHarness.captureCalls||0)+1;const drawn=globalThis.__cadpadUiHarness.capture?.(this);if(drawn)return drawn;throw new Error('Unexpected fixture capture');} resetView(){this.call('fit');} setAdvancedTools(...a){this.call('advanced',...a);} previewCoordinate(...a){this.call('preview',...a);}
          }`}));
     }
@@ -1995,6 +1996,54 @@ test('cadpad: links in assistant replies save exports and open models; other lin
   await click(actions[1]);await flush();
   assert.deepEqual(exported,[{revision:'rev-7',handle,format:'STL'}]);
   assert.deepEqual(opened,[{entry:'parts/rail.py',builder:'rail'}]);
+});
+test('point_out labels the canvas, and its link in a reply shows that geometry again',async()=>{
+  const original=harness.invoke.bind(harness);
+  harness.invoke=async(command,args)=>{
+    if(command!=='agent_conversation')return original(command,args);
+    return {
+      active_chat_id:'show-chat',chats:[{id:'show-chat',title:'Show',message_count:2}],turn:null,
+      messages:[{role:'user',text:'what foot?'},{role:'assistant',text:'The [foot](cadpad:show/r1/2/arm%20%28left%29=face:3,face:4&base=part:0) and the [old foot](cadpad:show/r0/1/base=part:0), not [this](cadpad:show/r1/1/base=script:1).'}],
+    };
+  };
+  await act(async()=>root.unmount());
+  root=createRoot(document.getElementById('root'));
+  await act(async()=>{root.render(React.createElement(App));});await flush(30);
+  await act(async()=>harness.agent.onmessage({kind:'refresh'}));await flush();
+  const drawn=()=>harness.viewer.filter(([name])=>name==='callouts');
+  const entity={revision:'r1',instance_id:'base',entity_id:'face:1'};
+  await act(async()=>harness.view.onmessage({id:'point',workspace_id:'workspace-1',revision:'r1',command:'point_out',arguments:{marks:[{label:'foot',entities:[entity]}],view:'bottom'}}));await flush();
+  const reply=harness.calls.findLast(([name,args])=>name==='complete_view'&&args.requestId==='point')[1].reply;
+  assert.deepEqual(reply,{data:{workspace_id:'workspace-1',revision:'r1',missing:[]}});
+  assert.equal(drawn().at(-1)[1][0].label,'foot');
+  assert.deepEqual(drawn().at(-1)[2],{frame:true,view:'bottom'});
+  assert.deepEqual([...document.querySelectorAll('.callout-banner .review-key')].map(item=>item.textContent),['foot']);
+  const toggle=()=>document.querySelector('.callout-banner .review-key');
+  await click(toggle());
+  assert.equal(toggle().getAttribute('aria-pressed'),'false');
+  assert.deepEqual(drawn().at(-1).slice(1),[[],undefined]);
+  await click(toggle());
+  assert.equal(toggle().getAttribute('aria-pressed'),'true');
+  assert.deepEqual(drawn().at(-1)[1][0].entities,[entity]);
+  assert.equal(drawn().at(-1)[2],undefined,'the camera stays put');
+  await click(document.querySelector('.clear-callouts'));
+  assert.deepEqual(drawn().at(-1)[1],[]);
+  assert.equal(document.querySelector('.clear-callouts'),null);
+  const links=[...document.querySelectorAll('.chat-message.assistant button.is-callout')];
+  assert.deepEqual(links.map(link=>link.textContent),['foot','old foot']);
+  await click(links[0]);
+  assert.deepEqual(drawn().at(-1)[1][0].entities,[
+    {revision:'r1',instance_id:'arm (left)',entity_id:'face:3'},
+    {revision:'r1',instance_id:'arm (left)',entity_id:'face:4'},
+    {revision:'r1',instance_id:'base',entity_id:'part:0'},
+  ]);
+  await act(async()=>window.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true})));
+  assert.deepEqual(drawn().at(-1)[1],[]);
+  assert.equal(document.querySelector('.callout-banner'),null);
+  const count=drawn().length;
+  await click(links[1]);
+  assert.equal(drawn().length,count);
+  assert.match(document.body.textContent,/changed since this reply/);
 });
 test('inline folder mentions render in the message text without repeating a summary chip at the end',async()=>{
   const original=harness.invoke.bind(harness);
@@ -5267,6 +5316,70 @@ test('a finished agent turn can be reviewed as a red/green geometry diff',async(
   messages=[{...messages[0],model_changed:false},messages[1]];
   await act(async()=>harness.agent.onmessage({kind:'refresh'}));await flush(20);
   assert.equal(document.querySelector('.message-review'),null);
+});
+
+test('entering review hides point_out labels, leaving restores visible ones, and clicking a label link exits review',async()=>{
+  const box=height=>{
+    const vertices=new Float32Array([0,0,0, 10,0,0, 10,10,0, 0,10,0, 0,0,height, 10,0,height, 10,10,height, 0,10,height]);
+    const triangles=new Uint32Array([0,2,1,0,3,2, 4,5,6,4,6,7, 0,1,5,0,5,4, 1,2,6,1,6,5, 2,3,7,2,7,6, 3,0,4,3,4,7]);
+    return {vertices:vertices.buffer,triangles:triangles.buffer};
+  };
+  const meshes={'review-r1':box(10),'review-r2':box(16)};
+  const hash=(name)=>name.padEnd(64,'0');
+  const model=(revision,volume)=>({parts:[{id:'rail',instance_id:'rail',name:'rail',position:[0,0,0],bounds:{min:[0,0,0],max:[10,10,10],size:[10,10,10]},volume,area:600,
+    mesh:{buffers:{vertices:{handle:`${hash(revision+'a')}.bin`,bytes:meshes[revision].vertices.byteLength,sha256:hash(revision+'a')},triangles:{handle:`${hash(revision+'b')}.bin`,bytes:meshes[revision].triangles.byteLength,sha256:hash(revision+'b')}},face_ids:[],edge_ids:[]}}]});
+  let revision='review-r2';
+  const messages=[
+    {role:'user',text:'Make it taller',checkpoint_revision:'review-r1',actor:'turn-actor',model_changed:true},
+    {role:'assistant',text:'Raised the [top](cadpad:show/review-r2/1/rail=face:1) and kept the [base](cadpad:show/review-r2/2/rail=face:2).'},
+  ];
+  const original=harness.invoke.bind(harness);
+  harness.invoke=async(command,args)=>{
+    if(command==='artifact'){
+      const mesh=meshes[args.revision];return args.handle===`${hash(revision+'a')}.bin`?mesh.vertices:mesh.triangles;
+    }
+    if(command==='open_model_without')return {workspace:'without-turn',revision:'review-r1',model:model('review-r1',1000),temporary:true};
+    if(command==='model_version_artifact')return args.handle===`${hash('review-r1a')}.bin`?meshes['review-r1'].vertices:meshes['review-r1'].triangles;
+    if(command==='close_requirement_replay')return true;
+    if(command==='project'||command==='initialize')return {...structuredClone(harness.project),revision,model:model(revision,revision==='review-r1'?1000:1600)};
+    if(command==='agent_conversation')return {active_chat_id:'review-callout-chat',chats:[{id:'review-callout-chat',title:'Taller',message_count:messages.length}],messages,turn:null};
+    return original(command,args);
+  };
+  await act(async()=>harness.agent.onmessage({kind:'turn_finished',workspace_id:'workspace-1',turn_id:'turn-1',turn:null}));await flush(30);
+  const drawn=()=>harness.viewer.filter(([name])=>name==='callouts');
+  const topEntity={revision:'review-r2',instance_id:'rail',entity_id:'face:1'};
+  const baseEntity={revision:'review-r2',instance_id:'rail',entity_id:'face:2'};
+  await act(async()=>harness.view.onmessage({id:'point-rev',workspace_id:'workspace-1',revision:'review-r2',command:'point_out',arguments:{marks:[{label:'top',entities:[topEntity]},{label:'base',entities:[baseEntity]}]}}));await flush();
+  assert.deepEqual([...document.querySelectorAll('.callout-banner .review-key')].map(item=>item.textContent),['top','base']);
+  // Toggle "base" off before entering review.
+  const baseToggle=[...document.querySelectorAll('.callout-banner .review-key')].find(item=>item.textContent==='base');
+  await click(baseToggle);await flush();
+  assert.equal(baseToggle.getAttribute('aria-pressed'),'false');
+  const reviewButton=[...document.querySelectorAll('.message-review')].find(active);
+  assert.ok(reviewButton);
+  await click(reviewButton);await flush(60);
+  // Labels are cleared immediately and the callout banner is hidden while reviewing.
+  assert.deepEqual(drawn().at(-1)[1],[]);
+  assert.equal(document.querySelector('.callout-banner'),null);
+  assert.ok(document.querySelector('.review-banner'));
+  assert.ok(harness.viewport.review&&!harness.viewport.review.identical);
+  // Leaving review restores only the visible mark ("top") without reframing.
+  await act(async()=>{window.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Escape'}));});await flush();
+  assert.equal(harness.viewport.review,null);
+  assert.equal(document.querySelector('.review-banner:not(.callout-banner)'),null);
+  assert.ok(document.querySelector('.callout-banner'));
+  assert.deepEqual(drawn().at(-1)[1].map(mark=>mark.label),['top']);
+  assert.equal(drawn().at(-1)[2],undefined,'leaving review does not reframe the camera');
+  // Re-enter review, then click a chat callout link: review exits and that callout shows.
+  await click(reviewButton);await flush(60);
+  assert.ok(harness.viewport.review);
+  assert.deepEqual(drawn().at(-1)[1],[]);
+  const calloutLink=[...document.querySelectorAll('.chat-message.assistant button.is-callout')].find(item=>item.textContent==='base');
+  assert.ok(calloutLink);
+  await click(calloutLink);await flush();
+  assert.equal(harness.viewport.review,null,'clicking a callout link exits review');
+  assert.ok(document.querySelector('.callout-banner'));
+  assert.deepEqual(drawn().at(-1)[1].map(mark=>mark.label),['base']);
 });
 
 test('the project Assistant reviews changes in the model tab it edited',async()=>{

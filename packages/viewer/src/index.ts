@@ -25,6 +25,7 @@ export {selectedAnchor,selectedCircle} from './references';
 export type {Inspection} from './references';
 import {framedZoom,projectedHalfExtent} from './fit-zoom';
 import {mountOverlay,seatMatrix,type MountSeat} from './mount-overlay';
+import {placeCallouts} from './callout-layout';
 import {GroundGrid} from './ground-grid';
 import {OrbitPivot} from './orbit-pivot';
 import {meshOriginOffset,placeAtOrigin} from './mesh-origin';
@@ -39,11 +40,14 @@ export interface Entity { revision: string; instance_id: string; entity_id: stri
 /** `additive` is a ⌘/Ctrl click that adds or removes a reference; `marquee` is Shift+drag rectangle selection (Bambu-style); `fill` batches a face region or a tangent edge chain; `mode` is a pick-mode change. */
 export type SelectOrigin='replacement'|'additive'|'marquee'|'marquee-add'|'fill'|'fill-add';
 export type SelectHandler=(entity:Entity|null,origin?:SelectOrigin,batch?:Entity[])=>void;
-type HighlightKind='capture'|'hover'|'selected'|'reference'|'motion'|'measure'|'suggest'|'parameter';
+type HighlightKind='capture'|'hover'|'selected'|'reference'|'motion'|'measure'|'suggest'|'parameter'|'callout';
 type SurfaceHit={instance:string;local:THREE.Vector3;world:THREE.Vector3};
 type RulerAnchor={kind:'face'|'edge';entity:Entity}|{kind:'point';point:SurfaceHit};
 type RulerReading={kind:'face'|'edge'|'point';start:{instance:string;local:THREE.Vector3};end:{instance:string;local:THREE.Vector3};entities?:[Entity,Entity]};
 type FaceBadge={entity:Entity;label:string};
+/** Geometry the assistant points out, with the name it uses in the chat. */
+export interface Callout {label:string;color:string;entities:Entity[]}
+export type ViewDirection='iso'|'front'|'rear'|'top'|'bottom'|'left'|'right';
 export interface Part {
   accuracy?:string;
   id: string; instance_id: string; name: string; position: Vec3;
@@ -177,6 +181,10 @@ export class CadViewport {
   private badges:{element:HTMLElement;anchor:THREE.Vector3;parent:THREE.Object3D;letter:string;instance:string}[]=[];
   private primaryAnchor:{parent:THREE.Object3D;anchor:THREE.Vector3}|null=null;
   private badgeRenderFrame=-1;
+  private callouts:Callout[]=[];
+  private calloutLayer=document.createElement('div');
+  /** One tag per part a callout touches, so a name used on both sides of a model is shown on both. */
+  private calloutTags:{element:HTMLElement;stem:HTMLElement;parent:THREE.Object3D;anchor:THREE.Vector3}[]=[];
   private hoverFrame:number|null=null;
   private cameraFrame:number|null=null;
   private hoverEvent:PointerEvent|null=null;
@@ -288,6 +296,8 @@ export class CadViewport {
       container.appendChild(this.overlay);
       this.badgeLayer.className='reference-badges';
       container.appendChild(this.badgeLayer);
+      this.calloutLayer.className='callouts';
+      container.appendChild(this.calloutLayer);
       this.marqueeElement.className='selection-marquee';
       this.marqueeElement.hidden=true;
       container.appendChild(this.marqueeElement);
@@ -322,7 +332,7 @@ export class CadViewport {
       try{allocatedResize?.disconnect();}catch{}
       try{allocatedViewer?.dispose();}catch{}
       try{allocatedDisplay?.dispose();}catch{}
-      this.host.remove();this.overlay.remove();this.badgeLayer.remove();this.marqueeElement.remove();this.pressMarker.remove();this.rulerHint.remove();this.rulerMark.remove();this.rulerLabel?.remove();
+      this.host.remove();this.overlay.remove();this.badgeLayer.remove();this.calloutLayer.remove();this.marqueeElement.remove();this.pressMarker.remove();this.rulerHint.remove();this.rulerMark.remove();this.rulerLabel?.remove();
       throw error;
     }
   }
@@ -337,7 +347,7 @@ export class CadViewport {
     this.resizeTimer=setTimeout(()=>this.resizeViewport(),120);
   }
   private shiftLayers(x:number){
-    for(const layer of [this.host,this.overlay,this.badgeLayer,this.rulerMark,this.rulerLabel])if(layer)layer.style.translate=x?`${x}px`:'';
+    for(const layer of [this.host,this.overlay,this.badgeLayer,this.calloutLayer,this.rulerMark,this.rulerLabel])if(layer)layer.style.translate=x?`${x}px`:'';
   }
   private resizeViewport(){
     clearTimeout(this.resizeTimer);this.shiftLayers(0);
@@ -437,7 +447,7 @@ export class CadViewport {
     this.suspended=true;this.presented=false;this.orbitPivot.end();this.cancelLoad();this.cancelCameraFrame();
     this.clearRebuildIndicator();
     this.clearPressMarker();this.cancelDrag();this.cancelSimulationFrame();this.cancelHover();
-    this.hovered=null;this.parameterTargets=null;this.clearHighlights();this.releaseHoverOverlay();this.clearBadges();this.clearAnnotations();this.clearReview();
+    this.hovered=null;this.parameterTargets=null;this.clearHighlights();this.releaseHoverOverlay();this.clearBadges();this.clearCalloutTags();this.clearAnnotations();this.clearReview();
     this.groundGrid.mesh.removeFromParent();
     this.renderStorage?.dispose();this.renderStorage=null;
     this.renderedBuffers?.dispose();this.renderedBuffers=null;
@@ -530,7 +540,9 @@ export class CadViewport {
     const clearSelection=retained.clear;
     this.clearRebuildIndicator();
     this.presented=false;this.orbitPivot.end();this.zoomAnchor=null;this.cancelCameraFrame();
-    this.clearHighlights();this.clearBadges();this.cancelHover();
+    this.clearHighlights();this.clearBadges();this.clearCalloutTags();this.cancelHover();
+    // Face and edge ids belong to one revision, so a callout never moves to a new one.
+    if(revision!==this.revision||workspace!==this.pickingWorkspace)this.callouts=[];
     if(revision!==this.revision||workspace!==this.pickingWorkspace)this.parameterTargets=null;
     // References are revision scoped; the owner re-sends whatever survives.
     if(revision!==this.revision)this.references=this.references.filter(entity=>entity.revision===revision);
@@ -600,6 +612,7 @@ export class CadViewport {
     this.drawMotionHints();
     this.drawReferences();
     this.drawParameterHighlight();
+    this.drawCallouts();
     this.refreshAnnotations();
     this.syncRuler();
     this.paintMeasure(false);
@@ -735,7 +748,7 @@ export class CadViewport {
       // draws first in a frame; never culled so offscreen badges still hide.
       object.frustumCulled=false;
       const before=object.onBeforeRender;
-      object.onBeforeRender=(...args)=>{const frame=args[0].info.render.frame;if(this.badgeRenderFrame!==frame){this.badgeRenderFrame=frame;this.projectBadges();}before.apply(object,args);};
+      object.onBeforeRender=(...args)=>{const frame=args[0].info.render.frame;if(this.badgeRenderFrame!==frame){this.badgeRenderFrame=frame;this.projectBadges();this.projectCallouts();}before.apply(object,args);};
     }
   }
   private highlightTarget(entity:Entity|null){
@@ -747,11 +760,11 @@ export class CadViewport {
     return {parent,geometry,kind:kind as SelectionMode,index:Number(indexText)};
   }
   /** Draws one entity and returns its part-local center for badge placement. */
-  private drawEntity(entity:Entity|null,kindOf:HighlightKind):{parent:THREE.Object3D;anchor:THREE.Vector3}|null{
+  private drawEntity(entity:Entity|null,kindOf:HighlightKind,tint?:string):{parent:THREE.Object3D;anchor:THREE.Vector3}|null{
     const target=this.highlightTarget(entity);if(!target)return null;
-    const {parent,geometry,kind,index}=target,hover=kindOf==='hover',motionHint=kindOf==='motion',suggest=kindOf==='suggest',parameter=kindOf==='parameter';
+    const {parent,geometry,kind,index}=target,hover=kindOf==='hover',motionHint=kindOf==='motion',suggest=kindOf==='suggest',parameter=kindOf==='parameter',callout=kindOf==='callout';
     const capability=entity&&this.motion?partMotion(this.motion,entity.instance_id):null;
-    const color=parameter?'#d0389a':kindOf==='measure'||suggest?'#c45c26':motionHint?'#0b9b83':hover&&this.manipulate?(capability?.kind==='draggable'?'#0b9b83':capability?.kind==='linked'?'#b88830':'#8591a0'):hover?'#f4c76c':'#2484c5';
+    const color=tint??(parameter?'#d0389a':kindOf==='measure'||suggest?'#c45c26':motionHint?'#0b9b83':hover&&this.manipulate?(capability?.kind==='draggable'?'#0b9b83':capability?.kind==='linked'?'#b88830':'#8591a0'):hover?'#f4c76c':'#2484c5');
     const mesh=geometry.overlay(kind,index);if(!mesh)return null;
     // Hover is a per-frame preview across potentially tens of thousands of
     // surfaces. Anchors and boundary strokes are only consumed by committed
@@ -763,11 +776,11 @@ export class CadViewport {
       this.addHighlight(parent,this.overlayStroke(stroke,color,suggest?2:kind==='edge'?3.2:2.2),kindOf,false);
       return {parent,anchor};
     }
-    const opacity=parameter?(kind==='face'?0.7:0.32):suggest?0.18:kindOf==='measure'?0.42:motionHint?0.10:kind==='face'?(hover?0.38:0.5):(hover?0.22:0.32);
+    const opacity=parameter||callout?(kind==='face'?0.7:0.32):suggest?0.18:kindOf==='measure'?0.42:motionHint?0.10:kind==='face'?(hover?0.38:0.5):(hover?0.22:0.32);
     const material=this.cachedMaterial(`fill:${color}:${opacity}`,()=>new THREE.MeshBasicMaterial({color,transparent:true,opacity,depthWrite:false,side:THREE.DoubleSide,polygonOffset:true,polygonOffsetFactor:-2,polygonOffsetUnits:-2}));
     const fill=new THREE.Mesh(mesh,material);
     fill.renderOrder=motionHint?8:10;this.addHighlight(parent,fill,kindOf,false);
-    if(parameter&&kind==='face'){
+    if((parameter||callout)&&kind==='face'){
       // Bores and other covered faces stay readable through the part.
       const through=new THREE.Mesh(mesh,this.cachedMaterial(`through:${color}`,()=>new THREE.MeshBasicMaterial({color,transparent:true,opacity:0.22,depthTest:false,depthWrite:false,side:THREE.DoubleSide})));
       through.renderOrder=9;this.addHighlight(parent,through,kindOf,false);
@@ -775,7 +788,7 @@ export class CadViewport {
     if(!hover){
       const stroke=geometry.outline(kind,index,fill=>strokeGeometry(kind==='face'?(fill?faceBoundary(fill):[]):pairFloats(geometry.buffers.edges??[])));
       // Strokes are never depth tested, so bores and hidden faces still read through the part.
-      this.addHighlight(parent,this.overlayStroke(stroke,color,suggest?1.5:parameter&&kind==='face'?2.6:kind==='face'?2.2:1.7),kindOf,false);
+      this.addHighlight(parent,this.overlayStroke(stroke,color,suggest?1.5:(parameter||callout)&&kind==='face'?2.6:kind==='face'?2.2:1.7),kindOf,false);
     }
     return {parent,anchor};
   }
@@ -816,6 +829,75 @@ export class CadViewport {
     this.referenceLabels=labels?.slice();
     this.drawReferences();
     if(this.presented)this.viewer.update(true);
+  }
+  /**
+   * Point at named geometry for the reader of a reply; an empty list clears.
+   * Returns the labels with nothing on screen, such as those of a hidden part.
+   */
+  setCallouts(callouts:Callout[],options:{frame?:boolean;view?:ViewDirection|null}={}):string[]{
+    this.callouts=callouts.map(item=>({...item,entities:item.entities.map(entity=>({...entity}))}));
+    if(!this.presented)return callouts.map(item=>item.label);
+    if(callouts.length){
+      if(options.view)this.view(options.view);
+      if(options.frame)this.frameCallouts();
+    }
+    const missing=this.drawCallouts();
+    this.viewer.update(true);
+    return missing;
+  }
+  private drawCallouts(){
+    this.clearHighlights('callout');this.clearCalloutTags();
+    const missing:string[]=[];
+    if(!this.presented||this.reviewing)return missing;
+    for(const {label,color,entities} of this.callouts){
+      const parts=new Map<THREE.Object3D,THREE.Vector3[]>();
+      for(const entity of entities){
+        const drawn=this.drawEntity(entity,'callout',color);if(!drawn)continue;
+        const anchors=parts.get(drawn.parent);
+        if(anchors)anchors.push(drawn.anchor);else parts.set(drawn.parent,[drawn.anchor]);
+      }
+      if(!parts.size)missing.push(label);
+      for(const [parent,anchors] of parts){
+        const anchor=anchors.reduce((sum,point)=>sum.add(point),new THREE.Vector3()).divideScalar(anchors.length);
+        const element=document.createElement('span'),stem=document.createElement('i');
+        element.className='callout';element.style.setProperty('--callout',color);element.style.visibility='hidden';
+        element.append(label,stem);this.calloutLayer.appendChild(element);
+        this.calloutTags.push({element,stem,parent,anchor});
+      }
+    }
+    this.projectCallouts();
+    return missing;
+  }
+  private clearCalloutTags(){this.calloutLayer.replaceChildren();this.calloutTags=[];}
+  private projectCallouts(){
+    if(!this.presented||!this.calloutTags.length)return;
+    const canvas=this.viewer.renderer.domElement.getBoundingClientRect(),host=this.container.getBoundingClientRect();
+    const shown=this.calloutTags.flatMap(tag=>{
+      const point=this.badgePoint(tag.anchor,tag.parent,canvas.width,canvas.height);
+      tag.element.style.visibility=point?'visible':'hidden';
+      return point?[{tag,request:{...point,w:tag.element.offsetWidth,h:tag.element.offsetHeight}}]:[];
+    });
+    placeCallouts(shown.map(item=>item.request),canvas.width).forEach((place,index)=>{
+      const {tag,request}=shown[index];
+      tag.element.style.transform=`translate(${place.x-request.w/2+canvas.left-host.left}px, ${place.y+canvas.top-host.top}px)`;
+      tag.stem.style.height=`${place.stem}px`;tag.stem.style.left=`${request.x-place.x+request.w/2}px`;
+    });
+  }
+  /** Center the callouts, with enough of the model around them to tell where they are. */
+  private frameCallouts(){
+    this.viewer.nestedGroup.rootGroup?.updateMatrixWorld(true);
+    const box=new THREE.Box3();
+    for(const {entities} of this.callouts)for(const entity of entities)this.expandByEntity(box,entity);
+    if(box.isEmpty())return;
+    const size=box.getSize(new THREE.Vector3()).length(),model=this.visibleBox().getSize(new THREE.Vector3()).length();
+    this.frameBox(box.expandByScalar(Math.max(size*0.15,model*0.08)));
+  }
+  /** Grow a world box to hold one entity. False when the entity is not shown. */
+  private expandByEntity(box:THREE.Box3,entity:Entity){
+    const target=this.highlightTarget(entity),geometry=target?.geometry.overlay(target.kind,target.index);
+    if(!target||!geometry)return false;
+    const mesh=new THREE.Mesh(geometry);mesh.applyMatrix4(target.parent.matrixWorld);box.expandByObject(mesh);
+    return true;
   }
   /** Highlight a native repair candidate or feature role in the real canvas.
    * Resolves the published role entity for every matching occurrence; unmatched
@@ -1294,7 +1376,7 @@ export class CadViewport {
     if(!visible&&this.selected===instance){this.selectEntity(null);this.onSelect(null);}
     else if(visible&&this.selected===instance)this.highlight(this.selectedEntity,false);
     else this.drawReferences();
-    this.drawParameterHighlight();
+    this.drawParameterHighlight();this.drawCallouts();
     this.setHover(null);this.drawMotionHints();this.refreshAnnotations();this.syncRuler(); if(this.presented)this.viewer.update(true);
   }
   setAdvancedTools(visible:boolean){
@@ -1405,7 +1487,7 @@ export class CadViewport {
       if(this.viewer.ready)this.viewer.resizeCadView(captureWidth,250,captureHeight,true);
       this.groundGrid.visible=false;
       this.rulerGroup.visible=false;
-      for(const item of this.highlights)if((item.kind==='measure'||item.kind==='suggest'||item.kind==='parameter')&&item.object.visible){hiddenMeasure.push(item.object);item.object.visible=false;}
+      for(const item of this.highlights)if((item.kind==='measure'||item.kind==='suggest'||item.kind==='parameter'||item.kind==='callout')&&item.object.visible){hiddenMeasure.push(item.object);item.object.visible=false;}
         else if(item.kind==='selected'||item.kind==='reference')item.object.visible=true;
       // Captures are tagged with the canonical pose version, never an
       // intermediate display interpolation or an unvalidated drag preview.
@@ -1416,10 +1498,7 @@ export class CadViewport {
         if(!targets.length)throw Object.assign(new Error('Select one or more entities to frame'),{code:'INVALID_PARAMETER'});
         const box=new THREE.Box3();this.viewer.nestedGroup.rootGroup?.updateMatrixWorld(true);
         for(const entity of targets){
-          const target=this.highlightTarget(entity);if(!target)throw Object.assign(new Error('Requested geometry is unavailable to frame'),{code:'VIEW_NOT_READY'});
-          const [kind,indexText]=entity.entity_id.split(':');const geometry=target.geometry.overlay(kind as SelectionMode,Number(indexText));
-          if(!geometry)throw Object.assign(new Error('Requested geometry is unavailable to frame'),{code:'VIEW_NOT_READY'});
-          const mesh=new THREE.Mesh(geometry);mesh.applyMatrix4(target.parent.matrixWorld);box.expandByObject(mesh);
+          if(!this.expandByEntity(box,entity))throw Object.assign(new Error('Requested geometry is unavailable to frame'),{code:'VIEW_NOT_READY'});
         }
         if(!box.isEmpty())this.frameBox(box);
       }
@@ -1533,7 +1612,7 @@ export class CadViewport {
   setReview(diff:ReviewDiff|null){
     this.clearReview();
     if(!diff||(!diff.added.length&&!diff.removed.length)||!this.presented||this.disposed)return;
-    const layer=(points:Float32Array,color:number,added:boolean)=>{
+    const layer=(points:Float32Array,color:number,emissive:number,emissiveIntensity:number,edgeColor:number,added:boolean)=>{
       if(!points.length)return;
       const geometry=new THREE.BufferGeometry();
       geometry.setAttribute('position',new THREE.BufferAttribute(points,3));
@@ -1995,6 +2074,6 @@ export class CadViewport {
     this.cancelDrag();this.cancelMarquee();this.disposeRuler();
     this.detachListeners();
     this.hoverStatusElement?.remove();this.hoverStatusElement=null;this.motionStatusElement?.remove();this.motionStatusElement=null;
-    this.viewer.dispose(); this.display.dispose(); this.host.remove(); this.overlay.remove();this.badgeLayer.remove();this.marqueeElement.remove();this.pressMarker.remove();
+    this.viewer.dispose(); this.display.dispose(); this.host.remove(); this.overlay.remove();this.badgeLayer.remove();this.calloutLayer.remove();this.marqueeElement.remove();this.pressMarker.remove();
   }
 }
