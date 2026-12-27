@@ -27,12 +27,13 @@ pub enum ProjectSection {
     Activity,
     Recordings,
     Assets,
+    Catalog,
 }
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GetProject {
     pub workspace_id: Option<String>,
-    /// Optional list of heavy sections to include (`model`, `parameters`, `annotations`, `mechanism`, `motion`, `activity`, `recordings`, `assets`). Omit for full project context; pass `[]` for a lightweight header (revision, files, status) when polling.
+    /// Heavy sections to include (`model`, `parameters`, `annotations`, `mechanism`, `motion`, `activity`, `recordings`, `assets`, `catalog`). Omit for full context (excluding `catalog`); `[]` returns a header. `"catalog"` lists exportable models and `.cadpad` parts.
     pub sections: Option<Vec<ProjectSection>>,
 }
 #[derive(Deserialize, JsonSchema)]
@@ -775,7 +776,7 @@ fn build_definitions() -> Vec<ToolSpec> {
     let mut tools = vec![
         spec::<GetProject>(
             "get_project",
-            "Without workspace_id, list open workspaces with their name, project folder and focus; model views also give model_parent (their project workspace) and entry_point (their model file). With workspace_id, inspect that workspace and its committed revision, parameters, parts and activity. Prefer passing sections (for example sections=[] for a lightweight header when polling, or only the specific sections you need) instead of omitting sections, which returns the full project payload.",
+            "Without workspace_id, list open workspaces (name, folder, focus; model views add model_parent and entry_point). With workspace_id, inspect that workspace. Pass sections (e.g. [] when polling) instead of omitting it. Opt-in \"catalog\" lists exportable models and visible .cadpad part instance_ids.",
         ),
         spec::<GetSelection>(
             "get_selection",
@@ -797,6 +798,10 @@ fn build_definitions() -> Vec<ToolSpec> {
             "set_dimensions",
             "Set transient dimension visibility and selected/pinned/all-visible scope in the connected viewport. This does not create or edit saved annotation definitions.",
         ),
+        spec::<crate::views::PointOut>(
+            "point_out",
+            "Show the user what your words refer to: highlight up to 6 named things in the canvas, each with its own color and label, and move the view to them. Covered faces show through the part in front. Use entities from list_feature_faces, search_source, inspect or get_selection at the current revision. Each mark returns a link; write the name in your reply as [name](link) so the user can click it to see that thing again. Marks stay until the next call, a new revision, or the user clears them. This does not change the model or the selection.",
+        ),
         spec::<crate::views::RedrawCanvas>(
             "redraw_canvas",
             "Re-present the connected viewport for the current workspace revision and ask the app to re-check the saved project folder for externally edited files. Edits to project files or managed STL assets are detected and reloaded through the normal external-change path, so the canvas updates once the resulting build commits; conflicting files are reported for review rather than overwritten. The acknowledgement only confirms the scene was re-presented, not that a reload finished: poll get_project for a new revision and use capture_views to verify the visible result. Use edit_native and build for native model edits made through Cadpad tools; this tool never changes the design revision itself. It refreshes the file already on screen and does not open a different file.",
@@ -804,6 +809,10 @@ fn build_definitions() -> Vec<ToolSpec> {
         spec::<crate::views::OpenModel>(
             "open_model",
             "Open a project model in the canvas. Pass the project-relative entry path. STL and STEP files default to builder $file and .cadpad files to $native. Legacy Python models cannot be opened. Call this when the file the user should see is not the one already on screen: you created a new model file, or you renamed the open file and wrote a replacement. The canvas otherwise stays on the previous file. A chat link or a path in backticks does not switch the canvas.",
+        ),
+        spec::<crate::views::OpenExportDialog>(
+            "open_export_dialog",
+            "Open Cadpad's Export dialog pre-selected with models, optional part instance_ids, and format (STEP, STL, or 3MF) for the user to preview and confirm. Writes no files and never triggers export automatically. Use this by default when the user asks to export models or printable parts interactively; call get_project with sections=[\"catalog\"] first for exact paths and part IDs. Use export_stl only to write STL files directly into the project folder, and export only for a single downloadable artifact/link.",
         ),
         spec::<ReadSource>(
             "read_source",
@@ -1008,11 +1017,11 @@ fn build_definitions() -> Vec<ToolSpec> {
         ),
         spec::<Export>(
             "export",
-            "Export the committed model to STEP or STL at the authoritative motion pose; return an opaque artifact handle and exchange_metadata describing the exact/approximate representation and unsupported exchange metadata. Moving mechanisms require the current pose_version from get_motion. STL uses binary float32 millimetre coordinates and private fresh tessellation with absolute linear deflection setting 0.025 mm and angular setting 0.1 rad. Nonzero facets that collapse/reverse under float32 or triangulation vertices rounded by more than 0.025 mm reject the export without publication; use STEP or explicitly reposition the design. Degenerate kernel seams are removed and normals match exported vertices. These are meshing settings, not a certified universal surface-error bound; exact CAD geometry is unchanged. STEP retains exact CAD surfaces; STL is a flattened mesh that does not carry faces, names, materials or assembly structure.",
+            "Export the committed model to STEP or STL at the authoritative motion pose; return an opaque artifact handle and exchange_metadata describing the exact/approximate representation and unsupported exchange metadata. Moving mechanisms require the current pose_version from get_motion. STL uses binary float32 millimetre coordinates and private fresh tessellation with absolute linear deflection setting 0.025 mm and angular setting 0.1 rad. Nonzero facets that collapse/reverse under float32 or triangulation vertices rounded by more than 0.025 mm reject the export without publication; use STEP or explicitly reposition the design. Degenerate kernel seams are removed and normals match exported vertices. These are meshing settings, not a certified universal surface-error bound; exact CAD geometry is unchanged. STEP retains exact CAD surfaces; STL is a flattened mesh that does not carry faces, names, materials or assembly structure. Creates a single downloadable artifact immediately without opening UI; to pre-select models or parts in the Export dialog for user preview, use open_export_dialog instead.",
         ),
         spec::<crate::project_files::ExportStl>(
             "export_stl",
-            "Save 1 to 64 binary STL files from the current committed model directly into its saved project folder. Supply outputs with .stl paths relative to the project root or to the optional project-relative directory, optional instance_id values from get_project, and an optional positive finite scale applied to the exported copy only. Omit instance_id for the entire posed assembly. Individual parts export in part-local coordinates, without the published position or mechanism pose. For mechanisms pass the current pose_version from get_motion. Destination directories must exist; use create_directory if needed. Existing files are preserved. Geometry is generated before saving, and filesystem failures are reported per file. Use export for a downloadable artifact. A part saved from a project Python show() is recorded as produced_by for trace_part_source. A generated STL view is not.",
+            "Save 1 to 64 binary STL files from the current committed model directly into its saved project folder. Supply outputs with .stl paths relative to the project root or to the optional project-relative directory, optional instance_id values from get_project, and an optional positive finite scale applied to the exported copy only. Omit instance_id for the entire posed assembly. Individual parts export in part-local coordinates, without the published position or mechanism pose. For mechanisms pass the current pose_version from get_motion. Destination directories must exist; use create_directory if needed. Existing files are preserved. Geometry is generated before saving, and filesystem failures are reported per file. Use export for a downloadable artifact. A part saved from a project Python show() is recorded as produced_by for trace_part_source. A generated STL view is not. Writes STL files directly to disk without confirmation; to pre-select models or parts in the Export dialog for user preview, use open_export_dialog instead.",
         ),
         spec::<Undo>(
             "undo",
@@ -1126,8 +1135,10 @@ fn build_definitions() -> Vec<ToolSpec> {
             "move_file" => Some(result_schema::<crate::project_files::MoveFile>()),
             "create_directory" => Some(result_schema::<crate::project_files::CreateDirectory>()),
             "set_dimensions" => Some(result_schema::<crate::views::DimensionsReply>()),
+            "point_out" => Some(result_schema::<crate::views::PointOutReply>()),
             "redraw_canvas" => Some(result_schema::<crate::views::RedrawReply>()),
             "open_model" => Some(result_schema::<crate::views::OpenModelReply>()),
+            "open_export_dialog" => Some(result_schema::<crate::views::OpenExportDialogReply>()),
             "view_attachments" => Some(result_schema::<crate::attachments::AttachmentsReply>()),
             "get_selection" => Some(result_schema::<crate::geometry::SelectionReply>()),
             "trace_mesh_edges" => Some(result_schema::<crate::stl_model::EdgeTraceReply>()),

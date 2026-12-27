@@ -24,6 +24,7 @@ const INITIAL: &[&str] = &[
     "inspect",
     "list_feature_faces",
     "capture_views",
+    "point_out",
     "compare_views",
     "check_interference",
     "read_source",
@@ -51,6 +52,7 @@ const PLANNING: &[&str] = &[
     "trace_part_source",
     "trace_mesh_edges",
     "capture_views",
+    "point_out",
     "check_interference",
     "check_printability",
     "get_motion",
@@ -58,6 +60,7 @@ const PLANNING: &[&str] = &[
     "get_requirement_library",
     "list_placements",
     "describe_model_faces",
+    "open_export_dialog",
 ];
 
 /// Whether a tool only looks at the project.
@@ -194,7 +197,7 @@ mod tests {
         let initial = Catalog::default().definitions();
         let bytes = serde_json::to_vec(&initial).unwrap().len();
         eprintln!("Initial tool bytes: {bytes}");
-        assert!(bytes < 36000);
+        assert!(bytes < 38000);
         let names = initial.last().unwrap().input_schema["properties"]["names"]["items"]["enum"]
             .as_array()
             .unwrap();

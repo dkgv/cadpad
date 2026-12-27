@@ -201,6 +201,15 @@ pub fn describe(tool: &str, input: Option<&Value>) -> Described {
                 })
                 .filter(|names| !names.is_empty()),
         ),
+        "point_out" => detail(
+            input
+                .and_then(|input| input.get("marks")?.as_array())
+                .map(|marks| {
+                    let labels = marks.iter().filter_map(|mark| mark["label"].as_str());
+                    clamp(&labels.collect::<Vec<_>>().join(", "), 96)
+                })
+                .filter(|labels| !labels.is_empty()),
+        ),
         "check_interference" => detail(interference_pairs(input)),
         _ => Described::default(),
     }

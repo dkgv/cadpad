@@ -105,9 +105,9 @@ fn record_triangle(record: &[u8]) -> [V3; 3] {
 
 /// Dropping the awaiting request closes the receiver, including while a blocking
 /// rasterizer is running on another thread.
-pub(crate) async fn background(
-    render: impl FnOnce(&dyn Fn() -> Result<()>) -> Result<Thumbnail> + Send + 'static,
-) -> Result<Thumbnail> {
+pub(crate) async fn background<T: Send + 'static>(
+    render: impl FnOnce(&dyn Fn() -> Result<()>) -> Result<T> + Send + 'static,
+) -> Result<T> {
     let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
     let result = tokio::task::spawn_blocking(move || {
         let check = || {

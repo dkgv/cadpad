@@ -212,6 +212,10 @@ impl Core {
                                 project.assets = None;
                                 project.dependencies = None;
                             }
+                            if has(ProjectSection::Catalog) {
+                                project.catalog =
+                                    Some(self.list_project_models(&workspace).await?.models);
+                            }
                         }
                         Ok(json!(project))
                     }
@@ -274,6 +278,7 @@ impl Core {
                 let args: crate::views::SetDimensions = parse(arguments)?;
                 self.set_dimensions(&context.actor, args).await
             }
+            "point_out" => self.point_out(&context.actor, parse(arguments)?).await,
             "view_attachments" => {
                 let args: crate::attachments::ViewAttachments = parse(arguments)?;
                 Ok(serde_json::to_value(self.view_attachments(args)?)?)
@@ -285,6 +290,10 @@ impl Core {
             "open_model" => {
                 let args: crate::views::OpenModel = parse(arguments)?;
                 self.open_model(&context.actor, args).await
+            }
+            "open_export_dialog" => {
+                let args: crate::views::OpenExportDialog = parse(arguments)?;
+                self.open_export_dialog(&context.actor, args).await
             }
             "search_source" => {
                 let args: SearchSource = parse(arguments)?;

@@ -1374,6 +1374,7 @@ fn is_read_only_tool(tool: &str) -> bool {
             | "check_interference"
             | "check_printability"
             | "capture_views"
+            | "point_out"
             | "compare_views"
     )
 }

@@ -1,5 +1,7 @@
 //! Desktop-authorized entry adapters. Analysis parses source without running it.
-use crate::{Core, Error, Result, portable, thumbnail_store};
+use crate::{Core, Error, Inputs, Result, portable, thumbnail_store};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -23,7 +25,7 @@ fn thumbnail_reply(path: &str, thumb: &crate::mesh_thumbnail::Thumbnail) -> Valu
     })
 }
 
-fn model_file_asset(entry: &str) -> String {
+pub(crate) fn model_file_asset(entry: &str) -> String {
     if let Some(asset) = entry.strip_prefix("assets/") {
         return asset.into();
     }
@@ -1138,8 +1140,9 @@ impl Core {
             }
         };
         let part = part.map(str::to_owned);
-        let thumb = crate::mesh_thumbnail::background(move |check| {
+        let (thumb, extras) = crate::mesh_thumbnail::background(move |check| {
             let thumb = crate::mesh_thumbnail::render_stl_checked(&bytes, size, check)?;
+            let mut extras = Vec::new();
             if let Some(key) = plan_key {
                 thumbnail_store::store(&store, &key, part.as_deref(), &thumb);
                 // The other size would otherwise need this build again.
@@ -1147,12 +1150,21 @@ impl Core {
                     if other != size {
                         let other = crate::mesh_thumbnail::render_stl_checked(&bytes, other, check)?;
                         thumbnail_store::store(&store, &key, part.as_deref(), &other);
+                        extras.push(other);
                     }
                 }
             }
-            Ok(thumb)
+            Ok((thumb, extras))
         })
         .await?;
+        for extra in extras {
+            let other_key =
+                portable::bytes_hash(&serde_json::to_vec(&(&fingerprint, &asset, path, extra.size))?);
+            let cell = self.thumbnail_cell(other_key).await;
+            let _ = cell
+                .get_or_init(|| async { thumbnail_reply(path, &extra) })
+                .await;
+        }
         Ok(thumbnail_reply(path, &thumb))
     }
 
@@ -1288,7 +1300,10 @@ impl Core {
                         || builder.is_none_or(|b| {
                             b == "$file" || part["builder_function"].as_str() == Some(b)
                         });
-                    let name_match = part_name.is_none_or(|n| part["name"].as_str() == Some(n));
+                    let name_match = part_name.is_none_or(|n| {
+                        part["name"].as_str() == Some(n)
+                            || part["instance_id"].as_str() == Some(n)
+                    });
                     if file_match && builder_match && name_match {
                         let buffers = &part["mesh"]["buffers"];
                         let handle = |name: &str| {
@@ -2323,6 +2338,317 @@ mod missing_entry_tests {
         assert!(sources_match_disk(&view, &disk));
         disk.assets.insert("b.stl".into(), "h".into());
         assert!(!sources_match_disk(&view, &disk));
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub struct ExportedFromRef {
+    pub source: String,
+    pub builder: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub struct ProjectModelPart {
+    /// Published instance ID accepted by `open_export_dialog` and `export_stl`.
+    pub instance_id: String,
+    pub name: String,
+    /// Defining `.cadpad` file when this part is linked from another model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_entry: Option<String>,
+    /// Assigned material name when declared on the part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<String>,
+    /// True when the occurrence is explicitly tagged as a fastener.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fastener: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub struct ProjectModelEntry {
+    pub entry: String,
+    pub builder: String,
+    pub name: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exported_from: Option<ExportedFromRef>,
+    /// Visible parts of a `.cadpad` model, compiled in-process without a geometry worker.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<ProjectModelPart>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub struct ProjectModelsReply {
+    pub workspace_id: String,
+    pub models: Vec<ProjectModelEntry>,
+}
+
+fn export_model_caption(builder: &Value) -> String {
+    let kind = builder["kind"].as_str().unwrap_or("");
+    let id = builder["id"].as_str().unwrap_or("");
+    if kind == "model_file" || id == "$native" {
+        return builder["label"].as_str().unwrap_or(id).to_owned();
+    }
+    let stem = id.split(':').next().unwrap_or(id).replace('_', " ");
+    let mut chars = stem.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => id.to_owned(),
+    }
+}
+
+fn resolve_linked_part_material(
+    document: &crate::native::Document,
+    part_id: &str,
+    native_sources: &std::collections::BTreeMap<String, String>,
+    depth: usize,
+) -> Option<String> {
+    if depth > 16 {
+        return None;
+    }
+    let part = document.parts.iter().find(|p| p.id == part_id)?;
+    if let Some(material) = part.material.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        return Some(material.to_owned());
+    }
+    let link = part.link.as_ref()?;
+    let target_part_id = link.part.as_deref()?;
+    let source_text = native_sources.get(&link.path)?;
+    let source_doc = crate::native::Document::parse(source_text.as_bytes()).ok()?;
+    resolve_linked_part_material(&source_doc, target_part_id, native_sources, depth + 1)
+}
+
+fn resolve_plan_part_material(
+    document: &crate::native::Document,
+    plan_part_id: &str,
+    comp_source: Option<&crate::native::component::ComponentSource>,
+    native_sources: &std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    if let Some(material) = resolve_linked_part_material(document, plan_part_id, native_sources, 0) {
+        return Some(material);
+    }
+    let source = comp_source?;
+    let source_text = native_sources.get(&source.path)?;
+    let source_doc = crate::native::Document::parse(source_text.as_bytes()).ok()?;
+    resolve_linked_part_material(&source_doc, &source.part, native_sources, 0)
+}
+
+fn native_model_parts(
+    entry: &str,
+    source: &str,
+    native_sources: &std::collections::BTreeMap<String, String>,
+    project_root: Option<&Path>,
+) -> Vec<ProjectModelPart> {
+    let Ok(document) = crate::native::Document::parse(source.as_bytes()) else {
+        return Vec::new();
+    };
+    let mut assets = std::collections::BTreeMap::new();
+    for dep in crate::native::project::native_dependency_closure(entry, native_sources) {
+        let Some(dep_text) = native_sources.get(&dep) else {
+            continue;
+        };
+        if !crate::native::project::is_native_path(&dep) {
+            continue;
+        }
+        let Ok(dep_doc) = crate::native::Document::parse(dep_text.as_bytes()) else {
+            continue;
+        };
+        for (name, asset) in &dep_doc.assets {
+            let hash = project_root
+                .and_then(|root| portable::checked_path(root, &asset.path).ok())
+                .and_then(|path| std::fs::read(path).ok())
+                .map(|bytes| portable::bytes_hash(&bytes))
+                .or_else(|| asset.sha256.clone());
+            if let Some(hash) = hash {
+                assets.entry(name.clone()).or_insert_with(|| hash.clone());
+                assets.entry(asset.path.clone()).or_insert(hash);
+            }
+        }
+    }
+    let inputs = Inputs {
+        entry_point: entry.to_owned(),
+        files: native_sources.clone().into(),
+        assets,
+        ..Inputs::default()
+    };
+    if let Ok(compiled) = crate::native::project::compile_entry(&document, entry, &inputs) {
+        let plan_parts: std::collections::BTreeMap<&str, &crate::native::doc::PlanPart> = compiled
+            .plan
+            .parts
+            .iter()
+            .map(|part| (part.id.as_str(), part))
+            .collect();
+        let comp_sources = crate::native::component::component_sources(
+            &document,
+            entry,
+            &inputs,
+            compiled.plan.parts.iter().map(|part| part.id.as_str()),
+        );
+        return compiled
+            .plan
+            .occurrences
+            .iter()
+            .filter(|occ| occ.visible)
+            .map(|occ| {
+                let part = plan_parts.get(occ.part.as_str()).copied();
+                let instance_id = if occ.name.is_empty() {
+                    part.map(|p| p.name.as_str()).unwrap_or(occ.id.as_str())
+                } else {
+                    occ.name.as_str()
+                };
+                let comp_source = comp_sources.get(&occ.part);
+                ProjectModelPart {
+                    instance_id: instance_id.to_owned(),
+                    name: instance_id.to_owned(),
+                    source_entry: comp_source.map(|source| source.path.clone()),
+                    material: resolve_plan_part_material(
+                        &document,
+                        &occ.part,
+                        comp_source,
+                        native_sources,
+                    ),
+                    fastener: occ.fastener.is_some().then_some(true),
+                }
+            })
+            .collect();
+    }
+    let doc_parts: std::collections::BTreeMap<&str, &crate::native::doc::Part> = document
+        .parts
+        .iter()
+        .map(|part| (part.id.as_str(), part))
+        .collect();
+    document
+        .occurrences
+        .iter()
+        .filter(|occ| occ.visible)
+        .map(|occ| {
+            let part = doc_parts.get(occ.part.as_str()).copied();
+            let instance_id = if occ.name.is_empty() {
+                part.map(|p| p.name.as_str()).unwrap_or(occ.id.as_str())
+            } else {
+                occ.name.as_str()
+            };
+            ProjectModelPart {
+                instance_id: instance_id.to_owned(),
+                name: instance_id.to_owned(),
+                source_entry: part
+                    .and_then(|p| p.link.as_ref())
+                    .map(|link| link.path.clone()),
+                material: resolve_linked_part_material(&document, &occ.part, native_sources, 0),
+                fastener: occ.fastener.is_some().then_some(true),
+            }
+        })
+        .collect()
+}
+
+impl Core {
+    /// List exportable models in the project and, for `.cadpad` files, their
+    /// visible published parts. Compiles native documents in-process without
+    /// launching a geometry worker or consulting git history.
+    pub async fn list_project_models(&self, workspace_id: &str) -> Result<ProjectModelsReply> {
+        let owner = self
+            .model_parent(workspace_id)
+            .await
+            .unwrap_or_else(|| workspace_id.to_owned());
+        let _memory = self.pin_workspace(&owner).await?;
+        let project = self.get_project(&owner).await?;
+        let revision = project["revision"].as_str().unwrap_or("").to_string();
+        let catalog = self.project_source_catalog(&owner, &revision, None).await?;
+        let project_root = self.project_directory(&owner).await.ok();
+        let files = catalog["files"].as_array().cloned().unwrap_or_default();
+
+        let mut native_sources = std::collections::BTreeMap::new();
+        for file in &files {
+            if let (Some(path), Some(source)) = (file["path"].as_str(), file["source"].as_str())
+                && crate::native::project::is_native_path(path)
+            {
+                native_sources.insert(path.to_owned(), source.to_owned());
+            }
+        }
+        if let Some(root) = &project_root
+            && let Ok(generators) = portable::read_managed_generator_sources(root)
+        {
+            for (path, source) in generators {
+                native_sources.entry(path).or_insert(source);
+            }
+        }
+
+        let mut models = Vec::new();
+        for file in &files {
+            let Some(entry) = file["path"].as_str() else {
+                continue;
+            };
+            let description = file["description"]
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty() && *text != "CAD file")
+                .map(str::to_owned);
+            let exported_from = file
+                .get("exported_from")
+                .and_then(|value| {
+                    Some(ExportedFromRef {
+                        source: value.get("source")?.as_str()?.to_owned(),
+                        builder: value.get("builder")?.as_str()?.to_owned(),
+                    })
+                });
+            let Some(builders) = file["builders"].as_array() else {
+                continue;
+            };
+            let available_ids: Vec<&str> = builders
+                .iter()
+                .filter(|builder| builder["available"].as_bool() == Some(true))
+                .filter_map(|builder| builder["id"].as_str())
+                .collect();
+            for builder in builders {
+                if builder["available"].as_bool() != Some(true) {
+                    continue;
+                }
+                let kind = builder["kind"].as_str().unwrap_or("");
+                if !matches!(
+                    kind,
+                    "geometry_candidate" | "part" | "assembly" | "model_file"
+                ) {
+                    continue;
+                }
+                let Some(builder_id) = builder["id"].as_str() else {
+                    continue;
+                };
+                let prefix = format!("{builder_id}:");
+                if available_ids.iter().any(|other| other.starts_with(&prefix)) {
+                    continue;
+                }
+                let parts = if builder_id == "$native" {
+                    file["source"]
+                        .as_str()
+                        .or_else(|| native_sources.get(entry).map(String::as_str))
+                        .map(|source| {
+                            native_model_parts(
+                                entry,
+                                source,
+                                &native_sources,
+                                project_root.as_deref(),
+                            )
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                models.push(ProjectModelEntry {
+                    entry: entry.to_owned(),
+                    builder: builder_id.to_owned(),
+                    name: export_model_caption(builder),
+                    kind: kind.to_owned(),
+                    description: description.clone(),
+                    exported_from: exported_from.clone(),
+                    parts,
+                });
+            }
+        }
+        models.sort_by(|a, b| a.entry.cmp(&b.entry).then_with(|| a.builder.cmp(&b.builder)));
+        Ok(ProjectModelsReply {
+            workspace_id: owner,
+            models,
+        })
     }
 }
 

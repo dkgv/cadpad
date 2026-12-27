@@ -3311,6 +3311,7 @@ fn activity(tool: &str) -> String {
         "list_checks_between_models" => "Checking what can be checked",
         "capture_views" => "Capturing model views",
         "compare_views" => "Comparing before and after",
+        "point_out" => "Pointing it out in the model",
         "redraw_canvas" => "Redrawing the canvas",
         "view_attachments" => "Viewing the attached images",
         "tool_schema" => "Looking up Cadpad tools",

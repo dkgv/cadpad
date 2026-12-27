@@ -2,7 +2,7 @@
   "protocol_version": 1,
   "tools": [
     {
-      "description": "Without workspace_id, list open workspaces with their name, project folder and focus; model views also give model_parent (their project workspace) and entry_point (their model file). With workspace_id, inspect that workspace and its committed revision, parameters, parts and activity. Prefer passing sections (for example sections=[] for a lightweight header when polling, or only the specific sections you need) instead of omitting sections, which returns the full project payload.",
+      "description": "Without workspace_id, list open workspaces (name, folder, focus; model views add model_parent and entry_point). With workspace_id, inspect that workspace. Pass sections (e.g. [] when polling) instead of omitting it. Opt-in \"catalog\" lists exportable models and visible .cadpad part instance_ids.",
       "input_schema": {
         "$defs": {
           "ProjectSection": {
@@ -14,7 +14,8 @@
               "motion",
               "activity",
               "recordings",
-              "assets"
+              "assets",
+              "catalog"
             ],
             "type": "string"
           }
@@ -23,7 +24,7 @@
         "additionalProperties": false,
         "properties": {
           "sections": {
-            "description": "Optional list of heavy sections to include (`model`, `parameters`, `annotations`, `mechanism`, `motion`, `activity`, `recordings`, `assets`). Omit for full project context; pass `[]` for a lightweight header (revision, files, status) when polling.",
+            "description": "Heavy sections to include (`model`, `parameters`, `annotations`, `mechanism`, `motion`, `activity`, `recordings`, `assets`, `catalog`). Omit for full context (excluding `catalog`); `[]` returns a header. `\"catalog\"` lists exportable models and `.cadpad` parts.",
             "items": {
               "$ref": "#/$defs/ProjectSection"
             },
@@ -1814,6 +1815,21 @@
             },
             "type": "object"
           },
+          "ExportedFromRef": {
+            "properties": {
+              "builder": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "builder"
+            ],
+            "type": "object"
+          },
           "Frame": {
             "properties": {
               "angular_velocity_rad_s": {
@@ -2203,6 +2219,16 @@
                 ],
                 "description": "How the open STL stands with the builder it was exported from. Present\nonly while a standalone STL is open."
               },
+              "catalog": {
+                "description": "Exportable project models and visible `.cadpad` parts; populated only when `sections` includes `\"catalog\"`.",
+                "items": {
+                  "$ref": "#/$defs/ProjectModelEntry"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
               "dependencies": {
                 "additionalProperties": {
                   "type": "string"
@@ -2348,6 +2374,89 @@
               "external_tracking",
               "unsaved_changes",
               "dirty"
+            ],
+            "type": "object"
+          },
+          "ProjectModelEntry": {
+            "properties": {
+              "builder": {
+                "type": "string"
+              },
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "entry": {
+                "type": "string"
+              },
+              "exported_from": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ExportedFromRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "kind": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "parts": {
+                "description": "Visible parts of a `.cadpad` model, compiled in-process without a geometry worker.",
+                "items": {
+                  "$ref": "#/$defs/ProjectModelPart"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "entry",
+              "builder",
+              "name",
+              "kind"
+            ],
+            "type": "object"
+          },
+          "ProjectModelPart": {
+            "properties": {
+              "fastener": {
+                "description": "True when the occurrence is explicitly tagged as a fastener.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "instance_id": {
+                "description": "Published instance ID accepted by `open_export_dialog` and `export_stl`.",
+                "type": "string"
+              },
+              "material": {
+                "description": "Assigned material name when declared on the part.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "source_entry": {
+                "description": "Defining `.cadpad` file when this part is linked from another model.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "instance_id",
+              "name"
             ],
             "type": "object"
           },
@@ -6339,6 +6448,186 @@
       }
     },
     {
+      "description": "Show the user what your words refer to: highlight up to 6 named things in the canvas, each with its own color and label, and move the view to them. Covered faces show through the part in front. Use entities from list_feature_faces, search_source, inspect or get_selection at the current revision. Each mark returns a link; write the name in your reply as [name](link) so the user can click it to see that thing again. Marks stay until the next call, a new revision, or the user clears them. This does not change the model or the selection.",
+      "input_schema": {
+        "$defs": {
+          "Entity": {
+            "additionalProperties": false,
+            "properties": {
+              "entity_id": {
+                "type": "string"
+              },
+              "instance_id": {
+                "type": "string"
+              },
+              "revision": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "revision",
+              "instance_id",
+              "entity_id"
+            ],
+            "type": "object"
+          },
+          "Mark": {
+            "additionalProperties": false,
+            "description": "One named thing to point at.",
+            "properties": {
+              "entities": {
+                "description": "Exact faces or edges, or `part:0` for a whole part.",
+                "items": {
+                  "$ref": "#/$defs/Entity"
+                },
+                "maxItems": 32,
+                "minItems": 1,
+                "type": "array"
+              },
+              "label": {
+                "description": "The words your reply uses for it, such as `foot`. At most 40 characters.",
+                "maxLength": 40,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "label",
+              "entities"
+            ],
+            "type": "object"
+          },
+          "Preset": {
+            "enum": [
+              "iso",
+              "front",
+              "rear",
+              "top",
+              "bottom",
+              "left",
+              "right"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "marks": {
+            "description": "Replaces the marks on screen. An empty list removes them.",
+            "items": {
+              "$ref": "#/$defs/Mark"
+            },
+            "maxItems": 6,
+            "type": "array"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "view": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Preset"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Turn the view first, such as `bottom` for an underside. Omit to keep the user's angle."
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "revision",
+          "marks"
+        ],
+        "title": "PointOut",
+        "type": "object"
+      },
+      "name": "point_out",
+      "output_schema": {
+        "$defs": {
+          "PointOutReply": {
+            "additionalProperties": false,
+            "properties": {
+              "marks": {
+                "items": {
+                  "$ref": "#/$defs/PointedMark"
+                },
+                "type": "array"
+              },
+              "revision": {
+                "type": "string"
+              },
+              "workspace_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "workspace_id",
+              "revision",
+              "marks"
+            ],
+            "type": "object"
+          },
+          "PointedMark": {
+            "additionalProperties": false,
+            "properties": {
+              "label": {
+                "type": "string"
+              },
+              "link": {
+                "description": "Link target for this name in the reply.",
+                "type": "string"
+              },
+              "shown": {
+                "description": "False when every part it is on is hidden in the canvas.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "label",
+              "link",
+              "shown"
+            ],
+            "type": "object"
+          },
+          "ToolFailure": {
+            "description": "Machine-readable execution failure. Non-domain errors omit details.",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "details": true,
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/PointOutReply"
+          },
+          {
+            "$ref": "#/$defs/ToolFailure"
+          }
+        ],
+        "description": "MCP keeps isError outside structuredContent; both structured variants must\nsatisfy outputSchema. Native dispatch still returns Result, without wrapping.",
+        "title": "StructuredResult",
+        "type": "object"
+      }
+    },
+    {
       "description": "Re-present the connected viewport for the current workspace revision and ask the app to re-check the saved project folder for externally edited files. Edits to project files or managed STL assets are detected and reloaded through the normal external-change path, so the canvas updates once the resulting build commits; conflicting files are reported for review rather than overwritten. The acknowledgement only confirms the scene was re-presented, not that a reload finished: poll get_project for a new revision and use capture_views to verify the visible result. Use edit_native and build for native model edits made through Cadpad tools; this tool never changes the design revision itself. It refreshes the file already on screen and does not open a different file.",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -6478,6 +6767,174 @@
         "anyOf": [
           {
             "$ref": "#/$defs/OpenModelReply"
+          },
+          {
+            "$ref": "#/$defs/ToolFailure"
+          }
+        ],
+        "description": "MCP keeps isError outside structuredContent; both structured variants must\nsatisfy outputSchema. Native dispatch still returns Result, without wrapping.",
+        "title": "StructuredResult",
+        "type": "object"
+      }
+    },
+    {
+      "description": "Open Cadpad's Export dialog pre-selected with models, optional part instance_ids, and format (STEP, STL, or 3MF) for the user to preview and confirm. Writes no files and never triggers export automatically. Use this by default when the user asks to export models or printable parts interactively; call get_project with sections=[\"catalog\"] first for exact paths and part IDs. Use export_stl only to write STL files directly into the project folder, and export only for a single downloadable artifact/link.",
+      "input_schema": {
+        "$defs": {
+          "ExportDialogFormat": {
+            "enum": [
+              "STEP",
+              "STL",
+              "3MF"
+            ],
+            "type": "string"
+          },
+          "ExportItem": {
+            "additionalProperties": false,
+            "properties": {
+              "builder": {
+                "description": "Builder ID from `get_project` with `sections: [\"catalog\"]`. Defaults to `$native` for `.cadpad` and `$file` for STL/STEP.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "entry": {
+                "description": "Project-relative model path from `get_project` with `sections: [\"catalog\"]`.",
+                "type": "string"
+              },
+              "parts": {
+                "description": "Optional subset of published part `instance_id`s to select. Omit to export the whole model.",
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 128,
+                "minItems": 1,
+                "type": [
+                  "array",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "entry"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "format": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ExportDialogFormat"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional export format to pre-select (`STEP`, `STL`, or `3MF`)."
+          },
+          "items": {
+            "description": "One to 64 models (and optional part subsets) to select in the Export dialog.",
+            "items": {
+              "$ref": "#/$defs/ExportItem"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          },
+          "workspace_id": {
+            "description": "Project workspace ID (or a model-view workspace ID belonging to that project).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "items"
+        ],
+        "title": "OpenExportDialog",
+        "type": "object"
+      },
+      "name": "open_export_dialog",
+      "output_schema": {
+        "$defs": {
+          "ExportDialogFormat": {
+            "enum": [
+              "STEP",
+              "STL",
+              "3MF"
+            ],
+            "type": "string"
+          },
+          "OpenExportDialogItem": {
+            "additionalProperties": false,
+            "properties": {
+              "builder": {
+                "type": "string"
+              },
+              "entry": {
+                "type": "string"
+              },
+              "parts": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "entry",
+              "builder"
+            ],
+            "type": "object"
+          },
+          "OpenExportDialogReply": {
+            "additionalProperties": false,
+            "properties": {
+              "format": {
+                "$ref": "#/$defs/ExportDialogFormat"
+              },
+              "items": {
+                "items": {
+                  "$ref": "#/$defs/OpenExportDialogItem"
+                },
+                "type": "array"
+              },
+              "workspace_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "workspace_id",
+              "format",
+              "items"
+            ],
+            "type": "object"
+          },
+          "ToolFailure": {
+            "description": "Machine-readable execution failure. Non-domain errors omit details.",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "details": true,
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/OpenExportDialogReply"
           },
           {
             "$ref": "#/$defs/ToolFailure"
@@ -63415,7 +63872,7 @@
       }
     },
     {
-      "description": "Export the committed model to STEP or STL at the authoritative motion pose; return an opaque artifact handle and exchange_metadata describing the exact/approximate representation and unsupported exchange metadata. Moving mechanisms require the current pose_version from get_motion. STL uses binary float32 millimetre coordinates and private fresh tessellation with absolute linear deflection setting 0.025 mm and angular setting 0.1 rad. Nonzero facets that collapse/reverse under float32 or triangulation vertices rounded by more than 0.025 mm reject the export without publication; use STEP or explicitly reposition the design. Degenerate kernel seams are removed and normals match exported vertices. These are meshing settings, not a certified universal surface-error bound; exact CAD geometry is unchanged. STEP retains exact CAD surfaces; STL is a flattened mesh that does not carry faces, names, materials or assembly structure.",
+      "description": "Export the committed model to STEP or STL at the authoritative motion pose; return an opaque artifact handle and exchange_metadata describing the exact/approximate representation and unsupported exchange metadata. Moving mechanisms require the current pose_version from get_motion. STL uses binary float32 millimetre coordinates and private fresh tessellation with absolute linear deflection setting 0.025 mm and angular setting 0.1 rad. Nonzero facets that collapse/reverse under float32 or triangulation vertices rounded by more than 0.025 mm reject the export without publication; use STEP or explicitly reposition the design. Degenerate kernel seams are removed and normals match exported vertices. These are meshing settings, not a certified universal surface-error bound; exact CAD geometry is unchanged. STEP retains exact CAD surfaces; STL is a flattened mesh that does not carry faces, names, materials or assembly structure. Creates a single downloadable artifact immediately without opening UI; to pre-select models or parts in the Export dialog for user preview, use open_export_dialog instead.",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -63623,7 +64080,7 @@
       }
     },
     {
-      "description": "Save 1 to 64 binary STL files from the current committed model directly into its saved project folder. Supply outputs with .stl paths relative to the project root or to the optional project-relative directory, optional instance_id values from get_project, and an optional positive finite scale applied to the exported copy only. Omit instance_id for the entire posed assembly. Individual parts export in part-local coordinates, without the published position or mechanism pose. For mechanisms pass the current pose_version from get_motion. Destination directories must exist; use create_directory if needed. Existing files are preserved. Geometry is generated before saving, and filesystem failures are reported per file. Use export for a downloadable artifact. A part saved from a project Python show() is recorded as produced_by for trace_part_source. A generated STL view is not.",
+      "description": "Save 1 to 64 binary STL files from the current committed model directly into its saved project folder. Supply outputs with .stl paths relative to the project root or to the optional project-relative directory, optional instance_id values from get_project, and an optional positive finite scale applied to the exported copy only. Omit instance_id for the entire posed assembly. Individual parts export in part-local coordinates, without the published position or mechanism pose. For mechanisms pass the current pose_version from get_motion. Destination directories must exist; use create_directory if needed. Existing files are preserved. Geometry is generated before saving, and filesystem failures are reported per file. Use export for a downloadable artifact. A part saved from a project Python show() is recorded as produced_by for trace_part_source. A generated STL view is not. Writes STL files directly to disk without confirmation; to pre-select models or parts in the Export dialog for user preview, use open_export_dialog instead.",
       "input_schema": {
         "$defs": {
           "StlOutput": {

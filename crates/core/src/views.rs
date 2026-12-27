@@ -223,6 +223,53 @@ pub struct DimensionsReply {
     pub visible: bool,
     pub scope: DimensionScope,
 }
+/// One named thing to point at.
+#[derive(Clone, Serialize, Deserialize, JsonSchema, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Mark {
+    /// The words your reply uses for it, such as `foot`. At most 40 characters.
+    #[schemars(length(min = 1, max = 40))]
+    pub label: String,
+    /// Exact faces or edges, or `part:0` for a whole part.
+    #[schemars(length(min = 1, max = 32))]
+    pub entities: Vec<Entity>,
+}
+#[derive(Clone, Serialize, Deserialize, JsonSchema, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct PointOut {
+    pub workspace_id: String,
+    pub revision: String,
+    /// Replaces the marks on screen. An empty list removes them.
+    #[schemars(length(max = 6))]
+    pub marks: Vec<Mark>,
+    /// Turn the view first, such as `bottom` for an underside. Omit to keep the user's angle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<Preset>,
+}
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PointedMark {
+    pub label: String,
+    /// Link target for this name in the reply.
+    pub link: String,
+    /// False when every part it is on is hidden in the canvas.
+    pub shown: bool,
+}
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PointOutReply {
+    pub workspace_id: String,
+    pub revision: String,
+    pub marks: Vec<PointedMark>,
+}
+/// What the viewport answers: the labels it could not show.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PointOutAcknowledgment {
+    workspace_id: String,
+    revision: String,
+    missing: Vec<String>,
+}
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RedrawCanvas {
@@ -250,6 +297,53 @@ pub struct OpenModelReply {
     pub workspace_id: String,
     pub entry: String,
     pub builder: String,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum ExportDialogFormat {
+    STEP,
+    STL,
+    #[serde(rename = "3MF")]
+    ThreeMf,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExportItem {
+    /// Project-relative model path from `get_project` with `sections: ["catalog"]`.
+    pub entry: String,
+    /// Builder ID from `get_project` with `sections: ["catalog"]`. Defaults to `$native` for `.cadpad` and `$file` for STL/STEP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builder: Option<String>,
+    /// Optional subset of published part `instance_id`s to select. Omit to export the whole model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 128))]
+    pub parts: Option<Vec<String>>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OpenExportDialog {
+    /// Project workspace ID (or a model-view workspace ID belonging to that project).
+    pub workspace_id: String,
+    /// One to 64 models (and optional part subsets) to select in the Export dialog.
+    #[schemars(length(min = 1, max = 64))]
+    pub items: Vec<ExportItem>,
+    /// Optional export format to pre-select (`STEP`, `STL`, or `3MF`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<ExportDialogFormat>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OpenExportDialogItem {
+    pub entry: String,
+    pub builder: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OpenExportDialogReply {
+    pub workspace_id: String,
+    pub format: ExportDialogFormat,
+    pub items: Vec<OpenExportDialogItem>,
 }
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct ViewRequest {
@@ -481,6 +575,53 @@ fn validate_view_entities(project: &Value, revision: &str, entities: &[Entity]) 
         }
     }
     Ok(())
+}
+fn validate_marks(marks: &[Mark]) -> Result<()> {
+    let invalid = |message: &str| Err(Error::domain("INVALID_PARAMETER", message));
+    if marks.len() > 6 {
+        return invalid("Point out at most 6 things at once");
+    }
+    for (index, mark) in marks.iter().enumerate() {
+        let length = mark.label.chars().count();
+        if mark.label.trim().is_empty() || length > 40 || mark.label.chars().any(char::is_control) {
+            return invalid("Each label needs 1 to 40 characters on one line");
+        }
+        if marks[..index].iter().any(|other| other.label == mark.label) {
+            return invalid("Give each mark its own label");
+        }
+        if mark.entities.is_empty() || mark.entities.len() > 32 {
+            return invalid("Each mark needs 1 to 32 entities");
+        }
+    }
+    Ok(())
+}
+/// `cadpad:show/<revision>/<n>/<instance>=face:1,face:2&<instance>=part:0`. The
+/// link carries the geometry itself, so it still works after a restart. The
+/// desktop chat reads it in `callouts.ts`.
+fn mark_link(revision: &str, number: usize, entities: &[Entity]) -> String {
+    let encode = |text: &str| {
+        text.bytes()
+            .map(|byte| match byte {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                    char::from(byte).to_string()
+                }
+                _ => format!("%{byte:02X}"),
+            })
+            .collect::<String>()
+    };
+    let mut parts: Vec<(&str, Vec<&str>)> = Vec::new();
+    for entity in entities {
+        match parts.iter_mut().find(|(id, _)| *id == entity.instance_id) {
+            Some((_, ids)) => ids.push(&entity.entity_id),
+            None => parts.push((&entity.instance_id, vec![&entity.entity_id])),
+        }
+    }
+    let parts = parts
+        .iter()
+        .map(|(id, entities)| format!("{}={}", encode(id), entities.join(",")))
+        .collect::<Vec<_>>()
+        .join("&");
+    format!("cadpad:show/{}/{number}/{parts}", encode(revision))
 }
 impl Core {
     pub fn attach_view(&self) -> (String, mpsc::Receiver<ViewRequest>) {
@@ -968,6 +1109,60 @@ impl Core {
         }
         Ok(json!(reply))
     }
+    /// Point at named geometry in the canvas, for the user to see what a reply
+    /// means. Nothing is saved, and the user's selection is left alone.
+    pub async fn point_out(&self, actor: &str, args: PointOut) -> Result<Value> {
+        let _memory = self.pin_workspace(&args.workspace_id).await?;
+        self.ensure_actor_active(actor)?;
+        validate_marks(&args.marks)?;
+        let project = self.get_project(&args.workspace_id).await?;
+        if project["revision"] != args.revision {
+            return Err(Error::domain(
+                "STALE_ENTITY",
+                "Point out geometry of the current revision; read it again with get_project",
+            ));
+        }
+        for mark in &args.marks {
+            validate_view_entities(&project, &args.revision, &mark.entities)?;
+        }
+        let data = self
+            .views
+            .request(
+                &args.workspace_id,
+                &args.revision,
+                "point_out",
+                serde_json::to_value(&args)?,
+                self.actor_signal(actor),
+            )
+            .await?;
+        let reply: PointOutAcknowledgment = serde_json::from_value(data).map_err(|_| {
+            Error::domain(
+                "INVALID_REQUEST",
+                "Viewport returned an invalid point_out acknowledgment",
+            )
+        })?;
+        if reply.workspace_id != args.workspace_id || reply.revision != args.revision {
+            return Err(Error::domain(
+                "STALE_ENTITY",
+                "The marks were drawn on another workspace or revision",
+            ));
+        }
+        let marks = args
+            .marks
+            .iter()
+            .enumerate()
+            .map(|(index, mark)| PointedMark {
+                label: mark.label.clone(),
+                link: mark_link(&args.revision, index + 1, &mark.entities),
+                shown: !reply.missing.contains(&mark.label),
+            })
+            .collect();
+        Ok(json!(PointOutReply {
+            workspace_id: args.workspace_id,
+            revision: args.revision,
+            marks,
+        }))
+    }
     /// Re-present the displayed scene and ask the app to re-check the saved
     /// project folder, so a redraw also surfaces externally edited files.
     pub async fn redraw_canvas(&self, actor: &str, args: RedrawCanvas) -> Result<Value> {
@@ -1044,6 +1239,119 @@ impl Core {
             return Err(Error::domain(
                 "STALE_ENTITY",
                 "Open acknowledgment belongs to another model",
+            ));
+        }
+        Ok(json!(reply))
+    }
+    /// Pre-populate and open the Export dialog for user preview and confirmation.
+    /// Validates every requested model and part against the project catalog; writes no files.
+    pub async fn open_export_dialog(&self, actor: &str, args: OpenExportDialog) -> Result<Value> {
+        let _memory = self.pin_workspace(&args.workspace_id).await?;
+        self.ensure_actor_active(actor)?;
+        if args.items.is_empty() || args.items.len() > 64 {
+            return Err(Error::domain(
+                "INVALID_REQUEST",
+                "Select between 1 and 64 models for export",
+            ));
+        }
+        let catalog = self.list_project_models(&args.workspace_id).await?;
+        let project = self.get_project(&catalog.workspace_id).await?;
+        let revision = project["revision"].as_str().unwrap_or("").to_string();
+
+        let mut seen = std::collections::BTreeSet::new();
+        let mut resolved_items = Vec::with_capacity(args.items.len());
+        for item in args.items {
+            let builder = crate::tools::model_builder(&item.entry, item.builder.as_deref())?;
+            if !seen.insert((item.entry.clone(), builder.clone())) {
+                return Err(Error::domain(
+                    "INVALID_REQUEST",
+                    format!("Duplicate export item `{}` ({builder})", item.entry),
+                ));
+            }
+            let Some(model) = catalog
+                .models
+                .iter()
+                .find(|model| model.entry == item.entry && model.builder == builder)
+            else {
+                return Err(Error::domain(
+                    "INVALID_REQUEST",
+                    format!(
+                        "Unknown exportable model `{}` ({builder}). Call get_project with sections=[\"catalog\"] to see available models.",
+                        item.entry
+                    ),
+                ));
+            };
+            let parts = if let Some(requested_parts) = item.parts {
+                if requested_parts.is_empty() || requested_parts.len() > 128 {
+                    return Err(Error::domain(
+                        "INVALID_REQUEST",
+                        format!("Select between 1 and 128 parts for `{}`", item.entry),
+                    ));
+                }
+                let mut seen_parts = std::collections::BTreeSet::new();
+                let mut deduped = Vec::with_capacity(requested_parts.len());
+                for part_id in requested_parts {
+                    if part_id.trim().is_empty() {
+                        return Err(Error::domain(
+                            "INVALID_REQUEST",
+                            format!("Part IDs for `{}` must not be empty", item.entry),
+                        ));
+                    }
+                    if !model.parts.is_empty()
+                        && !model.parts.iter().any(|part| part.instance_id == part_id)
+                    {
+                        let available: Vec<&str> = model
+                            .parts
+                            .iter()
+                            .map(|part| part.instance_id.as_str())
+                            .collect();
+                        return Err(Error::domain(
+                            "INVALID_REQUEST",
+                            format!(
+                                "Unknown part `{part_id}` in `{}`. Available parts: {}",
+                                item.entry,
+                                available.join(", ")
+                            ),
+                        ));
+                    }
+                    if seen_parts.insert(part_id.clone()) {
+                        deduped.push(part_id);
+                    }
+                }
+                deduped
+            } else {
+                Vec::new()
+            };
+            resolved_items.push(OpenExportDialogItem {
+                entry: item.entry,
+                builder,
+                parts,
+            });
+        }
+
+        let data = self
+            .views
+            .request(
+                &catalog.workspace_id,
+                &revision,
+                "open_export_dialog",
+                json!({
+                    "items": resolved_items,
+                    "format": args.format,
+                }),
+                self.actor_signal(actor),
+            )
+            .await?;
+        let reply: OpenExportDialogReply = serde_json::from_value(data).map_err(|_| {
+            Error::domain(
+                "INVALID_REQUEST",
+                "Viewport returned an invalid export dialog acknowledgment",
+            )
+        })?;
+        if reply.workspace_id != catalog.workspace_id {
+            return Err(Error::domain(
+                "STALE_ENTITY",
+                "Export dialog acknowledgment belongs to another workspace",
             ));
         }
         Ok(json!(reply))

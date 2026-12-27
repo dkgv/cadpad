@@ -348,6 +348,9 @@ pub struct Project {
     /// only while a standalone STL is open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builder_status: Option<crate::mesh_reconcile::BuilderStatus>,
+    /// Exportable project models and visible `.cadpad` parts; populated only when `sections` includes `"catalog"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<Vec<crate::project_entry::ProjectModelEntry>>,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
