@@ -50,7 +50,7 @@ pub async fn publish_to_hub(
 ) -> Result<Value, Value> {
     let _ = channel.send("Preparing the model…".into());
     let model = core.publishable_model(&workspace, &revision).await.map_err(error)?;
-    let mut export = prepare_export(&core, &workspace, &revision, "STL", pose_version).await?;
+    let mut export = prepare_export(&core, &workspace, &revision, "STL", pose_version, &[]).await?;
     let mesh = tokio::task::spawn_blocking(move || export.read_bytes())
         .await
         .map_err(|_| error(Error::domain("IO_ERROR", "Could not read the model's mesh")))?

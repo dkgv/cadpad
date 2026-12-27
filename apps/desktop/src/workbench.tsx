@@ -871,21 +871,28 @@ export function Workbench(){
       const visible=new Set(current?groups(current.canvas).map(g=>g.active):[]);
       const inProject=(doc:DocumentTab)=>doc.workspace===request.workspace_id||doc.modelEntry?.project===request.workspace_id;
       // open_model needs an on-screen pane (or the sticky chrome session) so the
-      // switch is visible. Capture/redraw/dimensions can use any mounted tab for
+      // switch is visible. open_export_dialog always targets the chrome session that
+      // mounts ExportDialog. Capture/redraw/dimensions can use any mounted tab for
       // that workspace, including one hidden behind another canvas tab.
+      const chromeDoc=request.command==='open_export_dialog'&&chromeId.current
+        ?(current?.documents.find(doc=>doc.id===chromeId.current)
+          ??(chromeDocument.current?.document.id===chromeId.current?chromeDocument.current.document:undefined))
+        :undefined;
       const matching=(request.command==='open_model'
         ?current?.documents.filter(inProject)
         :current?.documents.filter(doc=>doc.workspace===request.workspace_id))||[];
       const connected=matching.filter(doc=>views.current.has(doc.id));
       const onScreen=connected.filter(doc=>visible.has(doc.id));
       const candidates=request.command==='open_model'?onScreen:(onScreen.length?onScreen:connected);
-      const doc=candidates.find(doc=>doc.id===current?.focus)||candidates[0]
-        ||(request.command==='open_model'?current?.documents.find(doc=>doc.id===chromeId.current&&inProject(doc)):undefined);
+      const doc=request.command==='open_export_dialog'
+        ?(chromeDoc&&inProject(chromeDoc)?chromeDoc:undefined)
+        :(candidates.find(doc=>doc.id===current?.focus)||candidates[0]
+          ||(request.command==='open_model'?current?.documents.find(doc=>doc.id===chromeId.current&&inProject(doc)):undefined));
       const target=doc?views.current.get(doc.id):null;
       const answer=(reply:{data?:unknown;error?:{code:string;message:string}})=>void viewConnected.current?.then(token=>invoke('complete_view',{token,requestId:request.id,reply})).catch(()=>{});
       if(target)target.onmessage(request);
       else if(request.command==='capture')void captureOffscreen(request).then(data=>answer({data}),error=>answer({error:{code:error?.code||'VIEW_NOT_READY',message:describeError(error)}}));
-      else answer({error:{code:'APP_UNAVAILABLE',message:request.command==='open_model'?'Open the project in Cadpad to show that model':'Show the requested model in a canvas pane first'}});
+      else answer({error:{code:'APP_UNAVAILABLE',message:request.command==='open_model'?'Open the project in Cadpad to show that model':request.command==='open_export_dialog'?'Open the project in Cadpad to open Export':'Show the requested model in a canvas pane first'}});
     };viewConnected.current=invoke<string>('connect_view',{channel:bridge});}
     return viewConnected.current;
   }

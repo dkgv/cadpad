@@ -5112,6 +5112,39 @@ test('open_model switches the canvas to the file the assistant names',async()=>{
   harness.invoke=original;
 });
 
+test('open_export_dialog routes to the chrome session and opens Export pre-seeded',async()=>{
+  const original=harness.invoke.bind(harness);
+  const files=[
+    {path:'parts/bracket.cadpad',builders:[{id:'$native',label:'Bracket',kind:'model_file',available:true,line:0}]},
+    {path:'parts/knob.stl',builders:[{id:'$file',label:'knob.stl',kind:'model_file',available:true,line:0}]},
+  ];
+  harness.invoke=async(command,args)=>{
+    if(command==='project_source_index')return {files};
+    if(command==='export_diff')return {mode:'none',base:null,bases:[],models:{}};
+    return original(command,args);
+  };
+  await mountWorkbench();await flush(20);
+  await act(async()=>harness.view.onmessage({
+    id:'export-1',workspace_id:'workspace-1',revision:'r1',command:'open_export_dialog',
+    arguments:{format:'3MF',items:[{entry:'parts/bracket.cadpad',builder:'$native'},{entry:'parts/knob.stl',builder:'$file'}]},
+  }));
+  await flush(40);
+  assert.ok(document.querySelector('.export-dialog'),'Export dialog is opened');
+  assert.equal(document.querySelector('input[aria-label="Include Bracket"]')?.checked,true);
+  assert.equal(document.querySelector('input[aria-label="Include knob.stl"]')?.checked,true);
+  assert.equal(document.querySelector('.export-formats button[aria-checked="true"]')?.textContent,'3MF');
+  const reply=harness.calls.find(([name,sent])=>name==='complete_view'&&sent.requestId==='export-1')[1].reply;
+  assert.deepEqual(reply.data,{
+    workspace_id:'workspace-1',
+    format:'3MF',
+    items:[
+      {entry:'parts/bracket.cadpad',builder:'$native'},
+      {entry:'parts/knob.stl',builder:'$file'},
+    ],
+  });
+  harness.invoke=original;
+});
+
 test('a running assistant leaves Explorer selection and the rest of the shell usable',async()=>{
   const original=harness.invoke.bind(harness),views=new Map();
   const files=[{path:'cad/widgets.py',description:'Widgets',diagnostic:null,builders:['wheel','pin'].map(id=>({id,label:id+'()',kind:'geometry_candidate',available:true,reason:'',line:1}))}];
@@ -5611,11 +5644,7 @@ test('export dialog starts from the open model and can add another as 3MF',async
   assert.equal(dialog.querySelector('[role="radio"][aria-checked="true"]').textContent,'STEP');
   await click(carriage);
   await click([...dialog.querySelectorAll('[role="radio"]')].find(item=>item.textContent==='3MF'));
-  for(let attempt=0;attempt<30;attempt++){
-    await flush();
-    if(dialog.querySelector('.export-plate-tools span')?.textContent?.includes('on the plate')&&!dialog.querySelector('.primary-button')?.disabled)break;
-  }
-  assert.match(dialog.querySelector('.export-plate-tools span').textContent,/on the plate/);
+  await flush();
   const exportButton=dialog.querySelector('.primary-button');
   assert.equal(exportButton.disabled,false);
   assert.match(exportButton.textContent,/Export/);
@@ -5624,6 +5653,7 @@ test('export dialog starts from the open model and can add another as 3MF',async
   const call=harness.calls.find(([name])=>name==='export_files');
   assert.ok(call,`export_files was not invoked; failure=${dialog.querySelector('.export-failure')?.textContent||document.querySelector('.export-failure')?.textContent||'none'} toast=${document.querySelector('.app-toast')?.textContent||'none'}`);
   assert.equal(call[1].format,'3MF');
+  assert.equal(call[1].grouping,'separate');
   assert.deepEqual(call[1].targets.map(target=>target.name),['Rail','Carriage']);
   assert.equal(document.querySelector('.app-toast')?.textContent,'Exported Rail-Carriage.3mf.');
   assert.equal(document.querySelector('.export-dialog'),null);

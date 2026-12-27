@@ -1,25 +1,48 @@
 import React,{useEffect,useId,useLayoutEffect,useMemo,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
-import {Channel} from '@tauri-apps/api/core';
+import {invoke} from '@tauri-apps/api/core';
 import {Icon,errorText} from './ui';
-import {connectNativeStream} from './native-stream';
 import {modelThumbnail,thumbnailPath} from './model-thumbnail';
 import {StlThumbnail} from './stl-thumbnail';
 import {fuzzyScoreBest,normalizeFuzzy} from './fuzzy-match';
-import {indexedModels,loadSourceIndex,modelCaption,useSourceCatalogEpoch} from './source-catalog';
+import {indexedModels,loadSourceIndex,modelCaption,peekSourceIndex,refreshSourceIndex,useSourceCatalogEpoch,type SourceFile} from './source-catalog';
 
 export const EXPORT_FORMATS=['STEP','STL','3MF'] as const;
 export type ExportFormat=(typeof EXPORT_FORMATS)[number];
+export type ExportGrouping='separate'|'combined';
 export type ExportChoice={entry:string;builder:string;name:string};
-export type PlatePart={instanceId:string;name:string};
+/** How a model or part compares with the selected diff baseline. */
+export type ExportChange='changed'|'new';
+export type PlatePart={instanceId:string;name:string;change?:ExportChange};
+type DiffBaseGroup='head'|'branch'|'tag'|'commit'|'history'|'recent';
+export type ExportDiffBase={id:string;label:string;group:DiffBaseGroup;detail?:string};
+export type ExportDiffPart={instance_id:string;name:string;change?:ExportChange};
+export type ExportDiffModel={change:ExportChange;parts?:ExportDiffPart[]};
+export type ExportDiff={mode:'git'|'history'|'none';base:string|null;bases:ExportDiffBase[];models:Record<string,ExportDiffModel>};
+/** `copy` marks a file that was itself exported from another model. */
+type ListedModel=ExportChoice&{copy?:boolean};
 
-const FORMAT_NOTE:Record<ExportFormat,string>={
-  STEP:'Exact CAD surfaces, in millimetres.',
-  STL:'Triangle mesh, in millimetres.',
-  '3MF':'Selected models share one plate, at their published poses.',
-};
+const CHANGE_LABEL:Record<ExportChange,string>={changed:'Changed',new:'New'};
+
+function formatNote(format:ExportFormat,grouping:ExportGrouping){
+  if(format==='STEP')return 'Exact CAD surfaces, in millimetres.';
+  if(format==='STL')return grouping==='separate'?'One binary STL per part, in millimetres.':'Selected parts merged into one binary STL, in millimetres.';
+  return grouping==='separate'?'One 3MF plate with separate objects, in millimetres.':'One 3MF file with selected parts combined into one object.';
+}
 
 const modelKey=(model:ExportChoice)=>`${model.entry}\n${model.builder}`;
+
+function validDiff(value:unknown):ExportDiff|null{
+  if(!value||typeof value!=='object')return null;
+  const candidate=value as Partial<ExportDiff>;
+  if(!candidate.mode||candidate.mode==='none'||!Array.isArray(candidate.bases)||!candidate.bases.length)return null;
+  return {
+    mode:candidate.mode,
+    base:typeof candidate.base==='string'?candidate.base:candidate.bases[0].id,
+    bases:candidate.bases,
+    models:candidate.models&&typeof candidate.models==='object'?candidate.models:{},
+  };
+}
 
 export function defaultExportFormat(entry?:string):ExportFormat{
   const extension=entry?.split('.').pop()?.toLowerCase();
@@ -57,6 +80,11 @@ function buildTree(models:ExportChoice[]):Folder{
   return root;
 }
 
+function folderPaths(folder:Folder,paths=new Set<string>()){
+  for(const child of folder.folders){paths.add(child.path);folderPaths(child,paths);}
+  return paths;
+}
+
 /** Puts the focused model row inside the list pane. The dialog itself does not scroll. */
 export function scrollExportList(pane:HTMLElement|null){
   const row=pane?.querySelector<HTMLElement>('[data-export-focused="true"]');
@@ -89,92 +117,198 @@ export function openFolderPaths(entry?:string){
 }
 
 export type ExportProgress={done:number;total:number};
+export type ExportSeedItem={entry:string;builder:string;parts?:string[]};
+export type ExportSeed={token:number;items:ExportSeedItem[];format?:ExportFormat};
 
-export function ExportDialog({open,workspace,revision,currentEntry,currentBuilder,initialFormat,busy,cancelling,status,progress,failure,loadParts,onClose,onCancelExport,onExport}:{
-  open:boolean;workspace:string;revision:string;currentEntry?:string;currentBuilder?:string;initialFormat?:ExportFormat;busy?:boolean;cancelling?:boolean;status?:string;progress?:ExportProgress|null;failure?:string;
+/** What was selected when Export last closed, by workspace. Outlives the dialog, which remounts when the app layout changes. */
+const savedSelections=new Map<string,ExportSeedItem[]>();
+
+export function ExportDialog({open,workspace,revision,currentEntry,currentBuilder,initialFormat,seed,busy,cancelling,status,progress,failure,loadParts,onClose,onCancelExport,onExport}:{
+  open:boolean;workspace:string;revision:string;currentEntry?:string;currentBuilder?:string;initialFormat?:ExportFormat;seed?:ExportSeed;busy?:boolean;cancelling?:boolean;status?:string;progress?:ExportProgress|null;failure?:string;
   loadParts?:(model:ExportChoice)=>Promise<PlatePart[]>;
-  onClose:()=>void;onCancelExport?:()=>void;onExport:(models:ExportChoice[],format:ExportFormat,plates?:Record<string,string[]>)=>void;
+  onClose:()=>void;onCancelExport?:()=>void;onExport:(models:ExportChoice[],format:ExportFormat,picks?:Record<string,string[]>,grouping?:ExportGrouping)=>void;
 }){
   const [query,setQuery]=useState('');
-  const [models,setModels]=useState<ExportChoice[]>([]);
+  const [models,setModels]=useState<ListedModel[]>([]);
+  // Null when no diff baseline is available (e.g. unsaved workspace).
+  const [diff,setDiff]=useState<ExportDiff|null>(null);
+  const [selectedBase,setSelectedBase]=useState('');
+  const [diffLoading,setDiffLoading]=useState(false);
+  const [filters,setFilters]=useState<Set<ExportChange>>(()=>new Set());
   const [loading,setLoading]=useState(false);
   const [error,setError]=useState('');
   const [selected,setSelected]=useState<Set<string>>(()=>new Set());
   const [focused,setFocused]=useState('');
+  const [focusedPart,setFocusedPart]=useState('');
   const [format,setFormat]=useState<ExportFormat>('STEP');
-  const [plateCatalog,setPlateCatalog]=useState<Map<string,PlatePart[]>>(()=>new Map());
-  const [platePick,setPlatePick]=useState<Map<string,Set<string>>>(()=>new Map());
-  const [plateLoading,setPlateLoading]=useState(false);
-  const [plateError,setPlateError]=useState('');
-  const popup=useRef<HTMLDivElement>(null),list=useRef<HTMLDivElement>(null),input=useRef<HTMLInputElement>(null),seeded=useRef(false);
+  const [grouping,setGrouping]=useState<ExportGrouping>('separate');
+  const [expanded,setExpanded]=useState<Set<string>>(()=>new Set());
+  const [partCatalog,setPartCatalog]=useState<Map<string,PlatePart[]>>(()=>new Map());
+  const [partErrors,setPartErrors]=useState<Map<string,string>>(()=>new Map());
+  // Only partial picks are stored: a selected model without an entry is exported whole.
+  const [picks,setPicks]=useState<Map<string,Set<string>>>(()=>new Map());
+  // A part or diff load that outlives its dialog opening or baseline switch is dropped.
+  const partsTick=useRef(0),partsInFlight=useRef(new Set<string>()),diffTick=useRef(0);
+  const popup=useRef<HTMLDivElement>(null),list=useRef<HTMLDivElement>(null),input=useRef<HTMLInputElement>(null),seeded=useRef(false),appliedSeedToken=useRef<number|null>(null),seedRef=useRef(seed);
+  seedRef.current=seed;
+  // The workspace whose selection the user changed in this opening. An untouched default is not saved.
+  const editedIn=useRef<string|null>(null);
+  const [restored,setRestored]=useState<ExportSeed>();
+  const openSeed=seed??restored;
   // The previous tree is still mounted on the first frame of a reopen, before this opening's index arrives.
   const prevOpen=useRef<boolean|null>(null),openTick=useRef(0);
   if(prevOpen.current!==open){if(open)openTick.current+=1;prevOpen.current=open;}
   const [settledTick,setSettledTick]=useState(0);
-  const loadPlate=useRef(loadParts);loadPlate.current=loadParts;
-  const plateCatalogRef=useRef(plateCatalog);plateCatalogRef.current=plateCatalog;
   const titleId=useId();
   const catalogEpoch=useSourceCatalogEpoch();
   const close=useRef(onClose);close.current=onClose;
+  function listedFromFiles(result:{files:SourceFile[]}){
+    const listed:ListedModel[]=indexedModels(result.files).map(({file,builder})=>({entry:file.path,builder:builder.id,name:modelCaption(builder),copy:!!file.exported_from}));
+    if(currentEntry&&currentBuilder&&!listed.some(model=>model.entry===currentEntry&&model.builder===currentBuilder)){
+      listed.unshift({entry:currentEntry,builder:currentBuilder,name:fallbackName(currentEntry,currentBuilder)});
+    }
+    return listed;
+  }
+  function applySeed(listedModels:ListedModel[],nextSeed:ExportSeed,activeDiff:ExportDiff|null,knownParts:Map<string,PlatePart[]>){
+    seeded.current=true;
+    appliedSeedToken.current=nextSeed.token;
+    setQuery('');
+    setFilters(new Set());
+    const nextSelected=new Set<string>();
+    const nextPicks=new Map<string,Set<string>>();
+    const nextExpanded=new Set<string>();
+    const toFetch:ListedModel[]=[];
+    let firstMatched:ListedModel|undefined;
+    let firstItem:ExportSeedItem|undefined;
+    const hasActiveDiff=!!activeDiff&&activeDiff.bases.length>0;
+    for(const item of nextSeed.items){
+      const model=listedModels.find(candidate=>candidate.entry===item.entry&&candidate.builder===item.builder);
+      if(!model)continue;
+      if(!firstMatched){firstMatched=model;firstItem=item;}
+      const key=modelKey(model);
+      nextSelected.add(key);
+      if(item.parts&&item.parts.length>0){
+        nextExpanded.add(key);
+        const precomputed=hasActiveDiff&&!model.copy?activeDiff?.models[model.entry]?.parts:undefined;
+        const known=precomputed?precomputed.map(part=>({instanceId:part.instance_id,name:part.name})):knownParts.get(key);
+        if(!known)toFetch.push(model);
+        const pick=new Set(item.parts);
+        if(!known||known.some(part=>!pick.has(part.instanceId)))nextPicks.set(key,pick);
+      }
+    }
+    setSelected(nextSelected);
+    setPicks(nextPicks);
+    setExpanded(nextExpanded);
+    setFormat(nextSeed.format??initialFormat??defaultExportFormat(firstMatched?.entry??currentEntry));
+    setFocused(firstMatched?modelKey(firstMatched):(listedModels[0]?modelKey(listedModels[0]):''));
+    setFocusedPart(firstItem?.parts?.length?firstItem.parts[0]:'');
+    for(const model of toFetch)fetchParts(model);
+  }
+  function resetParts(){
+    partsTick.current+=1;partsInFlight.current.clear();
+    setExpanded(new Set());setPartCatalog(new Map());setPartErrors(new Map());setFocusedPart('');
+  }
   useEffect(()=>{
     if(open)return;
-    seeded.current=false;
-    setPlateCatalog(new Map());setPlatePick(new Map());setPlateError('');setPlateLoading(false);
+    // Saved as shown: the filter is reset on close, so parts it hid must not come back selected.
+    if(editedIn.current!==null){
+      const items=selectedModels.map(model=>{
+        const pick=effectivePick(modelKey(model));
+        return {entry:model.entry,builder:model.builder,...(pick?{parts:[...pick]}:{})};
+      });
+      if(items.length)savedSelections.set(editedIn.current,items);else savedSelections.delete(editedIn.current);
+      editedIn.current=null;
+    }
+    setRestored(undefined);
+    seeded.current=false;appliedSeedToken.current=null;diffTick.current+=1;
+    resetParts();setPicks(new Map());setFilters(new Set());setDiff(null);setSelectedBase('');setDiffLoading(false);setGrouping('separate');
   },[open]);
-  useEffect(()=>{setPlateCatalog(new Map());setPlatePick(new Map());setPlateError('');},[workspace,revision]);
+  // Picks survive a rebuild: dropping them would turn a partial export into a whole one.
+  useEffect(()=>{resetParts();},[workspace,revision]);
   useEffect(()=>{
     if(!open)return;
     let active=true;
-    setQuery('');setLoading(true);setError('');
-    loadSourceIndex(undefined,workspace,revision).then(result=>{
-      if(!active)return;
-      const listed=indexedModels(result.files).map(({file,builder})=>({entry:file.path,builder:builder.id,name:modelCaption(builder)}));
-      if(currentEntry&&currentBuilder&&!listed.some(model=>model.entry===currentEntry&&model.builder===currentBuilder)){
-        listed.unshift({entry:currentEntry,builder:currentBuilder,name:fallbackName(currentEntry,currentBuilder)});
-      }
+    const tick=++diffTick.current;
+    const initialSeed=seedRef.current;
+    const applyIndex=(result:{files:SourceFile[]})=>{
+      const listed=listedFromFiles(result);
       setModels(listed);
-      if(!seeded.current){
+      const pendingSeed=seedRef.current;
+      if(pendingSeed&&appliedSeedToken.current!==pendingSeed.token){
+        applySeed(listed,pendingSeed,null,new Map());
+      }else if(!seeded.current){
         seeded.current=true;
+        const saved=(savedSelections.get(workspace)??[]).filter(item=>listed.some(model=>model.entry===item.entry&&model.builder===item.builder));
         const current=currentEntry&&currentBuilder?listed.find(model=>model.entry===currentEntry&&model.builder===currentBuilder):undefined;
         const key=current?modelKey(current):'';
         setSelected(key?new Set([key]):new Set());
         setFocused(key||(listed[0]?modelKey(listed[0]):''));
+        setFocusedPart('');
         setFormat(initialFormat??defaultExportFormat(current?.entry??currentEntry));
+        if(saved.length){
+          const previous:ExportSeed={token:-openTick.current,items:saved};
+          setRestored(previous);
+          applySeed(listed,previous,null,new Map());
+        }
       }
-    }).catch(value=>{if(active)setError(errorText(value));}).finally(()=>{if(active){setSettledTick(openTick.current);setLoading(false);}});
+      setSettledTick(openTick.current);
+      setLoading(false);
+    };
+    setQuery('');setError('');setDiffLoading(false);
+    if(initialSeed&&appliedSeedToken.current!==initialSeed.token){
+      setLoading(true);
+      refreshSourceIndex(undefined,workspace,revision).then(result=>{
+        if(active)applyIndex(result);
+      }).catch(value=>{
+        if(active){setError(errorText(value));setSettledTick(openTick.current);setLoading(false);}
+      });
+    }else{
+      const cached=peekSourceIndex(undefined,workspace,revision);
+      if(cached)applyIndex(cached);
+      else{
+        setLoading(true);
+        loadSourceIndex(undefined,workspace,revision).then(result=>{
+          if(active)applyIndex(result);
+        }).catch(value=>{
+          if(active){setError(errorText(value));setSettledTick(openTick.current);setLoading(false);}
+        });
+      }
+    }
+    // Load the diff independently so opening Export never waits behind it.
+    invoke<unknown>('export_diff',{workspace}).then(validDiff).catch(()=>null).then(nextDiff=>{
+      if(!active||tick!==diffTick.current)return;
+      setDiff(nextDiff);
+      setSelectedBase(nextDiff?.base??'');
+    });
     return()=>{active=false;};
   },[open,workspace,revision,catalogEpoch,currentEntry,currentBuilder,initialFormat]);
+  // Apply a new assistant seed immediately when Export is already open.
   useEffect(()=>{
-    const load=loadPlate.current;
-    if(!open||format!=='3MF'||!load)return;
-    const pending=models.filter(model=>{
-      const key=modelKey(model);
-      return selected.has(key)&&!plateCatalogRef.current.has(key);
-    });
-    if(!pending.length)return;
+    if(!open||loading||!seed||appliedSeedToken.current===seed.token)return;
+    const allPresent=seed.items.every(item=>models.some(model=>model.entry===item.entry&&model.builder===item.builder));
+    if(allPresent){applySeed(models,seed,diff,partCatalog);return;}
     let active=true;
-    setPlateLoading(true);setPlateError('');
-    Promise.all(pending.map(async model=>{
-      const key=modelKey(model);
-      const parts=await load(model);
-      return {key,parts};
-    })).then(loaded=>{
-      if(!active)return;
-      setPlateCatalog(current=>{
-        const next=new Map(current);
-        for(const {key,parts} of loaded)next.set(key,parts);
-        return next;
-      });
-      setPlatePick(current=>{
-        const next=new Map(current);
-        for(const {key,parts} of loaded){
-          if(!next.has(key))next.set(key,new Set(parts.map(part=>part.instanceId)));
-        }
-        return next;
-      });
-    }).catch(value=>{if(active)setPlateError(errorText(value));}).finally(()=>{if(active)setPlateLoading(false);});
+    refreshSourceIndex(undefined,workspace,revision).then(result=>{
+      if(!active||appliedSeedToken.current===seed.token)return;
+      const listed=listedFromFiles(result);
+      setModels(listed);
+      applySeed(listed,seed,diff,partCatalog);
+    }).catch(value=>{if(active)setError(errorText(value));});
     return()=>{active=false;};
-  },[open,format,selected,models]);
+  },[open,loading,seed?.token]);
+  function changeBase(nextBase:string){
+    if(busy||!nextBase||nextBase===selectedBase)return;
+    setSelectedBase(nextBase);
+    setDiffLoading(true);
+    const tick=++diffTick.current;
+    invoke<unknown>('export_diff',{workspace,base:nextBase}).then(validDiff).catch(()=>null).then(nextDiff=>{
+      if(tick!==diffTick.current)return;
+      setDiffLoading(false);
+      if(!nextDiff)return;
+      setDiff(nextDiff);
+      setSelectedBase(nextDiff.base??nextBase);
+    });
+  }
   const stopExport=useRef(onCancelExport);stopExport.current=onCancelExport;
   useEffect(()=>{
     if(!open)return;
@@ -189,109 +323,258 @@ export function ExportDialog({open,workspace,revision,currentEntry,currentBuilde
     return()=>document.removeEventListener('keydown',escape,true);
   },[open,busy,cancelling]);
   const currentKey=currentEntry&&currentBuilder?`${currentEntry}\n${currentBuilder}`:'';
-  // Loading clears the tree. Scroll only after this opening's index has rendered the open model.
+  const seedFocusKey=openSeed?.items[0]?`${openSeed.items[0].entry}\n${openSeed.items[0].builder}`:'';
+  const focusTargetKey=openSeed?seedFocusKey:currentKey;
+  // Loading clears the tree. Scroll only after this opening's index has rendered the focused model.
   useLayoutEffect(()=>{
-    if(!open||loading||settledTick!==openTick.current||!currentKey||focused!==currentKey)return;
+    if(!open||loading||settledTick!==openTick.current||!focusTargetKey||focused!==focusTargetKey)return;
     scrollExportList(list.current);
-  },[open,loading,settledTick,focused,currentKey,query,models.length]);
+  },[open,loading,settledTick,focused,focusTargetKey,query,models.length,openSeed?.token]);
   const search=normalizeFuzzy(query);
+  const hasDiff=!!diff&&diff.bases.length>0;
+  const filtering=hasDiff&&filters.size>0;
+  const activeBaseLabel=diff?.bases.find(item=>item.id===(selectedBase||diff.base))?.label??diff?.bases[0]?.label??'baseline';
+  const modelByKey=useMemo(()=>new Map(models.map(model=>[modelKey(model),model])),[models]);
+  function precomputedParts(model:ListedModel):PlatePart[]|undefined{
+    if(!hasDiff||model.copy)return undefined;
+    const raw=diff?.models[model.entry]?.parts;
+    if(!raw)return undefined;
+    return raw.map(part=>({instanceId:part.instance_id,name:part.name,...(part.change?{change:part.change}:{})}));
+  }
+  function partsFor(model:ListedModel):PlatePart[]|undefined{
+    return precomputedParts(model)??partCatalog.get(modelKey(model));
+  }
+  function modelChange(model:ListedModel):ExportChange|undefined{
+    if(!hasDiff||model.copy)return undefined;
+    const entry=diff?.models[model.entry];
+    if(!entry)return undefined;
+    if(entry.change==='new')return 'new';
+    return 'changed';
+  }
+  /** A changed model matches "New" too when a part was added to it. */
+  function hasChange(model:ListedModel,change:ExportChange){
+    if(!hasDiff||model.copy)return false;
+    const entry=diff?.models[model.entry];
+    if(!entry)return false;
+    if(entry.change==='new')return change==='new';
+    const parts=precomputedParts(model);
+    if(parts&&parts.some(part=>part.change))return parts.some(part=>part.change===change);
+    return change==='changed';
+  }
+  const listed=useMemo(()=>filtering?models.filter(model=>[...filters].some(change=>hasChange(model,change))):models,[models,filtering,filters,diff]);
   const visible=useMemo(()=>{
-    if(!search)return models;
-    return models.flatMap(model=>{
+    if(!search)return listed;
+    return listed.flatMap(model=>{
       const score=fuzzyScoreBest(search,[model.name,model.entry]);
       return score===null?[]:[{model,score}];
     }).sort((a,b)=>a.score-b.score).map(({model})=>model);
-  },[models,search]);
-  const tree=useMemo(()=>buildTree(search?[]:models),[models,search]);
-  const openPaths=useMemo(()=>openFolderPaths(currentEntry),[currentEntry]);
+  },[listed,search]);
+  const tree=useMemo(()=>buildTree(search?[]:listed),[listed,search]);
+  const openPaths=useMemo(()=>{
+    if(filtering)return folderPaths(tree);
+    if(openSeed){
+      const paths=new Set<string>();
+      for(const item of openSeed.items)for(const path of openFolderPaths(item.entry))paths.add(path);
+      return paths;
+    }
+    return openFolderPaths(currentEntry);
+  },[filtering,tree,openSeed,currentEntry]);
   const focusedModel=models.find(model=>modelKey(model)===focused);
+  const focusedPartItem=focusedModel&&focusedPart
+    ?partsFor(focusedModel)?.find(part=>part.instanceId===focusedPart)
+    :undefined;
   const visibleKeys=visible.map(modelKey);
-  const selectedVisible=visibleKeys.filter(key=>selected.has(key)).length;
+  /** Parts of a model that the filter shows, or undefined for all of them. */
+  function shownParts(key:string,model?:ListedModel){
+    const target=model??modelByKey.get(key);
+    const parts=filtering&&target?partsFor(target):undefined;
+    if(!parts||!parts.some(part=>part.change!==undefined))return undefined;
+    const shown=parts.filter(part=>part.change&&filters.has(part.change));
+    return shown.length<parts.length?shown:undefined;
+  }
+  // Automatically reveal matching parts on models that have a partial diff under an active filter.
+  useEffect(()=>{
+    if(!filtering)return;
+    const toExpand:string[]=[];
+    for(const model of listed){
+      const key=modelKey(model);
+      if(shownParts(key,model))toExpand.push(key);
+    }
+    if(!toExpand.length)return;
+    setExpanded(current=>{
+      let next:Set<string>|null=null;
+      for(const key of toExpand){
+        if(!current.has(key)){if(!next)next=new Set(current);next.add(key);}
+      }
+      return next??current;
+    });
+  },[filtering,filters,listed,diff,partCatalog]);
+  /** What an export takes from a selected model: undefined for all of it. The filter leaves out the parts it hides. */
+  function effectivePick(key:string){
+    const pick=picks.get(key),shown=shownParts(key);
+    if(!shown)return pick;
+    return new Set(shown.map(part=>part.instanceId).filter(id=>!pick||pick.has(id)));
+  }
+  function isSelected(key:string){return selected.has(key)&&effectivePick(key)?.size!==0;}
+  function isWhole(key:string){
+    const pick=effectivePick(key);
+    return isSelected(key)&&(!pick||pick.size===shownParts(key)?.length);
+  }
+  const selectedVisible=visibleKeys.filter(isSelected).length;
+  function setPick(key:string,pick?:Set<string>){
+    setPicks(current=>{
+      const next=new Map(current);
+      if(pick)next.set(key,pick);else next.delete(key);
+      return next;
+    });
+  }
   function toggle(key:string){
     if(busy)return;
+    editedIn.current=workspace;
     setFocused(key);
+    setFocusedPart('');
+    const whole=isWhole(key);
+    setPick(key);
     setSelected(current=>{
       const next=new Set(current);
-      if(next.has(key))next.delete(key);else next.add(key);
+      if(whole)next.delete(key);else next.add(key);
       return next;
     });
   }
   function toggleVisible(){
     if(busy||!visibleKeys.length)return;
+    editedIn.current=workspace;
     const clear=selectedVisible===visibleKeys.length;
+    setPicks(current=>{
+      const next=new Map(current);
+      for(const key of visibleKeys)next.delete(key);
+      return next;
+    });
     setSelected(current=>{
       const next=new Set(current);
       for(const key of visibleKeys){if(clear)next.delete(key);else next.add(key);}
       return next;
     });
   }
-  function togglePart(key:string,instanceId:string){
+  function togglePart(model:ListedModel,instanceId:string){
     if(busy)return;
-    setPlatePick(current=>{
-      const next=new Map(current);
-      const pick=new Set(next.get(key)??plateCatalog.get(key)?.map(part=>part.instanceId)??[]);
-      if(pick.has(instanceId))pick.delete(instanceId);else pick.add(instanceId);
-      next.set(key,pick);
-      return next;
-    });
-  }
-  const selectedModels=models.filter(model=>selected.has(modelKey(model)));
-  // Plate rows include every selected model so several STLs share one 3MF.
-  const plateRows=format==='3MF'?selectedModels.flatMap(model=>{
+    editedIn.current=workspace;
     const key=modelKey(model);
-    const parts=plateCatalog.get(key);
-    if(!parts)return [];
-    return parts.map(part=>({key,model,part}));
-  }):[];
-  const plateRowOn=(key:string,instanceId:string)=>{
-    const pick=platePick.get(key);
-    return !pick||pick.has(instanceId);
-  };
-  const plateChecked=plateRows.filter(row=>plateRowOn(row.key,row.part.instanceId)).length;
-  const plateMulti=selectedModels.length>1;
-  const plateReady=format!=='3MF'||selectedModels.every(model=>plateCatalog.has(modelKey(model)));
-  function togglePlate(){
-    if(busy||!plateRows.length)return;
-    const allOn=plateChecked===plateRows.length;
-    setPlatePick(current=>{
-      const next=new Map(current);
-      const byKey=new Map<string,PlatePart[]>();
-      for(const row of plateRows){
-        const list=byKey.get(row.key)??[];
-        list.push(row.part);
-        byKey.set(row.key,list);
-      }
-      for(const [key,parts] of byKey)next.set(key,allOn?new Set():new Set(parts.map(part=>part.instanceId)));
+    setFocused(key);
+    setFocusedPart(instanceId);
+    const all=partsFor(model)?.map(part=>part.instanceId)??[];
+    const taken=effectivePick(key);
+    const pick=new Set(selected.has(key)?all.filter(id=>taken?.has(id)??true):[]);
+    if(pick.has(instanceId))pick.delete(instanceId);else pick.add(instanceId);
+    setPick(key,pick.size&&pick.size<all.length?pick:undefined);
+    setSelected(current=>{
+      const next=new Set(current);
+      if(pick.size)next.add(key);else next.delete(key);
       return next;
     });
   }
-  const exportModels=selectedModels.filter(model=>{
-    if(format!=='3MF')return true;
-    const pick=platePick.get(modelKey(model));
-    return !pick||pick.size>0;
-  });
+  function toggleParts(model:ListedModel){
+    if(busy)return;
+    const key=modelKey(model),opening=!expanded.has(key);
+    setExpanded(current=>{
+      const next=new Set(current);
+      if(opening)next.add(key);else next.delete(key);
+      return next;
+    });
+    if(opening&&!partsFor(model))fetchParts(model);
+  }
+  /** Loading may build the model, so it happens only for a row the user opens without precomputed diff parts. */
+  function fetchParts(model:ExportChoice){
+    const key=modelKey(model);
+    if(!loadParts||partCatalog.has(key)||partsInFlight.current.has(key))return;
+    const tick=partsTick.current;
+    partsInFlight.current.add(key);
+    setPartErrors(current=>{const next=new Map(current);next.delete(key);return next;});
+    Promise.resolve().then(()=>loadParts(model)).then(parts=>{
+      if(tick!==partsTick.current)return;
+      partsInFlight.current.delete(key);
+      setPartCatalog(current=>new Map(current).set(key,parts));
+    }).catch(value=>{
+      if(tick!==partsTick.current)return;
+      partsInFlight.current.delete(key);
+      setPartErrors(current=>new Map(current).set(key,errorText(value)));
+    });
+  }
+  // A model the filter hides is not exported.
+  const selectedModels=listed.filter(model=>isSelected(modelKey(model)));
+  const pickedParts=selectedModels.reduce((total,model)=>total+(effectivePick(modelKey(model))?.size??0),0);
   function confirm(){
-    if(busy||!exportModels.length)return;
-    if(format!=='3MF'){onExport(exportModels,format);return;}
-    const plates:Record<string,string[]>={};
-    for(const model of exportModels){
+    if(busy||!selectedModels.length)return;
+    const partial:Record<string,string[]>={};
+    for(const model of selectedModels){
       const key=modelKey(model);
-      const pick=platePick.get(key);
-      if(pick)plates[key]=[...pick];
+      const pick=effectivePick(key);
+      if(pick)partial[key]=[...pick];
     }
-    onExport(exportModels,format,plates);
+    onExport(selectedModels,format,partial,grouping);
   }
   if(!open)return null;
-  const row=(model:ExportChoice)=>{
+  const changeLabel=(change:ExportChange|undefined,title:string)=>change&&<small className={`export-change is-${change}`} title={title}>{CHANGE_LABEL[change]}</small>;
+  function toggleFilter(change:ExportChange){
+    setFilters(current=>{
+      const next=new Set(current);
+      if(!next.delete(change))next.add(change);
+      return next;
+    });
+  }
+  const renderBaseOptions=(bases:ExportDiffBase[])=>{
+    const head=bases.filter(item=>item.group==='head');
+    const branches=bases.filter(item=>item.group==='branch');
+    const tags=bases.filter(item=>item.group==='tag');
+    const commits=bases.filter(item=>item.group==='commit');
+    const history=bases.filter(item=>item.group==='history');
+    const recent=bases.filter(item=>item.group==='recent');
+    const option=(item:ExportDiffBase)=><option key={item.id} value={item.id}>{item.label}</option>;
+    return <>
+      {head.map(option)}
+      {history[0]&&option(history[0])}
+      {!!branches.length&&<optgroup label="Branches">{branches.map(option)}</optgroup>}
+      {!!tags.length&&<optgroup label="Tags">{tags.map(option)}</optgroup>}
+      {!!commits.length&&<optgroup label="Recent commits">{commits.map(option)}</optgroup>}
+      {history.length>1&&<optgroup label="Snapshots">{history.slice(1).map(option)}</optgroup>}
+      {!!recent.length&&<optgroup label="Modified recently">{recent.map(option)}</optgroup>}
+    </>;
+  };
+  const row=(model:ListedModel)=>{
     const key=modelKey(model);
+    const on=isSelected(key),pick=effectivePick(key),partial=on&&!!pick;
+    const change=modelChange(model);
+    const parts=partsFor(model),canExpand=!!loadParts||!!parts;
+    const isOpen=canExpand&&expanded.has(key),partsError=partErrors.get(key);
+    const modelFocused=focused===key&&!focusedPart;
     return <li key={key}>
-      <div className={`export-row${focused===key?' is-focused':''}`}>
-        <input type="checkbox" checked={selected.has(key)} disabled={busy} aria-label={`Include ${model.name}`} onChange={()=>toggle(key)}/>
-        <button type="button" className="export-row-main" data-export-focused={focused===key?'true':undefined} disabled={busy} onClick={()=>setFocused(key)}>
+      <div className={`export-row${modelFocused?' is-focused':''}`}>
+        {canExpand?<button type="button" className="export-row-expand" aria-expanded={isOpen} aria-label={`${isOpen?'Hide':'Show'} parts of ${model.name}`} disabled={busy} onClick={()=>toggleParts(model)}><Icon name="chevron" size={11}/></button>:<span className="export-row-expand"/>}
+        <input type="checkbox" ref={node=>{if(node)node.indeterminate=partial;}} checked={on&&!partial} disabled={busy} aria-label={`Include ${model.name}`} onChange={()=>toggle(key)}/>
+        <button type="button" className="export-row-main" data-export-focused={modelFocused?'true':undefined} disabled={busy} onClick={()=>{setFocused(key);setFocusedPart('');}}>
           {modelThumbnail(model.entry,model.builder,workspace)}
           <span className="quick-model-copy"><strong>{model.name}</strong><small>{model.entry}</small></span>
+          {changeLabel(change,change==='changed'?`Changed compared to ${activeBaseLabel}`:`Added compared to ${activeBaseLabel}`)}
         </button>
       </div>
+      {isOpen&&<div className="export-parts">
+        {parts?<ul aria-label={`Parts of ${model.name}`}>{(shownParts(key,model)??parts).map(part=>{
+          const label=part.name||part.instanceId;
+          const partFocused=focused===key&&focusedPart===part.instanceId;
+          return <li key={part.instanceId}>
+            <div className={`export-part-row${partFocused?' is-focused':''}`}>
+              <input type="checkbox" checked={on&&(!pick||pick.has(part.instanceId))} disabled={busy} aria-label={`Include ${label} from ${model.name}`} onChange={()=>togglePart(model,part.instanceId)}/>
+              <button type="button" className="export-part-main" data-export-focused={partFocused?'true':undefined} disabled={busy} onClick={()=>{setFocused(key);setFocusedPart(part.instanceId);}}>
+                {modelThumbnail(model.entry,model.builder,workspace,part.instanceId)}
+                <span>{label}</span>
+                {hasDiff&&changeLabel(part.change,part.change==='changed'?`Changed compared to ${activeBaseLabel}`:`Added compared to ${activeBaseLabel}`)}
+              </button>
+            </div>
+          </li>;
+        })}</ul>
+        :partsError?<p role="alert">{partsError}</p>
+        :<p role="status">Loading parts…</p>}
+      </div>}
     </li>;
   };
   return createPortal(<div className="export-dialog-backdrop" role="presentation" onMouseDown={event=>{if(!busy&&event.target===event.currentTarget)onClose();}}>
@@ -303,50 +586,52 @@ export function ExportDialog({open,workspace,revision,currentEntry,currentBuilde
       <div className="export-dialog-body">
         <section className="export-browser" aria-label="Models to export">
           <div className="export-search"><Icon name="search" size={15}/><input ref={input} type="search" aria-label="Search models" placeholder="Search models…" value={query} disabled={busy} onChange={event=>setQuery(event.target.value)} onKeyDown={event=>{if(event.key==='Enter'){event.preventDefault();confirm();}}}/></div>
+          {hasDiff&&!loading&&<div className="export-filter" role="group" aria-label="Filter by changes">
+            <select className="export-diff-base" aria-label="Compare changes against" value={selectedBase||diff!.base||diff!.bases[0].id} disabled={busy||diffLoading} onChange={event=>changeBase(event.target.value)}>
+              {renderBaseOptions(diff!.bases)}
+            </select>
+            {(['changed','new'] as const).map(change=>{
+              const count=models.filter(model=>hasChange(model,change)).length,on=filters.has(change);
+              return <button key={change} type="button" aria-pressed={on} disabled={busy||diffLoading||(!count&&!on)} onClick={()=>toggleFilter(change)}>{CHANGE_LABEL[change]} ({count})</button>;
+            })}
+            {diffLoading&&<span role="status">Comparing…</span>}
+          </div>}
           <div className="export-browser-tools">
-            <span>{selected.size===1?'1 model':`${selected.size} models`}</span>
+            <span>{selectedModels.length===1?'1 model':`${selectedModels.length} models`}{pickedParts>0&&`, ${pickedParts===1?'1 part':`${pickedParts} parts`} picked`}</span>
             <button type="button" disabled={busy||!visibleKeys.length} onClick={toggleVisible}>{visibleKeys.length>0&&selectedVisible===visibleKeys.length?'Clear':'Select all'}</button>
           </div>
           <div ref={list} className="export-list" aria-busy={loading}>
             {loading&&<p className="export-empty" role="status">Indexing project models…</p>}
             {error&&<p className="export-empty" role="alert">{error}</p>}
             {!loading&&!error&&!!search&&<ul className="export-tree" aria-label="Matching models">{visible.map(row)}{!visible.length&&<li><p className="export-empty" role="status">No matching models</p></li>}</ul>}
-            {!loading&&!error&&!search&&(models.length
-              ?<ul className="export-tree" aria-label="Project models"><ExportFolder folder={tree} row={row} openPaths={openPaths}/></ul>
-              :<p className="export-empty" role="status">No models found in this project</p>)}
+            {!loading&&!error&&!search&&(listed.length
+              ?<ul className="export-tree" aria-label="Project models"><ExportFolder key={`${filtering?'filtered':'all'}:${openSeed?.token??0}`} folder={tree} row={row} openPaths={openPaths}/></ul>
+              :<p className="export-empty" role="status">{filtering?'No models match this filter':'No models found in this project'}</p>)}
           </div>
         </section>
-        <aside className={`export-preview${format==='3MF'?' has-plate':''}`} aria-label="Model preview">
+        <aside className="export-preview" aria-label="Model preview">
           {focusedModel?<>
             <div className="export-preview-stage">
-              <StlThumbnail workspace={workspace} path={thumbnailPath(focusedModel.entry,focusedModel.builder)} pixels={256} fallback={<Icon name="cube" size={42}/>} loading={<span className="model-opening-spinner"/>}/>
+              <StlThumbnail workspace={workspace} path={thumbnailPath(focusedModel.entry,focusedModel.builder,focusedPartItem?.instanceId)} pixels={256} priority fallback={<Icon name="cube" size={42}/>} loading={<span className="model-opening-spinner"/>}/>
             </div>
-            <strong>{focusedModel.name}</strong>
-            <small>{focusedModel.entry}</small>
-            {format==='STEP'&&focusedModel.entry.toLowerCase().endsWith('.stl')&&<p>STEP rebuilds CAD surfaces from this mesh. STL or 3MF keeps the triangles.</p>}
-            {format==='3MF'&&<div className="export-plate">
-              <div className="export-plate-tools">
-                <span>{plateReady?`${plateChecked} of ${plateRows.length} on the plate`:'Plate'}</span>
-                <button type="button" disabled={busy||!plateRows.length} onClick={togglePlate}>{plateRows.length>0&&plateChecked===plateRows.length?'Clear':'Select all'}</button>
-              </div>
-              {plateLoading&&!plateReady&&<p role="status">Loading parts…</p>}
-              {plateError&&<p role="alert">{plateError}</p>}
-              {plateReady&&plateRows.length>0&&<ul aria-label="Parts on the plate">{plateRows.map(row=>{
-                const label=plateMulti?`${row.model.name} · ${row.part.name}`:row.part.name;
-                return <li key={`${row.key}\n${row.part.instanceId}`}>
-                  <input type="checkbox" checked={plateRowOn(row.key,row.part.instanceId)} disabled={busy} aria-label={`Include ${label} on the plate`} onChange={()=>togglePart(row.key,row.part.instanceId)}/>
-                  <span>{label}</span>
-                </li>;
-              })}</ul>}
-              <p>{plateMulti?'Selected models share one plate at their published poses.':'Checked parts stay at their published pose.'}</p>
-            </div>}
+            <strong>{focusedPartItem?(focusedPartItem.name||focusedPartItem.instanceId):focusedModel.name}</strong>
+            <small>{focusedPartItem?`${focusedModel.name} · ${focusedModel.entry}`:focusedModel.entry}</small>
+            {!focusedPartItem&&format==='STEP'&&focusedModel.entry.toLowerCase().endsWith('.stl')&&<p>STEP rebuilds CAD surfaces from this mesh. STL or 3MF keeps the triangles.</p>}
           </>:<p className="export-empty">Select a model to preview it.</p>}
         </aside>
       </div>
       <footer>
-        <div className="export-formats" role="radiogroup" aria-label="Export format">
-          {EXPORT_FORMATS.map(item=><button key={item} type="button" role="radio" aria-checked={format===item} disabled={busy} className={format===item?'is-selected':''} onClick={()=>setFormat(item)}>{item}</button>)}
-          <span>{FORMAT_NOTE[format]}</span>
+        <div className="export-footer-options">
+          <div className="export-options-row">
+            <div className="export-formats" role="radiogroup" aria-label="Export format">
+              {EXPORT_FORMATS.map(item=><button key={item} type="button" role="radio" aria-checked={format===item} disabled={busy} className={format===item?'is-selected':''} onClick={()=>setFormat(item)}>{item}</button>)}
+            </div>
+            {format!=='STEP'&&<div className="export-grouping" role="radiogroup" aria-label={format==='3MF'?'3MF object grouping':'STL file grouping'}>
+              <button type="button" role="radio" aria-checked={grouping==='separate'} disabled={busy} className={grouping==='separate'?'is-selected':''} onClick={()=>setGrouping('separate')}>{format==='3MF'?'Separate objects':'Separate files'}</button>
+              <button type="button" role="radio" aria-checked={grouping==='combined'} disabled={busy} className={grouping==='combined'?'is-selected':''} onClick={()=>setGrouping('combined')}>{format==='3MF'?'Combined object':'Combined file'}</button>
+            </div>}
+          </div>
+          <span className="export-format-note">{formatNote(format,grouping)}</span>
         </div>
         <div className="export-actions">
           {failure&&!busy&&<span className="export-status export-failure" role="alert">{failure}</span>}
@@ -357,7 +642,7 @@ export function ExportDialog({open,workspace,revision,currentEntry,currentBuilde
             <span className="export-status">{cancelling?'Cancelling…':(status||'Exporting…')}</span>
           </div>}
           <button type="button" disabled={busy&&(cancelling||!onCancelExport)} onClick={()=>{if(busy)onCancelExport?.();else onClose();}}>{busy?(cancelling?'Cancelling…':'Cancel'):'Cancel'}</button>
-          <button type="button" className="primary-button" disabled={busy||!exportModels.length||(format==='3MF'&&!plateReady)} onClick={confirm}><Icon name="export" size={14}/>{format!=='3MF'&&exportModels.length>1?`Export ${exportModels.length}`:'Export'}</button>
+          <button type="button" className="primary-button" disabled={busy||!selectedModels.length} onClick={confirm}><Icon name="export" size={14}/>{(format==='STEP'||(format==='STL'&&grouping==='separate'))&&selectedModels.length>1?`Export ${selectedModels.length}`:'Export'}</button>
         </div>
       </footer>
     </div>

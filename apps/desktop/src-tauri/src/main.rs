@@ -442,6 +442,7 @@ fn main() {
             resolve_builder_change,
             export,
             export_files,
+            files::export_diff,
             cancel_export,
             artifact,
             new_scratchpad,

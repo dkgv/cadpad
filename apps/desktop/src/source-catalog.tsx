@@ -25,21 +25,27 @@ function readBranches(key:string):BranchOverrides{
   }catch{return {};}
 }
 const indexes=new Map<string,Promise<SourceIndex>>();
+const resolvedIndexes=new Map<string,SourceIndex>();
 const refreshing=new Map<string,{promise:Promise<SourceIndex>;reading:boolean;dirty:boolean}>();
 const locations=new Map<string,string>();
 const listeners=new Set<()=>void>();
 let epoch=0;
 function subscribe(listener:()=>void){listeners.add(listener);return()=>{listeners.delete(listener);};}
 export function useSourceCatalogEpoch(){return useSyncExternalStore(subscribe,()=>epoch);}
-export function resetSourceCatalogCache(){indexes.clear();refreshing.clear();locations.clear();epoch+=1;for(const listener of listeners)listener();}
+export function resetSourceCatalogCache(){indexes.clear();resolvedIndexes.clear();refreshing.clear();locations.clear();epoch+=1;for(const listener of listeners)listener();}
+export function peekSourceIndex(requestId?:string,workspace?:string,revision?:string){
+  return resolvedIndexes.get(JSON.stringify([requestId,workspace,revision]));
+}
 export function loadSourceIndex(requestId?:string,workspace?:string,revision?:string){
   const key=JSON.stringify([requestId,workspace,revision]);
   let request=indexes.get(key);
   if(!request){
-    if(indexes.size>=16)indexes.delete(indexes.keys().next().value!);
+    if(indexes.size>=16){const oldest=indexes.keys().next().value!;indexes.delete(oldest);resolvedIndexes.delete(oldest);}
     request=invoke<SourceIndex>('project_source_index',{requestId,workspace,revision}).then(result=>{
-      if(!Array.isArray(result.files))throw new Error('Project index is unavailable');return result;
-    }).catch(error=>{indexes.delete(key);throw error;});
+      if(!Array.isArray(result.files))throw new Error('Project index is unavailable');
+      if(indexes.get(key)===request)resolvedIndexes.set(key,result);
+      return result;
+    }).catch(error=>{indexes.delete(key);resolvedIndexes.delete(key);throw error;});
     indexes.set(key,request);
   }
   return request;
@@ -64,7 +70,7 @@ export function refreshSourceIndex(requestId?:string,workspace?:string,revision?
         result=next;
         // A project switch or explicit reset may have invalidated this request.
         if(indexes.get(key)===cached){
-          indexes.set(key,Promise.resolve(result));epoch+=1;for(const listener of listeners)listener();
+          indexes.set(key,Promise.resolve(result));resolvedIndexes.set(key,result);epoch+=1;for(const listener of listeners)listener();
         }
       }
     }while(state.dirty&&refreshing.get(key)===state);

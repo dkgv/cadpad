@@ -912,7 +912,7 @@ fn write_prepared(
 ) -> cadpad_core::Result<()> {
     match prepared {
         PreparedExport::Mesh(frozen) => write_frozen(frozen, format, path),
-        PreparedExport::Plate { lease, bytes } => lease.save_bytes(&path, &bytes),
+        PreparedExport::Bytes { lease, bytes } => lease.save_bytes(&path, &bytes),
     }
 }
 /// File name stem safe to join onto a user-chosen directory.
@@ -980,6 +980,39 @@ pub(crate) async fn prepare_export(
     revision: &str,
     format: &str,
     pose_version: Option<u64>,
+    occurrences: &[&str],
+) -> Result<FrozenExport, Value> {
+    let pose_version = match pose_version {
+        Some(version) => version,
+        None => {
+            core.get_motion(workspace, revision)
+                .await
+                .map_err(error_value_owned)?
+                .pose_version
+        }
+    };
+    let mut args = json!({"format": geometry_format(format), "pose_version": pose_version});
+    // Without `occurrences` the whole visible model is exported.
+    if !occurrences.is_empty() {
+        args["occurrences"] = json!(occurrences);
+    }
+    let exported = core
+        .query(workspace, revision, "export", args)
+        .await
+        .map_err(error_value_owned)?;
+    let handle = exported["handle"]
+        .as_str()
+        .ok_or_else(|| dialog_error("The geometry worker did not return an export file"))?;
+    core.freeze_export(workspace, revision, handle)
+        .await
+        .map_err(error_value_owned)
+}
+async fn prepare_part_export(
+    core: &Core,
+    workspace: &str,
+    revision: &str,
+    pose_version: Option<u64>,
+    instance_id: &str,
 ) -> Result<FrozenExport, Value> {
     let pose_version = match pose_version {
         Some(version) => version,
@@ -995,7 +1028,7 @@ pub(crate) async fn prepare_export(
             workspace,
             revision,
             "export",
-            json!({"format": geometry_format(format), "pose_version": pose_version}),
+            json!({"format": "STL", "pose_version": pose_version, "instance_id": instance_id}),
         )
         .await
         .map_err(error_value_owned)?;
@@ -1005,6 +1038,53 @@ pub(crate) async fn prepare_export(
     core.freeze_export(workspace, revision, handle)
         .await
         .map_err(error_value_owned)
+}
+fn picked_occurrences(parts: &[PlatePartSpec]) -> Result<Vec<&str>, Value> {
+    let mut seen = std::collections::BTreeSet::new();
+    for part in parts {
+        if part.instance_id.is_empty() || !seen.insert(part.instance_id.as_str()) {
+            return Err(dialog_error("Choose each part once"));
+        }
+    }
+    Ok(parts.iter().map(|part| part.instance_id.as_str()).collect())
+}
+/// Diff project models (and native parts) against a Git ref or local history baseline.
+#[tauri::command]
+pub async fn export_diff(
+    core: State<'_, Core>,
+    workspace: String,
+    base: Option<String>,
+) -> Result<Value, Value> {
+    core.export_diff(&workspace, base.as_deref())
+        .await
+        .map_err(error_value_owned)
+}
+/// A single picked part is named after it, so its file is not mistaken for the full model.
+fn target_stem(target: &ExportTarget) -> String {
+    let model = export_stem(&target.name);
+    let [part] = target.parts.as_slice() else {
+        return model;
+    };
+    let label = if part.name.is_empty() {
+        &part.instance_id
+    } else {
+        &part.name
+    };
+    format!("{model}-{}", export_stem(label))
+}
+fn part_export_stem(model_name: &str, part: &PlatePartSpec) -> String {
+    let model = export_stem(model_name);
+    let label = if part.name.is_empty() {
+        &part.instance_id
+    } else {
+        &part.name
+    };
+    let part_stem = export_stem(label);
+    if part_stem.eq_ignore_ascii_case(&model) {
+        model
+    } else {
+        format!("{model}-{part_stem}")
+    }
 }
 /// Suggested file stem for one combined plate. One model keeps its name; several
 /// join the first two stems so the save dialog still reads as those parts.
@@ -1057,6 +1137,8 @@ fn unique_plate_name(
 async fn prepare_plate(
     core: &Core,
     targets: &[ExportTarget],
+    grouping: ExportGrouping,
+    plate_name: &str,
     channel: &Channel<Value>,
     cancel: &watch::Receiver<bool>,
 ) -> Result<Option<PreparedExport>, Value> {
@@ -1071,12 +1153,7 @@ async fn prepare_plate(
     // +1 reserves the final step for packaging/saving so the bar does not sit at 100% while writing.
     let steps = total + 1;
     for target in targets.iter().filter(|target| !target.parts.is_empty()) {
-        let mut seen = std::collections::BTreeSet::new();
-        for part in &target.parts {
-            if part.instance_id.is_empty() || !seen.insert(part.instance_id.as_str()) {
-                return Err(dialog_error("Choose each part once"));
-            }
-        }
+        picked_occurrences(&target.parts)?;
         let motion = core
             .get_motion(&target.workspace, &target.revision)
             .await
@@ -1104,22 +1181,14 @@ async fn prepare_plate(
                 })?;
             let transform = threemf::pose_transform(pose.position, pose.quaternion)
                 .map_err(|message| dialog_error(message))?;
-            let exported = core
-                .query(
-                    &target.workspace,
-                    &target.revision,
-                    "export",
-                    json!({"format": "STL", "pose_version": pose_version, "instance_id": part.instance_id}),
-                )
-                .await
-                .map_err(error_value_owned)?;
-            let handle = exported["handle"]
-                .as_str()
-                .ok_or_else(|| dialog_error("The geometry worker did not return an export file"))?;
-            let mut frozen = core
-                .freeze_export(&target.workspace, &target.revision, handle)
-                .await
-                .map_err(error_value_owned)?;
+            let mut frozen = prepare_part_export(
+                core,
+                &target.workspace,
+                &target.revision,
+                Some(pose_version),
+                &part.instance_id,
+            )
+            .await?;
             let mesh = frozen.read_bytes().map_err(error_value_owned)?;
             let name = unique_plate_name(&part.name, &target.name, &mut used_names);
             meshes.push((name, mesh, transform));
@@ -1139,13 +1208,23 @@ async fn prepare_plate(
             transform: *transform,
         })
         .collect();
-    let bytes = threemf::package_plate(&plate_parts)
-        .map_err(|message| cadpad_core::Error::domain("INVALID_GEOMETRY", message))
-        .map_err(error_value_owned)?;
-    Ok(Some(PreparedExport::Plate {
+    let bytes = match grouping {
+        ExportGrouping::Separate => threemf::package_plate(&plate_parts),
+        ExportGrouping::Combined => threemf::package_plate_combined(plate_name, &plate_parts),
+    }
+    .map_err(|message| cadpad_core::Error::domain("INVALID_GEOMETRY", message))
+    .map_err(error_value_owned)?;
+    Ok(Some(PreparedExport::Bytes {
         lease: lease.expect("a plate part holds its export"),
         bytes,
     }))
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExportGrouping {
+    #[default]
+    Separate,
+    Combined,
 }
 #[derive(Deserialize)]
 struct PlatePartSpec {
@@ -1157,13 +1236,16 @@ pub struct ExportTarget {
     workspace: String,
     revision: String,
     name: String,
+    #[serde(alias = "poseVersion")]
     pose_version: Option<u64>,
     #[serde(default)]
     parts: Vec<PlatePartSpec>,
+    #[serde(default)]
+    partial: bool,
 }
 enum PreparedExport {
     Mesh(FrozenExport),
-    Plate { lease: FrozenExport, bytes: Vec<u8> },
+    Bytes { lease: FrozenExport, bytes: Vec<u8> },
 }
 #[tauri::command]
 pub async fn export_files(
@@ -1172,64 +1254,219 @@ pub async fn export_files(
     cancel: State<'_, ActiveExportCancel>,
     format: String,
     targets: Vec<ExportTarget>,
+    grouping: Option<ExportGrouping>,
     channel: Channel<Value>,
 ) -> Result<Value, Value> {
     let format = export_format(&format)?.to_string();
+    let grouping = grouping.unwrap_or_default();
     if targets.is_empty() || targets.len() > 32 {
         return Err(dialog_error("Choose 1 to 32 models to export"));
     }
     let (sender, receive) = watch::channel(false);
     *cancel.0.lock().unwrap() = Some(sender);
     let _guard = ExportCancelGuard(&*cancel);
-    let mut prepared = Vec::with_capacity(targets.len());
-    if format == "3MF" {
-        // Every selected model contributes parts to one plate file.
-        if targets.iter().all(|target| target.parts.is_empty()) {
-            return Err(dialog_error("Choose parts for the plate"));
-        }
-        let Some(prepared_file) = prepare_plate(&core, &targets, &channel, &receive).await? else {
-            return Ok(json!({"cancelled": true}));
-        };
-        prepared.push((plate_stem(&targets), prepared_file));
-    } else {
-        let steps = targets.len() + 1;
-        for (index, target) in targets.iter().enumerate() {
-            if export_was_cancelled(&receive) {
-                return Ok(json!({"cancelled": true}));
+    let mut prepared: Vec<(String, PreparedExport, Option<(String, String)>)> =
+        Vec::with_capacity(targets.len());
+    let choose_done = match (format.as_str(), grouping) {
+        ("3MF", _) => {
+            // Every selected model contributes parts to one 3MF file.
+            if targets.iter().all(|target| target.parts.is_empty()) {
+                return Err(dialog_error("Choose parts for the plate"));
             }
-            export_progress(
-                &channel,
-                format!("Preparing {}…", export_stem(&target.name)),
-                index,
-                steps,
-            );
-            prepared.push((
-                export_stem(&target.name),
-                PreparedExport::Mesh(
-                    prepare_export(
+            let stem = if targets.len() == 1 && targets[0].partial {
+                target_stem(&targets[0])
+            } else {
+                plate_stem(&targets)
+            };
+            let Some(prepared_file) =
+                prepare_plate(&core, &targets, grouping, &stem, &channel, &receive).await?
+            else {
+                return Ok(json!({"cancelled": true}));
+            };
+            prepared.push((stem, prepared_file, None));
+            targets
+                .iter()
+                .map(|target| target.parts.len())
+                .sum::<usize>()
+        }
+        ("STL", ExportGrouping::Separate) => {
+            let total: usize = targets
+                .iter()
+                .map(|target| {
+                    if target.parts.is_empty() {
+                        1
+                    } else {
+                        target.parts.len()
+                    }
+                })
+                .sum();
+            if total == 0 || total > 64 {
+                return Err(dialog_error("Choose 1 to 64 parts to export"));
+            }
+            let steps = total + 1;
+            let mut done = 0usize;
+            for target in &targets {
+                if target.parts.is_empty() || (target.parts.len() == 1 && !target.partial) {
+                    if export_was_cancelled(&receive) {
+                        return Ok(json!({"cancelled": true}));
+                    }
+                    let stem = export_stem(&target.name);
+                    export_progress(&channel, format!("Preparing {stem}…"), done, steps);
+                    let frozen = prepare_export(
                         &core,
                         &target.workspace,
                         &target.revision,
-                        &format,
+                        "STL",
                         target.pose_version,
+                        &[],
                     )
-                    .await?,
-                ),
-            ));
+                    .await?;
+                    prepared.push((
+                        stem,
+                        PreparedExport::Mesh(frozen),
+                        Some((target.workspace.clone(), target.revision.clone())),
+                    ));
+                    done += 1;
+                } else {
+                    picked_occurrences(&target.parts)?;
+                    for part in &target.parts {
+                        if export_was_cancelled(&receive) {
+                            return Ok(json!({"cancelled": true}));
+                        }
+                        let label = if part.name.is_empty() {
+                            part.instance_id.as_str()
+                        } else {
+                            part.name.as_str()
+                        };
+                        export_progress(&channel, format!("Preparing {label}…"), done, steps);
+                        let frozen = prepare_part_export(
+                            &core,
+                            &target.workspace,
+                            &target.revision,
+                            target.pose_version,
+                            &part.instance_id,
+                        )
+                        .await?;
+                        prepared.push((
+                            part_export_stem(&target.name, part),
+                            PreparedExport::Mesh(frozen),
+                            None,
+                        ));
+                        done += 1;
+                    }
+                }
+            }
+            total
         }
-    }
+        ("STL", ExportGrouping::Combined) => {
+            let steps = targets.len() + 1;
+            if targets.len() == 1 {
+                let target = &targets[0];
+                if export_was_cancelled(&receive) {
+                    return Ok(json!({"cancelled": true}));
+                }
+                export_progress(
+                    &channel,
+                    format!("Preparing {}…", export_stem(&target.name)),
+                    0,
+                    steps,
+                );
+                let occurrences = picked_occurrences(&target.parts)?;
+                let frozen = prepare_export(
+                    &core,
+                    &target.workspace,
+                    &target.revision,
+                    "STL",
+                    target.pose_version,
+                    &occurrences,
+                )
+                .await?;
+                let record_source = if !target.partial && target.parts.is_empty() {
+                    Some((target.workspace.clone(), target.revision.clone()))
+                } else {
+                    None
+                };
+                prepared.push((target_stem(target), PreparedExport::Mesh(frozen), record_source));
+            } else {
+                let mut buffers = Vec::with_capacity(targets.len());
+                let mut lease = None;
+                for (index, target) in targets.iter().enumerate() {
+                    if export_was_cancelled(&receive) {
+                        return Ok(json!({"cancelled": true}));
+                    }
+                    export_progress(
+                        &channel,
+                        format!("Preparing {}…", export_stem(&target.name)),
+                        index,
+                        steps,
+                    );
+                    let occurrences = picked_occurrences(&target.parts)?;
+                    let mut frozen = prepare_export(
+                        &core,
+                        &target.workspace,
+                        &target.revision,
+                        "STL",
+                        target.pose_version,
+                        &occurrences,
+                    )
+                    .await?;
+                    buffers.push(frozen.read_bytes().map_err(error_value_owned)?);
+                    lease = Some(frozen);
+                }
+                if export_was_cancelled(&receive) {
+                    return Ok(json!({"cancelled": true}));
+                }
+                let slices: Vec<&[u8]> = buffers.iter().map(Vec::as_slice).collect();
+                let bytes = threemf::combine_binary_stls(&slices)
+                    .map_err(|message| cadpad_core::Error::domain("INVALID_GEOMETRY", message))
+                    .map_err(error_value_owned)?;
+                prepared.push((
+                    plate_stem(&targets),
+                    PreparedExport::Bytes {
+                        lease: lease.expect("at least two STL exports"),
+                        bytes,
+                    },
+                    None,
+                ));
+            }
+            targets.len()
+        }
+        _ => {
+            let steps = targets.len() + 1;
+            for (index, target) in targets.iter().enumerate() {
+                if export_was_cancelled(&receive) {
+                    return Ok(json!({"cancelled": true}));
+                }
+                export_progress(
+                    &channel,
+                    format!("Preparing {}…", export_stem(&target.name)),
+                    index,
+                    steps,
+                );
+                let occurrences = picked_occurrences(&target.parts)?;
+                prepared.push((
+                    target_stem(target),
+                    PreparedExport::Mesh(
+                        prepare_export(
+                            &core,
+                            &target.workspace,
+                            &target.revision,
+                            &format,
+                            target.pose_version,
+                            &occurrences,
+                        )
+                        .await?,
+                    ),
+                    None,
+                ));
+            }
+            targets.len()
+        }
+    };
     if export_was_cancelled(&receive) {
         return Ok(json!({"cancelled": true}));
     }
     let extension = format.to_lowercase();
-    let choose_done = if format == "3MF" {
-        targets
-            .iter()
-            .map(|target| target.parts.len())
-            .sum::<usize>()
-    } else {
-        targets.len()
-    };
     let choose_total = choose_done + 1;
     export_progress(
         &channel,
@@ -1242,7 +1479,7 @@ pub async fn export_files(
         choose_total,
     );
     if prepared.len() == 1 {
-        let (stem, prepared_file) = prepared.pop().expect("one prepared export");
+        let (stem, prepared_file, record_source) = prepared.pop().expect("one prepared export");
         let Some(path) = file_path(
             &app,
             &format!("Export {format}"),
@@ -1277,8 +1514,8 @@ pub async fn export_files(
         .map_err(dialog_error)?
         .map_err(error_value_owned)?;
         if format == "STL" {
-            if let Some(target) = targets.first() {
-                core.record_project_exports(&target.workspace, &target.revision, vec![saved_path])
+            if let Some((workspace, revision)) = record_source {
+                core.record_project_exports(&workspace, &revision, vec![saved_path])
                     .await;
             }
         }
@@ -1298,11 +1535,11 @@ pub async fn export_files(
         file_total,
     );
     let saved_format = format.clone();
-    let names = tauri::async_runtime::spawn_blocking(
-        move || -> cadpad_core::Result<Option<(Vec<String>, Vec<PathBuf>)>> {
+    let saved = tauri::async_runtime::spawn_blocking(
+        move || -> cadpad_core::Result<Option<(Vec<String>, Vec<(Option<(String, String)>, PathBuf)>)>> {
             let mut names = Vec::with_capacity(prepared.len());
-            let mut paths = Vec::with_capacity(prepared.len());
-            for (stem, prepared_file) in prepared {
+            let mut recorded = Vec::with_capacity(prepared.len());
+            for (stem, prepared_file, record_source) in prepared {
                 if export_was_cancelled(&receive) {
                     return Ok(None);
                 }
@@ -1316,21 +1553,22 @@ pub async fn export_files(
                     .into_owned();
                 write_prepared(prepared_file, &saved_format, path.clone())?;
                 names.push(name);
-                paths.push(path);
+                recorded.push((record_source, path));
             }
-            Ok(Some((names, paths)))
+            Ok(Some((names, recorded)))
         },
     )
     .await
     .map_err(dialog_error)?
     .map_err(error_value_owned)?;
-    match names {
-        Some((names, paths)) => {
-            // Targets and saved files stay in order for every non-plate format.
+    match saved {
+        Some((names, recorded)) => {
             if format == "STL" {
-                for (target, path) in targets.iter().zip(paths) {
-                    core.record_project_exports(&target.workspace, &target.revision, vec![path])
-                        .await;
+                for (record_source, path) in recorded {
+                    if let Some((workspace, revision)) = record_source {
+                        core.record_project_exports(&workspace, &revision, vec![path])
+                            .await;
+                    }
                 }
             }
             Ok(json!({"names": names, "format": format, "units": "mm"}))
@@ -1362,7 +1600,7 @@ pub async fn export(
             .await
             .map_err(error_value_owned)?
     } else {
-        prepare_export(&core, &workspace, &revision, &format, pose_version).await?
+        prepare_export(&core, &workspace, &revision, &format, pose_version, &[]).await?
     };
     let extension = format.to_lowercase();
     let _ = channel.send("choose-destination");
@@ -1803,6 +2041,38 @@ mod import_tests {
         assert_eq!(export_stem("model.py"), "model-py");
         assert_eq!(export_stem(".."), "model");
         assert_eq!(export_stem("a/b/"), "b");
+    }
+    #[test]
+    fn part_export_stems_dedupe_matching_names_and_fallback_to_instance_id() {
+        let same = PlatePartSpec {
+            instance_id: "gear_1".into(),
+            name: "Gear".into(),
+        };
+        assert_eq!(part_export_stem("gear", &same), "gear");
+        let distinct = PlatePartSpec {
+            instance_id: "lid_1".into(),
+            name: "Lid".into(),
+        };
+        assert_eq!(part_export_stem("Box", &distinct), "Box-Lid");
+        let unnamed = PlatePartSpec {
+            instance_id: "pin_2".into(),
+            name: "".into(),
+        };
+        assert_eq!(part_export_stem("Box", &unnamed), "Box-pin_2");
+        assert_eq!(ExportGrouping::default(), ExportGrouping::Separate);
+        assert_eq!(
+            serde_json::from_str::<ExportGrouping>(r#""combined""#).unwrap(),
+            ExportGrouping::Combined
+        );
+        let target: ExportTarget = serde_json::from_value(json!({
+            "workspace": "ws",
+            "revision": "r1",
+            "name": "Box",
+            "poseVersion": 3,
+        }))
+        .unwrap();
+        assert_eq!(target.pose_version, Some(3));
+        assert!(!target.partial);
     }
 }
 

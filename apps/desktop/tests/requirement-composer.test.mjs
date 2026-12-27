@@ -573,3 +573,38 @@ test('filtering releases native render slots and keeps previews with another con
   await Promise.all(pending);
  }finally{if(previous)Object.defineProperty(globalThis,'window',previous);else delete globalThis.window;await cleanup();}
 });
+
+test('priority thumbnails bypass the normal queue without breaking slot accounting',async()=>{
+ const {module:{loadStlThumbnail},cleanup}=await load('../src/stl-thumbnail.tsx');
+ const previous=Object.getOwnPropertyDescriptor(globalThis,'window');
+ const started=new Map();
+ let nextId=0;
+ Object.defineProperty(globalThis,'window',{configurable:true,value:{__TAURI_INTERNALS__:{
+  transformCallback:()=>++nextId,
+  invoke:async(command,args)=>{
+   if(command==='connect_mesh_thumbnail')started.set(args.path,args.channel);
+  }
+ }}});
+ try{
+  const controllers=Array.from({length:6},()=>new AbortController());
+  const normal=['n1','n2','n3','n4','n5'].map((path,i)=>loadStlThumbnail('project',path,controllers[i].signal));
+  await Promise.resolve();
+  assert.equal(started.size,4,'four normal thumbnails fill the slots');
+  assert.ok(!started.has('n5'),'fifth normal thumbnail waits in the queue');
+  const hero=loadStlThumbnail('project','hero',controllers[5].signal,256,true);
+  await Promise.resolve();
+  assert.ok(started.has('hero'),'priority thumbnail starts immediately while slots are full');
+  assert.ok(!started.has('n5'),'queued normal thumbnail stays queued');
+  // Finishing the priority request must not free a normal concurrency slot.
+  started.get('hero').onmessage({error:'done'});
+  await hero;
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.ok(!started.has('n5'),'finishing priority thumbnail does not disturb normal slot count');
+  // Completing one normal request does release a slot for the queued request.
+  started.get('n1').onmessage({error:'done'});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.ok(started.has('n5'),'queued normal thumbnail starts once a normal slot frees');
+  for(const controller of controllers)controller.abort();
+  await Promise.all(normal);
+ }finally{if(previous)Object.defineProperty(globalThis,'window',previous);else delete globalThis.window;await cleanup();}
+});
