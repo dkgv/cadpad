@@ -611,3 +611,66 @@ fn swept_volume_moments_and_tessellation_match_independent_references() {
         }
     }
 }
+
+/// Trimmed cylinder and cone faces export as strips along their rulings: a
+/// shaft with flats milled over part of its length has a boundary that is not
+/// a rectangle in `(u, v)`, which used to give a crumpled surface.
+#[test]
+fn trimmed_ruled_faces_export_as_smooth_strips() {
+    use cadpad_candidate_worker::geometry::{ConeShape, Pose, export_triangles, world_triangles};
+    let half = 6.0;
+    let shaft = Shape::Cylinder(CylinderShape::new([0.; 3], 6.9, 52., Axis::X, "shaft"));
+    let cone = Shape::Cone(ConeShape::new([0.; 3], 6.9, 9.5, 52., Axis::X, "cone"));
+    for (label, blank, slope) in [("shaft", shaft, 0.0), ("cone", cone, 2.6 / 52.)] {
+        let mut solid = blank;
+        for (lo, hi) in [
+            ([-1., half, -20.], [18., 20., 20.]),
+            ([-1., -20., -20.], [18., -half, 20.]),
+            ([-1., -20., half], [18., 20., 20.]),
+            ([-1., -20., -20.], [18., 20., -half]),
+        ] {
+            let cutter = Shape::Box(BoxShape {
+                min: lo,
+                max: hi,
+                feature_id: "flat".into(),
+            });
+            solid = brep_boolean(&solid, &cutter, BooleanOp::Cut, "flat").unwrap();
+        }
+        for (triangles, linear) in [
+            (export_triangles(&solid, Pose::IDENTITY), 0.025),
+            (world_triangles(&solid, Pose::IDENTITY), 0.1),
+        ] {
+            let radius = |x: f64| 6.9 + slope * x;
+            let mut curved = 0;
+            for (_, p) in &triangles {
+                let on_surface = p
+                    .iter()
+                    .all(|q| (q[1].hypot(q[2]) - radius(q[0])).abs() < 1e-6);
+                let x = p.map(|q| q[0]);
+                // The corners of the flats lie on the surface too.
+                let flat = [1, 2]
+                    .iter()
+                    .any(|&k| p.iter().all(|q| (q[k].abs() - half).abs() < 1e-6));
+                // Skip the flats, their shoulders and the end caps.
+                if !on_surface || flat || x.iter().all(|v| (v - x[0]).abs() < 1e-6) {
+                    continue;
+                }
+                curved += 1;
+                let mid = [0, 1, 2].map(|k| (p[0][k] + p[1][k] + p[2][k]) / 3.);
+                let sag = radius(mid[0]) - mid[1].hypot(mid[2]);
+                assert!(sag.abs() <= linear, "{label}: facet {p:?} is {sag} mm off");
+                let [a, b] = [1, 2].map(|i| [0, 1, 2].map(|k| p[i][k] - p[0][k]));
+                let n = [
+                    a[1] * b[2] - a[2] * b[1],
+                    a[2] * b[0] - a[0] * b[2],
+                    a[0] * b[1] - a[1] * b[0],
+                ];
+                let length = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                // The surface normal leans along the axis by its slope only.
+                let lean = n[0] / length + slope / slope.hypot(1.);
+                assert!(lean.abs() < 0.02, "{label}: facet leans {lean} along the axis");
+            }
+            assert!((50..1000).contains(&curved), "{label}: {curved} curved facets");
+        }
+    }
+}

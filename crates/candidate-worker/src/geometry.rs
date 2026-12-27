@@ -456,7 +456,7 @@ pub struct MeshData {
 pub type BoxMeshData = MeshData;
 
 pub use crate::features::{FeatureBoxKind, FeatureBoxShape};
-pub use crate::mesh::{build_mesh_data, world_triangles};
+pub use crate::mesh::{build_mesh_data, export_triangles, world_triangles};
 pub use crate::primitives::{
     Axis, ConeShape, CylinderShape, CylinderWithHoleShape, EdgeInfo, FaceInfo, HoleSpec,
     HoledBoxShape, Shape, SphereShape, box_mass_properties, cone_mass_properties,

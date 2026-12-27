@@ -7,7 +7,7 @@ use crate::geometry::{
     Axis, Bounds, BoxShape, ConeShape, CylinderShape, CylinderWithHoleShape, HoleSpec,
     HoledBoxShape, Mat3, Pose, Shape, SphereShape, TOL_MM, add, build_mesh_data,
     display_policy_for, distance, dot, normalize, scale, segment_plane_intersection, sha256_hex,
-    sha256_hex_str, stl_binary, sub, validate_deflection, world_triangles,
+    export_triangles, sha256_hex_str, stl_binary, sub, validate_deflection, world_triangles,
 };
 use crate::mesh::{LocalMesh, build_local_mesh, edge_polyline, place_mesh};
 use crate::profile::{ExtrudeShape, Profile, ProfileSegment, RevolveShape};
@@ -1621,6 +1621,10 @@ impl WorkerState {
                 "Unsupported export format",
             ));
         }
+        let single_instance = params
+            .get("instance_id")
+            .filter(|value| !value.is_null())
+            .is_some();
         let selected: Vec<&BuiltOccurrence> = if let Some(instance) =
             params.get("instance_id").filter(|value| !value.is_null())
         {
@@ -1662,6 +1666,14 @@ impl WorkerState {
         let mut exported = Vec::with_capacity(selected.len());
         let mut corners = Vec::with_capacity(selected.len() * 8);
         for occurrence in &selected {
+            let export_pose = if stl && single_instance {
+                Pose {
+                    rotation: occurrence.rotation,
+                    translation: [0.0, 0.0, 0.0],
+                }
+            } else {
+                occurrence.pose
+            };
             if step {
                 let color = occurrence
                     .part
@@ -1677,12 +1689,12 @@ impl WorkerState {
                     color,
                 });
             } else {
-                triangles.extend(world_triangles(&occurrence.shape, occurrence.pose));
+                triangles.extend(export_triangles(&occurrence.shape, export_pose));
             }
             let bounds = occurrence
                 .shape
                 .rotated_bounds(occurrence.rotation)
-                .translated(occurrence.pose.translation);
+                .translated(export_pose.translation);
             for point in [
                 [bounds.min[0], bounds.min[1], bounds.min[2]],
                 [bounds.max[0], bounds.min[1], bounds.min[2]],

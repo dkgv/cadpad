@@ -4212,6 +4212,12 @@ fn build_filleted_local(
 /// Tessellation of a shape in its own frame. Placements of one shape share it
 /// through [`place_mesh`].
 pub(crate) fn build_local_mesh(shape: &Shape, deflection: f64) -> LocalMesh {
+    build_local_mesh_with(shape, deflection, crate::DEFAULT_ANGULAR_DEFLECTION)
+}
+
+/// [`build_local_mesh`] with an angular limit for the faces of B-rep shapes.
+/// The analytic shapes follow the linear deflection alone.
+fn build_local_mesh_with(shape: &Shape, deflection: f64, angular: f64) -> LocalMesh {
     match shape {
         Shape::Box(shape) => build_box_local(shape),
         Shape::BooleanBox(shape) => build_boolean_box_local(shape),
@@ -4245,31 +4251,31 @@ pub(crate) fn build_local_mesh(shape: &Shape, deflection: f64) -> LocalMesh {
         Shape::ShellPrism(shape) => build_shell_prism_local(shape, deflection),
         Shape::Compound(shape) => {
             let parts = parallel_build_chunks(&shape.shapes, PARALLEL_MESH_THRESHOLD, |child| {
-                build_local_mesh(child, deflection)
+                build_local_mesh_with(child, deflection, angular)
             });
             merge_local_meshes_in_order(parts)
         }
         Shape::Transformed(shape) => transform_local_mesh(
-            build_local_mesh(shape.inner.as_ref(), deflection),
+            build_local_mesh_with(shape.inner.as_ref(), deflection, angular),
             shape.rotation,
             shape.translation,
         ),
         Shape::Rotor(shape) => build_extrude_local(&shape.extrude, deflection),
         Shape::CircularBlades(shape) => build_extrude_local(&shape.seed, deflection),
         Shape::Imported(shape) => build_imported_local(shape),
-        Shape::Brep(shape) => build_brep_local(shape, deflection),
+        Shape::Brep(shape) => build_brep_local(shape, deflection, angular),
     }
 }
 
 /// Tessellate a kernel B-rep: faces in kernel face order (triangles grouped
 /// per face), edges in kernel edge order from the shared edge samples.
-fn build_brep_local(shape: &crate::brep::BrepShape, deflection: f64) -> LocalMesh {
+fn build_brep_local(shape: &crate::brep::BrepShape, deflection: f64, angular: f64) -> LocalMesh {
     use cadpad_kernel::meshing::Deflection;
     let mut mesh = LocalMesh::new();
     let topology_mesh = match cadpad_kernel::brep_mesh::mesh_topology(
         &shape.topology,
         shape.root,
-        Deflection::new(deflection, 0.25),
+        Deflection::new(deflection, angular),
     ) {
         Ok(result) => result,
         Err(_) => return mesh,
@@ -4435,9 +4441,27 @@ fn triangle_normal(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> Option<[f64; 3]> {
     Some([normal[0] / length, normal[1] / length, normal[2] / length])
 }
 
-/// Outward triangles for STL export in full world coordinates.
+/// Outward triangles in full world coordinates at the display deflection.
 pub fn world_triangles(shape: &Shape, pose: Pose) -> Vec<([f64; 3], [[f64; 3]; 3])> {
-    let local = build_local_mesh(shape, DEFAULT_DEFLECTION);
+    placed_triangles(shape, build_local_mesh(shape, DEFAULT_DEFLECTION), pose)
+}
+
+/// Outward triangles for mesh export in full world coordinates, at the finer
+/// export deflection.
+pub fn export_triangles(shape: &Shape, pose: Pose) -> Vec<([f64; 3], [[f64; 3]; 3])> {
+    let local = build_local_mesh_with(
+        shape,
+        crate::EXPORT_DEFLECTION,
+        crate::EXPORT_ANGULAR_DEFLECTION,
+    );
+    placed_triangles(shape, local, pose)
+}
+
+fn placed_triangles(
+    shape: &Shape,
+    local: LocalMesh,
+    pose: Pose,
+) -> Vec<([f64; 3], [[f64; 3]; 3])> {
     // Kernel B-rep tessellation is wound outward per face by construction.
     // Its vertices are shared across faces, so at a sharp corner the averaged
     // vertex normal can point away from a correctly wound triangle (a thread

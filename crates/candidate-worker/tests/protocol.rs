@@ -431,6 +431,28 @@ fn candidate_box_protocol_smoke() {
     assert_eq!(export["bounds"]["max"], json!([15.0, 8.0, 13.0]));
     assert_eq!(export["occurrences"][0]["name"], "body");
 
+    // Exporting a single instance_id returns part-local STL without pose translation.
+    let local_export = worker.request(
+        "export",
+        json!({"format": "STL", "pose_version": 0, "instance_id": "body"}),
+    );
+    assert_envelope(&local_export);
+    assert!(local_export.get("error").is_none(), "{local_export}");
+    assert_eq!(local_export["result"]["bounds"]["min"], json!([1.0, 2.0, 3.0]));
+    assert_eq!(local_export["result"]["bounds"]["max"], json!([5.0, 8.0, 13.0]));
+    let local_stl =
+        std::fs::read(cache.join(local_export["result"]["handle"].as_str().unwrap())).unwrap();
+    let mut local_min_x = f32::INFINITY;
+    for index in 0..u32::from_le_bytes(local_stl[80..84].try_into().unwrap()) as usize {
+        let base = 84 + index * 50;
+        for corner in 0..3 {
+            let offset = base + 12 + corner * 12;
+            let x = f32::from_le_bytes(local_stl[offset..offset + 4].try_into().unwrap());
+            local_min_x = local_min_x.min(x);
+        }
+    }
+    assert!((local_min_x - 1.0).abs() < 1e-5, "expected part-local min x 1.0, got {local_min_x}");
+
     let step = worker.request("export", json!({"format": "STEP"}));
     assert_envelope(&step);
     assert!(step.get("error").is_none(), "{step}");

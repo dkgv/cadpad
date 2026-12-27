@@ -46,6 +46,13 @@ pub const FINGERPRINT_FORMAT: &str = "cadpad-brep-v1-no-display-v1";
 pub const MESH_FORMAT: &str = "cadpad-mesh-v2";
 /// Default display deflection in millimetres.
 pub const DEFAULT_DEFLECTION: f64 = 0.1;
+/// Largest angle, in radians, a display facet may span on a B-rep face.
+pub const DEFAULT_ANGULAR_DEFLECTION: f64 = 0.25;
+/// Deflection of exported meshes (STL, 3MF) in millimetres. Finer than the
+/// display mesh: an exported mesh is what gets printed or machined.
+pub const EXPORT_DEFLECTION: f64 = 0.025;
+/// Largest angle, in radians, an exported facet may span on a B-rep face.
+pub const EXPORT_ANGULAR_DEFLECTION: f64 = 0.1;
 /// Core bounds every metadata request and reply to this many bytes.
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
 
