@@ -238,7 +238,7 @@ export function AssistantChatDock({
         onChange={setTree}
         onDrop={(tab,source,groupId,edge,before)=>drop(tab,source,groupId,edge,before)}
         onClose={ids=>{void closeMany(ids);}}
-        extra={pane=><><button type="button" className="icon-button" disabled={busy} title="New chat" aria-label="New chat" onClick={()=>void startNew(pane.id)}><Icon name="plus" size={14}/></button><ChatHistory key={workspaceKey} chats={chats} activeId={activeId} busy={busy} onSelect={async id=>{const owner=groups(tree).find(pane=>pane.tabs.includes(id));if(owner)return focus(owner.id,id);if(!chats.some(chat=>chat.id===id&&chat.archived))return false;if(!await onRestore(id))return false;return onSelect(id);}}/></>}
+        extra={pane=><><button type="button" className="icon-button" disabled={busy} title="New chat" aria-label="New chat" onClick={()=>void startNew(pane.id)}><Icon name="plus" size={14}/></button><ChatHistory key={workspaceKey} workspace={workspaceKey} chats={chats} activeId={activeId} busy={busy} onSelect={async id=>{const owner=groups(tree).find(pane=>pane.tabs.includes(id));if(owner)return focus(owner.id,id);if(!chats.some(chat=>chat.id===id&&chat.archived))return false;if(!await onRestore(id))return false;return onSelect(id);}}/></>}
       />
       {busy&&<span className="visually-hidden">Wait for the assistant to finish or stop it before changing chats.</span>}
       {visibleIds.map(id=>hosts[id]&&<DockContent key={`${workspaceKey}:${id}`} host={hosts[id]}>{renderChat(id)}</DockContent>)}

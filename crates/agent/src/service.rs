@@ -819,6 +819,32 @@ impl AgentService {
             json!({"messages": chat.messages, "turn": turn, "active_chat_id": book.active_id, "usage": chat.usage, "origin": chat.origin, "chats": chats}),
         )
     }
+    /// One hit per chat whose title or one of whose visible messages holds every
+    /// word of `query`, with a snippet from the newest such message.
+    pub fn search_chats(&self, workspace: &str, query: &str) -> Result<Value> {
+        valid_workspace(workspace)?;
+        if query.trim().is_empty() {
+            return Ok(json!({"hits": []}));
+        }
+        let chats = {
+            let state = self.inner.state.lock().unwrap();
+            state
+                .conversations
+                .get(workspace)
+                .map(|book| {
+                    book.chats
+                        .iter()
+                        .filter(|chat| !chat.messages.is_empty())
+                        .map(|chat| {
+                            let messages = chat.messages.iter().filter_map(searchable).collect();
+                            (chat.id.clone(), chat.title.clone(), messages)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        Ok(json!({"hits": chat_hits(&chats, query)}))
+    }
     /// Store the user's rating for a Cadpad Cloud assistant response turn.
     pub async fn rate_message(
         &self,
@@ -3253,6 +3279,158 @@ fn chat_title(messages: &[ChatMessage]) -> String {
         .filter(|title: &String| !title.is_empty())
         .unwrap_or_else(|| "New chat".into())
 }
+/// The role and text of a message as the chat shows it, or `None` for one it hides.
+fn searchable(message: &ChatMessage) -> Option<(String, String)> {
+    let text = message.display.as_ref().unwrap_or(&message.text);
+    let text = match message.role.as_str() {
+        // Cadpad's own "Step 2 of 5: …" prompts are not shown in the plan.
+        "user" if message.plan_step.is_some() && step_prompt(text) => return None,
+        "user" => shown_tokens(text),
+        "assistant" => runner::strip_records(text),
+        _ => return None,
+    };
+    Some((message.role.clone(), text))
+}
+fn step_prompt(text: &str) -> bool {
+    let number = |text: &str| text.trim_start_matches(|c: char| c.is_ascii_digit()).len() < text.len();
+    text.strip_prefix("Step ")
+        .and_then(|rest| rest.split_once(": "))
+        .and_then(|(count, _)| count.split_once(" of "))
+        .is_some_and(|(at, of)| number(at) && number(of))
+}
+/// `@[label](…)` chips read as their label and `@step:…` as "step".
+fn shown_tokens(text: &str) -> String {
+    let mut shown = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("@[") {
+        let body = &rest[start + 2..];
+        let Some((label, after)) = body.split_once("](") else {
+            break;
+        };
+        let Some((_, after)) = after.split_once(')') else {
+            break;
+        };
+        shown.push_str(&rest[..start]);
+        shown.push_str(label);
+        rest = after;
+    }
+    shown.push_str(rest);
+    shown
+        .split_whitespace()
+        .map(|word| if word.starts_with("@step:") { "step" } else { word })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+fn lowercase(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).collect()
+}
+/// The byte range in `text` of the first case-insensitive occurrence of `needle`,
+/// which is already lowercase. Lowercasing can change byte lengths, so each
+/// lowered byte remembers the character it came from.
+fn find_folded(text: &str, needle: &str) -> Option<(usize, usize)> {
+    let mut lowered = String::new();
+    let mut origin = Vec::new();
+    for (at, c) in text.char_indices() {
+        lowered.extend(c.to_lowercase());
+        origin.resize(lowered.len(), (at, at + c.len_utf8()));
+    }
+    let at = lowered.find(needle)?;
+    Some((origin[at].0, origin[at + needle.len() - 1].1))
+}
+/// About 40 characters before the match and 120 after, cut between words.
+fn snippet(text: &str, start: usize, end: usize) -> (String, String, String) {
+    let mut before = &text[..start];
+    if let Some((at, _)) = before.char_indices().rev().nth(39) {
+        if at > 0 {
+            let whole_word = before[..at].ends_with(' ');
+            before = &before[at..];
+            if !whole_word {
+                before = before.split_once(' ').map_or(before, |(_, rest)| rest);
+            }
+        }
+    }
+    let mut after = &text[end..];
+    let mut clipped = false;
+    if let Some((at, next)) = after.char_indices().nth(120) {
+        after = &after[..at];
+        if next != ' ' {
+            after = after.rsplit_once(' ').map_or(after, |(rest, _)| rest);
+        }
+        clipped = true;
+    }
+    let lead = if before.len() < start { "…" } else { "" };
+    let tail = if clipped { "…" } else { "" };
+    (
+        format!("{lead}{before}"),
+        text[start..end].to_owned(),
+        format!("{after}{tail}"),
+    )
+}
+/// A chat's id, title and visible messages as (role, text).
+type SearchChat = (String, String, Vec<(String, String)>);
+fn chat_hits(chats: &[SearchChat], query: &str) -> Vec<Value> {
+    let tokens = query.split_whitespace().map(lowercase).collect::<Vec<_>>();
+    if tokens.is_empty() {
+        return vec![];
+    }
+    let phrase = tokens.join(" ");
+    let matches = |text: &str| {
+        let text = lowercase(text);
+        tokens.iter().all(|token| text.contains(token))
+    };
+    chats
+        .iter()
+        .filter_map(|(id, title, messages)| {
+            let found = messages.iter().rev().find_map(|(role, text)| {
+                let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                matches(&text).then_some((role, text))
+            });
+            let Some((role, text)) = found else {
+                return matches(title).then(|| {
+                    json!({"chat_id": id, "role": null, "before": null, "match": null, "after": null})
+                });
+            };
+            let (start, end) =
+                find_folded(&text, &phrase).or_else(|| find_folded(&text, &tokens[0]))?;
+            let (before, matched, after) = snippet(&text, start, end);
+            Some(json!({"chat_id": id, "role": role, "before": before, "match": matched, "after": after}))
+        })
+        .collect()
+}
+#[cfg(test)]
+mod chat_search_tests {
+    use super::*;
+
+    #[test]
+    fn finds_messages_and_titles_without_scattered_letters() {
+        let chat = |id: &str, title: &str, messages: &[&str]| {
+            let messages = messages
+                .iter()
+                .map(|text| ("user".to_owned(), (*text).to_owned()))
+                .collect();
+            (id.to_owned(), title.to_owned(), messages)
+        };
+        let long = format!("{}İSTANBUL\n Thread {}", "é ".repeat(60), "ø ".repeat(90));
+        let chats = [
+            chat("message", "Lid", &[&long, "Unrelated reply"]),
+            chat("title", "Thread adapter", &["Make it taller"]),
+            chat("scattered", "i THink we should exaggeRatE the C AnD D", &["no"]),
+        ];
+        let hits = chat_hits(&chats, "  THREAD ");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0]["chat_id"], "message");
+        assert_eq!(hits[0]["match"], "Thread");
+        let before = hits[0]["before"].as_str().unwrap();
+        assert!(before.starts_with("…é") && before.ends_with("İSTANBUL "));
+        assert!(hits[0]["after"].as_str().unwrap().ends_with("ø…"));
+        assert_eq!(hits[1]["chat_id"], "title");
+        assert!(hits[1]["match"].is_null() && hits[1]["role"].is_null());
+        assert_eq!(chat_hits(&chats, "i̇stanbul thread")[0]["match"], "İSTANBUL Thread");
+        assert_eq!(shown_tokens("cut @[Lid](face:A) like @step:ab12"), "cut Lid like step");
+        assert!(step_prompt("Step 2 of 5: Drill") && !step_prompt("Step back: undo"));
+    }
+}
+
 #[cfg(test)]
 mod prose_print_advisory_tests {
     use super::*;

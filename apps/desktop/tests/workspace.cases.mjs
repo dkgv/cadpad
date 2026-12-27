@@ -1669,6 +1669,7 @@ test('chat history searches date groups and supports keyboard selection and dism
   harness.invoke=async(command,args)=>{
     if(command==='agent_conversation')return reply();
     if(command==='agent_chat'){selections.push(args.chatId);activeId=args.chatId;return reply();}
+    if(command==='agent_search_chats')return {hits:args.query==='thread'?[{chat_id:'hinge',role:'assistant',before:'…cut the ',match:'thread',after:' deeper'}]:[]};
     return original(command,args);
   };
   await act(async()=>harness.agent.onmessage({kind:'refresh'}));await flush();
@@ -1678,7 +1679,14 @@ test('chat history searches date groups and supports keyboard selection and dism
   assert.equal(document.activeElement.getAttribute('aria-label'),'Search chats');
   assert.deepEqual([...popup().querySelectorAll('.chat-history-date')].map(node=>node.textContent),['Today','Yesterday','Previous 7 days','Older']);
   assert.equal(popup().querySelectorAll('[role="option"]').length,4);
+  await setValue(popup().querySelector('input'),'thread');
+  assert.doesNotMatch(popup().textContent,/No matching chats/);
+  await flush(150);
+  assert.equal(popup().querySelectorAll('[role="option"]').length,1);
+  assert.equal(popup().querySelector('.chat-history-snippet').textContent,'Cadpad: …cut the thread deeper');
+  assert.equal(popup().querySelector('.chat-history-snippet mark').textContent,'thread');
   await setValue(popup().querySelector('input'),'not found');
+  await flush(150);
   assert.match(popup().textContent,/No matching chats/);
   await setValue(popup().querySelector('input'),'motor');
   assert.equal(popup().querySelectorAll('[role="option"]').length,1);

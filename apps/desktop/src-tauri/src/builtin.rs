@@ -200,6 +200,14 @@ pub async fn agent_conversation(
         .map_err(error)
 }
 #[tauri::command]
+pub async fn agent_search_chats(
+    agent: State<'_, AgentService>,
+    workspace: String,
+    query: String,
+) -> Result<Value, Value> {
+    agent.search_chats(&workspace, &query).map_err(error)
+}
+#[tauri::command]
 pub async fn agent_chat(
     agent: State<'_, AgentService>,
     workspace: String,

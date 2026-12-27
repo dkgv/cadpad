@@ -6,7 +6,7 @@ mod frontend_assets;
 mod menus;
 use builtin::{
     agent_chat, agent_conversation, agent_edit_plan, agent_models, agent_plan_action,
-    agent_undo_plan_step, agent_rate_message, agent_restore_chat,
+    agent_undo_plan_step, agent_rate_message, agent_restore_chat, agent_search_chats,
     agent_revert_chat, agent_settings, agent_start, agent_stop, agent_turn, cloud_account,
     cloud_cancel_generate, cloud_create_mesh_model, cloud_devices, cloud_generate, cloud_history, cloud_import_variant, cloud_job,
     cloud_prepare_variants, cloud_rate_generation, cloud_revoke_device, cloud_settings,
@@ -524,6 +524,7 @@ fn main() {
             agent_undo_plan_step,
             agent_turn,
             agent_conversation,
+            agent_search_chats,
             agent_chat,
             agent_rate_message,
             agent_revert_chat,
