@@ -1,3 +1,3 @@
 # AGENTS.md
 
-Do not run tests unless necessary
+Do NOT run tests unless necessary; always run narrowest set of relevant tests.
