@@ -27,6 +27,8 @@
 //!    legalised to a constrained Delaunay triangulation with exact
 //!    predicates, and refined by centroid insertion until the 3D chordal and
 //!    angular deflection hold. Constraint edges are never flipped or split.
+//!    On cylinders and cones the Delaunay criterion counts only the curved
+//!    direction, which gives strips along the straight rulings.
 //! 5. Triangles are wound by the surface normal and the face orientation.
 
 use std::cmp::Ordering;
@@ -45,6 +47,8 @@ use crate::topology::{Orientation, Shape, ShapeId, ShapeKind, SurfaceHandle, Top
 
 /// Upper bound on refinement points inserted into one face.
 const MAX_REFINE_POINTS: usize = 1 << 19;
+/// Weight of the straight direction in [`Tri2::weigh_by_ruling`] (2^-20).
+const RULING_WEIGHT: f64 = 1.0 / 1_048_576.0;
 /// Maximum number of halvings when sizing a pole notch.
 const NOTCH_HALVINGS: usize = 48;
 /// Recursion depth limits for sampling curves without typed geometry.
@@ -1227,6 +1231,8 @@ struct Tri2 {
     edge_tri: BTreeMap<(usize, usize), usize>,
     constraints: BTreeSet<(usize, usize)>,
     scale: (f64, f64),
+    /// Straight rulings run along `v` (cylinder, cone).
+    ruled: bool,
 }
 
 impl Tri2 {
@@ -1248,6 +1254,25 @@ impl Tri2 {
             }
         }
         self.alive[t] = false;
+    }
+
+    /// Measure triangle quality across the rulings only (cylinder, cone).
+    ///
+    /// A flat triangle on such a surface deviates from it by its extent in
+    /// `u`; its extent along the straight rulings costs nothing. The Delaunay
+    /// criterion minimises the error of interpolating the squared length, so
+    /// with `v` weighted to nearly zero it minimises the chordal error, and
+    /// the triangles become strips along the rulings. With equal weights it
+    /// prefers compact triangles that span more `u` than the boundary does,
+    /// which then need scattered refinement points and look crumpled.
+    ///
+    /// The weight is a power of two, so the exact orientation of every
+    /// triangle is unchanged.
+    fn weigh_by_ruling(&mut self) {
+        for p in &mut self.sc {
+            p.y *= RULING_WEIGHT;
+        }
+        self.scale.1 *= RULING_WEIGHT;
     }
 
     fn is_constraint(&self, a: usize, b: usize) -> bool {
@@ -1334,6 +1359,12 @@ impl Tri2 {
             let local = surf.local(flat);
             if let Some((nu, nv)) = surf.geom.inverse(local) {
                 let nearest = local.distance(surf.geom.eval(nu, nv));
+                // A strip between arcs of different radius on a cone slips
+                // along the surface without leaving it. `is_bad` limits the
+                // `u` extent directly, which rules out periodic twins.
+                if self.ruled {
+                    return nearest;
+                }
                 return nearest.max(0.5 * slip);
             }
         }
@@ -1380,6 +1411,11 @@ impl Tri2 {
             (self.uv[a].0 + self.uv[b].0 + self.uv[c].0) / 3.0,
             (self.uv[a].1 + self.uv[b].1 + self.uv[c].1) / 3.0,
         );
+        if self.ruled {
+            return [a, b, c]
+                .iter()
+                .any(|&vertex| (self.uv[vertex].0 - uc.0).abs() > deflection.angular);
+        }
         if let Some(nc) = surf.normal(uc.0, uc.1) {
             for vertex in [a, b, c] {
                 if let Some(nv) = surf.normal(self.uv[vertex].0, self.uv[vertex].1) {
@@ -1619,6 +1655,7 @@ fn mesh_face(
         edge_tri: BTreeMap::new(),
         constraints: BTreeSet::new(),
         scale: (su, sv),
+        ruled: matches!(surf.geom, SurfaceGeom::Cylinder(_) | SurfaceGeom::Cone(_)),
     };
     let mut loops: Vec<Vec<usize>> = Vec::with_capacity(1 + holes.len());
     for nodes in std::iter::once(&outer).chain(holes.iter()) {
@@ -1650,6 +1687,9 @@ fn mesh_face(
     };
     for [a, b, c] in initial {
         tri.add_tri(a, b, c);
+    }
+    if tri.ruled {
+        tri.weigh_by_ruling();
     }
     let all_edges: Vec<(usize, usize)> = tri
         .tris
