@@ -31,8 +31,8 @@ import {OrbitPivot} from './orbit-pivot';
 import {meshOriginOffset,placeAtOrigin} from './mesh-origin';
 export type {MountSeat} from './mount-overlay';
 export {MOUNT_COLORS} from './mount-overlay';
-import type {ReviewDiff} from './review-diff';
-export {diffSurfaces} from './review-diff';
+import {diffCreaseEdges,type ReviewDiff} from './review-diff';
+export {diffSurfaces,diffCreaseEdges} from './review-diff';
 export type {ReviewDiff,ReviewPart,ReviewSnapshot} from './review-diff';
 
 export type Vec3 = [number, number, number];
@@ -146,6 +146,9 @@ export class CadViewport {
   private gridTarget = new THREE.Vector3();
   /** Review overlay: added surfaces in green, removed surfaces as a red ghost. */
   private reviewGroup = new THREE.Group();
+  private reviewSavedColors: { material: THREE.MeshStandardMaterial; color: THREE.Color }[] = [];
+  private reviewSavedOpacity: number | null = null;
+  private reviewSavedEdgeColor: number | null = null;
   private resize: ResizeObserver;
   private resizeTimer:ReturnType<typeof setTimeout>|undefined;
   private resizedAt=-Infinity;
@@ -1619,30 +1622,94 @@ export class CadViewport {
       geometry.computeVertexNormals();
       // Added surface coincides with the model; pull it forward. The removed ghost
       // stays visible through the translucent model without hiding what replaced it.
-      const material=new THREE.MeshStandardMaterial({color,side:THREE.DoubleSide,metalness:0,roughness:.8,
-        transparent:!added,opacity:added?1:.45,depthWrite:added,polygonOffset:true,polygonOffsetFactor:-2,polygonOffsetUnits:-2});
+      const material=new THREE.MeshStandardMaterial({
+        color,emissive,emissiveIntensity,
+        side:THREE.DoubleSide,metalness:0.05,roughness:0.52,
+        transparent:!added,opacity:added?1:0.60,depthWrite:added,
+        polygonOffset:true,polygonOffsetFactor:added?-2:-3,polygonOffsetUnits:added?-2:-3,
+      });
       const mesh=new THREE.Mesh(geometry,material);
       mesh.renderOrder=added?90:91;mesh.name=added?'review-added':'review-removed';
+      mesh.raycast=()=>{};
       this.reviewGroup.add(mesh);
+
+      const xrayMaterial=new THREE.MeshBasicMaterial({
+        color,side:THREE.DoubleSide,transparent:true,
+        opacity:added?0.14:0.18,depthTest:false,depthWrite:false,
+      });
+      const xray=new THREE.Mesh(geometry,xrayMaterial);
+      xray.renderOrder=added?88:89;xray.name=added?'review-added-xray':'review-removed-xray';
+      xray.raycast=()=>{};
+      this.reviewGroup.add(xray);
+
+      const creases=diffCreaseEdges(points);
+      if(creases.length){
+        const edgeGeometry=new THREE.BufferGeometry();
+        edgeGeometry.setAttribute('position',new THREE.BufferAttribute(creases,3));
+        const edgeMaterial=new THREE.LineBasicMaterial({
+          color:edgeColor,transparent:true,opacity:0.72,depthTest:false,depthWrite:false,
+        });
+        const lines=new THREE.LineSegments(edgeGeometry,edgeMaterial);
+        lines.renderOrder=added?92:93;lines.name=added?'review-added-edges':'review-removed-edges';
+        lines.raycast=()=>{};
+        this.reviewGroup.add(lines);
+      }
     };
-    layer(diff.added,0x2fa84f,true);
-    layer(diff.removed,0xe5484d,false);
+    layer(diff.added,0x16b853,0x0d7a36,0.30,0x0a6e2f,true);
+    layer(diff.removed,0xf0383e,0xc81e24,0.32,0xb81820,false);
+
+    const dark=typeof window!=='undefined'&&!!window.matchMedia?.('(prefers-color-scheme: dark)').matches;
+    const neutral=dark?0x7c8594:0xb8c0ca;
+    for(const path of this.paths.keys()){
+      const group=this.viewer.nestedGroup.groups[path] as {front?:{material?:THREE.Material};back?:{material?:THREE.Material}}|undefined;
+      for(const material of [group?.front?.material,group?.back?.material]){
+        if(material instanceof THREE.MeshStandardMaterial){
+          this.reviewSavedColors.push({material,color:material.color.clone()});
+          material.color.setHex(neutral);
+          material.needsUpdate=true;
+        }
+      }
+    }
+    this.reviewSavedOpacity=this.viewer.getOpacity();
+    this.reviewSavedEdgeColor=this.viewer.getEdgeColor();
+    this.viewer.setOpacity(0.18,false);
+    this.viewer.setEdgeColor(dark?0x555c68:0xc0c7d0,false);
+    this.viewer.setTransparent(true,false);
+
     // Both revisions use the current scene's display origin so mesh edits
     // remain aligned even when the edit changes the model's bounds.
     this.reviewGroup.position.fromArray(this.meshOrigin);
-    this.viewer.setTransparent(true,false);
     this.viewer.scene.add(this.reviewGroup);
+    this.clearHighlights('callout');this.clearCalloutTags();
     this.viewer.update(true);
   }
   get reviewing(){return !!this.reviewGroup.parent;}
   private clearReview(){
     const active=!!this.reviewGroup.parent;
+    const disposed=new Set<THREE.BufferGeometry>();
     for(const object of [...this.reviewGroup.children]){
-      if(object instanceof THREE.Mesh){object.geometry.dispose();(object.material as THREE.Material).dispose();}
+      if(object instanceof THREE.Mesh||object instanceof THREE.LineSegments){
+        if(!disposed.has(object.geometry)){disposed.add(object.geometry);object.geometry.dispose();}
+        (object.material as THREE.Material).dispose();
+      }
       this.reviewGroup.remove(object);
     }
     this.reviewGroup.removeFromParent();
-    if(active&&!this.disposed&&!this.contextLost){try{this.viewer.setTransparent(this.transparent,false);if(this.presented)this.viewer.update(true);}catch{/* The scene is being replaced. */}}
+    for(const {material,color} of this.reviewSavedColors){
+      material.color.copy(color);
+      material.needsUpdate=true;
+    }
+    this.reviewSavedColors=[];
+    const savedOpacity=this.reviewSavedOpacity;this.reviewSavedOpacity=null;
+    const savedEdgeColor=this.reviewSavedEdgeColor;this.reviewSavedEdgeColor=null;
+    if(active&&!this.disposed&&!this.contextLost){
+      try{
+        if(savedOpacity!==null)this.viewer.setOpacity(savedOpacity,false);
+        if(savedEdgeColor!==null)this.viewer.setEdgeColor(savedEdgeColor,false);
+        this.viewer.setTransparent(this.transparent,false);
+        if(this.presented){this.drawCallouts();this.viewer.update(true);}
+      }catch{/* The scene is being replaced. */}
+    }
   }
   private clearAnnotations() {
     this.annotationGroup.traverse(object => {

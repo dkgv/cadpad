@@ -5312,6 +5312,12 @@ test('a finished agent turn can be reviewed as a red/green geometry diff',async(
   await act(async()=>{window.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Escape'}));});await flush();
   assert.equal(document.querySelector('.review-banner'),null,'Escape leaves review');
   assert.equal(harness.viewport.review,null);
+  const withBaseline=harness.invoke;
+  harness.invoke=async(command,args)=>command==='open_model_without'?null:withBaseline(command,args);
+  await click([...document.querySelectorAll('.message-review')].find(active));await flush(60);
+  assert.match(document.querySelector('.review-banner').textContent,/No edits from this reply remain/);
+  assert.equal(harness.viewport.review,null);
+  await click(document.querySelector('.review-banner button'));
   // Another chat can have changed the model meanwhile; a turn that did not offers no review.
   messages=[{...messages[0],model_changed:false},messages[1]];
   await act(async()=>harness.agent.onmessage({kind:'refresh'}));await flush(20);

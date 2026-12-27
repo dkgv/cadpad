@@ -122,7 +122,8 @@ export function diffSurfaces(before:ReviewPart[],after:ReviewPart[],options:Diff
   for(const points of [beforeSoup,afterSoup])for(let i=0;i+2<points.length;i+=3)box.expandByPoint(probeAt(points,i));
   const diagonal=box.isEmpty()?0:box.min.distanceTo(box.max);
   if(diagonal===0)return {...empty,tolerance:0,identical:false};
-  const tolerance=Math.max(diagonal*(options.tolerance??0.003),1e-6);
+  // Cap the default at 0.01 mm so a large assembly cannot mask small edits.
+  const tolerance=Math.max(options.tolerance===undefined?Math.min(diagonal*1e-5,0.01):diagonal*options.tolerance,1e-6);
   const budget=options.budget??250_000;
   const area=surfaceArea(beforeSoup)+surfaceArea(afterSoup);
   const step=Math.max(diagonal/120,Math.sqrt(4*area/budget));
@@ -133,3 +134,64 @@ export function diffSurfaces(before:ReviewPart[],after:ReviewPart[],options:Diff
 }
 function probeAt(points:Float32Array,i:number){return new THREE.Vector3(points[i],points[i+1],points[i+2]);}
 function concat(a:Float32Array,b:Float32Array){const out=new Float32Array(a.length+b.length);out.set(a);out.set(b,a.length);return out;}
+
+/**
+ * Extract crease edge segments between adjacent triangles in non-indexed world-space triangle soup.
+ * Only edges shared by exactly two triangles whose angle exceeds `thresholdDegrees` are emitted,
+ * so T-junctions from per-triangle bisection never introduce interior clutter.
+ */
+export function diffCreaseEdges(points:Float32Array,thresholdDegrees=28):Float32Array{
+  if(points.length<18)return new Float32Array();
+  const vertexCount=Math.floor(points.length/3);
+  const welded=new Uint32Array(vertexCount);
+  const repX:number[]=[],repY:number[]=[],repZ:number[]=[];
+  const qX:number[]=[],qY:number[]=[],qZ:number[]=[];
+  const buckets=new Map<number,number[]>();
+  for(let v=0;v<vertexCount;v++){
+    const x=points[v*3],y=points[v*3+1],z=points[v*3+2];
+    const qx=Math.round(x*1e4),qy=Math.round(y*1e4),qz=Math.round(z*1e4);
+    const hash=(Math.imul(qx,73856093)^Math.imul(qy,19349663)^Math.imul(qz,83492791))>>>0;
+    let bucket=buckets.get(hash);
+    if(!bucket){bucket=[];buckets.set(hash,bucket);}
+    let id=-1;
+    for(const candidate of bucket){
+      if(qX[candidate]===qx&&qY[candidate]===qy&&qZ[candidate]===qz){id=candidate;break;}
+    }
+    if(id===-1){
+      id=repX.length;
+      qX.push(qx);qY.push(qy);qZ.push(qz);
+      repX.push(x);repY.push(y);repZ.push(z);
+      bucket.push(id);
+    }
+    welded[v]=id;
+  }
+  const span=repX.length;
+  if(span===0||span>90_000_000)return new Float32Array();
+  const thresholdDot=Math.cos(thresholdDegrees*Math.PI/180);
+  const seen=new Map<number,[number,number,number]|null>();
+  const out:number[]=[];
+  for(let t=0;t+8<points.length;t+=9){
+    const ax=points[t+3]-points[t],ay=points[t+4]-points[t+1],az=points[t+5]-points[t+2];
+    const bx=points[t+6]-points[t],by=points[t+7]-points[t+1],bz=points[t+8]-points[t+2];
+    const nx=ay*bz-az*by,ny=az*bx-ax*bz,nz=ax*by-ay*bx;
+    const len=Math.sqrt(nx*nx+ny*ny+nz*nz);
+    if(len<1e-12)continue;
+    const ux=nx/len,uy=ny/len,uz=nz/len;
+    const v0=t/3,i0=welded[v0],i1=welded[v0+1],i2=welded[v0+2];
+    const edges:[number,number][]=[[i0,i1],[i1,i2],[i2,i0]];
+    for(const [a,b] of edges){
+      if(a===b)continue;
+      const lo=a<b?a:b,hi=a<b?b:a;
+      const key=lo*span+hi;
+      if(!seen.has(key)){seen.set(key,[ux,uy,uz]);continue;}
+      const prev=seen.get(key);
+      if(!prev)continue;
+      const dot=Math.abs(ux*prev[0]+uy*prev[1]+uz*prev[2]);
+      if(dot<thresholdDot){
+        out.push(repX[lo],repY[lo],repZ[lo],repX[hi],repY[hi],repZ[hi]);
+      }
+      seen.set(key,null);
+    }
+  }
+  return Float32Array.from(out);
+}
