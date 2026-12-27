@@ -1,7 +1,7 @@
 import type {Inspection} from '@cadpad/viewer';
 import {fromMm,unitSymbol,useLengthUnit} from './units';
 
-export type IconName='chat'|'search'|'trash'|'cube'|'model'|'viewIso'|'viewFront'|'viewTop'|'viewRight'|'sparkles'|'measure'|'dimensions'|'ruler'|'grid'|'seeThrough'|'motion'|'settings'|'undo'|'export'|'save'|'eye'|'eyeOff'|'fit'|'chevron'|'close'|'arrowUp'|'plus'|'sliders'|'keyboard'|'recordings'|'tests'|'folder'|'file'|'import'|'physics'|'history'|'edit'|'splitRight'|'splitDown'|'chain'|'image'|'scope'|'isolate'|'thumbsUp'|'thumbsDown'|'user'|'fork';
+export type IconName='chat'|'search'|'trash'|'cube'|'model'|'viewIso'|'viewFront'|'viewTop'|'viewRight'|'sparkles'|'measure'|'dimensions'|'ruler'|'grid'|'seeThrough'|'motion'|'settings'|'undo'|'export'|'save'|'eye'|'eyeOff'|'fit'|'chevron'|'close'|'arrowUp'|'plus'|'extrude'|'sliders'|'keyboard'|'recordings'|'tests'|'folder'|'file'|'import'|'physics'|'history'|'edit'|'splitRight'|'splitDown'|'chain'|'image'|'scope'|'isolate'|'thumbsUp'|'thumbsDown'|'user'|'fork';
 const cameraCube=['M12 2.5 22 8v9L12 22.5 2 17V8Z','M2 8l10 5.5L22 8','M12 13.5v9'];
 const cameraFaces:Partial<Record<IconName,string>>={
   viewIso:'M12 2.5 22 8v9L12 22.5 2 17V8Z',
@@ -43,6 +43,8 @@ const paths:Record<IconName,string[]>={
   eyeOff:['m3 3 18 18','M10 5c7-2 12 7 12 7a19 19 0 0 1-4 4','M6 6a21 21 0 0 0-4 6s4 7 10 7a12 12 0 0 0 5-1','m10 10 4 4'],
   fit:['M8 3H3v5','M16 3h5v5','M21 16v5h-5','M8 21H3v-5'],
   chevron:['m8 5 7 7-7 7'],close:['m6 6 12 12','M18 6 6 18'],arrowUp:['M12 19V5','m6 11 6-6 6 6'],plus:['M12 5v14','M5 12h14'],
+  // A flat profile pulled upwards.
+  extrude:['m12 11 8 4-8 4-8-4Z','M12 11V3','m9 6 3-3 3 3'],
   recordings:['M4 4h16v16H4Z','M4 8h16','M4 16h16','M8 4v4m8-4v4M8 16v4m8-4v4','m10 10 4 2-4 2Z'],
   edit:['m15 4 5 5','M4 16 16 4a2.1 2.1 0 0 1 3 3L7 19l-4 1Z'],
   history:['M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.7 2.7L3 8','M3 3v5h5','M12 7v5l3 2'],

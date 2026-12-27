@@ -280,7 +280,7 @@ export function NativeFeatureTree({document,disabled,failedFeature,failureMessag
     </li>);
   }
   const actions=<span className="native-model-actions">
-      <button type="button" className="icon-button" disabled={disabled||!editable} aria-expanded={showProfileInput} aria-label="Add profile / plane" title={editable?`Add a profile and extrude to ${editable.name}`:'Add profile / plane'} onClick={()=>setShowProfileInput(v=>!v)}><Icon name="plus" size={14}/></button>
+      <button type="button" className="icon-button" disabled={disabled||!editable} aria-expanded={showProfileInput} aria-label="Add profile / plane" title={editable?`Add a profile and extrude to ${editable.name}`:'Add profile / plane'} onClick={()=>setShowProfileInput(v=>!v)}><Icon name="extrude" size={14}/></button>
     </span>;
   const status=!hosts&&(failureMessage||failedFeature)&&<p className="native-feature-failure" role="status">{failureMessage||'The last native edit failed.'}{canRollback&&onRollback?<> <button type="button" disabled={disabled} onClick={onRollback}>Roll back</button></>:null}</p>;
   const attention=!!currentPart&&((currentPart.references||[]).some(reference=>isBrokenReference(currentPart,reference))||currentPart.features.some(feature=>feature.id===failedFeature));
