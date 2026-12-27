@@ -165,6 +165,37 @@ impl ChatBook {
             .find(|chat| chat.id == self.active_id)
             .expect("selected chat exists")
     }
+    /// Open an empty chat, reusing one instead of filling history with blank entries.
+    fn open_new(&mut self) {
+        if self.current().messages.is_empty() {
+            return;
+        }
+        if let Some(empty) = self
+            .chats
+            .iter()
+            .find(|chat| !chat.archived && chat.messages.is_empty())
+        {
+            self.active_id = empty.id.clone();
+        } else {
+            let chat = Chat::default();
+            self.active_id = chat.id.clone();
+            self.chats.push(chat);
+        }
+    }
+    fn select(&mut self, id: &str) -> Result<()> {
+        if !self
+            .chats
+            .iter()
+            .any(|chat| chat.id == id && !chat.archived)
+        {
+            return Err(Error::domain(
+                "INVALID_REQUEST",
+                "This chat does not belong to the current project",
+            ));
+        }
+        self.active_id = id.into();
+        Ok(())
+    }
 }
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -178,6 +209,8 @@ struct State {
     active: HashMap<String, String>,
     conversations: HashMap<String, ChatBook>,
     changing_chats: HashSet<String>,
+    /// Projects whose open chat changed since their chats were last saved.
+    unsaved_selection: HashSet<String>,
     /// Plans being worked through, by chat. The chat is busy between steps too.
     running_plans: HashMap<String, PlanRun>,
     /// What was last written to each plan's file, by plan.
@@ -1265,6 +1298,72 @@ impl AgentService {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
+    /// Open a new or existing chat. Only the selection changes, so the reply does
+    /// not wait for the save: a project's chats hold every attached image, and
+    /// writing them all can take seconds.
+    async fn open_chat(
+        &self,
+        workspace: &str,
+        action: &str,
+        chat_id: Option<&str>,
+    ) -> Result<Value> {
+        if !self.inner.core.has_workspace(workspace).await {
+            return Err(Error::domain("APP_UNAVAILABLE", "Unknown workspace"));
+        }
+        // A change being saved replaces the chats when it is done, so let it finish.
+        let changing = self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .changing_chats
+            .contains(workspace);
+        let storage = if changing {
+            Some(self.inner.storage.lock().await)
+        } else {
+            None
+        };
+        let save = {
+            let mut state = self.inner.state.lock().unwrap();
+            if state.changing_chats.contains(workspace) {
+                return Err(Error::domain(
+                    "AGENT_BUSY",
+                    "Wait for the assistant to finish or stop it before changing chats",
+                ));
+            }
+            let book = state.conversations.entry(workspace.into()).or_default();
+            let previous = book.active_id.clone();
+            if action == "new" {
+                book.open_new();
+            } else {
+                book.select(
+                    chat_id.ok_or_else(|| Error::domain("INVALID_REQUEST", "Choose a chat"))?,
+                )?;
+            }
+            // One waiting save covers every change made before it starts.
+            book.active_id != previous && state.unsaved_selection.insert(workspace.into())
+        };
+        drop(storage);
+        if save {
+            let service = self.clone();
+            let workspace = workspace.to_string();
+            tokio::spawn(async move {
+                let _guard = service.inner.storage.lock().await;
+                let unsaved = service
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap()
+                    .unsaved_selection
+                    .contains(&workspace);
+                // Saving a message in the meantime saved the selection too.
+                if unsaved && let Err(error) = service.write_book(&workspace).await {
+                    eprintln!("cadpad: could not save the open chat: {error}");
+                }
+            });
+        }
+        self.conversation(workspace, None)
+    }
     pub async fn change_chat(
         &self,
         workspace: &str,
@@ -1272,6 +1371,9 @@ impl AgentService {
         chat_id: Option<&str>,
     ) -> Result<Value> {
         valid_workspace(workspace)?;
+        if matches!(action, "new" | "select") {
+            return self.open_chat(workspace, action, chat_id).await;
+        }
         self.finish_saving(workspace).await;
         if !self.inner.core.has_workspace(workspace).await {
             return Err(Error::domain("APP_UNAVAILABLE", "Unknown workspace"));
@@ -1280,9 +1382,7 @@ impl AgentService {
         let next = {
             let mut state = self.inner.state.lock().unwrap();
             if state.changing_chats.contains(workspace)
-                || (!matches!(action, "new" | "select")
-                    && !action.starts_with("fork:")
-                    && state.busy(workspace, chat_id))
+                || (!action.starts_with("fork:") && state.busy(workspace, chat_id))
             {
                 return Err(Error::domain(
                     "AGENT_BUSY",
@@ -1295,37 +1395,6 @@ impl AgentService {
                 .cloned()
                 .unwrap_or_default();
             match action {
-                "new" => {
-                    // Reuse an empty chat instead of filling history with blank entries.
-                    if !book.current().messages.is_empty() {
-                        if let Some(empty) = book
-                            .chats
-                            .iter()
-                            .find(|chat| !chat.archived && chat.messages.is_empty())
-                        {
-                            book.active_id = empty.id.clone();
-                        } else {
-                            let chat = Chat::default();
-                            book.active_id = chat.id.clone();
-                            book.chats.push(chat);
-                        }
-                    }
-                }
-                "select" => {
-                    let id =
-                        chat_id.ok_or_else(|| Error::domain("INVALID_REQUEST", "Choose a chat"))?;
-                    if !book
-                        .chats
-                        .iter()
-                        .any(|chat| chat.id == id && !chat.archived)
-                    {
-                        return Err(Error::domain(
-                            "INVALID_REQUEST",
-                            "This chat does not belong to the current project",
-                        ));
-                    }
-                    book.active_id = id.into();
-                }
                 "remove" | "restore" => {
                     let id =
                         chat_id.ok_or_else(|| Error::domain("INVALID_REQUEST", "Choose a chat"))?;
@@ -2641,15 +2710,21 @@ impl AgentService {
     }
     async fn persist_conversation(&self, workspace: &str) -> Result<()> {
         let _guard = self.inner.storage.lock().await;
-        let book = self
-            .inner
-            .state
-            .lock()
-            .unwrap()
-            .conversations
-            .get(workspace)
-            .cloned()
-            .unwrap_or_default();
+        let book = self.write_book(workspace).await?;
+        self.write_plans(workspace, &book).await;
+        Ok(())
+    }
+    /// Save a project's chats as they now stand. The caller holds `storage`.
+    async fn write_book(&self, workspace: &str) -> Result<ChatBook> {
+        let book = {
+            let mut state = self.inner.state.lock().unwrap();
+            state.unsaved_selection.remove(workspace);
+            state
+                .conversations
+                .get(workspace)
+                .cloned()
+                .unwrap_or_default()
+        };
         write_json(
             &self
                 .inner
@@ -2659,8 +2734,7 @@ impl AgentService {
             &book,
         )
         .await?;
-        self.write_plans(workspace, &book).await;
-        Ok(())
+        Ok(book)
     }
     /// Keep a readable copy of each plan in the project folder. The chat holds the
     /// plan itself, so a copy that cannot be written stops nothing.

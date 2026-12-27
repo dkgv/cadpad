@@ -1385,7 +1385,12 @@ async fn legacy_chat_migrates_and_failed_chat_save_preserves_selection() {
     let id = old["active_chat_id"].as_str().unwrap();
     std::fs::rename(root.join("conversations"), root.join("backup")).unwrap();
     std::fs::write(root.join("conversations"), b"blocked").unwrap();
-    assert!(service.change_chat(&ws, "new", None).await.is_err());
+    assert!(
+        service
+            .change_chat(&ws, "remove", Some(id))
+            .await
+            .is_err()
+    );
     assert_eq!(
         service.conversation(&ws, None).unwrap()["active_chat_id"],
         id
@@ -1398,11 +1403,21 @@ async fn legacy_chat_migrates_and_failed_chat_save_preserves_selection() {
         service.change_chat(&ws, "select", Some(id)).await.unwrap()["messages"],
         old["messages"]
     );
-    let stored: Value = serde_json::from_slice(
-        &std::fs::read(root.join("conversations").join(format!("{ws}.json"))).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(stored["chats"].as_array().unwrap().len(), 2);
+    // Opening a chat replies before it is saved.
+    let path = root.join("conversations").join(format!("{ws}.json"));
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            if stored["active_id"] == id
+                && stored["chats"].as_array().is_some_and(|chats| chats.len() == 2)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the open chat is saved");
 }
 
 // Run in a child process so a synchronous mutex deadlock is bounded, and the
