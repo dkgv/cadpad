@@ -93,18 +93,23 @@ function exclusiveDock(node:DockNode,expanded:ToolTab[],side:'left'|'right',loca
 }
 function restore(project:Project,known:Set<string>):Layout{
   const fallback=fresh(project);
+  // Dragged sizes outlive a saved layout that cannot otherwise be reused.
+  let kept=fallback;
   try{
     const text=localStorage.getItem(key)??localStorage.getItem('cadpad.dock-layout.v1');if(!text||text.length>64000)return fallback;
     const saved=JSON.parse(text) as Layout;
+    const leftWidth=Number.isFinite(saved.leftWidth)?Math.max(220,Math.min(640,saved.leftWidth)):320,rightWidth=Number.isFinite(saved.rightWidth)?Math.max(220,Math.min(640,saved.rightWidth)):320;
+    const sectionWeights=saved.sectionWeights&&typeof saved.sectionWeights==='object'?Object.fromEntries(Object.entries(saved.sectionWeights).filter(([id,value])=>toolIds.includes(id as ToolTab)&&Number.isFinite(value)&&Number(value)>0).map(([id,value])=>[id,Number(value)])) as Partial<Record<ToolTab,number>>:{};
+    kept={...fallback,leftWidth,rightWidth,sectionWeights};
     const documents=Array.isArray(saved.documents)?saved.documents.filter(doc=>!doc.pending&&!doc.kind&&typeof doc.id==='string'&&typeof doc.name==='string'&&/^[\w-]+$/.test(doc.id)&&known.has(doc.workspace)&&(saved.projectWorkspace?known.has(saved.projectWorkspace):doc.workspace===project.workspace_id)).slice(0,32):[];
     const base=fallback.documents[0];
     const savedRoot=documents.find(doc=>doc.workspace===project.workspace_id&&!doc.modelEntry);
-    if(saved.projectWorkspace&&!documents.some(doc=>doc.workspace===project.workspace_id)&&!(base.projectHome&&saved.projectWorkspace===project.workspace_id))return fallback;
+    if(saved.projectWorkspace&&!documents.some(doc=>doc.workspace===project.workspace_id)&&!(base.projectHome&&saved.projectWorkspace===project.workspace_id))return kept;
     const home=base.projectHome?{...base,id:savedRoot?.id??base.id}:undefined;
     const tabs=home?documents.filter(doc=>doc.workspace!==home.workspace||doc.modelEntry):documents;
     const canvas=validateDock(saved.canvas,new Set(tabs.map(doc=>doc.id)));
     const seen=new Set<string>(),left=validateDock(saved.left,new Set(toolIds),0,seen),right=validateDock(saved.right,new Set(toolIds),0,seen);
-    if(!canvas)return fallback;
+    if(!canvas)return kept;
     let expanded=(Array.isArray(saved.expanded)?saved.expanded:(left?groups(left):[]).concat(right?groups(right):[]).map(g=>g.active)).filter(id=>toolIds.includes(id as ToolTab)) as ToolTab[];
     let locations=saved.locations||{};
     const leftNorm=exclusiveDock(left??group(['model']),expanded,'left',locations);
@@ -112,14 +117,13 @@ function restore(project:Project,known:Set<string>):Layout{
     const rightNorm=exclusiveDock(right??group(['assistant']),expanded,'right',locations);
     expanded=rightNorm.expanded;locations=rightNorm.locations;
     expanded=[...new Set([...expanded,...groups(leftNorm.node).concat(groups(rightNorm.node)).filter(pane=>pane.tabs.length===1).flatMap(pane=>pane.tabs as ToolTab[])])];
-    const sectionWeights=saved.sectionWeights&&typeof saved.sectionWeights==='object'?Object.fromEntries(Object.entries(saved.sectionWeights).filter(([id,value])=>toolIds.includes(id as ToolTab)&&Number.isFinite(value)&&Number(value)>0).map(([id,value])=>[id,Number(value)])) as Partial<Record<ToolTab,number>>:{};
-    const sidebar={left:leftNorm.node,right:rightNorm.node,leftWidth:Number.isFinite(saved.leftWidth)?Math.max(220,Math.min(640,saved.leftWidth)):320,rightWidth:Number.isFinite(saved.rightWidth)?Math.max(220,Math.min(640,saved.rightWidth)):320,expanded,locations,sectionWeights};
+    const sidebar={left:leftNorm.node,right:rightNorm.node,leftWidth,rightWidth,expanded,locations,sectionWeights};
     const used=new Set(groups(canvas).flatMap(g=>g.tabs));
     const restored:DocumentTab[]=tabs.filter(doc=>used.has(doc.id)).map(doc=>({...doc,projectHome:false,opening:false,checkingSource:false,name:modelTabTitle(undefined,doc.name,doc.modelEntry)}));
     if(home)restored.unshift(home);
     if(!restored.length)return {...fallback,...sidebar};
     return {...sidebar,projectWorkspace:saved.projectWorkspace??project.workspace_id,canvas,documents:restored,focus:groups(canvas).some(g=>g.active===saved.focus)?saved.focus:groups(canvas).map(g=>g.active).find(Boolean)??restored[0].id};
-  }catch{return fallback;}
+  }catch{return kept;}
 }
 /** Windows and Linux have the menu in the same row. */
 function HeaderRow({onError,children}:{onError:(error:unknown)=>void;children:React.ReactNode}){

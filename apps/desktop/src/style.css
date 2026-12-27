@@ -762,6 +762,9 @@ details.step-summary{border-color:var(--line)}
 /* --hover matches the toolbar behind these, so tint from the text and selection colors instead. */
 .viewport-tools button:hover:not(:disabled){background:color-mix(in srgb,var(--text) 10%,transparent)}
 .viewport-tools button.active:hover:not(:disabled),.viewport-tools button[aria-pressed=true]:hover:not(:disabled){background:color-mix(in srgb,var(--blue) 14%,var(--selected))}
+.viewport-tools button,.viewport-tools .native-picker{gap:4px;padding:4px 6px}
+.viewport-tools svg{width:14px;height:14px}.viewport-tools .native-picker>svg{width:9px;height:9px}
+.viewport-tools .tool-group{gap:1px;padding-left:4px}.viewport-tools .tool-divider{flex:none;margin:0 2px}
 
 .library-part-link>svg{flex:none}
 .library-part-match{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px;font-weight:400;color:var(--muted)}
