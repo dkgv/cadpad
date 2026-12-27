@@ -34,6 +34,7 @@ import {toggleGridVisible,useGridVisible} from './grid-preference';
 import {StatusBar} from './status-bar';
 import {AppAlert} from './app-alert';
 import {Toast} from './toast';
+import {forgetAllDeleted,forgetDeleted,lastDeleted,rememberDeleted,showDeletionNote,useCanRestore,useDeletionNote,type DeletedModel} from './deleted-models';
 import {ConfirmDialog} from './confirm-dialog';
 import {ProjectExplorer} from './explorer';
 import {ModelTimelineDialog} from './model-timeline';
@@ -2164,6 +2165,76 @@ export function App({host}:{host?:SessionHost}={}) {
     await hostRef.current.onOpenModel(entry,resolved,externalReloadTask.current,preview);
   }
   openModelRef.current=openModelEntry;
+  const deletionProject=host?.projectWorkspace||project?.model_parent||project?.workspace_id;
+  const canRestore=useCanRestore(deletionProject),deletionNote=useDeletionNote();
+  const restoring=useRef(false);
+  const cleansTrash=(!host||host.chrome)&&!!project?.external_tracking;
+  // Housekeeping: deleted models past their time go when the project opens.
+  useEffect(()=>{if(cleansTrash&&deletionProject)void invoke('clean_project_trash',{workspace:deletionProject}).catch(()=>{});},[cleansTrash,deletionProject]);
+  /** Explorer → Rename…. An open tab reloads the file, so its Undo covers the new name too. */
+  async function renameModel(path:string,name:string){
+    const root=deletionProject;if(!root)return;
+    if(hostRef.current?.modelUnsaved?.(path))throw new Error('This model has unsaved changes. Save it before you rename it.');
+    await invoke('rename_project_model',{workspace:root,path,name});
+    resetSourceCatalogCache();
+  }
+  /** Explorer → Delete Model. The file moves to the project's trash, so Undo can bring it back. */
+  async function deleteModel(path:string,name:string){
+    const root=deletionProject;if(!root)return;
+    if(hostRef.current?.modelUnsaved?.(path)){setError(`${name} has unsaved changes. Save it before you delete it.`);return;}
+    try{
+      const {trash,used_by}=await invoke<{trash:string;path:string;used_by:string[]}>('trash_project_model',{workspace:root,path});
+      const deleted={trash,path,name,at:Date.now()};
+      rememberDeleted(root,deleted);
+      hostRef.current?.closeModel?.(path);
+      resetSourceCatalogCache();
+      const users=used_by.length===1?`${used_by[0]} uses it and can’t build without it.`:used_by.length?`${used_by.length} models use it and can’t build without it.`:'';
+      showDeletionNote({project:root,message:`Deleted ${name}.${users?` ${users}`:''}`,deleted});
+    }catch(e){setError(message(e));}
+  }
+  const [trashCount,setTrashCount]=useState<number|null>(null),[confirmTrash,setConfirmTrash]=useState(false),[emptyingTrash,setEmptyingTrash]=useState(false);
+  useEffect(()=>{
+    if(!providerOpen)return;
+    let active=true;setTrashCount(null);
+    if(deletionProject&&project?.external_tracking)invoke<number>('project_trash_count',{workspace:deletionProject}).then(count=>{if(active&&typeof count==='number')setTrashCount(count);}).catch(()=>{});
+    return()=>{active=false;};
+  },[providerOpen,deletionProject,project?.external_tracking]);
+  async function emptyTrash(){
+    const root=deletionProject;if(!root||emptyingTrash)return;
+    setEmptyingTrash(true);
+    try{
+      const removed=await invoke<number>('empty_project_trash',{workspace:root});
+      forgetAllDeleted(root);setTrashCount(0);
+      setNotice(`Permanently deleted ${removed===1?'1 model':`${removed} models`}.`);
+    }catch(e){setError(message(e));}finally{setEmptyingTrash(false);setConfirmTrash(false);}
+  }
+  async function restoreDeleted(root:string,deleted:DeletedModel){
+    if(restoring.current)return;
+    restoring.current=true;
+    try{
+      const {path}=await invoke<{path:string}>('restore_project_model',{workspace:root,trash:deleted.trash,path:deleted.path});
+      forgetDeleted(root,deleted);
+      resetSourceCatalogCache();
+      showDeletionNote({project:root,message:path===deleted.path?`Restored ${deleted.name}.`:`Restored ${deleted.name} as ${path}, because its old file name is in use.`});
+    }catch(e){
+      // Emptied outside Cadpad: drop it, or Undo would stop here every time.
+      if(/no longer in/i.test(message(e)))forgetDeleted(root,deleted);
+      showDeletionNote(null);
+      setError(message(e));
+    }finally{restoring.current=false;}
+  }
+  /** Undo whichever came last: deleting a model, or a change to the open model. */
+  async function undoLatest(){
+    const root=deletionProject,deleted=lastDeleted(root);
+    const canUndo=!!project?.activity.some(job=>job.state==='succeeded');
+    if(root&&deleted){
+      const changed=canUndo&&project?await invoke<number|null>('undo_time',{workspace:project.workspace_id}).catch(()=>null):null;
+      if(!changed||changed<=deleted.at){await restoreDeleted(root,deleted);return;}
+    }
+    if(!working&&canUndo)void run('undo');
+  }
+  const deletionToast=deletionNote&&deletionNote.project===deletionProject?<Toast key={deletionNote.message} message={deletionNote.message}
+    action={deletionNote.deleted&&{label:'Undo',onClick:()=>void restoreDeleted(deletionNote.project,deletionNote.deleted!)}} onDismiss={()=>showDeletionNote(null)}/>:null;
   focusRevision.current=host?.focusWorkspace&&focusProject?.workspace_id===host.focusWorkspace?focusProject.revision:project?.revision||'';
   async function saveExport(args:{workspace:string;revision:string;format:string;handle?:string;poseVersion?:number}){
     if(exporting.current)return;
@@ -2601,7 +2672,7 @@ export function App({host}:{host?:SessionHost}={}) {
       case 'export-stl':void download('STL');break;
       case 'export-3mf':setExportPreset('3MF');setExportFailure('');setExportOpen(true);break;
       case 'publish':void publishModel();break;
-      case 'undo':if(document.activeElement?.matches('input:not([type=range]):not([type=checkbox]),textarea,[contenteditable=true]')){document.execCommand?.('undo');}else if(!working&&project?.activity.some(job=>job.state==='succeeded'))void run('undo');break;
+      case 'undo':if(document.activeElement?.matches('input:not([type=range]):not([type=checkbox]),textarea,[contenteditable=true]')){document.execCommand?.('undo');}else void undoLatest();break;
       case 'select-face':setSelectionMode('face');break;case 'select-edge':setSelectionMode('edge');break;case 'select-part':setSelectionMode('part');break;
       case 'select-fill':setFillSelection(value=>!value);break;
       case 'scope-selected':setScope('selected');break;case 'scope-pinned':setScope('pinned');break;case 'scope-all':setScope('all');break;
@@ -2623,7 +2694,7 @@ export function App({host}:{host?:SessionHost}={}) {
     const refresh=()=>setEditing(!!document.activeElement?.matches('input:not([type=range]):not([type=checkbox]),textarea,[contenteditable=true]'));
     document.addEventListener('focusin',refresh);document.addEventListener('focusout',refresh);return()=>{document.removeEventListener('focusin',refresh);document.removeEventListener('focusout',refresh);};
   },[]);
-  useEffect(()=>{if(host&&!host.active)return;void invoke('update_native_menu',{status:{has_project:!!project,has_parts:!!project?.model.parts.length,working,busy,can_undo:!!project?.activity.some(job=>job.state==='succeeded'),editing,dimensions,grid:gridVisible,advanced:advancedView,document_name:project?.name||'Untitled',inspector:panel,model_browser_open:modelOpen,motion_panel_open:motionOpen,has_selection:!!selection,has_hidden_parts:!!hidden.size,selection_mode:selectionMode,fill_selection:fillSelection,dimension_scope:scope,workspaces:workspaces.filter(ws=>!ws.model_parent).map(ws=>({id:ws.workspace_id,name:ws.name,selected:ws.workspace_id===(project?.model_parent||project?.workspace_id),running:!!ws.running}))}}).catch(e=>setError(message(e)));},[project?.workspace_id,project?.name,project?.revision,project?.model.parts.length,working,busy,editing,dimensions,gridVisible,advancedView,panel,modelOpen,motionOpen,selection,hidden,selectionMode,fillSelection,scope,workspaces,host?.active]);
+  useEffect(()=>{if(host&&!host.active)return;void invoke('update_native_menu',{status:{has_project:!!project,has_parts:!!project?.model.parts.length,working,busy,can_undo:!!project?.activity.some(job=>job.state==='succeeded'),can_restore:canRestore,editing,dimensions,grid:gridVisible,advanced:advancedView,document_name:project?.name||'Untitled',inspector:panel,model_browser_open:modelOpen,motion_panel_open:motionOpen,has_selection:!!selection,has_hidden_parts:!!hidden.size,selection_mode:selectionMode,fill_selection:fillSelection,dimension_scope:scope,workspaces:workspaces.filter(ws=>!ws.model_parent).map(ws=>({id:ws.workspace_id,name:ws.name,selected:ws.workspace_id===(project?.model_parent||project?.workspace_id),running:!!ws.running}))}}).catch(e=>setError(message(e)));},[canRestore,project?.workspace_id,project?.name,project?.revision,project?.model.parts.length,working,busy,editing,dimensions,gridVisible,advancedView,panel,modelOpen,motionOpen,selection,hidden,selectionMode,fillSelection,scope,workspaces,host?.active]);
   useEffect(()=>{
     const dialog=settingsDialog.current;if(!dialog)return;
     if(providerOpen&&!dialog.open)dialog.showModal();else if(!providerOpen&&dialog.open)dialog.close();
@@ -2903,7 +2974,7 @@ export function App({host}:{host?:SessionHost}={}) {
             {!host&&<PanelResizeHandle panel="model" value={panelSizes.model} onChange={value=>resizePanel('model',value)}/>}
             {!host&&<header className="dock-heading"><strong>Explorer</strong><button className="icon-button" aria-label="Close Explorer" onClick={()=>{setModelOpen(false);requestAnimationFrame(()=>document.getElementById('tab-model')?.focus());}}><Icon name="close" size={16}/></button></header>}
             <div className="model-browser-content">
-          {explorer?<ProjectExplorer catalogWorkspace={host?.chrome?project?.workspace_id:undefined} catalogRevision={host?.chrome?project?.revision:undefined} activeModel={host?.chrome?host.focusModelEntry:host?.modelEntry} openingModel={host?.openingModel} tree={nativeExplorer?<NativeAuthoring workspace={explorer.workspace_id} revision={explorer.revision} selectedInstances={explorerSelectedParts} disabled={working} failedFeature={nativeJobFailure(explorer.activity).feature} failureMessage={nativeJobFailure(explorer.activity).message} canRollback={!!explorer.activity.some(job=>job.state==='succeeded')} canUndo={!!explorer.activity.some(job=>job.state==='succeeded')} onRollback={()=>void run('undo')} onUndo={()=>void run('undo')} onEdit={args=>void run('edit_native',args)} onParameter={(name,value,unit)=>void run('parameter',{parameter:name,value,unit})} onOpenModel={(entry,builder)=>void openModelEntry(entry,builder)}/>:null} selectionPanel={explorerSelection?<div><p className="selection-name">{explorer.model.parts.find(part=>part.instance_id===explorerSelection.instance_id)?.name||explorerSelection.instance_id}<span>{explorerSelection.entity_id.startsWith('part:')?'Object':selectedMesh&&explorerSelection.entity_id.startsWith('face:')?'Surface':humanLabel(explorerSelection.entity_id.split(':')[0])}</span></p>{selectedMesh&&<p className="muted">Measured from STL triangles.</p>}{inspectStatus?<><p className="muted">{inspectStatus}</p><button disabled={working} onClick={()=>run('rebuild')}>Rebuild as new revision</button></>:<> <PropertySummary inspection={properties}/> {!selectedMesh&&['face','edge'].some(kind=>explorerSelection.entity_id.startsWith(`${kind}:`))&&<button disabled={historyTraceBusy||working} onClick={()=>void traceSelectedHistory()}>{historyTraceBusy?'Tracing CAD history…':'Trace CAD history'}</button>}{properties?.entities?.[0]?.history_references?.length?<ul className="history-reference-list">{properties.entities[0].history_references.map(reference=><li key={reference.name}><code>{reference.name}</code><small>{reference.positional?'Positional name · exact hash required':reference.basis.replaceAll('_',' ')}</small></li>)}</ul>:properties?.entities?.[0]?.history_references_status==='unavailable'&&<p className="muted">{properties.entities[0].history_references_reason||'No reliable history name is available.'}</p>}</>}</div>:undefined} workspace={explorer.workspace_id} revision={explorer.revision} builderDisabled={modelPickerBusy} onChooseBuilder={(entry,builder,keep)=>void openModelEntry(entry,builder,!keep)} revealFolder={revealFolder} onFolderRevealed={()=>setRevealFolder(null)} onReferenceFolder={referenceFolder} onNewModel={path=>void openModelEntry(path,path.endsWith('.cadpad')?'$native':'model')} onUpgradeLegacy={()=>void openMigrationPlan()} onModelHistory={(workspace,model)=>setTimelineModel({workspace,model})} parts={generatedProjectView&&explorer.workspace_id===project?.workspace_id&&!host?.focusModelEntry?[]:explorer.model.parts} parameters={Object.entries(explorer.parameters).map(([name,p])=><ParameterControl key={`${explorer.revision}:${name}`} name={name} label={humanLabel(name)} value={p.value} unit={p.unit} minimum={p.minimum} maximum={p.maximum} description={p.description} disabled={working} onCommit={value=>run('parameter',{parameter:name,value,unit:p.unit})}/>)} selected={explorerSelectedParts} selectedModels={explorerSelectedModels} hidden={hidden} onShowAll={showAllParts} onSelect={id=>{const entity={revision:explorer.revision,instance_id:id,entity_id:'part:0'};if(viewer.current?.hasScene(explorer.workspace_id,explorer.revision))viewer.current.select(id);else window.dispatchEvent(new CustomEvent('cadpad-canvas-select',{detail:{workspace:explorer.workspace_id,revision:explorer.revision,instanceId:id}}));setSelection(entity);}} onToggleVisibility={id=>{const current=hiddenIntent.current;if(!current.has(id)&&current.size>0&&explorer.model.parts.every(part=>part.instance_id===id||current.has(part.instance_id)))return;const next=new Set(current);if(next.has(id))next.delete(id);else next.add(id);applyVisibility(next);window.dispatchEvent(new CustomEvent('cadpad-canvas-visibility',{detail:{workspace:explorer.workspace_id,hidden:[...next]}}));}}/>:<div className="panel-empty"><h3>No project open</h3><p>Open a project to browse its models and parts.</p><button disabled={working} onClick={()=>open('open_project')}>Open a project</button></div>}
+          {explorer?<ProjectExplorer catalogWorkspace={host?.chrome?project?.workspace_id:undefined} catalogRevision={host?.chrome?project?.revision:undefined} activeModel={host?.chrome?host.focusModelEntry:host?.modelEntry} openingModel={host?.openingModel} tree={nativeExplorer?<NativeAuthoring workspace={explorer.workspace_id} revision={explorer.revision} selectedInstances={explorerSelectedParts} disabled={working} failedFeature={nativeJobFailure(explorer.activity).feature} failureMessage={nativeJobFailure(explorer.activity).message} canRollback={!!explorer.activity.some(job=>job.state==='succeeded')} canUndo={!!explorer.activity.some(job=>job.state==='succeeded')} onRollback={()=>void run('undo')} onUndo={()=>void run('undo')} onEdit={args=>void run('edit_native',args)} onParameter={(name,value,unit)=>void run('parameter',{parameter:name,value,unit})} onOpenModel={(entry,builder)=>void openModelEntry(entry,builder)}/>:null} selectionPanel={explorerSelection?<div><p className="selection-name">{explorer.model.parts.find(part=>part.instance_id===explorerSelection.instance_id)?.name||explorerSelection.instance_id}<span>{explorerSelection.entity_id.startsWith('part:')?'Object':selectedMesh&&explorerSelection.entity_id.startsWith('face:')?'Surface':humanLabel(explorerSelection.entity_id.split(':')[0])}</span></p>{selectedMesh&&<p className="muted">Measured from STL triangles.</p>}{inspectStatus?<><p className="muted">{inspectStatus}</p><button disabled={working} onClick={()=>run('rebuild')}>Rebuild as new revision</button></>:<> <PropertySummary inspection={properties}/> {!selectedMesh&&['face','edge'].some(kind=>explorerSelection.entity_id.startsWith(`${kind}:`))&&<button disabled={historyTraceBusy||working} onClick={()=>void traceSelectedHistory()}>{historyTraceBusy?'Tracing CAD history…':'Trace CAD history'}</button>}{properties?.entities?.[0]?.history_references?.length?<ul className="history-reference-list">{properties.entities[0].history_references.map(reference=><li key={reference.name}><code>{reference.name}</code><small>{reference.positional?'Positional name · exact hash required':reference.basis.replaceAll('_',' ')}</small></li>)}</ul>:properties?.entities?.[0]?.history_references_status==='unavailable'&&<p className="muted">{properties.entities[0].history_references_reason||'No reliable history name is available.'}</p>}</>}</div>:undefined} workspace={explorer.workspace_id} revision={explorer.revision} builderDisabled={modelPickerBusy} onChooseBuilder={(entry,builder,keep)=>void openModelEntry(entry,builder,!keep)} revealFolder={revealFolder} onFolderRevealed={()=>setRevealFolder(null)} onReferenceFolder={referenceFolder} onNewModel={path=>void openModelEntry(path,path.endsWith('.cadpad')?'$native':'model')} onRenameModel={renameModel} onModelNames={host?.onModelNames} onDeleteModel={(path,name)=>void deleteModel(path,name)} onUpgradeLegacy={()=>void openMigrationPlan()} onModelHistory={(workspace,model)=>setTimelineModel({workspace,model})} parts={generatedProjectView&&explorer.workspace_id===project?.workspace_id&&!host?.focusModelEntry?[]:explorer.model.parts} parameters={Object.entries(explorer.parameters).map(([name,p])=><ParameterControl key={`${explorer.revision}:${name}`} name={name} label={humanLabel(name)} value={p.value} unit={p.unit} minimum={p.minimum} maximum={p.maximum} description={p.description} disabled={working} onCommit={value=>run('parameter',{parameter:name,value,unit:p.unit})}/>)} selected={explorerSelectedParts} selectedModels={explorerSelectedModels} hidden={hidden} onShowAll={showAllParts} onSelect={id=>{const entity={revision:explorer.revision,instance_id:id,entity_id:'part:0'};if(viewer.current?.hasScene(explorer.workspace_id,explorer.revision))viewer.current.select(id);else window.dispatchEvent(new CustomEvent('cadpad-canvas-select',{detail:{workspace:explorer.workspace_id,revision:explorer.revision,instanceId:id}}));setSelection(entity);}} onToggleVisibility={id=>{const current=hiddenIntent.current;if(!current.has(id)&&current.size>0&&explorer.model.parts.every(part=>part.instance_id===id||current.has(part.instance_id)))return;const next=new Set(current);if(next.has(id))next.delete(id);else next.add(id);applyVisibility(next);window.dispatchEvent(new CustomEvent('cadpad-canvas-visibility',{detail:{workspace:explorer.workspace_id,hidden:[...next]}}));}}/>:<div className="panel-empty"><h3>No project open</h3><p>Open a project to browse its models and parts.</p><button disabled={working} onClick={()=>open('open_project')}>Open a project</button></div>}
 
         </div>
             {timelineModel&&<ModelTimelineDialog key={JSON.stringify(timelineModel)} workspace={timelineModel.workspace} model={timelineModel.model} restoreWorkspace={explorer?.workspace_id} busy={working||jobRunning(explorer?.workspace_id)} onRestore={target=>void run('restore_checkpoint',{target})} onClose={()=>setTimelineModel(null)}/>}
@@ -3220,7 +3291,7 @@ export function App({host}:{host?:SessionHost}={}) {
   }}/>;
   const dialogs=(<>{error&&<AppAlert message={error} active={!host||host.active||host.chrome} onDismiss={()=>setError('')}/>}{(!host||host.active)&&(exportMessage?<Toast message={exportMessage}/>:notice&&<Toast message={notice} onDismiss={()=>setNotice('')}/>)}</>);
   const migrationDialog=(migrationState&&<MigrationAssistant scan={migrationState.scan} initialStage={migrationState.stage} busy={migrationBusy} error={migrationError} onDismiss={dismissMigration} onStartMigration={options=>void startMigration(options)}/>);
-  const providerDialog=(<SettingsDialog
+  const providerDialog=(<><SettingsDialog
       open={providerOpen}
       dialogRef={settingsDialog}
       agentBackend={agentBackend}
@@ -3228,6 +3299,7 @@ export function App({host}:{host?:SessionHost}={}) {
       apiKey={apiKey}
       savingProvider={savingProvider}
       cleaningCache={cleaningCache}
+      trashCount={trashCount}
       providerSettings={providerSettings}
       cloudSettings={cloudSettings}
       cloudAccount={cloudAccount}
@@ -3250,10 +3322,11 @@ export function App({host}:{host?:SessionHost}={}) {
       onRevokeDevice={device=>void revokeCloudDevice(device)}
       onRecheck={()=>invoke<AgentSettings>('agent_settings').then(setProviderSettings).catch(error=>setError(message(error)))}
       onCleanCache={()=>void cleanCache()}
+      onEmptyTrash={()=>setConfirmTrash(true)}
       onExternalOpen={setSettingsOpen}
       onDisconnect={sessionId=>invoke('disconnect_external',{sessionId}).catch(e=>setError(message(e)))}
       onError={setError}
-    />);
+    />{confirmTrash&&<ConfirmDialog title="Empty trash?" message={`${trashCount===1?'1 deleted model':`${trashCount} deleted models`} in this project will be removed for good. This can’t be undone.`} confirmLabel={emptyingTrash?'Emptying…':'Empty trash'} busy={emptyingTrash} onConfirm={()=>void emptyTrash()} onCancel={()=>setConfirmTrash(false)}/>}</>);
   if(host)return <>
     {host.chrome&&createPortal(headerBar,host.header)}
     {host.chrome&&createPortal(activityRail,host.rail)}
@@ -3264,6 +3337,7 @@ export function App({host}:{host?:SessionHost}={}) {
     {host.chrome&&createPortal(assistantPanel,host.tools.assistant)}
     {host.chrome&&exportDialog}{publishDialog}
     {host.chrome&&cloudDialog}
+    {host.chrome&&deletionToast}
     {host.chrome&&exportNote&&createPortal(<Toast message={exportNote} onDismiss={()=>setExportNote('')}/>,document.body)}
     {host.chrome&&host.status&&createPortal(statusIndicator,host.status)}
     {host.active&&host.visible&&host.status&&createPortal(modelStatus,host.status)}
@@ -3291,6 +3365,6 @@ export function App({host}:{host?:SessionHost}={}) {
       {assistantPanel}
     </main>
     <StatusBar>{statusIndicator}{modelStatus}</StatusBar>
-    {externalReview}{dialogs}{quickModel}{exportDialog}{publishDialog}{cloudDialog}{exportNote&&<Toast message={exportNote} onDismiss={()=>setExportNote('')}/>}{restoreDialog}{providerDialog}{migrationDialog}
+    {externalReview}{dialogs}{quickModel}{exportDialog}{publishDialog}{cloudDialog}{deletionToast}{exportNote&&<Toast message={exportNote} onDismiss={()=>setExportNote('')}/>}{restoreDialog}{providerDialog}{migrationDialog}
   </div>;
 }

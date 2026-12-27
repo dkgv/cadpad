@@ -1489,11 +1489,92 @@ pub async fn create_project_model(
     core: State<'_, Core>,
     workspace: String,
     path: String,
+    name: Option<String>,
 ) -> Result<Value, Value> {
-    core.create_model(workspace, path)
+    core.create_model(workspace, path, name)
         .await
         .map(|path| json!({ "path": path }))
         .map_err(error_value_owned)
+}
+
+#[tauri::command]
+pub async fn rename_project_model(
+    core: State<'_, Core>,
+    workspace: String,
+    path: String,
+    name: String,
+) -> Result<(), Value> {
+    core.rename_model(&workspace, path, &name)
+        .await
+        .map_err(error_value_owned)
+}
+
+#[tauri::command]
+pub async fn trash_project_model(
+    core: State<'_, Core>,
+    workspace: String,
+    path: String,
+) -> Result<Value, Value> {
+    core.trash_model(&workspace, path)
+        .await
+        .map(|trashed| json!(trashed))
+        .map_err(error_value_owned)
+}
+
+#[tauri::command]
+pub async fn restore_project_model(
+    core: State<'_, Core>,
+    workspace: String,
+    trash: String,
+    path: String,
+) -> Result<Value, Value> {
+    core.restore_model(&workspace, trash, path)
+        .await
+        .map(|path| json!({ "path": path }))
+        .map_err(error_value_owned)
+}
+
+#[tauri::command]
+pub async fn clean_project_trash(core: State<'_, Core>, workspace: String) -> Result<(), Value> {
+    core.clean_trash(&workspace)
+        .await
+        .map_err(error_value_owned)
+}
+
+#[tauri::command]
+pub async fn project_trash_count(
+    core: State<'_, Core>,
+    workspace: String,
+) -> Result<usize, Value> {
+    core.trash_count(&workspace)
+        .await
+        .map_err(error_value_owned)
+}
+
+#[tauri::command]
+pub async fn empty_project_trash(
+    core: State<'_, Core>,
+    workspace: String,
+) -> Result<usize, Value> {
+    core.empty_trash(&workspace)
+        .await
+        .map_err(error_value_owned)
+}
+
+#[tauri::command]
+pub async fn missing_project_files(
+    core: State<'_, Core>,
+    workspace: String,
+    paths: Vec<String>,
+) -> Result<Vec<String>, Value> {
+    core.missing_files(&workspace, paths)
+        .await
+        .map_err(error_value_owned)
+}
+
+#[tauri::command]
+pub async fn undo_time(core: State<'_, Core>, workspace: String) -> Result<Option<u64>, Value> {
+    core.undo_time(&workspace).await.map_err(error_value_owned)
 }
 
 #[tauri::command]

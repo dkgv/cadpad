@@ -78,6 +78,8 @@ type Props={
   apiKey:string;
   savingProvider:boolean;
   cleaningCache:boolean;
+  /** Deleted models kept by the open project; null without a saved project. */
+  trashCount:number|null;
   providerSettings:AgentSettings|null;
   cloudSettings:CloudSettings|null;
   cloudAccount:CloudAccount|null;
@@ -100,14 +102,15 @@ type Props={
   onRevokeDevice?:(device:CloudDevice)=>void;
   onRecheck:()=>void;
   onCleanCache:()=>void;
+  onEmptyTrash:()=>void;
   onExternalOpen:(open:boolean)=>void;
   onDisconnect:(sessionId:string)=>void;
   onError:(message:string)=>void;
 };
 
 export function SettingsDialog({
-  open,dialogRef,agentBackend,modelId,apiKey,savingProvider,cleaningCache,providerSettings,cloudSettings,cloudAccount,cloudDevices=null,cloudDevicesLoading=false,revokingDeviceId=null,signingInCloud,mcpSettings,models,
-  onClose,onBackend,onModel,onApiKey,onSave,onSaveTurnTimeout,onSaveMaxReplyTokens,onForgetKey,onSignInCloud,onForgetCloudKey,onRevokeDevice,onRecheck,onCleanCache,onExternalOpen,onDisconnect,onError,
+  open,dialogRef,agentBackend,modelId,apiKey,savingProvider,cleaningCache,trashCount,providerSettings,cloudSettings,cloudAccount,cloudDevices=null,cloudDevicesLoading=false,revokingDeviceId=null,signingInCloud,mcpSettings,models,
+  onClose,onBackend,onModel,onApiKey,onSave,onSaveTurnTimeout,onSaveMaxReplyTokens,onForgetKey,onSignInCloud,onForgetCloudKey,onRevokeDevice,onRecheck,onCleanCache,onEmptyTrash,onExternalOpen,onDisconnect,onError,
 }:Props){
   const [copied,setCopied]=useState(false);
   const [tab,setTab]=useState<SettingsTab>('agent');
@@ -320,6 +323,13 @@ export function SettingsDialog({
             </header>
             <div className="settings-row-action">
               <button type="button" disabled={cleaningCache} onClick={onCleanCache}>{cleaningCache?'Cleaning cache…':'Clean cache'}</button>
+            </div>
+            <header className="settings-section-header">
+              <p className="settings-trash">{trashCount===null?'Open a saved project to see its deleted models.'
+                :trashCount?`This project keeps ${trashCount===1?'1 deleted model':`${trashCount} deleted models`}. Each one is removed after 30 days.`:'This project has no deleted models.'}</p>
+            </header>
+            <div className="settings-row-action">
+              <button type="button" disabled={!trashCount} onClick={onEmptyTrash}>Empty trash…</button>
             </div>
           </section>
         </div>

@@ -395,6 +395,43 @@ test('quick open finds files, folders, models and outputs and reveals them in Mo
   }finally{await act(async()=>root.unmount());}
 });
 
+test('New Model derives the file name from the name, and Delete Model names the file',async()=>{
+  const root=createRoot(document.getElementById('root'));
+  const deleted=[],renamed=[],mock=project('naming');
+  try{
+    calls.length=0;
+    const props={mock,workspace:'ws',onOpen:()=>{},onNewModel:()=>{},onRenameModel:async(file,name)=>{renamed.push([file,name]);},onDeleteModel:(file,name)=>deleted.push([file,name])};
+    await act(async()=>root.render(React.createElement(NativeModelsTree,props)));
+    await act(async()=>root.render(React.createElement(NativeModelsTree,{...props,newItem:{kind:'model',token:1}})));
+    const input=document.querySelector('[aria-label="New model name"]');
+    assert.equal(input.value,'Untitled');
+    const enter=()=>act(async()=>input.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Enter',bubbles:true})));
+    await typeInto(input,'///');
+    await enter();
+    assert.equal(calls.some(call=>call[0]==='create_project_model'),false,'a name without letters is refused');
+    await typeInto(input,'String_clamp_alternative.cadpad');
+    assert.equal(document.querySelector('.draft-file-name').textContent,'string_clamp_alternative.cadpad');
+    await enter();
+    assert.deepEqual(calls.find(call=>call[0]==='create_project_model')[1],{workspace:'ws',path:'string_clamp_alternative.cadpad',name:'String clamp alternative'});
+    const rightClick=needle=>act(async()=>rowOf(needle).dispatchEvent(new dom.window.MouseEvent('contextmenu',{bubbles:true,cancelable:true})));
+    const item=()=>[...document.querySelectorAll('.explorer-menu [role=menuitem]')].find(node=>node.textContent==='Delete Model');
+    await click(rowOf('|cad').querySelector('[data-native-row]'));
+    await rightClick('cad/frame.cadpad');
+    await click(item());
+    assert.deepEqual(deleted,[['cad/frame.cadpad','Frame']]);
+    assert.equal(document.querySelector('.explorer-menu'),null);
+    await rightClick('cad/frame.cadpad');
+    await click([...document.querySelectorAll('.explorer-menu [role=menuitem]')].find(node=>node.textContent==='Rename…'));
+    const rename=document.querySelector('[aria-label="New name for Frame"]');
+    await typeInto(rename,'Main frame');
+    await act(async()=>rename.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Enter',bubbles:true})));
+    assert.deepEqual(renamed,[['cad/frame.cadpad','Main frame']],'renaming keeps the file path');
+    assert.equal(document.querySelector('[aria-label="New name for Frame"]'),null);
+    await rightClick('cad/rotor');
+    assert.equal(item(),undefined,'folders have no Delete Model');
+  }finally{await act(async()=>root.unmount());}
+});
+
 test('Explorer renders the native catalog under Models and persists section state per project',async()=>{
   const root=createRoot(document.getElementById('root'));
   const opened=[];

@@ -59,6 +59,12 @@ type ExplorerProps={
   onReferenceFolder?:(path:string)=>void;
   /** Open a starter model created from Explorer → New Model. */
   onNewModel?:(path:string)=>void;
+  /** Change the name stored in a model file; its file name stays. */
+  onRenameModel?:(path:string,name:string)=>Promise<void>;
+  /** Reports the names stored in the project's model files, by path. */
+  onModelNames?:(names:Record<string,string>)=>void;
+  /** Delete a model file from the right-click menu; the caller offers Undo. */
+  onDeleteModel?:(path:string,name:string)=>void;
   /** Show every version of one model; `workspace` is the Explorer's catalog workspace. */
   onModelHistory?:(workspace:string,model:HistoryModel)=>void;
   /** Open the legacy Python migration assistant. */
@@ -93,7 +99,7 @@ export function ProjectExplorer(props:ExplorerProps){
   return <Explorer key={props.catalogWorkspace??props.workspace} {...props}/>;
 }
 
-function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision=revision,activeModel,openingModel,selectionPanel,builderDisabled,onChooseBuilder,parts,parameters,tree,selected=[],selectedModels=[],hidden,onSelect,onToggleVisibility,onShowAll,onReferenceFolder,onNewModel,onModelHistory,onUpgradeLegacy,nativeCatalog,nativeModel,nativeRepairs,onRepairLink,revealFolder,onFolderRevealed}:ExplorerProps){
+function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision=revision,activeModel,openingModel,selectionPanel,builderDisabled,onChooseBuilder,parts,parameters,tree,selected=[],selectedModels=[],hidden,onSelect,onToggleVisibility,onShowAll,onReferenceFolder,onNewModel,onRenameModel,onModelNames,onDeleteModel,onModelHistory,onUpgradeLegacy,nativeCatalog,nativeModel,nativeRepairs,onRepairLink,revealFolder,onFolderRevealed}:ExplorerProps){
   const modelHistory=onModelHistory?(model:HistoryModel)=>onModelHistory(catalogWorkspace,model):undefined;
   const [query,setQuery]=useState('');
   const [reveal,setReveal]=useState(0);
@@ -144,6 +150,9 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
     if(nativeCatalog||!catalogWorkspace)return;
     return watchProjectFiles(catalogWorkspace,()=>{void refreshSourceIndex(undefined,catalogWorkspace,catalogRevision);});
   },[nativeCatalog,catalogWorkspace,catalogRevision]);
+  useEffect(()=>{
+    if(liveIndex)onModelNames?.(Object.fromEntries((liveIndex.files as {path:string;native?:{name?:string}}[]).flatMap(file=>file.native?.name&&file.path.endsWith('.cadpad')?[[file.path,file.native.name]]:[])));
+  },[liveIndex]);
   const liveNativeCatalog=useMemo(()=>nativeCatalog||!liveIndex?null:nativeCatalogFromIndex({
     project:{id:catalogWorkspace??workspace,name:catalogWorkspace??workspace},
     files:liveIndex.files,
@@ -201,8 +210,8 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
   const section=(name:string,title:string,content:React.ReactNode)=>{tabs[ids[name]]={id:ids[name],title};contents[ids[name]]=content;};
   const nativeSelection=(model?:{entry:string;builder:string}|null)=>model?{file:model.entry,entry:model.builder==='$file'?'$native':model.builder}:null;
   section('components','Models',effectiveNativeCatalog
-    ?<><div className="native-model-forms" ref={setFormsHost}/><NativeModelsTree newItem={newItem} mock={effectiveNativeCatalog} workspace={catalogWorkspace} active={nativeSelection(activeModel)} opening={nativeSelection(openingModel)} selectedModels={selectedModels.map(model=>nativeSelection(model)!)} revealToken={reveal} partsRevealToken={partsReveal} revealPath={jump??revealFolder} onPathRevealed={jump?()=>setJump(null):onFolderRevealed} query={query} disabled={builderDisabled} onOpen={onChooseBuilder} onModelHistory={modelHistory} onReferenceFolder={onReferenceFolder} onNewModel={onNewModel} repairs={nativeRepairs} onRepair={onRepairLink} onMigrate={onUpgradeLegacy?()=>onUpgradeLegacy():undefined} onPartsHost={tree?setPartsHost:undefined}/></>
-    :<SourceCatalog newItem={newItem} compact visible={!!search||expanded.includes(ids.components)} activeModel={activeModel} openingModel={openingModel} revealToken={reveal} onLoadingChange={loading=>setIndexing(values=>values[ids.components]===loading?values:{...values,[ids.components]:loading})} filterQuery={query} disabled={builderDisabled} workspace={catalogWorkspace} revision={catalogRevision} onChoose={onChooseBuilder} onModelHistory={modelHistory} onReferenceFolder={onReferenceFolder} onNewModel={onNewModel} onLegacyFilesChange={(files,openSource)=>setLegacyState({files,openSource})}/>);
+    ?<><div className="native-model-forms" ref={setFormsHost}/><NativeModelsTree newItem={newItem} mock={effectiveNativeCatalog} workspace={catalogWorkspace} active={nativeSelection(activeModel)} opening={nativeSelection(openingModel)} selectedModels={selectedModels.map(model=>nativeSelection(model)!)} revealToken={reveal} partsRevealToken={partsReveal} revealPath={jump??revealFolder} onPathRevealed={jump?()=>setJump(null):onFolderRevealed} query={query} disabled={builderDisabled} onOpen={onChooseBuilder} onModelHistory={modelHistory} onReferenceFolder={onReferenceFolder} onNewModel={onNewModel} onDeleteModel={onDeleteModel} repairs={nativeRepairs} onRepair={onRepairLink} onMigrate={onUpgradeLegacy?()=>onUpgradeLegacy():undefined} onRenameModel={onRenameModel} onPartsHost={tree?setPartsHost:undefined}/></>
+    :<SourceCatalog newItem={newItem} compact visible={!!search||expanded.includes(ids.components)} activeModel={activeModel} openingModel={openingModel} revealToken={reveal} onLoadingChange={loading=>setIndexing(values=>values[ids.components]===loading?values:{...values,[ids.components]:loading})} filterQuery={query} disabled={builderDisabled} workspace={catalogWorkspace} revision={catalogRevision} onChoose={onChooseBuilder} onModelHistory={modelHistory} onReferenceFolder={onReferenceFolder} onNewModel={onNewModel} onDeleteModel={onDeleteModel} onLegacyFilesChange={(files,openSource)=>setLegacyState({files,openSource})}/>);
   if(legacyState.files.length){
     section('legacy','Legacy models',<LegacyTree files={legacyState.files} onOpen={legacyState.openSource} forceOpen={!!search}/>);
   }

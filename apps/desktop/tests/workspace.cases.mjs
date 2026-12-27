@@ -1525,6 +1525,25 @@ test('cache cleanup explains display eviction and retains a matching presented s
 });
 
 
+test('Settings empties the project trash after confirming',async()=>{
+  const invoke=harness.invoke.bind(harness);let count=2;
+  harness.project.external_tracking=true;
+  harness.invoke=async(command,args)=>{
+    if(command==='project_trash_count')return count;
+    if(command==='empty_project_trash'){harness.calls.push([command,args]);const removed=count;count=0;return removed;}
+    return invoke(command,args);
+  };
+  await act(async()=>harness.activity.onmessage({workspace_id:'workspace-1',kind:'refresh'}));await flush();
+  await act(async()=>harness.menu.onmessage('settings'));await flush();await click(document.querySelector('[data-settings-tab="general"]'));
+  assert.match(document.querySelector('.settings-trash').textContent,/keeps 2 deleted models/);
+  await click(button('Empty trash…'));
+  assert.equal(harness.calls.some(([name])=>name==='empty_project_trash'),false,'nothing is removed before confirming');
+  await click(button('Empty trash'));await flush();
+  assert.deepEqual(harness.calls.find(([name])=>name==='empty_project_trash')[1],{workspace:'workspace-1'});
+  assert.match(document.querySelector('.settings-trash').textContent,/no deleted models/);
+  assert.equal(button('Empty trash…').disabled,true);
+});
+
 test('malformed conversation reply stays an actionable error instead of clearing the workspace',async()=>{
  const invoke=harness.invoke.bind(harness);
  const other={...fixture(),workspace_id:'workspace-2',name:'Second workspace'};
@@ -2167,6 +2186,43 @@ test('Cadpad Cloud history loads past generations and opens the variant dialog f
   assert.equal(fetched[1].jobId,'job-old');
   assert.ok(harness.calls.some(([name])=>name==='cloud_prepare_variants'),'its variants are staged for preview');
   assert.match(document.querySelector('.cloud-variants-dialog')?.textContent??'',/Choose a generated model/);
+});
+
+test('a tab closes when its model file is deleted from disk, and stays marked while it has unsaved changes',async()=>{
+  const original=harness.invoke.bind(harness),views=new Map(),gone=new Set();
+  const files=['crank','lever'].map(id=>({path:`cad/${id}.py`,description:id,diagnostic:null,builders:[{id,label:`${id}()`,kind:'geometry_candidate',available:true,reason:'',line:1}]}));
+  harness.invoke=async(command,args)=>{
+    if(command==='project_source_index')return {files};
+    if(command==='missing_project_files')return args.paths.filter(file=>gone.has(file));
+    if(command==='open_project_model'){
+      const project=fixture();project.workspace_id=`view-${args.builder}`;project.revision=`${args.builder}-r1`;project.saved_revision=project.revision;project.model_parent='workspace-1';project.model_source_dirty=args.builder==='lever';
+      project.model_entry={entry:args.entry,builder:args.builder};
+      project.motion={...project.motion,workspace_id:project.workspace_id,revision:project.revision};
+      project.activity=[{id:'initial-build',state:'succeeded',diagnostics:{}}];
+      views.set(project.workspace_id,project);
+      return {project:structuredClone(project),job:project.activity[0]};
+    }
+    if(command==='project'&&views.has(args.workspace))return structuredClone(views.get(args.workspace));
+    return original(command,args);
+  };
+  await mountWorkbench();
+  await flush(20);await expandModelFolders('cad');
+  const open=async name=>{
+    const row=[...document.querySelectorAll('#panel-model .library-part-link')].find(item=>item.querySelector('.library-model-name')?.textContent===name);
+    assert.ok(row,`${name} is listed`);
+    await act(async()=>row.dispatchEvent(new dom.window.MouseEvent('click',{bubbles:true,detail:2})));await flush(60);
+  };
+  const tab=name=>canvasTabs().find(item=>item.querySelector('span').textContent===name);
+  await open('Crank');await open('Lever');
+  assert.ok(tab('Crank')&&tab('Lever'));
+  gone.add('cad/crank.py');gone.add('cad/lever.py');
+  await act(async()=>window.dispatchEvent(new dom.window.Event('focus')));await flush(900);
+  assert.equal(tab('Crank'),undefined,'a saved model closes');
+  assert.match(document.querySelector('.app-toast').textContent,/Closed Crank\. Its file was deleted from disk\./);
+  assert.match(tab('Lever').getAttribute('aria-label'),/deleted from disk/,'unsaved changes keep the tab');
+  gone.clear();
+  await act(async()=>window.dispatchEvent(new dom.window.Event('focus')));await flush(900);
+  assert.equal(tab('Lever').getAttribute('aria-label'),null,'the mark goes when the file is back');
 });
 
 test('Cadpad Cloud history does not touch the focused model view',async()=>{

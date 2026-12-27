@@ -404,9 +404,11 @@ function nativeOutputsFromFile(file:SourceFileLike,path:string):NativeOutput[]{
     const listed:Array<{id:string;name?:string}>=meta.outputs?.length
       ?meta.outputs
       :(meta.part_list??[]).map(part=>({id:part.id,name:part.name}));
+    // The only output is the model itself. Its id is often just `out:main`, so show the model's name.
+    const only=!!meta.outputs?.length&&listed.length===1;
     if(listed.length)return listed.map((item,index)=>({
       id:index===0?'$native':item.id,
-      name:nativeOutputLabel(item.id,item.name),
+      name:only?title:nativeOutputLabel(item.id,item.name),
       kind:index===0?'model':'output',
     }));
     return [{id:'$native',name:title,kind:'model'}];

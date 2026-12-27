@@ -141,7 +141,7 @@ fn catalog_files(sources: &std::collections::BTreeMap<String, String>) -> Vec<Va
     });
     files
 }
-fn native_catalog_label(id: &str) -> String {
+pub(crate) fn native_catalog_label(id: &str) -> String {
     let stem = id.rsplit([':', '/']).next().unwrap_or(id);
     let words = stem.replace(['_', '-'], " ");
     let mut chars = words.chars();

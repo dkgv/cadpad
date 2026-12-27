@@ -50,6 +50,12 @@ export type SessionHost={
   onSelection?:(context:SelectionContext)=>void;
   onOpeningSettled?:()=>void;
   openTiming?:(stage:OpenStage)=>ModelOpenFrame|undefined;
+  /** Names stored in the project's model files, by path; tabs show them. */
+  onModelNames?:(names:Record<string,string>)=>void;
+  /** Close every tab that shows the project model `entry`, after its file was deleted. */
+  closeModel?:(entry:string)=>void;
+  /** An open tab has changes to `entry` that are not in its file. */
+  modelUnsaved?:(entry:string)=>boolean;
   changes:HTMLElement;openChanges:()=>void;closeChanges:()=>void;
   /** Plans open in their own tabs, and where each is drawn. */
   plans:{chatId:string;planId:string;host:HTMLElement}[];

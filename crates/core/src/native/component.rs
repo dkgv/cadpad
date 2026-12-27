@@ -475,7 +475,7 @@ fn summarize_change(before: &str, after: &str) -> Vec<String> {
 }
 
 /// The project folder's `.cadpad` files as they are on disk now.
-fn native_files(directory: &std::path::Path) -> Result<BTreeMap<String, String>> {
+pub(crate) fn native_files(directory: &std::path::Path) -> Result<BTreeMap<String, String>> {
     let root = directory.canonicalize()?;
     let mut files = BTreeMap::new();
     let mut total = 0;

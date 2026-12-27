@@ -24,8 +24,8 @@ test('source candidates use generic labels and shared Explorer sections',async()
  assert.equal(unusedFolderName('cad',['cad/parts']),'untitled folder');
  assert.equal(unusedFolderName('cad',['cad/untitled folder','cad/untitled folder 2']),'untitled folder 3');
  assert.equal(unusedFolderName('',['untitled folder']),'untitled folder 2');
- assert.equal(unusedModelName('cad',['cad/brake.py']),'untitled.cadpad');
- assert.equal(unusedModelName('cad',['cad/untitled.cadpad']),'untitled 2.cadpad');
+ assert.equal(unusedModelName('cad',['cad/brake.py']),'Untitled');
+ assert.equal(unusedModelName('cad',['cad/untitled.cadpad']),'Untitled 2');
  assert.equal(NEW_MODEL_BUILDER,'$native');
  const inherited=indexGit([{path:'cad',change:'untracked',directory:true},{path:'cad/brake.py',change:'modified',directory:false},{path:'zoo/nested/yoke.py',change:'untracked',directory:false}]);
  assert.equal(fileGit('cad/brake.py',inherited),'modified');
@@ -200,12 +200,12 @@ test('source candidates use generic labels and shared Explorer sections',async()
   await act(async()=>finderItem('New Model').click());
   const modelDraft=document.querySelector('[aria-label="New model name"]');
   assert.ok(modelDraft,'New Model starts an inline name field');
-  assert.equal(modelDraft.value,'untitled.cadpad');
-  await act(async()=>{Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype,'value').set.call(modelDraft,'knob');modelDraft.dispatchEvent(new dom.window.Event('input',{bubbles:true}));});
+  assert.equal(modelDraft.value,'Untitled');
+  await act(async()=>{Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype,'value').set.call(modelDraft,'knob Large v2.1');modelDraft.dispatchEvent(new dom.window.Event('input',{bubbles:true}));});
   await act(async()=>modelDraft.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Enter',bubbles:true})));
   await act(async()=>undefined);
-  assert.deepEqual(calls.findLast(call=>call[0]==='create_project_model'),['create_project_model',{workspace:'ws',path:'cad/knob.cadpad'}],'a model is created inside the right-clicked directory');
-  assert.deepEqual(opened,['cad/knob.cadpad'],'creating a model opens it in a canvas tab');
+  assert.deepEqual(calls.findLast(call=>call[0]==='create_project_model'),['create_project_model',{workspace:'ws',path:'cad/knob_large_v2_1.cadpad',name:'Knob Large v2.1'}],'a model is created inside the right-clicked directory');
+  assert.deepEqual(opened,['cad/knob_large_v2_1.cadpad'],'creating a model opens it in a canvas tab');
   assert.equal(document.querySelector('[aria-label="New model name"]'),null,'creating a model clears the draft');
   await openFinderMenu(finderPin);
   await act(async()=>document.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Escape',bubbles:true})));

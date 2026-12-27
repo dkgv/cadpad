@@ -9,6 +9,8 @@ import {StartupFailure} from './startup';
 import {measureModelOpen} from './model-open-timing';
 import {StlPreview,StlPreviewStream} from './stl-preview';
 import {rememberRecentModel} from './quick-model';
+import {watchProjectFiles} from './project-files';
+import {showDeletionNote} from './deleted-models';
 import {SidebarSections} from './sidebar-sections';
 import {AppAlert} from './app-alert';
 import {StatusBar} from './status-bar';
@@ -21,7 +23,7 @@ import './workbench.css';
 
 type Area='canvas'|'left'|'right';
 /** `preview`: opened by browsing Explorer; the next model browsed in the same pane replaces it. */
-type DocumentTab={preview?:boolean;kind?:'changes'|'plan';/** The plan a `plan` tab shows. */plan?:{chatId:string;planId:string};id:string;workspace:string;name:string;dirty:boolean;projectHome?:boolean;pending?:boolean;opening?:boolean;failure?:string;checkingSource?:boolean;modelEntry?:{entry:string;builder:string;project:string}};
+type DocumentTab={/** The model's file is gone from disk, but the tab holds changes that were never saved to it. */missing?:boolean;preview?:boolean;kind?:'changes'|'plan';/** The plan a `plan` tab shows. */plan?:{chatId:string;planId:string};id:string;workspace:string;name:string;dirty:boolean;projectHome?:boolean;pending?:boolean;opening?:boolean;failure?:string;checkingSource?:boolean;modelEntry?:{entry:string;builder:string;project:string}};
 const tabHost=(doc:DocumentTab)=>doc.kind==='changes'?'$changes':doc.kind==='plan'?`$plan:${doc.plan!.planId}`:doc.id;
 type ModelOpen={identity:string;cancelled:boolean;dropped:boolean;reused:boolean;docClosed:boolean;workspace:string;jobId:string;docId:string;promise:Promise<void>};
 function modelJob(job:unknown):{id:string;state:string}|undefined{
@@ -544,6 +546,75 @@ export function Workbench(){
       groups(next.canvas).find(pane=>pane.id===owner?.id)?.active??groups(next.canvas).map(pane=>pane.active).find(Boolean)??documents[0]?.id??'';
     return {...next,documents,focus};
   });}
+  const modelTabs=(entry:string)=>{
+    const current=state.current;
+    return current?.documents.filter(doc=>doc.modelEntry?.entry===entry&&doc.modelEntry.project===current.projectWorkspace)??[];
+  };
+  function closeModel(entry:string){
+    closeTabs('canvas',modelTabs(entry).map(doc=>doc.id));
+    // A model restored or created at this path later must be read from disk again.
+    for(const identity of [...modelViews.current.keys()]){
+      const [owner,path]=JSON.parse(identity) as string[];
+      if(owner===state.current?.projectWorkspace&&path===entry)modelViews.current.delete(identity);
+    }
+  }
+  /** Project file behind a tab, when it has one. */
+  function tabFile(doc:DocumentTab){
+    if(doc.kind||doc.pending||doc.opening||doc.failure||doc.projectHome)return undefined;
+    if(doc.modelEntry)return doc.modelEntry.project===state.current?.projectWorkspace?doc.modelEntry.entry:undefined;
+    const project=projects.current.get(doc.workspace);
+    return doc.workspace===state.current?.projectWorkspace&&project?.external_tracking&&project.entry_point?.endsWith('.cadpad')?project.entry_point:undefined;
+  }
+  /** Tabs whose file is gone: a saved model closes, one with unsaved changes stays and is marked. */
+  async function checkTabFiles(project:string,active:()=>boolean){
+    const missing=async()=>{
+      const paths=[...new Set(state.current?.documents.flatMap(doc=>tabFile(doc)??[])??[])];
+      const gone=paths.length?await invoke<string[]>('missing_project_files',{workspace:project,paths}):[];
+      return new Set(Array.isArray(gone)?gone:[]);
+    };
+    let gone=await missing();
+    if(gone.size){
+      // Editors and Git replace a file by removing it first, so look again before acting.
+      await new Promise(resolve=>setTimeout(resolve,700));
+      if(!active())return;
+      gone=await missing();
+    }
+    // An agent's rename moves the model along with its file; its tab only learns the new path later.
+    const moved=new Set<string>();
+    for(const doc of state.current?.documents??[]){
+      const file=tabFile(doc);
+      if(!file||!gone.has(file)||!doc.modelEntry)continue;
+      const live=await invoke<Project>('project',{workspace:doc.workspace}).catch(()=>null);
+      if(live?.model_entry&&live.model_entry.entry!==file)moved.add(doc.id);
+    }
+    const current=state.current;
+    if(!active()||!current||current.projectWorkspace!==project)return;
+    const lost=current.documents.filter(doc=>{const file=tabFile(doc);return !!file&&gone.has(file)&&!moved.has(doc.id);});
+    const closing=lost.filter(doc=>doc.modelEntry&&!doc.dirty),marked=new Set(lost.filter(doc=>!closing.includes(doc)).map(doc=>doc.id));
+    if(current.documents.some(doc=>!!doc.missing!==marked.has(doc.id)))update(layout=>({...layout,documents:layout.documents.map(doc=>!!doc.missing===marked.has(doc.id)?doc:{...doc,missing:marked.has(doc.id)})}));
+    if(!closing.length)return;
+    for(const file of new Set(closing.map(doc=>doc.modelEntry!.entry)))closeModel(file);
+    showDeletionNote({project,message:closing.length===1?`Closed ${tabTitle(closing[0])}. Its file was deleted from disk.`:`Closed ${closing.length} models. Their files were deleted from disk.`});
+  }
+  const checkFiles=useRef(checkTabFiles);checkFiles.current=checkTabFiles;
+  const filesProject=layout?.projectWorkspace;
+  const openFiles=JSON.stringify(layout?.documents.flatMap(doc=>tabFile(doc)??[])??[]);
+  useEffect(()=>{
+    if(!filesProject||openFiles==='[]')return;
+    let active=true,running=false,again=false;
+    const check=async()=>{
+      if(running){again=true;return;}
+      running=true;
+      do{again=false;await checkFiles.current(filesProject,()=>active).catch(()=>{});}while(active&&again);
+      running=false;
+    };
+    const stop=watchProjectFiles(filesProject,()=>{void check();});
+    void check();
+    return()=>{active=false;stop();};
+  },[filesProject,openFiles]);
+  const [modelNames,setModelNames]=useState<Record<string,string>>({});
+  /** A model tab shows the name stored in its file, like Explorer; other tabs keep their own. */
+  const tabTitle=(doc:DocumentTab)=>doc.modelEntry?.builder==='$native'&&modelNames[doc.modelEntry.entry]||doc.name;
   function chatStrips(){
     return [...document.querySelectorAll<HTMLElement>('[data-dock-area="chats"] [data-dock-group]')].flatMap(dock=>{
       if(dock.closest('[hidden]'))return [];
@@ -567,7 +638,7 @@ export function Workbench(){
     const focusedCanvas=area==='canvas'&&dock?.dataset.dockGroup?groups(current.canvas).find(group=>group.id===dock.dataset.dockGroup):undefined;
     const owner=focusedCanvas??groups(current.canvas).find(group=>group.tabs.includes(current.focus));
     const canvasSelected=owner?((focusedCanvas?.active&&owner.tabs.includes(focusedCanvas.active)?focusedCanvas.active:undefined)??(owner.tabs.includes(current.focus)?current.focus:owner.active??owner.tabs[0])??''):'';
-    const canvasTabs:SwitcherTab[]=owner&&canvasSelected?owner.tabs.map(id=>{const doc=current.documents.find(item=>item.id===id);return {id,title:doc?.name||'Tab',dirty:!!doc?.dirty,icon:doc?.kind==='plan'?'tests':doc?.kind?'file':'cube',area:'canvas',groupId:owner.id};}):[];
+    const canvasTabs:SwitcherTab[]=owner&&canvasSelected?owner.tabs.map(id=>{const doc=current.documents.find(item=>item.id===id);return {id,title:doc?tabTitle(doc):'Tab',dirty:!!doc?.dirty,icon:doc?.kind==='plan'?'tests':doc?.kind?'file':'cube',area:'canvas',groupId:owner.id};}):[];
     let origin:{id:string;area:'canvas'|'chats'}|null=null;
     if(focusedChat?.selected)origin={id:focusedChat.selected,area:'chats'};
     else if(canvasSelected)origin={id:canvasSelected,area:'canvas'};
@@ -886,7 +957,7 @@ export function Workbench(){
   if(!layout)return failure?<StartupFailure title="Cadpad couldn’t open your workspace" message={failure}/>:<div className="cadpad-startup" role="status"><div className="cadpad-loading"><span className="cadpad-loading-mark" aria-hidden="true"/><span>Opening your workspace…</span></div></div>;
   const activeGroups=groups(layout.canvas),visible=new Set(activeGroups.map(g=>g.active));
   const visibleTools=layout.expanded.filter(id=>groups(layout.left).concat(groups(layout.right)).some(g=>g.tabs.includes(id)));
-  const docs=Object.fromEntries(layout.documents.map(doc=>[doc.id,{id:doc.id,title:doc.name,dirty:doc.dirty,preview:doc.preview,icon:doc.kind==='plan'?'tests' as const:doc.kind?'file' as const:'cube' as const}]));
+  const docs=Object.fromEntries(layout.documents.map(doc=>[doc.id,{id:doc.id,title:tabTitle(doc),dirty:doc.dirty,missing:doc.missing,preview:doc.preview,icon:doc.kind==='plan'?'tests' as const:doc.kind?'file' as const:'cube' as const}]));
   const toolHosts=Object.fromEntries(toolIds.map(id=>[id,host(id)])) as Record<ToolTab,HTMLElement>;
   const canvasHosts=Object.fromEntries(layout.documents.map(doc=>[doc.id,host(tabHost(doc))]));
   // While a plan is in front, the assistant and Explorer stay on the model behind it.
@@ -971,6 +1042,8 @@ export function Workbench(){
           if(context.entities.length)keepTabs(item=>item.workspace===context.workspace);
           setSelections(current=>({...current,[context.workspace]:context}));
         },initialProject:projects.current.get(doc.workspace),
+        onModelNames:names=>setModelNames(current=>JSON.stringify(current)===JSON.stringify(names)?current:names),
+        closeModel,modelUnsaved:entry=>modelTabs(entry).some(doc=>doc.dirty),
         changes:host('$changes'),openChanges,closeChanges,
         plans:layout.documents.flatMap(item=>item.plan?[{...item.plan,host:host(tabHost(item))}]:[]),openPlan,namePlan,
         header,rail,notices,status,tools:toolHosts,visibleTools,showTool,onOpen:openProject,onOpenWorkspace:workspace=>void openWorkspace(workspace),

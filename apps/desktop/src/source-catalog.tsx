@@ -9,6 +9,7 @@ import {watchProjectFiles} from './project-files';
 import {fuzzyMatch} from './fuzzy-match';
 import {writeMentionDrag} from './mention-drag';
 import {isManagedNativePath} from './native-catalog';
+import {modelDisplayName,modelFileName,modelPath,pathTaken,unusedModelName} from './model-names';
 
 export type Builder={id:string;label:string;available:boolean;reason:string;line:number;kind?:'geometry_candidate'|'part'|'assembly'|'function'|'model_file'};
 export type SourceFile={path:string;description:string;builders:Builder[];diagnostic:string|null;recommended?:string|null;source?:string;legacy?:boolean;exported_from?:{source:string;builder:string};stale?:boolean};
@@ -162,16 +163,18 @@ let nativeFileMenu:Menu|null=null;
 export type HistoryModel={entry:string;builder:string;name:string};
 /** Folders offer New Model and New Folder; files leave them out, since nothing is created inside a file. */
 export type NewItemRequest={kind:'model'|'folder';token:number};
-export async function popupFinderMenu(onNewModel:(()=>void)|undefined,onNewFolder:(()=>void)|undefined,onReveal:()=>void,onModelHistory?:()=>void){
+export async function popupFinderMenu(onNewModel:(()=>void)|undefined,onNewFolder:(()=>void)|undefined,onReveal:()=>void,onModelHistory?:()=>void,onDelete?:()=>void,onRename?:()=>void){
   void nativeFileMenu?.close().catch(()=>{});
   const menu=nativeFileMenu=await Menu.new({items:[
     ...(onModelHistory?[{id:'model-history',text:'Model History…',action:onModelHistory},{item:'Separator' as const}]:[]),
     ...(onNewModel&&onNewFolder?[{id:'new-model',text:'New Model',action:onNewModel},{id:'new-folder',text:'New Folder',action:onNewFolder},{item:'Separator' as const}]:[]),
     {id:'reveal-in-finder',text:REVEAL_LABEL,action:onReveal},
+    ...(onRename?[{item:'Separator' as const},{id:'rename-model',text:'Rename…',action:onRename}]:[]),
+    ...(onDelete?[...(onRename?[]:[{item:'Separator' as const}]),{id:'delete-model',text:'Delete Model',action:onDelete}]:[]),
   ]});
   await popupMenu(menu);
 }
-export function FinderMenu({x,y,onNewModel,onNewFolder,onReveal,onDismiss,onModelHistory}:{x:number;y:number;onNewModel?:()=>void;onNewFolder?:()=>void;onReveal:()=>void;onDismiss:()=>void;onModelHistory?:()=>void}){
+export function FinderMenu({x,y,onNewModel,onNewFolder,onReveal,onDismiss,onModelHistory,onDelete,onRename}:{x:number;y:number;onNewModel?:()=>void;onNewFolder?:()=>void;onReveal:()=>void;onDismiss:()=>void;onModelHistory?:()=>void;onDelete?:()=>void;onRename?:()=>void}){
   const ref=useRef<HTMLDivElement>(null);
   useLayoutEffect(()=>{
     const node=ref.current;if(!node)return;
@@ -194,6 +197,9 @@ export function FinderMenu({x,y,onNewModel,onNewFolder,onReveal,onDismiss,onMode
     <button type="button" role="menuitem" onClick={onNewFolder}>New Folder</button>
     <div className="explorer-menu-separator" role="separator"/></>}
     <button type="button" role="menuitem" onClick={onReveal}>{REVEAL_LABEL}</button>
+    {(onRename||onDelete)&&<div className="explorer-menu-separator" role="separator"/>}
+    {onRename&&<button type="button" role="menuitem" onClick={onRename}>Rename…</button>}
+    {onDelete&&<button type="button" role="menuitem" onClick={onDelete}>Delete Model</button>}
   </div>;
 }
 /** Finder-style unique name under `parent` that does not collide with known paths. */
@@ -204,20 +210,13 @@ export function unusedFolderName(parent:string,taken:Iterable<string>){
   while(used.has(join(name)))name=`untitled folder ${n++}`;
   return name;
 }
-/** Unique `untitled.cadpad` / `untitled 2.cadpad` under `parent`. */
-export function unusedModelName(parent:string,taken:Iterable<string>){
-  const used=new Set(taken);
-  const join=(name:string)=>parent?`${parent}/${name}`:name;
-  let name='untitled.cadpad',n=2;
-  while(used.has(join(name)))name=`untitled ${n++}.cadpad`;
-  return name;
-}
+export {unusedModelName};
 /** Builder id used when opening a native Explorer starter model. */
 export const NEW_MODEL_BUILDER='$native';
 function gitMark(change?:GitChange){if(!change)return '';return change==='added'||change==='untracked'?'git-new':`git-${change}`;}
-export function SourceCatalog({requestId,workspace,revision,disabled,onChoose,compact=false,filterQuery,compactView='models',onLoadingChange,activeModel,openingModel,visible=true,onReferenceFolder,onNewModel,onLegacyFilesChange,onModelHistory,newItem,revealToken=0}:{/** Start naming a new model or folder at the top of the project. */newItem?:NewItemRequest|null;onModelHistory?:(model:HistoryModel)=>void;onReferenceFolder?:(path:string)=>void;/** Open a newly created starter model in a canvas tab. */onNewModel?:(path:string)=>void;/** Report legacy Python files to Explorer so it can render a dedicated section. */onLegacyFilesChange?:(files:SourceFile[],openSource:(path:string)=>void)=>void;requestId?:string;workspace?:string;revision?:string;disabled?:boolean;/** `keep`: double-clicked, so open a normal tab instead of a preview. */onChoose:(path:string,builder:string,keep?:boolean)=>void;compact?:boolean;filterQuery?:string;compactView?:'models'|'files';onLoadingChange?:(loading:boolean)=>void;activeModel?:{entry:string;builder:string};openingModel?:{entry:string;builder:string};visible?:boolean;/** Increment to scroll to and focus the active model, like IntelliJ's scope button. */revealToken?:number}){
+export function SourceCatalog({requestId,workspace,revision,disabled,onChoose,compact=false,filterQuery,compactView='models',onLoadingChange,activeModel,openingModel,visible=true,onReferenceFolder,onNewModel,onDeleteModel,onLegacyFilesChange,onModelHistory,newItem,revealToken=0}:{/** Start naming a new model or folder at the top of the project. */newItem?:NewItemRequest|null;onModelHistory?:(model:HistoryModel)=>void;onReferenceFolder?:(path:string)=>void;/** Open a newly created starter model in a canvas tab. */onNewModel?:(path:string)=>void;/** Adds "Delete Model" to the right-click menu of model files. */onDeleteModel?:(path:string,name:string)=>void;/** Report legacy Python files to Explorer so it can render a dedicated section. */onLegacyFilesChange?:(files:SourceFile[],openSource:(path:string)=>void)=>void;requestId?:string;workspace?:string;revision?:string;disabled?:boolean;/** `keep`: double-clicked, so open a normal tab instead of a preview. */onChoose:(path:string,builder:string,keep?:boolean)=>void;compact?:boolean;filterQuery?:string;compactView?:'models'|'files';onLoadingChange?:(loading:boolean)=>void;activeModel?:{entry:string;builder:string};openingModel?:{entry:string;builder:string};visible?:boolean;/** Increment to scroll to and focus the active model, like IntelliJ's scope button. */revealToken?:number}){
   const [sourcePath,setSourcePath]=useState<string|null>(null);
-  const [finderMenu,setFinderMenu]=useState<{path:string;kind:'file'|'folder';x:number;y:number;model?:HistoryModel}|null>(null);
+  const [finderMenu,setFinderMenu]=useState<{path:string;kind:'file'|'folder';x:number;y:number;model?:HistoryModel;remove?:()=>void}|null>(null);
   const [folderDraft,setFolderDraft]=useState<{parent:string;name:string;key:number}|null>(null);
   const [modelDraft,setModelDraft]=useState<{parent:string;name:string;key:number}|null>(null);
   const [folderBusy,setFolderBusy]=useState(false);
@@ -444,7 +443,7 @@ export function SourceCatalog({requestId,workspace,revision,disabled,onChoose,co
   const takenPaths=()=>{
     const taken=new Set([...(directories??[]),...files.map(file=>file.path)]);
     if(folderDraft)taken.add(folderDraft.parent?`${folderDraft.parent}/${folderDraft.name}`:folderDraft.name);
-    if(modelDraft)taken.add(modelDraft.parent?`${modelDraft.parent}/${modelDraft.name}`:modelDraft.name);
+    if(modelDraft)taken.add(modelPath(modelDraft.parent,modelDraft.name));
     return taken;
   };
   const startNewFolder=(path:string,kind:'file'|'folder')=>{
@@ -494,19 +493,19 @@ export function SourceCatalog({requestId,workspace,revision,disabled,onChoose,co
   };
   const commitModelDraft=()=>{
     if(!workspace||!modelDraft||folderBusyRef.current)return;
-    let name=modelDraft.name.trim();
-    if(!name||name.includes('/')||name==='.'||name==='..'){
-      setRevealError('Enter a model file name without slashes');
+    const path=modelPath(modelDraft.parent,modelDraft.name),name=modelDisplayName(modelDraft.name);
+    const problem=!modelFileName(modelDraft.name)?'Enter a model name with letters or numbers'
+      :pathTaken(path,[...(directories??[]),...files.map(file=>file.path)])?`${path} already exists. Choose another name.`:'';
+    if(problem){
+      setRevealError(problem);
       modelDraftInput.current?.focus();
       modelDraftInput.current?.select();
       return;
     }
-    if(!/\.(py|cadpad)$/.test(name))name=`${name}.cadpad`;
-    const path=modelDraft.parent?`${modelDraft.parent}/${name}`:name;
     folderBusyRef.current=true;
     setFolderBusy(true);
     setRevealError('');
-    void invoke<{path:string}>('create_project_model',{workspace,path}).then(created=>{
+    void invoke<{path:string}>('create_project_model',{workspace,path,name}).then(created=>{
       setIndex(current=>{
         const nextFiles=current.files.some(file=>file.path===created.path)?current.files
           :[...current.files,{path:created.path,description:'',builders:[],diagnostic:null}].sort((a,b)=>a.path.localeCompare(b.path));
@@ -526,12 +525,13 @@ export function SourceCatalog({requestId,workspace,revision,disabled,onChoose,co
     event.stopPropagation();
     const x=event.clientX,y=event.clientY;
     setRevealError('');
+    const remove=onDeleteModel&&kind==='file'&&/\.(cadpad|py)$/i.test(path)?()=>onDeleteModel(path,model?.name??baseName(path)):undefined;
     if(nativeMenus){
       const history=model&&onModelHistory?()=>onModelHistory(model):undefined;
-      void popupFinderMenu(kind==='folder'?()=>startNewModel(path,kind):undefined,kind==='folder'?()=>startNewFolder(path,kind):undefined,()=>reveal(path),history).catch(()=>setFinderMenu({path,kind,x,y,model}));
+      void popupFinderMenu(kind==='folder'?()=>startNewModel(path,kind):undefined,kind==='folder'?()=>startNewFolder(path,kind):undefined,()=>reveal(path),history,remove).catch(()=>setFinderMenu({path,kind,x,y,model,remove}));
       return;
     }
-    setFinderMenu({path,kind,x,y,model});
+    setFinderMenu({path,kind,x,y,model,remove});
   };
   useEffect(()=>{setFinderMenu(null);setFolderDraft(null);setModelDraft(null);setRevealError('');},[workspace]);
   const newItemSeen=useRef(newItem?.token);
@@ -650,6 +650,7 @@ export function SourceCatalog({requestId,workspace,revision,disabled,onChoose,co
           onChange={event=>setModelDraft(current=>current?{...current,name:event.target.value}:null)}
           onKeyDown={event=>{if(event.key==='Enter'){event.preventDefault();commitModelDraft();}if(event.key==='Escape'){event.preventDefault();cancelModelDraft();}}}
           onBlur={()=>{if(folderBusy)return;if(modelDraft.name.trim())commitModelDraft();else cancelModelDraft();}}/>
+        <small className="draft-file-name">{modelFileName(modelDraft.name)}</small>
       </li>);
     }
     return rows;
@@ -671,7 +672,7 @@ export function SourceCatalog({requestId,workspace,revision,disabled,onChoose,co
     return <li key={file.path} {...drag} onContextMenu={event=>showFinderMenu(event,file.path,'file',file.builders[0]?.kind==='model_file'?{entry:file.path,builder:file.builders[0].id,name}:undefined)}>{compact?<button type="button" {...drag} className={`library-file-link${mark?` ${mark}`:''}`} aria-current={activeModel?.entry===file.path?'true':undefined} title={file.path} aria-label={change?`${name}, ${GIT_LABEL[change]}`:undefined} disabled={file.builders[0]?.kind==='model_file'&&disabled} onClick={event=>{if(isContextClick(event))return;const builder=file.builders[0];if(builder?.kind==='model_file')openEntry(file,builder,event.detail>1);else setSourcePath(file.path);}}><Icon name="file" size={14}/><span className="tree-label">{name}</span>{mark?<i className="git-dot" aria-hidden="true"/>:null}</button>:<details open={!!search}><summary {...drag} onClick={event=>{if(isContextClick(event))event.preventDefault();}} className={mark||undefined} title={change?`${file.description} · ${GIT_LABEL[change]}`:file.description} aria-label={change?`${name}, ${GIT_LABEL[change]}`:undefined}><span className="tree-label">{name}</span>{mark?<i className="git-dot" aria-hidden="true"/>:null}</summary>{file.diagnostic&&<p role="status">{file.diagnostic}</p>}<ul>{[...file.builders].sort((a,b)=>byName(a.label,b.label)||byName(a.id,b.id)).map(builder=><li key={builder.id}><button type="button" disabled={disabled||!builder.available} title={builder.reason||`Line ${builder.line}`} onClick={()=>onChoose(file.path,builder.id)}>{builder.label}</button></li>)}</ul></details>}{file.builders[0]&&exportTail(file,file.builders[0],exportedRow,true)}</li>;
   })}</ul>;
   };
-  const finderMenuNode=finderMenu&&createPortal(<FinderMenu x={finderMenu.x} y={finderMenu.y} onNewModel={finderMenu.kind==='folder'?()=>startNewModel(finderMenu.path,finderMenu.kind):undefined} onNewFolder={finderMenu.kind==='folder'?()=>startNewFolder(finderMenu.path,finderMenu.kind):undefined} onReveal={()=>reveal(finderMenu.path)} onDismiss={()=>setFinderMenu(null)} onModelHistory={finderMenu.model&&onModelHistory?()=>{const model=finderMenu.model!;setFinderMenu(null);onModelHistory(model);}:undefined}/>,document.body);
+  const finderMenuNode=finderMenu&&createPortal(<FinderMenu x={finderMenu.x} y={finderMenu.y} onNewModel={finderMenu.kind==='folder'?()=>startNewModel(finderMenu.path,finderMenu.kind):undefined} onNewFolder={finderMenu.kind==='folder'?()=>startNewFolder(finderMenu.path,finderMenu.kind):undefined} onReveal={()=>reveal(finderMenu.path)} onDismiss={()=>setFinderMenu(null)} onModelHistory={finderMenu.model&&onModelHistory?()=>{const model=finderMenu.model!;setFinderMenu(null);onModelHistory(model);}:undefined} onDelete={finderMenu.remove&&(()=>{const remove=finderMenu.remove!;setFinderMenu(null);remove();})}/>,document.body);
   const revealNotice=!error&&revealError?<p className="explorer-reveal-error" role="alert">{revealError}</p>:null;
   if(compact)return <div ref={catalog} className="source-catalog catalog-compact" aria-busy={loading}>{error?<p role="alert">{error}</p>:<nav aria-label={compactView==='models'?'Indexed models':'Project source files'}>{fileTree(tree)}{!!search&&!tree.files.length&&!tree.folders.size&&<p className="muted" role="status">{compactView==='models'?'No matching models.':'No matching files.'}</p>}</nav>}{revealNotice}{finderMenuNode}{sourcePath&&workspace&&revision&&<SourcePreview workspace={workspace} revision={revision} path={sourcePath} source={files.find(file=>file.path===sourcePath)?.source} onClose={()=>setSourcePath(null)}/>}</div>;
   return <div className="source-catalog">

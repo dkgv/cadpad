@@ -421,6 +421,9 @@ pub struct MenuStatus {
     pub working: bool,
     pub busy: bool,
     pub can_undo: bool,
+    /// A deleted model can be brought back.
+    #[serde(default)]
+    pub can_restore: bool,
     pub editing: bool,
     pub dimensions: bool,
     #[serde(default)]
@@ -456,7 +459,7 @@ fn enabled(id: &str, status: &MenuStatus) -> bool {
         "import" | "model-from-image" | "rebuild" => status.has_project && !status.working,
         "export-step" | "export-stl" | "export-3mf" | "publish" | "fit" | "iso" | "front" | "top"
         | "right" => status.has_parts,
-        "undo" => status.editing || status.can_undo && !status.working,
+        "undo" => status.editing || status.can_restore || status.can_undo && !status.working,
         "isolate" => status.has_parts && status.has_selection,
         "show-all" => status.has_parts && status.has_hidden_parts,
         "new-model" | "new-project" | "open" => !status.busy,
@@ -475,7 +478,7 @@ pub fn update_native_menu(
         item.set_enabled(enabled).map_err(|e| e.to_string())?;
     }
     state.actions["undo"]
-        .set_text(if status.editing {
+        .set_text(if status.editing || status.can_restore {
             "Undo"
         } else {
             "Undo Model Change"

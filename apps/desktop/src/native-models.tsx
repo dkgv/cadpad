@@ -7,7 +7,8 @@ import React,{useEffect,useMemo,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
 import {invoke} from '@tauri-apps/api/core';
 import {Icon,errorText as describeError} from './ui';
-import {FinderMenu,popupFinderMenu,nativeMenus,unusedFolderName,unusedModelName,resetSourceCatalogCache,FOLDER_DRAG_TYPE,type HistoryModel,type NewItemRequest} from './source-catalog';
+import {modelDisplayName,modelFileName,modelPath,pathTaken,unusedModelName} from './model-names';
+import {FinderMenu,popupFinderMenu,nativeMenus,unusedFolderName,resetSourceCatalogCache,FOLDER_DRAG_TYPE,type HistoryModel,type NewItemRequest} from './source-catalog';
 import {writeMentionDrag} from './mention-drag';
 import {
   buildNativeCatalog,flattenNativeCatalog,searchNativeCatalog,nativeRowName,nativeAncestors,findNativeRow,FILE_ENTRY,baseName,parentFolder,
@@ -49,6 +50,10 @@ export type NativeModelsTreeProps={
   workspace?:string;
   /** Called with the path of a model created from the tree, to open it. */
   onNewModel?:(path:string)=>void;
+  /** Adds "Rename…" to the right-click menu of model rows. Rejects when the name cannot be saved. */
+  onRenameModel?:(path:string,name:string)=>Promise<void>;
+  /** Adds "Delete Model" to the right-click menu of model rows. */
+  onDeleteModel?:(path:string,name:string)=>void;
   onReferenceFolder?:(folder:string)=>void;
   /** Git status marks for files and folders. */
   git?:NativeGitIndex;
@@ -83,7 +88,7 @@ const startsOpen=(row:NativeCatalogNode)=>row.kind==='model'||row.kind==='output
 
 export function NativeModelsTree({
   mock,active,opening,selectedModels=[],disabled,query,status=IDLE_INDEX_STATUS,revealToken=0,rowLimit=400,
-  workspace,newItem,onOpen,onModelHistory,onPreview,onRelink,onMigrate,onNewModel,onReferenceFolder,git,repairs=[],onRepair,managedFiles=[],onManagedAction,onPartsHost,partsRevealToken,revealPath,onPathRevealed,
+  workspace,newItem,onOpen,onModelHistory,onPreview,onRelink,onMigrate,onNewModel,onRenameModel,onDeleteModel,onReferenceFolder,git,repairs=[],onRepair,managedFiles=[],onManagedAction,onPartsHost,partsRevealToken,revealPath,onPathRevealed,
 }:NativeModelsTreeProps){
   const project=mock.project.id;
   const roots=useMemo(()=>buildNativeCatalog(mock),[mock]);
@@ -100,12 +105,14 @@ export function NativeModelsTree({
   const superseded=useRef<NativeSelection[]>([]);
   const savedScroll=useRef(0);
   const wasFiltering=useRef(false);
-  const [finderMenu,setFinderMenu]=useState<{path:string;kind:'file'|'folder';x:number;y:number;model?:HistoryModel}|null>(null);
+  const [finderMenu,setFinderMenu]=useState<{path:string;kind:'file'|'folder';x:number;y:number;model?:HistoryModel;remove?:()=>void;rename?:()=>void}|null>(null);
   const [draft,setDraft]=useState<{type:'folder'|'model';parent:string;name:string;key:number}|null>(null);
   const [draftBusy,setDraftBusy]=useState(false);
   const draftBusyRef=useRef(false);
   const draftInput=useRef<HTMLInputElement>(null);
   const [fileError,setFileError]=useState('');
+  const [renaming,setRenaming]=useState<{id:string;path:string;from:string;name:string}|null>(null);
+  const renameBusy=useRef(false);
 
   // Reset to the project's saved layout during render so a project switch never
   // writes the previous project's state or reveals its selection in the new tree.
@@ -118,6 +125,7 @@ export function NativeModelsTree({
     setLimit(rowLimit);
     setFinderMenu(null);
     setDraft(null);
+    setRenaming(null);
     setFileError('');
     superseded.current=[];
   }
@@ -312,19 +320,21 @@ export function NativeModelsTree({
   const cancelDraft=()=>{if(!draftBusyRef.current)setDraft(null);};
   const commitDraft=()=>{
     if(!workspace||!draft||draftBusyRef.current)return;
-    let name=draft.name.trim();
-    if(!name||name.includes('/')||name==='.'||name==='..'){
-      setFileError(draft.type==='folder'?'Enter a folder name without slashes':'Enter a model file name without slashes');
+    const model=draft.type==='model',name=model?modelDisplayName(draft.name):draft.name.trim();
+    const path=model?modelPath(draft.parent,draft.name):draft.parent?`${draft.parent}/${name}`:name;
+    const problem=model
+      ?!modelFileName(draft.name)?'Enter a model name with letters or numbers':pathTaken(path,takenPaths())?`${path} already exists. Choose another name.`:''
+      :!name||name.includes('/')||name==='.'||name==='..'?'Enter a folder name without slashes':'';
+    if(problem){
+      setFileError(problem);
       draftInput.current?.focus();
       draftInput.current?.select();
       return;
     }
-    if(draft.type==='model'&&!/\.(py|cadpad)$/.test(name))name=`${name}.cadpad`;
-    const path=draft.parent?`${draft.parent}/${name}`:name;
     draftBusyRef.current=true;
     setDraftBusy(true);
     setFileError('');
-    void invoke<{path:string}>(draft.type==='folder'?'create_project_directory':'create_project_model',{workspace,path}).then(created=>{
+    void invoke<{path:string}>(model?'create_project_model':'create_project_directory',model?{workspace,path,name}:{workspace,path}).then(created=>{
       const type=draft.type;
       setDraft(null);
       resetSourceCatalogCache();
@@ -338,10 +348,15 @@ export function NativeModelsTree({
   useEffect(()=>{
     if(!draft)return;
     draftInput.current?.focus();
-    const name=draftInput.current?.value??'';
-    const dot=draft.type==='model'?name.lastIndexOf('.'):-1;
-    draftInput.current?.setSelectionRange(0,dot>0?dot:name.length);
+    draftInput.current?.select();
   },[draft?.key]);
+  const commitRename=()=>{
+    if(!renaming||!onRenameModel||renameBusy.current)return;
+    const name=renaming.name.trim();
+    if(!name||name===renaming.from){setRenaming(null);return;}
+    renameBusy.current=true;setFileError('');
+    void onRenameModel(renaming.path,name).catch(error=>setFileError(describeError(error))).finally(()=>{renameBusy.current=false;setRenaming(null);});
+  };
   const rowFilePath=(row:NativeCatalogNode)=>row.kind==='folder'?row.path:row.file||row.path;
   /** Rows that open as a model: not folders, legacy sources or missing files. */
   const historyModel=(row:NativeCatalogNode):HistoryModel|undefined=>{
@@ -360,12 +375,17 @@ export function NativeModelsTree({
     setFileError('');
     setMenu(null);
     const model=historyModel(row);
+    // An output row is only part of its file, so it cannot be deleted by itself.
+    const remove=onDeleteModel&&(row.kind==='model'||row.kind==='modelFile'||row.kind==='legacy')?()=>onDeleteModel(path,row.label):undefined;
+    // A file with several outputs lists those by their own names, not the model's.
+    const named=row.kind==='model'&&!row.readOnlyReason&&/\.cadpad$/i.test(path)&&nativeAncestors(roots,row.id)?.at(-1)?.kind!=='modelFile';
+    const rename=onRenameModel&&named?()=>{setFinderMenu(null);setDraft(null);setRenaming({id:row.id,path,from:row.label,name:row.label});}:undefined;
     if(nativeMenus){
       const history=model&&onModelHistory?()=>onModelHistory(model):undefined;
-      void popupFinderMenu(kind==='folder'?()=>startDraft('model',path,kind):undefined,kind==='folder'?()=>startDraft('folder',path,kind):undefined,()=>reveal(path),history).catch(()=>setFinderMenu({path,kind,x,y,model}));
+      void popupFinderMenu(kind==='folder'?()=>startDraft('model',path,kind):undefined,kind==='folder'?()=>startDraft('folder',path,kind):undefined,()=>reveal(path),history,remove,rename).catch(()=>setFinderMenu({path,kind,x,y,model,remove,rename}));
       return;
     }
-    setFinderMenu({path,kind,x,y,model});
+    setFinderMenu({path,kind,x,y,model,remove,rename});
   };
   const rowDrag=(row:NativeCatalogNode):React.HTMLAttributes<HTMLElement>=>{
     const path=rowFilePath(row);
@@ -395,6 +415,16 @@ export function NativeModelsTree({
   const holdsSelection=(row:NativeCatalogNode):boolean=>selectedModels.some(model=>sameSelection({file:row.file,entry:row.entry},model))
     ||!openIds.has(row.id)&&row.children.some(holdsSelection);
   const renderRow=(row:NativeCatalogNode)=>{
+    if(renaming?.id===row.id)return <li key={row.id} className="native-row native-draft-row" data-row-id={row.id} style={{paddingLeft:`${row.depth*12}px`}}>
+      <div className="native-row-line">
+        <Icon name={KIND_ICON(row)} size={13}/>
+        <input autoFocus aria-label={`New name for ${renaming.from}`} value={renaming.name} onFocus={event=>event.currentTarget.select()}
+          onChange={event=>{const name=event.target.value;setRenaming(current=>current&&{...current,name});}}
+          onKeyDown={event=>{if(event.key==='Enter'){event.preventDefault();commitRename();}if(event.key==='Escape'){event.preventDefault();event.stopPropagation();setRenaming(null);}}}
+          onBlur={commitRename}/>
+        <small className="draft-file-name">{baseName(row.file)}</small>
+      </div>
+    </li>;
     const open=openIds.has(row.id);
     const current=selectionId===row.id?'true':undefined;
     const busy=!!opening&&sameSelection({file:row.file,entry:row.entry},opening)||undefined;
@@ -450,6 +480,7 @@ export function NativeModelsTree({
         onChange={event=>setDraft(current=>current?{...current,name:event.target.value}:null)}
         onKeyDown={event=>{if(event.key==='Enter'){event.preventDefault();commitDraft();}if(event.key==='Escape'){event.preventDefault();cancelDraft();}}}
         onBlur={()=>{if(draftBusy)return;if(draft.name.trim())commitDraft();else cancelDraft();}}/>
+      {draft.type==='model'&&<small className="draft-file-name">{modelFileName(draft.name)}</small>}
     </div>
   </li>;
   const treeRows=()=>{
@@ -468,7 +499,8 @@ export function NativeModelsTree({
   const finderMenuNode=finderMenu&&createPortal(<FinderMenu x={finderMenu.x} y={finderMenu.y}
     onNewModel={finderMenu.kind==='folder'?()=>startDraft('model',finderMenu.path,finderMenu.kind):undefined} onNewFolder={finderMenu.kind==='folder'?()=>startDraft('folder',finderMenu.path,finderMenu.kind):undefined}
     onReveal={()=>reveal(finderMenu.path)} onDismiss={()=>setFinderMenu(null)}
-    onModelHistory={finderMenu.model&&onModelHistory?()=>{const model=finderMenu.model!;setFinderMenu(null);onModelHistory(model);}:undefined}/>,document.body);
+    onModelHistory={finderMenu.model&&onModelHistory?()=>{const model=finderMenu.model!;setFinderMenu(null);onModelHistory(model);}:undefined}
+    onRename={finderMenu.rename} onDelete={finderMenu.remove&&(()=>{const remove=finderMenu.remove!;setFinderMenu(null);remove();})}/>,document.body);
 
   const statusText=indexStatusText(status);
   const errorText=indexErrorText(status);

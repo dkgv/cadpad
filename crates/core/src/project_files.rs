@@ -38,6 +38,70 @@ pub(crate) struct CreateModel {
     path: String,
 }
 
+/// Deleted project files wait here so a deletion can be undone.
+const TRASH: &str = ".cadpad/trash";
+/// How long a deletion can be undone, and how many a project keeps. The
+/// desktop's undo list (`deleted-models.ts`) uses the same limits.
+const TRASH_DAYS: u64 = 30;
+const TRASH_FILES: usize = 50;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+/// When a trashed file was deleted, from its `{milliseconds}-{uuid}.{extension}`
+/// name: moving a file keeps its old modification time. `None` for any other file.
+fn deleted_at(name: &str) -> Option<u64> {
+    let (time, rest) = name.split_once('-')?;
+    let (id, extension) = rest.rsplit_once('.')?;
+    uuid::Uuid::parse_str(id).ok()?;
+    matches!(extension, "cadpad" | "py").then(|| time.parse().ok())?
+}
+
+/// Deleted models in the trash with their deletion times, newest first. Files
+/// Cadpad did not put there are left out, so nothing here ever removes them.
+fn trashed_files(root: &Path) -> Result<Vec<(u64, PathBuf)>> {
+    let directory = portable::checked_path(root, TRASH)?;
+    let mut files = Vec::new();
+    if !directory.is_dir() {
+        return Ok(files);
+    }
+    for entry in std::fs::read_dir(&directory)? {
+        let entry = entry?;
+        if let Some(time) = deleted_at(&entry.file_name().to_string_lossy())
+            && entry.file_type()?.is_file()
+        {
+            files.push((time, entry.path()));
+        }
+    }
+    files.sort_by(|a, b| b.cmp(a));
+    Ok(files)
+}
+
+/// Remove deleted models that are past the limits.
+fn prune_trash(root: &Path, now: u64) -> Result<()> {
+    let oldest = now.saturating_sub(TRASH_DAYS * 24 * 60 * 60 * 1000);
+    for (index, (time, path)) in trashed_files(root)?.into_iter().enumerate() {
+        if index >= TRASH_FILES || time < oldest {
+            std::fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
+/// A deleted model, with what `restore_model` needs to bring it back.
+#[derive(Serialize)]
+pub struct TrashedModel {
+    /// File name inside the trash folder.
+    pub trash: String,
+    /// Where the model was, relative to the project folder.
+    pub path: String,
+    /// Models that link to it and cannot build without it.
+    pub used_by: Vec<String>,
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExportStl {
@@ -504,11 +568,227 @@ impl Core {
     }
 
     /// Create an empty starter model file in a saved project for Explorer → New Model.
-    pub async fn create_model(&self, workspace_id: String, path: String) -> Result<String> {
+    /// Without a `name` the model is named after its file.
+    pub async fn create_model(
+        &self,
+        workspace_id: String,
+        path: String,
+        name: Option<String>,
+    ) -> Result<String> {
         let created = self
-            .create_project_model(CreateModel { workspace_id, path }, "local-user")
+            .create_project_model(CreateModel { workspace_id, path }, name, "local-user")
             .await?;
         Ok(created.path)
+    }
+
+    /// Change a model's name inside its file. The file name stays, so links to
+    /// the model keep working. Open views pick the change up from disk.
+    pub async fn rename_model(&self, workspace_id: &str, path: String, name: &str) -> Result<()> {
+        validate_project_path(&path)?;
+        let name = name.trim().to_owned();
+        if !crate::native::project::is_native_path(&path) {
+            return Err(Error::domain(
+                "INVALID_REQUEST",
+                "Only Cadpad models can be renamed here",
+            ));
+        }
+        if name.is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control) {
+            return Err(Error::domain(
+                "INVALID_REQUEST",
+                "Enter a model name of up to 120 characters",
+            ));
+        }
+        self.edit_project_folder(workspace_id, "local-user", move |root| {
+            let file = portable::checked_path(root, &path)?;
+            let mut document = crate::native::project::read(&file)?;
+            if document.name == name {
+                return Ok(());
+            }
+            document.name = name;
+            crate::native::project::save(&file, &document)
+        })
+        .await
+    }
+
+    /// Delete a model by moving its file to the project's hidden trash folder.
+    pub async fn trash_model(&self, workspace_id: &str, path: String) -> Result<TrashedModel> {
+        validate_project_path(&path)?;
+        let extension = path
+            .rsplit_once('.')
+            .map(|(_, extension)| extension.to_ascii_lowercase())
+            .filter(|extension| matches!(extension.as_str(), "cadpad" | "py"))
+            .ok_or_else(|| Error::domain("INVALID_REQUEST", "Only models can be deleted here"))?;
+        self.edit_project_folder(workspace_id, "local-user", move |root| {
+            // Read before the move, while links to the file still resolve.
+            let used_by = crate::native::component::native_files(root)
+                .map(|files| {
+                    crate::native::component::used_by(&path, &files)
+                        .into_iter()
+                        .map(|user| user.path)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for directory in [".cadpad", TRASH] {
+                if !portable::checked_path(root, directory)?.exists() {
+                    native::create_directory(root, directory)?;
+                }
+            }
+            // Deleted files stay on this computer and out of version control.
+            let ignore = format!("{TRASH}/.gitignore");
+            if !portable::checked_path(root, &ignore)?.exists() {
+                native::create_file(root, &ignore, b"*\n")?;
+            }
+            let now = now_ms();
+            let trash = format!("{now}-{}.{extension}", crate::id());
+            native::move_file(root, &path, &format!("{TRASH}/{trash}"))?;
+            // The deletion is done; leftovers are tried again next time.
+            let _ = prune_trash(root, now);
+            Ok(TrashedModel {
+                trash,
+                path,
+                used_by,
+            })
+        })
+        .await
+    }
+
+    /// Remove deleted models that can no longer be undone. Run when a project opens.
+    pub async fn clean_trash(&self, workspace_id: &str) -> Result<()> {
+        self.edit_project_folder(workspace_id, "local-user", |root| {
+            prune_trash(root, now_ms())
+        })
+        .await
+    }
+
+    /// How many deleted models the project's trash holds.
+    pub async fn trash_count(&self, workspace_id: &str) -> Result<usize> {
+        self.edit_project_folder(workspace_id, "local-user", |root| {
+            Ok(trashed_files(root)?.len())
+        })
+        .await
+    }
+
+    /// Permanently remove every deleted model and return how many there were.
+    pub async fn empty_trash(&self, workspace_id: &str) -> Result<usize> {
+        self.edit_project_folder(workspace_id, "local-user", |root| {
+            let files = trashed_files(root)?;
+            for (_, path) in &files {
+                std::fs::remove_file(path)?;
+            }
+            Ok(files.len())
+        })
+        .await
+    }
+
+    /// Put a deleted model back and return its path. Missing folders are made
+    /// again, and a file that took the old path since is kept: the restored
+    /// model then gets a numbered name.
+    pub async fn restore_model(
+        &self,
+        workspace_id: &str,
+        trash: String,
+        path: String,
+    ) -> Result<String> {
+        validate_project_path(&path)?;
+        if trash.contains("..")
+            || trash.starts_with('.')
+            || !trash
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+        {
+            return Err(Error::domain("INVALID_REQUEST", "Invalid deleted file"));
+        }
+        self.edit_project_folder(workspace_id, "local-user", move |root| {
+            let source = format!("{TRASH}/{trash}");
+            if !portable::checked_path(root, &source)?.is_file() {
+                return Err(Error::domain(
+                    "INVALID_REQUEST",
+                    "The deleted model is no longer in the project's trash",
+                ));
+            }
+            for (index, _) in path.match_indices('/') {
+                let directory = &path[..index];
+                if !portable::checked_path(root, directory)?.exists() {
+                    native::create_directory(root, directory)?;
+                }
+            }
+            let (stem, extension) = path.rsplit_once('.').unwrap_or((&path, "cadpad"));
+            let mut destination = path.clone();
+            let mut number = 2;
+            while portable::checked_path(root, &destination)?.exists() {
+                destination = format!("{stem}_{number}.{extension}");
+                number += 1;
+            }
+            native::move_file(root, &source, &destination)?;
+            Ok(destination)
+        })
+        .await
+    }
+
+    /// Which of `paths` are gone from the project folder. Fails when the folder
+    /// itself is unavailable, so an unplugged drive does not look like deletions.
+    pub async fn missing_files(
+        &self,
+        workspace_id: &str,
+        paths: Vec<String>,
+    ) -> Result<Vec<String>> {
+        let root = self.project_directory(workspace_id).await?;
+        tokio::task::spawn_blocking(move || {
+            std::fs::read_dir(&root)?;
+            Ok(paths
+                .into_iter()
+                .filter(|path| {
+                    portable::checked_path(&root, path).is_ok_and(|file| {
+                        std::fs::symlink_metadata(file)
+                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                    })
+                })
+                .collect())
+        })
+        .await
+        .map_err(|error| Error::domain("IO_ERROR", error.to_string()))?
+    }
+
+    /// When the change that `undo` would reverse in this model was made, in
+    /// milliseconds. `None` when there is nothing to undo. Rebuilds and
+    /// revisions that only followed other files on disk are passed over.
+    pub async fn undo_time(&self, workspace_id: &str) -> Result<Option<u64>> {
+        let _memory = self.pin_workspace(workspace_id).await?;
+        let workspaces = self.workspace(workspace_id).await?;
+        let stored = &workspaces
+            .get(workspace_id)
+            .ok_or_else(|| Error::domain("APP_UNAVAILABLE", "Unknown workspace"))?
+            .stored;
+        let mut id = stored.current.as_str();
+        while let Some(header) = stored.revisions.header(id) {
+            if let Some(origin) = header.restored_from.as_deref() {
+                id = origin;
+                continue;
+            }
+            let Some(parent) = header
+                .parent
+                .as_deref()
+                .and_then(|parent| stored.revisions.header(parent))
+            else {
+                break;
+            };
+            let entry = &header.entry_point;
+            if *entry == parent.entry_point
+                && header.source_hashes.get(entry) == parent.source_hashes.get(entry)
+                && header.parameters == parent.parameters
+                && header.assets == parent.assets
+                && header.mesh_step == parent.mesh_step
+            {
+                id = &parent.id;
+                continue;
+            }
+            return Ok(stored
+                .jobs
+                .values()
+                .find(|job| job.resulting_revision.as_deref() == Some(id))
+                .map(|job| job.created_at));
+        }
+        Ok(None)
     }
 
     /// Write an STL into a saved project as a new model file. Existing files are never replaced.
@@ -536,6 +816,7 @@ impl Core {
     pub(crate) async fn create_project_model(
         &self,
         args: CreateModel,
+        name: Option<String>,
         actor: &str,
     ) -> Result<CreateModel> {
         validate_project_path(&args.path)?;
@@ -546,7 +827,7 @@ impl Core {
             ));
         }
         if crate::native::project::is_native_path(&args.path) {
-            self.create_native_file(&args.workspace_id, &args.path, None, None, actor)
+            self.create_native_file(&args.workspace_id, &args.path, name, None, actor)
                 .await?;
             return Ok(args);
         }
@@ -574,7 +855,8 @@ impl Core {
             .next()
             .unwrap_or("model.cadpad")
             .trim_end_matches(".cadpad");
-        let mut document = crate::native::project::starter(stem);
+        let mut document =
+            crate::native::project::starter(&crate::project_entry::native_catalog_label(stem));
         if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
             document.name = name;
         }
@@ -873,5 +1155,39 @@ mod native {
         _scaled: Option<&[u8]>,
     ) -> Result<()> {
         Err(unsupported())
+    }
+}
+
+#[cfg(test)]
+mod trash_tests {
+    use super::*;
+
+    #[test]
+    fn trash_drops_old_and_surplus_models_but_not_other_files() {
+        let root = tempfile::tempdir().unwrap();
+        let trash = root.path().canonicalize().unwrap().join(TRASH);
+        std::fs::create_dir_all(&trash).unwrap();
+        let day = 24 * 60 * 60 * 1000;
+        let now = 100 * day;
+        let add = |time: u64| {
+            let path = trash.join(format!("{time}-{}.cadpad", crate::id()));
+            std::fs::write(&path, "x").unwrap();
+            path
+        };
+        let expired = add(now - 31 * day);
+        let kept = add(now - 29 * day);
+        std::fs::write(trash.join(".gitignore"), "*").unwrap();
+        std::fs::write(trash.join("1-notes.cadpad"), "mine").unwrap();
+        let root = root.path().canonicalize().unwrap();
+        prune_trash(&root, now).unwrap();
+        assert!(!expired.exists());
+        assert!(kept.exists());
+
+        let recent: Vec<_> = (0..TRASH_FILES as u64).map(|n| add(now - n)).collect();
+        prune_trash(&root, now).unwrap();
+        assert!(!kept.exists(), "the oldest goes when there are too many");
+        assert!(recent.iter().all(|path| path.exists()));
+        assert!(trash.join(".gitignore").exists());
+        assert!(trash.join("1-notes.cadpad").exists());
     }
 }

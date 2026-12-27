@@ -1064,21 +1064,110 @@ async fn native_scratchpad_and_explorer_creation_write_reopenable_models() {
         .unwrap();
     assert!(directory.join("model.cadpad").is_file());
     let created = core
-        .create_model(workspace.clone(), "parts/new-part.cadpad".into())
+        .create_model(workspace.clone(), "parts/new-part.cadpad".into(), None)
         .await;
     assert!(created.is_err(), "parts/ does not exist yet");
     core.create_directory(workspace.clone(), "parts".into())
         .await
         .unwrap();
     let created = core
-        .create_model(workspace.clone(), "parts/new-part.cadpad".into())
+        .create_model(workspace.clone(), "parts/new-part.cadpad".into(), None)
         .await
         .unwrap();
     assert_eq!(created, "parts/new-part.cadpad");
     let document =
         cadpad_core::native::project::read(&directory.join("parts/new-part.cadpad")).unwrap();
     assert_eq!(document.parts.len(), 1);
+    assert_eq!(document.name, "New part", "a model is named after its file");
     document.compile().unwrap();
+
+    // Delete keeps the file in the hidden trash; undo puts it back.
+    let part = directory.join("parts/new-part.cadpad");
+    let bytes = std::fs::read(&part).unwrap();
+    let trashed = core
+        .trash_model(&workspace, "parts/new-part.cadpad".into())
+        .await
+        .unwrap();
+    assert!(!part.exists());
+    assert_eq!(
+        core.missing_files(
+            &workspace,
+            vec!["parts/new-part.cadpad".into(), "model.cadpad".into()]
+        )
+        .await
+        .unwrap(),
+        ["parts/new-part.cadpad"]
+    );
+    assert!(trashed.used_by.is_empty());
+    core.create_model(
+        workspace.clone(),
+        "parts/new-part.cadpad".into(),
+        Some("Replacement".into()),
+    )
+    .await
+    .unwrap();
+    let restored = core
+        .restore_model(&workspace, trashed.trash.clone(), trashed.path.clone())
+        .await
+        .unwrap();
+    assert_eq!(restored, "parts/new-part_2.cadpad", "never overwrites");
+    assert_eq!(std::fs::read(directory.join(&restored)).unwrap(), bytes);
+    assert_eq!(
+        cadpad_core::native::project::read(&part).unwrap().name,
+        "Replacement"
+    );
+    assert!(
+        core.restore_model(&workspace, trashed.trash, trashed.path)
+            .await
+            .is_err(),
+        "a restored model has left the trash"
+    );
+    assert!(
+        core.restore_model(&workspace, "../project.json".into(), "x.cadpad".into())
+            .await
+            .is_err()
+    );
+    // Folders removed since the deletion are made again.
+    let trashed = core.trash_model(&workspace, restored).await.unwrap();
+    std::fs::remove_file(&part).unwrap();
+    std::fs::remove_dir(directory.join("parts")).unwrap();
+    core.restore_model(&workspace, trashed.trash, "parts/new-part.cadpad".into())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&part).unwrap(), bytes);
+
+    // Renaming changes the name in the file and nothing else.
+    core.rename_model(&workspace, "parts/new-part.cadpad".into(), " Lid ")
+        .await
+        .unwrap();
+    let renamed = cadpad_core::native::project::read(&part).unwrap();
+    assert_eq!(renamed.name, "Lid");
+    assert_eq!(renamed.parts, document.parts);
+    assert!(
+        core.rename_model(&workspace, "parts/new-part.cadpad".into(), " ")
+            .await
+            .is_err()
+    );
+
+    // Emptying the trash removes deleted models for good, and only those.
+    core.create_model(workspace.clone(), "spare.cadpad".into(), None)
+        .await
+        .unwrap();
+    let spare = core
+        .trash_model(&workspace, "spare.cadpad".into())
+        .await
+        .unwrap();
+    std::fs::write(directory.join(".cadpad/trash/notes.txt"), "mine").unwrap();
+    assert_eq!(core.trash_count(&workspace).await.unwrap(), 1);
+    assert_eq!(core.empty_trash(&workspace).await.unwrap(), 1);
+    assert_eq!(core.trash_count(&workspace).await.unwrap(), 0);
+    assert!(directory.join(".cadpad/trash/notes.txt").exists());
+    assert!(part.exists());
+    assert!(
+        core.restore_model(&workspace, spare.trash, spare.path)
+            .await
+            .is_err()
+    );
 
     // Agent path: a titled model is created in one step and reopenable by path.
     let context = cadpad_core::tools::ToolContext {
