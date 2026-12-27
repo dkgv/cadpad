@@ -759,6 +759,9 @@ details.step-summary{border-color:var(--line)}
 .viewport-tools button.active,.viewport-tools button[aria-pressed=true]{background:var(--selected);color:var(--selected-text)}
 :root{--git-modified:#e2c08d;--git-new:#73c991;--git-deleted:#f14c4c;--git-conflict:#e4676b}
 }
+/* --hover matches the toolbar behind these, so tint from the text and selection colors instead. */
+.viewport-tools button:hover:not(:disabled){background:color-mix(in srgb,var(--text) 10%,transparent)}
+.viewport-tools button.active:hover:not(:disabled),.viewport-tools button[aria-pressed=true]:hover:not(:disabled){background:color-mix(in srgb,var(--blue) 14%,var(--selected))}
 
 .library-part-link>svg{flex:none}
 .library-part-match{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px;font-weight:400;color:var(--muted)}

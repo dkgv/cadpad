@@ -94,6 +94,8 @@
 .dock-welcome-recent>ul>li>.icon-button{flex:none;width:30px;min-width:30px;height:30px;color:var(--muted)}
 .dock-error{padding:8px 12px;background:var(--surface)1ee;color:#963a2b;font-size:12px}
 @media(max-width:1000px){.docked-sidebar{max-width:32vw}.dock-tab button[role=tab]>span{max-width:110px}.dock-tab-actions{gap:0;padding:0}.dock-tab-actions .icon-button{width:22px;min-width:22px}}
+/* --hover matches the tab bar behind these, so tint from the text color instead. */
+.dock-tab-actions .icon-button:hover:not(:disabled),.dock-tab-actions .icon-button[aria-expanded=true]{background:color-mix(in srgb,var(--text) 10%,transparent)}
 .docked-main:has(.docked-sidebar.left):has(.docked-sidebar.right) .docked-sidebar{max-width:calc((100vw - 284px)/2)}
 .docked-main .docked-sidebar:only-of-type{max-width:calc(100vw - 284px)}
 .workbench-notices-slot:has(.workspace-notices:not(:has(*))){display:none}
