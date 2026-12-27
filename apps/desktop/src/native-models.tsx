@@ -14,7 +14,7 @@ import {
   buildNativeCatalog,flattenNativeCatalog,searchNativeCatalog,nativeRowName,nativeAncestors,findNativeRow,FILE_ENTRY,baseName,parentFolder,
   type NativeCatalogMock,NativeCatalogNode,
 } from './native-catalog';
-import {readNativeProjectState,writeNativeProjectState,indexStatusText,indexErrorText,type IndexStatus,type NativeSelection,IDLE_INDEX_STATUS} from './native-ui-state';
+import {readNativeProjectState,patchNativeProjectState,indexStatusText,indexErrorText,type IndexStatus,type NativeSelection,IDLE_INDEX_STATUS} from './native-ui-state';
 import {moveTreeFocus,rowBudget} from './native-keyboard';
 import {nativeRowGit,type NativeGitIndex,type LinkRepair} from './native-project-links';
 import {MANAGED_ACTION_LABEL,type ManagedFileAction,type ManagedFileRow} from './native-managed-files';
@@ -129,7 +129,8 @@ export function NativeModelsTree({
     setFileError('');
     superseded.current=[];
   }
-  useEffect(()=>{writeNativeProjectState(project,state);},[project,state]);
+  // Patch only the tree's own fields: the Explorer saves section sizes under the same key.
+  useEffect(()=>{patchNativeProjectState(project,{openRows:state.openRows,collapsedRows:state.collapsedRows,selected:state.selected});},[project,state]);
   useEffect(()=>{setLimit(rowLimit);},[rowLimit]);
 
   const searchText=(query??filter).trim();

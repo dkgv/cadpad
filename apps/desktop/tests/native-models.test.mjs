@@ -432,11 +432,31 @@ test('New Model derives the file name from the name, and Delete Model names the 
   }finally{await act(async()=>root.unmount());}
 });
 
+test('Explorer keeps saved section sizes while the source index loads',async()=>{
+  const root=createRoot(document.getElementById('root'));
+  const invoke=globalThis.__nativeModelsInvoke,key='cadpad.native-project.v1:live-ws',saved={components:1.7,objects:.6};
+  let resolve;
+  const index=new Promise(done=>{resolve=done;});
+  globalThis.__nativeModelsInvoke=(command,...rest)=>command==='project_source_index'?index:invoke(command,...rest);
+  const shown=()=>[...document.querySelectorAll('.project-explorer>.sidebar-content-sections>.sidebar-section')].map(section=>Number(section.style.getPropertyValue('--section-weight')));
+  try{
+    localStorage.setItem(key,JSON.stringify({weights:saved}));
+    await act(async()=>root.render(React.createElement(ProjectExplorer,{workspace:'live-ws',revision:'r1',parts:[],hidden:new Set(),onChooseBuilder:()=>{},onSelect:()=>{},onToggleVisibility:()=>{},onShowAll:()=>{}})));
+    assert.deepEqual(shown(),[1.7,.6]);
+    await act(async()=>resolve({files:[{path:'gear.cadpad',description:'',builders:[],diagnostic:null,native:{name:'Gear'}}]}));
+    assert.ok(document.querySelector('[aria-label="Native models"]'),'the index loaded');
+    assert.deepEqual(JSON.parse(localStorage.getItem(key)).weights,saved);
+    assert.deepEqual(shown(),[1.7,.6]);
+  }finally{await act(async()=>root.unmount());globalThis.__nativeModelsInvoke=invoke;}
+});
+
 test('Explorer renders the native catalog under Models and persists section state per project',async()=>{
   const root=createRoot(document.getElementById('root'));
   const opened=[];
   const explorer={workspace:'native-ws',revision:'r1',parts:[],hidden:new Set(),onChooseBuilder:(file,entry)=>opened.push([file,entry]),onSelect:()=>{},onToggleVisibility:()=>{},onShowAll:()=>{}};
   try{
+    // A saved project opens every section, so the Models/Parts resizer exists.
+    localStorage.setItem('cadpad.native-project.v1:drone','{}');
     await act(async()=>root.render(React.createElement(ProjectExplorer,{...explorer,nativeCatalog:drone,nativeModel:React.createElement('p',{className:'native-model-steps'},'Steps')})));
     assert.ok(document.querySelector('[aria-label="Native models"]'),'the Models section renders the native catalog');
     assert.equal(document.querySelector('[aria-label="Indexed models"]'),null,'the source index is not mounted for a native project');
@@ -452,7 +472,14 @@ test('Explorer renders the native catalog under Models and persists section stat
     await act(async()=>resizer.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true})));
     const sized=JSON.parse(window.localStorage.getItem('cadpad.native-project.v1:drone'));
     assert.ok(Object.values(sized.weights??{}).some(value=>value>0),'section sizes persist in the native project state');
-    await act(async()=>sections[0].querySelector('.sidebar-section-heading button').click());
+    await click(btn('drone|cad/rotor#$folder'));
+    assert.deepEqual(JSON.parse(window.localStorage.getItem('cadpad.native-project.v1:drone')).weights,sized.weights,'opening a row leaves the section sizes alone');
+    const shown=()=>[...document.querySelectorAll('.project-explorer>.sidebar-content-sections>.sidebar-section')].map(section=>section.style.getPropertyValue('--section-weight'));
+    const dragged=shown();
+    await act(async()=>root.render(null));
+    await act(async()=>root.render(React.createElement(ProjectExplorer,{...explorer,nativeCatalog:drone})));
+    assert.deepEqual(shown(),dragged,'a remount shows the dragged sizes');
+    await act(async()=>document.querySelector('.project-explorer>.sidebar-content-sections>.sidebar-section .sidebar-section-heading button').click());
     const collapsed=JSON.parse(window.localStorage.getItem('cadpad.native-project.v1:drone'));
     assert.ok(collapsed.collapsedSections.includes('components'),'collapsed sections persist per project');
     assert.deepEqual(collapsed.selected,{file:'cad/frame.cadpad',entry:'frame'},'the selection is kept with the project layout');

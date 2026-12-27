@@ -13,7 +13,7 @@ import {nativeCatalogFromIndex,placedModelFile,type NativeCatalogMock} from './n
 import {SourcePreview} from './source-preview';
 import {useContextMenu} from './context-menu';
 import {NativeExplorerHosts} from './native-parts';
-import {readNativeProjectState,writeNativeProjectState} from './native-ui-state';
+import {nativeProjectStateKey,patchNativeProjectState,readNativeProjectState} from './native-ui-state';
 import type {LinkRepair} from './native-project-links';
 
 type LegacyFolder={folders:Map<string,LegacyFolder>;files:SourceFile[]};
@@ -82,17 +82,36 @@ const sectionNames=['components','legacy','objects','parameters'];
 const defaultSections=['components','legacy','parameters'];
 const explorerKey=(workspace:string)=>`cadpad.explorer.v1:${workspace}`;
 
+/** Sizes last dragged in any project, for projects that have none of their own. */
+const sizesKey='cadpad.explorer-sizes.v1';
+
+function sectionWeights(value:any):Record<string,number>{
+  return Object.fromEntries(sectionNames.flatMap(name=>{
+    const weight=value?.[name];
+    return Number.isFinite(weight)&&weight>0?[[name,weight]]:[];
+  }));
+}
+
 function readSections(workspace:string):{expanded:string[];weights:Record<string,number>}{
   try{
     const saved=JSON.parse(window.localStorage.getItem(explorerKey(workspace))??'null');
     return {
       expanded:Array.isArray(saved?.expanded)?sectionNames.filter(name=>saved.expanded.includes(name)):defaultSections,
-      weights:Object.fromEntries(sectionNames.flatMap(name=>{
-        const weight=saved?.weights?.[name];
-        return Number.isFinite(weight)&&weight>0?[[name,weight]]:[];
-      })),
+      weights:sectionWeights(saved?.weights),
     };
   }catch{return {expanded:defaultSections,weights:{}};}
+}
+
+function readProjectSections(project:string,workspace:string){
+  let sections=readSections(workspace);
+  try{
+    if(window.localStorage.getItem(nativeProjectStateKey(project))!==null){
+      const saved=readNativeProjectState(project);
+      sections={expanded:sectionNames.filter(name=>!saved.collapsedSections.includes(name)),weights:saved.weights};
+    }
+    if(!Object.keys(sections.weights).length)sections={...sections,weights:sectionWeights(JSON.parse(window.localStorage.getItem(sizesKey)??'null'))};
+  }catch{}
+  return sections;
 }
 
 export function ProjectExplorer(props:ExplorerProps){
@@ -160,25 +179,20 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
   }),[nativeCatalog,liveIndex,catalogWorkspace,workspace]);
   const effectiveNativeCatalog=nativeCatalog??liveNativeCatalog;
   const nativeProject=effectiveNativeCatalog?.project.id;
-  const readProjectSections=()=>{
-    if(!nativeProject)return readSections(catalogWorkspace);
-    const saved=readNativeProjectState(nativeProject);
-    return {expanded:sectionNames.filter(name=>!saved.collapsedSections.includes(name)),weights:saved.weights};
-  };
-  const [sections,setSections]=useState(readProjectSections);
+  // Known before the index loads (`nativeProject` is not), so saving never overwrites unread state.
+  const sectionProject=nativeCatalog?.project.id??catalogWorkspace;
+  const [sections,setSections]=useState(()=>readProjectSections(sectionProject,catalogWorkspace));
+  const resized=useRef(false);
   const expanded=sections.expanded.map(name=>ids[name]);
   const weights=Object.fromEntries(Object.entries(sections.weights).map(([name,weight])=>[ids[name],weight]));
   const [indexing,setIndexing]=useState<Record<string,boolean>>({});
   const [legacyState,setLegacyState]=useState<{files:SourceFile[];openSource:(path:string)=>void}>({files:[],openSource:()=>{}});
   useEffect(()=>{
-    if(nativeProject){
-      const saved=readNativeProjectState(nativeProject);
-      writeNativeProjectState(nativeProject,{...saved,collapsedSections:sectionNames.filter(name=>!sections.expanded.includes(name)),weights:sections.weights});
-      return;
-    }
-    try{window.localStorage.setItem(explorerKey(catalogWorkspace),JSON.stringify(sections));}catch{}
-  },[catalogWorkspace,nativeProject,sections]);
-  useEffect(()=>{if(nativeProject)setSections(readProjectSections());},[nativeProject]);
+    patchNativeProjectState(sectionProject,{collapsedSections:sectionNames.filter(name=>!sections.expanded.includes(name)),weights:sections.weights});
+  },[sectionProject,sections]);
+  useEffect(()=>{
+    if(resized.current)try{window.localStorage.setItem(sizesKey,JSON.stringify(sections.weights));}catch{}
+  },[sections.weights]);
   useEffect(()=>{
     if(!liveNativeCatalog||!liveIndex)return;
     const legacyFiles=liveIndex.files.filter(file=>file.path.toLocaleLowerCase().endsWith('.py'));
@@ -283,6 +297,7 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
       setSections(current=>({...current,expanded:current.expanded.includes(name)?current.expanded.filter(value=>value!==name):[...current.expanded,name]}));
     }} onDrop={()=>{}} onResize={next=>{
       const changes=Object.fromEntries(Object.entries(next).map(([id,weight])=>[id.slice(prefix.length+1),weight]));
+      resized.current=true;
       setSections(current=>({...current,weights:{...current.weights,...changes}}));
     }}/>
     {Object.entries(contents).map(([id,content])=>createPortal(content,hosts[id],id))}
