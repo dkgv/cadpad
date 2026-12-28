@@ -171,9 +171,17 @@ impl Definition {
         if let Some(collision) = &self.collision {
             collision.validate()?;
         }
-        if self.schema_version != 1 || self.joints.len() > 128 {
+        if self.schema_version != 1
+            || self.joints.len() > 2048
+            || self
+                .joints
+                .iter()
+                .filter(|joint| !matches!(joint.kind, JointKind::Fixed))
+                .count()
+                > 128
+        {
             return Err(invalid(
-                "Mechanism requires schema 1 and at most 128 joints",
+                "Mechanism requires schema 1, at most 128 moving joints and 2048 joints in all",
             ));
         }
         let mut ids = HashSet::new();

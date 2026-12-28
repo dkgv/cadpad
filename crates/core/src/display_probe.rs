@@ -556,6 +556,175 @@ impl Core {
         }))
     }
 
+    /// Every displayed face of a part, as three corners per triangle, in the
+    /// part's own frame.
+    pub(crate) async fn display_faces(
+        &self,
+        workspace: &str,
+        revision: &str,
+        part: &Value,
+    ) -> crate::Result<Vec<(String, Vec<DVec3>)>> {
+        let unreadable = |reason: String| crate::Error::domain("IO_ERROR", reason);
+        let mesh = &part["mesh"];
+        let read = async |name: &str| -> crate::Result<Vec<u8>> {
+            let handle = mesh["buffers"][name]["handle"]
+                .as_str()
+                .ok_or_else(|| unreadable("The part has no display geometry".into()))?;
+            self.read_revision_artifact(workspace, revision, handle)
+                .await
+        };
+        let (vertices, triangles, counts) = tokio::try_join!(
+            read("vertices"),
+            read("triangles"),
+            read("triangles_per_face")
+        )?;
+        let vertices = f32s(&vertices).map_err(unreadable)?;
+        let triangles = u32s(&triangles).map_err(unreadable)?;
+        let counts = u32s(&counts).map_err(unreadable)?;
+        let truncated = || unreadable("The display geometry is incomplete".into());
+        let mut start = 0;
+        let mut faces = Vec::with_capacity(counts.len());
+        for (id, count) in mesh["face_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .zip(counts)
+        {
+            let end = start + count as usize * 3;
+            let corners = triangles
+                .get(start..end)
+                .ok_or_else(truncated)?
+                .iter()
+                .map(|&vertex| {
+                    let at = vertex as usize * 3;
+                    vertices
+                        .get(at..at + 3)
+                        .map(DVec3::from_slice)
+                        .ok_or_else(truncated)
+                })
+                .collect::<crate::Result<Vec<_>>>()?;
+            faces.push((id.as_str().unwrap_or_default().to_owned(), corners));
+            start = end;
+        }
+        Ok(faces)
+    }
+
+    /// Every displayed edge of a part, as both ends of each segment, in the
+    /// part's own frame.
+    pub(crate) async fn display_edges(
+        &self,
+        workspace: &str,
+        revision: &str,
+        part: &Value,
+    ) -> crate::Result<Vec<(String, Vec<DVec3>)>> {
+        let unreadable = |reason: String| crate::Error::domain("IO_ERROR", reason);
+        let mesh = &part["mesh"];
+        let read = async |name: &str| -> crate::Result<Vec<u8>> {
+            let handle = mesh["buffers"][name]["handle"]
+                .as_str()
+                .ok_or_else(|| unreadable("The part has no display geometry".into()))?;
+            self.read_revision_artifact(workspace, revision, handle)
+                .await
+        };
+        let (edges, counts) = tokio::try_join!(read("edges"), read("segments_per_edge"))?;
+        let edges = f32s(&edges).map_err(unreadable)?;
+        let counts = u32s(&counts).map_err(unreadable)?;
+        let mut start = 0;
+        let mut found = Vec::with_capacity(counts.len());
+        for (id, count) in mesh["edge_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .zip(counts)
+        {
+            let end = start + count as usize * 6;
+            let points = edges
+                .get(start..end)
+                .ok_or_else(|| unreadable("The display geometry is incomplete".into()))?
+                .chunks_exact(3)
+                .map(DVec3::from_slice)
+                .collect();
+            found.push((id.as_str().unwrap_or_default().to_owned(), points));
+            start = end;
+        }
+        Ok(found)
+    }
+
+    /// The displayed points of one face (three corners per triangle) or edge
+    /// (both ends of each segment), in the part's own frame.
+    pub(crate) async fn display_points(
+        &self,
+        workspace: &str,
+        revision: &str,
+        model: &Value,
+        instance: &str,
+        entity_id: &str,
+    ) -> crate::Result<Vec<DVec3>> {
+        let missing = |what: String| crate::Error::domain("STALE_ENTITY", what);
+        let part = model["parts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|part| part["instance_id"] == instance)
+            .ok_or_else(|| missing(format!("The model has no part `{instance}`")))?;
+        let mesh = &part["mesh"];
+        let face = entity_id.starts_with("face:");
+        let (ids, counts) = if face {
+            ("face_ids", "triangles_per_face")
+        } else {
+            ("edge_ids", "segments_per_edge")
+        };
+        let index = mesh[ids]
+            .as_array()
+            .and_then(|ids| ids.iter().position(|id| id == entity_id))
+            .ok_or_else(|| {
+                missing(format!(
+                    "`{instance}` has no displayed `{entity_id}`; use list_feature_faces or inspect"
+                ))
+            })?;
+        let read = async |name: &str| -> crate::Result<Vec<u8>> {
+            let handle = mesh["buffers"][name]["handle"]
+                .as_str()
+                .ok_or_else(|| missing(format!("`{instance}` has no display geometry")))?;
+            self.read_revision_artifact(workspace, revision, handle)
+                .await
+        };
+        let unreadable = |reason: String| crate::Error::domain("IO_ERROR", reason);
+        let counts = u32s(&read(counts).await?).map_err(unreadable)?;
+        let start = counts
+            .iter()
+            .take(index)
+            .map(|&n| n as usize)
+            .sum::<usize>();
+        let end = start + counts.get(index).map_or(0, |&n| n as usize);
+        let truncated = || unreadable("The display geometry is incomplete".into());
+        if face {
+            let (vertices, triangles) = tokio::try_join!(read("vertices"), read("triangles"))?;
+            let vertices = f32s(&vertices).map_err(unreadable)?;
+            u32s(&triangles)
+                .map_err(unreadable)?
+                .get(start * 3..end * 3)
+                .ok_or_else(truncated)?
+                .iter()
+                .map(|&vertex| {
+                    let at = vertex as usize * 3;
+                    vertices
+                        .get(at..at + 3)
+                        .map(DVec3::from_slice)
+                        .ok_or_else(truncated)
+                })
+                .collect()
+        } else {
+            let edges = f32s(&read("edges").await?).map_err(unreadable)?;
+            Ok(edges
+                .get(start * 6..end * 6)
+                .ok_or_else(truncated)?
+                .chunks_exact(3)
+                .map(DVec3::from_slice)
+                .collect())
+        }
+    }
+
     /// Read each selected STL instance's display artifacts once, then return
     /// exact shared-edge evidence for all selected faces in that instance.
     pub(crate) async fn display_face_adjacencies(

@@ -47,7 +47,7 @@ pub(crate) fn simulate_requirement_state(
     driver_joints: &[String],
     cancel: &tokio::sync::watch::Receiver<bool>,
 ) -> Result<Vec<RequirementSimulationSample>> {
-    let mut definition = kinematics::decode(&revision.inputs.mechanism)?;
+    let (mut definition, _) = crate::native::joints::definition(&revision.inputs, &revision.model)?;
     let moving: std::collections::BTreeSet<_> = definition
         .joints
         .iter()

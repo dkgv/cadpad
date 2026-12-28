@@ -1447,7 +1447,7 @@ impl crate::Core {
     ) -> Result<crate::motion::Snapshot> {
         let _memory = self.pin_workspace(&args.workspace_id).await?;
         self.ensure_actor_active(actor)?;
-        let (mechanism, current, model, recorder) = {
+        let (mechanism, current, model) = {
             let mut workspaces = self.workspace(&args.workspace_id).await?;
             let ws = workspaces
                 .get_mut(&args.workspace_id)
@@ -1465,33 +1465,16 @@ impl crate::Core {
                     "Simulation requires the current pose version",
                 ));
             }
-            if state.playback.is_some() {
-                return Err(Error::domain(
-                    "MODE_CONFLICT",
-                    "Leave playback before controlling simulation",
-                ));
-            }
-            if state.recorder.is_some()
-                && matches!(args.command, Command::Start { .. } | Command::Stop)
-            {
-                return Err(Error::domain(
-                    "MODE_CONFLICT",
-                    "Finish or cancel recording before switching modes",
-                ));
-            }
-            let recorder = state.recorder.clone();
             let mechanism = state.mechanism.clone();
             let current = state.simulation.clone();
             (
                 mechanism,
                 current,
                 ws.stored.current_revision().model.clone(),
-                recorder,
             )
         };
         let cancel = self.actor_signal(actor);
-        let (candidate, recorder) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let mut recorder = recorder;
+        let candidate = tokio::task::spawn_blocking(move || -> Result<_> {
             if *cancel.borrow() {
                 return Err(Error::domain("CANCELLED", "Simulation control cancelled"));
             }
@@ -1503,18 +1486,15 @@ impl crate::Core {
                             "Simulation is already active",
                         ));
                     }
-                    Ok((
-                        Some(std::sync::Arc::new(Simulation::new(
-                            definition, &mechanism, &model,
-                        )?)),
-                        recorder,
-                    ))
+                    Ok(Some(std::sync::Arc::new(Simulation::new(
+                        definition, &mechanism, &model,
+                    )?)))
                 }
                 Command::Stop => {
                     if current.is_none() {
                         return Err(Error::domain("MODE_CONFLICT", "Simulation is not active"));
                     }
-                    Ok((None, recorder))
+                    Ok(None)
                 }
                 command => {
                     let mut candidate = current
@@ -1523,16 +1503,7 @@ impl crate::Core {
                         .clone();
                     match command {
                         Command::Advance { steps } => {
-                            candidate.step_capture(steps, Some(&cancel), |simulation| {
-                                if let Some(recorder) = &mut recorder {
-                                    recorder.capture(
-                                        simulation.evaluation(&mechanism)?,
-                                        args.expected_pose_version + 1,
-                                        Some(simulation.tick as f64 * TIMESTEP_S),
-                                    );
-                                }
-                                Ok(())
-                            })?;
+                            candidate.step_capture(steps, Some(&cancel), |_| Ok(()))?;
                         }
                         Command::Motor { target } => {
                             candidate.motor(&target)?;
@@ -1542,7 +1513,7 @@ impl crate::Core {
                         }
                         _ => unreachable!(),
                     }
-                    Ok((Some(std::sync::Arc::new(candidate)), recorder))
+                    Ok(Some(std::sync::Arc::new(candidate)))
                 }
             }
         })
@@ -1577,7 +1548,6 @@ impl crate::Core {
             .filter(|v| *v <= 9_007_199_254_740_991)
             .ok_or_else(|| Error::domain("POSE_CONFLICT", "Pose version exhausted"))?;
         state.simulation = candidate;
-        state.recorder = recorder;
         state.version = version;
         let mut snapshot = crate::motion::snapshot(ws)?;
         snapshot.actor = Some(actor.into());

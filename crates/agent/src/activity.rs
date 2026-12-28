@@ -233,6 +233,11 @@ pub fn describe(tool: &str, input: Option<&Value>) -> Described {
                 })
                 .filter(|labels| !labels.is_empty()),
         ),
+        "show_motion" => detail(
+            text(input, "title")
+                .map(|title| clamp(title, 96))
+                .filter(|title| !title.is_empty()),
+        ),
         "check_interference" => detail(interference_pairs(input)),
         _ => Described::default(),
     }

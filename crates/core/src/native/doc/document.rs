@@ -1230,6 +1230,19 @@ impl Document {
         expr::resolve_parameters(&self.parameters)
     }
 
+    /// Origin of a named frame in millimetres, in model coordinates.
+    pub(in crate::native) fn frame_origin(
+        &self,
+        name: &str,
+        resolved: &BTreeMap<String, Typed>,
+    ) -> Result<[f64; 3]> {
+        let frame = self
+            .frames
+            .get(name)
+            .ok_or_else(|| invalid("UNKNOWN_REFERENCE", format!("Frame `{name}` is missing")))?;
+        resolve_frame_origin(frame, &self.frames, resolved)
+    }
+
     pub fn public_parameters(
         &self,
         resolved: &BTreeMap<String, Typed>,

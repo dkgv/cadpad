@@ -259,7 +259,13 @@ pub(crate) fn rebind(
             continue;
         }
         let bytes = portable::read_bounded(&blobs.join(&metadata.digest), MAX_BYTES)?;
-        let (rebound, bytes) = playback::rebase_recording(&bytes, metadata, revision, mechanism)?;
+        // The same inputs can have more joints than when this was recorded. Such
+        // a recording stays archived as it is; it never stops a build.
+        let Ok((rebound, bytes)) =
+            playback::rebase_recording(&bytes, metadata, revision, mechanism)
+        else {
+            continue;
+        };
         payloads.insert(rebound.digest.clone(), bytes);
         results.push(Rebinding {
             id: id.clone(),
@@ -270,3 +276,7 @@ pub(crate) fn rebind(
     portable::store_blobs(blobs, &payloads)?;
     Ok(results)
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/portable_recordings.rs"]
+mod tests;

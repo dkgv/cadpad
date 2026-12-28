@@ -822,6 +822,14 @@ fn build_definitions() -> Vec<ToolSpec> {
             "point_out",
             "Show the user what your words refer to: highlight up to 6 named things in the canvas, each with its own color and label, and move the view to them. Covered faces show through the part in front. Use entities from list_feature_faces, search_source, inspect or get_selection at the current revision. Each mark returns a link; write the name in your reply as [name](link) so the user can click it to see that thing again. Marks stay until the next call, a new revision, or the user clears them. This does not change the model or the selection.",
         ),
+        spec::<crate::motion_preview::ShowMotion>(
+            "show_motion",
+            "Show the user how parts move: play a movement in the canvas, with controls to pause, scrub and replay. Steps play in order and continue from each other; the moves inside a step happen together. Prefer a joint move when get_motion lists a joint for it. Otherwise use an axis move: name the part and the face or edge that gives the axis, such as the round face of a hinge pin, the hole a screw sits in, or a flat face to slide away from. The exact axis is measured from that geometry, so never give coordinates. When the part is joined to others, such as a lever, a linkage, a cam or a slider, first call find_connections, then pass the right ones as connections and the parts that stay in place as still: move only the part a person would push, and the others follow from the connections. Without connections only the named parts move. turn_deg and slide_mm together make a screw: slide is the pitch times the turns. The reply gives the axis direction used and where each part went: check them, and call again with the sign changed if it moved the wrong way. If it lists left_behind parts that are really joined to what moved, the movement is wrong: connect them and show it again. It also returns a link; write it in your reply as [▶ Lid opening](link) so the user can play it again. This does not change the model or its pose, does not bend parts such as springs, and does not check for collisions.",
+        ),
+        spec::<crate::motion_preview::FindConnections>(
+            "find_connections",
+            "Find how parts are joined, before showing a movement that passes from one part to another. Starting from the given parts it follows the faces that touch now and suggests a connection for each pair: turns, slides, swivels, rests_against or fixed. Touching does not prove that parts are joined that way, so judge each suggestion from what the parts are for: when a pair gets two different types, use at most one of them; leave out parts that only happen to touch, use fixed for parts that are glued, bolted or clipped together, and use screws for a thread. Pass the right ones to show_motion as connections. Flexible parts such as springs cannot be followed; leave them out. This changes nothing.",
+        ),
         spec::<crate::views::RedrawCanvas>(
             "redraw_canvas",
             "Re-present the connected viewport for the current workspace revision and ask the app to re-check the saved project folder for externally edited files. Edits to project files or managed STL assets are detected and reloaded through the normal external-change path, so the canvas updates once the resulting build commits; conflicting files are reported for review rather than overwritten. The acknowledgement only confirms the scene was re-presented, not that a reload finished: poll get_project for a new revision and use capture_views to verify the visible result. Use edit_native and build for native model edits made through Cadpad tools; this tool never changes the design revision itself. It refreshes the file already on screen and does not open a different file.",
@@ -1170,6 +1178,10 @@ fn build_definitions() -> Vec<ToolSpec> {
             "create_directory" => Some(result_schema::<crate::project_files::CreateDirectory>()),
             "set_dimensions" => Some(result_schema::<crate::views::DimensionsReply>()),
             "point_out" => Some(result_schema::<crate::views::PointOutReply>()),
+            "show_motion" => Some(result_schema::<crate::motion_preview::ShowMotionReply>()),
+            "find_connections" => {
+                Some(result_schema::<crate::motion_preview::FindConnectionsReply>())
+            }
             "redraw_canvas" => Some(result_schema::<crate::views::RedrawReply>()),
             "open_model" => Some(result_schema::<crate::views::OpenModelReply>()),
             "open_export_dialog" => Some(result_schema::<crate::views::OpenExportDialogReply>()),

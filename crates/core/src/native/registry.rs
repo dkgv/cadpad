@@ -1494,11 +1494,11 @@ pub fn document_schema() -> Value {
                     "kind":{"enum":["fixed","prismatic","revolute","path"]},
                     "parent":{"type":"string"},
                     "child":{"type":"string"},
-                    "parent_frame":{"type":"string"},
-                    "child_frame":{"type":"string"},
-                    "axis":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"number"}},
-                    "initial":{"type":"number"},
-                    "limits":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}
+                    "parent_frame":{"type":"string","description":"Named frame whose origin the joint turns about, in model coordinates. Without one, the child's own origin"},
+                    "child_frame":{"type":"string","description":"Used when parent_frame is absent"},
+                    "axis":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"number"},"description":"Direction to turn about or slide along, in model coordinates"},
+                    "initial":{"type":"number","description":"Value in the built model: degrees for revolute, millimetres for prismatic"},
+                    "limits":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"},"description":"Lowest and highest value, in the unit of initial"}
                 },
                 "required":["id","kind","child"]
             },

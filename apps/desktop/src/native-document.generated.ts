@@ -453,6 +453,7 @@ export const NATIVE_SCHEMA: Record<string, unknown> = {
       "additionalProperties": false,
       "properties": {
         "axis": {
+          "description": "Direction to turn about or slide along, in model coordinates",
           "items": {
             "type": "number"
           },
@@ -464,6 +465,7 @@ export const NATIVE_SCHEMA: Record<string, unknown> = {
           "type": "string"
         },
         "child_frame": {
+          "description": "Used when parent_frame is absent",
           "type": "string"
         },
         "id": {
@@ -471,6 +473,7 @@ export const NATIVE_SCHEMA: Record<string, unknown> = {
           "type": "string"
         },
         "initial": {
+          "description": "Value in the built model: degrees for revolute, millimetres for prismatic",
           "type": "number"
         },
         "kind": {
@@ -482,6 +485,7 @@ export const NATIVE_SCHEMA: Record<string, unknown> = {
           ]
         },
         "limits": {
+          "description": "Lowest and highest value, in the unit of initial",
           "items": {
             "type": "number"
           },
@@ -493,6 +497,7 @@ export const NATIVE_SCHEMA: Record<string, unknown> = {
           "type": "string"
         },
         "parent_frame": {
+          "description": "Named frame whose origin the joint turns about, in model coordinates. Without one, the child's own origin",
           "type": "string"
         }
       },

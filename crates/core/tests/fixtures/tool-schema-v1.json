@@ -2627,47 +2627,6 @@
             ],
             "type": "object"
           },
-          "Selection": {
-            "properties": {
-              "duration_s": {
-                "format": "double",
-                "type": "number"
-              },
-              "frame_count": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "frame_index": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "name": {
-                "type": "string"
-              },
-              "recording_id": {
-                "type": "string"
-              },
-              "source_mode": {
-                "type": "string"
-              },
-              "time_s": {
-                "format": "double",
-                "type": "number"
-              }
-            },
-            "required": [
-              "recording_id",
-              "name",
-              "frame_index",
-              "frame_count",
-              "time_s",
-              "duration_s",
-              "source_mode"
-            ],
-            "type": "object"
-          },
           "Snapshot": {
             "properties": {
               "actor": {
@@ -2702,6 +2661,13 @@
                   }
                 ]
               },
+              "joint_issues": {
+                "description": "Joints written in the model that cannot move, and why.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "joints": {
                 "items": {
                   "$ref": "#/$defs/JointState"
@@ -2710,16 +2676,6 @@
               },
               "mode": {
                 "$ref": "#/$defs/SnapshotMode"
-              },
-              "playback": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Selection"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "pose_version": {
                 "format": "uint64",
@@ -2731,16 +2687,6 @@
                   "$ref": "#/$defs/Pose"
                 },
                 "type": "object"
-              },
-              "recording": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Status"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "revision": {
                 "type": "string"
@@ -3073,38 +3019,6 @@
               "closed",
               "frame_rule",
               "samples"
-            ],
-            "type": "object"
-          },
-          "Status": {
-            "properties": {
-              "capacity": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "capacity_reached": {
-                "type": "boolean"
-              },
-              "duration_s": {
-                "format": "double",
-                "type": "number"
-              },
-              "frame_count": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "name": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "name",
-              "frame_count",
-              "duration_s",
-              "capacity",
-              "capacity_reached"
             ],
             "type": "object"
           },
@@ -6701,6 +6615,869 @@
         "anyOf": [
           {
             "$ref": "#/$defs/PointOutReply"
+          },
+          {
+            "$ref": "#/$defs/ToolFailure"
+          }
+        ],
+        "description": "MCP keeps isError outside structuredContent; both structured variants must\nsatisfy outputSchema. Native dispatch still returns Result, without wrapping.",
+        "title": "StructuredResult",
+        "type": "object"
+      }
+    },
+    {
+      "description": "Show the user how parts move: play a movement in the canvas, with controls to pause, scrub and replay. Steps play in order and continue from each other; the moves inside a step happen together. Prefer a joint move when get_motion lists a joint for it. Otherwise use an axis move: name the part and the face or edge that gives the axis, such as the round face of a hinge pin, the hole a screw sits in, or a flat face to slide away from. The exact axis is measured from that geometry, so never give coordinates. When the part is joined to others, such as a lever, a linkage, a cam or a slider, first call find_connections, then pass the right ones as connections and the parts that stay in place as still: move only the part a person would push, and the others follow from the connections. Without connections only the named parts move. turn_deg and slide_mm together make a screw: slide is the pitch times the turns. The reply gives the axis direction used and where each part went: check them, and call again with the sign changed if it moved the wrong way. If it lists left_behind parts that are really joined to what moved, the movement is wrong: connect them and show it again. It also returns a link; write it in your reply as [▶ Lid opening](link) so the user can play it again. This does not change the model or its pose, does not bend parts such as springs, and does not check for collisions.",
+      "input_schema": {
+        "$defs": {
+          "AxisFrom": {
+            "additionalProperties": false,
+            "description": "Geometry that gives an axis: a round face or circular edge gives its center\nline, a flat face its outward normal, a straight edge its direction.",
+            "properties": {
+              "entity_id": {
+                "description": "`face:<index>` or `edge:<index>` of the current revision.",
+                "type": "string"
+              },
+              "instance_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "instance_id",
+              "entity_id"
+            ],
+            "type": "object"
+          },
+          "Connection": {
+            "description": "How two parts are joined. The built pose is the starting point, so small\nclearances and drawn overlaps are kept.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "description": "One turns in the other, such as a pin in a hole or a hinge.",
+                "properties": {
+                  "axis": {
+                    "$ref": "#/$defs/AxisFrom",
+                    "description": "The round face or edge they turn about."
+                  },
+                  "parts": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 2,
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "type": {
+                    "const": "turns",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "parts",
+                  "axis"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "One slides along the other without turning, such as a drawer or a jaw.",
+                "properties": {
+                  "axis": {
+                    "$ref": "#/$defs/AxisFrom",
+                    "description": "Gives the direction of travel."
+                  },
+                  "parts": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 2,
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "type": {
+                    "const": "slides",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "parts",
+                  "axis"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "One screws into the other.",
+                "properties": {
+                  "axis": {
+                    "$ref": "#/$defs/AxisFrom"
+                  },
+                  "lead_mm": {
+                    "description": "Travel per full turn; negative for a left-hand thread.",
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "parts": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 2,
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "type": {
+                    "const": "screws",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "parts",
+                  "axis",
+                  "lead_mm"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A ball in a socket.",
+                "properties": {
+                  "ball": {
+                    "$ref": "#/$defs/AxisFrom",
+                    "description": "The face of the ball or its socket."
+                  },
+                  "parts": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 2,
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "type": {
+                    "const": "swivels",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "parts",
+                  "ball"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Two faces of different parts stay in contact and may roll, slide and\ntilt on each other: a cam, a wedge, a lever nose or a latch.",
+                "properties": {
+                  "face": {
+                    "$ref": "#/$defs/AxisFrom"
+                  },
+                  "other": {
+                    "$ref": "#/$defs/AxisFrom"
+                  },
+                  "type": {
+                    "const": "rests_against",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "face",
+                  "other"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Parts that move as one piece.",
+                "properties": {
+                  "parts": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 64,
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "type": {
+                    "const": "fixed",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "parts"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "Move": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "description": "Drive a joint the model defines. Everything it carries or is linked to moves too.",
+                "properties": {
+                  "joint_id": {
+                    "type": "string"
+                  },
+                  "to": {
+                    "description": "Target in the joint's own unit from get_motion: m, or rad.",
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "type": {
+                    "const": "joint",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "joint_id",
+                  "to"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Turn and slide parts along an axis of the model. Use both for a screw.",
+                "properties": {
+                  "axis": {
+                    "$ref": "#/$defs/AxisFrom"
+                  },
+                  "parts": {
+                    "description": "Every instance_id that moves, including parts carried along.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 256,
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "slide_mm": {
+                    "default": 0.0,
+                    "description": "Along the axis direction in the reply; negative goes the other way.",
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "turn_deg": {
+                    "default": 0.0,
+                    "description": "Right-handed about the axis direction in the reply; negative turns back.",
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "type": {
+                    "const": "axis",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "parts",
+                  "axis"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "Step": {
+            "additionalProperties": false,
+            "properties": {
+              "label": {
+                "description": "What happens in this step, such as `Lid swings open`. At most 60 characters.",
+                "maxLength": 60,
+                "minLength": 1,
+                "type": "string"
+              },
+              "moves": {
+                "description": "Movements that happen at the same time.",
+                "items": {
+                  "$ref": "#/$defs/Move"
+                },
+                "maxItems": 8,
+                "minItems": 1,
+                "type": "array"
+              },
+              "seconds": {
+                "description": "How long the step plays, 0.2 to 20 seconds. Omit for a natural speed.",
+                "format": "double",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "label",
+              "moves"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connections": {
+            "description": "How parts are joined, from find_connections. With these, an axis move\nof one part also moves everything connected to it.",
+            "items": {
+              "$ref": "#/$defs/Connection"
+            },
+            "maxItems": 64,
+            "type": "array"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "steps": {
+            "description": "Played one after another; each starts where the one before ended.",
+            "items": {
+              "$ref": "#/$defs/Step"
+            },
+            "maxItems": 12,
+            "minItems": 1,
+            "type": "array"
+          },
+          "still": {
+            "description": "Parts that stay in place while the others move, such as a frame. Needed\nwith connections.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 256,
+            "type": "array"
+          },
+          "title": {
+            "description": "What the motion shows, such as `Lid opening`. At most 60 characters.",
+            "maxLength": 60,
+            "minLength": 1,
+            "type": "string"
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "revision",
+          "title",
+          "steps"
+        ],
+        "title": "ShowMotion",
+        "type": "object"
+      },
+      "name": "show_motion",
+      "output_schema": {
+        "$defs": {
+          "Blocked": {
+            "additionalProperties": false,
+            "properties": {
+              "reason": {
+                "type": "string"
+              },
+              "shown": {
+                "description": "How much of the step was shown, 0 to 1.",
+                "format": "double",
+                "type": "number"
+              }
+            },
+            "required": [
+              "shown",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "LeftBehind": {
+            "additionalProperties": false,
+            "description": "Two parts that touch, of which only the first one moved.",
+            "properties": {
+              "moved": {
+                "type": "string"
+              },
+              "stayed": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "moved",
+              "stayed"
+            ],
+            "type": "object"
+          },
+          "Line": {
+            "properties": {
+              "direction": {
+                "items": {
+                  "format": "double",
+                  "type": "number"
+                },
+                "maxItems": 3,
+                "minItems": 3,
+                "type": "array"
+              },
+              "point_mm": {
+                "items": {
+                  "format": "double",
+                  "type": "number"
+                },
+                "maxItems": 3,
+                "minItems": 3,
+                "type": "array"
+              }
+            },
+            "required": [
+              "point_mm",
+              "direction"
+            ],
+            "type": "object"
+          },
+          "Moved": {
+            "additionalProperties": false,
+            "properties": {
+              "center_mm": {
+                "description": "Change of the part's center in the model frame.",
+                "items": {
+                  "format": "double",
+                  "type": "number"
+                },
+                "maxItems": 3,
+                "minItems": 3,
+                "type": "array"
+              },
+              "instance_id": {
+                "type": "string"
+              },
+              "turned_deg": {
+                "format": "double",
+                "type": "number"
+              }
+            },
+            "required": [
+              "instance_id",
+              "center_mm",
+              "turned_deg"
+            ],
+            "type": "object"
+          },
+          "ShowMotionReply": {
+            "additionalProperties": false,
+            "properties": {
+              "assumed": {
+                "description": "True when any movement is yours rather than a joint the model defines.",
+                "type": "boolean"
+              },
+              "collisions_checked": {
+                "description": "Always false: this shows movement and does not look for contact.",
+                "type": "boolean"
+              },
+              "duration_s": {
+                "format": "double",
+                "type": "number"
+              },
+              "left_behind": {
+                "description": "Parts that touched a moving part but stayed where they were. If they\nare really joined, the movement shown is wrong: call find_connections\nand show it again with connections.",
+                "items": {
+                  "$ref": "#/$defs/LeftBehind"
+                },
+                "type": "array"
+              },
+              "link": {
+                "description": "Link target that plays the motion again; write it in the reply.",
+                "type": "string"
+              },
+              "revision": {
+                "type": "string"
+              },
+              "steps": {
+                "items": {
+                  "$ref": "#/$defs/StepReply"
+                },
+                "type": "array"
+              },
+              "workspace_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "workspace_id",
+              "revision",
+              "link",
+              "duration_s",
+              "assumed",
+              "collisions_checked",
+              "steps"
+            ],
+            "type": "object"
+          },
+          "StepReply": {
+            "additionalProperties": false,
+            "properties": {
+              "axes": {
+                "description": "The axis each move used, in the order given.",
+                "items": {
+                  "$ref": "#/$defs/Line"
+                },
+                "type": "array"
+              },
+              "blocked": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Blocked"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Set when the connections blocked the rest of the step."
+              },
+              "label": {
+                "type": "string"
+              },
+              "moved": {
+                "description": "Where parts ended up relative to the start of the step.",
+                "items": {
+                  "$ref": "#/$defs/Moved"
+                },
+                "type": "array"
+              },
+              "stopped_early": {
+                "description": "Joints that stopped before their target, with the value they reached.",
+                "items": {
+                  "$ref": "#/$defs/StoppedJoint"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "label",
+              "axes",
+              "moved"
+            ],
+            "type": "object"
+          },
+          "StoppedJoint": {
+            "additionalProperties": false,
+            "properties": {
+              "joint_id": {
+                "type": "string"
+              },
+              "reached": {
+                "format": "double",
+                "type": "number"
+              },
+              "requested": {
+                "format": "double",
+                "type": "number"
+              }
+            },
+            "required": [
+              "joint_id",
+              "requested",
+              "reached"
+            ],
+            "type": "object"
+          },
+          "ToolFailure": {
+            "description": "Machine-readable execution failure. Non-domain errors omit details.",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "details": true,
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ShowMotionReply"
+          },
+          {
+            "$ref": "#/$defs/ToolFailure"
+          }
+        ],
+        "description": "MCP keeps isError outside structuredContent; both structured variants must\nsatisfy outputSchema. Native dispatch still returns Result, without wrapping.",
+        "title": "StructuredResult",
+        "type": "object"
+      }
+    },
+    {
+      "description": "Find how parts are joined, before showing a movement that passes from one part to another. Starting from the given parts it follows the faces that touch now and suggests a connection for each pair: turns, slides, swivels, rests_against or fixed. Touching does not prove that parts are joined that way, so judge each suggestion from what the parts are for: when a pair gets two different types, use at most one of them; leave out parts that only happen to touch, use fixed for parts that are glued, bolted or clipped together, and use screws for a thread. Pass the right ones to show_motion as connections. Flexible parts such as springs cannot be followed; leave them out. This changes nothing.",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "instance_ids": {
+            "description": "Where to start, such as the lever the user asks about. Parts connected\nto these are followed too.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "revision",
+          "instance_ids"
+        ],
+        "title": "FindConnections",
+        "type": "object"
+      },
+      "name": "find_connections",
+      "output_schema": {
+        "$defs": {
+          "AxisFrom": {
+            "additionalProperties": false,
+            "description": "Geometry that gives an axis: a round face or circular edge gives its center\nline, a flat face its outward normal, a straight edge its direction.",
+            "properties": {
+              "entity_id": {
+                "description": "`face:<index>` or `edge:<index>` of the current revision.",
+                "type": "string"
+              },
+              "instance_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "instance_id",
+              "entity_id"
+            ],
+            "type": "object"
+          },
+          "Connection": {
+            "description": "How two parts are joined. The built pose is the starting point, so small\nclearances and drawn overlaps are kept.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "description": "One turns in the other, such as a pin in a hole or a hinge.",
+                "properties": {
+                  "axis": {
+                    "$ref": "#/$defs/AxisFrom",
+                    "description": "The round face or edge they turn about."
+                  },
+                  "parts": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 2,
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "type": {
+                    "const": "turns",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "parts",
+                  "axis"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "One slides along the other without turning, such as a drawer or a jaw.",
+                "properties": {
+                  "axis": {
+                    "$ref": "#/$defs/AxisFrom",
+                    "description": "Gives the direction of travel."
+                  },
+                  "parts": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 2,
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "type": {
+                    "const": "slides",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "parts",
+                  "axis"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "One screws into the other.",
+                "properties": {
+                  "axis": {
+                    "$ref": "#/$defs/AxisFrom"
+                  },
+                  "lead_mm": {
+                    "description": "Travel per full turn; negative for a left-hand thread.",
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "parts": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 2,
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "type": {
+                    "const": "screws",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "parts",
+                  "axis",
+                  "lead_mm"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A ball in a socket.",
+                "properties": {
+                  "ball": {
+                    "$ref": "#/$defs/AxisFrom",
+                    "description": "The face of the ball or its socket."
+                  },
+                  "parts": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 2,
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "type": {
+                    "const": "swivels",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "parts",
+                  "ball"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Two faces of different parts stay in contact and may roll, slide and\ntilt on each other: a cam, a wedge, a lever nose or a latch.",
+                "properties": {
+                  "face": {
+                    "$ref": "#/$defs/AxisFrom"
+                  },
+                  "other": {
+                    "$ref": "#/$defs/AxisFrom"
+                  },
+                  "type": {
+                    "const": "rests_against",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "face",
+                  "other"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Parts that move as one piece.",
+                "properties": {
+                  "parts": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 64,
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "type": {
+                    "const": "fixed",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "parts"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "FindConnectionsReply": {
+            "additionalProperties": false,
+            "properties": {
+              "connections": {
+                "description": "Suggestions from faces that touch now, nearest to the given parts first.\nCopy the ones that are right into show_motion.",
+                "items": {
+                  "$ref": "#/$defs/Connection"
+                },
+                "type": "array"
+              },
+              "more": {
+                "description": "True when the model has more connections than are listed.",
+                "type": "boolean"
+              },
+              "revision": {
+                "type": "string"
+              },
+              "workspace_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "workspace_id",
+              "revision",
+              "connections",
+              "more"
+            ],
+            "type": "object"
+          },
+          "ToolFailure": {
+            "description": "Machine-readable execution failure. Non-domain errors omit details.",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "details": true,
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/FindConnectionsReply"
           },
           {
             "$ref": "#/$defs/ToolFailure"
@@ -14872,47 +15649,6 @@
             ],
             "type": "object"
           },
-          "Selection": {
-            "properties": {
-              "duration_s": {
-                "format": "double",
-                "type": "number"
-              },
-              "frame_count": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "frame_index": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "name": {
-                "type": "string"
-              },
-              "recording_id": {
-                "type": "string"
-              },
-              "source_mode": {
-                "type": "string"
-              },
-              "time_s": {
-                "format": "double",
-                "type": "number"
-              }
-            },
-            "required": [
-              "recording_id",
-              "name",
-              "frame_index",
-              "frame_count",
-              "time_s",
-              "duration_s",
-              "source_mode"
-            ],
-            "type": "object"
-          },
           "Snapshot": {
             "properties": {
               "actor": {
@@ -14947,6 +15683,13 @@
                   }
                 ]
               },
+              "joint_issues": {
+                "description": "Joints written in the model that cannot move, and why.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "joints": {
                 "items": {
                   "$ref": "#/$defs/JointState"
@@ -14955,16 +15698,6 @@
               },
               "mode": {
                 "$ref": "#/$defs/SnapshotMode"
-              },
-              "playback": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Selection"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "pose_version": {
                 "format": "uint64",
@@ -14976,16 +15709,6 @@
                   "$ref": "#/$defs/Pose"
                 },
                 "type": "object"
-              },
-              "recording": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Status"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "revision": {
                 "type": "string"
@@ -15171,38 +15894,6 @@
               "closed",
               "frame_rule",
               "samples"
-            ],
-            "type": "object"
-          },
-          "Status": {
-            "properties": {
-              "capacity": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "capacity_reached": {
-                "type": "boolean"
-              },
-              "duration_s": {
-                "format": "double",
-                "type": "number"
-              },
-              "frame_count": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "name": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "name",
-              "frame_count",
-              "duration_s",
-              "capacity",
-              "capacity_reached"
             ],
             "type": "object"
           },

@@ -345,9 +345,7 @@ impl Workspace {
             || self.worker.is_some()
             || !self.cancellation.is_empty()
             || Arc::strong_count(&self.recovery) != 1
-            || self.motion.as_ref().is_some_and(|s| {
-                s.simulation.is_some() || s.recorder.is_some() || s.playback.is_some()
-            })
+            || self.motion.as_ref().is_some_and(|s| s.simulation.is_some())
         {
             return;
         }

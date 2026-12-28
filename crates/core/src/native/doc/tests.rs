@@ -345,36 +345,6 @@ fn reference_diagnostics_detect_broken_suppressed_and_mate_bindings() {
 }
 
 #[test]
-fn native_joints_and_constraints_convert_to_mechanism_and_validate_poses() {
-    let mut value = plate_value();
-    value["parts"].as_array_mut().unwrap().push(json!({
-        "id":"part:arm","name":"arm","features":[
-            {"id":"feat:arm","kind":"box","params":{"size":[50,10,5]}}
-        ]
-    }));
-    value["occurrences"].as_array_mut().unwrap().push(json!({
-        "id":"occ:arm","name":"arm","part":"part:arm","position":[0,0,0]
-    }));
-    value["joints"] = json!([
-        {"id":"joint:hinge","kind":"revolute","parent":"occ:plate","child":"occ:arm","axis":[0,0,1],"initial":0.0,"limits":[0.0,1.57]}
-    ]);
-    let compiled = Document::from_value(value).unwrap().compile().unwrap();
-    let mech_def = compiled.plan.to_mechanism_definition().unwrap();
-    let parts = json!([
-        {"instance_id":"occ:plate","name":"plate","position":[0.0,0.0,0.0],"rotation":[0.0,0.0,0.0]},
-        {"instance_id":"occ:arm","name":"arm","position":[0.0,0.0,0.0],"rotation":[0.0,0.0,0.0]}
-    ]);
-    let mut mech = crate::kinematics::Mechanism::new(mech_def, &parts).unwrap();
-    let (applied, clamped) = mech.set("joint:hinge", 0.5, "rad").unwrap();
-    assert!(!clamped);
-    assert!((applied - 0.5).abs() < 1e-9);
-    assert!(mech.evaluate().is_ok());
-    let (clamped_val, was_clamped) = mech.set("joint:hinge", 2.5, "rad").unwrap();
-    assert!(was_clamped);
-    assert!((clamped_val - 1.57).abs() < 1e-9);
-}
-
-#[test]
 fn nested_occurrences_parent_in_the_graph_and_reject_cycles() {
     let mut value = plate_value();
     value["parts"].as_array_mut().unwrap().push(json!({

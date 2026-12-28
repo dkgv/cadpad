@@ -10,14 +10,13 @@ use serde_json::{Value, json};
 
 pub(crate) struct State {
     pub mechanism: Mechanism,
+    joint_issues: Vec<String>,
     /// Last pose that passed swept collision (or the initial pose when collision
     /// is not configured). Interactive previews advance `mechanism` without this.
     validated_coordinates: Vec<f64>,
     pub version: u64,
     pub collision: Option<crate::collision::World>,
     pub simulation: Option<std::sync::Arc<crate::dynamics::Simulation>>,
-    pub(crate) recorder: Option<crate::playback::Recorder>,
-    pub(crate) playback: Option<crate::playback::Playback>,
 }
 /// Pose identity is small enough to retain while geometry/history is unloaded.
 #[derive(Clone)]
@@ -29,17 +28,17 @@ pub(crate) struct IdlePose {
 }
 impl State {
     pub(crate) fn new(inputs: &crate::Inputs, model: &Value) -> Result<Self> {
-        let mechanism = Mechanism::new(kinematics::decode(&inputs.mechanism)?, &model["parts"])?;
+        let (definition, joint_issues) = crate::native::joints::definition(inputs, model)?;
+        let mechanism = Mechanism::new(definition, &model["parts"])?;
         let collision = crate::collision::World::for_model(&mechanism, model)?;
         let validated_coordinates = mechanism.coordinates().to_vec();
         Ok(Self {
             mechanism,
+            joint_issues,
             validated_coordinates,
             collision,
             version: 0,
             simulation: None,
-            recorder: None,
-            playback: None,
         })
     }
     pub(crate) fn idle_pose(&self, revision: &str) -> IdlePose {
@@ -78,12 +77,11 @@ pub struct Snapshot {
     pub collision: Option<crate::collision::Policy>,
     pub simulation_unavailable_reason: Option<String>,
     pub actor: Option<String>,
+    /// Joints written in the model that cannot move, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joint_issues: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub simulation: Option<crate::dynamics::Snapshot>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub recording: Option<crate::playback::Status>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub playback: Option<crate::playback::Selection>,
     #[serde(flatten)]
     pub evaluation: Evaluation,
 }
@@ -138,7 +136,10 @@ pub(crate) fn state(ws: &mut Workspace) -> Result<&mut State> {
             State::new(&revision.inputs, &revision.model)?
         };
         if let Some(pose) = &ws.saved_pose {
-            if pose.revision == ws.stored.current {
+            // The same revision can gain joints when Cadpad learns to read them.
+            if pose.revision == ws.stored.current
+                && pose.coordinates.len() == recovered.mechanism.coordinates().len()
+            {
                 recovered.mechanism = recovered.mechanism.at_coordinates(&pose.coordinates)?;
                 recovered.validated_coordinates = pose.validated.clone();
                 recovered.version = pose.version;
@@ -282,26 +283,18 @@ pub(crate) fn snapshot(ws: &mut Workspace) -> Result<Snapshot> {
         cad_units: "mm".into(),
         simulation_unavailable_reason: crate::dynamics::unavailable(&state.mechanism)
             .map(|(_, reason)| reason.into()),
-        collision_checked: state.playback.is_none()
-            && state.simulation.is_none()
+        collision_checked: state.simulation.is_none()
             && state.collision.is_some()
             && state.mechanism.coordinates() == state.validated_coordinates.as_slice(),
         collision: state.collision.as_ref().map(|world| world.policy()),
         actor: None,
-        recording: state.recorder.as_ref().map(|r| r.status()),
-        playback: state.playback.as_ref().map(|p| p.selection()),
-        simulation: if state.playback.is_none() {
-            state
-                .simulation
-                .as_ref()
-                .map(|s| s.snapshot())
-                .transpose()?
-        } else {
-            None
-        },
-        evaluation: if let Some(playback) = &state.playback {
-            playback.evaluation(&state.mechanism)?
-        } else if let Some(simulation) = &state.simulation {
+        joint_issues: state.joint_issues.clone(),
+        simulation: state
+            .simulation
+            .as_ref()
+            .map(|s| s.snapshot())
+            .transpose()?,
+        evaluation: if let Some(simulation) = &state.simulation {
             simulation.evaluation(&state.mechanism)?
         } else {
             state.mechanism.evaluate()?
@@ -347,12 +340,6 @@ impl Core {
                 ));
             }
             let state = state(ws)?;
-            if state.playback.is_some() {
-                return Err(Error::domain(
-                    "MODE_CONFLICT",
-                    "Leave playback before changing a joint",
-                ));
-            }
             if state.simulation.is_some() {
                 return Err(Error::domain(
                     "MODE_CONFLICT",
@@ -429,9 +416,6 @@ impl Core {
         if validate {
             state.mark_validated();
         }
-        if let Some(recorder) = &mut state.recorder {
-            recorder.capture(state.mechanism.evaluate()?, version, None);
-        }
         let mut snapshot = snapshot(ws)?;
         snapshot.actor = Some(actor.into());
         let _ = self.motion_events.send(snapshot.clone());
@@ -463,7 +447,8 @@ impl Core {
                     "Expected revision no longer current",
                 ));
             }
-            crate::kinematics::decode(&ws.stored.current_revision().inputs.mechanism)?
+            let revision = ws.stored.current_revision();
+            crate::native::joints::definition(&revision.inputs, &revision.model)?.0
         };
         definition.joints.push(joint);
         let draft = self

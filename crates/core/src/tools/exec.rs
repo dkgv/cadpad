@@ -307,6 +307,8 @@ impl Core {
                 self.set_dimensions(&context.actor, args).await
             }
             "point_out" => self.point_out(&context.actor, parse(arguments)?).await,
+            "find_connections" => self.find_connections(parse(arguments)?).await,
+            "show_motion" => self.show_motion(&context.actor, parse(arguments)?).await,
             "view_attachments" => {
                 let args: crate::attachments::ViewAttachments = parse(arguments)?;
                 Ok(serde_json::to_value(self.view_attachments(args)?)?)

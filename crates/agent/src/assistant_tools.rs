@@ -53,6 +53,8 @@ const PLANNING: &[&str] = &[
     "trace_mesh_edges",
     "capture_views",
     "point_out",
+    "show_motion",
+    "find_connections",
     "check_interference",
     "check_printability",
     "get_motion",

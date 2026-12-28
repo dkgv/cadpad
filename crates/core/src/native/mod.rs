@@ -6,6 +6,7 @@ pub mod component;
 pub mod doc;
 pub mod expr;
 pub mod generator;
+pub(crate) mod joints;
 pub mod project;
 pub mod publication;
 pub mod registry;

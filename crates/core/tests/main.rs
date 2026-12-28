@@ -22,6 +22,7 @@ mod mesh_models;
 mod mesh_reconcile;
 mod mesh_selection_edits;
 mod mesh_step_edits;
+mod motion_preview;
 mod native_assembly;
 mod native_modeling;
 mod native_research;

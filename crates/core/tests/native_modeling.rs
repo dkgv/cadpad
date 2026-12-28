@@ -4581,7 +4581,7 @@ async fn native_reference_mesh_fit_and_mechanism_pose_validation() {
             {"id":"occ:arm","name":"arm","part":"part:arm","position":[0,0,6]}
         ],
         "joints":[
-            {"id":"joint:hinge","kind":"revolute","parent":"occ:plate","child":"occ:arm","axis":[0,0,1],"initial":0.0,"limits":[0.0,1.57]}
+            {"id":"joint:hinge","kind":"revolute","parent":"occ:plate","child":"occ:arm","axis":[0,0,1],"initial":0.0,"limits":[0.0,90.0]}
         ],
         "mounts":[
             {"id":"mount:base","occurrence":"occ:plate","face_ref":"feat:base/top","opening_refs":["feat:hole/wall"]}
@@ -4589,19 +4589,6 @@ async fn native_reference_mesh_fit_and_mechanism_pose_validation() {
         "outputs":[{"id":"out:all","occurrences":["occ:plate","occ:arm"],"formats":["stl"]}]
     });
     let doc = cadpad_core::native::Document::from_value(document.clone()).unwrap();
-    let compiled = doc.compile().unwrap();
-    let mech_def = compiled.plan.to_mechanism_definition().unwrap();
-    let parts_json = json!([
-        {"instance_id":"occ:plate","name":"plate","position":[0.0,0.0,0.0],"rotation":[0.0,0.0,0.0]},
-        {"instance_id":"occ:arm","name":"arm","position":[0.0,0.0,6.0],"rotation":[0.0,0.0,0.0]}
-    ]);
-    let mut mech = cadpad_core::kinematics::Mechanism::new(mech_def, &parts_json).unwrap();
-    let (applied, clamped) = mech.set("joint:hinge", 0.75, "rad").unwrap();
-    assert!(!clamped && (applied - 0.75).abs() < 1e-9);
-    assert!(mech.evaluate().is_ok());
-    let (clamped_val, was_clamped) = mech.set("joint:hinge", 2.5, "rad").unwrap();
-    assert!(was_clamped && (clamped_val - 1.57).abs() < 1e-9);
-
     let core = core(temp.path()).await;
     let path = temp.path().join("fit.cadpad");
     cadpad_core::native::project::save(&path, &doc).unwrap();
@@ -4614,6 +4601,19 @@ async fn native_reference_mesh_fit_and_mechanism_pose_validation() {
     )
     .await;
     let revision = built.resulting_revision.unwrap();
+    // The joint in the file drives the built parts, which go by their names.
+    let motion = core
+        .get_motion(&opened.workspace_id, &revision)
+        .await
+        .unwrap();
+    assert!(motion.joint_issues.is_empty(), "{:?}", motion.joint_issues);
+    let hinge = &motion.evaluation.joints[0];
+    assert_eq!(
+        (hinge.id.as_str(), hinge.child.as_str()),
+        ("joint:hinge", "arm")
+    );
+    assert!((hinge.limits.unwrap()[1] - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+    assert_eq!(motion.evaluation.poses["arm"].position, [0.0, 0.0, 6.0]);
     let stl = core
         .query_as_actor(
             "test",
