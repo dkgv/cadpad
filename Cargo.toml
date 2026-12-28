@@ -24,6 +24,10 @@ jsonschema = { version = "=0.30.0", default-features = false }
 # non-incremental, so it does not hit this.
 [profile.dev]
 lto = "off"
+# macOS keeps object files after linking because they hold the debug info, and
+# every rebuild adds another set to target/. Line tables keep them small while
+# backtraces still show file and line. Use "full" to inspect variables.
+debug = "line-tables-only"
 
 # Development opens verify the same large source snapshots and meshes as release builds.
 [profile.dev.package.sha2]
