@@ -536,7 +536,7 @@ details.step-summary[open]>.agent-steps{margin-top:3px;padding:0 8px 5px;clear:b
 .app-header .titlebar-assistant:disabled{opacity:.45}
 
 .export-dialog-backdrop{position:fixed;inset:0;z-index:1100;display:flex;align-items:center;justify-content:center;padding:24px;background:#18233355}
-.export-dialog{width:min(860px,100%);height:min(580px,86vh);display:flex;flex-direction:column;overflow:hidden;border:1px solid var(--border);border-radius:14px;background:var(--surface);color:var(--text);box-shadow:var(--shadow)}
+.export-dialog{width:min(980px,100%);height:min(680px,88vh);display:flex;flex-direction:column;overflow:hidden;border:1px solid var(--border);border-radius:14px;background:var(--surface);color:var(--text);box-shadow:var(--shadow)}
 .export-dialog>header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 14px;border-bottom:1px solid var(--line);flex:none}
 .export-dialog>header h2{margin:0;font-size:14px;font-weight:600}
 .export-dialog-body{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(220px,.8fr);min-height:0;flex:1}
@@ -576,8 +576,8 @@ details.step-summary[open]>.agent-steps{margin-top:3px;padding:0 8px 5px;clear:b
 .export-preview>strong{font-size:13px;font-weight:600;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .export-preview>small{font-size:11px;color:var(--muted);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .export-preview>p{margin:0;font-size:11px;line-height:1.45;color:var(--muted);max-width:240px}
-.export-preview-stage{width:220px;height:220px;display:grid;place-items:center;border-radius:12px;background:var(--surface-2);color:var(--muted);overflow:hidden}
-.export-preview-stage .stl-thumbnail{width:200px;height:200px}
+.export-preview-stage{width:248px;max-width:100%;aspect-ratio:1;display:grid;place-items:center;border-radius:12px;background:var(--surface-2);color:var(--muted);overflow:hidden}
+.export-preview-stage .stl-thumbnail{width:228px;max-width:92%;height:auto;aspect-ratio:1}
 .export-dialog>footer{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px;border-top:1px solid var(--line);flex:none}
 .export-footer-options{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1}
 .export-options-row{display:flex;align-items:center;flex-wrap:wrap;gap:8px;min-width:0}

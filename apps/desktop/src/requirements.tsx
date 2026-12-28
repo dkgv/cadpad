@@ -16,6 +16,8 @@ import {pairText,readResult,sliceScalars,reviewHashes,statusRank,statusOf,type R
 import {MAX_REFERENCES,type FacePickCanvas,type RequirementFace} from './session-host';
 import {referenceLetter,sameEntity,type SelectionMode} from '@cadpad/viewer';
 import {ChipPreviewWorkspace} from './chip-preview';
+import {StlThumbnail} from './stl-thumbnail';
+import {thumbnailPath} from './model-thumbnail';
 
 
 /** The horizontal middle of the model canvas area while `active`, so a banner centers over the models, not the window. */
@@ -561,6 +563,11 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
   const drafts=sortedRequirements.filter(item=>item.approval!=='approved'&&!beingEdited.has(item.id));
   const existing=sortedRequirements.filter(item=>item.approval==='approved'&&!beingEdited.has(item.id));
   const draftCountTotal=pendings.length+drafts.length;
+  // The dialog previews the model the request would go to, so a mention that changes the target shows at once.
+  const picked=creating?pickTarget(intent):null;
+  const previewModel=picked?.choice.model??null;
+  const modelLabel=(ref:ModelRef)=>models.find(item=>sameModel(item.model,ref))?.label??ref.entry;
+  const alsoMentioned=(picked?.mentioned??[]).filter(ref=>!sameModel(ref,previewModel));
 
   return <ChipPreviewWorkspace.Provider value={project}><section className="requirements">
     {!catalog.loaded&&!catalog.error&&<p className="muted test-loading">Loading requirements…</p>}
@@ -606,20 +613,18 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
       {!!faces.length&&<span className="rq-face-count" role="status">{faces.length===MAX_REFERENCES?`Limit of ${MAX_REFERENCES} ${pickKind.plural} reached`:`${faces.length} selected`}</span>}
       <button type="button" className="primary-button" autoFocus onClick={finishFacePicking}>Done</button>
     </div>}
-    <div className="rq-setup-backdrop" hidden={picking} onMouseDown={event=>{if(submitting||event.target!==event.currentTarget)return;closeSetup();}}>
-    <section className="rq-setup" role="dialog" aria-modal="true" aria-busy={submitting||undefined} aria-labelledby="rq-setup-title">
-      <header className="rq-setup-head">
+    <div className="export-dialog-backdrop rq-setup-backdrop" role="presentation" hidden={picking} onMouseDown={event=>{if(submitting||event.target!==event.currentTarget)return;closeSetup();}}>
+    <div className="export-dialog rq-setup" role="dialog" aria-modal="true" aria-busy={submitting||undefined} aria-labelledby="rq-setup-title">
+      <header>
         <h2 id="rq-setup-title">{editing?'Edit requirement':'New requirement'}</h2>
-        <button type="button" className="icon-button" aria-label="Close requirement setup" disabled={submitting} onClick={()=>closeSetup()}><Icon name="close" size={15}/></button>
+        <button type="button" className="icon-button" aria-label="Close requirement setup" disabled={submitting} onClick={()=>closeSetup()}><Icon name="close" size={16}/></button>
       </header>
-      <div className="rq-setup-body">
-        <form className={`test-composer rq-text-composer${submitting?' is-submitting':''}`} aria-busy={submitting||undefined} onSubmit={event=>void submit(event)}
+        <form className={`rq-text-composer${submitting?' is-submitting':''}`} aria-busy={submitting||undefined} onSubmit={event=>void submit(event)}
           onDragEnter={event=>void imageDrag(event,'enter')} onDragOver={event=>void imageDrag(event,'over')}
           onDragLeave={event=>void imageDrag(event,'leave')} onDrop={event=>void imageDrag(event,'drop')}>
-          {image&&<div className="composer-image" aria-label="Attached reference image"><img src={image.preview} alt=""/><span title={image.name}>{image.name}</span><button type="button" className="reference-remove" aria-label="Remove attached image" disabled={encodingImage} onClick={()=>setImage(null)}><Icon name="close" size={11}/></button></div>}
-          {imageError&&<p role="alert" className="error">{imageError}</p>}
-          {encodingImage&&<p role="status">Attaching image…</p>}
           {!!imageDropDepth&&<div className="assistant-image-drop" aria-hidden="true">Drop image to attach</div>}
+          <div className="export-dialog-body">
+          <section className="rq-setup-compose" aria-label="Requirement">
           <RequirementComposer handle={composer} pickedFaces={Object.fromEntries(liveFaces.map(face=>[face.letter,{part:face.part,model:face.model}]))} workspace={project} id="test-intent" label="What should the model do?" value={intent} onChange={setIntent} models={models} parts={partSuggestions} openModels={modelViews().map(view=>({entry:view.entry,builder:view.builder}))} autoFocus onSubmit={()=>{if(canSubmit)void submit({preventDefault(){}} as React.FormEvent);}} placeholder="@ a model or part: it should move at least 50 mm."/>
           <div className="rq-face-attachments">
             <div className="rq-pick-pair" ref={pickKindRef}>
@@ -631,16 +636,30 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
               <button type="button" className="rq-pick-faces" disabled={submitting||!faceCanvases.length} title={faceCanvases.length?`Pick ${pickKind.plural} on the canvas`:pickBlockedReason} aria-describedby={faceCanvases.length?undefined:'rq-pick-blocked'}
                 onMouseDown={event=>event.preventDefault()} onClick={startFacePicking}><Icon name="scope" size={15}/>Pick</button>
             </div>
+            {!faceCanvases.length&&<p id="rq-pick-blocked" role="status" className="rq-hint">{pickBlockedReason}</p>}
           </div>
-          {!faceCanvases.length&&<p id="rq-pick-blocked" role="status" className="rq-hint">{pickBlockedReason}</p>}
+          {image&&<div className="composer-image" aria-label="Attached reference image"><img src={image.preview} alt=""/><span title={image.name}>{image.name}</span><button type="button" className="reference-remove" aria-label="Remove attached image" disabled={encodingImage} onClick={()=>setImage(null)}><Icon name="close" size={11}/></button></div>}
+          {imageError&&<p role="alert" className="error">{imageError}</p>}
+          {encodingImage&&<p role="status">Attaching image…</p>}
           {faceError&&<p role="status" className="rq-hint">{faceError}</p>}
           {submitError&&<p role="alert" className="error">{submitError}</p>}
-          <div className="test-composer-actions">
-            <button className="primary-button" type="submit" disabled={!canSubmit} aria-busy={submitting||undefined}>{submitting?<><span className="cloud-spinner" aria-hidden="true"/>{editing?'Updating checks…':'Preparing checks…'}</>:editing?'Update checks':'Prepare requirement'}</button>
-            <button type="button" disabled={submitting} onClick={()=>closeSetup()}>Cancel</button>
+          </section>
+          <aside className="export-preview" aria-label="Model to check">
+            <div className="export-preview-stage">{previewModel
+              ?<StlThumbnail workspace={project} path={thumbnailPath(previewModel.entry,previewModel.builder)} pixels={256} priority fallback={<Icon name="cube" size={42}/>} loading={<span className="model-opening-spinner"/>}/>
+              :<Icon name="cube" size={42}/>}</div>
+            <strong>{previewModel?modelLabel(previewModel):'This project'}</strong>
+            {previewModel&&<small>{previewModel.entry}</small>}
+            <p>{alsoMentioned.length?`Also mentions ${alsoMentioned.map(modelLabel).join(', ')}.`:picked?.mentioned.length?'The checks run on this model.':'The checks run on this model. Mention another with @ to change it.'}</p>
+          </aside>
           </div>
+          <footer>
+            <div className="export-actions test-composer-actions">
+              <button type="button" disabled={submitting} onClick={()=>closeSetup()}>Cancel</button>
+              <button className="primary-button" type="submit" disabled={!canSubmit} aria-busy={submitting||undefined}>{submitting?<><span className="cloud-spinner" aria-hidden="true"/>{editing?'Updating checks…':'Preparing checks…'}</>:editing?'Update checks':'Prepare requirement'}</button>
+            </div>
+          </footer>
         </form>
-      </div>
-    </section>
+    </div>
   </div></>,document.body)}{pendingDelete&&<ConfirmDialog title="Delete requirement?" message={`“${pendingDelete.name}” and its results will be removed. This can’t be undone.`} confirmLabel={catalog.busy===pendingDelete.id?'Deleting…':'Delete'} busy={catalog.busy===pendingDelete.id} onConfirm={()=>{const info=pendingDelete;void catalog.remove(info).then(()=>setPendingDelete(null));}} onCancel={()=>setPendingDelete(null)}/>}{requirementReplay&&<RequirementReplayPanel replay={requirementReplay} onClose={()=>setRequirementReplay(null)}/>}</ChipPreviewWorkspace.Provider>;
 }
