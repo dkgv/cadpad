@@ -8,11 +8,11 @@ import {SourcePreview} from './source-preview';
 import {watchProjectFiles} from './project-files';
 import {fuzzyMatch} from './fuzzy-match';
 import {writeMentionDrag} from './mention-drag';
-import {isManagedNativePath} from './native-catalog';
+import {isManagedNativePath,type NativeFileMeta} from './native-catalog';
 import {modelDisplayName,modelFileName,modelPath,pathTaken,unusedModelName} from './model-names';
 
 export type Builder={id:string;label:string;available:boolean;reason:string;line:number;kind?:'geometry_candidate'|'part'|'assembly'|'function'|'model_file'};
-export type SourceFile={path:string;description:string;builders:Builder[];diagnostic:string|null;recommended?:string|null;source?:string;legacy?:boolean;exported_from?:{source:string;builder:string};stale?:boolean};
+export type SourceFile={path:string;description:string;builders:Builder[];diagnostic:string|null;recommended?:string|null;source?:string;legacy?:boolean;exported_from?:{source:string;builder:string};stale?:boolean;native?:NativeFileMeta};
 const isLegacyPython=(file:SourceFile)=>file.legacy===true||(file.path.toLocaleLowerCase().endsWith('.py')&&indexedModels([file]).length===0);
 export type IndexedModel={file:SourceFile;builder:Builder};
 type SourceIndex={files:SourceFile[];directories?:string[];fingerprint?:string};

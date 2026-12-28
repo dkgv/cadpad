@@ -4,7 +4,8 @@ import {invoke} from '@tauri-apps/api/core';
 import {Icon,errorText} from './ui';
 import {modelThumbnail,thumbnailPath} from './model-thumbnail';
 import {StlThumbnail} from './stl-thumbnail';
-import {fuzzyScoreBest,normalizeFuzzy} from './fuzzy-match';
+import {fuzzyScore,fuzzyScoreBest,normalizeFuzzy} from './fuzzy-match';
+import {nativeOutputLabel} from './native-catalog';
 import {indexedModels,loadSourceIndex,modelCaption,peekSourceIndex,refreshSourceIndex,useSourceCatalogEpoch,type SourceFile} from './source-catalog';
 
 export const EXPORT_FORMATS=['STEP','STL','3MF'] as const;
@@ -20,7 +21,29 @@ export type ExportDiffPart={instance_id:string;name:string;change?:ExportChange}
 export type ExportDiffModel={change:ExportChange;parts?:ExportDiffPart[]};
 export type ExportDiff={mode:'git'|'history'|'none';base:string|null;bases:ExportDiffBase[];models:Record<string,ExportDiffModel>};
 /** `copy` marks a file that was itself exported from another model. */
-type ListedModel=ExportChoice&{copy?:boolean};
+type ListedModel=ExportChoice&{copy?:boolean;indexedParts?:string[]};
+
+function indexedPartNames(file:SourceFile):string[]{
+  const meta=file.native;
+  if(!meta)return [];
+  const seen=new Set<string>();
+  const names:string[]=[];
+  const add=(raw?:string)=>{
+    const label=raw?.trim();
+    if(!label)return;
+    const key=normalizeFuzzy(label);
+    if(!key||seen.has(key))return;
+    seen.add(key);
+    names.push(label);
+  };
+  for(const occ of meta.occurrences??[]){
+    add(occ.name?.trim()?occ.name:nativeOutputLabel(occ.id));
+  }
+  for(const part of meta.part_list??[]){
+    add(nativeOutputLabel(part.id,part.name));
+  }
+  return names;
+}
 
 const CHANGE_LABEL:Record<ExportChange,string>={changed:'Changed',new:'New'};
 
@@ -163,7 +186,10 @@ export function ExportDialog({open,workspace,revision,currentEntry,currentBuilde
   const catalogEpoch=useSourceCatalogEpoch();
   const close=useRef(onClose);close.current=onClose;
   function listedFromFiles(result:{files:SourceFile[]}){
-    const listed:ListedModel[]=indexedModels(result.files).map(({file,builder})=>({entry:file.path,builder:builder.id,name:modelCaption(builder),copy:!!file.exported_from}));
+    const listed:ListedModel[]=indexedModels(result.files).map(({file,builder})=>{
+      const indexedParts=indexedPartNames(file);
+      return {entry:file.path,builder:builder.id,name:modelCaption(builder),copy:!!file.exported_from,...(indexedParts.length?{indexedParts}:{})};
+    });
     if(currentEntry&&currentBuilder&&!listed.some(model=>model.entry===currentEntry&&model.builder===currentBuilder)){
       listed.unshift({entry:currentEntry,builder:currentBuilder,name:fallbackName(currentEntry,currentBuilder)});
     }
@@ -362,13 +388,61 @@ export function ExportDialog({open,workspace,revision,currentEntry,currentBuilde
     return change==='changed';
   }
   const listed=useMemo(()=>filtering?models.filter(model=>[...filters].some(change=>hasChange(model,change))):models,[models,filtering,filters,diff]);
-  const visible=useMemo(()=>{
-    if(!search)return listed;
-    return listed.flatMap(model=>{
-      const score=fuzzyScoreBest(search,[model.name,model.entry]);
-      return score===null?[]:[{model,score}];
-    }).sort((a,b)=>a.score-b.score).map(({model})=>model);
-  },[listed,search]);
+  /** Parts of a model that the filter shows, or undefined for all of them. */
+  function shownParts(key:string,model?:ListedModel){
+    const target=model??modelByKey.get(key);
+    const parts=filtering&&target?partsFor(target):undefined;
+    if(!parts||!parts.some(part=>part.change!==undefined))return undefined;
+    const shown=parts.filter(part=>part.change&&filters.has(part.change));
+    return shown.length<parts.length?shown:undefined;
+  }
+  const searchResults=useMemo(()=>{
+    const partMatches=new Map<string,{parts?:PlatePart[];labels:string[]}>();
+    if(!search)return {visible:listed,partMatches};
+    const scored:Array<{model:ListedModel;score:number}>=[];
+    for(const model of listed){
+      const key=modelKey(model);
+      const modelScore=fuzzyScoreBest(search,[model.name,model.entry]);
+      if(modelScore!==null){
+        scored.push({model,score:modelScore});
+        continue;
+      }
+      const context=`${model.name} ${model.entry}`;
+      const loaded=partsFor(model);
+      let bestPartScore:number|null=null;
+      if(loaded){
+        const candidates=shownParts(key,model)??loaded;
+        const matched:PlatePart[]=[];
+        for(const part of candidates){
+          const label=part.name||part.instanceId;
+          const fields=part.name&&part.name!==part.instanceId?[part.name,part.instanceId]:[label];
+          const score=fuzzyScoreBest(search,fields)??fuzzyScore(search,{label,detail:context});
+          if(score===null)continue;
+          matched.push(part);
+          if(bestPartScore===null||score<bestPartScore)bestPartScore=score;
+        }
+        if(matched.length){
+          partMatches.set(key,{parts:matched,labels:matched.map(part=>part.name||part.instanceId)});
+          scored.push({model,score:bestPartScore!+20_000_000_000});
+        }
+      }else if(model.indexedParts?.length){
+        const labels:string[]=[];
+        for(const partName of model.indexedParts){
+          const score=fuzzyScore(search,partName)??fuzzyScore(search,{label:partName,detail:context});
+          if(score===null)continue;
+          labels.push(partName);
+          if(bestPartScore===null||score<bestPartScore)bestPartScore=score;
+        }
+        if(labels.length){
+          partMatches.set(key,{labels});
+          scored.push({model,score:bestPartScore!+20_000_000_000});
+        }
+      }
+    }
+    scored.sort((a,b)=>a.score-b.score);
+    return {visible:scored.map(({model})=>model),partMatches};
+  },[listed,search,diff,partCatalog,filtering,filters]);
+  const {visible,partMatches}=searchResults;
   const tree=useMemo(()=>buildTree(search?[]:listed),[listed,search]);
   const openPaths=useMemo(()=>{
     if(filtering)return folderPaths(tree);
@@ -384,21 +458,20 @@ export function ExportDialog({open,workspace,revision,currentEntry,currentBuilde
     ?partsFor(focusedModel)?.find(part=>part.instanceId===focusedPart)
     :undefined;
   const visibleKeys=visible.map(modelKey);
-  /** Parts of a model that the filter shows, or undefined for all of them. */
-  function shownParts(key:string,model?:ListedModel){
-    const target=model??modelByKey.get(key);
-    const parts=filtering&&target?partsFor(target):undefined;
-    if(!parts||!parts.some(part=>part.change!==undefined))return undefined;
-    const shown=parts.filter(part=>part.change&&filters.has(part.change));
-    return shown.length<parts.length?shown:undefined;
-  }
-  // Automatically reveal matching parts on models that have a partial diff under an active filter.
+  // Automatically reveal matching parts on models that have a partial diff under an active filter,
+  // or that matched the current search only through their loaded parts.
   useEffect(()=>{
-    if(!filtering)return;
     const toExpand:string[]=[];
-    for(const model of listed){
-      const key=modelKey(model);
-      if(shownParts(key,model))toExpand.push(key);
+    if(filtering){
+      for(const model of listed){
+        const key=modelKey(model);
+        if(shownParts(key,model))toExpand.push(key);
+      }
+    }
+    if(search){
+      for(const [key,match] of partMatches){
+        if(match.parts?.length)toExpand.push(key);
+      }
     }
     if(!toExpand.length)return;
     setExpanded(current=>{
@@ -408,7 +481,7 @@ export function ExportDialog({open,workspace,revision,currentEntry,currentBuilde
       }
       return next??current;
     });
-  },[filtering,filters,listed,diff,partCatalog]);
+  },[filtering,filters,listed,diff,partCatalog,search,partMatches]);
   /** What an export takes from a selected model: undefined for all of it. The filter leaves out the parts it hides. */
   function effectivePick(key:string){
     const pick=picks.get(key),shown=shownParts(key);
@@ -546,6 +619,8 @@ export function ExportDialog({open,workspace,revision,currentEntry,currentBuilde
     const change=modelChange(model);
     const parts=partsFor(model),canExpand=!!loadParts||!!parts;
     const isOpen=canExpand&&expanded.has(key),partsError=partErrors.get(key);
+    const partMatch=search?partMatches.get(key):undefined;
+    const displayedParts=parts?(partMatch?.parts?.length?partMatch.parts:(shownParts(key,model)??parts)):undefined;
     const modelFocused=focused===key&&!focusedPart;
     return <li key={key}>
       <div className={`export-row${modelFocused?' is-focused':''}`}>
@@ -554,11 +629,12 @@ export function ExportDialog({open,workspace,revision,currentEntry,currentBuilde
         <button type="button" className="export-row-main" data-export-focused={modelFocused?'true':undefined} disabled={busy} onClick={()=>{setFocused(key);setFocusedPart('');}}>
           {modelThumbnail(model.entry,model.builder,workspace)}
           <span className="quick-model-copy"><strong>{model.name}</strong><small>{model.entry}</small></span>
+          {!isOpen&&partMatch?.labels.length?<small className="library-part-match" title={`Matching parts: ${partMatch.labels.join(', ')}`}>{partMatch.labels.slice(0,2).join(', ')}{partMatch.labels.length>2?` +${partMatch.labels.length-2}`:''}</small>:null}
           {changeLabel(change,change==='changed'?`Changed compared to ${activeBaseLabel}`:`Added compared to ${activeBaseLabel}`)}
         </button>
       </div>
       {isOpen&&<div className="export-parts">
-        {parts?<ul aria-label={`Parts of ${model.name}`}>{(shownParts(key,model)??parts).map(part=>{
+        {displayedParts?<ul aria-label={`Parts of ${model.name}`}>{displayedParts.map(part=>{
           const label=part.name||part.instanceId;
           const partFocused=focused===key&&focusedPart===part.instanceId;
           return <li key={part.instanceId}>
@@ -585,7 +661,7 @@ export function ExportDialog({open,workspace,revision,currentEntry,currentBuilde
       </header>
       <div className="export-dialog-body">
         <section className="export-browser" aria-label="Models to export">
-          <div className="export-search"><Icon name="search" size={15}/><input ref={input} type="search" aria-label="Search models" placeholder="Search models…" value={query} disabled={busy} onChange={event=>setQuery(event.target.value)} onKeyDown={event=>{if(event.key==='Enter'){event.preventDefault();confirm();}}}/></div>
+          <div className="export-search"><Icon name="search" size={15}/><input ref={input} type="search" autoCorrect="off" autoComplete="off" autoCapitalize="off" spellCheck={false} aria-label="Search models" placeholder="Search models…" value={query} disabled={busy} onChange={event=>setQuery(event.target.value)} onKeyDown={event=>{if(event.key==='Enter'){event.preventDefault();confirm();}}}/></div>
           {hasDiff&&!loading&&<div className="export-filter" role="group" aria-label="Filter by changes">
             <select className="export-diff-base" aria-label="Compare changes against" value={selectedBase||diff!.base||diff!.bases[0].id} disabled={busy||diffLoading} onChange={event=>changeBase(event.target.value)}>
               {renderBaseOptions(diff!.bases)}

@@ -586,3 +586,122 @@ test('export dialog toggles separate vs combined grouping for STL and 3MF',async
   await rm(directory,{recursive:true,force:true});
  }
 });
+
+test('export search matches models when only a part matches',async()=>{
+ const directory=await mkdtemp(path.join(process.cwd(),'target/export-ui-'));
+ const result=await build({stdin:{contents:"export {ExportDialog} from './export-dialog';",resolveDir:new URL('../src/',import.meta.url).pathname,loader:'tsx'},bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom'],plugins:[{name:'native-fixture',setup(builder){builder.onResolve({filter:/^@tauri-apps\/api\/core$/},()=>({path:'native',namespace:'fixture'}));builder.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const invoke=(...args)=>globalThis.__exportInvoke(...args);export class Channel{id=++globalThis.__exportChannels;onmessage=()=>{};}',loader:'js'}));}}]});
+ const file=path.join(directory,'export-part-search.mjs');
+ await writeFile(file,result.outputFiles[0].text);
+ const dom=new JSDOM('<div id="root"></div>',{url:'https://cadpad.test'});
+ for(const key of ['window','document','navigator','HTMLElement','Node','Event','MouseEvent','KeyboardEvent'])Object.defineProperty(globalThis,key,{value:dom.window[key],configurable:true});
+ dom.window.HTMLElement.prototype.scrollIntoView=function(){};
+ globalThis.IntersectionObserver=class{constructor(callback){this.callback=callback;}observe(target){this.callback([{target,isIntersecting:true}]);}unobserve(){}disconnect(){}takeRecords(){return [];}};
+ const nativeTimeout=globalThis.setTimeout.bind(globalThis);
+ globalThis.setTimeout=(fn,ms,...args)=>{const id=nativeTimeout(fn,ms,...args);if(ms>=1000)id.unref?.();return id;};
+ globalThis.IS_REACT_ACT_ENVIRONMENT=true;
+ globalThis.__exportChannels=0;
+ const searchFiles=[
+  {
+   path:'enclosure.cadpad',description:'Native CAD model',diagnostic:null,
+   builders:[{id:'$native',label:'Enclosure',kind:'model_file',available:true,reason:'',line:1}],
+   native:{
+    name:'Enclosure',
+    part_list:[{id:'base',name:'Base'},{id:'gasket',name:'Silicone Gasket'}],
+    occurrences:[{id:'occ_1',name:'Top Cover',part:'base'},{id:'occ_2',name:'Silicone Gasket',part:'gasket'}],
+   },
+  },
+  {
+   path:'gearbox.py',description:'',diagnostic:null,
+   builders:[builder('gearbox')],
+  },
+  {
+   path:'gasket_jig.py',description:'',diagnostic:null,
+   builders:[builder('gasket_jig')],
+  },
+ ];
+ globalThis.__exportInvoke=async command=>{
+  if(command==='project_source_index')return {files:searchFiles};
+  if(command==='export_diff')return {
+   mode:'git',
+   base:'HEAD',
+   bases:[{id:'HEAD',label:'Uncommitted (HEAD)',group:'head'}],
+   models:{
+    'gearbox.py':{
+     change:'changed',
+     parts:[
+      {instance_id:'housing',name:'Housing'},
+      {instance_id:'pinion',name:'Pinion Gear',change:'changed'},
+      {instance_id:'spacer',name:'Brass Spacer',change:'new'},
+     ],
+    },
+   },
+  };
+  return {};
+ };
+ const loaded=[],exported=[];
+ const loadParts=async model=>{
+  loaded.push(model.entry);
+  if(model.entry==='enclosure.cadpad')return [{instanceId:'top_cover',name:'Top Cover'},{instanceId:'silicone_gasket',name:'Silicone Gasket'}];
+  return [];
+ };
+ const onExport=(models,format,picks)=>{exported.push({format,picks,entries:models.map(m=>m.entry).sort()});};
+ const settle=()=>act(async()=>{await new Promise(resolve=>nativeTimeout(resolve,0));});
+ const {createRoot}=await import('react-dom/client');
+ const {ExportDialog}=await import(pathToFileURL(file));
+ const root=createRoot(document.getElementById('root'));
+ const names=()=>[...document.querySelectorAll('.export-tree .quick-model-copy strong')].map(node=>node.textContent);
+ const partBoxes=()=>[...document.querySelectorAll('.export-parts input')].map(node=>node.getAttribute('aria-label'));
+ const setSearch=async value=>{
+  const input=document.querySelector('input[type="search"]');
+  await act(async()=>{
+   Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype,'value').set.call(input,value);
+   input.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+  });
+  await settle();
+ };
+ try{
+  await act(async()=>root.render(React.createElement(ExportDialog,{
+   open:true,workspace:'ws',revision:'r1',currentEntry:'gearbox.py',currentBuilder:'gearbox',loadParts,onClose(){},onExport,
+  })));
+  await settle();
+
+  // 1. Precomputed diff parts match search and auto-expand to only the matching part.
+  await setSearch('pinion');
+  assert.deepEqual(names(),['Gearbox'],'matches a model whose diff part matches');
+  assert.deepEqual(partBoxes(),['Include Pinion Gear from Gearbox'],'auto-expands to the matching part');
+
+  // 2. Indexed native parts match search without eagerly calling loadParts, and rank after direct model matches.
+  await setSearch('gasket');
+  assert.deepEqual(names(),['Gasket jig','Enclosure'],'direct model match ranks ahead of part-only match');
+  assert.deepEqual(loaded,[],'searching indexed native parts does not eagerly call loadParts');
+  assert.equal(document.querySelector('.library-part-match')?.textContent,'Silicone Gasket','shows matching part badge before expanding');
+
+  // Expanding loads parts and filters the expanded list to the matching part, allowing partial export.
+  await act(async()=>document.querySelector('[aria-label="Show parts of Enclosure"]').click());
+  await settle();
+  assert.deepEqual(loaded,['enclosure.cadpad']);
+  assert.deepEqual(partBoxes(),['Include Silicone Gasket from Enclosure']);
+  await act(async()=>document.querySelector('[aria-label="Include Silicone Gasket from Enclosure"]').click());
+  await settle();
+  await act(async()=>document.querySelector('.primary-button').click());
+  await settle();
+  assert.deepEqual(exported.pop(),{format:'STEP',picks:{'enclosure.cadpad\n$native':['silicone_gasket']},entries:['enclosure.cadpad','gearbox.py']});
+
+  // 3. Combined model + part query matches the right model and part.
+  await setSearch('enclosure cover');
+  assert.deepEqual(names(),['Enclosure']);
+  assert.deepEqual(partBoxes(),['Include Top Cover from Enclosure']);
+
+  // 4. Active change filter hides parts that do not match the filter from search too.
+  await setSearch('');
+  await act(async()=>[...document.querySelectorAll('.export-filter button')].find(node=>node.textContent.startsWith('Changed')).click());
+  await settle();
+  await setSearch('spacer');
+  assert.deepEqual(names(),[],'new-only part does not match under Changed filter');
+  await setSearch('pinion');
+  assert.deepEqual(names(),['Gearbox'],'changed part still matches under Changed filter');
+ }finally{
+  await act(async()=>root.unmount());
+  await rm(directory,{recursive:true,force:true});
+ }
+});
