@@ -18,10 +18,12 @@
 //!   *inside* the other mesh only when it is more than `eps` below its
 //!   surface.
 //! * **Closedness.** A mesh is *closed* when every undirected edge is shared
-//!   by exactly two triangles and the triangles can be oriented consistently
+//!   by exactly two triangles of each body on it and the triangles can be oriented consistently
 //!   (no Moebius strips). [`PreparedMesh::new`] orients each connected
 //!   component by flood fill and flips it so its signed volume is positive
 //!   (outward normals), so inconsistent winding in the input is harmless.
+//!   Closed bodies that touch along a shared edge (four triangles on it) are
+//!   split apart and stay closed; a point is inside when any body holds it.
 //!   Nested shells (an inner cavity as a separate component) are not
 //!   supported: every component is treated as solid.
 //! * Inside/outside uses parry's pseudo-normal test on the oriented mesh
@@ -70,6 +72,61 @@ pub struct PreparedMesh {
     /// that do not touch are each wholly inside or outside another closed
     /// surface, so one vertex per component decides nesting.
     seeds: Vec<u32>,
+    /// The bodies of a mesh whose bodies share edges, empty for any other.
+    /// Where two bodies meet, their walls coincide and face opposite ways, so
+    /// the nearest triangle of the whole mesh cannot tell inside from outside.
+    bodies: Vec<TriMesh>,
+}
+
+/// Give every body its own vertices, where bodies are the sets of triangles
+/// connected across edges with exactly two triangles. Returns the mesh and
+/// the body of each triangle.
+fn split_bodies(mesh: &Mesh) -> (Mesh, Vec<usize>) {
+    let mut by_edge: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    for (t, tri) in mesh.triangles.iter().enumerate() {
+        for k in 0..3 {
+            let (a, b) = (tri[k], tri[(k + 1) % 3]);
+            by_edge.entry((a.min(b), a.max(b))).or_default().push(t);
+        }
+    }
+    let mut body = vec![usize::MAX; mesh.triangles.len()];
+    let mut count = 0;
+    let mut stack = Vec::new();
+    for start in 0..body.len() {
+        if body[start] != usize::MAX {
+            continue;
+        }
+        body[start] = count;
+        stack.push(start);
+        while let Some(t) = stack.pop() {
+            let tri = mesh.triangles[t];
+            for k in 0..3 {
+                let (a, b) = (tri[k], tri[(k + 1) % 3]);
+                let users = &by_edge[&(a.min(b), a.max(b))];
+                if users.len() != 2 {
+                    continue;
+                }
+                for &u in users {
+                    if body[u] == usize::MAX {
+                        body[u] = count;
+                        stack.push(u);
+                    }
+                }
+            }
+        }
+        count += 1;
+    }
+    let mut split = Mesh::default();
+    let mut ids: HashMap<(usize, u32), u32> = HashMap::new();
+    for (tri, &body) in mesh.triangles.iter().zip(&body) {
+        split.triangles.push(tri.map(|i| {
+            *ids.entry((body, i)).or_insert_with(|| {
+                split.vertices.push(mesh.vertices[i as usize]);
+                split.vertices.len() as u32 - 1
+            })
+        }));
+    }
+    (split, body)
 }
 
 /// One vertex of each connected component of the triangles.
@@ -115,10 +172,39 @@ impl PreparedMesh {
                 "triangle index out of range".into(),
             ));
         }
-        let (triangles, open_edges, orientable) = orient(mesh);
-        let seeds = component_seeds(mesh.vertices.len(), &triangles);
-        let tri = TriMesh::with_flags(mesh.vertices.clone(), triangles, TriMeshFlags::ORIENTED)
-            .map_err(|e| MeasureError::InvalidMesh(format!("{e:?}")))?;
+        let build = |vertices: Vec<DVec3>, triangles: Vec<[u32; 3]>| {
+            TriMesh::with_flags(vertices, triangles, TriMeshFlags::ORIENTED)
+                .map_err(|e| MeasureError::InvalidMesh(format!("{e:?}")))
+        };
+        let (mut triangles, mut open_edges, mut orientable) = orient(mesh);
+        let mut vertices = mesh.vertices.clone();
+        let mut bodies = Vec::new();
+        if open_edges > 0 {
+            let (split, body) = split_bodies(mesh);
+            let (oriented, open, consistent) = orient(&split);
+            if open == 0 && consistent {
+                let mut parts = vec![Mesh::default(); body.iter().max().map_or(0, |b| b + 1)];
+                let mut ids = vec![u32::MAX; split.vertices.len()];
+                for (tri, &body) in oriented.iter().zip(&body) {
+                    let part = &mut parts[body];
+                    part.triangles.push(tri.map(|i| {
+                        let id = &mut ids[i as usize];
+                        if *id == u32::MAX {
+                            *id = part.vertices.len() as u32;
+                            part.vertices.push(split.vertices[i as usize]);
+                        }
+                        *id
+                    }));
+                }
+                for part in parts {
+                    bodies.push(build(part.vertices, part.triangles)?);
+                }
+                (vertices, triangles) = (split.vertices, oriented);
+                (open_edges, orientable) = (0, true);
+            }
+        }
+        let seeds = component_seeds(vertices.len(), &triangles);
+        let tri = build(vertices, triangles)?;
         let aabb = tri.local_aabb();
         let diagonal = (aabb.maxs - aabb.mins).length();
         Ok(Self {
@@ -128,11 +214,23 @@ impl PreparedMesh {
             aabb,
             diagonal,
             seeds,
+            bodies,
         })
     }
 
-    /// Every edge is shared by exactly two triangles and the surface is
-    /// orientable.
+    /// Whether `p`, whose nearest surface point is `projection`, lies inside.
+    fn holds(&self, p: DVec3, projection: &query::PointProjection) -> bool {
+        if self.bodies.is_empty() {
+            return projection.is_inside;
+        }
+        self.bodies.iter().any(|body| {
+            point_in_box(&body.local_aabb(), p, 0.0)
+                && body.project_local_point(p, false).is_inside
+        })
+    }
+
+    /// Every edge is shared by exactly two triangles of each body on it and
+    /// the surface is orientable.
     pub fn is_closed(&self) -> bool {
         self.closed
     }
@@ -421,7 +519,7 @@ fn probe(b: &PreparedMesh, p: DVec3, eps: f64) -> (f64, bool) {
     }
     let projection = b.tri.project_local_point(p, false);
     let distance = (p - projection.point).length();
-    let depth = if projection.is_inside && distance > eps {
+    let depth = if distance > eps && b.holds(p, &projection) {
         distance
     } else {
         0.0
@@ -487,7 +585,7 @@ fn any_vertex_inside(a: &PreparedMesh, b: &PreparedMesh, rel: &Pose, eps: f64) -
             return None;
         }
         let projection = b.tri.project_local_point(p, false);
-        (projection.is_inside && (p - projection.point).length() > eps).then_some(p)
+        ((p - projection.point).length() > eps && b.holds(p, &projection)).then_some(p)
     })
 }
 
@@ -1281,7 +1379,7 @@ fn probe_clear(b: &PreparedMesh, p: DVec3, eps: f64) -> (f64, bool, f64) {
     }
     let projection = b.tri.project_local_point(p, false);
     let distance = (p - projection.point).length();
-    let depth = if projection.is_inside && distance > eps {
+    let depth = if distance > eps && b.holds(p, &projection) {
         distance
     } else {
         0.0
@@ -1984,6 +2082,53 @@ mod tests {
         )
         .unwrap();
         assert!(o.surfaces_cross && o.depth > 0.5);
+    }
+
+    /// Two boxes that meet along one edge or a whole wall, welded together.
+    fn joined(a: Mesh, b: Mesh) -> Mesh {
+        let soup: Vec<_> = [&a, &b]
+            .into_iter()
+            .flat_map(|m| (0..m.triangles.len()).map(|t| m.corners(t)))
+            .map(|c| c.map(|p| p.to_array().map(|x| x as f32)))
+            .collect();
+        Mesh::from_soup(&soup)
+    }
+
+    #[test]
+    fn touching_bodies_are_closed_and_measured_one_by_one() {
+        let probe = prepared(&unit_box(0.0, 0.0, 0.0, 1.0));
+        let depth = |mesh: &PreparedMesh, at: [f64; 3]| {
+            overlap_depth(mesh, &Pose::IDENTITY, &probe, &pose(at)).unwrap()
+        };
+        // Sharing an edge only: the quadrants without a box are outside.
+        let edge = prepared(&joined(
+            unit_box(0.0, 0.0, 0.0, 10.0),
+            unit_box(10.0, 10.0, 0.0, 10.0),
+        ));
+        assert!(edge.is_closed());
+        assert_eq!(edge.bodies.len(), 2);
+        for inside in [[8.5, 8.5, 4.5], [10.5, 10.5, 4.5]] {
+            assert!(depth(&edge, inside) > 0.4, "{inside:?}");
+        }
+        for outside in [[8.5, 10.5, 4.5], [10.5, 8.5, 4.5]] {
+            assert_eq!(depth(&edge, outside), 0.0, "{outside:?}");
+        }
+        // Sharing part of a wall and one full edge, like a ledge on a rail:
+        // close to the shared wall both sides are still inside.
+        let ledge = cuboid(DVec3::new(10.0, 0.0, 6.0), DVec3::new(14.0, 10.0, 10.0));
+        let wall = prepared(&joined(unit_box(0.0, 0.0, 0.0, 10.0), ledge));
+        assert!(wall.is_closed());
+        for inside in [[8.9, 4.5, 7.5], [10.1, 4.5, 7.5]] {
+            assert!(depth(&wall, inside) > 0.4, "{inside:?}");
+        }
+        assert_eq!(depth(&wall, [10.5, 4.5, 3.0]), 0.0);
+        // A hole in either body is still an open mesh.
+        let mut open = joined(
+            unit_box(0.0, 0.0, 0.0, 10.0),
+            unit_box(10.0, 10.0, 0.0, 10.0),
+        );
+        open.triangles.pop();
+        assert!(!prepared(&open).is_closed());
     }
 
     #[test]
