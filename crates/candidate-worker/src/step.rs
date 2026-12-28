@@ -1918,23 +1918,23 @@ fn compose_occurrence(parent: KShape, child: KShape) -> KShape {
     )
 }
 
-/// Distinct knot values and their multiplicities, as STEP `Real` lists.
+/// Distinct knot values and their multiplicities.
 fn compress_knots(knots: &[f64]) -> (Vec<StepValue>, Vec<StepValue>) {
     let mut values: Vec<f64> = Vec::new();
-    let mut multiplicities: Vec<f64> = Vec::new();
+    let mut multiplicities: Vec<i64> = Vec::new();
     for knot in knots {
         match values.last() {
             Some(last) if last == knot => {
-                *multiplicities.last_mut().expect("multiplicity") += 1.0;
+                *multiplicities.last_mut().expect("multiplicity") += 1;
             }
             _ => {
                 values.push(*knot);
-                multiplicities.push(1.0);
+                multiplicities.push(1);
             }
         }
     }
     (
-        multiplicities.into_iter().map(StepValue::Real).collect(),
+        multiplicities.into_iter().map(StepValue::Integer).collect(),
         values.into_iter().map(StepValue::Real).collect(),
     )
 }
@@ -2038,8 +2038,8 @@ impl<'a> BrepEmitter<'a> {
                     "B_SPLINE_SURFACE_WITH_KNOTS",
                     vec![
                         StepValue::String(String::new()),
-                        StepValue::Real(degree_u as f64),
-                        StepValue::Real(degree_v as f64),
+                        StepValue::Integer(degree_u as i64),
+                        StepValue::Integer(degree_v as i64),
                         StepValue::List(rows),
                         StepValue::Enumeration("UNSPECIFIED".to_owned()),
                         StepValue::Enumeration("F".to_owned()),
@@ -2081,7 +2081,7 @@ impl<'a> BrepEmitter<'a> {
             "B_SPLINE_CURVE_WITH_KNOTS",
             vec![
                 StepValue::String(String::new()),
-                StepValue::Real(degree as f64),
+                StepValue::Integer(degree as i64),
                 StepValue::List(controls),
                 StepValue::Enumeration("UNSPECIFIED".to_owned()),
                 StepValue::Enumeration("F".to_owned()),
@@ -2445,11 +2445,56 @@ fn emit_style(
     )
 }
 
+#[derive(Clone, Copy)]
+struct ProductContexts {
+    product_context: EntityId,
+    definition_context: EntityId,
+    protocol_definition: EntityId,
+}
+
+fn emit_product_contexts(model: &mut StepModel) -> ProductContexts {
+    let app_context = model.add_entity(
+        "APPLICATION_CONTEXT",
+        vec![StepValue::String("automotive design".to_string())],
+    );
+    let protocol_definition = model.add_entity(
+        "APPLICATION_PROTOCOL_DEFINITION",
+        vec![
+            StepValue::String("international standard".to_string()),
+            StepValue::String("automotive_design".to_string()),
+            StepValue::Integer(2000),
+            StepValue::Ref(app_context),
+        ],
+    );
+    let product_context = model.add_entity(
+        "PRODUCT_CONTEXT",
+        vec![
+            StepValue::String(String::new()),
+            StepValue::Ref(app_context),
+            StepValue::String("mechanical".to_string()),
+        ],
+    );
+    let definition_context = model.add_entity(
+        "PRODUCT_DEFINITION_CONTEXT",
+        vec![
+            StepValue::String("part definition".to_string()),
+            StepValue::Ref(app_context),
+            StepValue::String("design".to_string()),
+        ],
+    );
+    ProductContexts {
+        product_context,
+        definition_context,
+        protocol_definition,
+    }
+}
+
 fn emit_product(
     model: &mut StepModel,
     product_id: &str,
     name: &str,
     units_context: EntityId,
+    product_contexts: ProductContexts,
     origin_placement: EntityId,
     solids: &[EntityId],
 ) -> (EntityId, EntityId, EntityId) {
@@ -2459,7 +2504,7 @@ fn emit_product(
             StepValue::String(product_id.to_string()),
             StepValue::String(name.to_string()),
             StepValue::String(String::new()),
-            StepValue::List(Vec::new()),
+            StepValue::List(vec![StepValue::Ref(product_contexts.product_context)]),
         ],
     );
     let formation = model.add_entity(
@@ -2476,7 +2521,7 @@ fn emit_product(
             StepValue::String("design".to_string()),
             StepValue::String(String::new()),
             StepValue::Ref(formation),
-            StepValue::Ref(units_context),
+            StepValue::Ref(product_contexts.definition_context),
         ],
     );
     let pds = model.add_entity(
@@ -2518,6 +2563,7 @@ fn emit_product(
 pub fn write_step(parts: &[StepOccurrence<'_>]) -> Vec<u8> {
     let mut model = StepModel::new();
     let units = add_mm_unit_context(&mut model);
+    let product_contexts = emit_product_contexts(&mut model);
     let origin_placement = emit_rigid_placement(&mut model, &RigidTransform::IDENTITY);
 
     let mut sdrs = Vec::new();
@@ -2532,6 +2578,7 @@ pub fn write_step(parts: &[StepOccurrence<'_>]) -> Vec<u8> {
             part.occurrence_id,
             part.name,
             units.context,
+            product_contexts,
             origin_placement,
             &solids,
         );
@@ -2569,6 +2616,7 @@ pub fn write_step(parts: &[StepOccurrence<'_>]) -> Vec<u8> {
                     &format!("part:{index}"),
                     part.name,
                     units.context,
+                    product_contexts,
                     origin_placement,
                     &solids,
                 );
@@ -2585,6 +2633,7 @@ pub fn write_step(parts: &[StepOccurrence<'_>]) -> Vec<u8> {
             "cadpad",
             "cadpad",
             units.context,
+            product_contexts,
             origin_placement,
             &[],
         );
@@ -2640,16 +2689,22 @@ pub fn write_step(parts: &[StepOccurrence<'_>]) -> Vec<u8> {
                     StepValue::Ref(target_placement),
                 ],
             );
-            let relationship = model.add_entity(
-                "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION",
-                vec![
-                    StepValue::String(String::new()),
-                    StepValue::String(String::new()),
-                    StepValue::Ref(child_rep),
-                    StepValue::Ref(parent_rep),
-                    StepValue::Ref(transformation),
-                ],
-            );
+            let relationship = model.add_complex_entity(vec![
+                (
+                    "REPRESENTATION_RELATIONSHIP",
+                    vec![
+                        StepValue::String(String::new()),
+                        StepValue::String(String::new()),
+                        StepValue::Ref(child_rep),
+                        StepValue::Ref(parent_rep),
+                    ],
+                ),
+                (
+                    "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION",
+                    vec![StepValue::Ref(transformation)],
+                ),
+                ("SHAPE_REPRESENTATION_RELATIONSHIP", vec![]),
+            ]);
             let cdsr = model.add_entity(
                 "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION",
                 vec![
@@ -2682,6 +2737,7 @@ pub fn write_step(parts: &[StepOccurrence<'_>]) -> Vec<u8> {
     }
     model.add_root(units.context);
     model.add_root(units.uncertainty_context);
+    model.add_root(product_contexts.protocol_definition);
 
     let header = StepHeader::new("2026-01-01T00:00:00").with_file_name("cadpad.step");
     let step_text = model

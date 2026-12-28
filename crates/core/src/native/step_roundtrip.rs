@@ -46,20 +46,36 @@ pub struct UnitContext {
 /// Emit millimetre, radian, solid-angle and F2 uncertainty records and return
 /// the context reference to place on shape representations.
 pub fn add_mm_unit_context(model: &mut StepModel) -> UnitContext {
-    let length_unit = model.add_entity(
-        "SI_UNIT",
-        vec![
-            StepValue::Enumeration("MILLI".into()),
-            StepValue::Enumeration("METRE".into()),
-        ],
-    );
-    let angle_unit = model.add_entity(
-        "SI_UNIT",
-        vec![
-            StepValue::Omitted,
-            StepValue::Enumeration("RADIAN".into()),
-        ],
-    );
+    let length_unit = model.add_complex_entity(vec![
+        ("LENGTH_UNIT", vec![]),
+        ("NAMED_UNIT", vec![StepValue::Derived]),
+        (
+            "SI_UNIT",
+            vec![
+                StepValue::Enumeration("MILLI".into()),
+                StepValue::Enumeration("METRE".into()),
+            ],
+        ),
+    ]);
+    let angle_unit = model.add_complex_entity(vec![
+        ("NAMED_UNIT", vec![StepValue::Derived]),
+        ("PLANE_ANGLE_UNIT", vec![]),
+        (
+            "SI_UNIT",
+            vec![StepValue::Omitted, StepValue::Enumeration("RADIAN".into())],
+        ),
+    ]);
+    let solid_angle_unit = model.add_complex_entity(vec![
+        ("NAMED_UNIT", vec![StepValue::Derived]),
+        (
+            "SI_UNIT",
+            vec![
+                StepValue::Omitted,
+                StepValue::Enumeration("STERADIAN".into()),
+            ],
+        ),
+        ("SOLID_ANGLE_UNIT", vec![]),
+    ]);
     let uncertainty = model.add_entity(
         "UNCERTAINTY_MEASURE_WITH_UNIT",
         vec![
@@ -72,20 +88,28 @@ pub fn add_mm_unit_context(model: &mut StepModel) -> UnitContext {
             string("confusion accuracy"),
         ],
     );
-    let context = model.add_entity(
-        "GLOBAL_UNIT_ASSIGNED_CONTEXT",
-        vec![StepValue::List(vec![
-            reference(length_unit),
-            reference(angle_unit),
-        ])],
-    );
-    let uncertainty_context = model.add_entity(
-        "GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT",
-        vec![StepValue::List(vec![reference(uncertainty)])],
-    );
+    let context = model.add_complex_entity(vec![
+        ("GEOMETRIC_REPRESENTATION_CONTEXT", vec![StepValue::Integer(3)]),
+        (
+            "GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT",
+            vec![StepValue::List(vec![reference(uncertainty)])],
+        ),
+        (
+            "GLOBAL_UNIT_ASSIGNED_CONTEXT",
+            vec![StepValue::List(vec![
+                reference(length_unit),
+                reference(angle_unit),
+                reference(solid_angle_unit),
+            ])],
+        ),
+        (
+            "REPRESENTATION_CONTEXT",
+            vec![string("Context #1"), string("3D")],
+        ),
+    ]);
     UnitContext {
         context,
-        uncertainty_context,
+        uncertainty_context: context,
     }
 }
 

@@ -310,6 +310,7 @@ impl EntityId {
 /// A Part 21 parameter value.
 #[derive(Clone, Debug, PartialEq)]
 pub enum StepValue {
+    Integer(i64),
     Real(f64),
     String(String),
     Enumeration(String),
@@ -330,10 +331,17 @@ pub struct StepRecord {
     pub parameters: Vec<StepValue>,
 }
 
+/// Either a single entity record or a Part 21 complex entity `( A(...) B(...) )`.
+#[derive(Clone, Debug, PartialEq)]
+enum StepEntity {
+    Simple(StepRecord),
+    Complex(Vec<StepRecord>),
+}
+
 /// A deterministic STEP model graph with typed geometry/topology helpers.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StepModel {
-    records: Vec<StepRecord>,
+    records: Vec<StepEntity>,
     roots: Vec<EntityId>,
 }
 
@@ -370,10 +378,24 @@ impl StepModel {
     /// the model is written.
     pub fn add_entity(&mut self, name: &str, parameters: Vec<StepValue>) -> EntityId {
         let id = EntityId(self.records.len());
-        self.records.push(StepRecord {
+        self.records.push(StepEntity::Simple(StepRecord {
             name: name.to_string(),
             parameters,
-        });
+        }));
+        id
+    }
+
+    /// Add a Part 21 complex entity `( TYPE_A(...) TYPE_B(...) )`.
+    pub fn add_complex_entity(&mut self, parts: Vec<(&str, Vec<StepValue>)>) -> EntityId {
+        let id = EntityId(self.records.len());
+        let records = parts
+            .into_iter()
+            .map(|(name, parameters)| StepRecord {
+                name: name.to_string(),
+                parameters,
+            })
+            .collect();
+        self.records.push(StepEntity::Complex(records));
         id
     }
 
@@ -459,10 +481,10 @@ impl StepModel {
             "EDGE_CURVE",
             vec![
                 string(name),
-                reference(edge_geometry),
-                boolean(same_sense),
                 reference(edge_start),
                 reference(edge_end),
+                reference(edge_geometry),
+                boolean(same_sense),
             ],
         )
     }
@@ -675,7 +697,7 @@ impl StepModel {
         write_header(&mut out, header);
         for (position, id) in order.iter().enumerate() {
             let _ = write!(&mut out, "#{} = ", position + 1);
-            write_record(&mut out, &self.records[id.index()], &numbers)?;
+            write_entity(&mut out, &self.records[id.index()], &numbers)?;
             out.push_str(";\n");
         }
         out.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
@@ -731,8 +753,19 @@ impl StepModel {
                     state[id.index()] = 1;
                     stack.push(Frame::Exit(id));
                     let mut refs = Vec::new();
-                    for parameter in &self.records[id.index()].parameters {
-                        collect_references(parameter, &mut refs);
+                    match &self.records[id.index()] {
+                        StepEntity::Simple(record) => {
+                            for parameter in &record.parameters {
+                                collect_references(parameter, &mut refs);
+                            }
+                        }
+                        StepEntity::Complex(records) => {
+                            for record in records {
+                                for parameter in &record.parameters {
+                                    collect_references(parameter, &mut refs);
+                                }
+                            }
+                        }
                     }
                     for &target in refs.iter().rev() {
                         if target.index() >= count {
@@ -831,7 +864,8 @@ fn collect_references(value: &StepValue, out: &mut Vec<EntityId>) {
                 collect_references(parameter, out);
             }
         }
-        StepValue::Real(_)
+        StepValue::Integer(_)
+        | StepValue::Real(_)
         | StepValue::String(_)
         | StepValue::Enumeration(_)
         | StepValue::Omitted
@@ -885,6 +919,27 @@ fn write_string_list(out: &mut String, values: &[String]) {
     out.push(')');
 }
 
+fn write_entity(
+    out: &mut String,
+    entity: &StepEntity,
+    numbers: &[u64],
+) -> Result<(), StepWriteError> {
+    match entity {
+        StepEntity::Simple(record) => write_record(out, record, numbers),
+        StepEntity::Complex(records) => {
+            out.push_str("( ");
+            for (index, record) in records.iter().enumerate() {
+                if index > 0 {
+                    out.push(' ');
+                }
+                write_record(out, record, numbers)?;
+            }
+            out.push_str(" )");
+            Ok(())
+        }
+    }
+}
+
 fn write_record(
     out: &mut String,
     record: &StepRecord,
@@ -917,6 +972,9 @@ fn write_value(
     numbers: &[u64],
 ) -> Result<(), StepWriteError> {
     match value {
+        StepValue::Integer(number) => {
+            let _ = write!(out, "{number}");
+        }
         StepValue::Real(number) => out.push_str(&format_real(*number)?),
         StepValue::String(text) => out.push_str(&format_string(text)),
         StepValue::Enumeration(name) => {
@@ -1281,5 +1339,68 @@ mod tests {
         model.add_entity("SELF", vec![StepValue::Ref(EntityId(0))]);
         let error = model.write(&fixed_header()).expect_err("cycle");
         assert_eq!(error.code, STEP_WRITE_REFERENCE_CYCLE);
+    }
+
+    #[test]
+    fn edge_curve_and_complex_entity_follow_iso_10303_42() {
+        let mut model = StepModel::new();
+        let p0 = model.add_cartesian_point("", [0.0, 0.0, 0.0]);
+        let p1 = model.add_cartesian_point("", [10.0, 0.0, 0.0]);
+        let v0 = model.add_vertex_point("", p0);
+        let v1 = model.add_vertex_point("", p1);
+        let dir = model.add_direction("", [1.0, 0.0, 0.0]);
+        let vec = model.add_vector("", dir, 10.0);
+        let line = model.add_line("", p0, vec);
+        let edge = model.add_edge_curve("e", line, true, v0, v1);
+        let complex = model.add_complex_entity(vec![
+            ("GEOMETRIC_REPRESENTATION_CONTEXT", vec![StepValue::Integer(3)]),
+            ("REPRESENTATION_CONTEXT", vec![string("c"), string("3D")]),
+        ]);
+        model.set_roots([edge, complex]);
+
+        let text = model.write(&fixed_header()).expect("write");
+        let parsed = step::parse(text.as_bytes()).expect("parse");
+
+        let edge_inst = parsed
+            .instances
+            .iter()
+            .find_map(|inst| match &inst.entity {
+                Entity::Simple(rec) if rec.name == "EDGE_CURVE" => Some(rec),
+                _ => None,
+            })
+            .expect("EDGE_CURVE present");
+        assert_eq!(edge_inst.parameters.len(), 5);
+        assert_eq!(edge_inst.parameters[0], Parameter::String("e".into()));
+        // ISO 10303-42: (name, edge_start, edge_end, edge_geometry, same_sense)
+        let start_ref = match edge_inst.parameters[1] {
+            Parameter::Reference(id) => id,
+            ref other => panic!("expected vertex ref at arg 2, got {other:?}"),
+        };
+        let end_ref = match edge_inst.parameters[2] {
+            Parameter::Reference(id) => id,
+            ref other => panic!("expected vertex ref at arg 3, got {other:?}"),
+        };
+        let curve_ref = match edge_inst.parameters[3] {
+            Parameter::Reference(id) => id,
+            ref other => panic!("expected curve ref at arg 4, got {other:?}"),
+        };
+        assert_eq!(edge_inst.parameters[4], Parameter::Enumeration("T".into()));
+        assert!(matches!(
+            &parsed.instance(start_ref).unwrap().entity,
+            Entity::Simple(r) if r.name == "VERTEX_POINT"
+        ));
+        assert!(matches!(
+            &parsed.instance(end_ref).unwrap().entity,
+            Entity::Simple(r) if r.name == "VERTEX_POINT"
+        ));
+        assert!(matches!(
+            &parsed.instance(curve_ref).unwrap().entity,
+            Entity::Simple(r) if r.name == "LINE"
+        ));
+
+        assert!(
+            text.contains("( GEOMETRIC_REPRESENTATION_CONTEXT(3) REPRESENTATION_CONTEXT('c','3D') );"),
+            "expected Part 21 complex entity with integer parameter, got:\n{text}"
+        );
     }
 }
