@@ -2,6 +2,7 @@
 mod plan_runner;
 pub use plan_runner::PlanAction;
 use crate::{
+    chat_images,
     cli::{self, Backend, Bridge, StreamEvent},
     cloud::CloudService,
     credentials::{Credentials, Secret},
@@ -402,34 +403,50 @@ fn credentials_for(credentials: &Arc<dyn Credentials>, backend: Backend) -> Arc<
 async fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let bytes = serde_json::to_vec(value)?;
     let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        use std::io::Write;
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    tokio::task::spawn_blocking(move || write_private(&path, &bytes))
+        .await
+        .map_err(|_| Error::domain("IO_ERROR", "Could not save agent state"))?
+}
+/// Replace a file only the user can read, whole or not at all.
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    #[cfg(not(windows))]
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(not(windows))]
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let result = (|| -> Result<()> {
         #[cfg(not(windows))]
-        let mut options = std::fs::OpenOptions::new();
-        #[cfg(not(windows))]
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let result = (|| -> Result<()> {
-            #[cfg(not(windows))]
-            let mut file = options.open(&temporary)?;
-            #[cfg(windows)]
-            let mut file = cadpad_core::windows_security::create_private_file(&temporary)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-            cadpad_core::platform::rename(&temporary, path)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(temporary);
-        }
-        result
+        let mut file = options.open(&temporary)?;
+        #[cfg(windows)]
+        let mut file = cadpad_core::windows_security::create_private_file(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        cadpad_core::platform::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(temporary);
+    }
+    result
+}
+/// Save a project's chats, with their pictures in files of their own.
+async fn save_book(root: &Path, workspace: &str, mut book: ChatBook) -> Result<()> {
+    let path = root.join("conversations").join(format!("{workspace}.json"));
+    let images = root.join("chat-images").join(workspace);
+    tokio::task::spawn_blocking(move || {
+        let messages = book.chats.iter_mut().flat_map(|chat| &mut chat.messages);
+        let used = chat_images::detach(&images, messages)?;
+        write_private(&path, &serde_json::to_vec(&book)?)?;
+        chat_images::prune(&images, &used);
+        Ok(())
     })
     .await
     .map_err(|_| Error::domain("IO_ERROR", "Could not save agent state"))?
@@ -497,7 +514,11 @@ impl AgentService {
                         book
                     }
                 };
+                let images = root.join("chat-images").join(workspace);
                 for chat in &mut book.chats {
+                    for message in &mut chat.messages {
+                        chat_images::attach(&images, message);
+                    }
                     if let Some(plan) = newest_plan(&mut chat.messages) {
                         plan.recover(
                             PauseReason::Restarted,
@@ -1490,15 +1511,7 @@ impl AgentService {
             state.changing_chats.insert(workspace.into());
             book
         };
-        let saved = write_json(
-            &self
-                .inner
-                .root
-                .join("conversations")
-                .join(format!("{workspace}.json")),
-            &next,
-        )
-        .await;
+        let saved = save_book(&self.inner.root, workspace, next.clone()).await;
         {
             let mut state = self.inner.state.lock().unwrap();
             state.changing_chats.remove(workspace);
@@ -2725,15 +2738,7 @@ impl AgentService {
                 .cloned()
                 .unwrap_or_default()
         };
-        write_json(
-            &self
-                .inner
-                .root
-                .join("conversations")
-                .join(format!("{workspace}.json")),
-            &book,
-        )
-        .await?;
+        save_book(&self.inner.root, workspace, book.clone()).await?;
         Ok(book)
     }
     /// Keep a readable copy of each plan in the project folder. The chat holds the
