@@ -64,12 +64,48 @@ fn entry(directory: &Path, plan: &str, part: Option<&str>, size: u32) -> PathBuf
     directory.join(format!("{key}.thumb"))
 }
 
+/// The stored preview, or one reduced from a stored size that is a multiple of
+/// `size`.
 pub(crate) fn load(
     directory: &Path,
     plan: &str,
     part: Option<&str>,
     size: u32,
 ) -> Option<Thumbnail> {
+    let pixels = read(directory, plan, part, size).or_else(|| {
+        let larger = SIZES
+            .into_iter()
+            .find(|&larger| size != 0 && larger > size && larger % size == 0)?;
+        let pixels = read(directory, plan, part, larger)?;
+        Some(reduce(&pixels, larger as usize, size as usize))
+    })?;
+    Some(Thumbnail { size, pixels })
+}
+
+/// Box-average square (shade, alpha) pixels. Shade is weighted by alpha so the
+/// transparent surroundings do not darken edges.
+fn reduce(pixels: &[u8], from: usize, to: usize) -> Vec<u8> {
+    let step = from / to;
+    let area = (step * step) as u32;
+    let mut reduced = Vec::with_capacity(to * to * 2);
+    for y in 0..to {
+        for x in 0..to {
+            let (mut shade, mut alpha) = (0u32, 0u32);
+            for row in y * step..(y + 1) * step {
+                let start = (row * from + x * step) * 2;
+                for pixel in pixels[start..start + step * 2].chunks_exact(2) {
+                    shade += u32::from(pixel[0]) * u32::from(pixel[1]);
+                    alpha += u32::from(pixel[1]);
+                }
+            }
+            reduced.push(((shade + alpha / 2).checked_div(alpha).unwrap_or(0)) as u8);
+            reduced.push(((alpha + area / 2) / area) as u8);
+        }
+    }
+    reduced
+}
+
+fn read(directory: &Path, plan: &str, part: Option<&str>, size: u32) -> Option<Vec<u8>> {
     let path = entry(directory, plan, part, size);
     let pixels = fs::read(&path).ok()?;
     if pixels.len() != size as usize * size as usize * 2 {
@@ -79,7 +115,7 @@ pub(crate) fn load(
     if let Ok(file) = fs::OpenOptions::new().write(true).open(&path) {
         let _ = file.set_modified(SystemTime::now());
     }
-    Some(Thumbnail { size, pixels })
+    Some(pixels)
 }
 
 /// Keep a preview. A failure only means it is built again.
@@ -145,6 +181,22 @@ mod tests {
         store(&directory, "plan", Some("a"), &thumbnail);
         prune(&directory, 1).unwrap();
         assert_eq!(load(&directory, "plan", Some("a"), 8), Some(thumbnail));
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_missing_size_is_reduced_from_an_integer_multiple() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("thumbnails");
+        let mut pixels = vec![0; 256 * 256 * 2];
+        // One 2x2 block: an opaque 200, a half covered 50 and two empty pixels.
+        pixels[..4].copy_from_slice(&[200, 255, 50, 127]);
+        store(&directory, "plan", None, &Thumbnail { size: 256, pixels });
+        let reduced = load(&directory, "plan", None, 128).unwrap();
+        assert_eq!((reduced.size, reduced.pixels.len()), (128, 128 * 128 * 2));
+        assert_eq!(reduced.pixels[..4], [150, 96, 0, 0]);
+        assert_eq!(load(&directory, "plan", None, 80), None);
+        assert_eq!(load(&directory, "plan", None, 0), None);
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
     }
 }
