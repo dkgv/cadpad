@@ -10,7 +10,9 @@ const CONCURRENCY=4;
 type Thumb={size:number;pixels:Uint8Array};
 type Result=Thumb|{error:string};
 
-const cache=new Map<string,{promise:Promise<Result>;subscribe:(signal?:AbortSignal)=>void;promote:()=>void}>();
+type OnPartial=(thumb:Thumb)=>void;
+
+const cache=new Map<string,{promise:Promise<Result>;subscribe:(signal?:AbortSignal,onPartial?:OnPartial)=>void;promote:()=>void}>();
 // Keep decoded pixels while the workspace watcher can invalidate them. This
 // avoids re-reading and hashing the entire project when a picker reopens.
 const decoded=new Map<string,Thumb>();
@@ -88,8 +90,9 @@ function cachedPreview(workspace:string,path:string,pixels:number):Thumb|null{
   return null;
 }
 
-/** Queue one backend render; concurrent rows share one request per file and size. */
-export function loadStlThumbnail(workspace:string,path:string,signal?:AbortSignal,pixels=THUMB_PIXELS,priority=false):Promise<Result>{
+/** Queue one backend render; concurrent rows share one request per file and size.
+ *  `onPartial` receives previews of the parts finished while a model builds. */
+export function loadStlThumbnail(workspace:string,path:string,signal?:AbortSignal,pixels=THUMB_PIXELS,priority=false,onPartial?:OnPartial):Promise<Result>{
   const key=`${workspace}\n${pixels}\n${path}`;
   const cached=decoded.get(key);
   if(cached){
@@ -99,12 +102,14 @@ export function loadStlThumbnail(workspace:string,path:string,signal?:AbortSigna
   const dismissed={error:'Preview dismissed'};
   if(signal?.aborted)return Promise.resolve(dismissed);
   const hit=cache.get(key);
-  if(hit){hit.subscribe(signal);if(priority)hit.promote();return hit.promise;}
+  if(hit){hit.subscribe(signal,onPartial);if(priority)hit.promote();return hit.promise;}
 
   let resolve!:(result:Result)=>void;
   const promise=new Promise<Result>(done=>{resolve=done;});
   let disconnect:(()=>void)|undefined;
   const consumers=new Set<AbortSignal|undefined>();
+  const listeners:{signal?:AbortSignal;notify:OnPartial}[]=[];
+  let partial:Thumb|undefined;
   let settled=false,started=false,counted=false;
   const runQueued=()=>start(true);
   function finish(result:Result){
@@ -126,17 +131,29 @@ export function loadStlThumbnail(workspace:string,path:string,signal?:AbortSigna
   function release(){
     if([...consumers].every(consumer=>consumer?.aborted))finish(dismissed);
   }
-  function subscribe(consumer?:AbortSignal){
+  function subscribe(consumer?:AbortSignal,notify?:OnPartial){
     consumers.add(consumer);
     consumer?.addEventListener('abort',release,{once:true});
+    if(notify){
+      listeners.push({signal:consumer,notify});
+      if(partial&&!consumer?.aborted)notify(partial);
+    }
+  }
+  function progress(thumb:Thumb){
+    if(settled)return;
+    partial=thumb;
+    for(const listener of listeners)if(!listener.signal?.aborted)listener.notify(thumb);
   }
   function start(takeSlot:boolean){
     if(settled||started)return;
     started=true;counted=takeSlot;
-    const channel=new Channel<{size:number;pixels:string}|{error:string}>();
+    const channel=new Channel<{size:number;pixels:string;partial?:boolean}|{error:string}>();
     channel.onmessage=reply=>{
-      try{finish('error' in reply?reply:{size:reply.size,pixels:decode(reply.pixels)});}
-      catch(error){finish({error:errorText(error)});}
+      try{
+        if('error' in reply){finish(reply);return;}
+        const thumb={size:reply.size,pixels:decode(reply.pixels)};
+        if(reply.partial)progress(thumb);else finish(thumb);
+      }catch(error){finish({error:errorText(error)});}
     };
     disconnect=connectNativeStream('connect_mesh_thumbnail',channel,error=>finish({error:errorText(error)}),
       {workspace,path,size:pixels});
@@ -146,7 +163,7 @@ export function loadStlThumbnail(workspace:string,path:string,signal?:AbortSigna
     if(queue.delete(runQueued))start(false);
   }
   cache.set(key,{promise,subscribe,promote});
-  subscribe(signal);
+  subscribe(signal,onPartial);
   if(priority)start(false);
   else{queue.add(runQueued);schedulePump();}
   return promise;
@@ -165,13 +182,20 @@ export function StlThumbnail({workspace,path,fallback,loading,onError,pixels=THU
   const [failed,setFailed]=useState(false);
   useEffect(()=>{
     let pending:AbortController|undefined;
-    setThumb(cachedPreview(workspace,path,pixels));setFailed(false);
+    const initial=cachedPreview(workspace,path,pixels);
+    // A whole preview already on screen is not replaced by a partial one.
+    let whole=!!initial;
+    setThumb(initial);setFailed(false);
     function refresh(){
       pending?.abort();
       const controller=new AbortController();
       pending=controller;
-      void loadStlThumbnail(workspace,path,controller.signal,pixels,priority).then(result=>{
+      void loadStlThumbnail(workspace,path,controller.signal,pixels,priority,partial=>{
+        if(whole||controller.signal.aborted)return;
+        setFailed(false);setThumb(partial);
+      }).then(result=>{
         if(controller.signal.aborted)return;
+        whole=!('error' in result);
         if('error' in result){setThumb(null);setFailed(true);onError?.(result.error);}
         else {setFailed(false);setThumb(result);}
       });

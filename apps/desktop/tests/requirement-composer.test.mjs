@@ -574,6 +574,40 @@ test('filtering releases native render slots and keeps previews with another con
  }finally{if(previous)Object.defineProperty(globalThis,'window',previous);else delete globalThis.window;await cleanup();}
 });
 
+test('partial previews reach every waiting consumer until the final one settles the request',async()=>{
+ const {module:{loadStlThumbnail},cleanup}=await load('../src/stl-thumbnail.tsx');
+ const previous=Object.getOwnPropertyDescriptor(globalThis,'window');
+ const started=new Map(),stopped=[];
+ let nextId=0;
+ Object.defineProperty(globalThis,'window',{configurable:true,value:{__TAURI_INTERNALS__:{
+  transformCallback:()=>++nextId,
+  invoke:async(command,args)=>{
+   if(command==='connect_mesh_thumbnail')started.set(args.path,args.channel);
+   if(command==='disconnect_stream')stopped.push(args.subscriptionId);
+  }
+ }}});
+ try{
+  const seen={first:[],late:[],dismissed:[]};
+  const request=(name,signal)=>loadStlThumbnail('project','model',signal,80,false,thumb=>seen[name].push([...thumb.pixels]));
+  const gone=new AbortController();
+  let settled=false;
+  const first=request('first');void first.then(()=>{settled=true;});
+  const dismissed=request('dismissed',gone.signal);
+  await Promise.resolve();
+  gone.abort();
+  const channel=started.get('model');
+  channel.onmessage({size:80,pixels:btoa('a'),partial:true});
+  const late=request('late');
+  assert.deepEqual(seen,{first:[[97]],late:[[97]],dismissed:[]});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(settled,false,'a partial preview does not settle the request');
+  assert.deepEqual(stopped,[]);
+  channel.onmessage({size:80,pixels:btoa('b')});
+  for(const result of await Promise.all([first,late,dismissed]))assert.deepEqual([...result.pixels],[98]);
+  assert.deepEqual(seen,{first:[[97]],late:[[97]],dismissed:[]});
+ }finally{if(previous)Object.defineProperty(globalThis,'window',previous);else delete globalThis.window;await cleanup();}
+});
+
 test('priority thumbnails bypass the normal queue without breaking slot accounting',async()=>{
  const {module:{loadStlThumbnail},cleanup}=await load('../src/stl-thumbnail.tsx');
  const previous=Object.getOwnPropertyDescriptor(globalThis,'window');

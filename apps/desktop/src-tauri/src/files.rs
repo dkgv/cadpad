@@ -375,7 +375,13 @@ pub async fn connect_mesh_thumbnail(
 ) -> Result<(), Value> {
     let core = core.inner().clone();
     subscriptions.spawn(channel.id(), async move {
-        let reply = match core.project_mesh_thumbnail(&workspace, &path, size).await {
+        let partial = channel.clone();
+        let built = core
+            .project_mesh_thumbnail_with_progress(&workspace, &path, size, move |preview| {
+                let _ = partial.send(preview);
+            })
+            .await;
+        let reply = match built {
             Ok(preview) => preview,
             Err(error) => json!({"error": error.to_string()}),
         };
