@@ -70,7 +70,7 @@ async function setValue(element,value,event='input'){
 
 before(async()=>{
   await mkdir(path.join(repo,'target'),{recursive:true});directory=await mkdtemp(path.join(repo,'target/ui-tests-'));
-  const result=await build({stdin:{contents:`export {App} from './app';export {Workbench} from './workbench';export * from './dock-layout';export {buildErrorInfo} from './build-diagnostics';export {dockEdgeAt} from './dock-drag';export {resetSourceCatalogCache} from './source-catalog';export {resetProjectFileWatches} from './project-files';export {replacementModel,modelFileKey} from './replacement-model';export {meshBytes,trackMesh,noteMeshBytes,reclaimHiddenMeshes,resetMeshResidency,MESH_RESIDENT_BUDGET} from './mesh-residency';`,resolveDir:path.join(repo,'apps/desktop/src'),loader:'tsx'},bundle:true,platform:'node',format:'esm',jsx:'automatic',write:false,loader:{'.css':'empty'},external:['react','react/jsx-runtime','react-dom'],plugins:[{
+  const result=await build({stdin:{contents:`export {App} from './app';export {Workbench} from './workbench';export * from './dock-layout';export {buildErrorInfo} from './build-diagnostics';export {dockEdgeAt} from './dock-drag';export {resetSourceCatalogCache} from './source-catalog';export {resetProjectFileWatches} from './project-files';export {showDeletionNote} from './deleted-models';export {replacementModel,modelFileKey} from './replacement-model';export {meshBytes,trackMesh,noteMeshBytes,reclaimHiddenMeshes,resetMeshResidency,MESH_RESIDENT_BUDGET} from './mesh-residency';`,resolveDir:path.join(repo,'apps/desktop/src'),loader:'tsx'},bundle:true,platform:'node',format:'esm',jsx:'automatic',write:false,loader:{'.css':'empty'},external:['react','react/jsx-runtime','react-dom'],plugins:[{
     name:'isolated-native-and-webgl',setup(builder){
       builder.onResolve({filter:/^(@cadpad\/viewer(?:\/stl-preview)?|@tauri-apps\/api\/core)$/},args=>({path:args.path,namespace:'harness'}));
       builder.onLoad({filter:/.*/,namespace:'harness'},args=>({loader:'js',resolveDir:repo,contents:args.path.startsWith('@tauri')?
@@ -154,6 +154,7 @@ afterEach(async()=>{
   await act(async()=>root.unmount());
   docking?.resetMeshResidency?.();
   docking?.resetProjectFileWatches?.();
+  docking?.showDeletionNote?.(null);
   harness.viewer.length=0;harness.calls.length=0;harness.viewports=[];
   globalThis.__cadpadUiHarness=harness;
 });
