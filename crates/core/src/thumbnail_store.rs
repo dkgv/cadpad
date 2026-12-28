@@ -3,7 +3,7 @@
 //! Drawing a preview takes milliseconds, but the exact build before it can take
 //! many seconds. A key covers the compiled geometry and the worker executable,
 //! so edits elsewhere in the project keep an entry and a kernel change does not.
-use crate::{mesh_thumbnail::Thumbnail, native::doc::Plan, part_cache, portable};
+use crate::{mesh_thumbnail::Thumbnail, native::doc::{Plan, PlanOccurrence}, part_cache, portable};
 use serde_json::json;
 use std::{
     fs, io,
@@ -16,11 +16,20 @@ pub(crate) const SIZES: [u32; 2] = [80, 256];
 /// About 70 MB when every model has both sizes.
 const MAX_ENTRIES: usize = 1_000;
 
-/// Identifies a plan's geometry, or `None` when the worker cannot be read.
-pub(crate) fn plan_key(plan: &Plan, worker: &Path) -> Option<String> {
+/// Identifies the geometry of a plan, or of one placed part in it, so that
+/// editing a part keeps the previews of the others. `None` when the worker
+/// cannot be read.
+pub(crate) fn plan_key(plan: &Plan, part: Option<&str>, worker: &Path) -> Option<String> {
+    let occurrences = part
+        .and_then(|name| placed(plan, name))
+        .unwrap_or_else(|| plan.occurrences.iter().collect());
     let parts: Vec<_> = plan
         .parts
         .iter()
+        .filter(|item| match part {
+            Some(_) => occurrences.iter().any(|placed| placed.part == item.id),
+            None => true,
+        })
         // `key` also covers the bytes of imported STEP assets.
         .map(|part| json!([part.id, part.key, part.features]))
         .collect();
@@ -28,9 +37,26 @@ pub(crate) fn plan_key(plan: &Plan, worker: &Path) -> Option<String> {
         "cadpad-thumbnail-v1",
         part_cache::worker_digest(worker)?,
         parts,
-        plan.occurrences
+        occurrences
     ]);
     Some(portable::bytes_hash(key.to_string().as_bytes()))
+}
+
+/// The occurrence called `name` and the parents that place it, or `None` when
+/// that is not certain.
+fn placed<'a>(plan: &'a Plan, name: &str) -> Option<Vec<&'a PlanOccurrence>> {
+    let mut named = plan.occurrences.iter().filter(|item| item.name == name);
+    let mut chain = vec![named.next()?];
+    if named.next().is_some() {
+        return None;
+    }
+    while let Some(parent) = &chain.last()?.parent {
+        if chain.len() > plan.occurrences.len() {
+            return None;
+        }
+        chain.push(plan.occurrences.iter().find(|item| &item.id == parent)?);
+    }
+    Some(chain)
 }
 
 fn entry(directory: &Path, plan: &str, part: Option<&str>, size: u32) -> PathBuf {

@@ -342,6 +342,7 @@ pub struct Core {
     cache_collection: Arc<Mutex<()>>,
     thumbnail_cache: Arc<Mutex<project_entry::ThumbnailCache>>,
     thumbnail_scans: Arc<Mutex<project_entry::ThumbnailScans>>,
+    thumbnail_builds: Arc<Mutex<project_entry::ThumbnailBuilds>>,
     display_use: Arc<cache::DisplayUse>,
     construction_slots: Arc<tokio::sync::Semaphore>,
     worker_cache: Arc<worker_cache::WorkerCache>,
@@ -522,6 +523,7 @@ impl Core {
             cache_collection: Arc::new(Mutex::new(())),
             thumbnail_cache: Default::default(),
             thumbnail_scans: Default::default(),
+            thumbnail_builds: Default::default(),
             display_use: Arc::new(cache::DisplayUse::default()),
             construction_slots: Arc::new(tokio::sync::Semaphore::new(
                 construction::MAX_CONSTRUCTIONS,

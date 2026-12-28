@@ -1,9 +1,14 @@
 //! Desktop-authorized entry adapters. Analysis parses source without running it.
-use crate::{Core, Error, Inputs, Result, portable, thumbnail_store};
+use crate::{Core, Error, Inputs, Result, native::doc::Plan, portable, thumbnail_store};
+use futures_util::FutureExt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 const MODEL_FILE_BUILDER: &str = "$file";
 const MODEL_FILE_COMMENT: &str = "# Project model file: ";
@@ -12,6 +17,22 @@ const MODEL_FILE_COMMENT: &str = "# Project model file: ";
 // renders stay in a bounded LRU. A failed initialization can be retried.
 type ThumbnailCell = std::sync::Arc<tokio::sync::OnceCell<Value>>;
 pub(crate) type ThumbnailCache = std::collections::VecDeque<(String, ThumbnailCell)>;
+
+type MeshFuture =
+    futures_util::future::BoxFuture<'static, std::result::Result<Arc<Value>, Arc<Error>>>;
+/// Built models whose meshes stay in memory, so rows that appear one after
+/// another do not each build. Drawn previews are small and kept separately.
+const RECENT_MESHES: usize = 4;
+const RECENT_PLANS: usize = 32;
+
+#[derive(Default)]
+pub(crate) struct ThumbnailBuilds {
+    recent: VecDeque<(String, Arc<Value>)>,
+    /// Every waiting preview keeps its build alive. It stops when the last one
+    /// is dismissed, not when the one that happened to start it is.
+    running: HashMap<String, futures_util::future::WeakShared<MeshFuture>>,
+    plans: VecDeque<(String, Arc<tokio::sync::OnceCell<Arc<Plan>>>)>,
+}
 
 type ScanCell = tokio::sync::OnceCell<portable::Loaded>;
 pub(crate) type ThumbnailScans = std::collections::HashMap<PathBuf, std::sync::Weak<ScanCell>>;
@@ -1065,14 +1086,9 @@ impl Core {
         if !crate::native::project::is_native_path(entry) {
             return Err(crate::legacy_python_error());
         }
-        let source = inputs.files.get(entry).ok_or_else(|| {
-            Error::domain(
-                "NOT_FOUND",
-                "The native model is no longer in this revision",
-            )
-        })?;
-        let document = crate::native::Document::parse(source.as_bytes())?;
-        let plan = crate::native::project::compile_entry(&document, entry, &inputs)?.plan;
+        let plan = self
+            .thumbnail_plan(fingerprint, asset, entry, inputs)
+            .await?;
         let config = crate::native::worker_config(&self.config).ok_or_else(|| {
             Error::domain(
                 "WORKER_UNAVAILABLE",
@@ -1081,15 +1097,17 @@ impl Core {
         })?;
         let size = size.clamp(8, crate::mesh_thumbnail::MAX_THUMBNAIL_SIZE);
         let store = self.root.join("thumbnails");
-        let (plan, plan_key, stored) = {
+        let (model_key, plan_key, stored) = {
             let (store, part) = (store.clone(), part.map(str::to_owned));
+            let plan = plan.clone();
             let executable = config.executable.clone();
             tokio::task::spawn_blocking(move || {
-                let key = thumbnail_store::plan_key(&plan, &executable);
+                let model = thumbnail_store::plan_key(&plan, None, &executable);
+                let key = thumbnail_store::plan_key(&plan, part.as_deref(), &executable);
                 let stored = key
                     .as_deref()
                     .and_then(|key| thumbnail_store::load(&store, key, part.as_deref(), size));
-                (plan, key, stored)
+                (model, key, stored)
             })
             .await
             .map_err(|_| Error::domain("IO_ERROR", "Could not read stored previews"))?
@@ -1100,18 +1118,15 @@ impl Core {
         // One build publishes every part of a builder, so the model row and each
         // of its part rows share a single worker and build.
         let key = portable::bytes_hash(&serde_json::to_vec(&(
-            plan_key.as_deref().unwrap_or(fingerprint),
+            model_key.as_deref().unwrap_or(fingerprint),
             asset,
             entry,
             builder,
             "meshes",
         ))?);
         let meshes = self
-            .thumbnail_cell(key)
-            .await
-            .get_or_try_init(|| self.build_native_thumbnail_meshes(&config, &plan, directory))
-            .await?
-            .clone();
+            .shared_thumbnail_meshes(key, config, plan, directory)
+            .await?;
         use base64::Engine;
         let decode = |encoded: &Value| {
             encoded
@@ -1161,11 +1176,104 @@ impl Core {
             let other_key =
                 portable::bytes_hash(&serde_json::to_vec(&(&fingerprint, &asset, path, extra.size))?);
             let cell = self.thumbnail_cell(other_key).await;
-            let _ = cell
-                .get_or_init(|| async { thumbnail_reply(path, &extra) })
-                .await;
+            // Never wait here: a request for the other size may be filling that
+            // cell now and offering this size back, so both would wait forever.
+            let _ = cell.set(thumbnail_reply(path, &extra));
         }
         Ok(thumbnail_reply(path, &thumb))
+    }
+
+    /// The compiled model, shared by the rows of all its parts.
+    async fn thumbnail_plan(
+        &self,
+        fingerprint: &str,
+        asset: Option<&str>,
+        entry: &str,
+        inputs: Inputs,
+    ) -> Result<Arc<Plan>> {
+        let key = serde_json::to_string(&(fingerprint, asset, entry))?;
+        let cell = {
+            let plans = &mut self.thumbnail_builds.lock().await.plans;
+            let cell = plans
+                .iter()
+                .position(|(existing, _)| existing == &key)
+                .and_then(|index| plans.remove(index))
+                .map(|(_, cell)| cell)
+                .unwrap_or_default();
+            plans.push_back((key, cell.clone()));
+            if plans.len() > RECENT_PLANS {
+                plans.pop_front();
+            }
+            cell
+        };
+        let entry = entry.to_owned();
+        cell.get_or_try_init(|| async move {
+            tokio::task::spawn_blocking(move || {
+                let source = inputs.files.get(&entry).ok_or_else(|| {
+                    Error::domain(
+                        "NOT_FOUND",
+                        "The native model is no longer in this revision",
+                    )
+                })?;
+                let document = crate::native::Document::parse(source.as_bytes())?;
+                let compiled = crate::native::project::compile_entry(&document, &entry, &inputs)?;
+                Ok(Arc::new(compiled.plan))
+            })
+            .await
+            .map_err(|_| Error::domain("IO_ERROR", "Could not compile the preview"))?
+        })
+        .await
+        .cloned()
+    }
+
+    /// Meshes of a whole model, from one build shared by all waiting previews.
+    async fn shared_thumbnail_meshes(
+        &self,
+        key: String,
+        config: crate::WorkerConfig,
+        plan: Arc<Plan>,
+        directory: PathBuf,
+    ) -> Result<Arc<Value>> {
+        let build = {
+            let mut builds = self.thumbnail_builds.lock().await;
+            if let Some((_, meshes)) = builds.recent.iter().find(|(known, _)| known == &key) {
+                return Ok(meshes.clone());
+            }
+            builds.running.retain(|_, build| build.upgrade().is_some());
+            match builds.running.get(&key).and_then(|build| build.upgrade()) {
+                Some(build) => build,
+                None => {
+                    let (core, name) = (self.clone(), key.clone());
+                    let build = async move {
+                        let meshes = core
+                            .build_native_thumbnail_meshes(&config, &plan, directory)
+                            .await
+                            .map(Arc::new)
+                            .map_err(Arc::new)?;
+                        let recent = &mut core.thumbnail_builds.lock().await.recent;
+                        recent.push_back((name, meshes.clone()));
+                        if recent.len() > RECENT_MESHES {
+                            recent.pop_front();
+                        }
+                        Ok(meshes)
+                    }
+                    .boxed()
+                    .shared();
+                    if let Some(weak) = build.downgrade() {
+                        builds.running.insert(key, weak);
+                    }
+                    build
+                }
+            }
+        };
+        build.await.map_err(|error| match &*error {
+            Error::Domain {
+                code,
+                message,
+                details,
+            } => Error::domain(code, message.clone()).with_details(details.clone()),
+            other => Error::domain("IO_ERROR", other.to_string()),
+        })
     }
 
     /// Native preview through the pure-Rust native worker. No Python interpretation.

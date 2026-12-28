@@ -1748,6 +1748,91 @@ async fn native_project_thumbnails_render_without_python() {
     assert_ne!(part["pixels"], thumb["pixels"]);
 }
 
+/// Previews of a model that was never built here, as in a freshly opened project.
+#[tokio::test]
+async fn unbuilt_previews_share_one_build_and_outlive_other_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut value = native_document::plate();
+    value["parts"].as_array_mut().unwrap().push(json!({
+        "id":"part:tower","name":"tower","features":[
+            {"id":"feat:tower","kind":"box","params":{"size":[20,20,20],"at":[200,0,0]}}
+        ]
+    }));
+    value["occurrences"].as_array_mut().unwrap().push(json!({
+        "id":"occ:tower","name":"tower","part":"part:tower"
+    }));
+    value["outputs"][0]["occurrences"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("occ:tower"));
+    let plate = value["occurrences"][0]["name"].as_str().unwrap().to_owned();
+    let document = cadpad_core::native::Document::from_value(value.clone()).unwrap();
+    let source = temp.path().join("thumb.cadpad");
+    cadpad_core::native::project::save(&source, &document).unwrap();
+    let core = core(temp.path()).await;
+    let opened = core.open_native(&source, "test").await.unwrap();
+    let built = build(
+        &core,
+        &opened.workspace_id,
+        &opened.base_revision,
+        &opened.draft.id,
+    )
+    .await;
+    let directory = temp.path().join("project");
+    core.save_project_folder(
+        &opened.workspace_id,
+        &built.resulting_revision.unwrap(),
+        Some(directory.clone()),
+    )
+    .await
+    .unwrap();
+    let workspace = core
+        .open_project(directory.clone(), "test")
+        .await
+        .unwrap()
+        .workspace_id;
+    let edit = |size: f64| {
+        let mut value = value.clone();
+        value["parts"].as_array_mut().unwrap().last_mut().unwrap()["features"][0]["params"]["size"] =
+            json!([size, 20, 20]);
+        let document = cadpad_core::native::Document::from_value(value).unwrap();
+        cadpad_core::native::project::save(&directory.join("thumb.cadpad"), &document).unwrap();
+    };
+    // The saved file no longer matches anything built, so previews need a build.
+    edit(30.0);
+    let preview = |part: &str, size: u32| {
+        let (core, workspace) = (core.clone(), workspace.clone());
+        let path = format!("thumb.cadpad#$native/{part}");
+        async move { core.project_mesh_thumbnail(&workspace, &path, size).await }
+    };
+    // A selected part is asked for in both sizes at once. Each request also
+    // offers the other size and must not wait for it.
+    let dismissed = tokio::spawn(preview("tower", 80));
+    let (row, large) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(preview(&plate, 80), async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            dismissed.abort();
+            preview(&plate, 256).await
+        })
+    })
+    .await
+    .expect("previews of one part in two sizes waited for each other");
+    assert_eq!(row.unwrap()["size"], 80);
+    assert_eq!(large.unwrap()["size"], 256);
+
+    let stored = || {
+        std::fs::read_dir(temp.path().join("app/thumbnails"))
+            .unwrap()
+            .count()
+    };
+    let before = stored();
+    edit(40.0);
+    preview(&plate, 80).await.unwrap();
+    assert_eq!(stored(), before, "an edit elsewhere drew this part again");
+    preview("tower", 80).await.unwrap();
+    assert!(stored() > before);
+}
+
 #[tokio::test]
 async fn native_primitives_cover_box_cylinder_sphere_and_cone() {
     assert!(
