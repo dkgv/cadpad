@@ -94,6 +94,25 @@ export function serializeTokens(segments:Segment[]):string{
   return segments.map(segment=>segment.kind==='text'?segment.text:segment.kind==='face'?faceToken(segment):tokenFor(segment)).join('');
 }
 
+/**
+ * `text` with parts named without their model: "Base Frame/beam_far" becomes "beam_far". Models are the
+ * known `labels` plus the ones the chips in `source` name. Unchanged when two models have a part of the same name.
+ */
+export function withoutModelNames(text:string,labels:string[],source=text):string{
+  const chipModels=parseTokens(source).flatMap(segment=>segment.kind!=='token'?[]:!segment.part?[segment.label]:segment.label.includes('/')?[segment.label.slice(0,segment.label.lastIndexOf('/')).trim()]:[]);
+  const known=[...new Set([...labels,...chipModels])].filter(label=>label.trim()).sort((a,b)=>b.length-a.length);
+  if(!known.length)return text;
+  const prefix=new RegExp(`(?<![\\p{L}\\p{N}_/.-])(${known.map(label=>label.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('|')}) ?/ ?(?=([\\p{L}\\p{N}_][\\p{L}\\p{N}_.-]*))`,'gu');
+  const owner=new Map<string,string>();let ambiguous=false;
+  const strip=(value:string)=>value.replace(prefix,(_,model:string,part:string)=>{
+    const name=part.replace(/[.-]+$/,'');
+    if((owner.get(name)??model)!==model)ambiguous=true;
+    owner.set(name,model);return '';
+  });
+  const short=parseTokens(text).map(segment=>segment.kind==='text'?{...segment,text:strip(segment.text)}:segment.kind==='token'?{...segment,label:strip(segment.label)}:segment);
+  return owner.size&&!ambiguous?serializeTokens(short):text;
+}
+
 /** Letters of the faces in `text`, in order of first appearance. */
 export function faceLetters(text:string):string[]{
   const found:string[]=[];

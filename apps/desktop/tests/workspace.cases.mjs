@@ -329,7 +329,7 @@ test('Assistant remains visible while Explorer and tools share the left sidebar'
 });
 test('new requirement accepts free text and sends the user requirement to the agent',async()=>{
   await openMotion();await chooseMotionTask('Requirements');
-  assert.match(document.querySelector('.test-empty').textContent,/No requirements yet/);
+  assert.match(document.querySelector('#test-existing-body .test-empty').textContent,/No requirements yet/);
   assert.equal(document.querySelector('.requirements .panel-hint'),null);
   assert.equal(document.querySelector('.test-simulation-limits'),null);
   assert.equal(document.querySelector('#panel-motion .motion-state'),null);

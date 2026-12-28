@@ -82,7 +82,6 @@ function PendingRequirement({text,agentBusy,editing,onOpenAssistant,onDiscard}:{
         {onDiscard&&<button type="button" className="rq-mini" onClick={onDiscard} title="Show the requirement as it was">Keep original</button>}
       </div>}
     </div>
-    {agentBusy&&<div className="rq-pending-bar" aria-hidden="true"><span/></div>}
   </article>;
 }
 /** What changes when the assistant saves a new draft of a requirement. */
@@ -386,7 +385,7 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
     cancel:runId=>void catalog.cancelRun(runId),
     crossCheck:info=>catalog.crossCheck(info,requirementWorkspace(info)),
     ask:async(prompt,info)=>{if(!onAsk)throw new Error('The assistant is not available here.');await onAsk(prompt,mentionedRefs(info.text));},
-    openAssistant:onOpenAssistant,
+    openAssistant:onOpenAssistant,modelLabels:models.map(item=>item.label),
     editWording:info=>composeRequirement(info),
     pickFaceAgain:info=>{
       repickLetters.current=info.diagnostics.flatMap(item=>{
@@ -590,7 +589,7 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
                 onDiscard={item.editOf?()=>setPendings(list=>list.filter(other=>other.id!==item.id)):undefined}/>;
             })}
             {drafts.map(item=><RequirementCard key={`requirement:${item.id}`} info={item} actions={cardActions}/>)}
-          </div>:<p className="muted">No drafts yet.</p>}
+          </div>:<p className="test-empty">No drafts yet</p>}
         </div>}
       </section>
       <section className="test-section">
@@ -599,8 +598,7 @@ export function Requirements({project,projectRunnable,models,focusedModel,faceCa
           {existing.length>0&&<div className="requirement-list">
             {existing.map(item=><RequirementCard key={`requirement:${item.id}`} info={item} actions={cardActions}/>)}
           </div>}
-          {catalog.loaded&&!existing.length&&draftCountTotal>0&&<p className="muted">No approved requirements yet.</p>}
-          {catalog.loaded&&!existing.length&&!draftCountTotal&&<div className="test-empty"><Icon name="tests" size={20}/><h3>No requirements yet</h3><p>{choices.length?'Describe a requirement for any model in this project. Review the checks, then check the requirement.':'Add a model to this project to define requirements for it.'}</p></div>}
+          {catalog.loaded&&!existing.length&&<p className="test-empty">{draftCountTotal?'No approved requirements yet':choices.length?'No requirements yet':'Add a model to the project first'}</p>}
         </div>}
       </section>
     </div>

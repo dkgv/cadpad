@@ -539,10 +539,19 @@ test('cards: needs-review diff + Re-approve, results, inconclusive, findings acc
   const legacyDraft=info({name:'Frame attaches to beam_far.stl',text:legacyText,print:{title:'Frame attaches to beam_far.stl',sets:[],lines:[line({text:'model/item_1 mounts on * (beam_far.stl) with M8 bolts.',span:[0,legacyText.length]})],numbers_chosen:'size M8',details:['1 check']}});
   await render(React.createElement(m.RequirementCard,{info:legacyDraft,actions}));
   assert.ok(host().querySelector('.rq-card.is-single-unified'));
-  assert.equal(host().querySelector('.rq-head>strong')?.textContent,'Frame mounts on beam_far.stl with M8 bolts.');
+  assert.equal(host().querySelector('.rq-head strong')?.textContent,'Frame mounts on beam_far.stl with M8 bolts.');
   assert.deepEqual([...host().querySelectorAll('.rq-head .req-chip')].map(el=>el.textContent),['Frame','beam_far.stl']);
   assert.equal(host().querySelector('.rq-badge'),null,'Approve already says it needs your OK');
   assert.equal(host().querySelector('.rq-numbers'),null,'M8 is already in the sentence');
+  await render(React.createElement(m.RequirementCard,{info:{...legacyDraft,print:{...legacyDraft.print,details:['1 check','accuracy sampled (mount_fit)','bolts = a, b, c, d, e']}},actions}));
+  assert.deepEqual([...host().querySelectorAll('.rq-meta')].map(el=>el.textContent),['bolts = a, b, c, d, e'],'member lists stay, engine bookkeeping does not show');
+  // A title names parts without their model, unless that would make two parts read the same.
+  const titleOf=async(name,text=name)=>{
+    await render(React.createElement(m.RequirementCard,{info:info({name,text,print:{title:name,sets:[],lines:[line({text:name,span:[0,text.length]})],details:[]}}),actions:{...actions,modelLabels:['Frame v5','Base Frame v5']}}));
+    return host().querySelector('.rq-head strong').textContent;
+  };
+  assert.equal(await titleOf('Tensioner / thrust_frame mounts on Base Frame v5/beam_far.','@[Tensioner / thrust_frame](t.py#t/thrust_frame) mounts on Base Frame v5/beam_far.'),'thrust_frame mounts on beam_far.');
+  assert.equal(await titleOf('Tensioner/plate mounts on Base Frame v5/plate.','@[Tensioner](t.py#t)/plate mounts on Base Frame v5/plate.'),'Tensioner/plate mounts on Base Frame v5/plate.');
   assert.ok(m.numbersAlreadyShown('size M8','mounts with M8 bolts.'));assert.ok(!m.numbersAlreadyShown('step 2°','opens to 110 degrees'));
   const now=Date.parse('2026-11-30T12:00:00Z');
   assert.equal(m.timeAgo('2026-11-30T11:59:40Z',now),'just now');assert.equal(m.timeAgo('2026-11-30T11:55:00Z',now),'5 min ago');

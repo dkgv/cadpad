@@ -11,6 +11,8 @@ export type Quantity={value:number;unit:string};
 export type Span=[number,number];
 export type PrintLine={text:string;claim:string;span?:Span|null;inferred:boolean;because?:string|null};
 export type Print={title:string;sets:PrintLine[];lines:PrintLine[];numbers_chosen?:string|null;details:string[]};
+/** Printed details worth showing: member lists and number sources. The rest is engine bookkeeping, and proposed numbers show as Assumed. */
+export const readableDetails=(details:string[])=>details.filter(item=>!/^(?:\d+ checks?$|overlap tolerance |accuracy )|\(my proposal/.test(item));
 export type Fix={kind:'ask_user';options?:string[];question?:string|null}|{kind:'edit_source';description:string;path?:string|null;proposed?:string|null}|{kind:'edit_ir';description:string;edits:{at:string;value?:unknown}[]}|ChoosePlacementFix|ChooseInstanceFix;
 export type Diagnostic={code:string;severity:'error'|'warning';at:string;span?:Span|null;message:string;fix?:Fix|null};
 export type Hashes={requirement:string;manifest:string;plan:string};

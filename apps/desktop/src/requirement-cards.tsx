@@ -1,6 +1,6 @@
 import React,{useCallback,useEffect,useMemo,useRef,useState,createContext,useContext} from 'react';
 import {MentionTextarea,type MentionItem} from './mention-textarea';
-import {parseTokens,pickWord,type PickGeometry} from './requirement-tokens';
+import {parseTokens,pickWord,withoutModelNames,type PickGeometry} from './requirement-tokens';
 import {useChipHover} from './chip-preview';
 import {useLengthUnit} from './units';
 import {Icon} from './ui';
@@ -8,7 +8,7 @@ import {InstancePicker,PlacementChoices,PlacementPicker} from './placement-picke
 import {chooseInstanceOf,choosePlacementOf,placementSearchKey} from './placement-review';
 import {
   STATUS_TEXT,FINDING_TEXT,allowancePrompt,isClash,resultWording,answersPrompt,approveBlock,canAccept,errorsOf,findingStates,formatDiagnosticMessage,formatQuantity,headlinePrimitive,highlightSegments,needsApproval,notRun,
-  numbersAlreadyShown,TEST_STATE_TEXT,testState,testSummary,timeAgo,type TestState,pairText,partNames,printDiff,reviewRows,pruneSelection,questionsOf,readResult,removeRulePrompt,reviewHashes,resultIsPrevious,sliceScalars,stateStrip,statusOf,statusTone,toggleSelection,
+  numbersAlreadyShown,readableDetails,TEST_STATE_TEXT,testState,testSummary,timeAgo,type TestState,pairText,partNames,printDiff,reviewRows,pruneSelection,questionsOf,readResult,removeRulePrompt,reviewHashes,resultIsPrevious,sliceScalars,stateStrip,statusOf,statusTone,toggleSelection,
   type Diagnostic,type Finding,type PrimitiveResult,type ProsePrintAdvisory,type Question,type RequirementInfo,type RequirementRun,type ResultView,type Worst,
 } from './requirement-review';
 
@@ -25,6 +25,8 @@ export type CardActions={
   /** Show the draft's planned states in a temporary viewer, before approving it. */
   preview?:(info:RequirementInfo)=>Promise<void>;
   openAssistant?:()=>void;
+  /** Names of the project's models, so a part's model can be told apart from the part in a title. */
+  modelLabels?:string[];
   /** Requirements waiting in the frontend run queue, and taking one out of it. */
   queued?:string[];dequeue?:(id:string)=>void;
   /** Workspace the placement commands run in (placements belong to the project), and a catalog refresh after one is placed. */
@@ -284,6 +286,9 @@ function ReviewBody({info,actions,previous,hideTitleProse}:{info:RequirementInfo
   const hasInferred=segments.some(item=>item.kind==='inferred');
   const hasUncovered=uncovered.length>0;
   const singleUnified=!!print&&numbered.length===1&&!print.sets.length&&!hasInferred&&!hasUncovered&&!edited&&!errors.length&&!warnings.length;
+  // One check that says what the title already says is not worth a list.
+  const repeatsTitle=!!hideTitleProse&&numbered.length===1&&!numbered[0].inferred&&!print?.sets.length&&isDuplicateTitle(numbered[0].text,info.text);
+  const listed=!singleUnified&&!repeatsTitle;
   const showNumbers=!!print?.numbers_chosen&&!numbersAlreadyShown(print.numbers_chosen,[info.text,...lines.map(line=>line.text)].join(' '));
   return <>
     {!hideTitleProse&&!singleUnified&&<>
@@ -318,17 +323,14 @@ function ReviewBody({info,actions,previous,hideTitleProse}:{info:RequirementInfo
     <PlacementFixes info={info} actions={actions}/>
     {edited&&diff.length>0&&<><span className="rq-label">What changed since you approved</span><DiffTable rows={diff}/></>}
     {print&&<>
-      {!singleUnified&&<span className="rq-label">Checks</span>}
+      {listed&&<span className="rq-label">Checks</span>}
       {print.sets.length>0&&<ul className="rq-sets">{print.sets.map((line,index)=><li key={index}>{line.text}</li>)}</ul>}
-      {!singleUnified&&<ol className="rq-print">{numbered.map((line,index)=><li key={`${line.claim}-${index}`} className={linked&&linked===line.claim?'on':''} data-claim={line.claim} onMouseEnter={()=>setLinked(line.claim)} onMouseLeave={()=>setLinked(null)}>
+      {listed&&<ol className="rq-print">{numbered.map((line,index)=><li key={`${line.claim}-${index}`} className={linked&&linked===line.claim?'on':''} data-claim={line.claim} onMouseEnter={()=>setLinked(line.claim)} onMouseLeave={()=>setLinked(null)}>
         <details><summary><span><CheckTextWithChips text={line.inferred?line.text:sentence(line.text)} rawText={info.text}/>{line.inferred&&<> <span className="rq-src inf">inferred</span>{line.because&&<span className="rq-why">Not in your words. Reason: {line.because}.</span>}</>}</span></summary>
           {line.inferred&&<div className="rq-detail"><button type="button" className="rq-link" disabled={actions.agentBusy} onClick={()=>void actions.ask(removeRulePrompt(info,line),info)}>Ask the assistant to remove this rule</button></div>}
         </details></li>)}</ol>}
-      {(showNumbers||print.details.length===1)&&<p className="rq-meta">
-        {[showNumbers&&<span key="n" className="rq-numbers"><b>Assumed</b> {print.numbers_chosen}</span>,print.details.length===1&&<span key="d">{print.details[0]}</span>]
-          .filter(Boolean).map((item,index)=><React.Fragment key={index}>{index>0&&<span className="rq-dot" aria-hidden="true">·</span>}{item}</React.Fragment>)}
-      </p>}
-      {print.details.length>1&&<details className="rq-how"><summary>How it’s checked</summary><ul>{print.details.map((item,index)=><li key={index}>{item}</li>)}</ul></details>}
+      {readableDetails(print.details).map((item,index)=><p key={index} className="rq-meta">{item}</p>)}
+      {showNumbers&&<p className="rq-meta rq-numbers"><b>Assumed</b> {print.numbers_chosen}</p>}
     </>}
     {previous&&edited&&<PreviousLine result={previous} info={info}/>}
   </>;
@@ -354,15 +356,11 @@ function fixPrompt(info:RequirementInfo,errors:Diagnostic[]){
 
 /** Review of a draft (never approved, or edited since) and the single Approve (P1.76, P1.79). */
 function ReviewCard({info,actions,previous,hideTitleProse}:{info:RequirementInfo;actions:CardActions;previous:ResultView|null;hideTitleProse?:boolean}){
-  const block=approveBlock(info),edited=info.approval==='edited_since_approval',hasErrors=errorsOf(info.diagnostics).length>0;
-  const fixable=errorsOf(info.diagnostics).filter(item=>item.fix?.kind==='edit_source'||item.fix?.kind==='edit_ir');
+  const block=approveBlock(info),hasErrors=errorsOf(info.diagnostics).length>0;
   const advisoryKey=JSON.stringify([info.id,info.draft_hash,info.draft_hashes,info.rendered]);
   return <>
     <ReviewBody info={info} actions={actions} previous={previous} hideTitleProse={hideTitleProse}/>
     <ProsePrintReview key={advisoryKey} info={info} actions={actions}/>
-    <ReviewBar info={info} actions={actions} previewDisabled={hasErrors} primary={fixable.length>0
-      ?<button type="button" className="primary-button" disabled={actions.agentBusy} onClick={()=>void actions.ask(fixPrompt(info,fixable),info)}>Fix</button>
-      :<button type="button" className="primary-button" disabled={!!block||actions.busy===info.id} title={block??undefined} aria-describedby={block?`block-${info.id}`:undefined} onClick={()=>actions.approve(info)}>{actions.busy===info.id?'Approving…':edited?'Re-approve':'Approve'}</button>}/>
     {block&&!hasErrors&&<p className="rq-hint" id={`block-${info.id}`}>{block}</p>}
     {!block&&(info.print?.lines??[]).some(line=>line.inferred)&&<p className="rq-hint">Approving also confirms the inferred {(info.print?.lines??[]).filter(line=>line.inferred).length===1?'rule':'rules'} above.</p>}
   </>;
@@ -378,19 +376,22 @@ function PreviewButton({info,preview,disabled,onError}:{info:RequirementInfo;pre
     catch(value){onError(value instanceof Error?value.message:typeof value==='object'&&value&&'message' in value?String((value as {message:unknown}).message):String(value));}
     finally{setOpening(false);}
   };
-  return <button type="button" className="rq-review-quiet" disabled={!ready||opening} title={ready?'See which parts and positions this draft will check':disabled?'Fix the problems first':undefined} aria-label={opening?'Preparing preview':'Preview in viewer'} onClick={()=>void open()}><Icon name="eye" size={13}/>{opening?'Preparing…':'Preview'}</button>;
+  return <button type="button" className="icon-button rq-review-tool" aria-busy={opening||undefined} disabled={!ready||opening} title={ready?'See which parts and positions this draft will check':disabled?'Fix the problems first':undefined} aria-label={opening?'Preparing preview':'Preview in viewer'} onClick={()=>void open()}>{opening?<span className="cloud-spinner" aria-hidden="true"/>:<Icon name="eye" size={14}/>}</button>;
 }
 
-/** The draft decision: the commit action on the left, preview and edit as one pair on the right. */
-function ReviewBar({primary,info,actions,previewDisabled}:{primary:React.ReactNode;info:RequirementInfo;actions:CardActions;previewDisabled:boolean}){
-  const [previewError,setPreviewError]=useState('');
+/** What you can do with a draft, at the end of its title line. Icons show on hover, as in the other sidebar lists. */
+function DraftActions({info,actions,onPreviewError}:{info:RequirementInfo;actions:CardActions;onPreviewError:(message:string)=>void}){
+  const errors=errorsOf(info.diagnostics),block=approveBlock(info),busy=actions.busy===info.id;
+  const fixable=info.approval==='approved'?[]:errors.filter(item=>item.fix?.kind==='edit_source'||item.fix?.kind==='edit_ir');
   return <div className="rq-review-bar">
-    {primary}
     <div className="rq-review-side">
-      {actions.preview&&info.previewable!==false&&<PreviewButton info={info} preview={actions.preview} disabled={previewDisabled} onError={setPreviewError}/>}
-      <button type="button" className="rq-review-quiet" disabled={actions.agentBusy} title="Edit wording" aria-label="Edit wording" onClick={()=>actions.editWording(info)}><Icon name="edit" size={13}/>Edit</button>
+      <button type="button" className="icon-button rq-review-tool" aria-label={`Delete requirement ${info.name}`} title="Delete requirement" disabled={busy} onClick={()=>actions.remove(info)}><Icon name="trash" size={14}/></button>
+      {actions.preview&&info.previewable!==false&&<PreviewButton info={info} preview={actions.preview} disabled={errors.length>0} onError={onPreviewError}/>}
+      <button type="button" className="icon-button rq-review-tool" disabled={actions.agentBusy} title="Edit wording" aria-label="Edit wording" onClick={()=>actions.editWording(info)}><Icon name="edit" size={14}/></button>
     </div>
-    {previewError&&<p role="alert" className="error">{previewError}</p>}
+    {fixable.length>0
+      ?<button type="button" className="primary-button rq-review-main" disabled={actions.agentBusy} onClick={()=>void actions.ask(fixPrompt(info,fixable),info)}>Fix</button>
+      :<button type="button" className="primary-button rq-review-main" disabled={!!block||busy} title={block??undefined} aria-describedby={block?`block-${info.id}`:undefined} onClick={()=>actions.approve(info)}>{busy?'Approving…':info.approval==='draft'?'Approve':'Re-approve'}</button>}
   </div>;
 }
 
@@ -451,7 +452,6 @@ function NeedsReviewCard({info,result,actions}:{info:RequirementInfo;result:Resu
     <div className="rq-callout warn" role="note"><div>Cadpad did not re-check. Approve the new meaning first, so a result is never about something you haven’t read.</div></div>
     {result&&<PreviousLine result={result} info={info}/>}
     <PlacementFixes info={info} actions={actions}/>
-    <ReviewBar info={info} actions={actions} previewDisabled={errorsOf(info.diagnostics).length>0} primary={<button type="button" className="primary-button" disabled={!!block||actions.busy===info.id} aria-describedby={block?`block-${info.id}`:undefined} onClick={()=>actions.approve(info)}>{actions.busy===info.id?'Approving…':'Re-approve'}</button>}/>
     {block&&<p className="rq-hint" id={`block-${info.id}`}>{block}</p>}
     {(info.rendered||info.approved?.rendered)&&<details className="rq-fine"><summary>See full print</summary><pre className="rq-pre">{info.rendered??info.approved?.rendered}</pre></details>}
   </>;
@@ -653,6 +653,7 @@ function TestRow({info,result,actions}:{info:RequirementInfo;result:ResultView|n
 
 /** One requirement in the sidebar, whichever screen its status calls for. */
 export function RequirementCard({info,actions}:{info:RequirementInfo;actions:CardActions}){
+  const [previewError,setPreviewError]=useState('');
   const status=statusOf(info),result=useMemo(()=>readResult(info.last_result),[info.last_result]);
   // Draft or edited since approval: the user has something to read. Approved but changed by the model: re-approve.
   const unapproved=info.approval!=='approved';
@@ -670,10 +671,20 @@ export function RequirementCard({info,actions}:{info:RequirementInfo;actions:Car
   // While reviewing, the Approve button already says it needs your OK; the badge only appears when it adds something.
   const showBadge=!review||!!badgeLabel;
   if(!unapproved&&!relink)return <TestRow info={info} result={result} actions={actions}/>;
+  // Parts by their own name; the full name is in the tooltip.
+  const labels=actions.modelLabels??[];
+  const fullTitle=singleUnified?sentence(cleanCheckText(info.print!.lines[0].text,info.text)):duplicateTitle?info.text:info.name;
+  const title=withoutModelNames(fullTitle,labels,info.text);
   return <article className={`rq-card${singleUnified?' is-single-unified':''}`} aria-label={`Requirement ${info.name}`}>
-    <div className="rq-head">{singleUnified
-      ?<strong className="rq-head-chips"><CheckTextWithChips text={sentence(info.print!.lines[0].text)} rawText={info.text}/></strong>
-      :duplicateTitle?<strong className="rq-head-chips"><ChipText raw={info.text}/></strong>:<strong>{info.name}</strong>}<div className="rq-head-end">{showBadge&&<Badge status={badgeStatus}>{badgeLabel}</Badge>}<button type="button" className="icon-button rq-remove" aria-label={`Delete requirement ${info.name}`} title="Delete requirement" disabled={actions.busy===info.id} onClick={()=>actions.remove(info)}>×</button></div></div>
+    <div className="rq-head">
+      <div className="rq-head-text">
+        <strong className="rq-head-chips" title={title!==fullTitle?info.name:undefined}>{singleUnified?<CheckTextWithChips text={title} rawText={title!==fullTitle?withoutModelNames(info.text,labels):info.text}/>:duplicateTitle?<ChipText raw={title}/>:title}</strong>
+        {showBadge&&<Badge status={badgeStatus}>{badgeLabel}</Badge>}
+      </div>
+      {questions.length>0?<button type="button" className="icon-button rq-remove" aria-label={`Delete requirement ${info.name}`} title="Delete requirement" disabled={actions.busy===info.id} onClick={()=>actions.remove(info)}>×</button>
+        :<DraftActions info={info} actions={actions} onPreviewError={setPreviewError}/>}
+    </div>
+    {previewError&&<p role="alert" className="error rq-preview-error">{previewError}</p>}
     {questions.length>0&&<><p className="rq-lede">Waiting for your answer in the Assistant chat.</p>{actions.openAssistant&&<div className="rq-actions"><button type="button" className="rq-mini" onClick={actions.openAssistant}>Open Assistant chat</button></div>}</>}
     {review&&<ReviewCard info={info} actions={actions} previous={result} hideTitleProse={duplicateTitle}/>}
     {relink&&<NeedsReviewCard info={info} result={result} actions={actions}/>}

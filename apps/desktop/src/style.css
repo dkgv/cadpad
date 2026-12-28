@@ -336,10 +336,8 @@ details.step-summary[open]>.agent-steps{margin-top:3px;padding:0 8px 5px;clear:b
 .ruler-hint{position:absolute;left:50%;bottom:14px;z-index:7;transform:translateX(-50%);max-width:min(440px,calc(100% - 24px));padding:6px 10px;border:1px solid #e4c7a4;border-radius:8px;background:#fffaf3f2;color:#6a4318;font-size:12px;line-height:1.35;text-align:center;pointer-events:none;box-shadow:0 1px 4px #24578614}
 .cadpad-viewer-host[data-ruler=true]:not([data-manipulating=true]),.cadpad-viewer-host[data-ruler=true]:not([data-manipulating=true]) canvas{cursor:crosshair}
 
-.test-empty{padding:20px 4px;text-align:center;color:var(--muted)}
-.test-empty>svg{color:#7b8ea3;margin-bottom:8px}.requirements .test-empty h3{margin:0 0 6px;font-size:13px;color:var(--text-strong)}
-.test-empty p{font-size:11px;line-height:1.45;max-width:250px;margin:0 auto 12px}
-.test-empty button{font-size:11px;min-height:28px}
+/* One quiet line, starting where the section title does. */
+.requirements .test-empty{margin:0;padding-left:16px;font-size:12px;line-height:1.45;color:var(--muted)}
 .test-list-heading{margin:0 0 10px;font-size:11px}.test-list-heading button{min-height:26px;padding:3px 7px;font-size:11px}
 /* Requirements tab: collapsible subsections, matching the Explorer's Models/Parts sections. */
 #panel-test .motion-sidebar-content,.motion-sidebar-content.requirements-content{padding:0}
@@ -352,17 +350,17 @@ details.step-summary[open]>.agent-steps{margin-top:3px;padding:0 8px 5px;clear:b
 .test-section-heading>button[aria-expanded=true]>svg{transform:rotate(90deg)}
 .test-section-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .test-section-count{margin-left:auto;padding-right:2px;font-size:10px;font-weight:400;letter-spacing:0;text-transform:none;color:var(--muted);font-variant-numeric:tabular-nums}
-.test-section-body{padding:10px 12px 12px;min-width:0}.test-section-body>.muted{margin:0 0 8px}
+.test-section-body{padding:10px 12px 12px;min-width:0}.test-section-body>.muted{margin:0 0 8px}.test-section-body:has(>.test-empty){padding-block:8px}
 .test-loading{padding:10px 12px;margin:0}.test-alert{padding:0 12px}
 .requirements .test-composer{margin:0;padding:0;gap:10px;background:transparent;border:0;border-radius:0;box-shadow:none}.test-composer p{font-size:10.5px;line-height:1.45}
 .test-composer-actions{display:flex;gap:6px}.test-composer-actions button{font-size:11.5px;min-height:28px;padding:4px 10px}
-.test-section-body .rq-summary{margin:0 0 8px}.test-section-body .test-empty{padding:6px 4px}
+.test-section-body .rq-summary{margin:0 0 8px}
 .requirement{padding:12px;margin:0 0 12px;border:1px solid var(--line);border-radius:8px;background:var(--surface)}
 .requirement>.test-heading{align-items:flex-start}.requirement>.test-heading>strong{font-size:12px;line-height:1.5;overflow-wrap:anywhere}
 .test-status{font-size:10px;padding:3px 6px;border-radius:4px}.test-status.ready{color:#28649e;background:#edf4fc}.test-status.stale{color:var(--warn-text);background:var(--warn-bg)}
 .test-original-requirement{margin:8px 0;color:var(--muted);font-size:11px}.test-original-requirement summary{cursor:pointer}.test-intent{font-size:12px;margin:8px 0}
 .requirement-list>.rq-card{margin:0;border:0;border-radius:0;background:none;box-shadow:none;padding:2px 0 4px}
-.requirement-list>.rq-card+.rq-card{border-top:1px solid var(--line);margin-top:10px;padding-top:12px}
+.requirement-list>.rq-card+.rq-card{margin-top:6px}
 .requirement-list>.rq-card:last-child{margin-bottom:0}
 .requirement-assign{display:flex;align-items:center;gap:8px;margin:8px 0;font-size:11px}.requirement-assign select{flex:1;min-width:0}
 .test-composer select{width:100%;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--surface)}
