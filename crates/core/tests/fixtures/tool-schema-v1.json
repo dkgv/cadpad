@@ -12646,6 +12646,15 @@
           },
           "InterferenceData": {
             "properties": {
+              "clear_count": {
+                "description": "Number of non-interfering pairs omitted when `only_interfering` is true.",
+                "format": "uint",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "distance_tolerance_mm": {
                 "description": "Largest error of a distance measured on curved surfaces.",
                 "format": "double",
@@ -64681,7 +64690,7 @@
       }
     },
     {
-      "description": "Check 1..64 instance pairs at an explicit revision and settled pose version. pairs is an array of two-name arrays, [[\"frame\",\"gear\"],[\"frame\",\"shaft\"]], using instance_id values from get_project; check all pairs in one call. pose_version comes from get_motion. Each pair returns distance_mm, intersection_volume_mm3 and interfering, measured on the real solids, so a part inside another's hole or pocket is clear. Volume is null if the overlap could not be computed. Optional conservative proxy results identify their clearance expansion and explicitly ignored pairs. Motion during the query invalidates the result; proxy contact is not proof of CAD interference.",
+      "description": "Check 1..64 instance pairs ([[\"frame\",\"gear\"],...]) at an explicit revision and pose_version (from get_motion). Batch all pairs in one call. Set only_interfering=true to omit clear pairs (returns clear_count). Set include_proxy=true if you also need proxy results alongside exact BRep checks.",
       "examples": [
         {
           "arguments": {
@@ -64721,6 +64730,16 @@
         "properties": {
           "exact": {
             "default": true,
+            "type": "boolean"
+          },
+          "include_proxy": {
+            "default": false,
+            "description": "Include conservative proxy results alongside exact BRep checks. Defaults to false when `exact` is true.",
+            "type": "boolean"
+          },
+          "only_interfering": {
+            "default": false,
+            "description": "Omit non-interfering pairs from the exact report and return their count in `clear_count`.",
             "type": "boolean"
           },
           "pairs": {
@@ -64798,6 +64817,15 @@
             "properties": {
               "accuracy": {
                 "$ref": "#/$defs/Accuracy"
+              },
+              "clear_count": {
+                "description": "Number of non-interfering pairs omitted when `only_interfering` is true.",
+                "format": "uint",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
               },
               "distance_tolerance_mm": {
                 "description": "Largest error of a distance measured on curved surfaces.",

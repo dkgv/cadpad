@@ -301,6 +301,9 @@ pub struct ExactPair {
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct InterferenceData {
     pub pairs: Vec<ExactPair>,
+    /// Number of non-interfering pairs omitted when `only_interfering` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear_count: Option<usize>,
     pub kernel_tolerance_mm: f64,
     /// Largest error of a distance measured on curved surfaces.
     pub distance_tolerance_mm: f64,

@@ -578,6 +578,12 @@ pub struct CheckInterference {
     pub pairs: Vec<[String; 2]>,
     #[serde(default = "exact_default")]
     pub exact: bool,
+    /// Omit non-interfering pairs from the exact report and return their count in `clear_count`.
+    #[serde(default)]
+    pub only_interfering: bool,
+    /// Include conservative proxy results alongside exact BRep checks. Defaults to false when `exact` is true.
+    #[serde(default)]
+    pub include_proxy: bool,
 }
 /// Pairs by published instance name. An occurrence ID stands for its name, and
 /// a pair given twice (in either order) is checked once.
@@ -672,7 +678,8 @@ impl Core {
                 "Configure collision proxies or request an exact BRep check",
             ));
         }
-        let proxy = if let Some(world) = world {
+        let want_proxy = !args.exact || args.include_proxy;
+        let proxy = if want_proxy && let Some(world) = world {
             let evaluation = snapshot.evaluation;
             let pairs = args.pairs.clone();
             Some(
@@ -685,7 +692,22 @@ impl Core {
         };
         self.ensure_actor_active(actor)?;
         let exact = if args.exact {
-            Some(serde_json::from_value::<crate::geometry::ExactInterference>(self.query_as_actor(actor,&args.workspace_id,&args.revision,"inspect",json!({"query":"interference","pairs":args.pairs,"pose_version":args.pose_version})).await?)?)
+            let mut exact = serde_json::from_value::<crate::geometry::ExactInterference>(
+                self.query_as_actor(
+                    actor,
+                    &args.workspace_id,
+                    &args.revision,
+                    "inspect",
+                    json!({"query":"interference","pairs":args.pairs,"pose_version":args.pose_version}),
+                )
+                .await?,
+            )?;
+            if args.only_interfering {
+                let total = exact.data.pairs.len();
+                exact.data.pairs.retain(|pair| pair.interfering);
+                exact.data.clear_count = Some(total - exact.data.pairs.len());
+            }
+            Some(exact)
         } else {
             None
         };
