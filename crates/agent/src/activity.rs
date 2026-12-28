@@ -15,6 +15,7 @@ const ERROR_MESSAGE_CHARS: usize = 200;
 /// One-line failure text for the chat step list. Prefer structured tool/domain
 /// messages; fall back to a few common CLI/MCP shapes.
 pub fn tool_error_message(value: &Value) -> Option<String> {
+    let content = tool_result_text(&value["content"]);
     let raw = value["message"]
         .as_str()
         .or_else(|| value["error"]["message"].as_str())
@@ -23,8 +24,16 @@ pub fn tool_error_message(value: &Value) -> Option<String> {
         .or_else(|| value["failure"].as_str())
         .or_else(|| value["observed_job"]["diagnostics"]["message"].as_str())
         .or_else(|| value["diagnostics"]["message"].as_str())
-        .or_else(|| value["content"].as_str())
+        .or(content.as_deref())
         .filter(|text| !text.trim().is_empty())?;
+    // Claude Code returns a tool error as its JSON text. Read the message inside
+    // it, which still goes through the hygiene check below.
+    if content.as_deref() == Some(raw)
+        && let Ok(inner @ Value::Object(_)) = serde_json::from_str::<Value>(raw)
+        && let Some(message) = tool_error_message(&inner)
+    {
+        return Some(message);
+    }
     let raw = hygiene_error_message(raw);
     let details = value
         .get("details")
@@ -41,6 +50,19 @@ pub fn tool_error_message(value: &Value) -> Option<String> {
         "{raw} ({})",
         subjects.join(", ")
     )))
+}
+
+/// Text of a tool result, given as a string or as a list of content blocks.
+fn tool_result_text(content: &Value) -> Option<String> {
+    if let Some(text) = content.as_str() {
+        return Some(text.to_owned());
+    }
+    let blocks = content.as_array()?;
+    let text: Vec<&str> = blocks
+        .iter()
+        .filter_map(|block| block["text"].as_str())
+        .collect();
+    Some(text.join("\n"))
 }
 
 /// M07 log hygiene: a chat/activity error never shows stack traces, source
@@ -546,6 +568,22 @@ mod tests {
             }))
             .as_deref(),
             Some("Unknown feature `feat:hole` (part:plate, feat:hole)")
+        );
+        let error = json!({
+            "code": "INVALID_REQUEST", "details": null, "message": "Unknown source file"
+        })
+        .to_string();
+        for content in [json!(error), json!([{"type": "text", "text": error}])] {
+            assert_eq!(
+                tool_error_message(&json!({"type": "tool_result", "content": content})).as_deref(),
+                Some("Unknown source file")
+            );
+        }
+        // Source inside the JSON text is still withheld.
+        let source = json!({"message": "def build(context):"}).to_string();
+        assert_eq!(
+            tool_error_message(&json!({"content": source})).as_deref(),
+            Some("Model or tool error details withheld")
         );
         let long = "x".repeat(260);
         assert_eq!(
