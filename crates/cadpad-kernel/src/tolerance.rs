@@ -175,3 +175,8 @@ pub(crate) const STRIP_RELATIVE_TOLERANCE: f64 = 1e-9;
 /// Absolute and span-relative limits when joining sampled parameter curves.
 pub(crate) const PCURVE_JOIN_ABSOLUTE: f64 = 1e-9;
 pub(crate) const PCURVE_JOIN_RELATIVE: f64 = 1e-7;
+/// Agreement asked of a volume whose sign alone matters, and the share of the
+/// integrated magnitude the result must clear to be trusted. The wide gap
+/// between them leaves no room for the estimate to change a decision.
+pub(crate) const VOLUME_SIGN_REL_TOL: f64 = 1e-6;
+pub(crate) const VOLUME_SIGN_MARGIN: f64 = 1e-3;

@@ -747,6 +747,12 @@ impl<'a> ValidityChecker<'a> {
             let Some(shells) = self.topology.solid_shells(solid) else {
                 continue;
             };
+            if let [shell] = shells
+                && self.clearly_positive(*shell, volume_tolerance)
+            {
+                referenced_shells.insert(shell.id());
+                continue;
+            }
             let mut volumes = Vec::with_capacity(shells.len());
             for shell in shells {
                 referenced_shells.insert(shell.id());
@@ -807,6 +813,9 @@ impl<'a> ValidityChecker<'a> {
                 continue;
             }
             let shell = Self::base_shape(shell_id);
+            if self.clearly_positive(shell, volume_tolerance) {
+                continue;
+            }
             let volume = self.shell_signed_volume(shell);
             if volume <= volume_tolerance {
                 return Err(self.failure(
@@ -817,6 +826,16 @@ impl<'a> ValidityChecker<'a> {
             }
         }
         Ok(())
+    }
+
+    /// A cheap test that spares most shells the exact volume, of which only the
+    /// sign matters here. An unclear result is left to `shell_signed_volume`.
+    fn clearly_positive(&self, shell: Shape, tolerance: f64) -> bool {
+        self.topology.shell_faces(shell).is_some_and(|faces| {
+            faces
+                .iter()
+                .all(|face| crate::geom::face_surface_geom(self.topology, *face).is_some())
+        }) && crate::brep_props::volume_clearly_above(self.topology, shell, tolerance)
     }
 
     fn shell_signed_volume(&self, shell: Shape) -> f64 {

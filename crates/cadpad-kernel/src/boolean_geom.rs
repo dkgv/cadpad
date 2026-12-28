@@ -485,7 +485,8 @@ impl WCurve {
         let n = self.sample_count(lo, hi).max(16) * 2;
         let mut best_t = lo;
         let mut best_d = f64::INFINITY;
-        for i in 0..=n {
+        let (first, last) = self.helix_samples_near(p, lo, hi, n).unwrap_or((0, n));
+        for i in first..=last {
             let t = lo + (hi - lo) * (i as f64) / (n as f64);
             let d = self.eval(t).distance(p);
             if d < best_d {
@@ -516,6 +517,30 @@ impl WCurve {
         } else {
             (best_t, best_d)
         }
+    }
+
+    /// The samples of a long helix that can be nearest to `p`, out of `n` equal
+    /// steps over `[lo, hi]`. Height along the axis is affine in the parameter
+    /// and bounds the distance from below, so once one turn beside `p` has been
+    /// measured, turns farther away in height than that cannot be nearer.
+    fn helix_samples_near(&self, p: Point3, lo: f64, hi: f64, n: usize) -> Option<(usize, usize)> {
+        let CurveGeom::Helix(h) = &self.geom else {
+            return None;
+        };
+        let step = (hi - lo) / n as f64;
+        let rise = h.pitch.abs() / TAU * step;
+        if !(rise > 0.0 && rise.is_finite()) || hi - lo <= 2.0 * TAU {
+            return None;
+        }
+        let height = (p - h.axis.origin).dot(h.axis.direction.as_vector());
+        let level = (height * TAU / h.pitch - lo) / step;
+        let clamp = |i: f64| i.clamp(0.0, n as f64) as usize;
+        let turn = TAU / step;
+        let nearest = (clamp(level - turn * 0.5)..=clamp(level + turn * 0.5))
+            .map(|i| self.eval(lo + (hi - lo) * (i as f64) / (n as f64)).distance(p))
+            .fold(f64::INFINITY, f64::min);
+        let reach = (nearest + TOL) / rise + 1.0;
+        Some((clamp((level - reach).floor()), clamp((level + reach).ceil())))
     }
 
     /// Axis-aligned box of `[t0, t1]` from a polyline, expanded by the
@@ -875,14 +900,19 @@ pub(crate) fn curve_curve_points(
         let (ta0, p0) = pa[i];
         let (ta1, p1) = pa[i + 1];
         let la = p0.distance(p1);
-        for j in (0..nb).filter(|j| {
-            let (low, high, longest) = &runs[j / RUN];
+        let near = |(low, high, longest): &([f64; 3], [f64; 3], f64)| {
             let limit = (la + longest) * 0.25 + TOL * 4.0;
             [(p0.x, p1.x), (p0.y, p1.y), (p0.z, p1.z)]
                 .into_iter()
                 .enumerate()
                 .all(|(k, (u, v))| u.min(v) - high[k] <= limit && low[k] - u.max(v) <= limit)
-        }) {
+        };
+        for j in runs
+            .iter()
+            .enumerate()
+            .filter(|(_, run)| near(run))
+            .flat_map(|(run, _)| run * RUN..((run + 1) * RUN).min(nb))
+        {
             let (tb0, q0) = pb[j];
             let (tb1, q1) = pb[j + 1];
             let limit = (la + lengths[j]) * 0.25 + TOL * 4.0;
@@ -1753,5 +1783,35 @@ mod crossing_cylinder_tests {
         // Left to the general solver.
         assert!(crossing_cylinder_curves(&cylinder(Point3::ORIGIN, Vector3::X, 5.0), &wide).is_none());
         assert!(crossing_cylinder_curves(&cylinder(Point3::ORIGIN, Vector3::Z, 4.0), &wide).is_none());
+    }
+
+    #[test]
+    fn nearest_helix_point_is_the_same_as_from_every_sample() {
+        for pitch in [1.5, -1.5, 12.0] {
+            let helix = crate::curves::Helix::with_x_axis(
+                crate::math::Axis3::new(Point3::new(1.0, -2.0, 3.0), Direction3::Y),
+                Direction3::Z,
+                4.0,
+                pitch,
+            )
+            .unwrap();
+            let curve = WCurve::new(CurveGeom::Helix(helix));
+            let (lo, hi) = (-3.0, 60.0 * TAU);
+            let n = curve.sample_count(lo, hi).max(16) * 2;
+            for i in 0..60 {
+                let k = f64::from(i);
+                // On the thread, on the axis, far aside and beyond both ends.
+                let p = curve.eval(k * 7.3 - 30.0)
+                    + Vector3::new((k * 1.7).sin(), (k * 0.9).cos(), (k * 2.3).sin()) * (k * 0.4);
+                let every = (0..=n)
+                    .map(|i| curve.eval(lo + (hi - lo) * (i as f64) / (n as f64)).distance(p))
+                    .fold(f64::INFINITY, f64::min);
+                let (first, last) = curve.helix_samples_near(p, lo, hi, n).unwrap();
+                let near = (first..=last)
+                    .map(|i| curve.eval(lo + (hi - lo) * (i as f64) / (n as f64)).distance(p))
+                    .fold(f64::INFINITY, f64::min);
+                assert_eq!(near, every, "pitch {pitch}, point {i}");
+            }
+        }
     }
 }

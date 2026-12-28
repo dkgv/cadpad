@@ -191,28 +191,48 @@ fn gl_panel<const N: usize>(
 }
 
 /// Adaptive Gauss–Legendre integral of a vector integrand over `[a, b]`
-/// (`a > b` gives the negated integral). `None` when the integrand fails.
+/// (`a > b` gives the negated integral), with the integral of its magnitude.
+/// `None` when the integrand fails. A spline is only smooth between its
+/// `knots`; starting from them spares bisecting down to each one.
 fn adaptive<const N: usize>(
     rule: &Rule,
     a: f64,
     b: f64,
+    knots: &[f64],
+    rel_tol: f64,
     f: &mut dyn FnMut(f64) -> Option<[f64; N]>,
-) -> Option<[f64; N]> {
+) -> Option<Panel<N>> {
     let mut total = [0.0; N];
     if a == b {
-        return Some(total);
+        return Some((total, total));
     }
     let mut scale = [0.0; N];
     let mut stack: Vec<(f64, f64, [f64; N], u32)> = Vec::new();
-    for i in 0..INITIAL_SPLITS {
-        let lo = a + (b - a) * (i as f64 / INITIAL_SPLITS as f64);
-        let hi = a + (b - a) * ((i + 1) as f64 / INITIAL_SPLITS as f64);
+    let mut breaks: Vec<f64> = knots
+        .iter()
+        .copied()
+        .filter(|t| a.min(b) < *t && *t < a.max(b))
+        .collect();
+    if breaks.len() + 1 < INITIAL_SPLITS {
+        breaks.extend(
+            (1..INITIAL_SPLITS).map(|i| a + (b - a) * (i as f64 / INITIAL_SPLITS as f64)),
+        );
+    }
+    breaks.extend([a, b]);
+    breaks.sort_by(f64::total_cmp);
+    breaks.dedup();
+    if a > b {
+        breaks.reverse();
+    }
+    for span in breaks.windows(2) {
+        let (lo, hi) = (span[0], span[1]);
         let (value, l1) = gl_panel(rule, lo, hi, f)?;
         for k in 0..N {
             scale[k] += l1[k];
         }
         stack.push((lo, hi, value, 0));
     }
+    let magnitude = scale;
     let floor = scale.iter().fold(0.0_f64, |m, s| m.max(*s)) * SCALE_FLOOR;
     for s in &mut scale {
         *s = s.max(floor);
@@ -225,7 +245,7 @@ fn adaptive<const N: usize>(
         let mut converged = true;
         for k in 0..N {
             sum[k] = left[k] + right[k];
-            if (sum[k] - coarse[k]).abs() > REL_TOL * scale[k] {
+            if (sum[k] - coarse[k]).abs() > rel_tol * scale[k] {
                 converged = false;
             }
         }
@@ -238,7 +258,7 @@ fn adaptive<const N: usize>(
             stack.push((mid, hi, right, depth + 1));
         }
     }
-    Some(total)
+    Some((total, magnitude))
 }
 
 // ---------------------------------------------------------------------------
@@ -342,9 +362,15 @@ fn edge_length_checked(topology: &Topology, edge: Shape) -> Option<f64> {
         EdgeCurve::Geom(CurveGeom::Line(_)) => span,
         EdgeCurve::Geom(CurveGeom::Circle(c)) => c.radius * span,
         EdgeCurve::Geom(CurveGeom::Arc(a)) => a.circle.radius * span,
+        // A helix is traversed at constant speed.
+        EdgeCurve::Geom(CurveGeom::Helix(_)) => curve.d1(range.0, range).length() * span,
         _ => {
+            let knots = match &curve {
+                EdgeCurve::Geom(CurveGeom::BSpline(c)) => c.knots(),
+                _ => &[],
+            };
             let mut speed = |t: f64| Some([curve.d1(t, range).length()]);
-            adaptive::<1>(rule(), range.0, range.1, &mut speed)?[0].abs()
+            adaptive::<1>(rule(), range.0, range.1, knots, REL_TOL, &mut speed)?.0[0].abs()
         }
     };
     length.is_finite().then_some(length)
@@ -793,20 +819,31 @@ impl FaceCtx<'_> {
     /// Area, area moments, volume and volume moments integrands at `(u, v)`.
     /// `N = 1` computes only signed volume; `N = K` computes every component.
     fn integrand<const N: usize>(&self, u: f64, v: f64) -> [f64; N] {
+        let (p, n) = self.point_and_normal(u, v);
+        self.moments(p, n)
+    }
+
+    /// The point relative to the integration origin and the signed, unscaled
+    /// normal `Su × Sv`, both in the root frame.
+    fn point_and_normal(&self, u: f64, v: f64) -> (Vector3, Vector3) {
         let (su, sv) = surface_d1(self.surface, u, v);
-        let local = su.cross(sv);
-        let n = self.placement.transform_vector(local) * self.sign;
+        let n = self.placement.transform_vector(su.cross(sv)) * self.sign;
         let p = self
             .placement
             .transform_vector(self.surface.eval(u, v).to_vector())
             + self.shift;
+        (p, n)
+    }
+
+    fn moments<const N: usize>(&self, p: Vector3, n: Vector3) -> [f64; N] {
         let pn = p.dot(n);
         let mut g = [0.0; N];
         if N == 1 {
             g[0] = pn / 3.0;
             return g;
         }
-        let area = local.length();
+        // Placements are rigid, so the root frame keeps the area element.
+        let area = n.length();
         let c = [p.x, p.y, p.z];
         g[0] = area;
         for i in 0..3 {
@@ -869,6 +906,15 @@ impl FaceCtx<'_> {
             acc[0] = delta * (self.integrand::<1>(mid, fixed)[0] + correction);
             return acc;
         }
+        // Along a helical ruling both the point and `Su × Sv` are affine in
+        // `v`: the radius and axial offset are linear, `Sv` is constant. Two
+        // evaluations therefore fix the integrand at every node.
+        let ends = match self.surface {
+            SurfaceGeom::Helical(_) if N != 1 && !along_u => {
+                Some([self.point_and_normal(fixed, from), self.point_and_normal(fixed, to)])
+            }
+            _ => None,
+        };
         let width = if along_u { self.width_u } else { self.width_v };
         let panels = if width.is_finite() {
             ((delta.abs() / width).ceil() as usize).clamp(1, MAX_PANELS)
@@ -880,7 +926,7 @@ impl FaceCtx<'_> {
         // rule is exact on the single panel their unbounded `v` gets. A cone's
         // area element is `|v|`, so not across the apex.
         let ruling = match self.surface {
-            SurfaceGeom::Cylinder(_) if N != 1 && !along_u => Some(cylinder_ruling_rule()),
+            SurfaceGeom::Cylinder(_) if !along_u => Some(cylinder_ruling_rule()),
             SurfaceGeom::Cone(_) if N != 1 && !along_u && from * to >= 0.0 => {
                 Some(cone_ruling_rule())
             }
@@ -893,7 +939,10 @@ impl FaceCtx<'_> {
             let half = 0.5 * h;
             for (x, w) in rule.nodes.iter().zip(&rule.weights) {
                 let s = mid + half * x;
-                let g = if along_u {
+                let g = if let Some([(p0, n0), (p1, n1)]) = ends {
+                    let t = (s - from) / delta;
+                    self.moments::<N>(p0 + (p1 - p0) * t, n0 + (n1 - n0) * t)
+                } else if along_u {
                     self.integrand::<N>(s, fixed)
                 } else {
                     self.integrand::<N>(fixed, s)
@@ -1084,6 +1133,17 @@ fn face_integrals<const N: usize>(
     face: Shape,
     origin: Point3,
 ) -> Result<[f64; N], BrepPropsError> {
+    face_integrals_to(topology, face, origin, REL_TOL).map(|(total, _)| total)
+}
+
+/// `face_integrals` to a chosen relative tolerance, with the summed magnitude
+/// of what was integrated.
+fn face_integrals_to<const N: usize>(
+    topology: &Topology,
+    face: Shape,
+    origin: Point3,
+    rel_tol: f64,
+) -> Result<Panel<N>, BrepPropsError> {
     let id = face.id();
     if topology.kind(id) != Some(ShapeKind::Face) {
         return Err(bad(id, "shape is not a face"));
@@ -1135,16 +1195,15 @@ fn face_integrals<const N: usize>(
     if any_a && periodic.1 {
         return Err(bad(id, "winding loops on a doubly periodic surface need seams"));
     }
-    // For irregularly trimmed helical sides, integrate along the straight
-    // ruling. Integrating from the first turn to every trim sample repeatedly
-    // traverses the entire thread. Signed volume has its own exact primitive.
-    let ruled = N != 1
-        && matches!(surface, SurfaceGeom::Helical(_))
-        && loops.iter().any(|l| {
-            l.uses
-                .iter()
-                .any(|e| matches!(e.source, Source::Pcurve(ParameterCurve::BSpline { .. })))
-        });
+    // Integrate along the straight rulings where the surface has them: that
+    // takes a few evaluations, while integrating around it from the first turn
+    // to every trim sample repeatedly traverses the entire thread. The signed
+    // volume of a helical side has its own exact primitive.
+    let ruled = match &surface {
+        SurfaceGeom::Helical(_) => N != 1,
+        SurfaceGeom::Cylinder(_) => true,
+        _ => false,
+    };
     let form = if any_a || ruled { Form::Du } else { Form::Dv };
 
     let first_start = loops[0].uses[0]
@@ -1185,6 +1244,7 @@ fn face_integrals<const N: usize>(
 
     let rule = rule();
     let mut total = [0.0; N];
+    let mut magnitude = [0.0; N];
     for l in &loops {
         let sigma = if l.winding != (0, 0) {
             1.0
@@ -1220,19 +1280,24 @@ fn face_integrals<const N: usize>(
             };
             // On a plane an affine trim makes the whole integrand a cubic
             // at most, which one panel integrates exactly.
-            let part = if ctx.plane.is_some() && edge_use.is_affine_on_plane() {
-                gl_panel(rule, edge_use.a, edge_use.b, &mut f).map(|(value, _)| value)
+            let knots = match edge_use.source {
+                Source::Pcurve(ParameterCurve::BSpline { knots, .. }) => knots.as_slice(),
+                _ => &[],
+            };
+            let (part, size) = if ctx.plane.is_some() && edge_use.is_affine_on_plane() {
+                gl_panel(rule, edge_use.a, edge_use.b, &mut f)
             } else {
-                adaptive::<N>(rule, edge_use.a, edge_use.b, &mut f)
+                adaptive::<N>(rule, edge_use.a, edge_use.b, knots, rel_tol, &mut f)
             }
             .ok_or_else(|| bad(id, "edge could not be mapped into the face parameter space"))?;
             let direction = if edge_use.reversed { -sigma } else { sigma };
             for k in 0..N {
                 total[k] += direction * part[k];
+                magnitude[k] += size[k];
             }
         }
     }
-    Ok(total)
+    Ok((total, magnitude))
 }
 
 // ---------------------------------------------------------------------------
@@ -1311,6 +1376,23 @@ pub fn topology_signed_volume(topology: &Topology, root: Shape) -> Result<f64, B
         volume += face_integrals::<1>(topology, face, origin)?[0];
     }
     Ok(volume)
+}
+
+/// Whether the signed volume under `root` is certainly above `threshold`, from
+/// a coarse integral. `false` means undecided, not that the volume is smaller.
+pub(crate) fn volume_clearly_above(topology: &Topology, root: Shape, threshold: f64) -> bool {
+    let mut faces = Vec::new();
+    collect_faces(topology, root, &mut faces);
+    let origin = integration_origin(topology, &faces);
+    let (mut volume, mut magnitude) = (0.0, 0.0);
+    for face in faces {
+        let Ok((value, size)) = face_integrals_to::<1>(topology, face, origin, crate::tolerance::VOLUME_SIGN_REL_TOL) else {
+            return false;
+        };
+        volume += value[0];
+        magnitude += size[0];
+    }
+    volume - threshold > crate::tolerance::VOLUME_SIGN_MARGIN * magnitude
 }
 
 /// Volume, area, centroid and inertia of the closed solid(s) under `root`.
@@ -1564,6 +1646,49 @@ mod helical_volume_tests {
                 let exact = ctx.inner::<1>(true, 0.37, a, b)[0];
                 let reference = ctx.inner::<K>(true, 0.37, a, b)[4];
                 assert!((exact - reference).abs() < 1e-10 * reference.abs().max(1.0));
+            }
+        }
+    }
+
+    #[test]
+    fn ruling_integrals_match_full_quadrature() {
+        for (handed, profile) in [
+            (1.0, [[0.2, -0.5], [1.1, 0.4]]),
+            (-1.0, [[1.4, 0.3], [-0.8, 0.3]]),
+        ] {
+            let surface = SurfaceGeom::Helical(
+                HelicalSurface::new(
+                    Axis3::new(Point3::new(8.0, 3.0, -4.0), Direction3::X),
+                    Direction3::Y,
+                    4.0,
+                    1.5,
+                    handed,
+                    120.0,
+                    profile,
+                )
+                .unwrap(),
+            );
+            let ctx = FaceCtx {
+                surface: &surface,
+                placement: Transform3::from_rotation(crate::math::Quaternion::from_axis_angle(
+                    Direction3::Z,
+                    0.7,
+                )),
+                shift: Vector3::new(-1.0, 4.0, 12.0),
+                sign: -1.0,
+                width_u: 0.75,
+                width_v: 0.125,
+                plane: None,
+            };
+            for (u, from, to) in [(0.3, 0.0, 1.0), (77.2, 0.9, 0.15), (119.0, 0.4, 0.41)] {
+                let fast = ctx.inner::<K>(false, u, from, to);
+                let (reference, size) = adaptive::<K>(rule(), from, to, &[], REL_TOL, &mut |v| {
+                    Some(ctx.integrand::<K>(u, v))
+                })
+                .unwrap();
+                for k in 0..K {
+                    assert!((fast[k] - reference[k]).abs() <= 1e-12 * size[k].max(1.0), "{k}");
+                }
             }
         }
     }
