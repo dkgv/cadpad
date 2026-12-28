@@ -32,7 +32,7 @@
 //! 5. Triangles are wound by the surface normal and the face orientation.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
 
 use crate::analysis::sample_curve_with_policy;
@@ -488,7 +488,7 @@ fn refine_handle(
 
 struct Pool {
     points: Vec<Point3>,
-    cells: HashMap<(i64, i64, i64), Vec<u32>>,
+    cells: crate::fast_hash::FastMap<(i64, i64, i64), Vec<u32>>,
 }
 
 /// Pool cell size in weld distances. Few points lie within a weld distance of
@@ -499,7 +499,7 @@ impl Pool {
     fn new() -> Self {
         Self {
             points: Vec::new(),
-            cells: HashMap::new(),
+            cells: crate::fast_hash::FastMap::default(),
         }
     }
 

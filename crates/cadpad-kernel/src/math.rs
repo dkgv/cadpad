@@ -23,11 +23,13 @@ impl Point2 {
     pub const ORIGIN: Self = Self { x: 0.0, y: 0.0 };
 
     /// Construct a 2D point.
+    #[inline]
     pub const fn new(x: f64, y: f64) -> Self {
         Self { x, y }
     }
 
     /// Convert the position vector from the origin to this point.
+    #[inline]
     pub const fn to_vector(self) -> Vector2 {
         Vector2 {
             x: self.x,
@@ -36,26 +38,31 @@ impl Point2 {
     }
 
     /// True when both coordinates are finite.
+    #[inline]
     pub fn is_finite(self) -> bool {
         self.x.is_finite() && self.y.is_finite()
     }
 
     /// Euclidean distance between two points.
+    #[inline]
     pub fn distance(self, other: Self) -> f64 {
         (self - other).length()
     }
 
     /// Midpoint of two points.
+    #[inline]
     pub fn midpoint(self, other: Self) -> Self {
         Self::new(0.5 * (self.x + other.x), 0.5 * (self.y + other.y))
     }
 
     /// Translate the point by a vector.
+    #[inline]
     pub const fn translated(self, offset: Vector2) -> Self {
         Self::new(self.x + offset.x, self.y + offset.y)
     }
 
     /// Return the point as `[x, y]`.
+    #[inline]
     pub const fn to_array(self) -> [f64; 2] {
         [self.x, self.y]
     }
@@ -77,11 +84,13 @@ impl Vector2 {
     pub const Y: Self = Self { x: 0.0, y: 1.0 };
 
     /// Construct a 2D vector.
+    #[inline]
     pub const fn new(x: f64, y: f64) -> Self {
         Self { x, y }
     }
 
     /// Convert the vector into a point at its tip.
+    #[inline]
     pub const fn to_point(self) -> Point2 {
         Point2 {
             x: self.x,
@@ -90,36 +99,43 @@ impl Vector2 {
     }
 
     /// True when both components are finite.
+    #[inline]
     pub fn is_finite(self) -> bool {
         self.x.is_finite() && self.y.is_finite()
     }
 
     /// Dot product.
+    #[inline]
     pub fn dot(self, other: Self) -> f64 {
         self.x * other.x + self.y * other.y
     }
 
     /// 2D cross product (z component of the 3D cross product).
+    #[inline]
     pub fn cross(self, other: Self) -> f64 {
         self.x * other.y - self.y * other.x
     }
 
     /// Squared Euclidean length.
+    #[inline]
     pub fn length_squared(self) -> f64 {
         self.dot(self)
     }
 
     /// Euclidean length, using `hypot` to avoid overflow and underflow.
+    #[inline]
     pub fn length(self) -> f64 {
         self.x.hypot(self.y)
     }
 
     /// Normalize into a unit direction, or `None` for zero/non-finite input.
+    #[inline]
     pub fn normalize(self) -> Option<Direction2> {
         Direction2::new(self)
     }
 
     /// Left-hand perpendicular `(-y, x)` (90 degrees counter-clockwise).
+    #[inline]
     pub const fn perp(self) -> Self {
         Self {
             x: -self.y,
@@ -128,6 +144,7 @@ impl Vector2 {
     }
 
     /// Rotate the vector by an angle in radians.
+    #[inline]
     pub fn rotated(self, angle: f64) -> Self {
         let (sin, cos) = angle.sin_cos();
         Self::new(self.x * cos - self.y * sin, self.x * sin + self.y * cos)
@@ -155,6 +172,7 @@ impl Point3 {
     };
 
     /// Construct a 3D point.
+    #[inline]
     pub const fn new(x: f64, y: f64, z: f64) -> Self {
         Self { x, y, z }
     }
@@ -170,6 +188,7 @@ impl Point3 {
     }
 
     /// True when all coordinates are finite.
+    #[inline]
     pub fn is_finite(self) -> bool {
         self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
     }
@@ -181,6 +200,7 @@ impl Point3 {
     }
 
     /// Midpoint of two points.
+    #[inline]
     pub fn midpoint(self, other: Self) -> Self {
         Self::new(
             0.5 * (self.x + other.x),
@@ -237,11 +257,13 @@ impl Vector3 {
     };
 
     /// Construct a 3D vector.
+    #[inline]
     pub const fn new(x: f64, y: f64, z: f64) -> Self {
         Self { x, y, z }
     }
 
     /// Convert the vector into a point at its tip.
+    #[inline]
     pub const fn to_point(self) -> Point3 {
         Point3 {
             x: self.x,
@@ -251,6 +273,7 @@ impl Vector3 {
     }
 
     /// True when all components are finite.
+    #[inline]
     pub fn is_finite(self) -> bool {
         self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
     }
@@ -284,6 +307,7 @@ impl Vector3 {
     }
 
     /// Normalize into a unit direction, or `None` for zero/non-finite input.
+    #[inline]
     pub fn normalize(self) -> Option<Direction3> {
         Direction3::new(self)
     }
@@ -293,6 +317,7 @@ impl Vector3 {
 
 impl Neg for Vector2 {
     type Output = Self;
+    #[inline]
     fn neg(self) -> Self {
         Self::new(-self.x, -self.y)
     }
@@ -300,12 +325,14 @@ impl Neg for Vector2 {
 
 impl Add for Vector2 {
     type Output = Self;
+    #[inline]
     fn add(self, rhs: Self) -> Self {
         Self::new(self.x + rhs.x, self.y + rhs.y)
     }
 }
 
 impl AddAssign for Vector2 {
+    #[inline]
     fn add_assign(&mut self, rhs: Self) {
         *self = *self + rhs;
     }
@@ -313,12 +340,14 @@ impl AddAssign for Vector2 {
 
 impl Sub for Vector2 {
     type Output = Self;
+    #[inline]
     fn sub(self, rhs: Self) -> Self {
         Self::new(self.x - rhs.x, self.y - rhs.y)
     }
 }
 
 impl SubAssign for Vector2 {
+    #[inline]
     fn sub_assign(&mut self, rhs: Self) {
         *self = *self - rhs;
     }
@@ -326,6 +355,7 @@ impl SubAssign for Vector2 {
 
 impl Mul<f64> for Vector2 {
     type Output = Self;
+    #[inline]
     fn mul(self, rhs: f64) -> Self {
         Self::new(self.x * rhs, self.y * rhs)
     }
@@ -333,6 +363,7 @@ impl Mul<f64> for Vector2 {
 
 impl Mul<Vector2> for f64 {
     type Output = Vector2;
+    #[inline]
     fn mul(self, rhs: Vector2) -> Vector2 {
         rhs * self
     }
@@ -340,6 +371,7 @@ impl Mul<Vector2> for f64 {
 
 impl std::ops::Div<f64> for Vector2 {
     type Output = Self;
+    #[inline]
     fn div(self, rhs: f64) -> Self {
         Self::new(self.x / rhs, self.y / rhs)
     }
@@ -347,6 +379,7 @@ impl std::ops::Div<f64> for Vector2 {
 
 impl Sub for Point2 {
     type Output = Vector2;
+    #[inline]
     fn sub(self, rhs: Self) -> Vector2 {
         Vector2::new(self.x - rhs.x, self.y - rhs.y)
     }
@@ -354,6 +387,7 @@ impl Sub for Point2 {
 
 impl Add<Vector2> for Point2 {
     type Output = Self;
+    #[inline]
     fn add(self, rhs: Vector2) -> Self {
         Self::new(self.x + rhs.x, self.y + rhs.y)
     }
@@ -361,6 +395,7 @@ impl Add<Vector2> for Point2 {
 
 impl Sub<Vector2> for Point2 {
     type Output = Self;
+    #[inline]
     fn sub(self, rhs: Vector2) -> Self {
         Self::new(self.x - rhs.x, self.y - rhs.y)
     }
@@ -476,6 +511,7 @@ impl Direction2 {
 
     /// Normalize a vector into a direction, rejecting zero and non-finite
     /// input.
+    #[inline]
     pub fn new(vector: Vector2) -> Option<Self> {
         let length = vector.length();
         if !length.is_finite() || length == 0.0 {
@@ -490,21 +526,25 @@ impl Direction2 {
     }
 
     /// The underlying unit vector.
+    #[inline]
     pub const fn as_vector(self) -> Vector2 {
         self.vector
     }
 
     /// Dot product with another direction.
+    #[inline]
     pub fn dot(self, other: Self) -> f64 {
         self.vector.dot(other.vector)
     }
 
     /// 2D cross product with another direction.
+    #[inline]
     pub fn cross(self, other: Self) -> f64 {
         self.vector.cross(other.vector)
     }
 
     /// Counter-clockwise perpendicular direction.
+    #[inline]
     pub fn perp(self) -> Self {
         Self {
             vector: self.vector.perp(),
@@ -512,6 +552,7 @@ impl Direction2 {
     }
 
     /// Unsigned angle in radians between two directions, in `[0, pi]`.
+    #[inline]
     pub fn angle_to(self, other: Self) -> f64 {
         self.cross(other).atan2(self.dot(other)).abs()
     }
@@ -519,6 +560,7 @@ impl Direction2 {
 
 impl Neg for Direction2 {
     type Output = Self;
+    #[inline]
     fn neg(self) -> Self {
         Self {
             vector: -self.vector,
@@ -548,6 +590,7 @@ impl Direction3 {
 
     /// Normalize a vector into a direction, rejecting zero and non-finite
     /// input.
+    #[inline]
     pub fn new(vector: Vector3) -> Option<Self> {
         let length = vector.length();
         if !length.is_finite() || length == 0.0 {
@@ -580,6 +623,7 @@ impl Direction3 {
     }
 
     /// Unsigned angle in radians between two directions, in `[0, pi]`.
+    #[inline]
     pub fn angle_to(self, other: Self) -> f64 {
         self.cross(other).length().atan2(self.dot(other))
     }
@@ -587,6 +631,7 @@ impl Direction3 {
 
 impl Neg for Direction3 {
     type Output = Self;
+    #[inline]
     fn neg(self) -> Self {
         Self {
             vector: -self.vector,
@@ -607,27 +652,32 @@ pub struct Axis2 {
 
 impl Axis2 {
     /// Construct an axis from an origin and a unit direction.
+    #[inline]
     pub const fn new(origin: Point2, direction: Direction2) -> Self {
         Self { origin, direction }
     }
 
     /// The point at parameter `t` along the axis.
+    #[inline]
     pub fn point_at(self, t: f64) -> Point2 {
         self.origin + self.direction.as_vector() * t
     }
 
     /// Orthogonal projection of a point onto the axis.
+    #[inline]
     pub fn project_point(self, point: Point2) -> Point2 {
         let offset = point - self.origin;
         self.point_at(offset.dot(self.direction.as_vector()))
     }
 
     /// Distance from a point to the infinite line.
+    #[inline]
     pub fn distance_to_point(self, point: Point2) -> f64 {
         (point - self.origin).cross(self.direction.as_vector()).abs()
     }
 
     /// Transform the axis by a rigid 2D transform.
+    #[inline]
     pub fn transformed(self, transform: &Transform2) -> Self {
         Self {
             origin: transform.transform_point(self.origin),
@@ -645,22 +695,26 @@ pub struct Axis3 {
 
 impl Axis3 {
     /// Construct an axis from an origin and a unit direction.
+    #[inline]
     pub const fn new(origin: Point3, direction: Direction3) -> Self {
         Self { origin, direction }
     }
 
     /// The point at parameter `t` along the axis.
+    #[inline]
     pub fn point_at(self, t: f64) -> Point3 {
         self.origin + self.direction.as_vector() * t
     }
 
     /// Orthogonal projection of a point onto the axis.
+    #[inline]
     pub fn project_point(self, point: Point3) -> Point3 {
         let offset = point - self.origin;
         self.point_at(offset.dot(self.direction.as_vector()))
     }
 
     /// Distance from a point to the infinite line.
+    #[inline]
     pub fn distance_to_point(self, point: Point3) -> f64 {
         (point - self.origin)
             .cross(self.direction.as_vector())
@@ -668,6 +722,7 @@ impl Axis3 {
     }
 
     /// Transform the axis by a rigid 3D transform.
+    #[inline]
     pub fn transformed(self, transform: &Transform3) -> Self {
         Self {
             origin: transform.transform_point(self.origin),
@@ -704,6 +759,7 @@ impl Quaternion {
 
     /// Construct a unit quaternion from components, rejecting zero or
     /// non-finite input.
+    #[inline]
     pub fn new(w: f64, x: f64, y: f64, z: f64) -> Option<Self> {
         let length = w.hypot(x).hypot(y).hypot(z);
         if !length.is_finite() || length == 0.0 {
@@ -723,6 +779,7 @@ impl Quaternion {
     }
 
     /// Rotation by `angle` radians about a unit axis.
+    #[inline]
     pub fn from_axis_angle(axis: Direction3, angle: f64) -> Self {
         let (sin, cos) = (0.5 * angle).sin_cos();
         let v = axis.as_vector() * sin;
@@ -730,32 +787,38 @@ impl Quaternion {
     }
 
     /// Components `(w, x, y, z)`.
+    #[inline]
     pub const fn components(self) -> (f64, f64, f64, f64) {
         (self.w, self.x, self.y, self.z)
     }
 
     /// Scalar part.
+    #[inline]
     pub const fn w(self) -> f64 {
         self.w
     }
 
     /// Vector part `(x, y, z)`.
+    #[inline]
     pub const fn xyz(self) -> (f64, f64, f64) {
         (self.x, self.y, self.z)
     }
 
     /// Squared Euclidean norm.
+    #[inline]
     pub fn length_squared(self) -> f64 {
         self.w * self.w + self.x * self.x + self.y * self.y + self.z * self.z
     }
 
     /// Normalize to unit length, or `None` for zero/non-finite input.
+    #[inline]
     pub fn normalized(self) -> Option<Self> {
         Self::new(self.w, self.x, self.y, self.z)
     }
 
     /// Quaternion conjugate; for a unit quaternion this is the inverse
     /// rotation.
+    #[inline]
     pub fn conjugate(self) -> Self {
         Self {
             w: self.w,
@@ -774,6 +837,7 @@ impl Quaternion {
     }
 
     /// Row-major 3x3 rotation matrix corresponding to this quaternion.
+    #[inline]
     pub fn to_rotation_matrix(self) -> [[f64; 3]; 3] {
         let (w, x, y, z) = (self.w, self.x, self.y, self.z);
         let xx = x * x;
@@ -796,6 +860,7 @@ impl Quaternion {
 impl Mul for Quaternion {
     type Output = Self;
     /// Hamilton product, renormalized to unit length.
+    #[inline]
     fn mul(self, rhs: Self) -> Self {
         let w = self.w * rhs.w - self.x * rhs.x - self.y * rhs.y - self.z * rhs.z;
         let x = self.w * rhs.x + self.x * rhs.w + self.y * rhs.z - self.z * rhs.y;
@@ -820,6 +885,7 @@ impl Transform3 {
     };
 
     /// Pure translation.
+    #[inline]
     pub const fn from_translation(translation: Vector3) -> Self {
         Self {
             rotation: Quaternion::IDENTITY,
@@ -828,6 +894,7 @@ impl Transform3 {
     }
 
     /// Pure rotation about the origin.
+    #[inline]
     pub const fn from_rotation(rotation: Quaternion) -> Self {
         Self {
             rotation,
@@ -836,6 +903,7 @@ impl Transform3 {
     }
 
     /// Rotation and translation.
+    #[inline]
     pub const fn from_translation_rotation(
         translation: Vector3,
         rotation: Quaternion,
@@ -847,11 +915,13 @@ impl Transform3 {
     }
 
     /// Rotation by `angle` radians about an axis through the origin.
+    #[inline]
     pub fn from_axis_angle(axis: Direction3, angle: f64) -> Self {
         Self::from_rotation(Quaternion::from_axis_angle(axis, angle))
     }
 
     /// Rotation by `angle` radians about the line `(origin, axis)`.
+    #[inline]
     pub fn around_axis(origin: Point3, axis: Direction3, angle: f64) -> Self {
         let rotation = Quaternion::from_axis_angle(axis, angle);
         let rotated_origin = rotation.rotate_vector(origin.to_vector());
@@ -862,11 +932,13 @@ impl Transform3 {
     }
 
     /// Rotation component.
+    #[inline]
     pub const fn rotation(self) -> Quaternion {
         self.rotation
     }
 
     /// Translation component.
+    #[inline]
     pub const fn translation(self) -> Vector3 {
         self.translation
     }
@@ -884,12 +956,14 @@ impl Transform3 {
     }
 
     /// Image of a unit direction.
+    #[inline]
     pub fn transform_direction(self, direction: Direction3) -> Direction3 {
         Direction3::new(self.rotation.rotate_vector(direction.as_vector()))
             .unwrap_or(direction)
     }
 
     /// Axis-aligned box containing the transformed corners of `aabb`.
+    #[inline]
     pub fn transform_aabb(self, aabb: &Aabb3) -> Aabb3 {
         let Some(corners) = aabb.corners() else {
             return Aabb3::empty();
@@ -902,6 +976,7 @@ impl Transform3 {
     }
 
     /// Inverse rigid transform.
+    #[inline]
     pub fn inverse(self) -> Self {
         let inv_rotation = self.rotation.conjugate();
         let inv_translation = -inv_rotation.rotate_vector(self.translation);
@@ -912,6 +987,7 @@ impl Transform3 {
     }
 
     /// Matrix product `self * other`: apply `other` first, then `self`.
+    #[inline]
     pub fn compose(self, other: Self) -> Self {
         Self {
             rotation: self.rotation * other.rotation,
@@ -920,11 +996,13 @@ impl Transform3 {
     }
 
     /// Apply `self` first, then `next`.
+    #[inline]
     pub fn then(self, next: Self) -> Self {
         next.compose(self)
     }
 
     /// Row-major 4x4 homogeneous matrix.
+    #[inline]
     pub fn to_matrix(self) -> [[f64; 4]; 4] {
         let r = self.rotation.to_rotation_matrix();
         let t = self.translation;
@@ -939,6 +1017,7 @@ impl Transform3 {
 
 impl Mul for Transform3 {
     type Output = Self;
+    #[inline]
     fn mul(self, rhs: Self) -> Self {
         self.compose(rhs)
     }
@@ -961,6 +1040,7 @@ impl Transform2 {
     };
 
     /// Pure translation.
+    #[inline]
     pub const fn from_translation(translation: Vector2) -> Self {
         Self {
             cos: 1.0,
@@ -970,6 +1050,7 @@ impl Transform2 {
     }
 
     /// Pure rotation about the origin by `angle` radians.
+    #[inline]
     pub fn from_rotation(angle: f64) -> Self {
         let (sin, cos) = angle.sin_cos();
         Self {
@@ -980,6 +1061,7 @@ impl Transform2 {
     }
 
     /// Rotation by `angle` radians followed by translation.
+    #[inline]
     pub fn from_rotation_translation(angle: f64, translation: Vector2) -> Self {
         let (sin, cos) = angle.sin_cos();
         Self {
@@ -990,6 +1072,7 @@ impl Transform2 {
     }
 
     /// Rotation by `angle` radians about `center`.
+    #[inline]
     pub fn around_point(center: Point2, angle: f64) -> Self {
         let rotation = Self::from_rotation(angle);
         let rotated_center = rotation.transform_point(center);
@@ -1001,11 +1084,13 @@ impl Transform2 {
     }
 
     /// Translation component.
+    #[inline]
     pub const fn translation(self) -> Vector2 {
         self.translation
     }
 
     /// Image of a point.
+    #[inline]
     pub fn transform_point(self, point: Point2) -> Point2 {
         Point2::new(
             self.cos * point.x - self.sin * point.y + self.translation.x,
@@ -1014,6 +1099,7 @@ impl Transform2 {
     }
 
     /// Image of a free vector (translation does not apply).
+    #[inline]
     pub fn transform_vector(self, vector: Vector2) -> Vector2 {
         Vector2::new(
             self.cos * vector.x - self.sin * vector.y,
@@ -1022,12 +1108,14 @@ impl Transform2 {
     }
 
     /// Image of a unit direction.
+    #[inline]
     pub fn transform_direction(self, direction: Direction2) -> Direction2 {
         let rotated = self.transform_vector(direction.as_vector());
         Direction2::new(rotated).unwrap_or(direction)
     }
 
     /// Axis-aligned box containing the transformed corners of `aabb`.
+    #[inline]
     pub fn transform_aabb(self, aabb: &Aabb2) -> Aabb2 {
         let Some(corners) = aabb.corners() else {
             return Aabb2::empty();
@@ -1040,6 +1128,7 @@ impl Transform2 {
     }
 
     /// Inverse rigid transform.
+    #[inline]
     pub fn inverse(self) -> Self {
         let inverse_rotation = Self {
             cos: self.cos,
@@ -1054,6 +1143,7 @@ impl Transform2 {
     }
 
     /// Matrix product `self * other`: apply `other` first, then `self`.
+    #[inline]
     pub fn compose(self, other: Self) -> Self {
         Self {
             cos: self.cos * other.cos - self.sin * other.sin,
@@ -1063,11 +1153,13 @@ impl Transform2 {
     }
 
     /// Apply `self` first, then `next`.
+    #[inline]
     pub fn then(self, next: Self) -> Self {
         next.compose(self)
     }
 
     /// Row-major 3x3 homogeneous matrix.
+    #[inline]
     pub fn to_matrix(self) -> [[f64; 3]; 3] {
         [
             [self.cos, -self.sin, self.translation.x],
@@ -1079,6 +1171,7 @@ impl Transform2 {
 
 impl Mul for Transform2 {
     type Output = Self;
+    #[inline]
     fn mul(self, rhs: Self) -> Self {
         self.compose(rhs)
     }
@@ -1096,6 +1189,7 @@ pub struct Aabb2 {
 }
 
 impl Default for Aabb2 {
+    #[inline]
     fn default() -> Self {
         Self::empty()
     }
@@ -1103,6 +1197,7 @@ impl Default for Aabb2 {
 
 impl Aabb2 {
     /// The empty box.
+    #[inline]
     pub const fn empty() -> Self {
         Self {
             min: Point2::new(f64::INFINITY, f64::INFINITY),
@@ -1111,6 +1206,7 @@ impl Aabb2 {
     }
 
     /// Box containing one point.
+    #[inline]
     pub const fn from_point(point: Point2) -> Self {
         Self {
             min: point,
@@ -1119,6 +1215,7 @@ impl Aabb2 {
     }
 
     /// Construct from min/max corners when `min <= max` component-wise.
+    #[inline]
     pub fn from_min_max(min: Point2, max: Point2) -> Option<Self> {
         if min.is_finite() && max.is_finite() && min.x <= max.x && min.y <= max.y {
             Some(Self { min, max })
@@ -1128,6 +1225,7 @@ impl Aabb2 {
     }
 
     /// Box containing all given points; empty when the iterator is empty.
+    #[inline]
     pub fn from_points<I: IntoIterator<Item = Point2>>(points: I) -> Self {
         let mut result = Self::empty();
         for point in points {
@@ -1137,11 +1235,13 @@ impl Aabb2 {
     }
 
     /// True when the box contains no points.
+    #[inline]
     pub fn is_empty(self) -> bool {
         !(self.min.x <= self.max.x && self.min.y <= self.max.y)
     }
 
     /// Expand the box to include a point.
+    #[inline]
     pub fn include_point(&mut self, point: Point2) {
         self.min.x = self.min.x.min(point.x);
         self.min.y = self.min.y.min(point.y);
@@ -1150,6 +1250,7 @@ impl Aabb2 {
     }
 
     /// Expand the box to include another box.
+    #[inline]
     pub fn include_aabb(&mut self, other: Self) {
         if other.is_empty() {
             return;
@@ -1159,6 +1260,7 @@ impl Aabb2 {
     }
 
     /// Smallest box containing both inputs.
+    #[inline]
     pub fn union(self, other: Self) -> Self {
         let mut result = self;
         result.include_aabb(other);
@@ -1166,6 +1268,7 @@ impl Aabb2 {
     }
 
     /// Inclusive point containment.
+    #[inline]
     pub fn contains_point(self, point: Point2) -> bool {
         !self.is_empty()
             && point.x >= self.min.x
@@ -1175,6 +1278,7 @@ impl Aabb2 {
     }
 
     /// Inclusive box containment.
+    #[inline]
     pub fn contains_aabb(self, other: Self) -> bool {
         if other.is_empty() {
             return true;
@@ -1188,6 +1292,7 @@ impl Aabb2 {
 
     /// The four corners in `[min, (max.x, min.y), max, (min.x, max.y)]`
     /// order, or `None` when empty.
+    #[inline]
     pub fn corners(self) -> Option<[Point2; 4]> {
         if self.is_empty() {
             None
@@ -1202,6 +1307,7 @@ impl Aabb2 {
     }
 
     /// Center point, or `None` when empty.
+    #[inline]
     pub fn center(self) -> Option<Point2> {
         if self.is_empty() {
             None
@@ -1211,6 +1317,7 @@ impl Aabb2 {
     }
 
     /// Width and height, or `None` when empty.
+    #[inline]
     pub fn extents(self) -> Option<Vector2> {
         if self.is_empty() {
             None
@@ -1220,6 +1327,7 @@ impl Aabb2 {
     }
 
     /// Area; zero for the empty box.
+    #[inline]
     pub fn area(self) -> f64 {
         match self.extents() {
             Some(extents) => extents.x * extents.y,
@@ -1228,6 +1336,7 @@ impl Aabb2 {
     }
 
     /// Apply a rigid 2D transform to the box.
+    #[inline]
     pub fn transformed(self, transform: Transform2) -> Self {
         transform.transform_aabb(&self)
     }
@@ -1241,6 +1350,7 @@ pub struct Aabb3 {
 }
 
 impl Default for Aabb3 {
+    #[inline]
     fn default() -> Self {
         Self::empty()
     }
@@ -1248,6 +1358,7 @@ impl Default for Aabb3 {
 
 impl Aabb3 {
     /// The empty box.
+    #[inline]
     pub const fn empty() -> Self {
         Self {
             min: Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
@@ -1256,6 +1367,7 @@ impl Aabb3 {
     }
 
     /// Box containing one point.
+    #[inline]
     pub const fn from_point(point: Point3) -> Self {
         Self {
             min: point,
@@ -1264,6 +1376,7 @@ impl Aabb3 {
     }
 
     /// Construct from min/max corners when `min <= max` component-wise.
+    #[inline]
     pub fn from_min_max(min: Point3, max: Point3) -> Option<Self> {
         if min.is_finite()
             && max.is_finite()
@@ -1278,6 +1391,7 @@ impl Aabb3 {
     }
 
     /// Box containing all given points; empty when the iterator is empty.
+    #[inline]
     pub fn from_points<I: IntoIterator<Item = Point3>>(points: I) -> Self {
         let mut result = Self::empty();
         for point in points {
@@ -1287,11 +1401,13 @@ impl Aabb3 {
     }
 
     /// True when the box contains no points.
+    #[inline]
     pub fn is_empty(self) -> bool {
         !(self.min.x <= self.max.x && self.min.y <= self.max.y && self.min.z <= self.max.z)
     }
 
     /// Expand the box to include a point.
+    #[inline]
     pub fn include_point(&mut self, point: Point3) {
         self.min.x = self.min.x.min(point.x);
         self.min.y = self.min.y.min(point.y);
@@ -1302,6 +1418,7 @@ impl Aabb3 {
     }
 
     /// Expand the box to include another box.
+    #[inline]
     pub fn include_aabb(&mut self, other: Self) {
         if other.is_empty() {
             return;
@@ -1311,6 +1428,7 @@ impl Aabb3 {
     }
 
     /// Smallest box containing both inputs.
+    #[inline]
     pub fn union(self, other: Self) -> Self {
         let mut result = self;
         result.include_aabb(other);
@@ -1318,6 +1436,7 @@ impl Aabb3 {
     }
 
     /// Inclusive point containment.
+    #[inline]
     pub fn contains_point(self, point: Point3) -> bool {
         !self.is_empty()
             && point.x >= self.min.x
@@ -1329,6 +1448,7 @@ impl Aabb3 {
     }
 
     /// Inclusive box containment.
+    #[inline]
     pub fn contains_aabb(self, other: Self) -> bool {
         if other.is_empty() {
             return true;
@@ -1343,6 +1463,7 @@ impl Aabb3 {
     }
 
     /// The eight corners, or `None` when empty.
+    #[inline]
     pub fn corners(self) -> Option<[Point3; 8]> {
         if self.is_empty() {
             return None;
@@ -1364,6 +1485,7 @@ impl Aabb3 {
     }
 
     /// Center point, or `None` when empty.
+    #[inline]
     pub fn center(self) -> Option<Point3> {
         if self.is_empty() {
             None
@@ -1373,6 +1495,7 @@ impl Aabb3 {
     }
 
     /// Width, height and depth, or `None` when empty.
+    #[inline]
     pub fn extents(self) -> Option<Vector3> {
         if self.is_empty() {
             None
@@ -1382,6 +1505,7 @@ impl Aabb3 {
     }
 
     /// Volume; zero for the empty box.
+    #[inline]
     pub fn volume(self) -> f64 {
         match self.extents() {
             Some(extents) => extents.x * extents.y * extents.z,
@@ -1390,6 +1514,7 @@ impl Aabb3 {
     }
 
     /// Apply a rigid 3D transform to the box.
+    #[inline]
     pub fn transformed(self, transform: Transform3) -> Self {
         transform.transform_aabb(&self)
     }
@@ -1403,6 +1528,7 @@ crate::snapshot_struct!(Axis3 { origin, direction });
 crate::snapshot_struct!(Quaternion { w, x, y, z });
 
 impl crate::snapshot::Snapshot for Transform3 {
+    #[inline]
     fn write(&self, out: &mut Vec<u8>) -> Option<()> {
         // Nearly every placement is the identity.
         let identity = *self == Self::IDENTITY;
@@ -1413,6 +1539,7 @@ impl crate::snapshot::Snapshot for Transform3 {
         }
         Some(())
     }
+    #[inline]
     fn read(input: &mut crate::snapshot::Reader<'_>) -> Option<Self> {
         if bool::read(input)? {
             return Some(Self::IDENTITY);

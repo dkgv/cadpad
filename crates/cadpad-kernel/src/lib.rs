@@ -14,6 +14,7 @@
 //! integration test `tests/tolerance_policy.rs` scans this crate's `src/`
 //! tree and fails the build if one appears.
 
+mod fast_hash;
 mod bigint;
 mod boolean_geom;
 

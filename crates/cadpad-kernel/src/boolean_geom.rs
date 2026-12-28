@@ -807,9 +807,24 @@ fn boxes_separated(a: Aabb3, b: Aabb3, tolerance: f64) -> bool {
         || a.max.z + tolerance < b.min.z
 }
 
+/// The polyline [`curve_curve_points`] brackets a curve's crossings with,
+/// kept while the same curve and range meet many others.
+pub(crate) type CurveSamples = std::sync::OnceLock<std::sync::Arc<[(f64, Point3)]>>;
+
+fn sample_curve(c: &WCurve, t0: f64, t1: f64) -> std::sync::Arc<[(f64, Point3)]> {
+    let n = (c.sample_count(t0, t1) * 2).max(16);
+    (0..=n)
+        .map(|i| {
+            let t = t0 + (t1 - t0) * (i as f64) / (n as f64);
+            (t, c.eval(t))
+        })
+        .collect()
+}
+
 /// Parameter pairs where two curves cross (or touch) within tolerance.
 /// Pairs where the curves run parallel (overlap) are skipped: overlap end
 /// points are existing vertices.
+#[cfg(test)]
 pub(crate) fn curve_curve_points(
     a: &WCurve,
     a0: f64,
@@ -818,6 +833,15 @@ pub(crate) fn curve_curve_points(
     b0: f64,
     b1: f64,
 ) -> Vec<(f64, f64)> {
+    curve_curve_points_sampled((a, a0, a1, &CurveSamples::new()), (b, b0, b1, &CurveSamples::new()))
+}
+
+/// [`curve_curve_points`] with the samples kept for each curve and range.
+pub(crate) fn curve_curve_points_sampled(
+    (a, a0, a1, a_samples): (&WCurve, f64, f64, &CurveSamples),
+    (b, b0, b1, b_samples): (&WCurve, f64, f64, &CurveSamples),
+) -> Vec<(f64, f64)> {
+    let whole = (b0, b1);
     if let (CurveGeom::Helix(ha), CurveGeom::Helix(hb)) = (&a.geom, &b.geom) {
         let da = ha.axis.direction.as_vector();
         let db = hb.axis.direction.as_vector();
@@ -862,20 +886,15 @@ pub(crate) fn curve_curve_points(
     } else {
         (b0, b1)
     };
-    let na = (a.sample_count(a0, a1) * 2).max(16);
-    let nb = (b.sample_count(b0, b1) * 2).max(16);
-    let pa: Vec<(f64, Point3)> = (0..=na)
-        .map(|i| {
-            let t = a0 + (a1 - a0) * (i as f64) / (na as f64);
-            (t, a.eval(t))
-        })
-        .collect();
-    let pb: Vec<(f64, Point3)> = (0..=nb)
-        .map(|i| {
-            let t = b0 + (b1 - b0) * (i as f64) / (nb as f64);
-            (t, b.eval(t))
-        })
-        .collect();
+    let pa = a_samples.get_or_init(|| sample_curve(a, a0, a1));
+    let narrowed;
+    let pb = if (b0, b1) == whole {
+        b_samples.get_or_init(|| sample_curve(b, b0, b1))
+    } else {
+        narrowed = sample_curve(b, b0, b1);
+        &narrowed
+    };
+    let (na, nb) = (pa.len() - 1, pb.len() - 1);
     let lengths: Vec<_> = pb.windows(2).map(|w| w[0].1.distance(w[1].1)).collect();
     // Runs of `b` segments with their box and longest segment. A run clear of
     // an `a` segment by the largest limit in it has no candidate.

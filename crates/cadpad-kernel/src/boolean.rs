@@ -123,7 +123,7 @@ fn record_validation_nanos(nanos: u128) {
 }
 
 use crate::boolean_geom::{
-    BoundedSurf, WCurve, WSurf, crossing_cylinder_curves, curve_curve_points, curve_surface_roots,
+    BoundedSurf, WCurve, WSurf, CurveSamples, crossing_cylinder_curves, curve_curve_points_sampled, curve_surface_roots,
     fit_pcurve, refit_intersection_curve, uv_tol,
 };
 use crate::classification::{ClassificationError, Classifier, PointClass};
@@ -581,7 +581,7 @@ struct SharedVertexMap {
     tol: f64,
     /// Points by grid cell of side `2 * tol`, so a lookup reads the 27
     /// cells around a point instead of every point.
-    cells: std::collections::HashMap<(i64, i64, i64), Vec<usize>>,
+    cells: crate::fast_hash::FastMap<(i64, i64, i64), Vec<usize>>,
 }
 
 impl SharedVertexMap {
@@ -589,7 +589,7 @@ impl SharedVertexMap {
         Self {
             points: Vec::new(),
             tol,
-            cells: std::collections::HashMap::new(),
+            cells: crate::fast_hash::FastMap::default(),
         }
     }
 
@@ -3935,6 +3935,8 @@ struct CEdge {
     t0: f64,
     t1: f64,
     aabb: Aabb3,
+    /// Of `curve` over `t0..t1`, which never change.
+    samples: CurveSamples,
     split_params: Vec<f64>,
     sub_edges: Vec<(usize, usize, f64, f64)>,
 }
@@ -4744,8 +4746,8 @@ fn extract_curved_solid(
     }
 
     let mut edges: Vec<CEdge> = Vec::new();
-    let mut edges_by_ends: std::collections::HashMap<(usize, usize), Vec<usize>> =
-        std::collections::HashMap::new();
+    let mut edges_by_ends: crate::fast_hash::FastMap<(usize, usize), Vec<usize>> =
+        crate::fast_hash::FastMap::default();
     let mut edge_by_shape: BTreeMap<ShapeId, usize> = BTreeMap::new();
     let mut faces: Vec<CFace> = Vec::with_capacity(face_occurrences.len());
 
@@ -4863,6 +4865,7 @@ fn extract_curved_solid(
                         let aabb = wcurve.aabb(t0, t1);
                         record_stage_nanos(&BOOLEAN_EXTRACT_AABB_NANOS, aabb_started.elapsed().as_nanos());
                         edges.push(CEdge {
+                        samples: CurveSamples::new(),
                             v0,
                             v1,
                             curve: wcurve.clone(),
@@ -4973,6 +4976,7 @@ fn extract_curved_solid(
                     let p_edge_idx = edges.len();
                     edges_by_ends.entry((pv, pv)).or_default().push(p_edge_idx);
                     edges.push(CEdge {
+                        samples: CurveSamples::new(),
                         v0: pv,
                         v1: pv,
                         curve: WCurve::new(CurveGeom::Segment {
@@ -5852,6 +5856,7 @@ fn intersect_curved_face_pair(
 
     for (ic, t_min, t_max, is_closed) in curves {
         let mut params: Vec<f64> = Vec::new();
+        let ic_samples = CurveSamples::new();
         let hull = match &ic.geom {
             CurveGeom::BSpline(c) => Some(Aabb3::from_points(c.control_points().iter().copied())),
             CurveGeom::Segment { start, end } => Some(Aabb3::from_points([*start, *end])),
@@ -5924,7 +5929,10 @@ fn intersect_curved_face_pair(
             split_coincident_circle(&ic, t_min, t_max, &sa.edges[e_idx], &sb.faces[fb_idx], &mut params, vmap);
             let crossings = {
                 let e = &sa.edges[e_idx];
-                curve_curve_points(&ic, t_min, t_max, &e.curve, e.t0, e.t1)
+                curve_curve_points_sampled(
+                    (&ic, t_min, t_max, &ic_samples),
+                    (&e.curve, e.t0, e.t1, &e.samples),
+                )
             };
             for (ti, te) in crossings {
                 let point = ic.eval(ti);
@@ -5943,7 +5951,10 @@ fn intersect_curved_face_pair(
             split_coincident_circle(&ic, t_min, t_max, &sb.edges[e_idx], &sa.faces[fa_idx], &mut params, vmap);
             let crossings = {
                 let e = &sb.edges[e_idx];
-                curve_curve_points(&ic, t_min, t_max, &e.curve, e.t0, e.t1)
+                curve_curve_points_sampled(
+                    (&ic, t_min, t_max, &ic_samples),
+                    (&e.curve, e.t0, e.t1, &e.samples),
+                )
             };
             for (ti, te) in crossings {
                 let point = ic.eval(ti);
@@ -6373,6 +6384,7 @@ fn imprint_curved_overlap(
     // onto B (and vice versa) where they lie inside the partner face.
     for &ea_idx in &fa_edges {
         let ea_curve = sa.edges[ea_idx].curve.clone();
+        let ea_samples = sa.edges[ea_idx].samples.clone();
         let (t0, t1) = (sa.edges[ea_idx].t0, sa.edges[ea_idx].t1);
         let mut params = vec![t0, t1];
         let (elo, ehi) = (t0.min(t1), t0.max(t1));
@@ -6383,7 +6395,10 @@ fn imprint_curved_overlap(
         }
         for &eb_idx in &fb_edges {
             let eb = &mut sb.edges[eb_idx];
-            for (ta, tb) in curve_curve_points(&ea_curve, t0, t1, &eb.curve, eb.t0, eb.t1) {
+            for (ta, tb) in curve_curve_points_sampled(
+                (&ea_curve, t0, t1, &ea_samples),
+                (&eb.curve, eb.t0, eb.t1, &eb.samples),
+            ) {
                 vmap.insert(ea_curve.eval(ta));
                 params.push(ta);
                 sa.edges[ea_idx].split_params.push(ta);
@@ -6419,6 +6434,7 @@ fn imprint_curved_overlap(
 
     for &eb_idx in &fb_edges {
         let eb_curve = sb.edges[eb_idx].curve.clone();
+        let eb_samples = sb.edges[eb_idx].samples.clone();
         let (t0, t1) = (sb.edges[eb_idx].t0, sb.edges[eb_idx].t1);
         let mut params = vec![t0, t1];
         let (elo, ehi) = (t0.min(t1), t0.max(t1));
@@ -6429,7 +6445,10 @@ fn imprint_curved_overlap(
         }
         for &ea_idx in &fa_edges {
             let ea = &sa.edges[ea_idx];
-            for (tb, _ta) in curve_curve_points(&eb_curve, t0, t1, &ea.curve, ea.t0, ea.t1) {
+            for (tb, _ta) in curve_curve_points_sampled(
+                (&eb_curve, t0, t1, &eb_samples),
+                (&ea.curve, ea.t0, ea.t1, &ea.samples),
+            ) {
                 params.push(tb);
             }
         }

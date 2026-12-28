@@ -9,7 +9,8 @@
 //!   periodic seams, and validate 32-sample pcurve consistency via
 //!   [`ValidityChecker`].
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use crate::fast_hash::FastMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
@@ -399,16 +400,16 @@ fn swap_uv_pcurve(pcurve: &ParameterCurve) -> ParameterCurve {
 /// scans would: the lowest-id match.
 struct StitchIndex {
     cell: f64,
-    vertices: HashMap<(i64, i64, i64), Vec<(ShapeId, Point3)>>,
-    edges: HashMap<(ShapeId, ShapeId), Vec<ShapeId>>,
+    vertices: FastMap<(i64, i64, i64), Vec<(ShapeId, Point3)>>,
+    edges: FastMap<(ShapeId, ShapeId), Vec<ShapeId>>,
 }
 
 impl StitchIndex {
     fn new(tolerance: f64) -> Self {
         Self {
             cell: tolerance.max(SPATIAL_GRID_MIN_CELL_MM) * 2.0,
-            vertices: HashMap::new(),
-            edges: HashMap::new(),
+            vertices: FastMap::default(),
+            edges: FastMap::default(),
         }
     }
 
@@ -1757,16 +1758,15 @@ fn fast_single_shell_orientation(
     None
 }
 
-/// Point-in-shell test against a fine tessellation of `shell`: outside its
-/// bounds, or by the parity of ray crossings. Used for curved shells, which
-/// the exact classifier does not support; the points tested are vertices of
-/// other shells, well clear of the tessellation's chordal error.
-fn tessellated_point_class(
-    topo: &Topology,
-    shell: Shape,
-    point: Point3,
-    tolerance: f64,
-) -> Option<PointClass> {
+/// Fine tessellation of a shell with its bounds.
+struct ShellMesh {
+    mesh: crate::meshing::Mesh,
+    min: Point3,
+    max: Point3,
+    deflection: f64,
+}
+
+fn shell_mesh(topo: &Topology, shell: Shape, tolerance: f64) -> Option<ShellMesh> {
     let faces = topo.shell_faces(shell)?;
     let mut size = 0.0_f64;
     let mut first: Option<Point3> = None;
@@ -1786,13 +1786,22 @@ fn tessellated_point_class(
         crate::meshing::Deflection::new(deflection, 0.1),
     )
     .ok()?;
-    let mesh = &tessellation.mesh;
+    let mesh = tessellation.mesh;
     let mut min = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
     let mut max = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
     for v in &mesh.vertices {
         min = Point3::new(min.x.min(v.x), min.y.min(v.y), min.z.min(v.z));
         max = Point3::new(max.x.max(v.x), max.y.max(v.y), max.z.max(v.z));
     }
+    Some(ShellMesh { mesh, min, max, deflection })
+}
+
+/// Point-in-shell test against the tessellation of a shell: outside its
+/// bounds, or by the parity of ray crossings. Used for curved shells, which
+/// the exact classifier does not support; the points tested are vertices of
+/// other shells, well clear of the tessellation's chordal error.
+fn tessellated_point_class(shell: &ShellMesh, point: Point3) -> Option<PointClass> {
+    let ShellMesh { mesh, min, max, deflection } = shell;
     let pad = deflection * 2.0;
     if point.x < min.x - pad || point.y < min.y - pad || point.z < min.z - pad
         || point.x > max.x + pad || point.y > max.y + pad || point.z > max.z + pad
@@ -1866,6 +1875,9 @@ fn plan_solid_classification(
     let classifier = Classifier::new(topo).with_tolerance(tolerance);
     let mut depth = vec![0usize; shells.len()];
     let mut parent_outer: Vec<Option<usize>> = vec![None; shells.len()];
+    // Each shell is tessellated at most once, however many points are tested.
+    let meshes: Vec<std::cell::OnceCell<Option<ShellMesh>>> =
+        shells.iter().map(|_| std::cell::OnceCell::new()).collect();
 
     for pos in 0..order.len() {
         let idx = order[pos];
@@ -1878,7 +1890,10 @@ fn plan_solid_classification(
                 Ok(class) => class,
                 // The exact classifier handles planar shells only; classify
                 // against a tessellation of a curved shell instead.
-                Err(err) => tessellated_point_class(topo, shells[cand], test_pt, tolerance)
+                Err(err) => meshes[cand]
+                    .get_or_init(|| shell_mesh(topo, shells[cand], tolerance))
+                    .as_ref()
+                    .and_then(|mesh| tessellated_point_class(mesh, test_pt))
                     .ok_or_else(|| StitchError::Classification(err.to_string()))?,
             };
             if class == PointClass::Inside {
