@@ -1035,7 +1035,19 @@ fn find_again<'a>(
         .into_iter()
         .filter(|c| shared(&anchor.labels, &c.labels) == most)
         .collect();
-    let from = |c: &Candidate| distance(&anchor.geometry, &c.geometry);
+    // A longer bore can move its center past a neighboring bore without
+    // changing the axis. Likewise, trimming a contact face preserves its plane.
+    // Prefer equivalent geometry within the strongest feature matches.
+    let from = |c: &Candidate| {
+        // Check both centers so a slight tilt over a long span still counts.
+        if same_job(&anchor.geometry, &c.geometry, uses)
+            && same_job(&c.geometry, &anchor.geometry, uses)
+        {
+            0.
+        } else {
+            distance(&anchor.geometry, &c.geometry)
+        }
+    };
     let best = *pool.iter().min_by(|a, b| from(a).total_cmp(&from(b)))?;
     let near = from(best);
     let next = pool
@@ -1129,8 +1141,14 @@ fn retarget(args: &mut ShowMotion, found: &Found) {
         }
     }
 }
-fn part_ids(args: &ShowMotion) -> Vec<&String> {
-    let mut ids: Vec<&String> = args.still.iter().collect();
+fn reconcile_parts(args: &mut ShowMotion, model: &Value) -> Result<()> {
+    // A stationary bystander can disappear without changing the linkage.
+    // Parts also used by moves, connections or geometry remain mandatory.
+    args.still.retain(|id| find_part(model, id).is_some());
+    if !args.connections.is_empty() && args.still.is_empty() {
+        return Err(changed_too_much().with_details(json!({"reason":"no_stationary_parts"})));
+    }
+    let mut ids: Vec<&String> = Vec::new();
     for movement in args.steps.iter().flat_map(|step| &step.moves) {
         if let Move::Axis { parts, .. } = movement {
             ids.extend(parts);
@@ -1146,7 +1164,10 @@ fn part_ids(args: &ShowMotion) -> Vec<&String> {
             Connection::RestsAgainst { .. } => {}
         }
     }
-    ids
+    if let Some(id) = ids.into_iter().find(|id| find_part(model, id).is_none()) {
+        return Err(changed_too_much().with_details(json!({"missing_part":id})));
+    }
+    Ok(())
 }
 fn find_part<'a>(model: &'a Value, instance_id: &str) -> Option<&'a Value> {
     model["parts"]
@@ -1545,7 +1566,8 @@ impl Core {
             match self.plan_motion(&request).await {
                 Ok(planned) => planned.0,
                 Err(error) if matches!(error.code(), "INVALID_PARAMETER" | "STALE_ENTITY") => {
-                    return Err(changed_too_much());
+                    return Err(changed_too_much()
+                        .with_details(json!({"planning_error":error.to_string()})));
                 }
                 Err(error) => return Err(error),
             }
@@ -1709,12 +1731,7 @@ impl Core {
         let model = self
             .revision_model(&request.workspace_id, &revision)
             .await?;
-        if part_ids(&request)
-            .into_iter()
-            .any(|id| find_part(&model, id).is_none())
-        {
-            return Err(changed_too_much());
-        }
+        reconcile_parts(&mut request, &model)?;
         let mut read = BTreeMap::new();
         let mut found = Found::new();
         for (from, uses) in references(&request) {
@@ -1722,9 +1739,15 @@ impl Core {
                 .anchors
                 .iter()
                 .find(|anchor| anchor.reference == from)
-                .ok_or_else(changed_too_much)?;
+                .ok_or_else(|| {
+                    changed_too_much()
+                        .with_details(json!({"reason":"missing_anchor","reference":from}))
+                })?;
             let faces = from.entity_id.starts_with("face:");
-            let part = find_part(&model, &from.instance_id).ok_or_else(changed_too_much)?;
+            let part = find_part(&model, &from.instance_id).ok_or_else(|| {
+                changed_too_much()
+                    .with_details(json!({"reason":"missing_reference_part","reference":from}))
+            })?;
             let cache = (from.instance_id.clone(), faces);
             if !read.contains_key(&cache) {
                 let candidates = self
@@ -1732,8 +1755,11 @@ impl Core {
                     .await?;
                 read.insert(cache.clone(), candidates);
             }
-            let now = find_again(anchor, uses, &read[&cache], part_size(part))
-                .ok_or_else(changed_too_much)?;
+            let now =
+                find_again(anchor, uses, &read[&cache], part_size(part)).ok_or_else(|| {
+                    changed_too_much()
+                        .with_details(json!({"reason":"unmatched_geometry","reference":from}))
+                })?;
             let reversed = DVec3::from_array(anchor.geometry.direction)
                 .dot(DVec3::from_array(now.geometry.direction))
                 < 0.;

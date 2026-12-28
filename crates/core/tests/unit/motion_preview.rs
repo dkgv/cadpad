@@ -255,6 +255,46 @@ fn a_missing_or_ambiguous_face_is_refused() {
     assert!(find_again(&saved, AXIS, &[], 100.).is_none());
 }
 #[test]
+fn a_lengthened_bore_keeps_its_axis_instead_of_switching_to_a_neighbor() {
+    let saved = anchored(&[
+        bore("face:1", "holes", 0., 0., 1.),
+        bore("face:2", "holes", 20., 0., 1.),
+    ]);
+    let mut extended = bore("face:7", "holes", 0., 35., 1.);
+    extended.geometry.radius = Some(6.);
+    let now = [bore("face:1", "holes", 20., 0., 1.), extended];
+    assert_eq!(find_again(&saved, AXIS, &now, 100.).unwrap().id, "face:7");
+}
+
+#[test]
+fn trimming_a_contact_face_preserves_the_plane_but_tilting_it_does_not() {
+    let face = |x: f64| Candidate {
+        id: "face:1".into(),
+        labels: vec![],
+        geometry: Geometry {
+            kind: Kind::Flat,
+            position: [x, 0., 0.],
+            direction: DVec3::Z.to_array(),
+            radius: None,
+            hollow: None,
+        },
+    };
+    let contact = Uses {
+        surface: true,
+        axis: false,
+    };
+    let reference = AxisFrom {
+        instance_id: "lid".into(),
+        entity_id: "face:1".into(),
+    };
+    let saved = anchor(&reference, contact, &[face(0.)]).unwrap();
+    let mut now = [face(40.)];
+    assert!(find_again(&saved, contact, &now, 50.).is_some());
+    now[0].geometry.direction = DVec3::new(0.01, 0., 1.).normalize().to_array();
+    assert!(find_again(&saved, contact, &now, 50.).is_none());
+}
+
+#[test]
 fn pieces_of_one_bore_are_the_same_axis() {
     let saved = anchored(&[bore("face:1", "feat:bore/side", 0., 0., 1.)]);
     let pieces = [
@@ -322,4 +362,25 @@ fn a_free_joint_turns_once() {
     assert_eq!(targets(&args), [TAU]);
     let planned = plan(&args, scene(mechanism)).unwrap();
     assert!(planned.replies[0].stopped_early.is_empty());
+}
+
+#[test]
+fn replay_only_drops_missing_stationary_bystanders() {
+    let mut args = request(
+        json!([{"label":"Open","moves":[{"type":"axis","parts":["lid"],"axis":{"instance_id":"lid","entity_id":"face:1"},"turn_deg":5}]}]),
+    );
+    args.still = vec!["base".into(), "steel_bolt".into()];
+    args.connections.push(Connection::Fixed {
+        parts: vec!["base".into(), "plate".into()],
+    });
+    let model = json!({"parts":[{"instance_id":"base"},{"instance_id":"lid"},{"instance_id":"plate"},{"instance_id":"printed_bolt"}]});
+    reconcile_parts(&mut args, &model).unwrap();
+    assert_eq!(args.still, ["base"]);
+    let mut ungrounded = args.clone();
+    ungrounded.still = vec!["steel_bolt".into()];
+    assert!(reconcile_parts(&mut ungrounded, &model).is_err());
+    args.connections.push(Connection::Fixed {
+        parts: vec!["base".into(), "steel_bolt".into()],
+    });
+    assert!(reconcile_parts(&mut args, &model).is_err());
 }
