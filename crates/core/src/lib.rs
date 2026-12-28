@@ -22,6 +22,7 @@ pub mod geometry;
 mod geometry_cache;
 pub mod hub;
 pub mod kinematics;
+pub mod linked_files;
 pub mod mates;
 pub mod mesh_canonical;
 pub mod mesh_delta;

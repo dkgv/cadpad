@@ -1,4 +1,5 @@
 //! Save/Open and explicit filesystem reload, independent of window components.
+use crate::linked_files::{self, LocalState};
 use crate::{Core, Draft, Error, Inputs, Result, StoredWorkspace, Workspace, hash, id, portable};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -14,7 +15,7 @@ pub struct OpenedProject {
     pub draft: Draft,
 }
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     operation: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
     tokio::task::spawn_blocking(operation)
@@ -197,6 +198,7 @@ impl Core {
                 requirements_fingerprint: crate::requirements::catalog::catalog_fingerprint(
                     &requirements,
                 )?,
+                adopted: BTreeMap::new(),
             }),
         };
         self.persist(&stored).await?;
@@ -355,7 +357,14 @@ impl Core {
         // New commits may have arrived during I/O. Binding records the revision
         // actually saved, so the current newer revision correctly remains dirty.
         let mut next = ws.stored.clone();
-        next.project = Some(binding.clone());
+        let mut bound = binding.clone();
+        // Edits made during the save may have taken files from this folder.
+        if let Some(old) = next.project.as_ref()
+            && old.directory == bound.directory
+        {
+            bound.adopted = old.adopted.clone();
+        }
+        next.project = Some(bound);
         self.persist(&next).await?;
         ws.stored = next;
         drop(workspaces);
@@ -457,10 +466,19 @@ impl Core {
                 .collect(),
         };
         for path in candidate_paths {
-            if baseline_files.get(&path) != loaded.inputs.files.get(&path) {
+            // Text an edit took from disk is not a local change. Once the disk
+            // moves past it, report that, even back to the saved text.
+            let adopted = binding.adopted_from_disk(&path, inputs.files.get(&path));
+            let baseline =
+                if adopted && inputs.files.get(&path) != loaded.inputs.files.get(&path) {
+                    inputs.files.get(&path)
+                } else {
+                    baseline_files.get(&path)
+                };
+            if baseline != loaded.inputs.files.get(&path) {
                 changes.insert(
                     path.clone(),
-                    if !baseline_files.contains_key(&path) {
+                    if baseline.is_none() {
                         "added"
                     } else if !loaded.inputs.files.contains_key(&path) {
                         "deleted"
@@ -469,12 +487,15 @@ impl Core {
                     },
                 );
                 let locally_modified = dirty
+                    && !adopted
                     && saved_inputs
                         .as_ref()
                         .map_or(native_entry.as_deref() == Some(path.as_str()), |saved| {
                             saved.files.get(&path) != inputs.files.get(&path)
                         });
-                if locally_modified {
+                // A local copy that already equals the disk file, such as a newly
+                // linked file, has nothing to resolve.
+                if locally_modified && inputs.files.get(&path) != loaded.inputs.files.get(&path) {
                     conflicts.push(path);
                 }
             }
@@ -672,19 +693,24 @@ impl Core {
         if dirty {
             let current = &ws.stored.current_revision().inputs;
             for (path, local_source) in &current.files {
-                let locally_modified = saved_inputs.as_ref().map_or(
-                    ws.stored.native_entry.as_deref() == Some(path.as_str()),
-                    |saved| saved.files.get(path) != Some(local_source),
-                );
+                let adopted = ws.stored.project.as_ref().is_some_and(|binding| {
+                    binding.adopted_from_disk(path, Some(local_source))
+                });
+                let locally_modified = !adopted
+                    && saved_inputs.as_ref().map_or(
+                        ws.stored.native_entry.as_deref() == Some(path.as_str()),
+                        |saved| saved.files.get(path) != Some(local_source),
+                    );
                 match resolutions.get(path) {
                     Some(crate::origins::Resolution::KeepCadpad) => {
                         inputs.files.insert(path.clone(), local_source.clone());
                     }
                     Some(crate::origins::Resolution::UseExternal) => {}
                     None if locally_modified => {
-                        let external_changed = saved_inputs
-                            .as_ref()
-                            .is_some_and(|saved| saved.files.get(path) != inputs.files.get(path));
+                        let external_changed = inputs.files.get(path) != Some(local_source)
+                            && saved_inputs.as_ref().is_some_and(|saved| {
+                                saved.files.get(path) != inputs.files.get(path)
+                            });
                         if external_changed {
                             return Err(Error::domain(
                                 "REVISION_CONFLICT",
@@ -1095,12 +1121,15 @@ impl Core {
         Vec<String>,
         Inputs,
     )> {
-        let inputs = {
+        let (inputs, directory) = {
             let all = self.workspace(workspace_id).await?;
             let ws = all
                 .get(workspace_id)
                 .ok_or_else(|| Error::domain("APP_UNAVAILABLE", "Unknown workspace"))?;
-            ws.stored.revisions.load(revision).await?.inputs.clone()
+            (
+                ws.stored.revisions.load(revision).await?.inputs.clone(),
+                ws.stored.project_directory().map(Path::to_path_buf),
+            )
         };
         let mut document =
             crate::native::project::document_from_inputs(&inputs)?.ok_or_else(|| {
@@ -1112,13 +1141,24 @@ impl Core {
         crate::native::project::apply_overrides(&mut document, &inputs.parameters)?;
         let compiled =
             crate::native::project::compile_entry(&document, &inputs.entry_point, &inputs)?;
+        // Files created since this revision can be linked too: `edit_native`
+        // reads them from the folder.
+        let on_disk = match directory {
+            Some(directory) => blocking(move || portable::list_native_files(&directory))
+                .await
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
         let files = inputs
             .files
             .keys()
-            .filter(|path| {
-                **path != inputs.entry_point && crate::native::project::is_native_path(path)
-            })
             .cloned()
+            .chain(on_disk)
+            .filter(|path| {
+                *path != inputs.entry_point && crate::native::project::is_native_path(path)
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
             .collect();
         Ok((document, compiled, files, inputs))
     }
@@ -1592,26 +1632,21 @@ impl Core {
                     serde_json::json!({"expected":expected,"current":document.digest()?}),
                 ));
             }
-            let mut session =
-                crate::native::Session::new_with_sources(document, (*inputs.files).clone())?;
-            let mut preview = session.commit(0, edit)?;
-            preview.compiled = crate::native::project::compile_entry(
-                session.document(),
-                &inputs.entry_point,
-                &inputs,
-            )?;
-            let mut inputs = inputs;
-            let source = String::from_utf8(session.document().to_bytes()?)
-                .expect("native document is UTF-8");
-            inputs.files.insert(inputs.entry_point.clone(), source);
-            inputs.parameters = serde_json::to_value(&preview.compiled.parameters)?;
-            crate::portable::validate_inputs(&inputs)?;
-            let draft = Self::input_draft(inputs, base, actor);
+            let directory = ws.stored.project_directory().map(Path::to_path_buf);
+            let local = match draft_id {
+                None => Some(LocalState::of(&ws.stored).await),
+                Some(_) => None,
+            };
+            let applied = linked_files::refresh(inputs, directory, local, &edit)
+                .await?
+                .apply(&document, edit)?;
+            let draft = Self::input_draft(applied.inputs.clone(), base, actor);
             let mut next = ws.stored.clone();
             next.drafts.insert(draft.id.clone(), draft.clone());
+            applied.record(&mut next);
             self.persist(&next).await?;
             ws.stored = next;
-            (draft, preview)
+            (draft, applied.preview)
         };
         let job = if build {
             Some(self.build(workspace_id, base, &draft.id, actor).await?)
@@ -1794,21 +1829,17 @@ impl Core {
             } else {
                 set
             };
-            let mut session =
-                crate::native::Session::new_with_sources(document, (*inputs.files).clone())?;
-            let mut preview = session.commit(0, edit)?;
-            preview.compiled = crate::native::project::compile_entry(
-                session.document(),
-                &inputs.entry_point,
-                &inputs,
-            )?;
-            let source = String::from_utf8(session.document().to_bytes()?)
-                .expect("native document is UTF-8");
-            inputs.files.insert(inputs.entry_point.clone(), source);
-            inputs.parameters = serde_json::to_value(&preview.compiled.parameters)?;
-            crate::portable::validate_inputs(&inputs)?;
-            self.validate_asset_budget(&inputs).await?;
-            let draft = Self::input_draft(inputs, base, actor);
+            let directory = ws.stored.project_directory().map(Path::to_path_buf);
+            let local = match draft_id {
+                None => Some(LocalState::of(&ws.stored).await),
+                Some(_) => None,
+            };
+            let applied = linked_files::refresh(inputs, directory, local, &edit)
+                .await?
+                .apply(&document, edit)?;
+            self.validate_asset_budget(&applied.inputs).await?;
+            let preview = &applied.preview;
+            let draft = Self::input_draft(applied.inputs.clone(), base, actor);
             let generated_features: Vec<Value> = preview
                 .compiled
                 .plan
@@ -1840,7 +1871,7 @@ impl Core {
                     "params": {"generator": name},
                 })
             });
-            let reply = json!({
+            let mut reply = json!({
                 "draft_id": draft.id,
                 "revision": base,
                 "document_digest": preview.digest,
@@ -1850,8 +1881,12 @@ impl Core {
                 "outputs": outputs,
                 "changes": preview.changes,
             });
+            if let Some(linked) = &preview.linked_files {
+                reply["linked_files"] = json!(linked);
+            }
             let mut next = ws.stored.clone();
             next.drafts.insert(draft.id.clone(), draft.clone());
+            applied.record(&mut next);
             self.persist(&next).await?;
             ws.stored = next;
             (draft, reply)

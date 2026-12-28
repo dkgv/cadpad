@@ -160,6 +160,8 @@ pub struct Preview {
     pub digest: String,
     pub compiled: Compiled,
     pub changes: Vec<String>,
+    /// Set when a project edit found linked files that differ from disk.
+    pub linked_files: Option<crate::linked_files::LinkedFileSync>,
 }
 
 #[derive(Clone, Debug)]
@@ -352,6 +354,7 @@ impl Session {
             digest: compiled.digest.clone(),
             compiled,
             changes,
+            linked_files: None,
         })
     }
 
@@ -392,6 +395,7 @@ impl Session {
             digest: compiled.digest.clone(),
             compiled,
             changes,
+            linked_files: None,
         })
     }
 
@@ -426,6 +430,7 @@ impl Session {
             digest: compiled.digest.clone(),
             compiled,
             changes: vec!["undo".into()],
+            linked_files: None,
         })
     }
 
@@ -470,6 +475,7 @@ impl Session {
             digest: compiled.digest.clone(),
             compiled,
             changes,
+            linked_files: None,
         })
     }
 
@@ -488,6 +494,7 @@ impl Session {
             digest: self.compiled.digest.clone(),
             compiled: self.compiled.clone(),
             changes: vec!["revert".into()],
+            linked_files: None,
         })
     }
 
@@ -707,6 +714,7 @@ impl Session {
             digest: compiled.digest.clone(),
             compiled,
             changes,
+            linked_files: None,
         })
     }
 

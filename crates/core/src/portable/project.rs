@@ -1102,6 +1102,7 @@ pub(crate) fn save_project(
         recording_fingerprint: crate::playback::metadata_fingerprint(&stored.recordings)?,
         requirements_fingerprint: requirements.clone(),
         requirements,
+        adopted: BTreeMap::new(),
     })
 }
 

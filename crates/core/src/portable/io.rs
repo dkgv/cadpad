@@ -440,6 +440,21 @@ pub(crate) fn list_model_files(directory: &Path) -> Result<Vec<String>> {
     scan_model_files(directory, None)
 }
 
+/// Paths of the project's `.cadpad` models, without reading them.
+pub(crate) fn list_native_files(directory: &Path) -> Result<Vec<String>> {
+    let root = directory.canonicalize()?;
+    let mut files = Vec::new();
+    walk_model_files(
+        &root,
+        &root,
+        &mut files,
+        crate::native::project::is_native_path,
+        SOURCE_FILE_LIMIT,
+        None,
+    )?;
+    Ok(files)
+}
+
 pub(crate) fn list_project_model_tree(directory: &Path) -> Result<(Vec<String>, Vec<String>)> {
     let mut directories = Vec::new();
     let models = scan_model_files(directory, Some(&mut directories))?;

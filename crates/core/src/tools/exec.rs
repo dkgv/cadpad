@@ -609,6 +609,9 @@ impl Core {
                     "affected_instances": affected_instances,
                     "affected_dimensions": affected_dimensions,
                 });
+                if let Some(linked) = &preview.linked_files {
+                    reply["linked_files"] = json!(linked);
+                }
                 if let Some(job) = job {
                     // A build that did not save leaves the file as it was.
                     let unsaved = matches!(

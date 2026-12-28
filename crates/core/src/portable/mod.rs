@@ -3,7 +3,7 @@
 use crate::Inputs;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
 };
 
@@ -83,6 +83,18 @@ pub struct Binding {
     pub requirements: Option<String>,
     #[serde(default, alias = "motion_test_fingerprint")]
     pub requirements_fingerprint: Option<String>,
+    /// Content hashes of text that edits took from the folder, per file. Such
+    /// text is not a local change, even before it is saved.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub adopted: BTreeMap<String, BTreeSet<String>>,
+}
+impl Binding {
+    pub(crate) fn adopted_from_disk(&self, path: &str, text: Option<&String>) -> bool {
+        self.adopted
+            .get(path)
+            .zip(text)
+            .is_some_and(|(digests, text)| digests.contains(&bytes_hash(text.as_bytes())))
+    }
 }
 #[derive(Clone, Debug)]
 pub struct Loaded {

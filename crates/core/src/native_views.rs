@@ -631,6 +631,35 @@ pub(crate) mod tests {
         assert_eq!(scan["changed"], false);
         assert_eq!(scan["changes"], json!({}));
 
+        // A model created after the view opened, with its own new dependency,
+        // can be listed and linked without reopening the view.
+        std::fs::write(root.join("new_leaf.cadpad"), &leaf_doc).unwrap();
+        std::fs::write(
+            root.join("new_sub.cadpad"),
+            sub_v.to_string().replace("leaf.cadpad", "new_leaf.cadpad"),
+        )
+        .unwrap();
+        let listed = core.native_document(&view_id, &view_rev).await.unwrap();
+        assert!(
+            listed["linkable_files"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("new_sub.cadpad"))
+        );
+        let edit = serde_json::from_value(json!({
+            "kind": "add_part",
+            "part": {"id": "part:new", "name": "New", "link": {"path": "new_sub.cadpad", "part": "part:sub"}},
+            "occurrence": {"id": "occ:new", "name": "New", "part": "part:new"},
+        }))
+        .unwrap();
+        let (draft, _, _) = core
+            .edit_native_on(&view_id, &view_rev, None, None, edit, false, "test")
+            .await
+            .unwrap();
+        assert_eq!(draft.inputs.files["new_leaf.cadpad"], leaf_doc);
+        // Files the view already has keep its copy, even when the disk differs.
+        assert_eq!(draft.inputs.files["unrelated.cadpad"], unrelated_doc);
+
         // 2. Editing a nested linked component invalidates reusable_native_view and triggers scan_external_changes.
         std::fs::write(
             root.join("leaf.cadpad"),
@@ -693,5 +722,272 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(draft_ext.inputs.files["leaf.cadpad"].contains("120.0"));
+    }
+
+    /// A saved view of `top.cadpad`, which links one part of `lib.cadpad`.
+    struct LinkedView {
+        core: Core,
+        id: String,
+        rev: String,
+        root: std::path::PathBuf,
+        lib: String,
+        _temp: tempfile::TempDir,
+    }
+
+    fn linking_document(path: &str) -> String {
+        let mut value =
+            serde_json::to_value(crate::native::doc::Document::blank("Top")).unwrap();
+        value["parts"] = json!([{"id": "part:top", "name": "Top", "link": {"path": path, "part": "part:body"}}]);
+        value["occurrences"] = json!([{"id": "occ:top", "name": "Top", "part": "part:top"}]);
+        value.to_string()
+    }
+
+    fn rename() -> crate::native::Edit {
+        serde_json::from_value(json!({"kind": "rename_part", "part": "part:top", "name": "Renamed"}))
+            .unwrap()
+    }
+
+    impl LinkedView {
+        async fn open() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("project");
+            std::fs::create_dir_all(&root).unwrap();
+            let lib = String::from_utf8(
+                crate::native::project::starter("Lib").to_bytes().unwrap(),
+            )
+            .unwrap();
+            std::fs::write(root.join("lib.cadpad"), &lib).unwrap();
+            std::fs::write(root.join("top.cadpad"), linking_document("lib.cadpad")).unwrap();
+            portable::initialize_folder(&root, "top.cadpad").unwrap();
+            let core = Core::open(
+                temp.path().join("app"),
+                WorkerConfig::bundled("unused".into()),
+            )
+            .await
+            .unwrap();
+            let opened = core.open_project(root.clone(), "test").await.unwrap();
+            let mut view = Self {
+                core,
+                id: opened.workspace_id,
+                rev: String::new(),
+                root,
+                lib,
+                _temp: temp,
+            };
+            view.commit(opened.draft.inputs, true).await;
+            view
+        }
+
+        /// Make `inputs` the current revision, saved or not.
+        async fn commit(&mut self, inputs: crate::Inputs, saved: bool) {
+            let id = crate::id();
+            let mut all = self.core.workspace(&self.id).await.unwrap();
+            let ws = all.get_mut(&self.id).unwrap();
+            ws.stored.native_entry = Some("top.cadpad".into());
+            ws.stored.model_parent = Some("parent".into());
+            ws.stored.revisions.insert(
+                id.clone(),
+                Revision {
+                    id: id.clone(),
+                    parent: None,
+                    inputs,
+                    model: json!({"parts": []}),
+                    actor: "test".into(),
+                    restored_from: None,
+                },
+            );
+            ws.stored.current = id.clone();
+            if saved && let Some(binding) = ws.stored.project.as_mut() {
+                binding.saved_revision = id.clone();
+            }
+            self.core.persist(&ws.stored).await.unwrap();
+            self.rev = id;
+        }
+
+        async fn current(&self) -> crate::Inputs {
+            let all = self.core.workspace(&self.id).await.unwrap();
+            all[&self.id].stored.current_revision().inputs.clone()
+        }
+
+        fn write(&self, path: &str, text: &str) {
+            std::fs::write(self.root.join(path), text).unwrap();
+        }
+
+        async fn edit(
+            &self,
+            draft: Option<&str>,
+            edit: crate::native::Edit,
+        ) -> (crate::Draft, crate::native::Preview) {
+            let (draft, preview, _) = self
+                .core
+                .edit_native_on(&self.id, &self.rev, draft, None, edit, false, "test")
+                .await
+                .unwrap();
+            (draft, preview)
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_links_a_part_added_to_an_already_linked_file() {
+        let view = LinkedView::open().await;
+        let mut lib: serde_json::Value = serde_json::from_str(&view.lib).unwrap();
+        lib["parts"].as_array_mut().unwrap().push(
+            json!({"id": "part:extra", "name": "Extra", "link": {"path": "more.cadpad", "part": "part:body"}}),
+        );
+        view.write("more.cadpad", &view.lib);
+        view.write("lib.cadpad", &lib.to_string());
+        let edit = serde_json::from_value(json!({
+            "kind": "add_part",
+            "part": {"id": "part:new", "name": "New", "link": {"path": "lib.cadpad", "part": "part:extra"}},
+            "occurrence": {"id": "occ:new", "name": "New", "part": "part:new"},
+        }))
+        .unwrap();
+        let (draft, preview) = view.edit(None, edit).await;
+        assert_eq!(draft.inputs.files["lib.cadpad"], lib.to_string());
+        assert_eq!(draft.inputs.files["more.cadpad"], view.lib);
+        assert_eq!(preview.linked_files.unwrap().updated, ["lib.cadpad"]);
+    }
+
+    #[tokio::test]
+    async fn edit_keeps_a_linked_file_with_unsaved_changes() {
+        let mut view = LinkedView::open().await;
+        let local = view.lib.replace("60.0", "200.0");
+        let mut inputs = view.current().await;
+        inputs.files.insert("lib.cadpad".into(), local.clone());
+        view.commit(inputs, false).await;
+        view.write("lib.cadpad", &view.lib.replace("60.0", "120.0"));
+
+        let (draft, preview) = view.edit(None, rename()).await;
+        assert_eq!(draft.inputs.files["lib.cadpad"], local);
+        let linked = preview.linked_files.unwrap();
+        assert!(linked.updated.is_empty());
+        assert_eq!(linked.kept[0].path, "lib.cadpad");
+        assert!(linked.kept[0].reason.contains("unsaved changes"));
+    }
+
+    #[tokio::test]
+    async fn edit_falls_back_when_the_new_linked_file_breaks_the_model() {
+        let view = LinkedView::open().await;
+        let no_part = serde_json::to_value(crate::native::doc::Document::blank("Lib"))
+            .unwrap()
+            .to_string();
+        for broken in [no_part.as_str(), "{ not json"] {
+            view.write("lib.cadpad", broken);
+            let (draft, preview) = view.edit(None, rename()).await;
+            assert_eq!(draft.inputs.files["lib.cadpad"], view.lib);
+            let linked = preview.linked_files.unwrap();
+            assert!(linked.updated.is_empty());
+            assert_eq!(linked.kept[0].path, "lib.cadpad");
+            assert!(linked.kept[0].reason.contains("could not be used"));
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_never_takes_the_entry_file_from_disk() {
+        let view = LinkedView::open().await;
+        view.write(
+            "top.cadpad",
+            &linking_document("lib.cadpad").replace("\"Top\"", "\"FromDisk\""),
+        );
+        let (draft, preview) = view.edit(None, rename()).await;
+        assert!(!draft.inputs.files["top.cadpad"].contains("FromDisk"));
+        assert!(preview.linked_files.is_none());
+    }
+
+    #[tokio::test]
+    async fn staged_edits_do_not_update_linked_files_between_steps() {
+        let view = LinkedView::open().await;
+        let (first, _) = view.edit(None, rename()).await;
+        view.write("lib.cadpad", &view.lib.replace("60.0", "120.0"));
+        let (second, preview) = view.edit(Some(&first.id), rename()).await;
+        assert_eq!(second.inputs.files["lib.cadpad"], view.lib);
+        assert!(preview.linked_files.is_none());
+    }
+
+    #[tokio::test]
+    async fn text_taken_from_disk_is_not_an_unsaved_change() {
+        let mut view = LinkedView::open().await;
+        view.write("lib.cadpad", &view.lib.replace("60.0", "120.0"));
+        let (draft, _) = view.edit(None, rename()).await;
+        view.commit(draft.inputs, false).await;
+
+        let newer = view.lib.replace("60.0", "150.0");
+        view.write("lib.cadpad", &newer);
+        let scan = view.core.scan_external_changes(&view.id).await.unwrap();
+        assert_eq!(scan["changes"]["lib.cadpad"], "modified");
+        assert_eq!(scan["conflicts"], json!([]));
+        let fingerprint = scan["fingerprint"].as_str().unwrap();
+        let staged = view
+            .core
+            .stage_external_changes_resolved(
+                &view.id,
+                &view.rev,
+                fingerprint,
+                "test",
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(staged.inputs.files["lib.cadpad"], newer);
+
+        let mut inputs = view.current().await;
+        inputs
+            .files
+            .insert("lib.cadpad".into(), view.lib.replace("60.0", "200.0"));
+        view.commit(inputs, false).await;
+        let scan = view.core.scan_external_changes(&view.id).await.unwrap();
+        assert_eq!(scan["conflicts"], json!(["lib.cadpad"]));
+        assert!(
+            view.core
+                .stage_external_changes_resolved(
+                    &view.id,
+                    &view.rev,
+                    scan["fingerprint"].as_str().unwrap(),
+                    "test",
+                    Default::default(),
+                )
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn author_generator_uses_the_changed_linked_file() {
+        let view = LinkedView::open().await;
+        let newer = view.lib.replace("60.0", "120.0");
+        view.write("lib.cadpad", &newer);
+        let bindings = std::collections::BTreeMap::from([(
+            "w".to_owned(),
+            crate::native::generator::GeneratorBinding::Value { value: json!(12.0) },
+        )]);
+        let (reply, _) = view
+            .core
+            .author_generator(
+                &view.id,
+                &view.rev,
+                None,
+                None,
+                "gen:blade",
+                GENERATOR_SOURCE,
+                bindings,
+                vec!["base".into()],
+                None,
+                None,
+                None,
+                false,
+                false,
+                "test",
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply["linked_files"]["updated"], json!(["lib.cadpad"]));
+        let all = view.core.workspace(&view.id).await.unwrap();
+        let stored = &all[&view.id].stored;
+        let draft = stored
+            .drafts
+            .load(reply["draft_id"].as_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(draft.inputs.files["lib.cadpad"], newer);
     }
 }
