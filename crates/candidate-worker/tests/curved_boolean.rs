@@ -674,3 +674,35 @@ fn trimmed_ruled_faces_export_as_smooth_strips() {
         }
     }
 }
+
+/// A channel that removes part of a bore's wall leaves a notch in the wall's
+/// trim. Points in the notch are not on the wall, whichever side of the seam
+/// each trim edge is read from.
+#[test]
+fn overlap_beside_a_notched_bore_wall() {
+    fn block(min: [f64; 3], max: [f64; 3]) -> Shape {
+        Shape::Box(BoxShape {
+            min,
+            max,
+            feature_id: "block".into(),
+        })
+    }
+    let bore = Shape::Cylinder(CylinderShape::new([0., -1., 0.], 4., 12., Axis::Y, "bore"));
+    let mut part = block([-10., 0., -10.], [10., 10., 10.]);
+    part = brep_boolean(&part, &bore, BooleanOp::Cut, "bore").unwrap();
+    let channel = block([2., 5., -20.], [20., 20., 20.]);
+    part = brep_boolean(&part, &channel, BooleanOp::Cut, "channel").unwrap();
+
+    // Only the slab below the channel floor and outside the bore is shared.
+    for half in [0.5_f64, 1., 1.5] {
+        let probe = block([2.5, 4., -half], [9., 7., half]);
+        let shared = brep_boolean(&part, &probe, BooleanOp::Common, "overlap").unwrap();
+        let bored = half * (16. - half * half).sqrt() + 16. * (half / 4.).asin();
+        let expected = 9. * 2. * half - bored;
+        assert!(
+            (shared.volume() - expected).abs() < 1e-6,
+            "half {half}: {} instead of {expected}",
+            shared.volume()
+        );
+    }
+}

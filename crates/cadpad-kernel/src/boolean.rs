@@ -4878,11 +4878,16 @@ fn extract_curved_solid(
                 };
 
                 let forward = !effective_orient.is_reversed();
+                // A seam's two bindings are keyed by the edge's direction in
+                // its wire, without the face's own orientation. Including it
+                // would swap the seam sides of every reversed face (any hole
+                // wall) and break the winding of its trim polygon.
+                let binding_orient = wire.orientation().compose(edge.orientation());
                 let stored_pc = face_pcurves
                     .iter()
                     .rev()
                     .filter(|b| b.edge == edge.id())
-                    .find(|b| b.orientation == Some(effective_orient))
+                    .find(|b| b.orientation == Some(binding_orient))
                     .or_else(|| {
                         face_pcurves
                             .iter()
