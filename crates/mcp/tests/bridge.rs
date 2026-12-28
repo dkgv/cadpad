@@ -62,11 +62,7 @@ async fn project_file_tools_stay_inside_the_named_project() {
     let client = ().serve(client_transport).await.unwrap();
     let server = server.await.unwrap();
     let catalog = client.peer().list_tools(None).await.unwrap();
-    let tool = catalog
-        .tools
-        .iter()
-        .find(|tool| tool.name == "move_file")
-        .unwrap();
+    assert!(catalog.tools.iter().any(|t| t.name == "move_file"));
     let move_file = async |workspace: &str, source: &str, destination: &str| {
         client
             .peer()
@@ -135,16 +131,20 @@ async fn project_file_tools_stay_inside_the_named_project() {
     let created = first.structured_content.unwrap();
     assert_eq!(created, json!({"workspace_id":ws,"path":"parts/new"}));
     assert_eq!(second.structured_content.unwrap(), created);
-    let create_tool = catalog
-        .tools
-        .iter()
-        .find(|tool| tool.name == "create_directory")
-        .unwrap();
-    let schema = json!(create_tool.output_schema);
+    let create_tool = cadpad_core::tools::definition("create_directory").unwrap();
+    let schema = create_tool.output_schema.as_ref().unwrap();
     assert!(
-        jsonschema::validator_for(&schema)
+        jsonschema::validator_for(schema)
             .unwrap()
             .is_valid(&created)
+    );
+    // MCP list_tools omits output_schema to keep tool-catalog token usage small.
+    assert!(
+        catalog
+            .tools
+            .iter()
+            .all(|tool| tool.output_schema.is_none()),
+        "MCP list_tools should omit output_schema to reduce token usage"
     );
     assert_eq!(fs::read_dir(project.join("parts/new")).unwrap().count(), 0);
     assert!(fs::read_dir(&project).unwrap().all(|entry| {
@@ -215,7 +215,11 @@ async fn project_file_tools_stay_inside_the_named_project() {
     assert_eq!(failure.is_error, Some(true));
     assert_ne!(success.is_error, Some(true), "{success:?}");
     let reply = success.structured_content.unwrap();
-    let schema = json!(tool.output_schema);
+    let schema = cadpad_core::tools::definition("move_file")
+        .unwrap()
+        .output_schema
+        .clone()
+        .unwrap();
     assert!(jsonschema::validator_for(&schema).unwrap().is_valid(&reply));
     assert_eq!(reply["workspace_id"], ws.as_str());
     assert_eq!(reply["destination"], "assets/moved.step");

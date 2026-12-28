@@ -433,23 +433,23 @@ impl Core {
                 }))
             }
             "read_source" | "read_source_lines" => {
+                const MAX_UNPAGED_SOURCE: usize = 8 * 1024;
                 let args: ReadSource = parse(arguments)?;
-                if name == "read_source"
-                    && !args.paged.unwrap_or(false)
-                    && args.start_line.is_none()
-                    && args.max_lines.is_none()
-                    && args.byte_offset.is_none()
-                {
-                    return Ok(json!(SourceReply::Full(
-                        self.source_content(&args.workspace_id, &args.version, &args.path)
-                            .await?
-                    )));
-                }
-                let start = source_limit(args.start_line, 1, usize::MAX, "start_line")?;
-                let limit = source_limit(args.max_lines, 80, 200, "max_lines")?;
                 let file = self
                     .source_content(&args.workspace_id, &args.version, &args.path)
                     .await?;
+                let no_page_args = args.start_line.is_none()
+                    && args.max_lines.is_none()
+                    && args.byte_offset.is_none();
+                if name == "read_source"
+                    && no_page_args
+                    && (args.paged == Some(false)
+                        || (args.paged.is_none() && file.source.len() <= MAX_UNPAGED_SOURCE))
+                {
+                    return Ok(json!(SourceReply::Full(file)));
+                }
+                let start = source_limit(args.start_line, 1, usize::MAX, "start_line")?;
+                let limit = source_limit(args.max_lines, 80, 200, "max_lines")?;
                 Ok(json!(SourceReply::Page(source_page(
                     file,
                     start,
@@ -1758,8 +1758,9 @@ pub(super) fn stl_face_triangles(
     ))
 }
 
-/// Opening a model replies with its whole document up to this many bytes.
-const MAX_OPENED_DOCUMENT: usize = 8 * 1024;
+/// Opening a model replies with its whole document up to this many bytes;
+/// larger documents return a compact outline instead.
+const MAX_OPENED_DOCUMENT: usize = 2 * 1024;
 
 /// What a document contains, by the IDs that reads and edits take.
 pub(super) fn document_outline(document: &Value) -> Value {
