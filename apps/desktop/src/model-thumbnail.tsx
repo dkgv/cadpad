@@ -1,4 +1,4 @@
-import {useEffect,useRef,useState} from 'react';
+import {useEffect,useRef,useState,type ReactNode} from 'react';
 import {Icon} from './ui';
 import {StlThumbnail} from './stl-thumbnail';
 
@@ -12,7 +12,7 @@ const thumbnailRows=new Map<Element,(visible:boolean)=>void>();
 let thumbnailObserver:IntersectionObserver|undefined;
 
 /** One shared observer so off-screen rows do not take a native render slot. */
-function PickerThumbnail({workspace,path}:{workspace:string;path:string}){
+export function PickerThumbnail({workspace,path,pixels,fallback=<Icon name="cube" size={14}/>}:{workspace:string;path:string;pixels?:number;fallback?:ReactNode}){
   const row=useRef<HTMLElement>(null);
   const [visible,setVisible]=useState(()=>typeof IntersectionObserver==='undefined');
   useEffect(()=>{
@@ -31,7 +31,7 @@ function PickerThumbnail({workspace,path}:{workspace:string;path:string}){
   },[]);
   const spinner=<span className="model-opening-spinner"/>;
   return <i ref={row} className="mention-thumb" aria-hidden="true">{visible
-    ?<StlThumbnail workspace={workspace} path={path} fallback={<Icon name="cube" size={14}/>} loading={spinner}/>
+    ?<StlThumbnail workspace={workspace} path={path} pixels={pixels} fallback={fallback} loading={spinner}/>
     :spinner}</i>;
 }
 

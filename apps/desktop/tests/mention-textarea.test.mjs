@@ -677,6 +677,48 @@ test('typing a part name offers the part and inserts it as a chip',async()=>{
  }
 });
 
+test('a part row in the picker asks for its thumbnail and falls back to a cube',async()=>{
+ const {module:{MentionTextarea,projectPartMentions},cleanup}=await load('../src/mention-textarea.tsx');
+ const calls=[];
+ const dom=setupDom(calls);
+ const invoke=dom.window.__TAURI_INTERNALS__.invoke;
+ dom.window.__TAURI_INTERNALS__.invoke=async(command,args)=>{
+  if(command!=='connect_mesh_thumbnail')return invoke(command,args);
+  calls.push({command,args});
+  queueMicrotask(()=>args.channel.onmessage({error:'No published geometry'}));
+  return '';
+ };
+ const {createRoot}=await import('react-dom/client');
+ const root=createRoot(document.getElementById('root'));
+ const items=projectPartMentions({entry:'clamps/string_clamp_v4.cadpad',label:'String clamp'},[{instance_id:'jaw_1',name:'fixed jaw'}]);
+ items.push({kind:'file',path:'clamps/other.cadpad',thumbnail:'clamps/other.cadpad#$native'});
+ // The picker closes when its value is empty, so the value has to follow the editor.
+ function Harness(){
+  const [value,setValue]=React.useState('');
+  return React.createElement(MentionTextarea,{value,onValueChange:setValue,items,workspace:'ws-parts','aria-label':'Describe your model'});
+ }
+ const error=console.error;console.error=()=>{};
+ try{
+  await act(async()=>{root.render(React.createElement(Harness));});
+  const editor=document.querySelector('[role=textbox]');
+  await act(async()=>{
+   editor.replaceChildren(document.createTextNode('@'));
+   const range=document.createRange();range.selectNodeContents(editor.firstChild);range.collapse(false);
+   dom.window.getSelection().removeAllRanges();dom.window.getSelection().addRange(range);
+   editor.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+  });
+  await act(async()=>{await new Promise(resolve=>setTimeout(resolve,0));});
+  assert.ok(calls.some(call=>call.command==='connect_mesh_thumbnail'&&call.args.path==='clamps/string_clamp_v4.cadpad#$native/jaw_1'));
+  assert.ok(calls.some(call=>call.command==='connect_mesh_thumbnail'&&call.args.path==='clamps/other.cadpad#$native'),'a model file row asks for its preview too');
+  const thumb=document.querySelector('.mention-option .mention-thumb');
+  assert.ok(thumb.querySelector('svg'),'the cube replaces the spinner');
+  assert.equal(thumb.querySelector('.model-opening-spinner'),null);
+ }finally{
+  console.error=error;
+  await act(async()=>root.unmount());dom.window.close();await cleanup();
+ }
+});
+
 test('a part mention of a model that is not open stays a chip',async()=>{
  const {module:{MentionTextarea},cleanup}=await load('../src/mention-textarea.tsx');
  const dom=setupDom();

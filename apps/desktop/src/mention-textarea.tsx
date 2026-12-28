@@ -5,7 +5,7 @@ import {connectNativeStream} from './native-stream';
 import {Icon} from './ui';
 import {clearLeftoverBreak,MentionList,clampIndex,filterMentions,matchesMention,mentionPopupPosition,orderMentions,useMentionSelection,type MentionChoice} from './mention-list';
 import {PART_FORMAT_ORDER,parsePartFile,partFileKey,partFileRank} from './part-files';
-import {StlThumbnail} from './stl-thumbnail';
+import {PickerThumbnail,thumbnailPath} from './model-thumbnail';
 import {chipFilePath,useChipPreview} from './chip-preview';
 import {matchSlashCommands,slashQuery,type SlashCommand} from './slash-commands';
 import {MENTION_DRAG_TYPE,readMentionDrag} from './mention-drag';
@@ -90,7 +90,10 @@ export function projectPartMentions(model:{entry:string;builder?:string;label:st
   const entry=model?normalize(model.entry):'';
   if(!model||!entry)return [];
   const builder=model.builder?.trim();
-  const prefix=!builder||builder==='$file'||/\.cadpad$/i.test(entry)?`${entry}#`:`${entry}#${builder}/`;
+  const native=/\.cadpad$/i.test(entry);
+  const prefix=!builder||builder==='$file'||native?`${entry}#`:`${entry}#${builder}/`;
+  // Thumbnails are keyed by instance id under the publishing builder; a mesh file is its own preview.
+  const publisher=native?'$native':builder==='$file'?undefined:builder;
   const counts=new Map<string,number>();
   for(const part of parts)counts.set(part.name,(counts.get(part.name)??0)+1);
   const seen=new Set<string>();
@@ -101,7 +104,8 @@ export function projectPartMentions(model:{entry:string;builder?:string;label:st
     if(seen.has(path))continue;
     seen.add(path);
     const label=unique||name===instance_id?name:name?`${name} (${instance_id})`:instance_id;
-    items.push({kind:'part',path,label,note:model.label,detail:'part'});
+    const thumbnail=publisher?thumbnailPath(entry,publisher,instance_id):/\.stl$/i.test(entry)?entry:undefined;
+    items.push({kind:'part',path,label,note:model.label,detail:'part',...(thumbnail?{thumbnail}:{})});
   }
   return items.sort((a,b)=>byName(a.label??a.path,b.label??b.path)||byName(a.path,b.path));
 }
@@ -556,14 +560,14 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
   // Only build rows while the picker is open; a large project index stays untouched otherwise.
   const icon=(item:MentionItem)=>{
     const stl=item.kind==='file'&&workspace?(item.paths??[item.path]).find(path=>parsePartFile(path)?.extension==='stl'):undefined;
-    const modelThumb=item.kind==='model'&&workspace?item.thumbnail:undefined;
+    const own=item.kind==='model'||item.kind==='part'||item.kind==='file'?item.thumbnail:undefined;
     const step=!stl&&item.kind==='file'&&parsePartFile(item.path)?.format==='STEP';
     const solid=item.kind==='part'||step;
     const tile=item.kind==='folder'||item.kind==='model'||solid;
     const glyph=<Icon name={item.kind==='step'?'tests':item.kind==='folder'?'folder':item.kind==='model'?'model':solid?'cube':'file'} size={tile?22:14}/>;
-    const thumb=stl??modelThumb;
+    const thumb=workspace?stl??own:undefined;
     // 40 CSS px on a 2x display is 80 device px; 128 keeps a little extra detail when the browser scales it down.
-    if(thumb)return <span className="mention-thumb"><StlThumbnail workspace={workspace!} path={thumb} pixels={128} fallback={glyph}/></span>;
+    if(thumb)return <PickerThumbnail key={thumb} workspace={workspace!} path={thumb} pixels={128} fallback={glyph}/>;
     return tile?<span className="mention-thumb">{glyph}</span>:glyph;
   };
   const sources=open?items.map(item=>({choice:{...baseChoice(item),rank:openRank(item),icon:icon(item)},item})):[];
