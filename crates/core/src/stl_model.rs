@@ -595,7 +595,39 @@ fn buffer(cache: &Path, bytes: &[u8]) -> Result<Value> {
     Ok(json!({"handle":handle,"bytes":bytes.len(),"sha256":digest}))
 }
 
+/// Publish one STL's display buffers. The validation report reads the file on
+/// its own, so it is made alongside them.
 fn publish(
+    bytes: &[u8],
+    cache: &Path,
+    entry: &str,
+    digest: &str,
+    revision: &str,
+    inputs: &Inputs,
+    with_edges: bool,
+    cancel: &watch::Receiver<bool>,
+    preview: Option<&StlPreviewSink>,
+) -> Result<Value> {
+    std::thread::scope(|scope| {
+        let validation = scope.spawn(|| validate_stl(bytes));
+        let mut model = publish_mesh(
+            bytes, cache, entry, digest, revision, inputs, with_edges, cancel, preview,
+        )?;
+        // The validation report travels with the published mesh so a reader can
+        // see open boundaries, degenerate facets and non-manifold regions without
+        // re-reading the file. It is a report, not a gate: publication already
+        // refused non-finite and unusable files.
+        model["parts"][0]["mesh"]["validation"] = json!(joined(validation)?);
+        Ok(model)
+    })
+}
+
+fn joined<T>(work: std::thread::ScopedJoinHandle<'_, Result<T>>) -> Result<T> {
+    work.join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+fn publish_mesh(
     bytes: &[u8],
     cache: &Path,
     entry: &str,
@@ -687,30 +719,36 @@ fn publish(
     }
     counts.retain(|&count| count > 0);
 
-    let mut positions = Vec::with_capacity(order.len() * 36);
-    for &index in &order {
-        for coordinate in triangles[index].into_iter().flatten() {
-            positions.extend_from_slice(&coordinate.to_le_bytes());
-        }
-    }
-    let vertices = buffer(cache, &positions)?;
-    drop(positions);
-    let mut normal_bytes = Vec::with_capacity(order.len() * 36);
-    for &index in &order {
-        let normal = normals[index].map(f32::to_le_bytes);
-        for _ in 0..3 {
-            for coordinate in normal {
-                normal_bytes.extend_from_slice(&coordinate);
+    // Hashing and writing the three large buffers takes longer than filling them.
+    let (vertices, normal_buffer, indices) = std::thread::scope(|scope| {
+        let vertices = scope.spawn(|| {
+            let mut positions = Vec::with_capacity(order.len() * 36);
+            for &index in &order {
+                for coordinate in triangles[index].into_iter().flatten() {
+                    positions.extend_from_slice(&coordinate.to_le_bytes());
+                }
             }
+            buffer(cache, &positions)
+        });
+        let normals = scope.spawn(|| {
+            let mut normal_bytes = Vec::with_capacity(order.len() * 36);
+            for &index in &order {
+                let normal = normals[index].map(f32::to_le_bytes);
+                for _ in 0..3 {
+                    for coordinate in normal {
+                        normal_bytes.extend_from_slice(&coordinate);
+                    }
+                }
+            }
+            buffer(cache, &normal_bytes)
+        });
+        let mut indices = Vec::with_capacity(triangles.len() * 12);
+        for index in 0..(triangles.len() as u32 * 3) {
+            indices.extend_from_slice(&index.to_le_bytes());
         }
-    }
-    let normal_buffer = buffer(cache, &normal_bytes)?;
-    drop(normal_bytes);
-    let mut indices = Vec::with_capacity(triangles.len() * 12);
-    for index in 0..(triangles.len() as u32 * 3) {
-        indices.extend_from_slice(&index.to_le_bytes());
-    }
-    let indices = buffer(cache, &indices)?;
+        let indices = buffer(cache, &indices)?;
+        Ok::<_, Error>((joined(vertices)?, joined(normals)?, indices))
+    })?;
     let spans: Vec<_> = counts.iter().copied().flat_map(u32::to_le_bytes).collect();
     let empty = buffer(cache, &[])?;
     let edge_count = segments.len();
@@ -756,11 +794,6 @@ fn publish(
             .map(|index| Value::String(format!("edge:{index}")))
             .collect(),
     );
-    // The validation report travels with the published mesh so a reader can
-    // see open boundaries, degenerate facets and non-manifold regions without
-    // re-reading the file. It is a report, not a gate: publication already
-    // refused non-finite and unusable files.
-    mesh["validation"] = json!(validate_stl(bytes)?);
     let records = crate::annotations::decode(&inputs.annotations)?;
     model["annotations"] = crate::annotations::reproject(&records, &model)?.ok_or_else(|| {
         Error::domain(
