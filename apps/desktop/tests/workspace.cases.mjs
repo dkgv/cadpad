@@ -217,13 +217,21 @@ test('view cube faces, edges and corners select all 26 camera directions',async(
   await click(document.querySelector('[aria-label="Fit model in view"]'));
   assert.ok(harness.viewer.some(([name])=>name==='fit'));
 });
-test('toolbar selection and dimension scope use native checked menus',async()=>{
+test('the toolbar toggle and the menu bar set what a click picks',async()=>{
   assert.equal(document.querySelector('.viewport-tools select'),null);
   assert.equal(button('File'),undefined);
-  await click(document.querySelector('[aria-label="Selection kind"]'));
-  assert.equal(harness.calls.findLast(([name])=>name==='popup_native_menu')[1].kind,'selection');
+  const picked=()=>[...document.querySelectorAll('[aria-label="Selection kind"] [aria-checked=true]')].map(item=>item.textContent);
+  assert.deepEqual(picked(),['Faces']);
+  await click(button('Edges'));
+  assert.deepEqual(picked(),['Edges']);
+  assert.ok(harness.viewer.some(call=>call[0]==='selectionMode'&&call[1]==='edge'));
+  await act(async()=>document.querySelector('[aria-label="Selection kind"] [aria-checked=true]').dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true,cancelable:true})));
+  assert.deepEqual(picked(),['Objects']);
+  assert.equal(document.activeElement.textContent,'Objects');
+  await act(async()=>harness.menu.onmessage('select-face'));
+  assert.deepEqual(picked(),['Faces']);
   await act(async()=>harness.menu.onmessage('select-part'));
-  assert.match(document.querySelector('[aria-label="Selection kind"]').textContent,/Pick objects/);
+  assert.deepEqual(picked(),['Objects']);
   await click(button('Dimensions'));
   await act(async()=>harness.menu.onmessage('scope-all'));
   assert.ok(harness.viewer.some(([name,visible,scope])=>name==='dimensions'&&visible&&scope==='all'));
@@ -254,9 +262,7 @@ test('dimension overlays toggle without a Measure inspector',async()=>{
   await click(button('Dimensions'));
   assert.ok(harness.viewer.some(call=>call[0]==='dimensions'&&call[1]===true));
   assert.equal(document.getElementById('panel-model').hidden,false);
-  await click(document.querySelector('[aria-label="Selection kind"]'));
-  assert.equal(harness.calls.findLast(call=>call[0]==='popup_native_menu')[1].kind,'selection');
-  await act(async()=>harness.menu.onmessage('select-edge'));
+  await click(button('Edges'));
   assert.ok(harness.viewer.some(call=>call[0]==='selectionMode'&&call[1]==='edge'));
   await act(async()=>harness.view.onmessage({id:'dimension-request',workspace_id:'workspace-1',revision:'r1',command:'dimensions',arguments:{visible:false,scope:'pinned'}}));
   assert.deepEqual(harness.calls.find(([name,args])=>name==='complete_view'&&args.requestId==='dimension-request')[1],{

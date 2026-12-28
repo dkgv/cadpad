@@ -51,6 +51,7 @@ import {MAC,shortcutCommand} from './shortcuts';
 import {graphicsHelp} from './platform';
 import {MotionPlayer} from './motion-player';
 import {MovementMenu} from './movement-menu';
+import {SelectionKind} from './selection-kind';
 import {MOTION_EVENT,requestMotion,type MotionList,type MotionRequest,type ShownMotion} from './motion-links';
 import {CALLOUT_EVENT,calloutColor,requestCallout,type CalloutRequest} from './callouts';
 import {PART_FOCUS_EVENT,requestPartFocus,takePartFocus} from './part-focus';
@@ -2847,9 +2848,6 @@ export function App({host}:{host?:SessionHost}={}) {
       cameraIntent.current=null;if(action==='fit')viewer.current.resetView();else viewer.current.view(action);
     }else cameraIntent.current={workspace:current.workspace_id,revision:current.revision,action};
   }
-  function nativePopup(kind:'export'|'selection'|'scope',element:HTMLElement){
-    const rect=element.getBoundingClientRect();void invoke('popup_native_menu',{kind,x:rect.left,y:rect.bottom+3}).catch(e=>setError(message(e)));
-  }
   function showAllParts(){
     applyVisibility(new Set(),true);
   }
@@ -3203,7 +3201,7 @@ export function App({host}:{host?:SessionHost}={}) {
   const canvasPanel=(            <section className={`workspace ${modelInCanvas?'has-model':''}`} aria-label="3D modeling canvas">
       <div className="workspace-stage">
       {modelInCanvas&&<nav className="viewport-tools" aria-label="Model tools">
-        <div className="tool-group"><Icon name="cube" size={16}/><button className="native-picker" aria-label="Selection kind" title={`Click picks one item. Shift-drag selects by rectangle. ${MAC?'⌘/Ctrl':'Ctrl'}-click adds or removes.`} aria-haspopup="menu" onClick={event=>nativePopup('selection',event.currentTarget)}>Pick {({face:'faces',edge:'edges',part:'objects'})[selectionMode]}<Icon name="chevron" size={10}/></button>{(selectionMode==='face'||selectionMode==='edge')&&<button className={fillSelection?'active':''} aria-pressed={fillSelection} title={selectionMode==='face'?'Chain to edges: clicking a face also selects every face around it, up to the drawn edges':'Chain along the edge: clicking a segment also selects the rest of that continuous edge, up to a corner'} onClick={()=>setFillSelection(!fillSelection)}><Icon name="chain" size={16}/>Chain</button>}</div><span className="tool-divider"/>
+        <div className="tool-group"><SelectionKind mode={selectionMode} onChange={setSelectionMode}/>{(selectionMode==='face'||selectionMode==='edge')&&<button className={fillSelection?'active':''} aria-pressed={fillSelection} title={selectionMode==='face'?'Chain to edges: clicking a face also selects every face around it, up to the drawn edges':'Chain along the edge: clicking a segment also selects the rest of that continuous edge, up to a corner'} onClick={()=>setFillSelection(!fillSelection)}><Icon name="chain" size={16}/>Chain</button>}</div><span className="tool-divider"/>
         <button className={dimensions?'active':''} aria-pressed={dimensions} onClick={()=>setDimensions(!dimensions)}><Icon name="dimensions" size={16}/>Dimensions</button><button className={ruler?'active':''} aria-pressed={ruler} title="Ruler: click two faces or two edges, using the pick control, or drag between two points. A drag suggests a nearby edge or another face. Hold ⌥ and drag to orbit." onClick={()=>setRuler(value=>!value)}><Icon name="ruler" size={16}/>Ruler</button><span className="tool-divider"/>
         <button className={gridVisible?'active':''} aria-pressed={gridVisible} title="Grid: show or hide the 3D ground grid" onClick={toggleGridVisible}><Icon name="grid" size={16}/>Grid</button><span className="tool-divider"/>
         <button className={seeThrough?'active':''} aria-pressed={seeThrough} title="Xray: make components translucent so you can look inside" onClick={()=>setSeeThrough(!seeThrough)}><Icon name="seeThrough" size={16}/>Xray</button>

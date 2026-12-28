@@ -3,7 +3,7 @@ use std::{collections::HashMap, sync::Mutex};
 use tauri::{
     AppHandle, Manager, State, Wry,
     ipc::Channel,
-    menu::{CheckMenuItem, ContextMenu, Menu, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu},
+    menu::{CheckMenuItem, Menu, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu},
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -599,49 +599,6 @@ fn sync_documents(app: &AppHandle, menus: &NativeMenus, status: &MenuStatus) -> 
     }
     Ok(())
 }
-#[tauri::command]
-pub fn popup_native_menu(
-    window: tauri::WebviewWindow,
-    state: State<'_, NativeMenus>,
-    kind: &str,
-    x: f64,
-    y: f64,
-) -> Result<(), String> {
-    let menu = match kind {
-        "selection" => Menu::with_items(
-            &window,
-            &state
-                .selection
-                .iter()
-                .map(|(_, item)| item as &dyn tauri::menu::IsMenuItem<Wry>)
-                .collect::<Vec<_>>(),
-        ),
-        "scope" => Menu::with_items(
-            &window,
-            &state
-                .scopes
-                .iter()
-                .map(|(_, item)| item as &dyn tauri::menu::IsMenuItem<Wry>)
-                .collect::<Vec<_>>(),
-        ),
-        "export" => Menu::with_items(
-            &window,
-            &[
-                &state.actions["export-step"],
-                &state.actions["export-stl"],
-                &state.actions["export-3mf"],
-            ],
-        ),
-        _ => return Err("Unknown native menu".into()),
-    }
-    .map_err(|e| e.to_string())?;
-    menu.popup_at(
-        window.as_ref().window().clone(),
-        tauri::LogicalPosition::new(x, y),
-    )
-    .map_err(|e| e.to_string())
-}
-
 #[derive(Deserialize)]
 pub struct WorkspaceMenuEntry {
     id: String,
