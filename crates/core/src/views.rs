@@ -1221,33 +1221,36 @@ impl Core {
         let _memory = self.pin_workspace(&args.workspace_id).await?;
         self.ensure_actor_active(actor)?;
         let builder = crate::tools::model_builder(&args.entry, args.builder.as_deref())?;
-        let project = self.get_project(&args.workspace_id).await?;
+        // A model's own workspace names its project too: the canvas opens models by project.
+        let root = self
+            .model_parent(&args.workspace_id)
+            .await
+            .unwrap_or_else(|| args.workspace_id.clone());
+        let project = self.get_project(&root).await?;
         let revision = project["revision"].as_str().unwrap_or("").to_string();
         let data = self
             .views
             .request(
-                &args.workspace_id,
+                &root,
                 &revision,
                 "open_model",
                 json!({"entry": args.entry, "builder": builder}),
                 self.actor_signal(actor),
             )
             .await?;
-        let reply: OpenModelReply = serde_json::from_value(data).map_err(|_| {
+        let mut reply: OpenModelReply = serde_json::from_value(data).map_err(|_| {
             Error::domain(
                 "INVALID_REQUEST",
                 "Viewport returned an invalid open acknowledgment",
             )
         })?;
-        if reply.workspace_id != args.workspace_id
-            || reply.entry != args.entry
-            || reply.builder != builder
-        {
+        if reply.workspace_id != root || reply.entry != args.entry || reply.builder != builder {
             return Err(Error::domain(
                 "STALE_ENTITY",
                 "Open acknowledgment belongs to another model",
             ));
         }
+        reply.workspace_id = args.workspace_id;
         Ok(json!(reply))
     }
     /// Pre-populate and open the Export dialog for user preview and confirmation.

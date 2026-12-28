@@ -621,3 +621,37 @@ async fn project_catalog_and_open_export_dialog_resolve_owner_parts_and_validate
     .unwrap();
     assert!(export_schema.is_valid(&reply), "{reply}");
 }
+/// Every other tool takes the model's own workspace, so `open_model` must too.
+#[tokio::test]
+async fn a_models_own_workspace_opens_it_in_its_project() {
+    let temp = tempfile::tempdir().unwrap();
+    let (core, model, _) = super::plate(temp.path()).await;
+    let project = core.create_workspace("test").await.unwrap();
+    core.workspaces
+        .lock()
+        .await
+        .get_mut(&model)
+        .unwrap()
+        .stored
+        .model_parent = Some(project.clone());
+    let (token, mut requests) = core.attach_view();
+    let task = {
+        let (core, model) = (core.clone(), model.clone());
+        tokio::spawn(async move {
+            let actor = ToolContext {
+                actor: "agent".into(),
+            };
+            let args = json!({"workspace_id":model,"entry":"clamps/clamp.cadpad"});
+            core.dispatch(&actor, "open_model", args).await
+        })
+    };
+    let request = requests.recv().await.unwrap();
+    assert_eq!(request.workspace_id, project);
+    let shown = json!({"workspace_id":project,"entry":"clamps/clamp.cadpad","builder":"$native"});
+    let reply = ViewReply {
+        data: Some(shown),
+        error: None,
+    };
+    core.complete_view(&token, &request.id, reply).unwrap();
+    assert_eq!(task.await.unwrap().unwrap()["workspace_id"], model);
+}
