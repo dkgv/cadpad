@@ -215,7 +215,6 @@ export class CadViewport {
   private presented = false;
   private rebuild=false;
   private rebuildIndicator:RebuildIndicator|null=null;
-  private rebuildFrame:number|null=null;
   private repairCamera:{position:Vec3;quaternion:[number,number,number,number];target:Vec3;zoom:number;orthographic:boolean}|null=null;
   private renderedBuffers:ReturnType<typeof shareRenderBuffers>|null=null;
   private keepNextCamera=false;
@@ -393,7 +392,7 @@ export class CadViewport {
   /** Re-present the current scene without reloading its artifacts. */
   redraw(){if(!this.disposed&&this.presented)this.viewer.update(true);}
 
-  /** Lay a moving tint over the committed model while a newer revision builds. */
+  /** Lay a pulsing tint over the committed model while a newer revision builds. */
   setRebuilding(active:boolean){
     if(this.rebuild===active)return;
     this.rebuild=active;
@@ -402,43 +401,26 @@ export class CadViewport {
     else this.clearRebuildIndicator();
     if(!this.contextLost)this.viewer.update(true);
   }
-  private startRebuildLoop(){
-    if(this.rebuildFrame!==null)return;
-    const frame=()=>{
-      this.rebuildFrame=null;
-      if(!this.presented||this.disposed||this.contextLost||!this.rebuildIndicator)return;
-      this.rebuildIndicator.sync();
-      this.viewer.update(true);
-      this.rebuildFrame=requestAnimationFrame(frame);
-    };
-    this.rebuildFrame=requestAnimationFrame(frame);
-  }
-  private stopRebuildLoop(){
-    if(this.rebuildFrame!==null)cancelAnimationFrame(this.rebuildFrame);
-    this.rebuildFrame=null;
-  }
   private showRebuildIndicator(){
     if(!this.presented||this.contextLost||this.rebuildIndicator)return;
     this.viewer.nestedGroup.rootGroup?.updateMatrixWorld(true);
     const indicator=new RebuildIndicator();
-    const box=new THREE.Box3();
-    for(const [path,part] of this.paths){
+    for(const path of this.paths.keys()){
       const group=this.viewer.nestedGroup.groups[path];
       if(!group)continue;
-      if(this.visible.has(part.instance_id))box.expandByObject(group);
       const front=(group as THREE.Object3D&{front?:THREE.Mesh|null}).front;
       if(front)indicator.add(front);
     }
     if(!indicator.count){indicator.dispose();return;}
-    if(box.isEmpty())box.set(new THREE.Vector3(-1,-1,-1),new THREE.Vector3(1,1,1));
-    indicator.setBounds(box);
     this.rebuildIndicator=indicator;
-    indicator.sync();
-    this.startRebuildLoop();
+    // Builds can run for minutes, so the tint is drawn only with the scene and
+    // CSS pulses the canvas. Redrawing every frame for it saturated the GPU.
+    this.viewer.scene.onBeforeRender=()=>indicator.sync();
+    this.viewer.renderer.domElement.classList.add('cadpad-rebuilding');
   }
   private clearRebuildIndicator(){
-    this.stopRebuildLoop();
     if(!this.rebuildIndicator)return;
+    this.viewer.renderer.domElement.classList.remove('cadpad-rebuilding');
     this.rebuildIndicator.dispose();
     this.rebuildIndicator=null;
   }

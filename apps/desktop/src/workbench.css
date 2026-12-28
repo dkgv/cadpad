@@ -159,5 +159,6 @@ body.dock-dragging,body.dock-dragging *{cursor:grabbing!important;user-select:no
 
 .stl-preview{position:absolute;inset:0;z-index:9;background:var(--bg);visibility:hidden;pointer-events:none}
 .stl-preview>span{position:absolute;bottom:12px;left:12px;color:var(--muted);font-size:12px}
+.stl-preview>canvas{animation:canvas-pulse 1.5s ease-in-out infinite}.cadpad-rebuilding{animation:canvas-pulse 2.6s ease-in-out infinite}@keyframes canvas-pulse{0%,100%{opacity:1}50%{opacity:.65}}@media(prefers-reduced-motion:reduce){.stl-preview>canvas,.cadpad-rebuilding{animation:none}}
 
 .app-alert-dialog details{position:relative}.app-alert-copy{position:absolute;top:0;right:0;min-height:24px;padding:2px 10px;font-size:11px}
