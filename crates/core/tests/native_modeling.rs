@@ -1723,6 +1723,12 @@ async fn native_project_thumbnails_render_without_python() {
     )
     .await;
     let revision = first.resulting_revision.unwrap();
+    // Before saving there is no disk build fallback. Use the existing buffers.
+    let live = core
+        .project_mesh_thumbnail(&opened.workspace_id, "thumb.cadpad#$native/tower", 64)
+        .await
+        .unwrap();
+    assert_eq!(live["size"], 64);
     let directory = temp.path().join("thumb-project");
     core.save_project_folder(&opened.workspace_id, &revision, Some(directory.clone()))
         .await

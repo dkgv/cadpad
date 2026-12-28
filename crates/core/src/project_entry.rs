@@ -1195,7 +1195,7 @@ impl Core {
                 &fingerprint,
                 asset.as_deref(),
                 &overrides,
-                inputs.clone(),
+                inputs,
                 directory,
                 &progress,
             )
@@ -1227,7 +1227,7 @@ impl Core {
         fingerprint: &str,
         asset: Option<&str>,
         overrides: &std::collections::BTreeMap<String, String>,
-        inputs: crate::Inputs,
+        inputs: &Inputs,
         directory: PathBuf,
         progress: &(dyn Fn(Value) + Send + Sync),
     ) -> Result<Value> {
@@ -1335,7 +1335,7 @@ impl Core {
         fingerprint: &str,
         asset: Option<&str>,
         entry: &str,
-        inputs: Inputs,
+        inputs: &Inputs,
     ) -> Result<Arc<Plan>> {
         let key = serde_json::to_string(&(fingerprint, asset, entry))?;
         let cell = {
@@ -1354,6 +1354,7 @@ impl Core {
         };
         let entry = entry.to_owned();
         cell.get_or_try_init(|| async move {
+            let inputs = inputs.clone();
             tokio::task::spawn_blocking(move || {
                 let source = inputs.files.get(&entry).ok_or_else(|| {
                     Error::domain(
@@ -1595,11 +1596,19 @@ impl Core {
                 let adapter_match = generated.as_ref().is_some_and(|(e, gb)| {
                     e == entry && builder.is_none_or(|b| b == "$file" || gb == b)
                 });
+                // Native occurrences have no Python builder_function. Their buffers
+                // include rotation but omit translation, which is fine for a
+                // centered part preview. Assemblies still need world placement.
+                let native_part = builder == Some("$native")
+                    && part_name.is_some()
+                    && rev.inputs.entry_point == entry
+                    && crate::native::project::is_native_path(entry);
                 for part in parts {
                     let file_match = adapter_match
                         || part["source"]["file"].as_str() == Some(entry)
                         || rev.inputs.entry_point == entry;
-                    let builder_match = adapter_match
+                    let builder_match = native_part
+                        || adapter_match
                         || builder.is_none_or(|b| {
                             b == "$file" || part["builder_function"].as_str() == Some(b)
                         });
