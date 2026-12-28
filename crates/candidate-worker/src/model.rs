@@ -626,18 +626,20 @@ impl WorkerState {
             .get("instance_id")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let mut parts = Map::new();
-        for occurrence in &model.occurrences {
-            if !only.is_empty()
-                && occurrence.name != only
-                && occurrence.occurrence_id != only
-            {
-                continue;
-            }
+        let occurrences: Vec<_> = model
+            .occurrences
+            .iter()
+            .filter(|item| only.is_empty() || item.name == only || item.occurrence_id == only)
+            .collect();
+        let encoded = try_map_parallel(&occurrences, |occurrence| {
             let triangles = world_triangles(&occurrence.shape, occurrence.pose);
-            let bytes = stl_binary(&triangles);
-            parts.insert(occurrence.name.clone(), json!(base64_encode(&bytes)));
-        }
+            Ok(json!(base64_encode(&stl_binary(&triangles))))
+        })?;
+        let parts: Map<_, _> = occurrences
+            .iter()
+            .map(|occurrence| occurrence.name.clone())
+            .zip(encoded)
+            .collect();
         Ok(json!({"parts": Value::Object(parts)}))
     }
 
