@@ -190,7 +190,7 @@ test('model inspector preserves part selection, exact properties and visibility 
   assert.ok(harness.viewer.some(call=>call[0]==='select'&&call[1]==='rail'));
   await click(button('Inspect'));
   assert.match(document.querySelector('.property-grid').textContent,/6[,.]000/);
-  assert.equal(document.querySelector('.technical-details').open,false);
+  assert.equal(document.querySelector('.technical-details'),null);
   await click(document.querySelector('[aria-label="Hide rail"]'));
   assert.ok(harness.viewer.some(call=>call[0]==='visible'&&call[1]==='rail'&&call[2]===false));
   assert.ok(document.querySelector('[aria-label="Show rail"]'));

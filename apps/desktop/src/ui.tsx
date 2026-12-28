@@ -82,9 +82,9 @@ export function PropertySummary({inspection}:{inspection:Inspection|null}){
   const bounds=entity.bounds as {size?:number[]}|undefined;
   const type=entity.surface_type||entity.curve_type||entity.kind;
   const format=(n:number,power:1|2|3=1)=>fromMm(n,unit,power).toLocaleString(undefined,{maximumFractionDigits:unit==='in'?5:4});
-  return <><dl className="property-grid">
+  return <dl className="property-grid">
     {typeof type==='string'&&<><dt>Geometry</dt><dd>{humanLabel(type.toLowerCase())}</dd></>}
     {bounds?.size?.map((value,index)=><div className="property-pair" key={index}><dt>{['Width','Depth','Height'][index]}</dt><dd>{format(value)} <small>{unitSymbol(unit)}</small></dd></div>)}
     {fields.map(([key,label,power])=>typeof entity[key]==='number'&&<div className="property-pair" key={key}><dt>{label}</dt><dd>{format(entity[key],power)} <small>{unitSymbol(unit,power)}</small></dd></div>)}
-  </dl><details className="technical-details"><summary>All geometry properties</summary><pre className="properties">{JSON.stringify(inspection,null,2)}</pre></details></>;
+  </dl>;
 }
