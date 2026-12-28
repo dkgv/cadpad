@@ -79,7 +79,6 @@ before(async()=>{
         `export function stlPreviewViewport(container,onFrame){return {add(chunk){(globalThis.__cadpadUiHarness.previewChunks??=[]).push(chunk.byteLength);onFrame();},dispose(){globalThis.__cadpadUiHarness.previewDisposed=true;}};}`:
         `export {sceneEntity,sameEntity,referenceLetter} from ${JSON.stringify(path.join(repo,'packages/viewer/src/entities.ts'))};
          export {selectedAnchor,selectedCircle} from ${JSON.stringify(path.join(repo,'packages/viewer/src/references.ts'))};
-         export {recordedFrameAt,partMotion} from ${JSON.stringify(path.join(repo,'packages/viewer/src/motion.ts'))};
          export {dimensionText} from ${JSON.stringify(path.join(repo,'packages/viewer/src/dimension-display.ts'))};
          export {diffSurfaces} from ${JSON.stringify(path.join(repo,'packages/viewer/src/review-diff.ts'))};
          export const modelDimensions=model=>model.annotations||[];
@@ -90,6 +89,7 @@ before(async()=>{
            hasScene(workspace,revision){return this.presented?.workspace===workspace&&this.presented?.revision===revision;} sceneState(workspace,revision){return this.logical?.workspace===workspace&&this.logical?.revision===revision?{hidden:[...this.hidden],selection:this.selection}:null;} cancelLoad(){this.sequence=(this.sequence||0)+1;} suspend(){this.cancelLoad();this.presented=null;this.call('suspend');} call(name,...args){globalThis.__cadpadUiHarness.viewer.push([name,...args]);}
            setStatusContainer(...a){this.call('statusContainer',...a);} setLengthUnit(...a){this.call('lengthUnit',...a);} setGrid(...a){this.call('grid',...a);} setDimensions(...a){this.call('dimensions',...a);} setRuler(...a){this.call('ruler',...a);} dismissRuler(){return false;} setTransparent(...a){this.call('transparent',...a);} redraw(){this.call('redraw');} setMotion(...a){} setSelectionMode(...a){this.call('selectionMode',...a);} setFillSelection(...a){this.call('fillSelection',...a);} setManipulation(...a){this.call('manipulation',...a);} setReview(diff){this.review=diff;this.call('review',diff);} dispose(){this.cancelLoad();this.presented=null;this.logical=null;this.call('dispose');}
            beginFacePicking(faces,pick,mode='face'){this.facePickMode=mode;this.faceBadges=faces;const click=(entity,keepPicking=false)=>{const picked=pick(entity,keepPicking);if(this.pickFace===click)this.faceBadges=picked;};this.pickFace=click;return ()=>{this.pickFace=null;this.faceBadges=[];};}
+           showMotion(plan,time){this.call('motion',plan,time);}
            setCallouts(callouts,options){this.call('callouts',callouts,options);return [];}
            selectEntity(entity){this.selection=entity;this.call('selectEntity',entity);} setReferences(...a){this.references=a[0];this.referenceLabels=a[2];this.call('references',...a);} select(...a){this.selection=a[0]?{revision:this.presented?.revision,instance_id:a[0],entity_id:'part:0'}:null;this.call('select',...a);} setVisible(...a){a[1]?this.hidden.delete(a[0]):this.hidden.add(a[0]);this.call('visible',...a);} view(...a){this.call('view',...a);} cameraQuaternion(){return [0,0,0,1];} capture(){globalThis.__cadpadUiHarness.captureCalls=(globalThis.__cadpadUiHarness.captureCalls||0)+1;const drawn=globalThis.__cadpadUiHarness.capture?.(this);if(drawn)return drawn;throw new Error('Unexpected fixture capture');} resetView(){this.call('fit');} setAdvancedTools(...a){this.call('advanced',...a);} previewCoordinate(...a){this.call('preview',...a);}
          }`}));
@@ -683,16 +683,6 @@ test('creating a requirement opens a new conversation instead of reusing the ope
   assert.ok(harness.calls.some(([name,args])=>name==='agent_chat'&&args.action==='new'),'The open chat is not reused');
   assert.equal(harness.calls.findLast(([name])=>name==='agent_start')[1].chatId,'chat-2');
 });
-test('recording notifications from another actor refresh the focused document',async()=>{
-  harness.project.dirty=false;
-  await act(async()=>{harness.menu.onmessage('save');await new Promise(resolve=>setTimeout(resolve,10));});
-  assert.equal(document.querySelector('.document-edited'),null);
-  harness.project.dirty=true;
-  harness.project.recordings=[{id:'external',name:'External motion',revision:'r1',source_mode:'manipulate',frame_count:2,duration_s:1,capacity_reached:false}];
-  await act(async()=>{harness.activity.onmessage({workspace_id:'workspace-1',kind:'recordings_changed'});await new Promise(resolve=>setTimeout(resolve,10));});
-  assert.equal(document.querySelector('.document-edited').textContent,'Edited');
-});
-
 test('native menus dispatch advanced tools, document actions and independent panels',async()=>{
   assert.equal(document.querySelector('.app-header select'),null,'Document title must use a native menu rather than an HTML dropdown');
   assert.equal(document.querySelector('[aria-label="Switch workspace"]'),null);
@@ -2044,6 +2034,84 @@ test('point_out labels the canvas, and its link in a reply shows that geometry a
   await click(links[1]);
   assert.equal(drawn().length,count);
   assert.match(document.body.textContent,/changed since this reply/);
+});
+test('show_motion plays in the canvas, and its link in a reply plays it again',async()=>{
+  const plan={id:'0123456789abcdef',workspace_id:'workspace-1',revision:'r1',title:'Lid opening',assumed:true,duration_s:2,
+    steps:[{label:'Lid swings open',start_s:0,end_s:1,axes:[]},{label:'Latch slides',start_s:1,end_s:2,axes:[]}],
+    frames:[{time_s:0,poses:{}},{time_s:2,poses:{}}]};
+  const original=harness.invoke.bind(harness);
+  harness.invoke=async(command,args)=>{
+    if(command==='replay_motion'){harness.calls.push([command,args]);if(args.id!==plan.id)throw {code:'STALE_ENTITY',message:'The model changed since this motion was made'};return plan;}
+    if(command!=='agent_conversation')return original(command,args);
+    return {
+      active_chat_id:'motion-chat',chats:[{id:'motion-chat',title:'Motion',message_count:2}],turn:null,
+      messages:[{role:'user',text:'how does it open?'},{role:'assistant',text:'[Lid opening](cadpad:motion/0123456789abcdef), [older](cadpad:motion/fedcba9876543210), not [this](cadpad:motion/../x).'}],
+    };
+  };
+  await act(async()=>root.unmount());
+  root=createRoot(document.getElementById('root'));
+  await act(async()=>{root.render(React.createElement(App));});await flush(30);
+  await act(async()=>harness.agent.onmessage({kind:'refresh'}));await flush();
+  const shown=()=>harness.viewer.filter(([name])=>name==='motion');
+  const banner=()=>document.querySelector('.motion-banner');
+  const entity={revision:'r1',instance_id:'base',entity_id:'face:1'};
+  await act(async()=>harness.view.onmessage({id:'point',workspace_id:'workspace-1',revision:'r1',command:'point_out',arguments:{marks:[{label:'foot',entities:[entity]}]}}));await flush();
+  await act(async()=>harness.view.onmessage({id:'move',workspace_id:'workspace-1',revision:'r1',command:'show_motion',arguments:{plan}}));await flush();
+  const reply=harness.calls.findLast(([name,args])=>name==='complete_view'&&args.requestId==='move')[1].reply;
+  assert.deepEqual(reply,{data:{workspace_id:'workspace-1',revision:'r1'}});
+  assert.equal(document.querySelector('.clear-callouts'),null,'the movement takes the place of the labels');
+  assert.equal(shown().at(-1)[1],plan);
+  assert.match(banner().textContent,/Assumed movement/);
+  await setValue(banner().querySelector('input[type=range]'),'1.5');
+  assert.equal(shown().at(-1)[2],1.5);
+  assert.match(banner().textContent,/Latch slides2\/2/);
+  assert.equal(banner().querySelector('.motion-play').getAttribute('aria-label'),'Play','scrubbing pauses');
+  await act(async()=>window.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true})));
+  assert.equal(banner(),null);
+  assert.equal(shown().at(-1)[1],null,'the parts go back');
+  const links=[...document.querySelectorAll('.chat-message.assistant button.is-motion')];
+  assert.deepEqual(links.map(link=>link.textContent),['Lid opening','older']);
+  await click(links[0]);await flush();
+  assert.ok(banner());
+  assert.deepEqual(harness.calls.findLast(([name])=>name==='replay_motion')[1],{workspace:'workspace-1',id:plan.id});
+  await click(document.querySelector('.close-motion'));
+  await click(links[1]);await flush();
+  assert.equal(banner(),null);
+  assert.match(document.body.textContent,/changed since this motion was made/);
+});
+test('the Movements menu plays a movement of the open model',async()=>{
+  const button=()=>document.querySelector('.movement-picker');
+  assert.equal(button(),null,'no movements, no button');
+  const plan={id:'joint:lid',workspace_id:'workspace-1',revision:'r1',title:'Lid',assumed:false,duration_s:1,
+    steps:[{label:'To one end',start_s:0,end_s:1,axes:[]}],frames:[{time_s:0,poses:{}},{time_s:1,poses:{}}]};
+  const original=harness.invoke.bind(harness);
+  let removed=false;
+  harness.invoke=async(command,args)=>{
+    if(command==='list_motions')return {workspace_id:'workspace-1',revision:'r1',motions:[...(removed?[]:[{id:'0123456789abcdef',title:'Lid opening',source:'saved'}]),{id:plan.id,title:plan.title,source:'joint'}]};
+    if(command==='hide_motion'){harness.calls.push([command,args]);removed=true;return;}
+    if(command==='replay_motion'){harness.calls.push([command,args]);return plan;}
+    return original(command,args);
+  };
+  await act(async()=>root.unmount());
+  root=createRoot(document.getElementById('root'));
+  await act(async()=>{root.render(React.createElement(App));});await flush(30);
+  const menu=()=>document.querySelector('.movement-menu'),titles=()=>[...menu().querySelectorAll('[role=menuitem]')].map(item=>item.textContent);
+  await click(button());
+  assert.deepEqual(titles(),['Lid opening','Lid']);
+  assert.equal(menu().querySelectorAll('.movement-remove').length,1,'a joint belongs to the model');
+  await click(menu().querySelectorAll('[role=menuitem]')[1]);await flush();
+  assert.equal(menu(),null);
+  assert.deepEqual(harness.calls.findLast(([name])=>name==='replay_motion')[1],{workspace:'workspace-1',id:plan.id});
+  assert.ok(document.querySelector('.motion-banner'));
+  assert.equal(document.querySelector('.motion-play').getAttribute('aria-label'),'Pause','it plays on its own');
+  assert.ok(button().classList.contains('active'));
+  await click(button());
+  await click(menu().querySelector('.movement-remove'));await flush();
+  assert.deepEqual(harness.calls.findLast(([name])=>name==='hide_motion')[1],{workspace:'workspace-1',id:'0123456789abcdef'});
+  assert.deepEqual(titles(),['Lid'],'the menu stays open without the removed row');
+  await act(async()=>document.activeElement.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true})));
+  assert.equal(menu(),null);
+  assert.ok(document.querySelector('.motion-banner'),'Escape closes only the menu, and removing does not stop what is playing');
 });
 test('inline folder mentions render in the message text without repeating a summary chip at the end',async()=>{
   const original=harness.invoke.bind(harness);
@@ -5159,6 +5227,56 @@ test('open_model switches the canvas to the file the assistant names',async()=>{
   assert.equal(canvasTabs().find(tab=>tab.getAttribute('aria-selected')==='true')?.textContent,'knob.stl');
   const reply=harness.calls.find(([name,sent])=>name==='complete_view'&&sent.requestId==='open-knob')[1].reply;
   assert.deepEqual(reply.data,{workspace_id:'workspace-1',entry:'knob.stl',builder:'$file'});
+  harness.invoke=original;
+});
+
+test('show_motion and point_out bring the tab of their model to the front',async()=>{
+  const original=harness.invoke.bind(harness);
+  const views=new Map();
+  const plan={id:'0123456789abcdef',workspace_id:'view-knob-stl',revision:'r1',title:'Knob turns',assumed:true,duration_s:1,
+    steps:[{label:'Turn',start_s:0,end_s:1,axes:[]}],frames:[{time_s:0,poses:{}},{time_s:1,poses:{}}]};
+  harness.invoke=async(command,args)=>{
+    if(command==='replay_motion')return plan;
+    if(command==='open_project_model'){
+      const project=fixture();
+      project.workspace_id=`view-${args.entry.replace(/[^\w]+/g,'-')}`;
+      project.model_parent='workspace-1';
+      project.saved_revision=project.revision;
+      project.model_entry={entry:args.entry,builder:args.builder};
+      views.set(project.workspace_id,structuredClone(project));
+      return {project:structuredClone(project),job:{id:'open-mesh',state:'succeeded',diagnostics:{}}};
+    }
+    if(command==='project'&&views.has(args.workspace))return structuredClone(views.get(args.workspace));
+    if(command==='check_external')return {revision:'r1',changed:false,fingerprint:'same',changes:{},model_entry:views.get(args.workspace)?.model_entry??null};
+    return original(command,args);
+  };
+  const open=async entry=>{await act(async()=>harness.view.onmessage({id:`open-${entry}`,workspace_id:'workspace-1',revision:'r1',command:'open_model',arguments:{entry,builder:'$file'}}));await flush(40);};
+  const front=()=>canvasTabs().find(tab=>tab.getAttribute('aria-selected')==='true')?.textContent;
+  const reply=id=>harness.calls.findLast(([name,sent])=>name==='complete_view'&&sent.requestId===id)?.[1].reply;
+  const settle=async done=>{for(let i=0;i<60&&!done();i++)await act(async()=>{await new Promise(resolve=>setTimeout(resolve,25));});};
+  await mountWorkbench();await flush(20);
+  await open('knob.stl');
+  await open('other.stl');
+  assert.equal(front(),'other.stl');
+  await act(async()=>harness.view.onmessage({id:'turn',workspace_id:'view-knob-stl',revision:'r1',command:'show_motion',arguments:{plan}}));
+  await settle(()=>reply('turn'));
+  assert.deepEqual(reply('turn'),{data:{workspace_id:'view-knob-stl',revision:'r1'}});
+  assert.equal(front(),'knob.stl');
+  assert.match(document.querySelector('.motion-banner').textContent,/Assumed movement/);
+  await open('other.stl');
+  await act(async()=>harness.view.onmessage({id:'point',workspace_id:'view-knob-stl',revision:'r1',command:'point_out',arguments:{marks:[{label:'grip',entities:[{revision:'r1',instance_id:'base',entity_id:'face:1'}]}]}}));
+  await settle(()=>reply('point'));
+  assert.deepEqual(reply('point').data?.missing,[]);
+  assert.equal(front(),'knob.stl');
+  // A link in the chat plays in the model it belongs to, whichever tab is in front.
+  await open('other.stl');
+  await act(async()=>window.dispatchEvent(new dom.window.CustomEvent('cadpad-motion',{detail:{id:plan.id,label:'Knob turns'},cancelable:true})));
+  await settle(()=>front()==='knob.stl'&&document.querySelector('.motion-banner'));
+  assert.equal(front(),'knob.stl');
+  assert.ok(document.querySelector('.motion-banner'));
+  await act(async()=>harness.view.onmessage({id:'closed',workspace_id:'view-gone-stl',revision:'r1',command:'show_motion',arguments:{plan}}));
+  await settle(()=>reply('closed'));
+  assert.match(reply('closed').error.message,/Call open_model with this workspace_id/);
   harness.invoke=original;
 });
 

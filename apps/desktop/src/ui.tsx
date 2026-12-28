@@ -1,7 +1,7 @@
 import type {Inspection} from '@cadpad/viewer';
 import {fromMm,unitSymbol,useLengthUnit} from './units';
 
-export type IconName='chat'|'search'|'trash'|'cube'|'model'|'viewIso'|'viewFront'|'viewTop'|'viewRight'|'sparkles'|'measure'|'dimensions'|'ruler'|'grid'|'seeThrough'|'motion'|'settings'|'undo'|'export'|'save'|'eye'|'eyeOff'|'fit'|'chevron'|'close'|'arrowUp'|'plus'|'extrude'|'sliders'|'keyboard'|'recordings'|'tests'|'folder'|'file'|'import'|'physics'|'history'|'edit'|'splitRight'|'splitDown'|'chain'|'image'|'scope'|'isolate'|'thumbsUp'|'thumbsDown'|'user'|'fork';
+export type IconName='chat'|'search'|'trash'|'cube'|'model'|'viewIso'|'viewFront'|'viewTop'|'viewRight'|'sparkles'|'measure'|'dimensions'|'ruler'|'grid'|'seeThrough'|'motion'|'play'|'pause'|'settings'|'undo'|'export'|'save'|'eye'|'eyeOff'|'fit'|'chevron'|'close'|'arrowUp'|'plus'|'extrude'|'sliders'|'keyboard'|'tests'|'folder'|'file'|'import'|'physics'|'history'|'edit'|'splitRight'|'splitDown'|'chain'|'image'|'scope'|'isolate'|'thumbsUp'|'thumbsDown'|'user'|'fork';
 const cameraCube=['M12 2.5 22 8v9L12 22.5 2 17V8Z','M2 8l10 5.5L22 8','M12 13.5v9'];
 const cameraFaces:Partial<Record<IconName,string>>={
   viewIso:'M12 2.5 22 8v9L12 22.5 2 17V8Z',
@@ -31,6 +31,7 @@ const paths:Record<IconName,string[]>={
   grid:['M3 3h18v18H3Z','M3 9h18','M3 15h18','M9 3v18','M15 3v18'],
   seeThrough:['M4 4h11v11H4Z','M9 9h11v11H9Z'],
   motion:['M2 21h6','M5 19v2','M7 17a2 2 0 1 0-4 0 2 2 0 0 0 4 0','M14 6a2 2 0 1 0-4 0 2 2 0 0 0 4 0','M21 11a2 2 0 1 0-4 0 2 2 0 0 0 4 0','m6.1 15.3 4.8-7.6','m13.7 7.2 3.6 2.6','M19 13v4m-2 0h4'],
+  play:['M7 4.5v15l12-7.5Z'],pause:['M8.5 5v14','M15.5 5v14'],
   settings:['M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8','m10 3-.5 2-2 1L5.5 5 3 9l1.5 1.5v3L3 15l2.5 4 2-1 2 1 .5 2h5l.5-2 2-1 2 1 2.5-4-1.5-1.5v-3L22 9l-2.5-4-2 1-2-1L15 3Z'],
   undo:['M4 9h10a6 6 0 0 1 0 12h-3','m8 5-4 4 4 4'],
   fork:['M6 3v12','M9 18a3 3 0 1 0-6 0 3 3 0 0 0 6 0','M21 6a3 3 0 1 0-6 0 3 3 0 0 0 6 0','M18 9a9 9 0 0 1-9 9'],
@@ -45,7 +46,6 @@ const paths:Record<IconName,string[]>={
   chevron:['m8 5 7 7-7 7'],close:['m6 6 12 12','M18 6 6 18'],arrowUp:['M12 19V5','m6 11 6-6 6 6'],plus:['M12 5v14','M5 12h14'],
   // A flat profile pulled upwards.
   extrude:['m12 11 8 4-8 4-8-4Z','M12 11V3','m9 6 3-3 3 3'],
-  recordings:['M4 4h16v16H4Z','M4 8h16','M4 16h16','M8 4v4m8-4v4M8 16v4m8-4v4','m10 10 4 2-4 2Z'],
   edit:['m15 4 5 5','M4 16 16 4a2.1 2.1 0 0 1 3 3L7 19l-4 1Z'],
   history:['M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.7 2.7L3 8','M3 3v5h5','M12 7v5l3 2'],
   physics:['M10 7a3 3 0 1 0-6 0 3 3 0 0 0 6 0','M17 3v13','m13 12 4 4 4-4','M3 21h18'],

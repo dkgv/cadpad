@@ -18,12 +18,13 @@ import {shareRenderBuffers,revisionRenderBuffers} from './render-buffers';
 import {PickGeometry,scenePicking,pickTopology,pickTopologyInRect,pickEdgeSnap,RULER_SNAP_PIXELS,type SelectionMode,type MeshBuffers} from './picking';
 import {closestSegments,closestTriangles,edgeSoup,faceSoup,type MeasureSpan} from './measure';
 export type {SelectionMode} from './picking';
-import { partMotion, manipulationJoint, interpolateSimulation, previewJoint, applyRequirementMoves, sliderDelta, hingeDelta, unwrapStep, pathCoordinate, sliderScreenMap, hingeScreenMap, type MotionSnapshot, type JointState, type Ray, type RequirementMove, type Pose } from './motion';
+import { interpolateSimulation, applyRequirementMoves, type MotionSnapshot, type RequirementMove, type Pose } from './motion';
 export type {MotionSnapshot,JointState} from './motion';
-export {recordedFrameAt,partMotion} from './motion';
 export {selectedAnchor,selectedCircle} from './references';
 export type {Inspection} from './references';
 import {framedZoom,projectedHalfExtent} from './fit-zoom';
+import {motionOverlay,motionPosesAt,motionStepAt,type MotionPlan} from './motion-track';
+export type {MotionPlan} from './motion-track';
 import {mountOverlay,seatMatrix,type MountSeat} from './mount-overlay';
 import {placeCallouts} from './callout-layout';
 import {GroundGrid} from './ground-grid';
@@ -40,7 +41,7 @@ export interface Entity { revision: string; instance_id: string; entity_id: stri
 /** `additive` is a ⌘/Ctrl click that adds or removes a reference; `marquee` is Shift+drag rectangle selection (Bambu-style); `fill` batches a face region or a tangent edge chain; `mode` is a pick-mode change. */
 export type SelectOrigin='replacement'|'additive'|'marquee'|'marquee-add'|'fill'|'fill-add';
 export type SelectHandler=(entity:Entity|null,origin?:SelectOrigin,batch?:Entity[])=>void;
-type HighlightKind='capture'|'hover'|'selected'|'reference'|'motion'|'measure'|'suggest'|'parameter'|'callout';
+type HighlightKind='capture'|'hover'|'selected'|'reference'|'measure'|'suggest'|'parameter'|'callout';
 type SurfaceHit={instance:string;local:THREE.Vector3;world:THREE.Vector3};
 type RulerAnchor={kind:'face'|'edge';entity:Entity}|{kind:'point';point:SurfaceHit};
 type RulerReading={kind:'face'|'edge'|'point';start:{instance:string;local:THREE.Vector3};end:{instance:string;local:THREE.Vector3};entities?:[Entity,Entity]};
@@ -138,7 +139,6 @@ export class CadViewport {
   private host = document.createElement('div');
   private overlay = document.createElement('div');
   private hoverStatusElement:HTMLElement|null=null;
-  private motionStatusElement:HTMLElement|null=null;
   private annotationGroup = new THREE.Group();
   private groundGrid: GroundGrid;
   /** View shift for an opened mesh, so file coordinates land on the origin. */
@@ -155,6 +155,8 @@ export class CadViewport {
   private drawnWidth=0;
   private drawnHeight=0;
   private parts: Part[] = [];
+  /** A movement on show; the model's own pose is untouched. */
+  private shownMotion:{plan:MotionPlan;time:number;overlay:ReturnType<typeof motionOverlay>}|null=null;
   private mountDrawing:{group:THREE.Group;dispose():void}|null=null;
   private paths = new Map<string, Part>();
   private instancePaths = new Map<string,string>();
@@ -231,9 +233,6 @@ export class CadViewport {
   private facePicker:{pick:(entity:Entity,keepPicking:boolean)=>FaceBadge[];faces:FaceBadge[];mode:SelectionMode}|null=null;
   private motion:MotionSnapshot|null=null;
   private simulationFrame:number|null=null;
-  private manipulate=false;
-  private onJointTarget:(joint:string,coordinate:number,unit:string,commit:boolean)=>void=()=>{};
-  private drag:{pointer:number;joint:JointState;startRay:Ray;startX:number;lastX:number;pathStart:number;mmPerPixel:number;lastRaw:number;angle:number;target:number;screenMap:boolean}|null=null;
   private marquee:{pointer:number;startX:number;startY:number;currentX:number;currentY:number;active:boolean;additive:boolean}|null=null;
   private marqueeElement=document.createElement('div');
   private pressMarker=document.createElement('div');
@@ -376,9 +375,6 @@ export class CadViewport {
   setStatusContainer(container:HTMLElement){
     this.hoverStatusElement??=this.host.querySelector<HTMLElement>('.tcv_status_line');
     if(this.hoverStatusElement)container.appendChild(this.hoverStatusElement);
-    this.motionStatusElement??=document.createElement('span');
-    this.motionStatusElement.className='motion-hover-status';
-    container.prepend(this.motionStatusElement);this.updateMotionStatus(null);
   }
 
   hasScene(workspace:string,revision:string){return this.presented&&workspace===this.pickingWorkspace&&revision===this.revision;}
@@ -431,7 +427,7 @@ export class CadViewport {
     if(this.presented){this.rememberCamera();this.rememberFrame();}
     this.suspended=true;this.presented=false;this.orbitPivot.end();this.cancelLoad();this.cancelCameraFrame();
     this.clearRebuildIndicator();
-    this.clearPressMarker();this.cancelDrag();this.cancelSimulationFrame();this.cancelHover();
+    this.clearPressMarker();this.cancelSimulationFrame();this.cancelHover();
     this.hovered=null;this.parameterTargets=null;this.clearHighlights();this.releaseHoverOverlay();this.clearBadges();this.clearCalloutTags();this.clearAnnotations();this.clearReview();
     this.groundGrid.mesh.removeFromParent();
     this.renderStorage?.dispose();this.renderStorage=null;
@@ -455,7 +451,7 @@ export class CadViewport {
     if(this.presented){this.rememberCamera();this.rememberFrame();}
     this.clearRebuildIndicator();
     this.contextLost=true;this.presented=false;this.orbitPivot.end();this.cancelLoad();this.cancelCameraFrame();
-    this.clearPressMarker();this.cancelDrag();this.cancelSimulationFrame();this.cancelHover();this.hovered=null;
+    this.clearPressMarker();this.cancelSimulationFrame();this.cancelHover();this.hovered=null;
     if(this.viewer.hasAnimationLoop)this.viewer.toggleAnimationLoop(false);
     this.parameterTargets=null;this.clearHighlights();this.clearBadges();this.clearAnnotations();this.clearReview();
     this.onGraphics('lost');
@@ -526,6 +522,7 @@ export class CadViewport {
     this.clearRebuildIndicator();
     this.presented=false;this.orbitPivot.end();this.zoomAnchor=null;this.cancelCameraFrame();
     this.clearHighlights();this.clearBadges();this.clearCalloutTags();this.cancelHover();
+    this.clearShownMotion();
     // Face and edge ids belong to one revision, so a callout never moves to a new one.
     if(revision!==this.revision||workspace!==this.pickingWorkspace)this.callouts=[];
     if(revision!==this.revision||workspace!==this.pickingWorkspace)this.parameterTargets=null;
@@ -548,7 +545,7 @@ export class CadViewport {
     this.pickGeometry = picking;
     this.pickingPool=preparePicking;this.pickingWorkspace=workspace;
     this.revision = revision;
-    this.clearPressMarker();this.cancelDrag();this.cancelSimulationFrame();if(!preserve)this.motion=null;
+    this.clearPressMarker();this.cancelSimulationFrame();if(!preserve)this.motion=null;
     this.selectedEntity=retainedSelection;this.selected=retainedSelection?.instance_id??null;this.hovered=null;
     if(clearSelection)this.onSelect(null,'replacement');
     this.visible = new Set(model.parts.filter(part=>!hidden.has(part.instance_id)).map(part=>part.instance_id));
@@ -594,7 +591,7 @@ export class CadViewport {
     for(const [path,part] of this.paths)if(!this.visible.has(part.instance_id))setRenderedVisibility(this.viewer,path,false);
     if(!this.repairCamera)this.frameVisible();
     this.highlight(this.selectedEntity,false);
-    this.drawMotionHints();
+    
     this.drawReferences();
     this.drawParameterHighlight();
     this.drawCallouts();
@@ -609,11 +606,6 @@ export class CadViewport {
     this.repairCamera=null;
   }
 
-  private ray(event:PointerEvent):Ray{
-    const rect = this.viewer.renderer.domElement.getBoundingClientRect();
-    this.raycaster.setFromCamera(new THREE.Vector2((event.clientX-rect.left)/rect.width*2-1, -(event.clientY-rect.top)/rect.height*2+1), this.viewer.camera.getCamera());
-    return {origin:this.raycaster.ray.origin.toArray() as Vec3,direction:this.raycaster.ray.direction.toArray() as Vec3};
-  }
   private pick(event:PointerEvent,mode:SelectionMode=this.selectionMode):Entity|null {
     if(!this.presented)return null;
     const rect=this.viewer.renderer.domElement.getBoundingClientRect();
@@ -687,8 +679,7 @@ export class CadViewport {
       const positions=new Float32Array(vertices*3);let written=0;
       for(const index of indexes)written+=first.geometry.copyOverlay('edge',index,positions.subarray(written*3));
       if(written!==vertices)return;
-      const entity=items[0],capability=this.motion?partMotion(this.motion,entity.instance_id):null;
-      const color=this.manipulate?(capability?.kind==='draggable'?'#0b9b83':capability?.kind==='linked'?'#b88830':'#8591a0'):'#f4c76c';
+      const color='#f4c76c';
       const stroke=strokeGeometry(pairFloats(positions.subarray(0,written*3)));
       this.hoverChain=stroke;this.addHighlight(first.parent,this.overlayStroke(stroke,color,3.2),'hover',false);return;
     }
@@ -709,8 +700,7 @@ export class CadViewport {
     if(written!==vertices)return;
     this.hoverGeometry.setDrawRange(0,written);
     this.hoverAttribute!.clearUpdateRanges();this.hoverAttribute!.addUpdateRange(0,written*3);this.hoverAttribute!.needsUpdate=true;
-    const entity=items[0],capability=this.motion?partMotion(this.motion,entity.instance_id):null;
-    const color=this.manipulate?(capability?.kind==='draggable'?'#0b9b83':capability?.kind==='linked'?'#b88830':'#8591a0'):'#f4c76c';
+    const color='#f4c76c';
     const opacity=kind==='face'?0.38:0.22;
     const material=this.cachedMaterial(`fill:${color}:${opacity}`,()=>new THREE.MeshBasicMaterial({color,transparent:true,opacity,depthWrite:false,side:THREE.DoubleSide,polygonOffset:true,polygonOffsetFactor:-2,polygonOffsetUnits:-2}));
     if(!this.hoverMesh){this.hoverMesh=new THREE.Mesh(this.hoverGeometry,material);this.hoverMesh.raycast=()=>{};this.hoverMesh.frustumCulled=false;}
@@ -747,9 +737,8 @@ export class CadViewport {
   /** Draws one entity and returns its part-local center for badge placement. */
   private drawEntity(entity:Entity|null,kindOf:HighlightKind,tint?:string):{parent:THREE.Object3D;anchor:THREE.Vector3}|null{
     const target=this.highlightTarget(entity);if(!target)return null;
-    const {parent,geometry,kind,index}=target,hover=kindOf==='hover',motionHint=kindOf==='motion',suggest=kindOf==='suggest',parameter=kindOf==='parameter',callout=kindOf==='callout';
-    const capability=entity&&this.motion?partMotion(this.motion,entity.instance_id):null;
-    const color=tint??(parameter?'#d0389a':kindOf==='measure'||suggest?'#c45c26':motionHint?'#0b9b83':hover&&this.manipulate?(capability?.kind==='draggable'?'#0b9b83':capability?.kind==='linked'?'#b88830':'#8591a0'):hover?'#f4c76c':'#2484c5');
+    const {parent,geometry,kind,index}=target,hover=kindOf==='hover',suggest=kindOf==='suggest',parameter=kindOf==='parameter',callout=kindOf==='callout';
+    const color=tint??(parameter?'#d0389a':kindOf==='measure'||suggest?'#c45c26':hover?'#f4c76c':'#2484c5');
     const mesh=geometry.overlay(kind,index);if(!mesh)return null;
     // Hover is a per-frame preview across potentially tens of thousands of
     // surfaces. Anchors and boundary strokes are only consumed by committed
@@ -761,10 +750,10 @@ export class CadViewport {
       this.addHighlight(parent,this.overlayStroke(stroke,color,suggest?2:kind==='edge'?3.2:2.2),kindOf,false);
       return {parent,anchor};
     }
-    const opacity=parameter||callout?(kind==='face'?0.7:0.32):suggest?0.18:kindOf==='measure'?0.42:motionHint?0.10:kind==='face'?(hover?0.38:0.5):(hover?0.22:0.32);
+    const opacity=parameter||callout?(kind==='face'?0.7:0.32):suggest?0.18:kindOf==='measure'?0.42:kind==='face'?(hover?0.38:0.5):(hover?0.22:0.32);
     const material=this.cachedMaterial(`fill:${color}:${opacity}`,()=>new THREE.MeshBasicMaterial({color,transparent:true,opacity,depthWrite:false,side:THREE.DoubleSide,polygonOffset:true,polygonOffsetFactor:-2,polygonOffsetUnits:-2}));
     const fill=new THREE.Mesh(mesh,material);
-    fill.renderOrder=motionHint?8:10;this.addHighlight(parent,fill,kindOf,false);
+    fill.renderOrder=10;this.addHighlight(parent,fill,kindOf,false);
     if((parameter||callout)&&kind==='face'){
       // Bores and other covered faces stay readable through the part.
       const through=new THREE.Mesh(mesh,this.cachedMaterial(`through:${color}`,()=>new THREE.MeshBasicMaterial({color,transparent:true,opacity:0.22,depthTest:false,depthWrite:false,side:THREE.DoubleSide})));
@@ -776,22 +765,6 @@ export class CadViewport {
       this.addHighlight(parent,this.overlayStroke(stroke,color,suggest?1.5:(parameter||callout)&&kind==='face'?2.6:kind==='face'?2.2:1.7),kindOf,false);
     }
     return {parent,anchor};
-  }
-  private drawMotionHints(){
-    this.clearHighlights('motion');
-    if(!this.presented||!this.manipulate||!this.motion||this.motion.mode!=='manipulate'||this.motion.playback)return;
-    for(const part of this.parts)if(manipulationJoint(this.motion,part.instance_id))this.drawEntity({revision:this.revision,instance_id:part.instance_id,entity_id:'part:0'},'motion');
-  }
-  private updateMotionStatus(entity:Entity|null){
-    if(this.hoverStatusElement)this.hoverStatusElement.hidden=this.manipulate;
-    const element=this.motionStatusElement;if(!element)return;
-    element.hidden=!this.manipulate;
-    if(!this.manipulate)return;
-    if(!entity||!this.motion){element.textContent='Teal parts can be dragged · fixed parts stay in place';return;}
-    const name=this.parts.find(part=>part.instance_id===entity.instance_id)?.name||entity.instance_id;
-    const capability=partMotion(this.motion,entity.instance_id),joint=capability.joint;
-    const action=joint?.kind==='revolute'?'rotate':joint?.kind==='path'?'move along its track':'slide';
-    element.textContent=capability.kind==='draggable'?`${name} · Drag to ${action}`:capability.kind==='linked'?`${name} · Follows the mechanism · drag a teal part to move it`:`${name} · Fixed · cannot be dragged`;
   }
   private highlight(entity:Entity|null,hover:boolean){
     this.clearHighlights(hover?'hover':'selected');
@@ -947,12 +920,12 @@ export class CadViewport {
   }
   /** Temporarily route clicks of `mode` and badges to a composer without changing the viewport selection. */
   beginFacePicking(faces:FaceBadge[],pick:(entity:Entity,keepPicking:boolean)=>FaceBadge[],mode:SelectionMode='face'){
-    this.cancelDrag();this.cancelMarquee();
+    this.cancelMarquee();
     const picker={faces,pick,mode};
     this.facePicker=picker;
     const refresh=()=>{
       this.cancelHover();this.setHover(null);
-      this.manipulationCursor(this.manipulate?'grab':'');
+      this.updateCursor();
       this.highlight(this.selectedEntity,false);
       if(this.presented)this.viewer.update(true);
     };
@@ -1042,11 +1015,11 @@ export class CadViewport {
   };
   private setHover(entity:Entity|null,paint=()=>this.viewer.update(true,false)){
     if(entity?.instance_id===this.hovered?.instance_id&&entity?.entity_id===this.hovered?.entity_id)return;
-    this.hovered=entity;this.updateMotionStatus(entity);this.highlight(!this.facePicker&&(sameEntity(entity,this.selectedEntity)||this.references.some(item=>sameEntity(item,entity)))?null:entity,true);if(this.presented)paint();
+    this.hovered=entity;this.highlight(!this.facePicker&&(sameEntity(entity,this.selectedEntity)||this.references.some(item=>sameEntity(item,entity)))?null:entity,true);if(this.presented)paint();
   }
   private cancelHover(){if(this.hoverFrame!==null)cancelAnimationFrame(this.hoverFrame);this.hoverFrame=null;this.hoverEvent=null;}
-  private pointerLeave=()=>{this.cancelHover();this.setHover(null);this.updateMotionStatus(null);if(!this.drag&&!this.rulerDrag){this.manipulationCursor('');if(!this.marquee)this.clearPressMarker();}};
-  private manipulationCursor(cursor:string){const next=this.facePicker||(this.ruler&&!this.manipulate&&!cursor)?'crosshair':cursor;this.host.style.cursor=next;this.viewer.renderer.domElement.style.cursor=next;}
+  private pointerLeave=()=>{this.cancelHover();this.setHover(null);if(!this.rulerDrag){this.updateCursor();if(!this.marquee)this.clearPressMarker();}};
+  private updateCursor(){const next=this.facePicker||this.ruler?'crosshair':'';this.host.style.cursor=next;this.viewer.renderer.domElement.style.cursor=next;}
 
   private pickInstances(){
     return [...this.paths].filter(([,part])=>this.visible.has(part.instance_id)).flatMap(([path,part])=>{
@@ -1056,14 +1029,14 @@ export class CadViewport {
   }
   private showPressMarker(event:PointerEvent){
     const bounds=this.container.getBoundingClientRect();
-    this.pressedPointer=event.pointerId;this.pressMarker.hidden=false;this.pressMarker.dataset.state='pressed';
+    this.pressedPointer=event.pointerId;this.pressMarker.hidden=false;
     this.pressMarker.style.left=`${event.clientX-bounds.left}px`;this.pressMarker.style.top=`${event.clientY-bounds.top}px`;
   }
   private clearPressMarker(){this.pressedPointer=null;this.pressMarker.hidden=true;}
   private pointerDown = (event: PointerEvent) => {
     if(!this.presented)return;
     if((event.target as Element).closest?.('.dimension-inspect'))return;
-    if(this.drag||this.marquee){event.preventDefault();event.stopPropagation();return;}
+    if(this.marquee){event.preventDefault();event.stopPropagation();return;}
     this.cancelHover();this.setHover(null);
     this.pointerStart = [event.clientX,event.clientY,performance.now()];
     if(!(event.target as Element).closest?.('button,input,select,.tcv_cad_toolbar,.tcv_cad_navigation'))this.showPressMarker(event);
@@ -1076,22 +1049,7 @@ export class CadViewport {
       this.marquee={pointer:event.pointerId,startX:event.clientX,startY:event.clientY,currentX:event.clientX,currentY:event.clientY,active:false,additive:event.metaKey||event.ctrlKey};
       return;
     }
-    if(!this.manipulate||event.button!==0||!this.motion||this.motion.mode!=='manipulate'||this.motion.playback){this.tryRulerDown(event);if(!this.rulerDrag)this.beginOrbit(event);return;}
-    // Move mode owns primary dragging, including misses. Never silently hand a
-    // failed part pick to the camera controller. Topology filters are for inspect.
-    event.preventDefault();event.stopPropagation();
-    const entity=this.pick(event,'part'),joint=entity?manipulationJoint(this.motion,entity.instance_id):null;
-    if(!entity||!joint){this.pressMarker.dataset.state='blocked';this.updateMotionStatus(entity);this.manipulationCursor(entity?'not-allowed':'default');return;}
-    this.updateMotionStatus(entity);
-    this.pressMarker.dataset.state='moving';
-    this.manipulationCursor('grabbing');this.container.setPointerCapture(event.pointerId);
-    const camera=this.viewer.camera.getCamera(),startRay=this.ray(event);
-    const origin=new THREE.Vector3(...joint.origin_mm).project(camera),pixel=origin.clone();
-    pixel.y+=2/Math.max(1,this.viewer.renderer.domElement.clientHeight);
-    const scale=pixel.unproject(camera).distanceTo(origin.unproject(camera));const mmPerPixel=Number.isFinite(scale)&&scale>0?scale:1;
-    const screenMap=joint.kind==='prismatic'?sliderScreenMap(startRay,joint.origin_mm,joint.axis_world):joint.kind==='path'?false:hingeScreenMap(startRay,joint.origin_mm,joint.axis_world);
-    this.drag={pointer:event.pointerId,joint,startRay,startX:event.clientX,lastX:event.clientX,pathStart:joint.path?pathCoordinate(startRay,joint.path.samples,joint.coordinate,0,mmPerPixel):joint.coordinate,mmPerPixel,lastRaw:0,angle:0,target:joint.coordinate,screenMap};
-    this.selectEntity(entity);this.onSelect(entity);
+    this.tryRulerDown(event);if(!this.rulerDrag)this.beginOrbit(event);
   };
   private pointerMove=(event:PointerEvent)=>{
     if(!this.presented)return;
@@ -1115,40 +1073,11 @@ export class CadViewport {
       if(this.marquee.active)this.updateMarqueeElement();
       return;
     }
-    const drag=this.drag;if(!drag){
-      if(event.buttons||(event.target as Element).closest?.('.dimension-inspect')){this.cancelHover();this.setHover(null);return;}
-      this.hoverEvent=event;
-      if(this.hoverFrame===null)this.hoverFrame=requestAnimationFrame(()=>{this.hoverFrame=null;const pointer=this.hoverEvent;this.hoverEvent=null;if(pointer&&!this.disposed&&this.parts.length){
-        const entity=this.facePicker&&pointer.target!==this.viewer.renderer.domElement?null:this.pick(pointer,this.facePicker?this.facePicker.mode:this.manipulate?'part':this.selectionMode);
-        this.setHover(entity);
-        if(this.manipulate)this.manipulationCursor(entity&&this.motion&&manipulationJoint(this.motion,entity.instance_id)?'grab':entity?'not-allowed':'default');
-      }});
-      return;
-    }
-    if(event.pointerId!==drag.pointer)return;
-    event.preventDefault();event.stopPropagation();const ray=this.ray(event),dx=event.clientX-drag.startX;
-    let target=drag.target;
-    if(drag.joint.kind==='path'&&drag.joint.path)target=drag.joint.coordinate+pathCoordinate(ray,drag.joint.path.samples,drag.target-drag.joint.coordinate+drag.pathStart,event.clientX-drag.lastX,drag.mmPerPixel)-drag.pathStart;
-    else if(drag.joint.kind==='prismatic'){
-      const delta=sliderDelta(drag.startRay,ray,drag.joint.origin_mm,drag.joint.axis_world,dx,drag.mmPerPixel,drag.screenMap?'screen':'ray');
-      if(delta!==null)target=drag.joint.coordinate+delta;
-    }else{
-      const delta=hingeDelta(drag.startRay,ray,drag.joint.origin_mm,drag.joint.axis_world,dx,drag.mmPerPixel,drag.screenMap?'screen':'ray');
-      if(delta.angle!==null){
-        if(delta.fallback){drag.angle=delta.angle;drag.lastRaw=0;}
-        else{drag.angle+=unwrapStep(drag.lastRaw,delta.angle);drag.lastRaw=delta.angle;}
-      }
-      target=drag.joint.coordinate+drag.angle;
-    }
-    drag.lastX=event.clientX;
-    if(!this.motion)return;
-    const preview=previewJoint(this.motion,drag.joint.id,target);
-    if(preview.coordinate===drag.target)return;
-    drag.target=preview.coordinate;
-    // Open-tree previews stay local even when collision is configured; constrained
-    // assemblies wait for the interactive server pose (check_collision=false).
-    if(!this.motion.constraints&&this.motion.mode!=='simulate'&&!this.motion.playback)this.applyPoses(preview.poses);
-    this.onJointTarget(drag.joint.id,preview.coordinate,drag.joint.unit,false);
+    if(event.buttons||(event.target as Element).closest?.('.dimension-inspect')){this.cancelHover();this.setHover(null);return;}
+    this.hoverEvent=event;
+    if(this.hoverFrame===null)this.hoverFrame=requestAnimationFrame(()=>{this.hoverFrame=null;const pointer=this.hoverEvent;this.hoverEvent=null;if(pointer&&!this.disposed&&this.parts.length){
+      this.setHover(this.facePicker&&pointer.target!==this.viewer.renderer.domElement?null:this.pick(pointer,this.facePicker?this.facePicker.mode:this.selectionMode));
+    }});
   };
   private pointerUp = (event: PointerEvent) => {
     if(this.pressedPointer===event.pointerId)this.clearPressMarker();
@@ -1166,7 +1095,6 @@ export class CadViewport {
       if(entity){this.onPick();if(!this.selectFill(entity,true))this.onSelect(entity,'additive');}
       return;
     }
-    if(this.drag?.pointer===event.pointerId){event.preventDefault();event.stopPropagation();const drag=this.drag;this.cancelDrag();this.onJointTarget(drag.joint.id,drag.target,drag.joint.unit,true);return;}
     if(Math.hypot(event.clientX-this.pointerStart[0],event.clientY-this.pointerStart[1])>4||event.button!==0||!this.parts.length)return;
     const picker=this.facePicker;
     if(picker){
@@ -1191,16 +1119,7 @@ export class CadViewport {
     if(event.isPrimary!==false)this.orbitPivot.end();
     if(this.rulerDrag?.pointer===event.pointerId){const moved=this.rulerDrag.moved;this.cancelRulerGesture();if(moved){this.syncRuler();this.paintMeasure();}return;}
     if(this.marquee?.pointer===event.pointerId){this.cancelMarquee();return;}
-    if(this.drag?.pointer===event.pointerId){const drag=this.drag;this.cancelDrag();this.onJointTarget(drag.joint.id,drag.target,drag.joint.unit,true);if(this.motion)this.applyPoses(this.motion.poses);}
   };
-  private cancelDrag(){
-    const wasDragging=!!this.drag;
-    if(wasDragging)this.clearPressMarker();
-    if(this.drag&&this.container.hasPointerCapture(this.drag.pointer))this.container.releasePointerCapture(this.drag.pointer);
-    this.drag=null;
-    this.manipulationCursor(this.manipulate?'grab':'');
-    if(wasDragging&&this.presented)this.updateAnnotationPoses();
-  }
   private cancelMarquee(){
     if(this.marquee)this.clearPressMarker();
     if(this.marquee&&this.container.hasPointerCapture(this.marquee.pointer))this.container.releasePointerCapture(this.marquee.pointer);
@@ -1237,33 +1156,59 @@ export class CadViewport {
     if(primary)this.onPick();
     this.onSelect(primary,marquee.additive?'marquee-add':'marquee',hits);
   }
-  setManipulation(enabled:boolean,onTarget:(joint:string,coordinate:number,unit:string,commit:boolean)=>void){this.manipulate=enabled;this.onJointTarget=onTarget;this.cancelHover();this.setHover(null);this.host.dataset.manipulating=String(enabled);this.drawMotionHints();this.updateMotionStatus(null);if(this.presented)this.viewer.update(true);this.manipulationCursor(enabled?'default':'');if(!enabled){this.cancelDrag();if(this.motion)this.applyPoses(this.motion.poses);}}
   private cancelSimulationFrame(){if(this.simulationFrame!==null)cancelAnimationFrame(this.simulationFrame);this.simulationFrame=null;}
   setMotion(snapshot:MotionSnapshot){
     if(snapshot.revision!==this.revision||this.pickingWorkspace&&snapshot.workspace_id!==this.pickingWorkspace||this.motion&&snapshot.pose_version<this.motion.pose_version)return;
     if(!this.presented){this.motion=snapshot;this.cancelSimulationFrame();return;}
-    if(this.drag&&(snapshot.playback||snapshot.actor!=='local-user'||this.motion?.joints.some(joint=>joint.id!==this.drag!.joint.id&&joint.drivable!==false&&snapshot.joints.find(next=>next.id===joint.id)?.coordinate!==joint.coordinate)))this.cancelDrag();
     if(this.motion?.pose_version===snapshot.pose_version&&this.motion.revision===snapshot.revision)return;
     const advancing=this.motion?.simulation?.current.tick!==snapshot.simulation?.current.tick;
-    const definitionsChanged=!this.motion||this.motion.mode!==snapshot.mode||!!this.motion.playback!==!!snapshot.playback||this.motion.joints.length!==snapshot.joints.length||snapshot.joints.some((joint,index)=>{const old=this.motion?.joints[index];return !old||old.id!==joint.id||old.parent!==joint.parent||old.child!==joint.child||old.kind!==joint.kind||old.drivable!==joint.drivable;});
     this.motion=snapshot;
-    if(this.manipulate&&definitionsChanged)this.drawMotionHints();
     this.cancelSimulationFrame();
     if(snapshot.mode==='simulate'&&snapshot.simulation&&advancing){
       const start=performance.now(),duration=snapshot.simulation.timestep_s*1000;
       const render=(time:number)=>{this.simulationFrame=null;if(this.disposed||this.motion!==snapshot)return;const alpha=Math.min(1,(time-start)/duration);this.applyPoses(interpolateSimulation(snapshot,alpha));if(alpha<1)this.simulationFrame=requestAnimationFrame(render);};
       render(start);return;
     }
-    if(this.drag&&!snapshot.constraints&&snapshot.mode!=='simulate'&&!snapshot.playback)this.applyPoses(previewJoint(snapshot,this.drag.joint.id,this.drag.target).poses);else this.applyPoses(snapshot.poses);
+    this.applyPoses(snapshot.poses);
   }
-  previewCoordinate(joint:string,coordinate:number){if(this.motion&&!this.motion.constraints&&this.motion.mode!=='simulate'&&!this.motion.playback)this.applyPoses(previewJoint(this.motion,joint,coordinate).poses);}
   private applyPoses(poses:MotionSnapshot['poses']){
     if(!this.presented)return;
     this.cancelHover();this.setHover(null);
     for(const [path,part] of this.paths){const pose=poses[part.instance_id],group=this.viewer.nestedGroup.groups[path];if(!pose||!group)continue;group.position.fromArray(placeAtOrigin(pose.position,this.meshOrigin));group.quaternion.fromArray(pose.quaternion);group.updateMatrixWorld(true);}
-    // Annotation projection is deferred while dragging so joint motion stays on the pointer.
-    if(!this.drag)this.updateAnnotationPoses();
+    this.updateAnnotationPoses();
     if(this.parts.length)this.viewer.update(true);
+  }
+
+  /**
+   * Show a movement at `time` seconds, with the parts' starting places and the
+   * axis in use; `null` puts every part back where the model has it.
+   */
+  showMotion(plan:MotionPlan|null,time=0){
+    if(!plan){
+      if(!this.shownMotion)return;
+      this.clearShownMotion();this.applyPoses(this.restPoses());return;
+    }
+    if(!this.presented||plan.revision!==this.revision)return;
+    if(this.shownMotion?.plan!==plan){
+      this.clearShownMotion();this.applyPoses(this.restPoses());
+      const moving=new Set(Object.keys(plan.frames[0].poses)),drawn=new Set<THREE.Object3D>(this.highlights.map(item=>item.object)),meshes:THREE.Mesh[]=[];
+      for(const [path,part] of this.paths){
+        if(!moving.has(part.instance_id)||!this.visible.has(part.instance_id))continue;
+        this.viewer.nestedGroup.groups[path]?.traverse(object=>{const mesh=object as THREE.Mesh&{isLineSegments2?:boolean};if(mesh.isMesh&&!mesh.isLineSegments2&&!drawn.has(mesh))meshes.push(mesh);});
+      }
+      const overlay=motionOverlay(plan,meshes,this.meshOrigin,this.viewer.bb_radius*1.5);
+      this.viewer.scene.add(overlay.group);this.shownMotion={plan,time,overlay};
+    }
+    const shown=this.shownMotion!;
+    shown.time=time;shown.overlay.show(motionStepAt(plan,time));
+    this.applyPoses(motionPosesAt(plan,time));
+  }
+  private restPoses(){
+    return this.motion?.poses??Object.fromEntries(this.parts.map(part=>[part.instance_id,{position:[...part.position] as Vec3,quaternion:[0,0,0,1] as [number,number,number,number]}]));
+  }
+  private clearShownMotion(){
+    if(!this.shownMotion)return;
+    this.shownMotion.overlay.group.removeFromParent();this.shownMotion.overlay.dispose();this.shownMotion=null;
   }
 
   /** Apply evaluator-normalized requirement moves to this viewer only. */
@@ -1324,7 +1269,7 @@ export class CadViewport {
     this.cancelRulerGesture();
     if(!enabled)this.clearRulerMeasurement();
     this.host.dataset.ruler=String(enabled);
-    this.manipulationCursor(this.manipulate?'default':'');
+    this.updateCursor();
     this.updateRulerHint();
     if(this.presented)this.viewer.update(true);
   }
@@ -1362,7 +1307,7 @@ export class CadViewport {
     else if(visible&&this.selected===instance)this.highlight(this.selectedEntity,false);
     else this.drawReferences();
     this.drawParameterHighlight();this.drawCallouts();
-    this.setHover(null);this.drawMotionHints();this.refreshAnnotations();this.syncRuler(); if(this.presented)this.viewer.update(true);
+    this.setHover(null);this.refreshAnnotations();this.syncRuler(); if(this.presented)this.viewer.update(true);
   }
   setAdvancedTools(visible:boolean){
     this.advancedTools=visible;
@@ -1456,7 +1401,14 @@ export class CadViewport {
     const camera=this.viewer.camera.getCamera();camera.position.copy(position);camera.lookAt(center);
     this.viewer.setCameraLocationSettings(position.toArray(),null,center.toArray(),framedZoom(location.zoom,projectedHalfExtent(camera,box)));
   }
-  capture(options: {entities?:Entity[];frame_entities?:boolean;frame_bounds?:{instance_id:string;min:Vec3;max:Vec3};width?:number;height?:number;dimensions?:boolean;trimTransparentMargins?:boolean;camera_preset?:'iso'|'front'|'rear'|'top'|'bottom'|'left'|'right';camera?:{position:Vec3;quaternion:[number,number,number,number];target:Vec3;zoom:number;orthographic:boolean}} = {}) {
+  /** Captures show the model at its own pose, never a moment of a movement on show. */
+  capture(options:Parameters<CadViewport['captureScene']>[0]){
+    const shown=this.shownMotion;
+    if(!shown)return this.captureScene(options);
+    this.showMotion(null);
+    try{return this.captureScene(options);}finally{this.showMotion(shown.plan,shown.time);}
+  }
+  captureScene(options: {entities?:Entity[];frame_entities?:boolean;frame_bounds?:{instance_id:string;min:Vec3;max:Vec3};width?:number;height?:number;dimensions?:boolean;trimTransparentMargins?:boolean;camera_preset?:'iso'|'front'|'rear'|'top'|'bottom'|'left'|'right';camera?:{position:Vec3;quaternion:[number,number,number,number];target:Vec3;zoom:number;orthographic:boolean}} = {}) {
     if (!this.presented) throw Object.assign(new Error('No committed geometry is displayed'),{code:'VIEW_NOT_READY'});
     const savedCamera=this.viewer.getCameraLocationSettings(), savedOrtho=this.viewer.ortho;
     const savedDimensions=this.dimensions, savedScope=this.scope, savedGrid=this.groundGrid.visible, savedRuler=this.rulerGroup.visible;
@@ -2120,9 +2072,9 @@ export class CadViewport {
     this.clearHighlights();this.releaseHoverOverlay();for(const item of this.pickGeometry.values())item.dispose();this.pickGeometry.clear();
     for(const material of this.materials.values())material.dispose();this.materials.clear();
     this.resize.disconnect();clearTimeout(this.resizeTimer); this.clearAnnotations();this.clearReview();this.groundGrid?.dispose();
-    this.cancelDrag();this.cancelMarquee();this.disposeRuler();
+    this.cancelMarquee();this.disposeRuler();
     this.detachListeners();
-    this.hoverStatusElement?.remove();this.hoverStatusElement=null;this.motionStatusElement?.remove();this.motionStatusElement=null;
+    this.hoverStatusElement?.remove();this.hoverStatusElement=null;
     this.viewer.dispose(); this.display.dispose(); this.host.remove(); this.overlay.remove();this.badgeLayer.remove();this.calloutLayer.remove();this.marqueeElement.remove();this.pressMarker.remove();
   }
 }

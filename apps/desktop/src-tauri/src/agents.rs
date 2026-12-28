@@ -145,6 +145,35 @@ pub async fn motion(
         .map(|snapshot| json!(snapshot))
         .map_err(error)
 }
+/// Plan the movement behind a chat link again, for the canvas to play.
+#[tauri::command]
+pub async fn replay_motion(
+    core: State<'_, Core>,
+    workspace: String,
+    id: String,
+) -> Result<Value, Value> {
+    core.replay_motion(&workspace, &id)
+        .await
+        .map(|plan| json!(plan))
+        .map_err(error)
+}
+/// The movements the user can play on the open model.
+#[tauri::command]
+pub async fn list_motions(core: State<'_, Core>, workspace: String) -> Result<Value, Value> {
+    core.list_motions(&workspace)
+        .await
+        .map(|list| json!(list))
+        .map_err(error)
+}
+/// Take a saved movement off that list; links to it keep playing.
+#[tauri::command]
+pub async fn hide_motion(
+    core: State<'_, Core>,
+    workspace: String,
+    id: String,
+) -> Result<(), Value> {
+    core.hide_motion(&workspace, &id).await.map_err(error)
+}
 /// The user's view of the requirement catalog: list, compile, save, library
 /// (the commands agents have, run as the local user).
 #[tauri::command]

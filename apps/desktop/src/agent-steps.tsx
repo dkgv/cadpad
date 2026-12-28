@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { ChatMath, readMath, unwrapMath } from './chat-math';
 import { calloutColor, parseCallout, type CalloutRequest } from './callouts';
+import type { MotionRequest } from './motion-links';
 
 /** Mirrors `runner::Step` in crates/agent. */
 export type AgentStep =
@@ -18,12 +19,13 @@ type ModelLinkProps = {
 };
 
 /** Host actions behind `cadpad:` links in replies; provided by the chat pane. */
-export type ChatLinkActions = { onSaveExport?: (revision: string, handle: string) => void; onPointOut?: (request: CalloutRequest) => void };
+export type ChatLinkActions = { onSaveExport?: (revision: string, handle: string) => void; onPointOut?: (request: CalloutRequest) => void; onPlayMotion?: (request: MotionRequest) => void };
 export const ChatLinks = createContext<ChatLinkActions>({});
 
 export type ChatLinkTarget =
   | { kind: 'export'; revision: string; handle: string }
   | { kind: 'model'; entry: string; builder?: string }
+  | { kind: 'motion'; id: string }
   | ({ kind: 'show' } & NonNullable<ReturnType<typeof parseCallout>>);
 
 /**
@@ -32,6 +34,7 @@ export type ChatLinkTarget =
  *   cadpad:export/<revision>/<handle>   an export handle, saved via the Save dialog
  *   cadpad:model/<entry>[#<builder>]    a project model, opened in the canvas
  *   cadpad:show/<revision>/<n>/<parts>  geometry from point_out, shown in the canvas
+ *   cadpad:motion/<id>                  a movement from show_motion, played in the canvas
  */
 export function parseChatLink(href: string): ChatLinkTarget | undefined {
   const exported = href.match(/^cadpad:(?:\/\/)?export\/([\w.-]+)\/([0-9a-fA-F]{32}\.(?:step|stl))$/);
@@ -41,6 +44,8 @@ export function parseChatLink(href: string): ChatLinkTarget | undefined {
     const callout = parseCallout(shown[1]);
     return callout && { kind: 'show', ...callout };
   }
+  const motion = href.match(/^cadpad:(?:\/\/)?motion\/([0-9a-f]{16})$/);
+  if (motion) return { kind: 'motion', id: motion[1] };
   const model = href.match(/^cadpad:(?:\/\/)?model\/([^#]+)(?:#(.+))?$/);
   if (model) {
     try {
@@ -61,6 +66,9 @@ function ChatLink({ label, href, link }: { label: string; href: string; link?: M
   if (target?.kind === 'show' && actions.onPointOut) {
     const { revision, number, entities } = target, color = calloutColor(number);
     return <button type="button" className="md-link is-action is-callout" style={{ '--callout': color } as React.CSSProperties} title="Show this in the model" onClick={() => actions.onPointOut!({ revision, callout: { label, color, entities } })}>{label}</button>;
+  }
+  if (target?.kind === 'motion' && actions.onPlayMotion) {
+    return <button type="button" className="md-link is-action is-motion" title="Play this movement in the model" onClick={() => actions.onPlayMotion!({ id: target.id, label })}>{label}</button>;
   }
   if (target?.kind === 'model' && link?.resolveModel && link.onOpenModel) {
     const model = link.resolveModel(target.entry);

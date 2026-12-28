@@ -16,6 +16,7 @@ import {AppAlert} from './app-alert';
 import {StatusBar} from './status-bar';
 import {OffscreenCapture} from './offscreen-capture';
 import {toggleGridVisible,useGridVisible} from './grid-preference';
+import type {MotionPlan} from '@cadpad/viewer';
 import {MenuBar} from './menu-bar';
 import {UpdateNotice} from './update-notice';
 import {MAC,alreadyHandled,captureMenuCommand,menuCommand,menuShortcuts,shortcutCommand,useShortcuts} from './shortcuts';
@@ -865,8 +866,26 @@ export function Workbench(){
     views.current.set(id,channel);
     return ensureView();
   }
+  /** The tab of a workspace once its session can be asked to draw. A tab that was never shown has no session yet, so it is shown first. */
+  async function connectedTab(workspace:string){
+    const tab=()=>state.current?.documents.filter(doc=>doc.workspace===workspace&&!doc.kind&&!doc.pending)??[];
+    const ready=()=>tab().find(doc=>views.current.has(doc.id));
+    if(!ready()&&tab().length){
+      focusDocument(tab()[0].id);
+      for(let waited=0;waited<4000&&!ready();waited+=50)await new Promise(resolve=>setTimeout(resolve,50));
+    }
+    return ready();
+  }
+  async function showMotion(plan:MotionPlan){
+    const doc=await connectedTab(plan.workspace_id),view=doc&&views.current.get(doc.id);
+    if(!view)throw new Error('Open the model this motion belongs to, then play it again.');
+    const reply=await new Promise<{error?:{message:string}}>(answer=>view.onmessage({id:'',workspace_id:plan.workspace_id,revision:plan.revision,command:'show_motion',arguments:{plan},answer}));
+    if(reply.error)throw new Error(reply.error.message);
+  }
   function ensureView(){
-    if(!viewConnected.current){const bridge=viewBridge.current=new Channel<any>();bridge.onmessage=request=>{
+    if(!viewConnected.current){const bridge=viewBridge.current=new Channel<any>();bridge.onmessage=async request=>{
+      const showing=request.command==='point_out'||request.command==='show_motion';
+      if(showing)await connectedTab(request.workspace_id);
       const current=state.current;
       const visible=new Set(current?groups(current.canvas).map(g=>g.active):[]);
       const inProject=(doc:DocumentTab)=>doc.workspace===request.workspace_id||doc.modelEntry?.project===request.workspace_id;
@@ -892,7 +911,7 @@ export function Workbench(){
       const answer=(reply:{data?:unknown;error?:{code:string;message:string}})=>void viewConnected.current?.then(token=>invoke('complete_view',{token,requestId:request.id,reply})).catch(()=>{});
       if(target)target.onmessage(request);
       else if(request.command==='capture')void captureOffscreen(request).then(data=>answer({data}),error=>answer({error:{code:error?.code||'VIEW_NOT_READY',message:describeError(error)}}));
-      else answer({error:{code:'APP_UNAVAILABLE',message:request.command==='open_model'?'Open the project in Cadpad to show that model':request.command==='open_export_dialog'?'Open the project in Cadpad to open Export':'Show the requested model in a canvas pane first'}});
+      else answer({error:{code:'APP_UNAVAILABLE',message:request.command==='open_model'?'Open the project in Cadpad to show that model':request.command==='open_export_dialog'?'Open the project in Cadpad to open Export':showing?'This model is not open in a tab. Call open_model with this workspace_id and the model path, then retry.':'Show the requested model in a canvas pane first'}});
     };viewConnected.current=invoke<string>('connect_view',{channel:bridge});}
     return viewConnected.current;
   }
@@ -1047,6 +1066,7 @@ export function Workbench(){
         modelViews:knownModelViews,ensureModelView,
         openTiming:openTimings.current.get(doc.id),
         active:doc.id===layout.focus,chrome:doc.id===chromeId.current,visible:visible.has(doc.id),
+        show:()=>{if(state.current?.documents.some(item=>item.id===doc.id))focusDocument(doc.id);},showMotion,
         projectWorkspace,focusWorkspace,focusModelEntry:contextDoc?.modelEntry,openingModel:contextDoc?.opening||contextDoc?.checkingSource?contextDoc.modelEntry:undefined,focusSelection:selections[focusWorkspace],allSelections,faceCanvases,facePickWaiting,referenceOffset,onReferenceOffset:setReferenceOffset,
         onSelection:context=>{
           // Selected geometry is offered to the Assistant, so browsing on must not close its canvas.

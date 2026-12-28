@@ -1,7 +1,7 @@
 export type MessageSink<T>={onmessage:(message:T)=>void};
 import type {Project} from './app';
 import type {ModelOpenFrame,OpenStage} from './model-open-timing';
-import type {CadViewport,Entity,SelectionMode} from '@cadpad/viewer';
+import type {CadViewport,Entity,MotionPlan,SelectionMode} from '@cadpad/viewer';
 import type {CaptureRequest} from './offscreen-capture';
 export type AttachedEntity=Entity&{workspace_id?:string;fill_entities?:Entity[]};
 export const MAX_REFERENCES=64;
@@ -26,6 +26,10 @@ export type SessionHost={
   /** Sticky shared shell — owns header, rail, Explorer, and Assistant. */
   chrome:boolean;
   visible:boolean;initialProject?:Project;
+  /** Bring this session's canvas tab to the front. */
+  show?:()=>void;
+  /** Play a movement in the tab of the model it belongs to. */
+  showMotion?:(plan:MotionPlan)=>Promise<void>;
   /** Stable project id for assistant chats across model tabs. */
   projectWorkspace:string;
   /** Workspace of the focused canvas tab (Explorer / agent edits follow this). */

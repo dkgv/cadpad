@@ -11,7 +11,7 @@ import type {SessionHost,ToolTab} from './session-host';
 import {MAX_REFERENCES,type FacePickCanvas,type RequirementFace} from './session-host';
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { invoke, Channel } from '@tauri-apps/api/core';
-import { CadViewport, diffSurfaces, type ReviewDiff, sceneEntity, sameEntity, referenceLetter, recordedFrameAt, type Inspection, type Entity, type SceneModel, type SelectionMode, type Scope, type MotionSnapshot, type NativeParameterTarget, type ViewDirection, type Callout } from '@cadpad/viewer';
+import { CadViewport, diffSurfaces, type ReviewDiff, sceneEntity, sameEntity, referenceLetter, type Inspection, type Entity, type SceneModel, type SelectionMode, type Scope, type MotionSnapshot, type NativeParameterTarget, type ViewDirection, type Callout, type MotionPlan } from '@cadpad/viewer';
 import './style.css';
 import {Icon,humanLabel,errorSummary,ModelOpening,PropertySummary,type IconName} from './ui';
 import {Requirements,useProjectModels} from './requirements';
@@ -49,6 +49,9 @@ import {resetSourceCatalogCache} from './source-catalog';
 import {QuickModelSelector} from './quick-model';
 import {MAC,shortcutCommand} from './shortcuts';
 import {graphicsHelp} from './platform';
+import {MotionPlayer} from './motion-player';
+import {MovementMenu} from './movement-menu';
+import {MOTION_EVENT,requestMotion,type MotionList,type MotionRequest,type ShownMotion} from './motion-links';
 import {CALLOUT_EVENT,calloutColor,requestCallout,type CalloutRequest} from './callouts';
 import {PART_FOCUS_EVENT,requestPartFocus,takePartFocus} from './part-focus';
 import {ExportDialog,defaultExportFormat,type ExportChoice,type ExportFormat,type ExportGrouping,type ExportSeed,type ExportSeedItem,type PlatePart} from './export-dialog';
@@ -457,6 +460,54 @@ export function App({host}:{host?:SessionHost}={}) {
   const [pointed,setPointed]=useState<{revision:string;marks:(Callout&{off?:boolean})[]}|null>(null);
   const pointedRef=useRef(pointed);
   function updatePointed(next:{revision:string;marks:(Callout&{off?:boolean})[]}|null){pointedRef.current=next;setPointed(next);}
+  /** The movement the assistant is showing. Labels and a movement share one place on the canvas, so one replaces the other. */
+  const [shownMotion,setShownMotion]=useState<ShownMotion|null>(null);
+  const motionRun=useRef(0),motionRequest=useRef(0);
+  function playMotion(plan:MotionPlan,autoplay:boolean){
+    if(reviewRef.current){reviewRequest.current++;viewer.current?.setReview(null);updateReview(null);}
+    if(pointedRef.current)clearCallouts();
+    setShownMotion({plan,run:++motionRun.current,autoplay});
+  }
+  function closeMotion(){motionRequest.current++;setShownMotion(null);}
+  /** Play a movement by its id, from a chat link or the toolbar menu. False when no model is on screen. */
+  function replayMotion(id:string){
+    const current=currentProject.current;
+    if(hostRef.current&&!hostRef.current.visible)return false;
+    if(!current||!viewer.current?.hasScene(current.workspace_id,current.revision))return false;
+    const request=++motionRequest.current;
+    void invoke<MotionPlan>('replay_motion',{workspace:current.workspace_id,id}).then(plan=>{
+      const now=currentProject.current;
+      if(request!==motionRequest.current)return;
+      if(now&&now.workspace_id!==plan.workspace_id)return hostRef.current?.showMotion?.(plan);
+      if(now?.revision===plan.revision)playMotion(plan,true);
+    }).catch(error=>{if(request===motionRequest.current)setError(message(error));});
+    return true;
+  }
+  useEffect(()=>{
+    const onMotion=(event:Event)=>{
+      if(!event.defaultPrevented&&replayMotion((event as CustomEvent<MotionRequest>).detail.id))event.preventDefault();
+    };
+    window.addEventListener(MOTION_EVENT,onMotion);
+    return()=>window.removeEventListener(MOTION_EVENT,onMotion);
+  },[]);
+  /** The movements the toolbar offers, and a count that asks for them again. */
+  const [motionList,setMotionList]=useState<MotionList|null>(null),[motionListAge,setMotionListAge]=useState(0);
+  useEffect(()=>{
+    if(!project)return;
+    const {workspace_id,revision}=project;let latest=true;
+    // Without a list there is only no button.
+    void invoke<MotionList>('list_motions',{workspace:workspace_id}).then(list=>{
+      if(latest&&list?.workspace_id===workspace_id&&list.revision===revision)setMotionList(list);
+    }).catch(()=>{if(latest)setMotionList(null);});
+    return()=>{latest=false;};
+  },[project?.workspace_id,project?.revision,motionListAge]);
+  const movements=motionList&&motionList.workspace_id===project?.workspace_id&&motionList.revision===project?.revision?motionList.motions:[];
+  /** Take a saved movement off the menu. One that is playing keeps playing. */
+  function hideMotion(id:string){
+    const current=currentProject.current;
+    if(!current)return;
+    void invoke('hide_motion',{workspace:current.workspace_id,id}).then(()=>setMotionListAge(age=>age+1)).catch(error=>setError(message(error)));
+  }
   function clearCallouts(){viewer.current?.setCallouts([]);updatePointed(null);}
   /** Hide or show one label and its highlight. The camera and the part stay as they are. */
   function toggleCallout(label:string){
@@ -473,6 +524,7 @@ export function App({host}:{host?:SessionHost}={}) {
       if(!current||current.revision!==revision||!viewport?.hasScene(current.workspace_id,revision))return;
       event.preventDefault();
       if(reviewRef.current){reviewRequest.current++;viewport.setReview(null);updateReview(null);}
+      closeMotion();
       const missing=viewport.setCallouts([callout],{frame:true});
       updatePointed(missing.length?null:{revision,marks:[callout]});
       if(missing.length)setError(`“${callout.label}” is on a hidden part. Show the part to see it.`);
@@ -1019,6 +1071,7 @@ export function App({host}:{host?:SessionHost}={}) {
     const current=currentProject.current;
     if(current?.workspace_id!==target.workspace||current.revision!==target.after)return;
     const request=++reviewRequest.current;
+    closeMotion();
     viewer.current?.setReview(null);
     if(pointedRef.current?.revision===current.revision)viewer.current?.setCallouts([]);
     updateReview({...target,diff:null});
@@ -1410,17 +1463,31 @@ export function App({host}:{host?:SessionHost}={}) {
       if(event.job&&!focusedOther)assignJob(event.workspace_id,event.job);
       if(event.kind==='tool_started')setAgentActivity('Agent is working…');
       if(event.kind==='tool_succeeded'||event.kind==='tool_failed'||event.kind==='refresh')setAgentActivity('');
-      if(event.kind==='refresh'||event.kind==='recordings_changed'||event.kind==='requirements_changed'||event.job&&!['queued','running'].includes(event.job.state)){
+      if(event.kind==='refresh'||event.kind==='requirements_changed'||event.job&&!['queued','running'].includes(event.job.state)){
         invoke<Project>('project',{workspace:current.workspace_id}).then(next=>{if(activeWorkspace.current===next.workspace_id)adopt(next);}).catch(e=>setError(message(e)));
       }
     };
     return connectNativeStream('connect_activity',channel,e=>setError(message(e)));
   },[]);
   useEffect(()=>{
-    const channel=messageChannel<{id:string;workspace_id:string;revision:string;command:string;arguments:Parameters<CadViewport['capture']>[0]&{visible:boolean;scope:Scope;motion?:MotionSnapshot;entry?:string;builder?:string;items?:ExportSeedItem[];format?:ExportFormat;marks?:{label:string;entities:Entity[]}[];view?:ViewDirection|null}}>(!!hostRef.current);
+    const channel=messageChannel<{id:string;workspace_id:string;revision:string;command:string;/** Set when the window asks, rather than the assistant. */answer?:(reply:{error?:{message:string}})=>void;arguments:Parameters<CadViewport['capture']>[0]&{visible:boolean;scope:Scope;motion?:MotionSnapshot;entry?:string;builder?:string;items?:ExportSeedItem[];format?:ExportFormat;marks?:{label:string;entities:Entity[]}[];view?:ViewDirection|null;plan?:MotionPlan}}>(!!hostRef.current);
     const token=hostRef.current?hostRef.current.connectView(channel):invoke<string>('connect_view',{channel});
+    /** Showing something is only useful where the user sees it: bring the tab to the front and let it draw. */
+    const bringForward=async(workspace:string,revision:string)=>{
+      const hidden=!!hostRef.current&&!hostRef.current.visible,until=Date.now()+5000;
+      if(hidden)hostRef.current!.show?.();
+      while(Date.now()<until){
+        const now=currentProject.current;
+        if(now&&(now.workspace_id!==workspace||now.revision!==revision))return;
+        if(now&&(!hostRef.current||hostRef.current.visible)&&!graphicsLostRef.current&&viewer.current?.hasScene(workspace,revision))break;
+        await new Promise(resolve=>setTimeout(resolve,50));
+      }
+      // The canvas takes its new size before the camera is framed.
+      if(hidden)await new Promise(resolve=>setTimeout(resolve,50));
+    };
     channel.onmessage=async request=>{
       let reply: {data?:unknown;error?:{code:string;message:string}};
+      if(request.command==='point_out'||request.command==='show_motion')await bringForward(request.workspace_id,request.revision);
       const current=currentProject.current;
       try{
         if(request.command==='open_model'){
@@ -1472,14 +1539,26 @@ export function App({host}:{host?:SessionHost}={}) {
           viewer.current?.setDimensions(request.arguments!.visible,request.arguments!.scope);setDimensions(request.arguments!.visible);setScope(request.arguments!.scope);
           reply={data:{visible:request.arguments!.visible,scope:request.arguments!.scope,revision:current.revision,workspace_id:current.workspace_id}};
         }else if(request.command==='point_out'){
-          if(hostRef.current&&!hostRef.current.visible)throw {code:'APP_UNAVAILABLE',message:'The user cannot see this model now. Call open_model to bring it to the front, then retry.'};
+          if(hostRef.current&&!hostRef.current.visible)throw {code:'APP_UNAVAILABLE',message:'The user cannot see this model now. Call open_model with this workspace_id and the model path, then retry.'};
           if(graphicsLostRef.current||!viewer.current?.hasScene(request.workspace_id,request.revision))throw {code:'VIEW_NOT_READY',message:'The requested scene has no displayed geometry yet. Build or restore its display, then retry.'};
           if(reviewRef.current){reviewRequest.current++;viewer.current.setReview(null);updateReview(null);}
           const marks=(request.arguments?.marks??[]).map((mark,index)=>({...mark,color:calloutColor(index+1)}));
+          closeMotion();
           const missing=viewer.current.setCallouts(marks,{frame:true,view:request.arguments?.view});
           const shown=marks.filter(mark=>!missing.includes(mark.label));
           updatePointed(shown.length?{revision:current.revision,marks:shown}:null);
           reply={data:{workspace_id:current.workspace_id,revision:current.revision,missing}};
+        }else if(request.command==='show_motion'){
+          if(hostRef.current&&!hostRef.current.visible)throw {code:'APP_UNAVAILABLE',message:'The user cannot see this model now. Call open_model with this workspace_id and the model path, then retry.'};
+          if(graphicsLostRef.current||!viewer.current?.hasScene(request.workspace_id,request.revision))throw {code:'VIEW_NOT_READY',message:'The requested scene has no displayed geometry yet. Build or restore its display, then retry.'};
+          const plan=request.arguments?.plan;
+          if(!plan)throw {code:'INVALID_REQUEST',message:'A planned movement is required'};
+          motionRequest.current++;
+          // The user did not ask for this animation at this moment, so respect a reduced-motion setting.
+          playMotion(plan,!!request.answer||!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+          // The assistant's movement is saved by now, so the menu can offer it.
+          setMotionListAge(age=>age+1);
+          reply={data:{workspace_id:current.workspace_id,revision:current.revision}};
         }else if(request.command==='redraw'){
           if(graphicsLostRef.current)throw {code:'VIEW_NOT_READY',message:'Graphics context is restoring. Retry after graphics recovery.'};
           if(!viewer.current?.hasScene(request.workspace_id,request.revision))throw {code:'VIEW_NOT_READY',message:'The requested scene has no displayed geometry yet. Build or restore its display, then retry.'};
@@ -1488,6 +1567,7 @@ export function App({host}:{host?:SessionHost}={}) {
           reply={data:{workspace_id:current.workspace_id,revision:current.revision}};
         }else throw {code:'UNSUPPORTED_OPERATION',message:'Unknown viewport request'};
       }catch(error){const failure=error as {code?:string;message?:string};reply={error:{code:failure.code||'APP_UNAVAILABLE',message:failure.message||String(error)}};}
+      if(request.answer){request.answer(reply);return;}
       const viewerToken=await token.catch(()=>null);
       if(viewerToken)invoke('complete_view',{token:viewerToken,requestId:request.id,reply}).catch(()=>{});
     };
@@ -1961,6 +2041,7 @@ export function App({host}:{host?:SessionHost}={}) {
   },[!!review]);
   useEffect(() => { viewer.current?.setDimensions(dimensions,scope); },[dimensions,scope,viewportAttempt]);
   useEffect(() => { viewer.current?.setRuler(ruler); },[ruler,viewportAttempt]);
+  const showingMotion=!!shownMotion&&shownMotion.plan.workspace_id===project?.workspace_id&&shownMotion.plan.revision===project?.revision;
   const showingCallouts=!!pointed&&pointed.revision===project?.revision;
   useEffect(()=>{
     const leave=(event:KeyboardEvent)=>{
@@ -1968,12 +2049,13 @@ export function App({host}:{host?:SessionHost}={}) {
       if((event.target as Element|null)?.closest?.('input,textarea,select,[contenteditable="true"]'))return;
       if(viewer.current?.dismissRuler()){event.preventDefault();return;}
       if(review)return;
+      if(showingMotion&&(!host||host.visible)){event.preventDefault();closeMotion();return;}
       if(showingCallouts&&(!host||host.visible)){event.preventDefault();clearCallouts();return;}
       if(ruler){event.preventDefault();setRuler(false);}
     };
     window.addEventListener('keydown',leave);
     return()=>window.removeEventListener('keydown',leave);
-  },[ruler,review,showingCallouts,host?.visible]);
+  },[ruler,review,showingCallouts,showingMotion,host?.visible]);
   useEffect(() => { viewer.current?.setTransparent(seeThrough); },[seeThrough,viewportAttempt]);
   useEffect(()=>{viewer.current?.setSelectionMode(selectionMode);},[selectionMode,viewportAttempt]);
   useEffect(()=>{viewer.current?.setFillSelection(fillSelection);},[fillSelection,viewportAttempt]);
@@ -3048,6 +3130,8 @@ export function App({host}:{host?:SessionHost}={}) {
     if(workspace)void saveExport({workspace,revision,handle,format:handle.toLowerCase().endsWith('.step')?'STEP':'STL'});
   },onPointOut:(request:CalloutRequest)=>{
     if(!requestCallout(request))setError(`Cadpad can’t show “${request.callout.label}”. Its model is not on screen, or it has changed since this reply.`);
+  },onPlayMotion:(request:MotionRequest)=>{
+    if(!requestMotion(request))setError('Open the model this movement belongs to, then play it again.');
   }};
   const requirementCatalog=useRequirementCatalog(project?.workspace_id);
   const askingRequirement=requirementCatalog.requirements.find(item=>item.approval!=='approved'&&questionsOf(item).length>0);
@@ -3123,6 +3207,7 @@ export function App({host}:{host?:SessionHost}={}) {
         <button className={dimensions?'active':''} aria-pressed={dimensions} onClick={()=>setDimensions(!dimensions)}><Icon name="dimensions" size={16}/>Dimensions</button><button className={ruler?'active':''} aria-pressed={ruler} title="Ruler: click two faces or two edges, using the pick control, or drag between two points. A drag suggests a nearby edge or another face. Hold ⌥ and drag to orbit." onClick={()=>setRuler(value=>!value)}><Icon name="ruler" size={16}/>Ruler</button><span className="tool-divider"/>
         <button className={gridVisible?'active':''} aria-pressed={gridVisible} title="Grid: show or hide the 3D ground grid" onClick={toggleGridVisible}><Icon name="grid" size={16}/>Grid</button><span className="tool-divider"/>
         <button className={seeThrough?'active':''} aria-pressed={seeThrough} title="Xray: make components translucent so you can look inside" onClick={()=>setSeeThrough(!seeThrough)}><Icon name="seeThrough" size={16}/>Xray</button>
+        {!!movements.length&&<><span className="tool-divider"/><MovementMenu motions={movements} active={showingMotion} onPlay={replayMotion} onRemove={hideMotion}/></>}
         {!!hidden.size&&<button type="button" className="unfocus-parts" title={`Unfocus · show ${hidden.size} hidden part${hidden.size===1?'':'s'}`} onClick={()=>{showAllParts();chooseCamera('fit');}}><Icon name="eye" size={16}/>Unfocus</button>}
 
       </nav>}
@@ -3141,7 +3226,8 @@ export function App({host}:{host?:SessionHost}={}) {
           :<>{!!review.diff.added.length&&<span className="review-key added">Added</span>}{!!review.diff.removed.length&&<span className="review-key removed">Removed</span>}{volumeChange(review.diff.volumeBefore,review.diff.volumeAfter,lengthUnit)&&<span className="muted">{volumeChange(review.diff.volumeBefore,review.diff.volumeAfter,lengthUnit)}</span>}</>}
         <button onClick={endReview} title="Leave review (Esc)">Done</button>
       </div>}
-      {showingCallouts&&!review&&modelInCanvas&&<div className="review-banner callout-banner" role="status" aria-label="Labels in the model">
+      {showingMotion&&!review&&modelInCanvas&&<MotionPlayer key={shownMotion!.run} shown={shownMotion!} viewer={viewer} onClose={closeMotion}/>}
+      {showingCallouts&&!showingMotion&&!review&&modelInCanvas&&<div className="review-banner callout-banner" role="status" aria-label="Labels in the model">
         <span className="callout-names">{pointed!.marks.map(mark=><button type="button" key={mark.label} className="review-key" aria-pressed={!mark.off} title={mark.off?'Show in the model':'Hide in the model'} style={{'--review-color':mark.color} as React.CSSProperties} onClick={()=>toggleCallout(mark.label)}>{mark.label}</button>)}</span>
         <button type="button" className="clear-callouts" onClick={clearCallouts} title="Remove these labels (Esc)">Clear labels</button>
       </div>}

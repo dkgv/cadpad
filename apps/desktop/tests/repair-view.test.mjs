@@ -305,44 +305,45 @@ test('startup rollback attempts remaining cleanup and preserves the original fai
   finally{host.display=display;host.viewer=createViewer;globalThis.ResizeObserver=observer;viewport=new CadViewport(container,()=>{});}
 });
 
-test('move mode picks whole parts with edge inspection active and never passes a missed primary drag to the camera',async()=>{
+test('a shown movement poses the parts, draws its axis and puts everything back',async()=>{
   const initial=model();await viewport.load(initial.scene,'r1',initial.artifact,'workspace-1');
-  const canvas=viewer.renderer.domElement;
-  viewport.host.appendChild(canvas);
-  canvas.getBoundingClientRect=()=>({left:0,top:0,width:800,height:600});
-  Object.defineProperty(canvas,'clientHeight',{value:600});
-  container.setPointerCapture=()=>{};container.hasPointerCapture=()=>false;
-  const snapshot=motion('workspace-1',0,1);
-  snapshot.joints=[{id:'slide',parent:'rail',child:'carriage',kind:'prismatic',coordinate:.02,unit:'m',limits:[0,.1],axis_world:[1,0,0],origin_mm:[0,0,0]}];
-  viewport.setMotion(snapshot);viewport.setSelectionMode('edge');
-  const targets=[];viewport.setManipulation(true,(...args)=>targets.push(args));
-  const project=(x,y)=>{const p=new THREE.Vector3(x,y,0).project(viewer.camera.getCamera());return {clientX:(p.x+1)*400,clientY:(1-p.y)*300};};
+  viewport.setMotion(motion('workspace-1',0,1));
+  const at=()=>group('carriage').getWorldPosition(new THREE.Vector3()).toArray(),rest=at(),children=viewer.scene.children.length;
+  const pose=x=>({carriage:{position:[rest[0]+x,rest[1],rest[2]],quaternion:[0,0,0,1]}});
+  const plan={id:'0123456789abcdef',workspace_id:'workspace-1',revision:'r1',title:'Slide',assumed:false,duration_s:2,
+    steps:[{label:'Out',start_s:0,end_s:1,axes:[{point_mm:[0,0,0],direction:[1,0,0]}]},{label:'Back',start_s:1,end_s:2,axes:[{point_mm:[0,0,0],direction:[1,0,0]}]}],
+    frames:[{time_s:0,poses:pose(0)},{time_s:1,poses:pose(40)},{time_s:2,poses:pose(10)}]};
+  viewport.showMotion(plan,1);
+  assert.ok(Math.abs(at()[0]-rest[0]-40)<1e-6,`${at()}`);
+  const overlay=viewport.shownMotion.overlay.group;
+  assert.equal(overlay.parent,viewer.scene);
+  const ghosts=overlay.children.filter(item=>item.isMesh);assert.ok(ghosts.length,'the starting place stays visible');
+  assert.ok(Math.abs(new THREE.Vector3().setFromMatrixPosition(ghosts[0].matrix).x-rest[0])<1e-6);
+  assert.deepEqual(overlay.children.filter(item=>!item.isMesh).map(item=>item.visible),[false,true]);
+  viewport.showMotion(plan,2);assert.ok(Math.abs(at()[0]-rest[0]-10)<1e-6);
+  assert.equal(viewport.shownMotion.overlay.group,overlay,'frames reuse one overlay');
+  viewport.showMotion(null);
+  assert.deepEqual(at(),rest);assert.equal(viewer.scene.children.length,children);
+  viewport.showMotion({...plan,revision:'r0'},1);assert.deepEqual(at(),rest,'another revision is not shown');
+  viewport.showMotion(plan,1);
+  const next=model();await viewport.load(next.scene,'r2',next.artifact,'workspace-1');
+  assert.equal(viewport.shownMotion,null);assert.equal(overlay.parent,null);
+});
+
+test('a press marks where it started and leaves the drag to the camera',async()=>{
+  const initial=model();await viewport.load(initial.scene,'r1',initial.artifact,'workspace-1');
+  const canvas=viewer.renderer.domElement;viewport.host.appendChild(canvas);
   const pointer=(type,point)=>{
     const event=new dom.window.MouseEvent(type,{bubbles:true,cancelable:true,button:0,...point});Object.defineProperty(event,'pointerId',{value:1});
     canvas.dispatchEvent(event);return event;
   };
-  const start=project(23,3),end=project(33,3);
   const marker=container.querySelector('.canvas-press-marker');assert.equal(marker.hidden,true);
-  const down=pointer('pointerdown',start);
-  assert.equal(marker.hidden,false);assert.equal(marker.dataset.state,'moving');
+  let cameraStarts=0;const cameraListener=()=>cameraStarts++;container.addEventListener('pointerdown',cameraListener);
+  pointer('pointerdown',{clientX:100,clientY:100});
+  assert.equal(marker.hidden,false);assert.equal(cameraStarts,1);
   const origin=marker.style.left;
-  assert.equal(down.defaultPrevented,true);
-  assert.equal(viewport.drag?.joint.id,'slide');
-  assert.equal(selected.at(-1).entity_id,'part:0');
-  pointer('pointermove',end);assert.equal(marker.style.left,origin,'The press marker stays at the registered start point');
-  pointer('pointerup',end);assert.equal(marker.hidden,true);
-  assert.ok(targets.some(([id,value,,commit])=>id==='slide'&&Math.abs(value-.03)<1e-8&&commit));
-  let cameraStarts=0;const cameraListener=()=>cameraStarts++;
-  container.addEventListener('pointerdown',cameraListener);
-  assert.equal(pointer('pointerdown',{clientX:-1000,clientY:-1000}).defaultPrevented,true);
-  assert.equal(cameraStarts,0);
-  assert.equal(viewport.drag,null);
-  assert.equal(pointer('pointerdown',project(3,3)).defaultPrevented,true);
-  assert.equal(canvas.style.cursor,'not-allowed');assert.equal(marker.dataset.state,'blocked');
-  pointer('pointercancel',start);assert.equal(marker.hidden,true);
-  viewport.setManipulation(false,()=>{});
-  pointer('pointerdown',start);assert.equal(cameraStarts,1);assert.equal(marker.dataset.state,'pressed');
-  pointer('pointerup',start);assert.equal(marker.hidden,true);
+  pointer('pointermove',{clientX:160,clientY:100,buttons:1});assert.equal(marker.style.left,origin);
+  pointer('pointerup',{clientX:160,clientY:100});assert.equal(marker.hidden,true);
   container.removeEventListener('pointerdown',cameraListener);
 });
 
@@ -354,22 +355,6 @@ test('hover metadata moves to the external status line and retains live text upd
   assert.equal(status.textContent,'Carriage · planar face · 120 mm²');
   assert.equal(viewport.host.querySelector('.tcv_status_line'),null);
   line.textContent='';line.style.display='none';assert.equal(status.textContent,'');
-  status.remove();
-});
-
-test('move mode persistently marks draggable geometry and explains fixed parts in the external status line',async()=>{
-  const initial=model();await viewport.load(initial.scene,'r1',initial.artifact,'workspace-1');
-  const snapshot=motion('workspace-1',0,1);snapshot.joints=[{id:'slide',parent:'rail',child:'carriage',kind:'prismatic',coordinate:.02,unit:'m',limits:[0,.1],axis_world:[1,0,0],origin_mm:[0,0,0]}];
-  viewport.setMotion(snapshot);
-  const status=document.createElement('span');document.body.appendChild(status);viewport.setStatusContainer(status);
-  viewport.setManipulation(true,()=>{});
-  const hints=viewport.highlights.filter(item=>item.kind==='motion');assert.ok(hints.length);
-  assert.ok(hints.every(item=>item.object.parent===group('carriage')));
-  viewport.updateMotionStatus({revision:'r1',instance_id:'rail',entity_id:'part:0'});assert.match(status.textContent,/rail.*Fixed.*cannot be dragged/);
-  viewport.updateMotionStatus({revision:'r1',instance_id:'carriage',entity_id:'part:0'});assert.match(status.textContent,/carriage.*Drag to slide/);
-  viewport.setVisible('carriage',false);assert.equal(viewport.highlights.filter(item=>item.kind==='motion').length,0);
-  viewport.setVisible('carriage',true);assert.ok(viewport.highlights.some(item=>item.kind==='motion'));
-  viewport.setManipulation(false,()=>{});assert.equal(viewport.highlights.filter(item=>item.kind==='motion').length,0);assert.equal(viewport.motionStatusElement.hidden,true);
   status.remove();
 });
 
