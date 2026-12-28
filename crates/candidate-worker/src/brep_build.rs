@@ -1730,6 +1730,24 @@ fn placed_analytic_surfaces(
     }
 }
 
+/// `cylinder.eval`, with sine and cosine as separate calls. Compilers may join
+/// the two into one that rounds differently in the last digit on macOS. Healed
+/// corners feed geometry fingerprints, so they must not depend on inlining.
+fn pinned_cylinder_point(cylinder: &cadpad_kernel::surfaces::Cylinder, u: f64, v: f64) -> Point3 {
+    #[inline(never)]
+    fn sine(angle: f64) -> f64 {
+        angle.sin()
+    }
+    #[inline(never)]
+    fn cosine(angle: f64) -> f64 {
+        angle.cos()
+    }
+    let (sin, cos) = (sine(u), cosine(u));
+    cylinder.origin
+        + (cylinder.x_axis.as_vector() * cos + cylinder.y_axis() * sin) * cylinder.radius
+        + cylinder.axis.as_vector() * v
+}
+
 /// A copy of a polygon-section loft whose ring corners within
 /// [`LOFT_HEAL_TOLERANCE`] of an analytic surface of `target` lie exactly on
 /// it. Samples between corners are re-interpolated along their straight
@@ -1764,7 +1782,10 @@ pub(crate) fn heal_loft_against(
                 let Some((u, v)) = surface.inverse(local) else {
                     continue;
                 };
-                let foot = placement.transform_point(surface.eval(u, v));
+                let foot = placement.transform_point(match surface {
+                    SurfaceGeom::Cylinder(cylinder) => pinned_cylinder_point(cylinder, u, v),
+                    _ => surface.eval(u, v),
+                });
                 let distance = foot.distance(current);
                 if distance > 0.0 && distance <= LOFT_HEAL_TOLERANCE {
                     current = foot;
