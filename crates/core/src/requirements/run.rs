@@ -868,7 +868,7 @@ fn fill_proxy_results(
 }
 
 /// `YYYY-MM-DDTHH:MM:SS.mmmZ` from Unix milliseconds.
-fn iso(ms: u64) -> String {
+pub(crate) fn iso(ms: u64) -> String {
     let days = (ms / 86_400_000) as i64;
     let rest = ms % 86_400_000;
     let z = days + 719_468;

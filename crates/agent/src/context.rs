@@ -366,7 +366,7 @@ pub(super) fn condense(request: &mut ProviderRequest, prompt: usize) -> Vec<Stri
             ));
         } else if matches!(
             name.as_str(),
-            "open_native_model" | "create_native_model" | "capture_views"
+            "open_native_model" | "create_native_model" | "open_model_version" | "capture_views"
         ) {
             let ids = pick(
                 &result,
@@ -1360,6 +1360,8 @@ fn is_read_only_tool(tool: &str) -> bool {
             | "get_selection"
             | "inspect"
             | "list_feature_faces"
+            | "list_model_versions"
+            | "open_model_version"
             | "native_graph"
             | "get_native_document"
             | "native_schema"

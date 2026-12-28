@@ -5,12 +5,85 @@
 //! never changes a model: a version whose display was collected is rebuilt in a
 //! disposable workspace.
 use crate::{Core, Error, Inputs, Result, project_entry};
+use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use tokio::sync::RwLockReadGuard;
 
-const TIMELINE_LIMIT: usize = 200;
+pub(crate) const TIMELINE_LIMIT: usize = 200;
+/// Versions kept open for agents; the least recently used one closes first.
+const MAX_OPENED_VERSIONS: usize = 8;
+
+/// Tools that accept a version opened with `open_model_version`. Anything else
+/// is refused, so a new tool cannot change or present a version by default.
+const VERSION_TOOLS: &[&str] = &[
+    "get_project",
+    "get_native_document",
+    "native_graph",
+    "read_source",
+    "search_source",
+    "inspect",
+    "list_feature_faces",
+    "trace_mesh_edges",
+    "trace_cad_edge",
+    "trace_part_source",
+    "check_interference",
+    "check_printability",
+    "get_motion",
+    "capture_views",
+    "compare_views",
+];
+
+/// An earlier version built in its own disposable workspace, where it is the
+/// current revision, so inspection tools need no special case for it.
+pub(crate) struct OpenedVersion {
+    source_workspace: String,
+    source_revision: String,
+    workspace: String,
+    revision: String,
+}
+
+/// One version of a model, as agents see it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct VersionSummary {
+    /// Position in the history, 1 being the oldest version kept.
+    pub version: usize,
+    /// Pass this to open_model_version.
+    pub revision: String,
+    /// What changed from the version before it.
+    pub label: String,
+    /// UTC time, when recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    pub part_count: u64,
+    /// True for the version the model has now.
+    pub current: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct VersionList {
+    pub workspace_id: String,
+    /// Project-relative path of the model.
+    pub path: String,
+    /// Versions kept, including any this reply leaves out.
+    pub total: usize,
+    /// Even older versions exist but are not available.
+    pub older_unavailable: bool,
+    /// Newest first.
+    pub versions: Vec<VersionSummary>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct OpenedVersionReply {
+    /// Read-only workspace holding only this version.
+    pub workspace_id: String,
+    /// The version's revision inside `workspace_id`.
+    pub revision: String,
+    pub path: String,
+    /// The version that was opened, with its revision in the model's history.
+    pub opened: VersionSummary,
+}
 
 /// A version ready to display. `temporary` marks a disposable workspace that
 /// the viewer releases with `close_requirement_replay`.
@@ -175,6 +248,193 @@ impl Core {
             .map(|version| version.row)
             .collect::<Vec<_>>();
         Ok(json!({"entries": entries, "truncated": excess > 0}))
+    }
+
+    /// The model `path` names, or else the one `workspace` has open.
+    async fn timeline_model(
+        &self,
+        workspace: &str,
+        path: Option<&str>,
+    ) -> Result<(String, String)> {
+        if let Some(path) = path {
+            return Ok((path.to_owned(), crate::tools::model_builder(path, None)?));
+        }
+        let _memory = self.pin_workspace(workspace).await?;
+        let all = self.workspace(workspace).await?;
+        let stored = &all
+            .get(workspace)
+            .ok_or_else(|| Error::domain("APP_UNAVAILABLE", "Unknown workspace"))?
+            .stored;
+        let inputs = &stored.current_revision().inputs;
+        let native = stored
+            .native_entry
+            .as_ref()
+            .or(Some(&inputs.entry_point))
+            .filter(|entry| crate::native::project::is_native_path(entry));
+        if let Some(entry) = native {
+            return Ok((entry.clone(), "$native".into()));
+        }
+        project_entry::inputs_model_entry(inputs).ok_or_else(|| {
+            Error::domain(
+                "INVALID_REQUEST",
+                "This workspace has no single open model; pass the model's project-relative path",
+            )
+        })
+    }
+
+    /// The model's path and its versions, oldest first, each with the
+    /// workspace that retains it, and whether older ones were left out.
+    async fn version_rows(
+        &self,
+        workspace: &str,
+        path: Option<&str>,
+    ) -> Result<(String, Vec<(String, VersionSummary)>, bool)> {
+        let (entry, builder) = self.timeline_model(workspace, path).await?;
+        let timeline = self.model_timeline(workspace, &entry, &builder).await?;
+        let rows = timeline["entries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(index, row)| {
+                let text = |key: &str| row[key].as_str().unwrap_or_default().to_owned();
+                (
+                    text("workspace"),
+                    VersionSummary {
+                        version: index + 1,
+                        revision: text("revision"),
+                        label: text("label"),
+                        created_at: row["created_at"]
+                            .as_u64()
+                            .filter(|ms| *ms > 0)
+                            .map(crate::requirements::run::iso),
+                        part_count: row["parts"].as_u64().unwrap_or(0),
+                        current: row["current"] == true,
+                    },
+                )
+            })
+            .collect();
+        Ok((entry, rows, timeline["truncated"] == true))
+    }
+
+    /// The newest `limit` versions of a model, for agents.
+    pub async fn list_model_versions(
+        &self,
+        workspace: &str,
+        path: Option<&str>,
+        limit: usize,
+    ) -> Result<VersionList> {
+        let (path, rows, older_unavailable) = self.version_rows(workspace, path).await?;
+        Ok(VersionList {
+            workspace_id: workspace.to_owned(),
+            path,
+            total: rows.len(),
+            older_unavailable,
+            versions: rows
+                .into_iter()
+                .rev()
+                .take(limit)
+                .map(|(_, version)| version)
+                .collect(),
+        })
+    }
+
+    /// Open one listed version for inspection only. The model, its history and
+    /// the user's canvas stay as they are.
+    pub async fn inspect_model_version(
+        &self,
+        workspace: &str,
+        path: Option<&str>,
+        revision: &str,
+        actor: &str,
+    ) -> Result<OpenedVersionReply> {
+        let (path, rows, _) = self.version_rows(workspace, path).await?;
+        let (source, opened) = rows
+            .into_iter()
+            .find(|(_, version)| version.revision == revision)
+            .ok_or_else(|| {
+                Error::domain(
+                    "INVALID_REQUEST",
+                    format!("{path} has no version with that revision; take one from list_model_versions"),
+                )
+            })?;
+        let reply = |workspace_id: String, revision: String| OpenedVersionReply {
+            workspace_id,
+            revision,
+            path,
+            opened,
+        };
+        if let Some((view, built)) = self.reuse_opened_version(&source, revision).await {
+            return Ok(reply(view, built));
+        }
+        // Always a separate build, even when the display is retained: tools
+        // read the current revision of a workspace, which this one is not.
+        let built = self
+            .open_model_version(&source, revision, true, actor)
+            .await?;
+        let closed = {
+            let mut versions = self.opened_versions.lock().unwrap();
+            versions.push(OpenedVersion {
+                source_workspace: source,
+                source_revision: revision.to_owned(),
+                workspace: built.workspace.clone(),
+                revision: built.revision.clone(),
+            });
+            let excess = versions.len().saturating_sub(MAX_OPENED_VERSIONS);
+            versions.drain(..excess).collect::<Vec<_>>()
+        };
+        for version in closed {
+            let _ = self.forget_workspace(&version.workspace).await;
+        }
+        Ok(reply(built.workspace, built.revision))
+    }
+
+    async fn reuse_opened_version(&self, source: &str, revision: &str) -> Option<(String, String)> {
+        let (view, built) = {
+            let versions = self.opened_versions.lock().unwrap();
+            let found = versions.iter().find(|version| {
+                version.source_workspace == source && version.source_revision == revision
+            })?;
+            (found.workspace.clone(), found.revision.clone())
+        };
+        if self.has_workspace(&view).await {
+            self.touch_opened_version(&view);
+            return Some((view, built));
+        }
+        self.opened_versions
+            .lock()
+            .unwrap()
+            .retain(|version| version.workspace != view);
+        None
+    }
+
+    /// Mark a version as the last one used. False when `workspace` is not one.
+    fn touch_opened_version(&self, workspace: &str) -> bool {
+        let mut versions = self.opened_versions.lock().unwrap();
+        let Some(index) = versions
+            .iter()
+            .position(|version| version.workspace == workspace)
+        else {
+            return false;
+        };
+        let version = versions.remove(index);
+        versions.push(version);
+        true
+    }
+
+    /// Refuse a tool that would change or present an opened version.
+    pub(crate) fn check_version_tool(&self, workspace: &str, tool: &str) -> Result<()> {
+        if !self.touch_opened_version(workspace)
+            || VERSION_TOOLS.contains(&crate::tools::canonical_name(tool))
+        {
+            return Ok(());
+        }
+        Err(Error::domain(
+            "VERSION_READ_ONLY",
+            format!(
+                "{tool} is not available on a version opened with open_model_version, which can only be inspected. Use the model's own workspace_id"
+            ),
+        ))
     }
 
     /// The display of one retained version, or of a fresh rebuild of its inputs

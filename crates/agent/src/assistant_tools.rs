@@ -61,6 +61,8 @@ const PLANNING: &[&str] = &[
     "list_placements",
     "describe_model_faces",
     "open_export_dialog",
+    "list_model_versions",
+    "open_model_version",
 ];
 
 /// Whether a tool only looks at the project.

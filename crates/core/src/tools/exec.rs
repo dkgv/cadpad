@@ -154,7 +154,35 @@ impl Core {
             ));
         }
         self.ensure_actor_active(&context.actor)?;
+        if let Some(workspace) = arguments["workspace_id"].as_str() {
+            self.check_version_tool(workspace, name)?;
+        }
         match name {
+            "list_model_versions" => {
+                let args: ListModelVersions = parse(arguments)?;
+                let limit = source_limit(
+                    args.limit,
+                    20,
+                    crate::model_timeline::TIMELINE_LIMIT,
+                    "limit",
+                )?;
+                Ok(json!(
+                    self.list_model_versions(&args.workspace_id, args.path.as_deref(), limit)
+                        .await?
+                ))
+            }
+            "open_model_version" => {
+                let args: OpenModelVersion = parse(arguments)?;
+                Ok(json!(
+                    self.inspect_model_version(
+                        &args.workspace_id,
+                        args.path.as_deref(),
+                        &args.revision,
+                        &context.actor,
+                    )
+                    .await?
+                ))
+            }
             "get_project" => {
                 let args: GetProject = parse(arguments)?;
                 match args.workspace_id {

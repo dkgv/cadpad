@@ -213,6 +213,7 @@ pub fn describe(tool: &str, input: Option<&Value>) -> Described {
             let bare = query.replace(['"', '\\'], "");
             clamp(if bare.trim().is_empty() { query } else { &bare }, 48)
         })),
+        "list_model_versions" => detail(text(input, "path").map(|path| clamp(path, 96))),
         "open_native_model" => detail(text(input, "path").map(|path| clamp(path, 96))),
         "capture_views" => detail(
             input

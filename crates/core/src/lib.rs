@@ -361,6 +361,8 @@ pub struct Core {
     requirement_draft_refreshes: Arc<requirements::tool::DraftRefreshes>,
     /// Built model views per project for requirement runs, reused while current.
     requirement_views: Arc<requirements::run::ModelViewCache>,
+    /// Earlier model versions agents have open for inspection.
+    opened_versions: Arc<std::sync::Mutex<Vec<model_timeline::OpenedVersion>>>,
     /// Images attached to chat messages, for CLI agents (`view_attachments`).
     attachments: Arc<attachments::AttachmentStore>,
     requirement_contexts: Arc<requirements::draft::DraftContexts>,
@@ -505,6 +507,7 @@ impl Core {
             native_admission_gate: Arc::new(Mutex::new(())),
             recovery_failures: Arc::default(),
             requirement_views: Arc::default(),
+            opened_versions: Arc::default(),
             attachments: Arc::default(),
             requirement_contexts: Arc::default(),
             builder_reconcile: Arc::default(),

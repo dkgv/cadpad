@@ -2924,7 +2924,7 @@ fn cli_target_line(workspace: &str, revision: Option<&str>) -> String {
         .map(|revision| format!(", revision={revision}"))
         .unwrap_or_default();
     format!(
-        "Cadpad target for this message: workspace_id={workspace}{revision}. This replaces any workspace or revision named in earlier messages; use it for every Cadpad tool call and for the selection below, except on component models you open with open_native_model.\n\n"
+        "Cadpad target for this message: workspace_id={workspace}{revision}. This replaces any workspace or revision named in earlier messages; use it for every Cadpad tool call and for the selection below, except on component models you open with open_native_model and earlier versions you open with open_model_version.\n\n"
     )
 }
 /// Prompt for one CLI turn. `resume` sends only the new message; otherwise the
@@ -3274,6 +3274,8 @@ fn activity(tool: &str) -> String {
         "trace_cad_edge" => "Tracing native CAD edges",
         "trace_mesh_edges" => "Tracing mesh edges",
         "list_feature_faces" => "Listing the part's faces",
+        "list_model_versions" => "Reading the model's history",
+        "open_model_version" => "Examining an earlier version",
         "trace_part_source" => "Tracing the part to its source",
         "search_source" => "Searching the source",
         "read_source_lines" | "read_source" => "Reading the source",

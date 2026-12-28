@@ -7961,6 +7961,129 @@ async fn model_history_reopens_old_versions_without_changing_the_model() {
 }
 
 #[tokio::test]
+async fn agents_inspect_an_earlier_version_without_changing_the_model() {
+    use cadpad_core::tools::ToolContext;
+    assert!(
+        cadpad_core::native::worker_executable().is_some_and(|path| path.is_file()),
+        "missing cadpad-native-worker-candidate binary; build cadpad-native-worker-candidate first"
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let document = cadpad_core::native::Document::from_value(native_document::plate()).unwrap();
+    let path = project.join("plate.cadpad");
+    cadpad_core::native::project::save(&path, &document).unwrap();
+    let core = core(temp.path()).await;
+    let opened = core.open_native(&path, "test").await.unwrap();
+    let workspace = opened.workspace_id.clone();
+    let first = build(&core, &workspace, &opened.base_revision, &opened.draft.id)
+        .await
+        .resulting_revision
+        .unwrap();
+    let volume = |project: &Value| project["model"]["parts"][0]["volume"].as_f64().unwrap();
+    let before = core.get_project(&workspace).await.unwrap();
+    let job = core
+        .set_parameter(&workspace, &first, "hole", 6.0, "mm", "test")
+        .await
+        .unwrap();
+    let job = core
+        .wait_job(&workspace, &job.id, Duration::from_secs(120), "test")
+        .await
+        .unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.diagnostics);
+    let after = core.get_project(&workspace).await.unwrap();
+    let listed_workspaces = core.workspace_summaries().await;
+
+    let context = ToolContext {
+        actor: "agent".into(),
+    };
+    let call = |name: &'static str, arguments: Value| core.dispatch(&context, name, arguments);
+    let list = call("list_model_versions", json!({"workspace_id": workspace}))
+        .await
+        .unwrap();
+    assert_eq!(list["path"], "plate.cadpad");
+    assert_eq!(list["total"], 2, "{list}");
+    assert_eq!(list["versions"][0]["current"], true);
+    assert_eq!(list["versions"][1]["revision"], first);
+    let newest = call(
+        "list_model_versions",
+        json!({"workspace_id": workspace, "path": "plate.cadpad", "limit": 1}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(newest["versions"].as_array().unwrap().len(), 1);
+    assert_eq!(newest["total"], 2);
+
+    let open = json!({"workspace_id": workspace, "revision": first});
+    let version = call("open_model_version", open.clone()).await.unwrap();
+    let view = version["workspace_id"].as_str().unwrap().to_owned();
+    let revision = version["revision"].as_str().unwrap().to_owned();
+    assert_ne!(view, workspace);
+    assert_eq!(version["opened"]["revision"], first);
+    assert_eq!(call("open_model_version", open).await.unwrap()["workspace_id"], view);
+
+    // Inspection tools read the old geometry and the old document.
+    let old = call("get_project", json!({"workspace_id": view})).await.unwrap();
+    assert!((volume(&old) - volume(&before)).abs() < 1e-6);
+    assert!(volume(&old) < volume(&after));
+    let part = &old["model"]["parts"][0]["instance_id"];
+    let faces = call(
+        "list_feature_faces",
+        json!({"workspace_id": view, "revision": revision, "instance_id": part}),
+    )
+    .await
+    .unwrap();
+    assert!(faces["total"].as_u64().unwrap() > 0);
+    call(
+        "inspect",
+        json!({"workspace_id": view, "revision": revision, "entities": [
+            {"revision": revision, "instance_id": part, "entity_id": "part:0"}
+        ]}),
+    )
+    .await
+    .unwrap();
+    let source = call(
+        "get_native_document",
+        json!({"workspace_id": view, "revision": revision}),
+    )
+    .await
+    .unwrap();
+    let current = call(
+        "get_native_document",
+        json!({"workspace_id": workspace, "revision": after["revision"]}),
+    )
+    .await
+    .unwrap();
+    assert_ne!(source["parameters"], current["parameters"]);
+
+    // It cannot be changed or put in front of the user.
+    for (name, arguments) in [
+        (
+            "set_parameter",
+            json!({"workspace_id": view, "expected_base_revision": revision, "parameter_id": "hole", "value": 5.0, "unit": "mm"}),
+        ),
+        ("undo", json!({"workspace_id": view, "expected_current_revision": revision})),
+        ("open_model", json!({"workspace_id": view, "entry": "plate.cadpad"})),
+        ("open_model_version", json!({"workspace_id": view, "revision": revision})),
+    ] {
+        let error = call(name, arguments).await.unwrap_err();
+        assert_eq!(error.code(), "VERSION_READ_ONLY", "{name}");
+    }
+    let error = call(
+        "open_model_version",
+        json!({"workspace_id": workspace, "revision": "unknown"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), "INVALID_REQUEST");
+
+    let now = core.get_project(&workspace).await.unwrap();
+    assert_eq!(now["revision"], after["revision"]);
+    assert_eq!(now["model"], after["model"]);
+    assert_eq!(core.workspace_summaries().await, listed_workspaces);
+}
+
+#[tokio::test]
 async fn a_review_shows_one_turns_changes_beside_other_edits_to_the_same_part() {
     async fn set(core: &Core, workspace: &str, name: &str, value: f64, actor: &str) -> String {
         let revision = core.get_project(workspace).await.unwrap()["revision"]
