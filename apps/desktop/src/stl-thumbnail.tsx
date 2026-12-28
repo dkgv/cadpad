@@ -5,7 +5,8 @@ import {watchProjectFiles} from './project-files';
 
 /** Rendered edge in device pixels; CSS shows it at half size for sharp HiDPI rows. */
 const THUMB_PIXELS=80;
-const CONCURRENCY=4;
+const MAX_BUILDS=4;
+const MAX_REQUESTS=16;
 
 type Thumb={size:number;pixels:Uint8Array};
 type Result=Thumb|{error:string};
@@ -16,7 +17,8 @@ const cache=new Map<string,{promise:Promise<Result>;subscribe:(signal?:AbortSign
 // Keep decoded pixels while the workspace watcher can invalidate them. This
 // avoids re-reading and hashing the entire project when a picker reopens.
 const decoded=new Map<string,Thumb>();
-const queue=new Set<()=>void>();
+const queue=new Map<()=>void,string>();
+const builds=new Map<string,number>();
 let running=0;
 
 let pumpScheduled=false;
@@ -29,8 +31,16 @@ function schedulePump(){
 }
 
 function pump(){
-  while(running<CONCURRENCY&&queue.size){
-    const next=queue.values().next().value!;queue.delete(next);running++;next();
+  // Native siblings share one build and can finish out of order. Subscribe
+  // together so a slow part cannot hide already completed siblings.
+  for(const [next,group] of queue){
+    if(running>=MAX_REQUESTS)break;
+    const count=builds.get(group)??0;
+    if(!count&&builds.size>=MAX_BUILDS)continue;
+    queue.delete(next);
+    builds.set(group,count+1);
+    running++;
+    next();
   }
 }
 
@@ -111,12 +121,18 @@ export function loadStlThumbnail(workspace:string,path:string,signal?:AbortSigna
   const listeners:{signal?:AbortSignal;notify:OnPartial}[]=[];
   let partial:Thumb|undefined;
   let settled=false,started=false,counted=false;
+  const group=workspace+'\n'+path.replace(/#\$native\/.*$/,'#$native');
   const runQueued=()=>start(true);
   function finish(result:Result){
     if(settled)return;
     settled=true;
     queue.delete(runQueued);
-    if(counted)running--;
+    if(counted){
+      running--;
+      const remaining=builds.get(group)!-1;
+      if(remaining)builds.set(group,remaining);
+      else builds.delete(group);
+    }
     disconnect?.();
     for(const consumer of consumers)consumer?.removeEventListener('abort',release);
     if(cache.get(key)?.promise===promise){
@@ -165,7 +181,7 @@ export function loadStlThumbnail(workspace:string,path:string,signal?:AbortSigna
   cache.set(key,{promise,subscribe,promote});
   subscribe(signal,onPartial);
   if(priority)start(false);
-  else{queue.add(runQueued);schedulePump();}
+  else{queue.set(runQueued,group);schedulePump();}
   return promise;
 }
 

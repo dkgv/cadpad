@@ -608,6 +608,34 @@ test('partial previews reach every waiting consumer until the final one settles 
  }finally{if(previous)Object.defineProperty(globalThis,'window',previous);else delete globalThis.window;await cleanup();}
 });
 
+test('native sibling previews can finish ahead of slow parts while other builds wait',async()=>{
+ const {module:{loadStlThumbnail},cleanup}=await load('../src/stl-thumbnail.tsx');
+ const previous=Object.getOwnPropertyDescriptor(globalThis,'window');
+ const started=new Map();
+ let nextId=0;
+ Object.defineProperty(globalThis,'window',{configurable:true,value:{__TAURI_INTERNALS__:{
+  transformCallback:()=>++nextId,
+  invoke:async(command,args)=>{
+   if(command==='connect_mesh_thumbnail')started.set(args.path,args.channel);
+  }
+ }}});
+ try{
+  const controller=new AbortController();
+  const model='assembly.cadpad#$native';
+  const paths=[model,'a','b','c','queued',...Array.from({length:20},(_,i)=>model+'/'+i)];
+  const pending=paths.map(path=>loadStlThumbnail('project',path,controller.signal));
+  await Promise.resolve();
+  assert.ok(started.has(model+'/8'));
+  assert.ok(!started.has('queued'));
+  assert.ok(!started.has(model+'/19'));
+  started.get(model+'/8').onmessage({size:1,pixels:'//8='});
+  assert.equal((await pending[13]).size,1);
+  assert.ok(!started.has('queued'));
+  controller.abort();
+  await Promise.all(pending);
+ }finally{if(previous)Object.defineProperty(globalThis,'window',previous);else delete globalThis.window;await cleanup();}
+});
+
 test('priority thumbnails bypass the normal queue without breaking slot accounting',async()=>{
  const {module:{loadStlThumbnail},cleanup}=await load('../src/stl-thumbnail.tsx');
  const previous=Object.getOwnPropertyDescriptor(globalThis,'window');
