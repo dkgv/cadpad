@@ -3,7 +3,7 @@
  * Models with the Explorer's grouping, indentation, disclosure and ordering, and
  * keeps the selected output, expansion and scroll position per project.
  */
-import React,{useEffect,useMemo,useRef,useState} from 'react';
+import React,{useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
 import {invoke} from '@tauri-apps/api/core';
 import {Icon,errorText as describeError} from './ui';
@@ -195,8 +195,9 @@ export function NativeModelsTree({
   },[roots,openIds,search.keep,searchText,limit]);
 
   // Clearing the filter restores the previous expansion and scroll position.
+  // Layout effect: a row revealed in the same commit scrolls after this.
   const filtering=searchText!=='';
-  useEffect(()=>{
+  useLayoutEffect(()=>{
     const node=scroller.current;
     if(!node)return;
     if(filtering&&!wasFiltering.current)savedScroll.current=node.scrollTop;

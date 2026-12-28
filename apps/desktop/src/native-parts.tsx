@@ -33,6 +33,8 @@ export type NativeSelection={kind:'part'|'step';id:string;instance?:string};
 export const NativeExplorerHosts=createContext<{actions?:HTMLElement|null;forms?:HTMLElement|null;parts?:HTMLElement|null;selection?:HTMLElement|null;parameters?:HTMLElement|null;
   /** Expands the Models section and the open model's row so its parts list is on screen. */
   revealParts?:()=>void;
+  /** Holds a function that shows the selected part's row, returning false when no part is selected. */
+  revealSelected?:React.RefObject<(()=>boolean)|null>;
   /** Model file a placed part or group comes from; null when it belongs to the open model. */
   modelFileOf?:(occurrence:string)=>string|null;
   /** Shows a model file in the Models tree without opening it. */
@@ -170,29 +172,47 @@ export function NativeParts({
 
   // A part selected anywhere (viewport or tree) is brought into view: the Models
   // section, the model row and every enclosing assembly row open, then it scrolls in.
-  const pendingReveal=useRef<string|null>(null);
+  const pendingReveal=useRef<{id:string;focus:boolean}|null>(null);
+  const [,setRevealRequest]=useState(0);
   const selectedPart=selected?.kind==='step'?selected.instance??null:selected?.id??null;
-  useEffect(()=>{
-    if(!selectedPart)return;
+  const revealPart=(id:string,focus:boolean)=>{
     const {parents}=partTree(parts);
     const keys=new Set<string>();
-    for(let key=parents.get(`part:${selectedPart}`);key&&!keys.has(key);key=parents.get(key))keys.add(key);
+    for(let key=parents.get(`part:${id}`);key&&!keys.has(key);key=parents.get(key))keys.add(key);
     const idsOf=(prefix:string)=>[...keys].filter(key=>key.startsWith(prefix)).map(key=>key.slice(prefix.length));
     const ancestors=idsOf('part:'),groups=idsOf('group:');
     setOpenGroups(current=>groups.every(id=>current.has(id))?current:new Set([...current,...groups]));
     setCollapsed(current=>ancestors.some(id=>current.has(id))?new Set([...current].filter(id=>!ancestors.includes(id))):current);
-    pendingReveal.current=selectedPart;
+    pendingReveal.current={id,focus};
     hosts?.revealParts?.();
+  };
+  useEffect(()=>{
+    if(selectedPart)revealPart(selectedPart,false);
     // Only a new selection reveals; a rebuild keeps rows the user collapsed since.
   },[selectedPart]);
+  const revealSelected=hosts?.revealSelected;
   useEffect(()=>{
-    const id=pendingReveal.current;
+    if(!revealSelected)return;
+    const show=()=>{
+      const id=[selectedPart,...[...selectedInstances].reverse()].find(id=>parts.some(part=>part.instance_id===id));
+      if(!id||loading)return false;
+      revealPart(id,true);
+      // The row may already be open and on screen, so nothing else would render again.
+      setRevealRequest(value=>value+1);
+      return true;
+    };
+    revealSelected.current=show;
+    return()=>{if(revealSelected.current===show)revealSelected.current=null;};
+  });
+  useEffect(()=>{
+    const pending=pendingReveal.current;
     const host=hosts?hosts.parts:null;
-    if(!id||(hosts&&!host))return;
-    const row=[...(host??document).querySelectorAll<HTMLElement>('[data-part-id]')].find(node=>node.dataset.partId===id);
+    if(!pending||(hosts&&!host))return;
+    const row=[...(host??document).querySelectorAll<HTMLElement>('[data-part-id]')].find(node=>node.dataset.partId===pending.id);
     if(!row)return;
     pendingReveal.current=null;
-    row.scrollIntoView?.({block:'nearest'});
+    row.scrollIntoView?.({block:pending.focus?'center':'nearest'});
+    if(pending.focus)row.querySelector<HTMLElement>('.native-part-row')?.focus({preventScroll:true});
   });
 
   const occurrenceOf=(part:NativePartRow)=>occurrences.find(item=>item.id===part.instance_id||item.name===part.name);

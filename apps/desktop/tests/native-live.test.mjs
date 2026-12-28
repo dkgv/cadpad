@@ -528,6 +528,42 @@ test('a placed part or group jumps to its own model file in Models',async()=>{
   }
 });
 
+test('the scope button shows the selected part of a composite model, and the model itself without a selection',async()=>{
+  resetSourceCatalogCache();resetProjectFileWatches();
+  globalThis.__nativeLiveInvoke=async command=>command==='project_source_index'?{files:nativeFiles,directories:['cad','cad/rotor','out','legacy']}:command==='project_git_status'?{repo:false,entries:[]}:{};
+  const row=(id,name)=>({instance_id:id,name,accuracy:'exact',...partGroups(id,name)});
+  const parts=[row('occ:a/body','Brake/body'),row('occ:c','Bolt')];
+  const noop=()=>{},modelId='scope-ws|cad/rotor.cadpad#$native';
+  const root=createRoot(document.getElementById('root'));
+  const render=(selected,selectedInstances=[])=>act(async()=>root.render(React.createElement(ProjectExplorer,{workspace:'scope-ws',revision:'r1',parts:[],hidden:new Set(),
+    tree:React.createElement(NativeParts,{revision:'r1',parts,hidden:new Set(),selected,selectedInstances,onSelectPart:noop,onToggleVisibility:noop,onHiddenChange:noop,onShowAll:noop,onIsolate:noop}),
+    onChooseBuilder:noop,onSelect:noop,onToggleVisibility:noop,onShowAll:noop,activeModel:{entry:'cad/rotor.cadpad',builder:'$native'}})));
+  const scope=()=>click(document.querySelector('[aria-label="Scroll to open model"]'));
+  const focusedPart=()=>document.activeElement.closest('[data-part-id]')?.dataset.partId;
+  try{
+    await render({kind:'part',id:'occ:a/body'});
+    await act(async()=>{await new Promise(resolve=>setTimeout(resolve,10));});
+    await scope();
+    assert.equal(focusedPart(),'occ:a/body');
+    document.activeElement.blur();
+    await scope();
+    assert.equal(focusedPart(),'occ:a/body','a row that is already open is shown again');
+    await click(partRow('Brake').querySelector('.export-toggle'));
+    await click(rowOf(modelId).querySelector('.export-toggle'));
+    assert.equal(partRow('Brake'),undefined,'the open model is collapsed');
+    await scope();
+    assert.equal(focusedPart(),'occ:a/body','the model and the group reopen');
+    await render(null,['occ:c']);
+    await scope();
+    assert.equal(focusedPart(),'occ:c','a part known only from the canvas is shown');
+    await render(null);
+    await scope();
+    assert.equal(document.activeElement,rowOf(modelId));
+  }finally{
+    await act(async()=>root.unmount());
+  }
+});
+
 test.after(async()=>{await rm(directory,{recursive:true,force:true});});
 
 test('every part selected in the canvas is marked, and a closed group marks the ones inside it',async()=>{

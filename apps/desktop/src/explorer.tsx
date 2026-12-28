@@ -140,6 +140,7 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
     setSections(current=>current.expanded.includes('components')?current:{...current,expanded:[...current.expanded,'components']});
     setPartsReveal(value=>value+1);
   },[]);
+  const revealSelected=useRef<(()=>boolean)|null>(null);
   /** Model file to show in Models, asked for from a placed part. */
   const [jump,setJump]=useState<{path:string}|null>(null);
   const jumpToModel=useCallback((path:string)=>{
@@ -150,7 +151,7 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
   const activeEntry=activeModel?.entry;
   const modelFileOf=useCallback((occurrence:string)=>liveIndex&&activeEntry?placedModelFile(liveIndex.files,activeEntry,occurrence):null,[liveIndex,activeEntry]);
   const nativeOpening=!!openingModel;
-  const nativeHosts=useMemo(()=>({parts:partsHost,selection:selectionHost,parameters:parametersHost,actions:actionsHost,forms:formsHost,revealParts,modelFileOf,jumpToModel,opening:nativeOpening}),[partsHost,selectionHost,parametersHost,actionsHost,formsHost,revealParts,modelFileOf,jumpToModel,nativeOpening]);
+  const nativeHosts=useMemo(()=>({parts:partsHost,selection:selectionHost,parameters:parametersHost,actions:actionsHost,forms:formsHost,revealParts,revealSelected,modelFileOf,jumpToModel,opening:nativeOpening}),[partsHost,selectionHost,parametersHost,actionsHost,formsHost,revealParts,modelFileOf,jumpToModel,nativeOpening]);
   const [sourcePreview,setSourcePreview]=useState<{path:string;source?:string}|null>(null);
   const catalogEpoch=useSourceCatalogEpoch();
   const prefix=useId();
@@ -268,10 +269,10 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
     ...(activeModel||tree||catalogWorkspace?{
       [ids.components]:<><span ref={setActionsHost}/>{catalogWorkspace&&<button type="button" className="icon-button explorer-scope" aria-label="New model or folder" title="New model or folder" aria-haspopup="menu" onClick={event=>newMenu.open(event,'New',[
         {label:'New Model',onSelect:()=>startNew('model')},{label:'New Folder',onSelect:()=>startNew('folder')},
-      ])}><Icon name="plus" size={14}/></button>}{activeModel&&<button type="button" className="icon-button explorer-scope" aria-label="Scroll to open model" title="Scroll to open model" onClick={()=>{
+      ])}><Icon name="plus" size={14}/></button>}{activeModel&&<button type="button" className="icon-button explorer-scope" aria-label="Scroll to open model" title="Scroll to selected part or open model" onClick={()=>{
         setQuery('');
         setSections(current=>current.expanded.includes('components')?current:{...current,expanded:[...current.expanded,'components']});
-        setReveal(value=>value+1);
+        if(!revealSelected.current?.())setReveal(value=>value+1);
       }}><Icon name="scope" size={14}/></button>}</>,
     }:{}),
     ...(legacyState.files.length?{
