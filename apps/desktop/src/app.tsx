@@ -2532,6 +2532,27 @@ export function App({host}:{host?:SessionHost}={}) {
     setExportStatusText('Cancelling…');
     void invoke('cancel_export').catch(()=>{});
   }
+  async function rebuildExportTargets(targets:Array<{workspace:string;revision:string;name:string}>,report:(text:string,done?:number,total?:number)=>void):Promise<Map<string,Project>|null>{
+    const seen=new Set<string>();
+    const uniqueTargets=targets.filter(target=>{if(seen.has(target.workspace))return false;seen.add(target.workspace);return true;});
+    const refreshedByWorkspace=new Map<string,Project>();
+    for(const [index,target] of uniqueTargets.entries()){
+      if(exportCancelRequested.current)return null;
+      report(`Rebuilding ${target.name}…`,index,uniqueTargets.length);
+      let job=await invoke<Job>('rebuild',{workspace:target.workspace,revision:target.revision});
+      while(job.state==='queued'||job.state==='running'){
+        if(exportCancelRequested.current)return null;
+        await new Promise(resolve=>window.setTimeout(resolve,120));
+        job=await invoke<Job>('job',{workspace:target.workspace,jobId:job.id});
+      }
+      if(job.state!=='succeeded')throw new Error((job.diagnostics?message(job.diagnostics):'')||`Could not rebuild ${target.name}.`);
+      const refreshed=await invoke<Project>('project',{workspace:target.workspace});
+      refreshedByWorkspace.set(target.workspace,refreshed);
+      if(refreshed.workspace_id===currentProject.current?.workspace_id)adopt(refreshed);
+      if(hostRef.current?.focusWorkspace===refreshed.workspace_id)setFocusProject(refreshed);
+    }
+    return exportCancelRequested.current?null:refreshedByWorkspace;
+  }
   async function exportSelection(models:ExportChoice[],format:ExportFormat,picks?:Record<string,string[]>,grouping:ExportGrouping='separate'){
     const catalog=currentProject.current;
     if(!catalog||exporting.current)return;
@@ -2545,29 +2566,51 @@ export function App({host}:{host?:SessionHost}={}) {
       publishExportStatus({workspace:statusWorkspace,message:text});
     };
     try{
-      const targets=[];
       const resolveTotal=models.length+1;
+      const resolvedModels:Array<{model:ExportChoice;project:Project;poseVersion:number|undefined}>=[];
       for(const [index,model] of models.entries()){
         if(exportCancelRequested.current){setExportNote(`${format} export canceled.`);return;}
         report(`Preparing ${model.name}…`,index,resolveTotal);
         const resolved=await exportProject(model);
-        const ids=picks?.[`${model.entry}\n${model.builder}`];
-        const includeParts=format==='3MF'||(format==='STL'&&grouping==='separate')||!!ids;
-        targets.push({workspace:resolved.project.workspace_id,revision:resolved.project.revision,name:model.name,partial:!!ids,...(resolved.poseVersion===undefined?{}:{poseVersion:resolved.poseVersion}),...(includeParts?{parts:exportParts(resolved.project,model.name,ids)}:{})});
+        resolvedModels.push({model,project:resolved.project,poseVersion:resolved.poseVersion});
       }
-      if(exportCancelRequested.current){setExportNote(`${format} export canceled.`);return;}
-      report(`Exporting ${format}…`,models.length,resolveTotal);
-      const channel=new Channel<{message:string;done:number;total:number}>();
-      channel.onmessage=update=>report(update.message,update.done,update.total);
-      const result=await invoke<{cancelled?:boolean;names?:string[]}>('export_files',{format,targets,grouping,channel});
-      if(result.cancelled||exportCancelRequested.current)setExportNote(`${format} export canceled.`);
-      else{
-        const names=result.names??[];
-        setExportNote(names.length===1?`Exported ${names[0]}.`:`Exported ${names.length} files.`);
-        setExportSeed(undefined);
-        setExportOpen(false);
+      for(let attempt=0;attempt<2;attempt++){
+        const targets=resolvedModels.map(({model,project:resolved,poseVersion})=>{
+          const ids=picks?.[`${model.entry}\n${model.builder}`];
+          const includeParts=format==='3MF'||(format==='STL'&&grouping==='separate')||!!ids;
+          return {workspace:resolved.workspace_id,revision:resolved.revision,name:model.name,partial:!!ids,...(poseVersion===undefined?{}:{poseVersion}),...(includeParts?{parts:exportParts(resolved,model.name,ids)}:{})};
+        });
+        if(exportCancelRequested.current){setExportNote(`${format} export canceled.`);return;}
+        report(`Exporting ${format}…`,models.length,resolveTotal);
+        const channel=new Channel<{message:string;done:number;total:number}>();
+        channel.onmessage=update=>report(update.message,update.done,update.total);
+        try{
+          const result=await invoke<{cancelled?:boolean;names?:string[]}>('export_files',{format,targets,grouping,channel});
+          if(result.cancelled||exportCancelRequested.current)setExportNote(`${format} export canceled.`);
+          else{
+            const names=result.names??[];
+            setExportNote(names.length===1?`Exported ${names[0]}.`:`Exported ${names.length} files.`);
+            setExportSeed(undefined);
+            setExportOpen(false);
+          }
+          return;
+        }catch(error){
+          const code=errorCode(error);
+          if(attempt===0&&(code==='RECOVERY_GEOMETRY_CHANGED'||code==='RECOVERY_VERIFICATION_REQUIRED')&&targets.length){
+            const rebuilt=await rebuildExportTargets(targets.map(({workspace,revision,name})=>({workspace,revision,name})),report);
+            if(!rebuilt){setExportNote(`${format} export canceled.`);return;}
+            for(const item of resolvedModels){
+              const next=rebuilt.get(item.project.workspace_id);
+              if(next){item.project=next;item.poseVersion=undefined;}
+            }
+            continue;
+          }
+          throw error;
+        }
       }
-    }catch(error){setExportFailure(errorSummary(message(error)));}
+    }catch(error){
+      setExportFailure(errorSummary(message(error)));
+    }
     finally{
       exporting.current=false;
       exportCancelRequested.current=false;

@@ -341,6 +341,11 @@ test('export dialog shows progress and keeps Cancel available while busy',async(
   await act(async()=>root.render(React.createElement(ExportDialog,{open:true,workspace:'ws',revision:'r1',busy:true,cancelling:true,status:'Cancelling…',onClose(){},onCancelExport:()=>cancelled.push(true),onExport(){}})));
   assert.match(document.querySelector('.export-progress').textContent,/Cancelling/);
   assert.equal([...document.querySelectorAll('.export-actions button')].find(button=>/Cancelling/.test(button.textContent)).disabled,true);
+  const longFailure='Rebuilding the committed inputs produced different geometry or publication metadata. The committed model is unchanged; create a new build revision to accept the new result';
+  await act(async()=>root.render(React.createElement(ExportDialog,{open:true,workspace:'ws',revision:'r1',currentEntry:'root.py',currentBuilder:'root',failure:longFailure,onClose(){},onExport(){}})));
+  const banner=document.querySelector('.export-failure-banner.export-failure[role="alert"]');
+  assert.ok(banner,'export failure renders in a full-width banner');
+  assert.equal(banner.querySelector('span').textContent,longFailure,'full error message is rendered');
  }finally{
   await act(async()=>root.unmount());
   await rm(directory,{recursive:true,force:true});

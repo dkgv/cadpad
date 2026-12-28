@@ -696,6 +696,7 @@ export function ExportDialog({open,workspace,revision,currentEntry,currentBuilde
           </>:<p className="export-empty">Select a model to preview it.</p>}
         </aside>
       </div>
+      {failure&&!busy&&<div className="export-failure-banner export-failure" role="alert"><span>{failure}</span></div>}
       <footer>
         <div className="export-footer-options">
           <div className="export-options-row">
@@ -710,7 +711,6 @@ export function ExportDialog({open,workspace,revision,currentEntry,currentBuilde
           <span className="export-format-note">{formatNote(format,grouping)}</span>
         </div>
         <div className="export-actions">
-          {failure&&!busy&&<span className="export-status export-failure" role="alert">{failure}</span>}
           {busy&&<div className="export-progress" role="status" aria-live="polite">
             <div className="export-progress-track" aria-hidden="true">
               <span className={progress&&progress.total>0?'':'is-indeterminate'} style={progress&&progress.total>0?{width:`${Math.max(4,Math.min(100,Math.round(100*progress.done/progress.total)))}%`}:undefined}/>
