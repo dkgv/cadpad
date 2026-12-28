@@ -92,7 +92,17 @@
 .chat-message{contain-intrinsic-size:auto 120px}.is-divider-dragging .chat-message{content-visibility:auto}
 .chat-message>strong{letter-spacing:0;text-transform:none;font-size:11px;color:var(--muted)}
 .chat-message.user{position:relative;padding:7px 9px}
-.chat-message.user>p{margin:0;line-height:1.35}
+.message-body p{margin:0}
+/* A sent message stays at the top while its answer scrolls; the end of its turn pushes it away. */
+/* The shadow hides text passing behind the rounded top corners. */
+.chat-turn>.chat-message.user:not(:has(.message-edit)){position:sticky;top:0;z-index:2;box-shadow:0 -8px 0 var(--surface-2)}
+/* Four lines until opened. An opened message scrolls inside, so a pinned one leaves room for the answer. */
+.message-body{line-height:1.35;max-height:calc(4*1.35em);overflow:clip;overflow-wrap:anywhere}
+.message-body>div{display:flow-root}
+.message-body.is-long{cursor:pointer}
+/* The fade is the only sign that there is more, so it covers the last two lines. */
+.message-body.is-long:not(.is-open){-webkit-mask-image:linear-gradient(#000 40%,transparent);mask-image:linear-gradient(#000 40%,transparent)}
+.message-body.is-open{max-height:50vh;overflow-y:auto}
 /* Sits under the message box, tucked into the gap before the reply. */
 .user-message-actions{display:flex;align-items:center;justify-content:flex-end;gap:1px;margin:-7px 0 10px}
 .user-message-actions .message-revert{min-height:20px;height:20px;padding:0 5px;gap:3px;font-size:11px;border-color:transparent;background:transparent;color:var(--muted);border-radius:4px}
@@ -116,7 +126,7 @@
 .callouts{position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:4}
 .callout{position:absolute;left:0;top:0;padding:4px 8px;border-radius:6px;background:var(--callout);color:#fff;font-size:12px;font-weight:600;line-height:1.2;white-space:nowrap;box-shadow:0 0 0 1.5px #fff,0 2px 6px #0006;user-select:none}
 .callout>i{position:absolute;top:100%;width:2px;margin-left:-1px;background:var(--callout);box-shadow:0 0 0 1px #fff}
-.composer-references,.message-references,.message-images{display:flex;flex-wrap:wrap;gap:5px;list-style:none;margin:0;padding:8px 8px 0}
+.composer-references,.message-references{display:flex;flex-wrap:wrap;gap:5px;list-style:none;margin:0;padding:8px 8px 0}
 .composer-image{display:flex;align-items:center;gap:8px;margin:8px 8px 0;padding:6px;border:1px solid var(--line);border-radius:8px;background:#f8fafc;min-width:0}
 .composer-image>img{width:44px;height:44px;object-fit:cover;border-radius:5px;flex:none;background:#e8edf3}
 .composer-image>span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:#3d4450}
@@ -307,6 +317,9 @@ details.step-summary[open]>.agent-steps{margin-top:3px;padding:0 8px 5px;clear:b
 .assistant-chat-dock .dock-body{background:var(--surface-2)}
 .assistant-chat-host,.assistant-chat-pane{display:flex;flex-direction:column;height:100%;min-height:0;min-width:0}
 .assistant-chat-pane .conversation{flex:1;min-height:0;min-width:0;overflow:auto}
+/* The gap under the tabs sits outside the scroller, so it is always there and nothing scrolls through it. */
+.assistant-panel .assistant-chat-pane .conversation{margin-top:8px;padding-top:0}
+.chat-turn:first-child>.chat-message:first-child{margin-top:0}
 .assistant-chat-pane .prompt-form{flex:none}
 /* The first message can grow with its text until it fills the pane, then the editor scrolls. */
 .assistant-chat-pane.is-empty .prompt-form{order:-1;flex:0 1 auto;min-height:0;display:flex;flex-direction:column}
@@ -1343,16 +1356,16 @@ textarea,
 .cloud-file-field{display:flex;align-items:center;gap:4px}.cloud-file-field input{flex:1;min-width:0}.cloud-file-field em{font-style:normal;color:var(--muted)}
 
 /* Geometry and folder references: compact chips, grouped by part. */
-:is(.composer-references,.message-references,.message-images){gap:4px;min-width:0}
-:is(.composer-references,.message-references,.message-images) li{min-width:0;max-width:100%}
+:is(.composer-references,.message-references){gap:4px;min-width:0}
+:is(.composer-references,.message-references) li{min-width:0;max-width:100%}
 .composer-geometry-references{flex:none;max-height:184px;overflow-y:auto;align-content:flex-start;padding-bottom:2px}
-:is(.composer-references,.message-references,.message-images) .reference-chip{height:22px;gap:4px;border:1px solid transparent;background:color-mix(in srgb,var(--text) 7%,transparent);color:var(--text)}
-:is(.composer-references,.message-references,.message-images) .reference-chip.is-link:hover{border-color:var(--selected-border);background:color-mix(in srgb,var(--text) 13%,transparent)}
+:is(.composer-references,.message-references) .reference-chip{height:22px;gap:4px;border:1px solid transparent;background:color-mix(in srgb,var(--text) 7%,transparent);color:var(--text)}
+:is(.composer-references,.message-references) .reference-chip.is-link:hover{border-color:var(--selected-border);background:color-mix(in srgb,var(--text) 13%,transparent)}
 .composer-references .reference-chip.is-omitted{border:1px dashed var(--muted)}
-:is(.composer-references,.message-references,.message-images) .reference-part{min-width:0;overflow:hidden;text-overflow:ellipsis}
-:is(.composer-references,.message-references,.message-images) .reference-detail{color:var(--muted)}
-:is(.composer-references,.message-references,.message-images) .reference-chip.is-compact .reference-part{max-width:180px}
-:is(.composer-references,.message-references,.message-images) :is(.reference-part,.reference-detail){line-height:16px}
+:is(.composer-references,.message-references) .reference-part{min-width:0;overflow:hidden;text-overflow:ellipsis}
+:is(.composer-references,.message-references) .reference-detail{color:var(--muted)}
+:is(.composer-references,.message-references) .reference-chip.is-compact .reference-part{max-width:180px}
+:is(.composer-references,.message-references) :is(.reference-part,.reference-detail){line-height:16px}
 .composer-references .reference-remove{color:var(--muted)}
 .composer-references .reference-remove:hover:not(:disabled){background:color-mix(in srgb,var(--text) 13%,transparent);color:var(--text)}
 .reference-group .reference-chip .reference-detail{color:var(--text)}
@@ -1375,7 +1388,7 @@ button.reference-group-title.is-link:hover .reference-group-part{text-decoration
 :is(button.reference-group-title,.reference-more):focus-visible{outline:2px solid #1684f438;outline-offset:1px}
 
 /* Attached images: the same chips, with the image itself as the mark. */
-:is(.composer-references,.message-references,.message-images) .image-chip{padding-left:2px}
+:is(.composer-references,.message-references) .image-chip{padding-left:2px}
 .image-chip-open{display:inline-flex;align-items:center;gap:5px;min-width:0;height:100%;min-height:0;padding:0;border:0;border-radius:4px;background:transparent;color:inherit;font:inherit;cursor:zoom-in}
 .image-chip-open:hover:not(:disabled){background:transparent}
 .image-chip-open:focus-visible{outline:2px solid #1684f438;outline-offset:1px}
@@ -1384,10 +1397,7 @@ button.reference-group-title.is-link:hover .reference-group-part{text-decoration
 .image-chip-preview{width:auto;height:auto;max-width:240px}
 .image-chip-preview>img{display:block;max-width:100%;max-height:166px;object-fit:contain;border-radius:5px}
 
-/* Inside a user message: text, images and references stay apart. */
-.chat-message.user>.message-images{margin-top:8px;padding:0}
-.chat-message.user>.message-references{margin-top:8px;padding:8px 0 0;border-top:1px solid color-mix(in srgb,var(--text) 16%,transparent)}
-.chat-message.user>.message-references~.message-references{padding-top:0;border-top:0}
+.chat-message.user .message-references{margin-top:8px;padding:0}
 .publish-dialog{width:min(460px,100%);height:auto;max-height:86vh;outline:none}
 .publish-dialog form{display:flex;flex-direction:column;min-height:0}
 .publish-dialog form>footer{display:flex;align-items:center;gap:12px;padding:10px 14px;border-top:1px solid var(--line)}

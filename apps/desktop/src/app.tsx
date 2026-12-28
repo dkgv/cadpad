@@ -1,7 +1,7 @@
 import {updateThumbnailRevision} from './stl-thumbnail';
 import {meshBytes,noteMeshBytes,reclaimHiddenMeshes,releaseMesh,trackMesh} from './mesh-residency';
-import {ComposerImages,MessageImages} from './chat-image';
-import {ComposerReferences,SentReferences,type ChatReference} from './reference-list';
+import {ComposerImages} from './chat-image';
+import {ComposerReferences,MessageAttachments,type ChatReference} from './reference-list';
 import {addAttachedImages,encodeReferenceImage,MAX_ATTACHED_IMAGE,MAX_ATTACHED_IMAGES,type AttachedImage} from './reference-image';
 import type {ModelOpenFrame} from './model-open-timing';
 import {watchProjectFiles,reconnectProjectFiles} from './project-files';
@@ -68,10 +68,38 @@ import {componentNote,componentPathsFrom,replyComponentChanges,brokenPinText,typ
 
 const ConversationScroll=React.forwardRef<HTMLDivElement,React.PropsWithChildren<{scrollTrigger?:number}>>(function ConversationScroll({children,scrollTrigger},forwardedRef){
   const nodeRef=useRef<HTMLDivElement|null>(null);
-  const follow=useRef(true),interacting=useRef(false);
+  const follow=useRef(true),lastTop=useRef(0);
+  const nearBottom=(node:HTMLElement)=>node.scrollHeight-node.scrollTop-node.clientHeight<16;
+  // Dragging the scroll bar or using the keyboard may send no event but the scroll itself, so compare with the last known position.
+  // Content that shrinks also lowers scrollTop, but leaves the view at the very bottom.
+  const movedUp=(node:HTMLElement)=>node.scrollTop<lastTop.current&&node.scrollHeight-node.scrollTop-node.clientHeight>1;
+  // Streamed text re-pins the view many times a second, so any upward scroll must stop following at once.
+  // Waiting until the user is some distance from the bottom would undo each small scroll step before it adds up.
+  const wheel=(event:React.WheelEvent<HTMLDivElement>)=>{
+    const node=event.currentTarget;
+    if(event.deltaY>0){if(nearBottom(node))follow.current=true;return;}
+    if(!(event.deltaY<0)||node.scrollTop<=0)return;
+    for(let inner=event.target as Element|null;inner&&inner!==node;inner=inner.parentElement)if(inner.scrollTop>0)return;
+    follow.current=false;
+  };
+  const scrolled=(event:React.UIEvent<HTMLDivElement>)=>{
+    const node=event.currentTarget;if(event.target!==node||!node.clientHeight)return;
+    if(movedUp(node))follow.current=false;
+    else if(node.scrollTop>lastTop.current&&nearBottom(node))follow.current=true;
+    lastTop.current=node.scrollTop;
+  };
   useLayoutEffect(()=>{
     const node=nodeRef.current;if(!node)return;
-    const bottom=()=>{if(follow.current&&node.clientHeight>0)node.scrollTop=node.scrollHeight;};
+    let hidden=false;
+    const bottom=()=>{
+      // A hidden pane loses its position; that is not the user scrolling up.
+      if(!node.clientHeight){hidden=true;return;}
+      // New text can arrive between a scroll and its event, so check for one before moving the view.
+      if(!hidden&&movedUp(node))follow.current=false;
+      hidden=false;
+      if(follow.current)node.scrollTop=node.scrollHeight;
+      lastTop.current=node.scrollTop;
+    };
     const resize=new ResizeObserver(bottom);
     resize.observe(node);if(node.firstElementChild)resize.observe(node.firstElementChild);
     const changes=new MutationObserver(bottom);changes.observe(node,{childList:true,subtree:true,characterData:true});
@@ -81,14 +109,42 @@ const ConversationScroll=React.forwardRef<HTMLDivElement,React.PropsWithChildren
   useLayoutEffect(()=>{
     if(!scrollTrigger)return;
     follow.current=true;
-    interacting.current=false;
     const node=nodeRef.current;
-    if(node&&node.clientHeight>0)node.scrollTop=node.scrollHeight;
+    if(node&&node.clientHeight>0){node.scrollTop=node.scrollHeight;lastTop.current=node.scrollTop;}
   },[scrollTrigger]);
   return <div className="conversation" ref={node=>{nodeRef.current=node;if(typeof forwardedRef==='function')forwardedRef(node);else if(forwardedRef)forwardedRef.current=node;}}
-    onWheel={()=>{interacting.current=true;}} onTouchStart={()=>{interacting.current=true;}} onPointerDown={()=>{interacting.current=true;}}
-    onScroll={event=>{if(interacting.current){const node=event.currentTarget;follow.current=node.scrollHeight-node.scrollTop-node.clientHeight<48;}}}>{children}</div>;
+    onWheel={wheel} onScroll={scrolled}>{children}</div>;
 });
+
+/** Groups each user message with everything up to the next one, so the message can stay pinned above its own answer. `children` belong to the latest turn. */
+function ChatTurns({messages,items,children}:React.PropsWithChildren<{messages:ChatMessage[];items:React.ReactNode[]}>){
+  const turns:{start:number;items:React.ReactNode[]}[]=[];
+  items.forEach((item,index)=>{
+    if(!turns.length||(messages[index].role==='user'&&!messages[index].plan_step))turns.push({start:index,items:[]});
+    turns[turns.length-1].items.push(item);
+  });
+  if(!turns.length)return <>{children}</>;
+  return <>{turns.map((turn,index)=><div className="chat-turn" key={turn.start}>{turn.items}{index===turns.length-1&&children}</div>)}</>;
+}
+
+/** A sent message's text and attachments, cut to four fading lines until it is clicked open; another click shortens it again. */
+function MessageBody({children}:React.PropsWithChildren){
+  const nodeRef=useRef<HTMLDivElement>(null);
+  const [long,setLong]=useState(false),[open,setOpen]=useState(false);
+  useLayoutEffect(()=>{
+    const node=nodeRef.current,content=node?.firstElementChild as HTMLElement|null;if(!node||!content)return;
+    const measure=()=>setLong(content.offsetHeight>parseFloat(window.getComputedStyle(node).lineHeight)*4+1);
+    const resize=new ResizeObserver(measure);resize.observe(content);
+    measure();
+    return()=>resize.disconnect();
+  },[]);
+  const toggle=()=>{if(nodeRef.current)nodeRef.current.scrollTop=0;setOpen(!open);};
+  return <div ref={nodeRef} className={`message-body${open?' is-open':''}${long?' is-long':''}`}
+    tabIndex={long?0:undefined} aria-description={long?(open?'Press Enter to shorten this message':'Shortened. Press Enter to show the whole message'):undefined}
+    onClick={event=>{if(long&&!(event.target as HTMLElement).closest('button,a,dialog')&&!window.getSelection()?.toString())toggle();}}
+    onKeyDown={event=>{if(long&&event.target===event.currentTarget&&(event.key==='Enter'||(open&&event.key==='Escape'))){event.preventDefault();event.stopPropagation();toggle();}}}
+    onFocus={event=>{const node=nodeRef.current;if(long&&!open&&node&&event.target.getBoundingClientRect().bottom>node.getBoundingClientRect().bottom+1)setOpen(true);}}><div>{children}</div></div>;
+}
 
 type Parameter = {value:number;unit:string;minimum:number|null;maximum:number|null;description:string};
 type Recording = {id:string;name:string;revision:string;source_mode:string;frame_count:number;duration_s:number;capacity_reached:boolean};
@@ -3194,14 +3250,15 @@ export function App({host}:{host?:SessionHost}={}) {
             return <div className={`assistant-chat-pane${emptyChat?' is-empty':''}`} data-chat-id={chatId} tabIndex={-1} onPointerDown={event=>{if(!(event.target as HTMLElement).closest('button,input,textarea,select,a,summary,[contenteditable="true"]'))event.currentTarget.focus({preventScroll:true});}}>
               <ChatLinks.Provider value={chatLinks}><PlanSteps.Provider value={planSteps}><ConversationScroll key={`${project?.workspace_id}:${chatId}`} ref={activePane?conversationRef:undefined} scrollTrigger={activePane?scrollTrigger:0}>
                 <div className="inspector-page" id={activePane?'panel-assistant':undefined} role="region" aria-label="Assistant conversation">
-                  {messages.map((entry,index)=>{
+                  <ChatTurns messages={messages} items={messages.map((entry,index)=>{
                     const cardPlan=cards.get(index);
                     const card=cardPlan&&<PlanCard plan={cardPlan} {...planProps(chatId,cardPlan)} onOpen={host?()=>host.openPlan(chatId,cardPlan.id,planTitle(cardPlan)):undefined}/>;
                     // A step's messages show in the plan's tab.
                     if(entry.plan_step)return card?<React.Fragment key={`${project?.workspace_id}:${chatId}:${index}`}>{card}</React.Fragment>:null;
                     const summaryFolders=(entry.folders??[]).filter(path=>!textMentionsFolder(entry.text,path));
                     const knownFolders=entry.folders?.length?[...new Set([...folderOptions,...entry.folders])]:folderOptions;
-                    return <React.Fragment key={`${project?.workspace_id}:${chatId}:${index}`}><div className={`chat-message ${entry.role}`}>{entry.role==='user'?<span className="visually-hidden">You</span>:<strong>Cadpad</strong>}{entry.role==='user'?<>{editingMessage?.chatId===chatId&&editingMessage.index===index?<div className="message-edit"><textarea aria-label="Edit message" onKeyDown={event=>{if(event.key==='Escape'&&!editingMessageBusy){event.preventDefault();setEditingMessage(null);requestAnimationFrame(()=>document.getElementById('model-prompt')?.focus());}else if(event.key==='Enter'&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();if(!editingMessageBusy&&editingMessage.text.trim())void submitMessageEdit();}}} value={editingMessage.text} onChange={event=>setEditingMessage({...editingMessage,text:event.target.value})}/><p>Sending replaces this message and removes all later replies and messages.</p><button disabled={editingMessageBusy} onClick={()=>setEditingMessage(null)}>Cancel</button><button className="primary-button" disabled={editingMessageBusy||!editingMessage.text.trim()} onClick={()=>void submitMessageEdit()}>{editingMessageBusy?'Restoring…':'Send'}</button></div>:<p>{entry.planning&&<span className="plan-prefix">Plan · </span>}<ChipPreviewWorkspace.Provider value={project?.workspace_id}><ChipText raw={entry.display??entry.text} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel} knownFiles={projectPaths} knownFolders={knownFolders}/></ChipPreviewWorkspace.Provider></p>}<MessageImages message={entry}/></>:(()=>{const failureMessage=entry.state==='failed'||entry.error?(entry.error?.message||'The agent could not finish this change.'):'';const cancelled=entry.state==='cancelled';const replyText=failureMessage&&entry.text.trim()===failureMessage.trim()?'':cancelled&&entry.text.trim()==='Stopped.'?'':entry.text;return <><FinishedReply text={replyText} steps={entry.steps} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel}/>{failureMessage&&<p className="agent-failure" title={entry.error?.code||undefined}>{failureMessage}</p>}{entry.error?.code==='AGENT_LIMIT'&&index===messages.length-1&&!live&&<button type="button" className="message-review" disabled={busy||chatBusy||savingProvider||!!draft.trim()} onClick={()=>void sendPrompt('Continue where you left off.',chatId,undefined,undefined,undefined,{references:[],planning:mode==='plan'})}>Continue</button>}{entry.compacted&&<p className="muted">Cadpad goes on from this summary. The earlier messages stay here for you to read.</p>}{cancelled&&<p className="muted">Stopped. The last committed model is still available.</p>}{reviewTarget&&index===messages.length-1&&<button className="message-review" aria-pressed={reviewing} onClick={()=>toggleReview(reviewTarget,!reviewing)}><Icon name="history" size={13}/>{reviewing?'Exit review':'Review changes'}</button>}{(()=>{const rows=replyComponentChanges(messages,index).flatMap(change=>{
+                    const attachments=<MessageAttachments message={entry} references={unlistedReferences(entry)} folders={summaryFolders} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel}/>;
+                    return <React.Fragment key={`${project?.workspace_id}:${chatId}:${index}`}><div className={`chat-message ${entry.role}`}>{entry.role==='user'?<span className="visually-hidden">You</span>:<strong>Cadpad</strong>}{entry.role==='user'?(editingMessage?.chatId===chatId&&editingMessage.index===index?<><div className="message-edit"><textarea aria-label="Edit message" onKeyDown={event=>{if(event.key==='Escape'&&!editingMessageBusy){event.preventDefault();setEditingMessage(null);requestAnimationFrame(()=>document.getElementById('model-prompt')?.focus());}else if(event.key==='Enter'&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();if(!editingMessageBusy&&editingMessage.text.trim())void submitMessageEdit();}}} value={editingMessage.text} onChange={event=>setEditingMessage({...editingMessage,text:event.target.value})}/><p>Sending replaces this message and removes all later replies and messages.</p><button disabled={editingMessageBusy} onClick={()=>setEditingMessage(null)}>Cancel</button><button className="primary-button" disabled={editingMessageBusy||!editingMessage.text.trim()} onClick={()=>void submitMessageEdit()}>{editingMessageBusy?'Restoring…':'Send'}</button></div>{attachments}</>:<MessageBody><p>{entry.planning&&<span className="plan-prefix">Plan · </span>}<ChipPreviewWorkspace.Provider value={project?.workspace_id}><ChipText raw={entry.display??entry.text} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel} knownFiles={projectPaths} knownFolders={knownFolders}/></ChipPreviewWorkspace.Provider></p>{attachments}</MessageBody>):(()=>{const failureMessage=entry.state==='failed'||entry.error?(entry.error?.message||'The agent could not finish this change.'):'';const cancelled=entry.state==='cancelled';const replyText=failureMessage&&entry.text.trim()===failureMessage.trim()?'':cancelled&&entry.text.trim()==='Stopped.'?'':entry.text;return <><FinishedReply text={replyText} steps={entry.steps} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel}/>{failureMessage&&<p className="agent-failure" title={entry.error?.code||undefined}>{failureMessage}</p>}{entry.error?.code==='AGENT_LIMIT'&&index===messages.length-1&&!live&&<button type="button" className="message-review" disabled={busy||chatBusy||savingProvider||!!draft.trim()} onClick={()=>void sendPrompt('Continue where you left off.',chatId,undefined,undefined,undefined,{references:[],planning:mode==='plan'})}>Continue</button>}{entry.compacted&&<p className="muted">Cadpad goes on from this summary. The earlier messages stay here for you to read.</p>}{cancelled&&<p className="muted">Stopped. The last committed model is still available.</p>}{reviewTarget&&index===messages.length-1&&<button className="message-review" aria-pressed={reviewing} onClick={()=>toggleReview(reviewTarget,!reviewing)}><Icon name="history" size={13}/>{reviewing?'Exit review':'Review changes'}</button>}{(()=>{const rows=replyComponentChanges(messages,index).flatMap(change=>{
                       const breaks=brokenPinText(change);
                       const target=!live&&index===messages.length-1&&displayProject?.workspace_id===change.workspace&&lastUser?.actor?{workspace:change.workspace,actor:lastUser.actor,after:displayProject.revision}:null;
                       const shown=target?.workspace===project?.workspace_id?review:remoteReview;
@@ -3209,18 +3266,19 @@ export function App({host}:{host?:SessionHost}={}) {
                       // The reply already names the file; a row is only worth showing with something to act on.
                       if(!target&&!breaks)return [];
                       return [<li key={change.workspace}><button type="button" className="reference-chip is-link" title={`Open ${change.path}`} onClick={()=>openReferencedModel(change.path,'$native')}><span className="reference-part">{change.path}</span></button>{target&&<button type="button" className="message-review" aria-pressed={comparing} onClick={()=>toggleReview(target,!comparing)}><Icon name="history" size={13}/>{comparing?'Exit review':'Review changes'}</button>}{breaks&&<span className="component-warning">{breaks}</span>}</li>];
-                    });return !!rows.length&&<ul className="message-components" aria-label="Changed components">{rows}</ul>;})()}{!entry.state&&!entry.error&&savedBackend==='cadpad_cloud'&&!!entry.turn_id&&<div className="message-rating" role="group" aria-label="Rate this response"><button type="button" className={`message-rating-button${entry.rating===1?' is-selected':''}`} title="Helpful" aria-label="Helpful" aria-pressed={entry.rating===1} disabled={ratingBusy===`${chatScope()}:${chatId}:${index}`} onClick={()=>void rateMessage(chatId,index,entry.rating,1)}><Icon name="thumbsUp" size={13}/></button><button type="button" className={`message-rating-button${entry.rating===-1?' is-selected':''}`} title="Not helpful" aria-label="Not helpful" aria-pressed={entry.rating===-1} disabled={ratingBusy===`${chatScope()}:${chatId}:${index}`} onClick={()=>void rateMessage(chatId,index,entry.rating,-1)}><Icon name="thumbsDown" size={13}/></button></div>}</>;})()}<SentReferences references={unlistedReferences(entry)} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel}/>{!!summaryFolders.length&&<ul className="message-references" aria-label="Referenced folders">{summaryFolders.map(path=><li key={path} className="reference-chip folder-chip" title={path}><Icon name="folder" size={12}/><span className="reference-part">{path}</span></li>)}</ul>}</div>{entry.role==='user'&&!(editingMessage?.chatId===chatId&&editingMessage.index===index)&&<div className="user-message-actions"><button className="message-revert" disabled={busy||working||agentWorking||turnWorking||agentSending||editingMessageBusy} onClick={()=>setEditingMessage({...entry,text:entry.display??entry.text,wrapped:entry.display?entry.text:undefined,chatId,index})}><Icon name="edit" size={12}/>Edit</button><button className="message-revert" title="Start a new chat from before this message. This chat and the model stay as they are." disabled={!project||chatBusy||agentSending||editingMessageBusy} onClick={event=>{
+                    });return !!rows.length&&<ul className="message-components" aria-label="Changed components">{rows}</ul>;})()}{!entry.state&&!entry.error&&savedBackend==='cadpad_cloud'&&!!entry.turn_id&&<div className="message-rating" role="group" aria-label="Rate this response"><button type="button" className={`message-rating-button${entry.rating===1?' is-selected':''}`} title="Helpful" aria-label="Helpful" aria-pressed={entry.rating===1} disabled={ratingBusy===`${chatScope()}:${chatId}:${index}`} onClick={()=>void rateMessage(chatId,index,entry.rating,1)}><Icon name="thumbsUp" size={13}/></button><button type="button" className={`message-rating-button${entry.rating===-1?' is-selected':''}`} title="Not helpful" aria-label="Not helpful" aria-pressed={entry.rating===-1} disabled={ratingBusy===`${chatScope()}:${chatId}:${index}`} onClick={()=>void rateMessage(chatId,index,entry.rating,-1)}><Icon name="thumbsDown" size={13}/></button></div>}</>;})()}{entry.role!=='user'&&attachments}</div>{entry.role==='user'&&!(editingMessage?.chatId===chatId&&editingMessage.index===index)&&<div className="user-message-actions"><button className="message-revert" disabled={busy||working||agentWorking||turnWorking||agentSending||editingMessageBusy} onClick={()=>setEditingMessage({...entry,text:entry.display??entry.text,wrapped:entry.display?entry.text:undefined,chatId,index})}><Icon name="edit" size={12}/>Edit</button><button className="message-revert" title="Start a new chat from before this message. This chat and the model stay as they are." disabled={!project||chatBusy||agentSending||editingMessageBusy} onClick={event=>{
                       const open=()=>forkChat(chatId,index,entry);
                       const pane=event.currentTarget.closest('.assistant-chat-pane');
                       if(pane)pane.dispatchEvent(new CustomEvent('cadpad-new-chat',{bubbles:true,detail:{open}}));else void open();
                     }}><Icon name="fork" size={12}/>Fork</button>{(entry.checkpoint_revision||entry.actor)&&<button className="message-revert" title="Revert this chat's model changes from this message on" disabled={busy||working||agentWorking||turnWorking||agentSending||restoringMessage} onClick={()=>setPendingRestore({checkpoint_revision:entry.checkpoint_revision,chatId,index})}><Icon name="undo" size={12}/>Revert</button>}</div>}{card}</React.Fragment>;
-                  })}
+                  })}>
                   {activePane&&!!agentChromeStatus&&<span className="visually-hidden" data-agent-chrome-status role="status">{agentChromeStatus}</span>}
                   {live&&<div className="chat-message assistant streaming" aria-live="polite"><strong>Cadpad</strong>{liveStep&&plan&&<PlanStepHeading plan={plan} step={liveStep.step_id}/>}{turnWorking&&turn.steps?.length?<LiveReply steps={turn.steps} activity={turn.activity} startedAt={turn.started_at} stopping={stoppingHere||turn.state==='cancelling'} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel}/>:turnWorking&&turn.text?<><Markdown text={turn.text} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel}/><LiveReply steps={[]} activity={turn.activity} startedAt={turn.started_at} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel}/></>:<LiveReply steps={[]} activity={stoppingHere?'Stopping':turnWorking?turn.activity:'Starting'} startedAt={turnWorking?turn.started_at:undefined} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel}/>}</div>}
                   {!live&&turn&&turn.state==='failed'&&!messages[messages.length-1]?.error&&messages[messages.length-1]?.state!=='failed'&&<p className="agent-failure" title={turn.error?.code||undefined}>{turn.error?.message||'The agent could not finish this change.'}</p>}
                   {!live&&turn&&turn.state==='cancelled'&&messages[messages.length-1]?.state!=='cancelled'&&<p className="muted">Stopped. The last committed model is still available.</p>}
                   {live&&!!turn?.artifacts.length&&<section className="agent-artifacts">{turn.artifacts.map(artifact=><button key={artifact.handle} onClick={()=>saveAgentArtifact(artifact)}>Save {artifact.format} export</button>)}</section>}
-                  {queued.map(item=><div key={`queued:${item.id}`} className="chat-message user queued" aria-label="Queued message">{editingQueued?.id===item.id?<div className="message-edit"><textarea aria-label="Edit queued message" value={editingQueued.text} onChange={event=>setEditingQueued({id:item.id,text:event.target.value})} onKeyDown={event=>{if(event.key==='Escape'){event.preventDefault();setEditingQueued(null);}else if(event.key==='Enter'&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();saveQueuedEdit(item);}}}/><p>This message stays queued. Send it now or let it go out when the assistant finishes.</p><button type="button" onClick={()=>setEditingQueued(null)}>Cancel</button><button type="button" className="primary-button" disabled={!editingQueued.text.trim()} onClick={()=>saveQueuedEdit(item)}>Save</button></div>:<><p>{item.planning&&<span className="plan-prefix">Plan · </span>}<ChipText raw={item.message.display??item.message.text} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel} knownFiles={projectPaths} knownFolders={item.message.folders?.length?[...new Set([...folderOptions,...item.message.folders])]:folderOptions}/></p><MessageImages message={item.message}/><div className="queued-footer"><span className="queued-label">{planHoldsQueue(messages)?'Queued until the plan is finished':'Queued'}</span><div className="message-actions" role="group" aria-label="Queued message actions"><button type="button" className="message-action" title="Send now" aria-label="Send now" onClick={()=>void sendQueuedNow(item)}><Icon name="arrowUp" size={13}/></button><button type="button" className="message-action" title="Delete message" aria-label="Delete message" onClick={()=>removeQueued(item)}><Icon name="trash" size={13}/></button><button type="button" className="message-action" title="Edit message" aria-label="Edit message" onClick={()=>setEditingQueued({id:item.id,text:item.message.display??item.message.text})}><Icon name="edit" size={13}/></button></div></div></>}</div>)}
+                  </ChatTurns>
+                  {queued.map(item=><div key={`queued:${item.id}`} className="chat-message user queued" aria-label="Queued message">{editingQueued?.id===item.id?<div className="message-edit"><textarea aria-label="Edit queued message" value={editingQueued.text} onChange={event=>setEditingQueued({id:item.id,text:event.target.value})} onKeyDown={event=>{if(event.key==='Escape'){event.preventDefault();setEditingQueued(null);}else if(event.key==='Enter'&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();saveQueuedEdit(item);}}}/><p>This message stays queued. Send it now or let it go out when the assistant finishes.</p><button type="button" onClick={()=>setEditingQueued(null)}>Cancel</button><button type="button" className="primary-button" disabled={!editingQueued.text.trim()} onClick={()=>saveQueuedEdit(item)}>Save</button></div>:<><MessageBody><p>{item.planning&&<span className="plan-prefix">Plan · </span>}<ChipText raw={item.message.display??item.message.text} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel} knownFiles={projectPaths} knownFolders={item.message.folders?.length?[...new Set([...folderOptions,...item.message.folders])]:folderOptions}/></p><MessageAttachments message={item.message} resolveModel={resolveModelForFile} onOpenModel={openReferencedModel}/></MessageBody><div className="queued-footer"><span className="queued-label">{planHoldsQueue(messages)?'Queued until the plan is finished':'Queued'}</span><div className="message-actions" role="group" aria-label="Queued message actions"><button type="button" className="message-action" title="Send now" aria-label="Send now" onClick={()=>void sendQueuedNow(item)}><Icon name="arrowUp" size={13}/></button><button type="button" className="message-action" title="Delete message" aria-label="Delete message" onClick={()=>removeQueued(item)}><Icon name="trash" size={13}/></button><button type="button" className="message-action" title="Edit message" aria-label="Edit message" onClick={()=>setEditingQueued({id:item.id,text:item.message.display??item.message.text})}><Icon name="edit" size={13}/></button></div></div></>}</div>)}
                   {showQuestion&&askingRequirement&&<QuestionFlow info={askingRequirement} questions={questionsOf(askingRequirement)} agentBusy={agentWorking||agentSending} mentionItems={mentionItems} mentionWorkspace={mentionWorkspace} openModels={openMentionModels} onSend={(prompt,display)=>{if(questionClosed&&chatId!=='new')setQuestionChatId(chatId);return askAboutRequirement(prompt,mentionedModels(askingRequirement.text),display);}}/>}
                 </div>
               </ConversationScroll></PlanSteps.Provider></ChatLinks.Provider>

@@ -62,11 +62,9 @@ function ImageChip({src,name,onRemove}:{src:string;name:string;onRemove?:()=>voi
   </li>;
 }
 
-/** Images sent with a chat message. History stores no file names, so they are numbered. */
-export function MessageImages({message}:{message:{image?:string;images?:string[]}}){
-  const images=message.images?.length?message.images:message.image?[message.image]:[];
-  if(!images.length)return null;
-  return <ul className="message-images" aria-label="Attached images">{images.map((image,index)=><ImageChip key={index} src={`data:image/png;base64,${image}`} name={images.length>1?`Image ${index+1}`:'Image'}/>)}</ul>;
+/** Chips for images sent with a chat message. History stores no file names, so they are numbered. */
+export function SentImages({images}:{images:string[]}){
+  return <>{images.map((image,index)=><ImageChip key={index} src={`data:image/png;base64,${image}`} name={images.length>1?`Image ${index+1}`:'Image'}/>)}</>;
 }
 
 /** Images waiting in the composer. */

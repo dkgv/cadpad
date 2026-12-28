@@ -1918,7 +1918,7 @@ test('clicking model references in chat messages reopens the referenced model',a
   await click(textChips[1]);
   const geoChip=user.querySelector('.message-references .reference-chip.is-link');
   assert.ok(geoChip,'Geometry reference chip with a model file is clickable');
-  assert.deepEqual([...user.querySelectorAll('[aria-label="Referenced geometry"] .reference-chip')].map(chip=>chip.textContent),['ArailTop','BBase/railObject'],'Parts sharing a short name keep their full names');
+  assert.deepEqual([...user.querySelectorAll('.message-references .reference-chip')].map(chip=>chip.textContent),['ArailTop','BBase/railObject'],'Parts sharing a short name keep their full names');
   await click(geoChip);
   const replyLink=assistant.querySelector('.md-model-link');
   assert.ok(replyLink,'Model path in assistant reply is clickable');
@@ -2063,8 +2063,8 @@ test('inline folder mentions render in the message text without repeating a summ
   const users=[...document.querySelectorAll('.chat-message.user')];
   assert.equal(users.length,2);
   assert.equal(users[0].querySelector('.req-chip.folder-chip')?.textContent,'@parts/base/frame/v5');
-  assert.equal(users[0].querySelector('[aria-label="Referenced folders"]'),null);
-  assert.equal(users[1].querySelector('[aria-label="Referenced folders"] .folder-chip')?.textContent,'parts/other');
+  assert.equal(users[0].querySelector('.message-references .folder-chip'),null);
+  assert.equal(users[1].querySelector('.message-references .folder-chip')?.textContent,'parts/other');
 });
 test('Assistant @ mentions include STL and STEP model files from the source index',async()=>{
   const original=harness.invoke.bind(harness);
@@ -2151,9 +2151,10 @@ test('resending an edited chat message keeps its image and geometry references',
   assert.equal(start.chatId,'edit-chat');
   assert.equal(start.image,image);
   assert.deepEqual(start.references,[{revision:'restored',instance_id:'rail',entity_id:'face:2'}]);
-  assert.equal(document.querySelector('.message-images img')?.getAttribute('src'),`data:image/png;base64,${image}`);
+  assert.equal(document.querySelector('.message-references img')?.getAttribute('src'),`data:image/png;base64,${image}`);
   assert.match(document.querySelector('.message-references')?.textContent,/railTop/);
-  const expand=document.querySelector('.message-images .image-chip-open');
+  assert.equal(document.querySelectorAll('.chat-message.user .message-references').length,1,'Images and references share one group');
+  const expand=document.querySelector('.message-references .image-chip-open');
   await click(expand);
   const preview=document.querySelector('dialog[aria-label="Attached image preview"]');
   assert.ok(preview?.open);
@@ -2537,6 +2538,55 @@ test('sending a message scrolls down even after the user scrolled up',async()=>{
   });
   await submitPrompt('Scroll me down after reading history');
   assert.equal(conversation.scrollTop,1200,'Sending a message must re-enable follow and scroll to the bottom');
+});
+
+test('a small upward scroll stops following streamed text until the user returns to the bottom',async()=>{
+  const conversation=document.querySelector('.conversation');
+  let height=1200,top=0;
+  Object.defineProperty(conversation,'scrollHeight',{configurable:true,get:()=>height});
+  Object.defineProperty(conversation,'clientHeight',{configurable:true,get:()=>400});
+  Object.defineProperty(conversation,'scrollTop',{configurable:true,get:()=>top,set:value=>{top=Math.max(0,Math.min(value,height-400));}});
+  const grow=(by=20)=>act(async()=>{height+=by;conversation.scrollTop=top;conversation.firstElementChild.appendChild(document.createElement('i'));await new Promise(resolve=>setTimeout(resolve,5));});
+  const scroll=(deltaY,moved=true)=>act(async()=>{
+    conversation.dispatchEvent(new window.WheelEvent('wheel',{bubbles:true,deltaY}));
+    if(moved){conversation.scrollTop+=deltaY;conversation.dispatchEvent(new window.Event('scroll'));}
+  });
+  await grow();assert.equal(top,820,'New text is followed by default');
+  await scroll(-10,false);await grow();
+  assert.equal(top,820,'Text arriving before the scroll event must not pull the view down');
+  await scroll(-10);await grow();
+  assert.equal(top,810,'A small scroll up must hold its position');
+  await scroll(200);await grow();
+  assert.equal(top,880,'Returning to the bottom resumes following');
+  conversation.scrollTop-=10;await grow();
+  assert.equal(top,870,'Dragging the scroll bar holds its position, even before any scroll event');
+  await scroll(200);await grow(-60);await grow();
+  assert.equal(top,height-400,'Thinking text that shrinks does not stop following');
+});
+
+test('a long sent message is cut short until it is opened',async()=>{
+  const invoke=harness.invoke.bind(harness),proto=dom.window.HTMLElement.prototype;
+  const height=Object.getOwnPropertyDescriptor(proto,'offsetHeight'),computed=dom.window.getComputedStyle;
+  Object.defineProperty(proto,'offsetHeight',{configurable:true,get(){return this.textContent.includes('Long request')?400:18;}});
+  dom.window.getComputedStyle=(...args)=>args[0].classList.contains('message-body')?{lineHeight:'17.5px'}:computed.call(dom.window,...args);
+  try{
+    harness.invoke=async(command,args)=>command==='agent_conversation'
+      ?{active_chat_id:'long-chat',chats:[{id:'long-chat',title:'Long',message_count:2}],messages:[{role:'user',text:'Long request'},{role:'user',text:'Short request'}],turn:null}
+      :invoke(command,args);
+    await act(async()=>harness.agent.onmessage({kind:'refresh'}));await flush();
+    const [long,short]=[...document.querySelectorAll('.chat-message.user')].map(node=>node.querySelector('.message-body'));
+    const state=()=>[long.classList.contains('is-long'),long.classList.contains('is-open')];
+    const press=key=>act(async()=>{long.dispatchEvent(new window.KeyboardEvent('keydown',{key,bubbles:true}));});
+    assert.equal(short.classList.contains('is-long'),false,'A short message has nothing to open');
+    assert.deepEqual(state(),[true,false]);
+    assert.doesNotMatch(long.parentElement.textContent,/Show (more|less)/);
+    await click(long.querySelector('p'));assert.deepEqual(state(),[true,true],'Clicking the message opens it');
+    await click(long.querySelector('p'));assert.deepEqual(state(),[true,false],'Clicking it again shortens it');
+    await press('Enter');assert.deepEqual(state(),[true,true],'Enter opens a focused message');
+    await press('Escape');assert.deepEqual(state(),[true,false],'Escape shortens it');
+  }finally{
+    Object.defineProperty(proto,'offsetHeight',height);dom.window.getComputedStyle=computed;
+  }
 });
 
 test('agent replies stream thinking, tool hints and markdown, then collapse into a finished reply',async()=>{
@@ -4296,7 +4346,7 @@ test('focused canvas selections attach to the shared Assistant and send the mode
   ]);
   assert.equal(start.image,'iVBORw0KGgoAAA==','primary image comes from the first referenced canvas');
   assert.deepEqual(start.images,['iVBORw0KGgoAAA==','iVBORw0KGgoBBB=='],'captures from every referenced canvas are attached');
-  assert.equal(document.querySelectorAll('.chat-message.user .message-images .image-chip').length,2,'chat bubble renders preview images for every referenced model');
+  assert.equal(document.querySelectorAll('.chat-message.user .message-references .image-chip').length,2,'chat bubble renders preview images for every referenced model');
   assert.equal(chips().length,0,'sending clears references across all contributing canvases');
   assert.equal(wheel.selection,null);
   assert.equal(pin.selection,null);

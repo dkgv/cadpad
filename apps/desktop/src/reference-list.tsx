@@ -1,5 +1,6 @@
 import React,{useState} from 'react';
 import {Icon} from './ui';
+import {SentImages} from './chat-image';
 
 export type ChatReference={letter:string;instance_id:string;entity_id:string;part:string;label:string;file?:string;line?:number;workspace_id?:string};
 type ComposerReference=ChatReference&{id:string;workspace:string;omitted:boolean;modelLabel?:string;toggleOmitted:()=>void};
@@ -45,16 +46,18 @@ function ReferenceGroups<T extends ChatReference&{workspace?:string}>({groups,it
   })}</>;
 }
 
-export function SentReferences({references,resolveModel,onOpenModel}:{references:ChatReference[];resolveModel:ResolveModel;onOpenModel:OpenModel}){
+/** Everything sent along with a message, in one list: images, then geometry, then folders. */
+export function MessageAttachments({message,references=[],folders=[],resolveModel,onOpenModel}:{message:{image?:string;images?:string[]};references?:ChatReference[];folders?:string[];resolveModel:ResolveModel;onOpenModel:OpenModel}){
   const [expanded,setExpanded]=useState(false);
-  if(!references.length)return null;
+  const images=message.images?.length?message.images:message.image?[message.image]:[];
+  if(!images.length&&!references.length&&!folders.length)return null;
   let room=expanded?Infinity:SENT_LIMIT;
   const groups=groupReferences(references).flatMap(({key,items})=>{
     const shown=items.slice(0,room);room-=shown.length;
     return shown.length?[{key,items:shown,total:items.length}]:[];
   });
   const hidden=references.length-SENT_LIMIT,names=compactNames(references);
-  return <><ul className="message-references" aria-label="Referenced geometry"><ReferenceGroups groups={groups} item={(chip,key,grouped)=>{
+  return <><ul className="message-references" aria-label="Attachments"><SentImages images={images}/><ReferenceGroups groups={groups} item={(chip,key,grouped)=>{
     const target=chip.file?resolveModel(chip.file):undefined;
     const title=`${chip.part} · ${chip.entity_id}${fileTitle(chip)}`;
     const short=names.get(chip),compact=short===undefined?'':' is-compact';
@@ -63,7 +66,7 @@ export function SentReferences({references,resolveModel,onOpenModel}:{references
   }} header={(first,content)=>{
     const target=first.file?resolveModel(first.file):undefined,title=`${first.part}${first.file?` · ${first.file}`:''}`;
     return target?<button type="button" className="reference-group-title is-link" title={title} onClick={()=>onOpenModel(target.entry,target.builder)}>{content}</button>:<span className="reference-group-title" title={title}>{content}</span>;
-  }}/></ul>{hidden>0&&<button type="button" className="reference-more" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded?'Show less':`Show ${hidden} more`}</button>}</>;
+  }}/>{folders.map(path=><li key={`folder:${path}`} className="reference-chip folder-chip" title={path}><Icon name="folder" size={12}/><span className="reference-part">{path}</span></li>)}</ul>{hidden>0&&<button type="button" className="reference-more" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded?'Show less':`Show ${hidden} more`}</button>}</>;
 }
 
 export function ComposerReferences({references}:{references:ComposerReference[]}){
