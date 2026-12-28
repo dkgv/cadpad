@@ -230,7 +230,7 @@ fn gear_dof(
     let (axis, revolute) = match &joint.kind {
         JointKind::Revolute { axis } => (DVec3::from_array(*axis), true),
         JointKind::Prismatic { axis } => (DVec3::from_array(*axis), false),
-        JointKind::Fixed | JointKind::Path { .. } => {
+        JointKind::Fixed | JointKind::Screw { .. } | JointKind::Path { .. } => {
             return Err(invalid(
                 "Gear couplings require revolute or prismatic coordinates",
             ));
@@ -303,6 +303,24 @@ pub(crate) fn unavailable(mechanism: &Mechanism) -> Option<(&'static str, &'stat
         return Some((
             "INVALID_SIMULATION",
             "Simulation needs hinge limits between −π and π radians",
+        ));
+    }
+    let definition = mechanism.definition();
+    if !definition.links.is_empty()
+        || definition
+            .joints
+            .iter()
+            .any(|joint| matches!(joint.kind, JointKind::Screw { .. }))
+        || definition.constraints.as_ref().is_some_and(|constraints| {
+            constraints
+                .equations
+                .iter()
+                .any(|equation| matches!(equation, crate::constraints::Equation::Coupling { .. }))
+        })
+    {
+        return Some((
+            "INVALID_SIMULATION",
+            "Simulation does not support screws, links between joints or coupling points yet",
         ));
     }
     None
@@ -515,7 +533,9 @@ impl Simulation {
                     Some((DVec3::from_array(*axis), JointAxis::AngX)),
                     "rad",
                 ),
-                JointKind::Path { .. } => unreachable!(),
+                JointKind::Screw { .. } | JointKind::Path { .. } => {
+                    unreachable!("screws are refused and paths are tracked above")
+                }
             };
             let mut a = frame(&joint.parent_frame)?;
             let mut b = frame(&joint.child_frame)?;
@@ -657,7 +677,9 @@ impl Simulation {
                             None,
                         )
                     }
-                    Equation::Gear { .. } => unreachable!("gears are inserted above"),
+                    Equation::Gear { .. } | Equation::Coupling { .. } => {
+                        unreachable!("gears are inserted above and couplings are refused")
+                    }
                 };
                 let handle = |id: &Option<String>| -> Result<RigidBodyHandle> {
                     match id {
@@ -1381,7 +1403,7 @@ impl Simulation {
                     state.coordinate = track.coordinate;
                     state.axis_world = (a.rotation * tangent).normalize().to_array();
                 }
-                JointKind::Fixed => {}
+                JointKind::Fixed | JointKind::Screw { .. } => {}
             }
         }
         if let Some(constraints) = &mechanism.definition().constraints {

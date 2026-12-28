@@ -470,7 +470,7 @@ pub fn built_from_project(project: &Value) -> Result<BuiltModel, String> {
                 name: id.to_string(),
                 unit: match j["kind"]["type"].as_str() {
                     Some("prismatic" | "path") => Some("m".into()),
-                    Some("revolute") => Some("rad".into()),
+                    Some("revolute" | "screw") => Some("rad".into()),
                     _ => None,
                 },
                 limits: j["limits"]

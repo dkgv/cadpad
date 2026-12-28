@@ -101,3 +101,85 @@ fn unrepresentable_wire_pose_rolls_back_the_coordinate() {
         &before.poses["carriage"].position,
     );
 }
+
+fn one_part(joints: Value, links: &[&str]) -> Mechanism {
+    let value = json!({"joints":joints,"links":links});
+    let parts = json!([{"instance_id":"part","position":[0,0,0]}]);
+    Mechanism::new(kinematics::decode(&value).unwrap(), &parts).unwrap()
+}
+#[test]
+fn a_screw_advances_its_lead_per_turn_and_left_hand_threads_reverse() {
+    for (lead, expected) in [(0.002, 1.), (-0.002, -1.)] {
+        let mut mechanism = one_part(
+            json!([{"id":"thread","parent":null,"child":"part","kind":{"type":"screw","axis":[0,0,1],"lead_m":lead},"parent_frame":{"position_m":[0.01,0,0]},"child_frame":{"position_m":[0.005,0,0]},"initial":0,"limits":[0,20]}]),
+            &[],
+        );
+        mechanism
+            .set("thread", std::f64::consts::PI, "rad")
+            .unwrap();
+        let state = mechanism.evaluate().unwrap();
+        near(&state.poses["part"].position, &[15., 0., expected]);
+        assert_eq!(state.joints[0].kind, "screw");
+        assert!(mechanism.set("thread", 0.001, "m").is_err());
+
+        // The swept spans must carry the part along the same helix.
+        let target = std::f64::consts::TAU;
+        let spans = mechanism.sweep_spans("thread", target).unwrap();
+        let mut point = glam::DVec3::from_array(state.poses["part"].position) * 0.001;
+        for span in &spans {
+            let turn = glam::DQuat::from_scaled_axis(span.rotation_vector);
+            point = turn * (point - span.pivot_m) + span.pivot_m + span.translation_m;
+        }
+        mechanism.set("thread", target, "rad").unwrap();
+        near(
+            &(point * 1000.).to_array(),
+            &mechanism.evaluate().unwrap().poses["part"].position,
+        );
+    }
+    for lead in [json!(0), json!(1e9)] {
+        let value = json!({"joints":[{"id":"thread","parent":null,"child":"part","kind":{"type":"screw","axis":[0,0,1],"lead_m":lead},"limits":[0,1]}]});
+        assert!(kinematics::decode(&value).is_err());
+    }
+}
+#[test]
+fn links_give_one_part_several_freedoms_without_being_published() {
+    // A shaft in a hole: slides along and turns about the same axis.
+    let mut shaft = one_part(
+        json!([
+            {"id":"slide","parent":null,"child":"sleeve","kind":{"type":"prismatic","axis":[0,0,1]},"limits":[0,0.1]},
+            {"id":"turn","parent":"sleeve","child":"part","kind":{"type":"revolute","axis":[0,0,1]},"child_frame":{"position_m":[-0.01,0,0]},"limits":[-4,4]}
+        ]),
+        &["sleeve"],
+    );
+    shaft.set("slide", 0.03, "m").unwrap();
+    shaft.set("turn", FRAC_PI_2, "rad").unwrap();
+    let state = shaft.evaluate().unwrap();
+    near(&state.poses["part"].position, &[0., 10., 30.]);
+    assert_eq!(state.poses.len(), 1);
+    let spans = shaft.sweep_spans("turn", 0.).unwrap();
+    near(&spans[0].pivot_m.to_array(), &[0., 0., 0.03]);
+
+    // A ball joint: three turns through one point.
+    let mut ball = one_part(
+        json!([
+            {"id":"x","parent":null,"child":"l1","kind":{"type":"revolute","axis":[1,0,0]},"limits":[-4,4]},
+            {"id":"y","parent":"l1","child":"l2","kind":{"type":"revolute","axis":[0,1,0]},"limits":[-4,4]},
+            {"id":"z","parent":"l2","child":"part","kind":{"type":"revolute","axis":[0,0,1]},"child_frame":{"position_m":[-0.01,0,0]},"limits":[-4,4]}
+        ]),
+        &["l1", "l2"],
+    );
+    ball.set("z", FRAC_PI_2, "rad").unwrap();
+    ball.set("x", FRAC_PI_2, "rad").unwrap();
+    near(
+        &ball.evaluate().unwrap().poses["part"].position,
+        &[0., 0., 10.],
+    );
+}
+#[test]
+fn links_must_be_moved_by_a_joint_and_not_reuse_an_instance() {
+    let joint = json!([{"id":"slide","parent":null,"child":"part","kind":{"type":"prismatic","axis":[0,0,1]},"limits":[0,1]}]);
+    assert!(kinematics::decode(&json!({"joints":joint,"links":["loose"]})).is_err());
+    let definition = kinematics::decode(&json!({"joints":joint,"links":["part"]})).unwrap();
+    let parts = json!([{"instance_id":"part","position":[0,0,0]}]);
+    assert!(Mechanism::new(definition, &parts).is_err());
+}

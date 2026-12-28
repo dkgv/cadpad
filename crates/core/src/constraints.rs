@@ -51,6 +51,18 @@ pub enum Equation {
         #[serde(default)]
         backlash: f64,
     },
+    /// Any relation between two coordinates, such as a cam lift, a dwell or a
+    /// variable ratio: `q_b = f(q_a)` through the points, straight between them.
+    /// Coordinates are in each joint's own unit.
+    Coupling {
+        id: String,
+        joint_a: String,
+        joint_b: String,
+        /// `[q_a, q_b]` with increasing `q_a`, covering the limits of `joint_a`.
+        points: Vec<[f64; 2]>,
+        unit_a: String,
+        unit_b: String,
+    },
     Coincident {
         id: String,
         a: Point,
@@ -143,8 +155,8 @@ fn identifier(value: &str) -> Result<()> {
 pub fn unit(kind: &JointKind) -> &'static str {
     match kind {
         JointKind::Fixed => "fixed",
-        JointKind::Revolute { .. } => "rad",
-        _ => "m",
+        JointKind::Revolute { .. } | JointKind::Screw { .. } => "rad",
+        JointKind::Prismatic { .. } | JointKind::Path { .. } => "m",
     }
 }
 fn scale(kind: &JointKind) -> f64 {
@@ -152,6 +164,18 @@ fn scale(kind: &JointKind) -> f64 {
 }
 pub(crate) fn drive_scale(kind: &JointKind) -> f64 {
     scale(kind)
+}
+/// Value of a coupling's points at `x`, held at its ends.
+fn sample(points: &[[f64; 2]], x: f64) -> f64 {
+    let end = points.partition_point(|point| point[0] < x);
+    if end == 0 {
+        return points[0][1];
+    }
+    let Some(b) = points.get(end) else {
+        return points[points.len() - 1][1];
+    };
+    let a = points[end - 1];
+    a[1] + (b[1] - a[1]) * ((x - a[0]) / (b[0] - a[0]))
 }
 fn validate_point(point: &Point) -> Result<()> {
     if let Some(id) = &point.instance_id {
@@ -260,6 +284,50 @@ impl Definition {
                     }
                     id
                 }
+                Equation::Coupling {
+                    id,
+                    joint_a,
+                    joint_b,
+                    points,
+                    unit_a,
+                    unit_b,
+                } => {
+                    let find = |id: &String| {
+                        mechanism
+                            .joints
+                            .iter()
+                            .find(|joint| &joint.id == id)
+                            .ok_or_else(|| invalid("Unknown coupled coordinate"))
+                    };
+                    let (a, b) = (find(joint_a)?, find(joint_b)?);
+                    if joint_a == joint_b
+                        || unit(&a.kind) == "fixed"
+                        || unit(&b.kind) == "fixed"
+                        || unit_a != unit(&a.kind)
+                        || unit_b != unit(&b.kind)
+                    {
+                        return Err(invalid(
+                            "Coupling requires distinct movable coordinates and explicit units",
+                        ));
+                    }
+                    if !(2..=1024).contains(&points.len())
+                        || points
+                            .iter()
+                            .flatten()
+                            .any(|v| !v.is_finite() || v.abs() > 1e6)
+                        || points.windows(2).any(|pair| pair[0][0] >= pair[1][0])
+                    {
+                        return Err(invalid(
+                            "Coupling needs 2..1024 finite [a, b] points with increasing a",
+                        ));
+                    }
+                    if a.limits.is_some_and(|[min, max]| {
+                        min < points[0][0] || max > points[points.len() - 1][0]
+                    }) {
+                        return Err(invalid("Coupling points must cover the limits of joint_a"));
+                    }
+                    id
+                }
                 Equation::Coincident { id, a, b } => {
                     validate_point(a)?;
                     validate_point(b)?;
@@ -347,7 +415,16 @@ enum GroupKind {
     Position(Point, Point),
     Distance(Point, Point),
     Axes(Axis, Axis),
-    Coordinate { unit: String },
+    Coordinate {
+        unit: String,
+    },
+    /// Definition indices of the two coordinates, and the relation between them.
+    Coupling {
+        a: usize,
+        b: usize,
+        points: Vec<[f64; 2]>,
+        unit: String,
+    },
 }
 #[derive(Clone)]
 struct Group {
@@ -390,8 +467,42 @@ impl Definition {
                 kind: GroupKind::Axes(a.clone(), b.clone()),
             })
         };
+        let index = |id: &str| {
+            mechanism
+                .definition()
+                .joints
+                .iter()
+                .position(|joint| joint.id == id)
+                .unwrap()
+        };
+        let coordinate_tolerance = |unit: &str| {
+            if unit == "rad" {
+                self.angle_tolerance_rad
+            } else {
+                self.length_tolerance_m
+            }
+        };
         for equation in &self.equations {
             match equation {
+                Equation::Coupling {
+                    joint_a,
+                    joint_b,
+                    points,
+                    unit_b,
+                    ..
+                } => {
+                    let (a, b) = (index(joint_a), index(joint_b));
+                    groups.push(Group {
+                        values: vec![coordinates[b] - sample(points, coordinates[a])],
+                        tolerance: coordinate_tolerance(unit_b),
+                        kind: GroupKind::Coupling {
+                            a,
+                            b,
+                            points: points.clone(),
+                            unit: unit_b.clone(),
+                        },
+                    });
+                }
                 Equation::Coincident { a, b, .. } => groups.push(position(a, b)?),
                 Equation::AlignedAxes { a, b, .. } => groups.push(axes(a, b)?),
                 Equation::HingeClosure { a, b, .. } => {
@@ -417,25 +528,13 @@ impl Definition {
                     unit_b,
                     ..
                 } => {
-                    let index = |id: &str| {
-                        mechanism
-                            .definition()
-                            .joints
-                            .iter()
-                            .position(|joint| joint.id == id)
-                            .unwrap()
-                    };
                     groups.push(Group {
                         values: vec![
                             coordinates[index(joint_b)]
                                 - ratio * coordinates[index(joint_a)]
                                 - offset,
                         ],
-                        tolerance: if unit_b == "rad" {
-                            self.angle_tolerance_rad
-                        } else {
-                            self.length_tolerance_m
-                        },
+                        tolerance: coordinate_tolerance(unit_b),
                         kind: GroupKind::Coordinate {
                             unit: unit_b.clone(),
                         },
@@ -503,7 +602,7 @@ impl Definition {
                     report.axis_error_rad =
                         report.axis_error_rad.max(2. * (norm * 0.5).min(1.).asin())
                 }
-                GroupKind::Coordinate { unit } => {
+                GroupKind::Coordinate { unit } | GroupKind::Coupling { unit, .. } => {
                     if unit == "rad" {
                         report.coordinate_error_rad = report.coordinate_error_rad.max(norm)
                     } else {
@@ -649,6 +748,30 @@ impl Definition {
         for (a_group, b_group) in ga.iter().zip(&gb) {
             let (speed, second, smooth) = match &a_group.kind {
                 GroupKind::Coordinate { .. } => (0., 0., true),
+                GroupKind::Coupling {
+                    a: from,
+                    b: to,
+                    points,
+                    ..
+                } => {
+                    // The residual is straight between the coupling's points, so
+                    // its extremes are at the segment ends and those points.
+                    let (start, end) = (a[*from], b[*from]);
+                    let limit = a_group.tolerance * 0.5;
+                    let first = points.partition_point(|point| point[0] <= start.min(end));
+                    if points[first..]
+                        .iter()
+                        .take_while(|point| point[0] < start.max(end))
+                        .any(|point| {
+                            let t = (point[0] - start) / (end - start);
+                            let follower = a[*to] + (b[*to] - a[*to]) * t;
+                            (follower - point[1]).abs() > limit
+                        })
+                    {
+                        return Ok(false);
+                    }
+                    (0., 0., true)
+                }
                 GroupKind::Position(a_ref, b_ref) | GroupKind::Distance(a_ref, b_ref) => {
                     let da = mechanism.differential(
                         a_ref.instance_id.as_deref(),

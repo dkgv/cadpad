@@ -3,7 +3,7 @@ export type Vec3=[number,number,number];
 export type Quaternion=[number,number,number,number];
 export interface Pose {position:Vec3;quaternion:Quaternion}
 export interface RequirementMove {op:'rotate'|'translate';parts:string[];axis?:'x'|'y'|'z'|[number,number,number];origin?:Vec3;angle_deg?:number;vector?:Vec3}
-export interface JointState {id:string;parent:string|null;child:string;kind:'fixed'|'prismatic'|'revolute'|'path';coordinate:number;unit:string;limits:[number,number]|null;axis_world:Vec3;origin_mm:Vec3;drivable?:boolean;path?:{length_m:number;closed:boolean;frame_rule:string;samples:PathSample[]}}
+export interface JointState {id:string;parent:string|null;child:string;kind:'fixed'|'prismatic'|'revolute'|'screw'|'path';coordinate:number;unit:string;limits:[number,number]|null;axis_world:Vec3;origin_mm:Vec3;drivable?:boolean;path?:{length_m:number;closed:boolean;frame_rule:string;samples:PathSample[]}}
 export interface CollisionPolicy {accuracy:string;clearance_m:number;backoff_m:number;coverage_method:string;ignored_pairs:[string,string][]}
 export interface SimulationFrame {tick:number;time_s:number;poses:Record<string,Pose>}
 export interface MotionSnapshot {simulation_unavailable_reason?:string|null;workspace_id:string;revision:string;pose_version:number;mode:'manipulate'|'simulate';recording?:{name:string;frame_count:number;duration_s:number;capacity:number;capacity_reached:boolean};playback?:{recording_id:string;name:string;frame_index:number;frame_count:number;time_s:number;duration_s:number;source_mode:string};simulation?:{external_loads?:Record<string,{force_n:Vec3;torque_nm:Vec3}>;timestep_s:number;accuracy:string;mass_kg:Record<string,number>;previous:SimulationFrame;current:SimulationFrame};cad_units:'mm';collision_checked:boolean;constraints?:{position_error_m:number;axis_error_rad:number;max_normalized_residual:number;length_tolerance_m:number;angle_tolerance_rad:number;path_certified:boolean;continuation_steps:number};collision?:CollisionPolicy|null;actor?:string|null;poses:Record<string,Pose>;joints:JointState[]}
@@ -41,7 +41,7 @@ export function previewJoint(snapshot:MotionSnapshot,id:string,target:number):{p
   const coordinate=clamp(joint,target),delta=coordinate-joint.coordinate;
   // Curved poses come from the authoritative analytic solver. Samples map input
   // intent only; they never substitute for exact path transforms.
-  if(joint.kind==='path'||snapshot.constraints||snapshot.mode==='simulate'||snapshot.playback)return {poses:snapshot.poses,coordinate};
+  if(joint.kind==='path'||joint.kind==='screw'||snapshot.constraints||snapshot.mode==='simulate'||snapshot.playback)return {poses:snapshot.poses,coordinate};
   const moving=new Set([joint.child]);let changed=true;
   while(changed){changed=false;for(const child of snapshot.joints)if(child.parent&&moving.has(child.parent)&&!moving.has(child.child)){moving.add(child.child);changed=true;}}
   const axis=vector(joint.axis_world),origin=vector(joint.origin_mm);

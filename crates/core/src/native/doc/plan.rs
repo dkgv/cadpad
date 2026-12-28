@@ -77,6 +77,7 @@ impl Plan {
         Ok(crate::kinematics::Definition {
             schema_version: 1,
             joints,
+            links: vec![],
             collision: None,
             constraints: if equations.is_empty() {
                 None

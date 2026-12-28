@@ -176,3 +176,34 @@ fn physical_distance_and_directed_axis_equations_use_their_declared_units() {
     assert!((state.joints[1].coordinate - 0.5).abs() < 1e-6);
     assert!(state.constraints.unwrap().axis_error_rad < 1e-5);
 }
+
+fn cam() -> Value {
+    // Rises 5 mm over one radian, dwells for one, then falls back.
+    json!({"joints":[{"id":"cam","parent":null,"child":"a","kind":{"type":"revolute","axis":[0,0,1]},"initial":0,"limits":[0,3]},{"id":"lift","parent":null,"child":"b","kind":{"type":"prismatic","axis":[0,1,0]},"initial":0,"limits":[0,0.01]}],"constraints":{"passive_joints":["lift"],"equations":[{"type":"coupling","id":"profile","joint_a":"cam","joint_b":"lift","points":[[0,0],[1,0.005],[2,0.005],[3,0]],"unit_a":"rad","unit_b":"m"}]}})
+}
+#[test]
+fn a_coupling_follows_any_profile_through_its_corners() {
+    let mut mechanism =
+        Mechanism::new(kinematics::decode(&cam()).unwrap(), &parts(&["a", "b"])).unwrap();
+    for (angle, lift) in [(0.5, 2.5), (1.5, 5.), (2.5, 2.5), (0., 0.)] {
+        mechanism.set("cam", angle, "rad").unwrap();
+        let state = mechanism.evaluate().unwrap();
+        assert!((state.poses["b"].position[1] - lift).abs() < 1e-3);
+        assert!(state.constraints.unwrap().path_certified);
+    }
+}
+#[test]
+fn a_coupling_needs_ordered_points_that_cover_the_driver() {
+    for points in [
+        json!([[0, 0]]),
+        json!([[0, 0], [0, 0.005], [3, 0]]),
+        json!([[0, 0], [2, 0.005]]),
+    ] {
+        let mut value = cam();
+        value["constraints"]["equations"][0]["points"] = points;
+        assert!(kinematics::decode(&value).is_err());
+    }
+    let mut value = cam();
+    value["constraints"]["equations"][0]["unit_b"] = json!("rad");
+    assert!(kinematics::decode(&value).is_err());
+}

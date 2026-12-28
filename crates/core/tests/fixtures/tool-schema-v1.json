@@ -945,6 +945,54 @@
               },
               {
                 "additionalProperties": false,
+                "description": "Any relation between two coordinates, such as a cam lift, a dwell or a\nvariable ratio: `q_b = f(q_a)` through the points, straight between them.\nCoordinates are in each joint's own unit.",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "joint_a": {
+                    "type": "string"
+                  },
+                  "joint_b": {
+                    "type": "string"
+                  },
+                  "points": {
+                    "description": "`[q_a, q_b]` with increasing `q_a`, covering the limits of `joint_a`.",
+                    "items": {
+                      "items": {
+                        "format": "double",
+                        "type": "number"
+                      },
+                      "maxItems": 2,
+                      "minItems": 2,
+                      "type": "array"
+                    },
+                    "type": "array"
+                  },
+                  "type": {
+                    "const": "coupling",
+                    "type": "string"
+                  },
+                  "unit_a": {
+                    "type": "string"
+                  },
+                  "unit_b": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "id",
+                  "joint_a",
+                  "joint_b",
+                  "points",
+                  "unit_a",
+                  "unit_b"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
                 "properties": {
                   "a": {
                     "$ref": "#/$defs/Deser_Point"
@@ -1311,6 +1359,35 @@
                 "required": [
                   "type",
                   "axis"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Turn about the axis while advancing along it. The coordinate is the turn\nin rad; `lead_m` is the advance per full turn, negative for a left-hand\nthread.",
+                "properties": {
+                  "axis": {
+                    "items": {
+                      "format": "double",
+                      "type": "number"
+                    },
+                    "maxItems": 3,
+                    "minItems": 3,
+                    "type": "array"
+                  },
+                  "lead_m": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "type": {
+                    "const": "screw",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "axis",
+                  "lead_m"
                 ],
                 "type": "object"
               },
@@ -2859,6 +2936,13 @@
                 "default": [],
                 "items": {
                   "$ref": "#/$defs/Deser_Joint"
+                },
+                "type": "array"
+              },
+              "links": {
+                "description": "Frames with no part, moved by one joint and carrying the next. Chaining\njoints through them gives a part several freedoms: slide and turn, planar,\nball, or free. They are never published as instances.",
+                "items": {
+                  "type": "string"
                 },
                 "type": "array"
               },
@@ -13195,7 +13279,7 @@
       }
     },
     {
-      "description": "Save and build a complete mechanism definition as an undoable design revision. Optional draft_id combines staged source changes and joint definitions atomically. Fixed, prismatic, revolute and arc-length path joints use explicit local frames in metres, normalized xyzw quaternions and unit axes. Moving joints require limits and initial coordinates in m or rad. Paths use metre line/arc segments with continuous tangents and a nonparallel up direction; closed tracks distribute transport roll to close their orientation seam. Path coordinates are arc length in metres. Base joints form a spanning tree. Optional residual constraints solve declared passive joints for coordinate ratios, point coincidence, distance, aligned axes and closing hinge frames. Initial coordinates select the assembly branch. Limits, singularities, infeasible targets and uncertifiable motion reject the request; optional collision blocking requires conservative BRep-verified proxies for every instance. Compound box/sphere pieces preserve openings; bounds proxies can fill them.",
+      "description": "Save and build a complete mechanism definition as an undoable design revision. Optional draft_id combines staged source changes and joint definitions atomically. Fixed, prismatic, revolute, screw and arc-length path joints use explicit local frames in metres, normalized xyzw quaternions and unit axes. Moving joints require limits and initial coordinates in m or rad. Paths use metre line/arc segments with continuous tangents and a nonparallel up direction; closed tracks distribute transport roll to close their orientation seam. Path coordinates are arc length in metres. A screw turns in rad and advances lead_m per turn. For a part with several freedoms (slide and turn, planar, ball), chain joints through named links, which are frames with no part. Base joints form a spanning tree. Optional residual constraints solve declared passive joints for coordinate ratios, couplings through points (cams, dwells, variable ratios), point coincidence, distance, aligned axes and closing hinge frames. Initial coordinates select the assembly branch. Limits, singularities, infeasible targets and uncertifiable motion reject the request; optional collision blocking requires conservative BRep-verified proxies for every instance. Compound box/sphere pieces preserve openings; bounds proxies can fill them.",
       "input_schema": {
         "$defs": {
           "Attachment": {
@@ -13277,6 +13361,13 @@
                 "default": [],
                 "items": {
                   "$ref": "#/$defs/Joint"
+                },
+                "type": "array"
+              },
+              "links": {
+                "description": "Frames with no part, moved by one joint and carrying the next. Chaining\njoints through them gives a part several freedoms: slide and turn, planar,\nball, or free. They are never published as instances.",
+                "items": {
+                  "type": "string"
                 },
                 "type": "array"
               },
@@ -13731,6 +13822,54 @@
               },
               {
                 "additionalProperties": false,
+                "description": "Any relation between two coordinates, such as a cam lift, a dwell or a\nvariable ratio: `q_b = f(q_a)` through the points, straight between them.\nCoordinates are in each joint's own unit.",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "joint_a": {
+                    "type": "string"
+                  },
+                  "joint_b": {
+                    "type": "string"
+                  },
+                  "points": {
+                    "description": "`[q_a, q_b]` with increasing `q_a`, covering the limits of `joint_a`.",
+                    "items": {
+                      "items": {
+                        "format": "double",
+                        "type": "number"
+                      },
+                      "maxItems": 2,
+                      "minItems": 2,
+                      "type": "array"
+                    },
+                    "type": "array"
+                  },
+                  "type": {
+                    "const": "coupling",
+                    "type": "string"
+                  },
+                  "unit_a": {
+                    "type": "string"
+                  },
+                  "unit_b": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "id",
+                  "joint_a",
+                  "joint_b",
+                  "points",
+                  "unit_a",
+                  "unit_b"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
                 "properties": {
                   "path": {
                     "$ref": "#/$defs/Definition2"
@@ -13905,6 +14044,35 @@
                 "required": [
                   "type",
                   "radius_m"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Turn about the axis while advancing along it. The coordinate is the turn\nin rad; `lead_m` is the advance per full turn, negative for a left-hand\nthread.",
+                "properties": {
+                  "axis": {
+                    "items": {
+                      "format": "double",
+                      "type": "number"
+                    },
+                    "maxItems": 3,
+                    "minItems": 3,
+                    "type": "array"
+                  },
+                  "lead_m": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "type": {
+                    "const": "screw",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "axis",
+                  "lead_m"
                 ],
                 "type": "object"
               },

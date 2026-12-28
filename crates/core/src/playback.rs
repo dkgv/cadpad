@@ -67,21 +67,26 @@ impl Sample {
                 .iter()
                 .find(|joint| joint.id == state.id)
                 .ok_or_else(|| invalid("Missing recorded joint definition"))?;
-            let parent = joint
-                .parent
-                .as_ref()
-                .map_or(glam::DAffine3::IDENTITY, |id| {
-                    let pose = &self.poses[id];
-                    glam::DAffine3::from_rotation_translation(
+            let parent = match &joint.parent {
+                None => glam::DAffine3::IDENTITY,
+                // Links are not recorded; the evaluated axis already follows them.
+                Some(id) => match self.poses.get(id) {
+                    Some(pose) => glam::DAffine3::from_rotation_translation(
                         glam::DQuat::from_array(pose.quaternion),
                         glam::DVec3::from_array(pose.position) * 0.001,
-                    )
-                });
+                    ),
+                    None => {
+                        state.drivable = false;
+                        continue;
+                    }
+                },
+            };
             let attachment = parent * joint.parent_frame.transform()?;
             state.origin_mm = (attachment.translation * 1000.).to_array();
             let axis = match &joint.kind {
                 crate::kinematics::JointKind::Prismatic { axis }
-                | crate::kinematics::JointKind::Revolute { axis } => Some(*axis),
+                | crate::kinematics::JointKind::Revolute { axis }
+                | crate::kinematics::JointKind::Screw { axis, .. } => Some(*axis),
                 _ => None,
             };
             if let Some(axis) = axis {

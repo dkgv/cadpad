@@ -50,9 +50,65 @@ impl Frame {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum JointKind {
     Fixed,
-    Prismatic { axis: [f64; 3] },
-    Revolute { axis: [f64; 3] },
-    Path { path: crate::paths::Definition },
+    Prismatic {
+        axis: [f64; 3],
+    },
+    Revolute {
+        axis: [f64; 3],
+    },
+    /// Turn about the axis while advancing along it. The coordinate is the turn
+    /// in rad; `lead_m` is the advance per full turn, negative for a left-hand
+    /// thread.
+    Screw {
+        axis: [f64; 3],
+        lead_m: f64,
+    },
+    Path {
+        path: crate::paths::Definition,
+    },
+}
+/// Straight-axis motion per unit of joint coordinate. Slides, turns and screws
+/// are one motion with different rates.
+#[derive(Clone, Copy, Debug)]
+struct AxisMotion {
+    axis: DVec3,
+    /// Metres along the axis per coordinate unit.
+    slide: f64,
+    /// Radians about the axis per coordinate unit.
+    turn: f64,
+}
+impl AxisMotion {
+    fn pose(&self, coordinate: f64) -> DAffine3 {
+        DAffine3::from_rotation_translation(
+            DQuat::from_axis_angle(self.axis, self.turn * coordinate),
+            self.axis * (self.slide * coordinate),
+        )
+    }
+}
+impl JointKind {
+    /// `None` for joints that do not move, or move along a curve.
+    fn axis_motion(&self) -> Option<AxisMotion> {
+        let (axis, slide, turn) = match self {
+            Self::Prismatic { axis } => (axis, 1., 0.),
+            Self::Revolute { axis } => (axis, 0., 1.),
+            Self::Screw { axis, lead_m } => (axis, lead_m / std::f64::consts::TAU, 1.),
+            Self::Fixed | Self::Path { .. } => return None,
+        };
+        Some(AxisMotion {
+            axis: DVec3::from_array(*axis).normalize(),
+            slide,
+            turn,
+        })
+    }
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Fixed => "fixed",
+            Self::Prismatic { .. } => "prismatic",
+            Self::Revolute { .. } => "revolute",
+            Self::Screw { .. } => "screw",
+            Self::Path { .. } => "path",
+        }
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -76,6 +132,11 @@ pub struct Definition {
     pub schema_version: u32,
     #[serde(default)]
     pub joints: Vec<Joint>,
+    /// Frames with no part, moved by one joint and carrying the next. Chaining
+    /// joints through them gives a part several freedoms: slide and turn, planar,
+    /// ball, or free. They are never published as instances.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collision: Option<crate::collision::Definition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -86,6 +147,7 @@ impl Default for Definition {
         Self {
             schema_version: 1,
             joints: vec![],
+            links: vec![],
             collision: None,
             constraints: None,
         }
@@ -160,7 +222,16 @@ impl Definition {
                         )));
                     }
                 }
-                JointKind::Prismatic { axis } | JointKind::Revolute { axis } => {
+                JointKind::Prismatic { axis }
+                | JointKind::Revolute { axis }
+                | JointKind::Screw { axis, .. } => {
+                    if let JointKind::Screw { lead_m, .. } = &joint.kind
+                        && (!lead_m.is_finite() || *lead_m == 0. || lead_m.abs() > 1e3)
+                    {
+                        return Err(invalid(
+                            "Screw lead must be a finite nonzero advance in metres per turn",
+                        ));
+                    }
                     let axis = DVec3::from_array(*axis);
                     if !axis.is_finite() || (axis.length_squared() - 1.).abs() > 1e-9 {
                         return Err(invalid(
@@ -179,6 +250,15 @@ impl Definition {
                         return Err(invalid("Joint limits or initial coordinate are invalid"));
                     }
                 }
+            }
+        }
+        let mut links = HashSet::new();
+        for link in &self.links {
+            identifier(link)?;
+            if !links.insert(link.as_str()) || !children.contains_key(link.as_str()) {
+                return Err(invalid(
+                    "Links must be unique and each must be the child of one joint",
+                ));
             }
         }
         fn visit(
@@ -282,6 +362,11 @@ impl Mechanism {
                 return Err(invalid("Duplicate model instances"));
             }
         }
+        for link in &definition.links {
+            if roots.insert(link.clone(), DAffine3::IDENTITY).is_some() {
+                return Err(invalid(format!("Link {link} has the name of an instance")));
+            }
+        }
         for joint in &definition.joints {
             if !roots.contains_key(&joint.child)
                 || joint
@@ -372,11 +457,10 @@ impl Mechanism {
             .position(|j| j.id == id)
             .ok_or_else(|| invalid("Unknown joint"))?;
         let joint = &self.definition.joints[index];
-        let expected = match &joint.kind {
-            JointKind::Fixed => return Err(invalid("Fixed joints cannot be driven")),
-            JointKind::Prismatic { .. } | JointKind::Path { .. } => "m",
-            JointKind::Revolute { .. } => "rad",
-        };
+        if matches!(joint.kind, JointKind::Fixed) {
+            return Err(invalid("Fixed joints cannot be driven"));
+        }
+        let expected = crate::constraints::unit(&joint.kind);
         if unit != expected {
             return Err(invalid(format!("Joint {} requires {expected}", joint.id)));
         }
@@ -495,7 +579,7 @@ impl Mechanism {
         Ok(descendants)
     }
     pub fn sweep_spans(&self, id: &str, target: f64) -> Result<Vec<crate::paths::Span>> {
-        let evaluation = self.evaluate()?;
+        let (placed, _) = self.place(&self.coordinates)?;
         let index = self
             .definition
             .joints
@@ -511,13 +595,7 @@ impl Mechanism {
         let parent = joint
             .parent
             .as_ref()
-            .map(|id| {
-                let pose = &evaluation.poses[id];
-                DAffine3::from_rotation_translation(
-                    DQuat::from_array(pose.quaternion),
-                    DVec3::from_array(pose.position) * 0.001,
-                )
-            })
+            .map(|id| placed[id])
             .unwrap_or(DAffine3::IDENTITY);
         let frame = parent * joint.parent_frame.transform()?;
         if let Some(path) = self.paths.get(&index) {
@@ -527,12 +605,11 @@ impl Mechanism {
                 .map(|span| span.world(frame))
                 .collect());
         }
-        let (axis, rotation) = match &joint.kind {
-            JointKind::Prismatic { axis } => (DVec3::from_array(*axis), false),
-            JointKind::Revolute { axis } => (DVec3::from_array(*axis), true),
-            _ => return Err(invalid("Fixed joints cannot be swept")),
-        };
-        let steps = if rotation {
+        let motion = joint
+            .kind
+            .axis_motion()
+            .ok_or_else(|| invalid("Fixed joints cannot be swept"))?;
+        let steps = if motion.turn != 0. {
             (delta.abs() / std::f64::consts::FRAC_PI_8).ceil().max(1.)
         } else {
             1.
@@ -547,25 +624,20 @@ impl Mechanism {
             .map(|step| {
                 let from = step as f64 / steps;
                 let to = (step + 1) as f64 / steps;
+                let moved = motion.axis * delta * (to - from);
+                let start = motion.axis * (motion.slide * (current + delta * from));
                 crate::paths::Span {
                     from,
                     to,
-                    translation_m: if rotation {
-                        DVec3::ZERO
-                    } else {
-                        axis * delta * (to - from)
-                    },
-                    rotation_vector: if rotation {
-                        axis * delta * (to - from)
+                    translation_m: moved * motion.slide,
+                    rotation_vector: moved * motion.turn,
+                    // A screw's pivot travels along its axis with the part.
+                    pivot_m: if motion.turn != 0. {
+                        start
                     } else {
                         DVec3::ZERO
                     },
-                    pivot_m: DVec3::ZERO,
-                    path_point_m: if rotation {
-                        DVec3::ZERO
-                    } else {
-                        axis * (current + delta * from)
-                    },
+                    path_point_m: start,
                     bend_radius_m: 0.,
                     omitted_roll: 0.,
                 }
@@ -576,63 +648,68 @@ impl Mechanism {
     pub fn evaluate(&self) -> Result<Evaluation> {
         self.evaluate_at(&self.coordinates, true)
     }
-    pub(crate) fn evaluate_at(&self, coordinates: &[f64], metadata: bool) -> Result<Evaluation> {
-        let mut poses = self.roots.clone();
-        let mut joints = vec![];
+    /// World transforms in metres of every instance and link, and each joint's
+    /// (definition index, parent-side frame, motion) in tree order.
+    #[allow(clippy::type_complexity)]
+    fn place(
+        &self,
+        coordinates: &[f64],
+    ) -> Result<(BTreeMap<String, DAffine3>, Vec<(usize, DAffine3, DAffine3)>)> {
+        let mut placed = self.roots.clone();
+        let mut moves = Vec::with_capacity(self.order.len());
         for &index in &self.order {
             let joint = &self.definition.joints[index];
             let coordinate = coordinates[index];
             let parent = joint
                 .parent
                 .as_ref()
-                .map(|p| poses[p])
+                .map(|p| placed[p])
                 .unwrap_or(DAffine3::IDENTITY);
             let frame = parent * joint.parent_frame.transform()?;
-            let (motion, kind, unit, axis) = match &joint.kind {
-                JointKind::Fixed => (DAffine3::IDENTITY, "fixed", "fixed", DVec3::Z),
-                JointKind::Prismatic { axis } => {
-                    let axis = DVec3::from_array(*axis).normalize();
-                    (
-                        DAffine3::from_translation(axis * coordinate),
-                        "prismatic",
-                        "m",
-                        axis,
-                    )
-                }
-                JointKind::Path { .. } => {
-                    let path = &self.paths[&index];
-                    let pose = path.pose(coordinate);
-                    (pose, "path", "m", pose.transform_vector3(DVec3::X))
-                }
-                JointKind::Revolute { axis } => {
-                    let axis = DVec3::from_array(*axis).normalize();
-                    (
-                        DAffine3::from_quat(DQuat::from_axis_angle(axis, coordinate)),
-                        "revolute",
-                        "rad",
-                        axis,
-                    )
-                }
+            let motion = match self.paths.get(&index) {
+                Some(path) => path.pose(coordinate),
+                None => joint
+                    .kind
+                    .axis_motion()
+                    .map_or(DAffine3::IDENTITY, |motion| motion.pose(coordinate)),
             };
             let pose = frame * motion * joint.child_frame.transform()?.inverse();
             if !pose.is_finite() || !(frame.translation * 1000.).is_finite() {
                 return Err(invalid("Joint solution is not finite"));
             }
-            poses.insert(joint.child.clone(), pose);
+            placed.insert(joint.child.clone(), pose);
+            moves.push((index, frame, motion));
+        }
+        Ok((placed, moves))
+    }
+    pub(crate) fn evaluate_at(&self, coordinates: &[f64], metadata: bool) -> Result<Evaluation> {
+        let (mut placed, moves) = self.place(coordinates)?;
+        for link in &self.definition.links {
+            placed.remove(link);
+        }
+        let mut joints = Vec::with_capacity(moves.len());
+        for (index, frame, motion) in moves {
+            let joint = &self.definition.joints[index];
+            let axis = match &joint.kind {
+                JointKind::Path { .. } => motion.transform_vector3(DVec3::X),
+                kind => kind.axis_motion().map_or(DVec3::Z, |motion| motion.axis),
+            };
             joints.push(JointState {
                 id: joint.id.clone(),
                 parent: joint.parent.clone(),
                 child: joint.child.clone(),
-                kind: kind.into(),
-                coordinate,
-                unit: unit.into(),
+                kind: joint.kind.name().into(),
+                coordinate: coordinates[index],
+                unit: crate::constraints::unit(&joint.kind).into(),
                 limits: joint.limits,
                 axis_world: frame.transform_vector3(axis).normalize().to_array(),
-                origin_mm: (frame.transform_point3(if kind == "path" {
-                    motion.translation
-                } else {
-                    DVec3::ZERO
-                }) * 1000.)
+                origin_mm: (frame.transform_point3(
+                    if matches!(joint.kind, JointKind::Path { .. }) {
+                        motion.translation
+                    } else {
+                        DVec3::ZERO
+                    },
+                ) * 1000.)
                     .to_array(),
                 path: if metadata {
                     self.paths.get(&index).map(|path| path.state(frame))
@@ -647,7 +724,7 @@ impl Mechanism {
                         .is_some_and(|constraints| constraints.is_passive(&joint.id)),
             });
         }
-        let poses = poses
+        let poses = placed
             .into_iter()
             .map(|(id, pose)| {
                 let (_, rotation, translation) = pose.to_scale_rotation_translation();
@@ -716,19 +793,20 @@ impl Mechanism {
             let (w, alpha, position_bound, position_speed, position_acceleration, smooth) =
                 match &joint.kind {
                     JointKind::Fixed => (0., 0., 0., 0., 0., true),
-                    JointKind::Prismatic { .. } => (
-                        0.,
-                        0.,
-                        if vector {
-                            0.
-                        } else {
-                            a[index].abs().max(b[index].abs())
-                        },
-                        if vector { 0. } else { ds },
-                        0.,
-                        true,
-                    ),
-                    JointKind::Revolute { .. } => (ds, 0., 0., 0., 0., true),
+                    kind @ (JointKind::Prismatic { .. }
+                    | JointKind::Revolute { .. }
+                    | JointKind::Screw { .. }) => {
+                        let motion = kind.axis_motion().unwrap();
+                        let slide = if vector { 0. } else { motion.slide.abs() };
+                        (
+                            motion.turn.abs() * ds,
+                            0.,
+                            slide * a[index].abs().max(b[index].abs()),
+                            slide * ds,
+                            0.,
+                            true,
+                        )
+                    }
                     JointKind::Path { .. } => {
                         let (bound, w, alpha, acceleration, smooth) =
                             self.paths[&index].differential(a[index], b[index]);
