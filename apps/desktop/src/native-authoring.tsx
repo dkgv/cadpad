@@ -159,17 +159,9 @@ export function NativeFeatureTree({document,disabled,failedFeature,failureMessag
   const hosts=useContext(NativeExplorerHosts);
   const [pendingDelete,setPendingDelete]=useState<{part:string;feature:string}|null>(null);
   const [inspecting,setInspecting]=useState<{part:string;feature:string}|null>(null);
-  const [showProfileInput,setShowProfileInput]=useState(false);
-  const [profileKind,setProfileKind]=useState<'rectangle'|'circle'|'slot'>('rectangle');
-  const [profileW,setProfileW]=useState('40');
-  const [profileH,setProfileH]=useState('20');
-  const [extrudeH,setExtrudeH]=useState('10');
-  const [planeName,setPlaneName]=useState('work_plane');
-  const [planeZ,setPlaneZ]=useState('5');
   const menu=useContextMenu();
   /** The user's last open/close choice, dropped when the part or its need for attention changes. */
   const [toggled,setToggled]=useState<{key:string;open:boolean}|null>(null);
-  useEffect(()=>{setShowProfileInput(false);},[activePart]);
   const plan=useMemo(()=>nativeStepPlan(document),[document]);
   if(!document.parts.length)return null;
   const stepOf=new Map(Object.entries(plan.bindings).map(([id,binding])=>[`${binding.part}\u0000${binding.feature}`,id]));
@@ -185,7 +177,6 @@ export function NativeFeatureTree({document,disabled,failedFeature,failureMessag
   };
   const currentPart=activePart?document.parts.find(part=>part.id===activePart)
     :document.parts.length===1?document.parts[0]:undefined;
-  const editable=currentPart?.link?undefined:currentPart;
   const single=selectedFeatures?.length===1?selectedFeatures[0]:null;
   const rows:React.ReactNode[]=[];
   const placementRows:React.ReactNode[]=[];
@@ -279,46 +270,11 @@ export function NativeFeatureTree({document,disabled,failedFeature,failureMessag
       </details>
     </li>);
   }
-  const actions=<span className="native-model-actions">
-      <button type="button" className="icon-button" disabled={disabled||!editable} aria-expanded={showProfileInput} aria-label="Add profile / plane" title={editable?`Add a profile and extrude to ${editable.name}`:'Add profile / plane'} onClick={()=>setShowProfileInput(v=>!v)}><Icon name="extrude" size={14}/></button>
-    </span>;
   const status=!hosts&&(failureMessage||failedFeature)&&<p className="native-feature-failure" role="status">{failureMessage||'The last native edit failed.'}{canRollback&&onRollback?<> <button type="button" disabled={disabled} onClick={onRollback}>Roll back</button></>:null}</p>;
   const attention=!!currentPart&&((currentPart.references||[]).some(reference=>isBrokenReference(currentPart,reference))||currentPart.features.some(feature=>feature.id===failedFeature));
   const stepsKey=`${currentPart?.id}:${attention}`;
   const stepsOpen=toggled?.key===stepsKey?toggled.open:attention;
-  const forms=<>
-    {showProfileInput&&editable&&<form className="native-construction-form" aria-label="Construction plane and profile input" onSubmit={event=>{
-      event.preventDefault();
-      if(!editable)return;
-      const w=Number(profileW)||40;
-      const h=Number(profileH)||20;
-      const depth=Number(extrudeH)||10;
-      const z=Number(planeZ)||0;
-      const profile=profileKind==='circle'
-        ?{kind:'circle',diameter:w}
-        :profileKind==='slot'
-          ?{kind:'slot',length:w,width:h}
-          :{kind:'rectangle',size:[w,h]};
-      const id=`feat:profile_${Date.now().toString(36)}`;
-      onEdit({kind:'add_feature',part:editable.id,feature:{id,kind:'extrude',operation:'add',params:{profile,height:depth,plane:planeName.trim()||'xy',offset:z}}});
-      setShowProfileInput(false);
-    }}>
-      <label>Plane <input aria-label="Construction plane name" value={planeName} onChange={e=>setPlaneName(e.target.value)}/></label>
-      <label>Offset (mm) <input aria-label="Construction plane offset" type="number" step="any" value={planeZ} onChange={e=>setPlaneZ(e.target.value)}/></label>
-      <label>Profile <select aria-label="Profile kind" value={profileKind} onChange={e=>setProfileKind(e.target.value as 'rectangle'|'circle'|'slot')}>
-        <option value="rectangle">Rectangle</option>
-        <option value="circle">Circle</option>
-        <option value="slot">Slot</option>
-      </select></label>
-      <label>{profileKind==='circle'?'Diameter':'Width / Length'} <input aria-label="Profile primary size" type="number" step="any" value={profileW} onChange={e=>setProfileW(e.target.value)}/></label>
-      {profileKind!=='circle'&&<label>Height / Width <input aria-label="Profile secondary size" type="number" step="any" value={profileH} onChange={e=>setProfileH(e.target.value)}/></label>}
-      <label>Extrude height <input aria-label="Extrude height" type="number" step="any" value={extrudeH} onChange={e=>setExtrudeH(e.target.value)}/></label>
-      <button type="submit" disabled={disabled}>Insert extrude</button>
-    </form>}
-  </>;
   return <div className="native-feature-tree-host">
-    {hosts?(hosts.actions&&createPortal(actions,hosts.actions)):actions}
-    {hosts?(hosts.forms&&createPortal(forms,hosts.forms)):forms}
     {status}
     {!!placementRows.length&&(hosts?.selection
       ?createPortal(<ul className="native-tree">{placementRows}</ul>,hosts.selection)

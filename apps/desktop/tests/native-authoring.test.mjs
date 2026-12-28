@@ -102,7 +102,7 @@ test('native feature tree shows selected part, reorder, delete impact, failure a
   }
 });
 
-test('multi-select, hover, construction plane/profile input, large trees and accessibility',async()=>{
+test('multi-select, hover, large trees and accessibility',async()=>{
   const directory=await mkdtemp(path.join(process.cwd(),'target/native-ui-i04-'));
   const result=await build({stdin:{contents:"export {NativeFeatureTree,NativeAuthoring} from './native-authoring'; export {ParameterControl,snapDimension} from './parameter-control';",resolveDir:new URL('../src/',import.meta.url).pathname,loader:'tsx'},bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom'],plugins:[{name:'native-fixture',setup(builder){builder.onResolve({filter:/^@tauri-apps\/api\/core$/},()=>({path:'native',namespace:'fixture'}));builder.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:"export const invoke=async(_cmd,{workspace})=>({document:{name:workspace,parts:[{id:'part:a',name:workspace,features:[{id:'feat:b',kind:'box'}]}],occurrences:[]},document_digest:'digest:'+workspace});",loader:'js'}));}}]});
   const file=path.join(directory,'i04.mjs');await writeFile(file,result.outputFiles[0].text);
@@ -184,12 +184,6 @@ test('multi-select, hover, construction plane/profile input, large trees and acc
     assert.deepEqual(selectedHistory.at(-1),['feat:f0','feat:f1']);
     await act(async()=>secondLabel.closest('li').dispatchEvent(new dom.window.MouseEvent('mouseover',{bubbles:true})));
     assert.equal(hoveredHistory.at(-1),'feat:f1');
-    // Construction plane and profile input
-    await act(async()=>document.querySelector('[aria-label="Add profile / plane"]').click());
-    assert.ok(document.querySelector('[aria-label="Construction plane and profile input"]'));
-    await act(async()=>document.querySelector('[aria-label="Construction plane and profile input"]').dispatchEvent(new dom.window.Event('submit',{bubbles:true,cancelable:true})));
-    assert.equal(edits.at(-1).kind,'add_feature');
-    assert.equal(edits.at(-1).feature.kind,'extrude');
     // Direct dimension expression preservation & Escape-to-cancel during preview
     const input=document.getElementById('parameter:width');
     assert.equal(input.value,'base * 2');

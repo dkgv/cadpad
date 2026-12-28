@@ -30,7 +30,7 @@ export type NativeSelection={kind:'part'|'step';id:string;instance?:string};
  * model in the Models tree, `selection` the selected part's properties, `parameters` the
  * Parameters section (parameters grouped by the owning part, with shared ones under the model). Without a provider (standalone use, tests) a panel renders in place.
  */
-export const NativeExplorerHosts=createContext<{actions?:HTMLElement|null;forms?:HTMLElement|null;parts?:HTMLElement|null;selection?:HTMLElement|null;parameters?:HTMLElement|null;
+export const NativeExplorerHosts=createContext<{parts?:HTMLElement|null;selection?:HTMLElement|null;parameters?:HTMLElement|null;
   /** Expands the Models section and the open model's row so its parts list is on screen. */
   revealParts?:()=>void;
   /** Holds a function that shows the selected part's row, returning false when no part is selected. */

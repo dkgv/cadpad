@@ -419,27 +419,20 @@ test('a native model lists its parts under its own row in Models and its sizes a
     assert.equal(features.querySelector('.native-build-steps'),null,'no part is current yet');
     assert.doesNotMatch(features.textContent,/Build failed/);
     assert.equal(features.querySelector('.native-selection-filters,.native-feature-group,button[aria-label="Insert model"]'),null);
-    const add=document.querySelector('.sidebar-section-heading [aria-label="Add profile / plane"]');
-    assert.ok(add.disabled);
     await click(partRow('Blade 2').querySelector('.native-part-row'));
     assert.equal(features.querySelector('.native-build-steps').open,false,'Build steps is closed by default');
     assert.ok(features.querySelector('[data-step-id="feat:extrude"]'));
-    // Parts and the profile action are drawn by the same component; collapsing Parameters keeps it running.
     await click(document.querySelector('[aria-label="Collapse Parameters section"]'));
     assert.equal(document.querySelectorAll('.native-model-parts .native-part').length,3);
-    assert.equal(add.disabled,false);
+    assert.equal(document.querySelector('[aria-label="Add profile / plane"]'),null);
     await click(document.querySelector('[aria-label="Expand Parameters section"]'));
     assert.match(inspector.textContent,/Part mass10 g/);
     assert.equal(features.querySelector('[data-step-id="feat:frame"]'),null);
-    await click(add);
-    assert.ok(document.querySelector('.native-model-forms form'));
     await act(async()=>window.dispatchEvent(new CustomEvent('cadpad-canvas-selection-changed',{detail:{
       workspace:'native-ws',revision:'r1',entity:{instance_id:'Frame 1',entity_id:'face:2'}
     }})));
     assert.ok(features.querySelector('[data-step-id="feat:frame"]'));
     assert.equal(features.querySelector('[data-step-id="feat:extrude"]'),null);
-    assert.ok(add.disabled);
-    assert.equal(document.querySelector('.native-model-forms form'),null);
     await click(model.querySelector('.export-toggle'));
     assert.equal(document.querySelector('.native-model-parts'),null,'collapsing the model hides its parts');
     assert.equal(document.querySelectorAll('.native-part').length,0,'collapsed parts are not drawn anywhere else');

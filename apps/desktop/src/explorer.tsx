@@ -133,8 +133,6 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
   const [partsHost,setPartsHost]=useState<HTMLUListElement|null>(null);
   const [selectionHost,setSelectionHost]=useState<HTMLDivElement|null>(null);
   const [parametersHost,setParametersHost]=useState<HTMLDivElement|null>(null);
-  const [actionsHost,setActionsHost]=useState<HTMLSpanElement|null>(null);
-  const [formsHost,setFormsHost]=useState<HTMLDivElement|null>(null);
   const [partsReveal,setPartsReveal]=useState(0);
   const revealParts=useCallback(()=>{
     setSections(current=>current.expanded.includes('components')?current:{...current,expanded:[...current.expanded,'components']});
@@ -151,7 +149,7 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
   const activeEntry=activeModel?.entry;
   const modelFileOf=useCallback((occurrence:string)=>liveIndex&&activeEntry?placedModelFile(liveIndex.files,activeEntry,occurrence):null,[liveIndex,activeEntry]);
   const nativeOpening=!!openingModel;
-  const nativeHosts=useMemo(()=>({parts:partsHost,selection:selectionHost,parameters:parametersHost,actions:actionsHost,forms:formsHost,revealParts,revealSelected,modelFileOf,jumpToModel,opening:nativeOpening}),[partsHost,selectionHost,parametersHost,actionsHost,formsHost,revealParts,modelFileOf,jumpToModel,nativeOpening]);
+  const nativeHosts=useMemo(()=>({parts:partsHost,selection:selectionHost,parameters:parametersHost,revealParts,revealSelected,modelFileOf,jumpToModel,opening:nativeOpening}),[partsHost,selectionHost,parametersHost,revealParts,modelFileOf,jumpToModel,nativeOpening]);
   const [sourcePreview,setSourcePreview]=useState<{path:string;source?:string}|null>(null);
   const catalogEpoch=useSourceCatalogEpoch();
   const prefix=useId();
@@ -225,7 +223,7 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
   const section=(name:string,title:string,content:React.ReactNode)=>{tabs[ids[name]]={id:ids[name],title};contents[ids[name]]=content;};
   const nativeSelection=(model?:{entry:string;builder:string}|null)=>model?{file:model.entry,entry:model.builder==='$file'?'$native':model.builder}:null;
   section('components','Models',effectiveNativeCatalog
-    ?<><div className="native-model-forms" ref={setFormsHost}/><NativeModelsTree newItem={newItem} mock={effectiveNativeCatalog} workspace={catalogWorkspace} active={nativeSelection(activeModel)} opening={nativeSelection(openingModel)} selectedModels={selectedModels.map(model=>nativeSelection(model)!)} revealToken={reveal} partsRevealToken={partsReveal} revealPath={jump??revealFolder} onPathRevealed={jump?()=>setJump(null):onFolderRevealed} query={query} disabled={builderDisabled} onOpen={onChooseBuilder} onModelHistory={modelHistory} onReferenceFolder={onReferenceFolder} onNewModel={onNewModel} onDeleteModel={onDeleteModel} repairs={nativeRepairs} onRepair={onRepairLink} onMigrate={onUpgradeLegacy?()=>onUpgradeLegacy():undefined} onRenameModel={onRenameModel} onPartsHost={tree?setPartsHost:undefined}/></>
+    ?<NativeModelsTree newItem={newItem} mock={effectiveNativeCatalog} workspace={catalogWorkspace} active={nativeSelection(activeModel)} opening={nativeSelection(openingModel)} selectedModels={selectedModels.map(model=>nativeSelection(model)!)} revealToken={reveal} partsRevealToken={partsReveal} revealPath={jump??revealFolder} onPathRevealed={jump?()=>setJump(null):onFolderRevealed} query={query} disabled={builderDisabled} onOpen={onChooseBuilder} onModelHistory={modelHistory} onReferenceFolder={onReferenceFolder} onNewModel={onNewModel} onDeleteModel={onDeleteModel} repairs={nativeRepairs} onRepair={onRepairLink} onMigrate={onUpgradeLegacy?()=>onUpgradeLegacy():undefined} onRenameModel={onRenameModel} onPartsHost={tree?setPartsHost:undefined}/>
     :<SourceCatalog newItem={newItem} compact visible={!!search||expanded.includes(ids.components)} activeModel={activeModel} openingModel={openingModel} revealToken={reveal} onLoadingChange={loading=>setIndexing(values=>values[ids.components]===loading?values:{...values,[ids.components]:loading})} filterQuery={query} disabled={builderDisabled} workspace={catalogWorkspace} revision={catalogRevision} onChoose={onChooseBuilder} onModelHistory={modelHistory} onReferenceFolder={onReferenceFolder} onNewModel={onNewModel} onDeleteModel={onDeleteModel} onLegacyFilesChange={(files,openSource)=>setLegacyState({files,openSource})}/>);
   if(legacyState.files.length){
     section('legacy','Legacy models',<LegacyTree files={legacyState.files} onOpen={legacyState.openSource} forceOpen={!!search}/>);
@@ -267,7 +265,7 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
   const order=Object.keys(tabs);
   const actions:Record<string,React.ReactNode>={
     ...(activeModel||tree||catalogWorkspace?{
-      [ids.components]:<><span ref={setActionsHost}/>{catalogWorkspace&&<button type="button" className="icon-button explorer-scope" aria-label="New model or folder" title="New model or folder" aria-haspopup="menu" onClick={event=>newMenu.open(event,'New',[
+      [ids.components]:<>{catalogWorkspace&&<button type="button" className="icon-button explorer-scope" aria-label="New model or folder" title="New model or folder" aria-haspopup="menu" onClick={event=>newMenu.open(event,'New',[
         {label:'New Model',onSelect:()=>startNew('model')},{label:'New Folder',onSelect:()=>startNew('folder')},
       ])}><Icon name="plus" size={14}/></button>}{activeModel&&<button type="button" className="icon-button explorer-scope" aria-label="Scroll to open model" title="Scroll to selected part or open model" onClick={()=>{
         setQuery('');
