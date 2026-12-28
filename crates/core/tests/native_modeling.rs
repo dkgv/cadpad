@@ -1833,6 +1833,68 @@ async fn unbuilt_previews_share_one_build_and_outlive_other_edits() {
     assert!(stored() > before);
 }
 
+/// A part's preview needs only that part, not the rest of its model.
+#[tokio::test]
+async fn unbuilt_part_previews_survive_another_parts_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    // The fillet compiles, and fails only when the worker builds it.
+    let document = cadpad_core::native::Document::from_value(json!({
+        "schema":"cadpad.native/1","version":1,"name":"Half bad","units":"mm",
+        "parts":[
+            {"id":"part:good","name":"good","features":[
+                {"id":"feat:good","kind":"box","params":{"size":[20,20,20]}}
+            ]},
+            {"id":"part:bad","name":"bad","features":[
+                {"id":"feat:base","kind":"box","params":{"size":[20,20,10],"anchor":"corner"}},
+                {"id":"feat:round","kind":"fillet","params":{"radius":50,"edges":"vertical"}}
+            ]}
+        ],
+        "occurrences":[
+            {"id":"occ:good","name":"good","part":"part:good"},
+            {"id":"occ:bad","name":"bad","part":"part:bad"}
+        ],
+        "outputs":[{"id":"out:all","occurrences":["occ:good","occ:bad"]}]
+    }))
+    .unwrap();
+    let source = temp.path().join("plate.cadpad");
+    let plate = cadpad_core::native::Document::from_value(native_document::plate()).unwrap();
+    cadpad_core::native::project::save(&source, &plate).unwrap();
+    let core = core(temp.path()).await;
+    let opened = core.open_native(&source, "test").await.unwrap();
+    let built = build(
+        &core,
+        &opened.workspace_id,
+        &opened.base_revision,
+        &opened.draft.id,
+    )
+    .await;
+    let directory = temp.path().join("project");
+    core.save_project_folder(
+        &opened.workspace_id,
+        &built.resulting_revision.unwrap(),
+        Some(directory.clone()),
+    )
+    .await
+    .unwrap();
+    // This model was never built.
+    cadpad_core::native::project::save(&directory.join("half.cadpad"), &document).unwrap();
+    let workspace = core
+        .open_project(directory, "test")
+        .await
+        .unwrap()
+        .workspace_id;
+    let preview = |part: &str| {
+        let (core, workspace) = (core.clone(), workspace.clone());
+        let path = format!("half.cadpad#$native{part}");
+        async move { core.project_mesh_thumbnail(&workspace, &path, 64).await }
+    };
+    let (good, bad, model) = tokio::join!(preview("/good"), preview("/bad"), preview(""));
+    assert_eq!(good.unwrap()["size"], 64);
+    for error in [bad.unwrap_err(), model.unwrap_err()] {
+        assert!(error.to_string().contains("feat:round"), "{error}");
+    }
+}
+
 #[tokio::test]
 async fn native_primitives_cover_box_cylinder_sphere_and_cone() {
     assert!(

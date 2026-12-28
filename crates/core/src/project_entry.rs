@@ -5,10 +5,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
+use tokio::sync::watch;
 
 const MODEL_FILE_BUILDER: &str = "$file";
 const MODEL_FILE_COMMENT: &str = "# Project model file: ";
@@ -18,19 +20,55 @@ const MODEL_FILE_COMMENT: &str = "# Project model file: ";
 type ThumbnailCell = std::sync::Arc<tokio::sync::OnceCell<Value>>;
 pub(crate) type ThumbnailCache = std::collections::VecDeque<(String, ThumbnailCell)>;
 
+/// Binary STL of each occurrence, by name.
+type Meshes = BTreeMap<String, Arc<Vec<u8>>>;
 type MeshFuture =
-    futures_util::future::BoxFuture<'static, std::result::Result<Arc<Value>, Arc<Error>>>;
+    futures_util::future::BoxFuture<'static, std::result::Result<Arc<Meshes>, Arc<Error>>>;
+/// How often a running build is checked for finished parts.
+const PREVIEW_POLL: Duration = Duration::from_millis(50);
+/// Shortest time between two partial previews of a model.
+const PARTIAL_INTERVAL: Duration = Duration::from_millis(250);
+/// How long a build goes on without a waiting preview. The next row of a list
+/// asks just after an earlier one is drawn, and a picker is often reopened.
+const BUILD_LINGER: Duration = Duration::from_secs(5);
+/// Larger part meshes wait for the whole build.
+const MAX_PREVIEW_BYTES: u64 = 128 * 1024 * 1024;
 /// Built models whose meshes stay in memory, so rows that appear one after
 /// another do not each build. Drawn previews are small and kept separately.
 const RECENT_MESHES: usize = 4;
 const RECENT_PLANS: usize = 32;
 
+/// One waiting preview's hold on a build.
+struct MeshBuild {
+    build: futures_util::future::Shared<MeshFuture>,
+    /// The parts finished so far. The build owns the sender.
+    progress: watch::Receiver<Arc<Meshes>>,
+}
+
+impl Drop for MeshBuild {
+    fn drop(&mut self) {
+        // A handle that already returned the result must not be polled again.
+        if !futures_util::future::FusedFuture::is_terminated(&self.build)
+            && self.build.peek().is_none()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(tokio::time::timeout(BUILD_LINGER, self.build.clone()));
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ThumbnailBuilds {
-    recent: VecDeque<(String, Arc<Value>)>,
-    /// Every waiting preview keeps its build alive. It stops when the last one
-    /// is dismissed, not when the one that happened to start it is.
-    running: HashMap<String, futures_util::future::WeakShared<MeshFuture>>,
+    recent: VecDeque<(String, Arc<Meshes>)>,
+    /// Every waiting preview keeps its build alive. It stops soon after the last
+    /// one is gone, not when the one that happened to start it is.
+    running: HashMap<
+        String,
+        (
+            futures_util::future::WeakShared<MeshFuture>,
+            watch::Receiver<Arc<Meshes>>,
+        ),
+    >,
     plans: VecDeque<(String, Arc<tokio::sync::OnceCell<Arc<Plan>>>)>,
 }
 
@@ -44,6 +82,119 @@ fn thumbnail_reply(path: &str, thumb: &crate::mesh_thumbnail::Thumbnail) -> Valu
         "size": thumb.size,
         "pixels": base64::engine::general_purpose::STANDARD.encode(&thumb.pixels),
     })
+}
+
+fn shared_error(error: Arc<Error>) -> Error {
+    match &*error {
+        Error::Domain {
+            code,
+            message,
+            details,
+        } => Error::domain(code, message.clone()).with_details(details.clone()),
+        other => Error::domain("IO_ERROR", other.to_string()),
+    }
+}
+
+/// Concatenate the facet records of binary STL meshes into one mesh.
+fn combined_stl(meshes: &Meshes) -> Vec<u8> {
+    let mut combined = vec![0u8; 84];
+    for mesh in meshes.values() {
+        combined.extend_from_slice(&mesh[84..]);
+    }
+    let count = ((combined.len() - 84) / 50) as u32;
+    combined[80..84].copy_from_slice(&count.to_le_bytes());
+    combined
+}
+
+/// The meshes in a worker's `thumbnail` reply.
+fn decode_meshes(data: &Value) -> Result<Meshes> {
+    use base64::Engine;
+    data["parts"]
+        .as_object()
+        .ok_or_else(|| Error::domain("INVALID_GEOMETRY", "Missing preview mesh"))?
+        .iter()
+        .map(|(name, encoded)| {
+            encoded
+                .as_str()
+                .and_then(|text| base64::engine::general_purpose::STANDARD.decode(text).ok())
+                .filter(|bytes| bytes.len() >= 84)
+                .map(|bytes| (name.clone(), Arc::new(bytes)))
+                .ok_or_else(|| Error::domain("INVALID_GEOMETRY", "Invalid preview mesh"))
+        })
+        .collect()
+}
+
+/// A part's mesh a worker finished while its build still runs.
+fn read_preview_mesh(path: &Path) -> Option<Vec<u8>> {
+    let file = crate::part_cache::open_worker_file(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_PREVIEW_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(file, MAX_PREVIEW_BYTES),
+        &mut bytes,
+    )
+    .ok()?;
+    let count = u32::from_le_bytes(bytes.get(80..84)?.try_into().ok()?);
+    (bytes.len() as u64 == 84 + 50 * u64::from(count)).then_some(bytes)
+}
+
+/// One part's mesh, as soon as it is finished. A part that finished keeps its
+/// preview when another part fails.
+async fn part_mesh(mut waiting: MeshBuild, name: &str) -> Result<Arc<Vec<u8>>> {
+    let missing = || Error::domain("NOT_FOUND", "No published geometry for this preview");
+    let mut open = true;
+    loop {
+        let found = waiting.progress.borrow_and_update().get(name).cloned();
+        if let Some(mesh) = found {
+            return Ok(mesh);
+        }
+        tokio::select! {
+            built = &mut waiting.build => {
+                let found = waiting.progress.borrow().get(name).cloned();
+                return match found {
+                    Some(mesh) => Ok(mesh),
+                    None => built.map_err(shared_error)?.get(name).cloned().ok_or_else(missing),
+                };
+            }
+            changed = waiting.progress.changed(), if open => open = changed.is_ok(),
+        }
+    }
+}
+
+/// Every part's mesh, reporting a preview of the finished ones meanwhile.
+async fn model_meshes(
+    mut waiting: MeshBuild,
+    path: &str,
+    size: u32,
+    report: &(dyn Fn(Value) + Send + Sync),
+) -> Result<Arc<Meshes>> {
+    let progress = &mut waiting.progress;
+    // Drawn beside the build, which must keep being polled, and dropped with
+    // this wait, so no partial can follow the result.
+    let partials = async move {
+        while progress.changed().await.is_ok() {
+            let meshes = progress.borrow_and_update().clone();
+            let thumb = crate::mesh_thumbnail::background(move |check| {
+                crate::mesh_thumbnail::render_stl_checked(&combined_stl(&meshes), size, check)
+            })
+            .await;
+            if let Ok(thumb) = thumb {
+                let mut reply = thumbnail_reply(path, &thumb);
+                reply["partial"] = json!(true);
+                report(reply);
+                tokio::time::sleep(PARTIAL_INTERVAL).await;
+            }
+        }
+        std::future::pending::<std::convert::Infallible>().await
+    };
+    tokio::select! {
+        biased;
+        built = &mut waiting.build => built.map_err(shared_error),
+        never = partials => match never {},
+    }
 }
 
 pub(crate) fn model_file_asset(entry: &str) -> String {
@@ -950,6 +1101,19 @@ impl Core {
         path: &str,
         size: u32,
     ) -> Result<Value> {
+        self.project_mesh_thumbnail_with_progress(workspace, path, size, |_| {})
+            .await
+    }
+
+    /// Like `project_mesh_thumbnail`, but while an unbuilt model builds, also
+    /// reports previews of its finished parts, marked `"partial": true`.
+    pub async fn project_mesh_thumbnail_with_progress(
+        &self,
+        workspace: &str,
+        path: &str,
+        size: u32,
+        progress: impl Fn(Value) + Send + Sync,
+    ) -> Result<Value> {
         let root = self.requirement_owner(workspace).await?;
         let entry = path.split('#').next().unwrap_or(path);
         // Nothing is on disk yet for an unsaved model: draw what it built.
@@ -1033,6 +1197,7 @@ impl Core {
                 &overrides,
                 inputs.clone(),
                 directory,
+                &progress,
             )
         })
         .await
@@ -1064,6 +1229,7 @@ impl Core {
         overrides: &std::collections::BTreeMap<String, String>,
         inputs: crate::Inputs,
         directory: PathBuf,
+        progress: &(dyn Fn(Value) + Send + Sync),
     ) -> Result<Value> {
         let cached = if overrides.is_empty() {
             self.render_project_thumbnail(workspace, path, size, Some(fingerprint), asset)
@@ -1124,34 +1290,14 @@ impl Core {
             builder,
             "meshes",
         ))?);
-        let meshes = self
-            .shared_thumbnail_meshes(key, config, plan, directory)
-            .await?;
-        use base64::Engine;
-        let decode = |encoded: &Value| {
-            encoded
-                .as_str()
-                .and_then(|text| base64::engine::general_purpose::STANDARD.decode(text).ok())
-                .filter(|bytes| bytes.len() >= 84)
-                .ok_or_else(|| Error::domain("INVALID_GEOMETRY", "Invalid preview mesh"))
-        };
-        let parts = meshes["parts"]
-            .as_object()
-            .ok_or_else(|| Error::domain("INVALID_GEOMETRY", "Missing preview mesh"))?;
+        let waiting = self
+            .thumbnail_mesh_build(key, config, plan, directory)
+            .await;
         let bytes = match part {
-            Some(name) => decode(parts.get(name).ok_or_else(|| {
-                Error::domain("NOT_FOUND", "No published geometry for this preview")
-            })?)?,
+            Some(name) => part_mesh(waiting, name).await?,
             None => {
-                // Concatenate binary STL facet records into one mesh.
-                let mut records = Vec::new();
-                for encoded in parts.values() {
-                    records.extend_from_slice(&decode(encoded)?[84..]);
-                }
-                let mut combined = vec![0u8; 80];
-                combined.extend_from_slice(&((records.len() / 50) as u32).to_le_bytes());
-                combined.extend_from_slice(&records);
-                combined
+                let meshes = model_meshes(waiting, path, size, progress).await?;
+                Arc::new(combined_stl(&meshes))
             }
         };
         let part = part.map(str::to_owned);
@@ -1227,85 +1373,134 @@ impl Core {
     }
 
     /// Meshes of a whole model, from one build shared by all waiting previews.
-    async fn shared_thumbnail_meshes(
+    async fn thumbnail_mesh_build(
         &self,
         key: String,
         config: crate::WorkerConfig,
         plan: Arc<Plan>,
         directory: PathBuf,
-    ) -> Result<Arc<Value>> {
-        let build = {
-            let mut builds = self.thumbnail_builds.lock().await;
-            if let Some((_, meshes)) = builds.recent.iter().find(|(known, _)| known == &key) {
-                return Ok(meshes.clone());
-            }
-            builds.running.retain(|_, build| build.upgrade().is_some());
-            match builds.running.get(&key).and_then(|build| build.upgrade()) {
-                Some(build) => build,
-                None => {
-                    let (core, name) = (self.clone(), key.clone());
-                    let build = async move {
-                        let meshes = core
-                            .build_native_thumbnail_meshes(&config, &plan, directory)
-                            .await
-                            .map(Arc::new)
-                            .map_err(Arc::new)?;
-                        let recent = &mut core.thumbnail_builds.lock().await.recent;
-                        recent.push_back((name, meshes.clone()));
-                        if recent.len() > RECENT_MESHES {
-                            recent.pop_front();
-                        }
-                        Ok(meshes)
-                    }
+    ) -> MeshBuild {
+        let mut builds = self.thumbnail_builds.lock().await;
+        if let Some((_, meshes)) = builds.recent.iter().find(|(known, _)| known == &key) {
+            return MeshBuild {
+                build: futures_util::future::ready(Ok(meshes.clone()))
                     .boxed()
-                    .shared();
-                    if let Some(weak) = build.downgrade() {
-                        builds.running.insert(key, weak);
-                    }
-                    build
-                }
+                    .shared(),
+                progress: watch::channel(meshes.clone()).1,
+            };
+        }
+        builds
+            .running
+            .retain(|_, (build, _)| build.upgrade().is_some());
+        if let Some((build, progress)) = builds.running.get(&key)
+            && let Some(build) = build.upgrade()
+        {
+            return MeshBuild {
+                build,
+                progress: progress.clone(),
+            };
+        }
+        let (finished, progress) = watch::channel(Arc::default());
+        let (core, name) = (self.clone(), key.clone());
+        let build = async move {
+            let meshes = core
+                .build_native_thumbnail_meshes(&config, &plan, directory, &finished)
+                .await
+                .map(Arc::new)
+                .map_err(Arc::new)?;
+            let recent = &mut core.thumbnail_builds.lock().await.recent;
+            recent.push_back((name, meshes.clone()));
+            if recent.len() > RECENT_MESHES {
+                recent.pop_front();
             }
-        };
-        build.await.map_err(|error| match &*error {
-            Error::Domain {
-                code,
-                message,
-                details,
-            } => Error::domain(code, message.clone()).with_details(details.clone()),
-            other => Error::domain("IO_ERROR", other.to_string()),
-        })
+            Ok(meshes)
+        }
+        .boxed()
+        .shared();
+        if let Some(weak) = build.downgrade() {
+            builds.running.insert(key, (weak, progress.clone()));
+        }
+        MeshBuild { build, progress }
     }
 
     /// Native preview through the pure-Rust native worker. No Python interpretation.
+    /// Parts are published to `progress` as the worker finishes them.
     async fn build_native_thumbnail_meshes(
         &self,
         config: &crate::WorkerConfig,
         plan: &crate::native::doc::Plan,
         directory: PathBuf,
-    ) -> Result<Value> {
-        let (_send, cancel) = tokio::sync::watch::channel(false);
+        progress: &watch::Sender<Arc<Meshes>>,
+    ) -> Result<Meshes> {
+        let (_send, cancel) = watch::channel(false);
         let (admission, slot) = self.native_construction(cancel.clone()).await?;
         let scratch = tempfile::tempdir()?;
         let cache = scratch.path().join("cache");
         let mut worker =
             crate::Worker::spawn_admitted(config, cache.clone(), None, admission).await?;
         let mut params = json!({"plan":plan,"generate_mesh":false,"source_root":directory});
-        let parts = self.offer_parts(&cache, &mut params).await;
-        let built = worker
-            .request("native-thumbnail", "build", params, cancel.clone())
-            .await;
-        self.collect_parts(parts).await;
-        let result = match built {
-            Ok(_) => {
-                worker
-                    .request("native-thumbnail", "thumbnail", json!({}), cancel)
-                    .await
+        let parts = self.offer_parts(&cache, &mut params).await.map(Arc::new);
+        // The sandbox only lets the worker write below its cache folder.
+        let previews = cache.join(format!(".previews-{}", crate::id()));
+        if std::fs::create_dir(&previews).is_ok()
+            && let Some(previews) = previews.to_str()
+        {
+            params["preview_directory"] = json!(previews);
+        }
+        let mut meshes = Meshes::new();
+        let mut unfinished: BTreeSet<usize> = (0..plan.occurrences.len()).collect();
+        let built = {
+            let request = worker.request("native-thumbnail", "build", params, cancel.clone());
+            tokio::pin!(request);
+            loop {
+                let built = tokio::select! {
+                    built = &mut request => Some(built),
+                    () = tokio::time::sleep(PREVIEW_POLL) => None,
+                };
+                let (directory, waiting) = (previews.clone(), unfinished.clone());
+                let offer = parts.clone();
+                let found = tokio::task::spawn_blocking(move || {
+                    let found: Vec<_> = waiting
+                        .into_iter()
+                        .filter_map(|index| {
+                            let path = directory.join(format!("{index}.stl"));
+                            Some((index, read_preview_mesh(&path)?))
+                        })
+                        .collect();
+                    // Keep finished parts even if this build is dismissed.
+                    if !found.is_empty()
+                        && let Some(offer) = offer
+                    {
+                        offer.collect();
+                    }
+                    found
+                })
+                .await
+                .unwrap_or_default();
+                if !found.is_empty() {
+                    for (index, mesh) in found {
+                        unfinished.remove(&index);
+                        meshes.insert(plan.occurrences[index].name.clone(), Arc::new(mesh));
+                    }
+                    progress.send_replace(Arc::new(meshes.clone()));
+                }
+                if let Some(built) = built {
+                    break built;
+                }
             }
+        };
+        self.collect_parts(parts.and_then(Arc::into_inner)).await;
+        let result = match built {
+            Ok(_) if unfinished.is_empty() => Ok(meshes),
+            Ok(_) => worker
+                .request("native-thumbnail", "thumbnail", json!({}), cancel)
+                .await
+                .and_then(|reply| decode_meshes(&reply["data"])),
             Err(error) => Err(error),
         };
         let _ = worker.stop().await;
         drop(slot);
-        Ok(result?["data"].clone())
+        result
     }
 
     async fn render_project_thumbnail(

@@ -694,10 +694,15 @@ impl WorkerState {
         let solid_cache_directory = solid_cache_directory(params);
         let mut solid_hits = 0usize;
         let mut solid_misses = 0usize;
+        let preview_directory = params
+            .get("preview_directory")
+            .and_then(Value::as_str)
+            .map(Path::new);
         for (part, prepared) in plan_parts.iter().zip(prepare_parts(
             plan_parts,
             &source_root,
             PartCache::from_params(params).as_ref(),
+            preview_directory.map(|directory| (directory, plan_occurrences.as_slice())),
         )?) {
             let PreparedPart {
                 id: part_id,
@@ -1814,13 +1819,50 @@ const MAX_PARALLEL_PARTS: usize = 8;
 const PART_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 /// Build every plan part, several at a time, in plan order. Parts do not
-/// depend on each other.
+/// depend on each other. With `previews`, a folder and the plan's occurrences,
+/// each part is drawn as soon as it is done, also when another part fails.
 fn prepare_parts(
     parts: &[Value],
     source_root: &str,
     cache: Option<&PartCache>,
+    previews: Option<(&Path, &[Value])>,
 ) -> Result<Vec<PreparedPart>, WorkerError> {
-    try_map_parallel(parts, |part| prepare_part(part, source_root, cache))
+    let Some((directory, occurrences)) = previews else {
+        return try_map_parallel(parts, |part| prepare_part(part, source_root, cache));
+    };
+    // The inner result keeps one failed part from stopping the others.
+    try_map_parallel(parts, |part| {
+        Ok(prepare_part(part, source_root, cache).inspect(|prepared| {
+            write_previews(directory, occurrences, &prepared.id, &prepared.shape);
+        }))
+    })?
+    .into_iter()
+    .collect()
+}
+
+/// Save each occurrence of a finished part as `<plan index>.stl`, so the host
+/// can draw it while other parts still build. Optional: failures are ignored.
+fn write_previews(directory: &Path, occurrences: &[Value], part_id: &str, shape: &Shape) {
+    for (index, occurrence) in occurrences.iter().enumerate() {
+        if occurrence.get("part").and_then(Value::as_str) != Some(part_id) {
+            continue;
+        }
+        let Ok(pose) = world_pose(occurrence, occurrences, &mut Vec::new()) else {
+            continue;
+        };
+        let bytes = stl_binary(&world_triangles(shape, pose));
+        let temporary = directory.join(format!(
+            ".{index}.{}.tmp",
+            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = directory.join(format!("{index}.stl"));
+        if std::fs::write(&temporary, bytes)
+            .and_then(|()| cadpad_core::platform::rename(&temporary, &path))
+            .is_err()
+        {
+            let _ = std::fs::remove_file(&temporary);
+        }
+    }
 }
 
 /// Apply `work` to every item, several at a time, keeping item order. One core

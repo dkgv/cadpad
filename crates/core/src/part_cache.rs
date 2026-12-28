@@ -83,12 +83,9 @@ fn copy_in(shared: &Path, directory: &Path, key: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn copy_out(shared: &Path, directory: &Path, key: &str) -> io::Result<()> {
-    let entry = shared.join(format!("{key}.brep"));
-    if entry.exists() {
-        return Ok(());
-    }
-    // The worker owns this folder: never follow a link it may have placed.
+/// Open a file in a folder the sandboxed worker owns: never follow a link it
+/// may have placed. Check the metadata of the result before reading.
+pub(crate) fn open_worker_file(path: &Path) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -97,10 +94,17 @@ fn copy_out(shared: &Path, directory: &Path, key: &str) -> io::Result<()> {
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
     }
     #[cfg(not(windows))]
-    let mut source = options.open(directory.join(format!("{key}.part")))?;
+    return options.open(path);
     #[cfg(windows)]
-    let mut source =
-        crate::windows_fs::open_no_follow(&directory.join(format!("{key}.part")), &options)?;
+    return crate::windows_fs::open_no_follow(path, &options);
+}
+
+fn copy_out(shared: &Path, directory: &Path, key: &str) -> io::Result<()> {
+    let entry = shared.join(format!("{key}.brep"));
+    if entry.exists() {
+        return Ok(());
+    }
+    let mut source = open_worker_file(&directory.join(format!("{key}.part")))?;
     let metadata = source.metadata()?;
     if !metadata.is_file() || metadata.len() > MAX_ENTRY_BYTES {
         return Ok(());
