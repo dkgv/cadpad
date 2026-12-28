@@ -148,6 +148,9 @@ pub struct CompareViews {
     pub revision: String,
     pub pose_version: Option<u64>,
     pub capture_id: String,
+    /// Re-send the baseline "before" PNGs alongside "after" PNGs. Defaults to false since baseline images were already returned by capture_views.
+    #[serde(default)]
+    pub include_baseline: Option<bool>,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct ComparedView {
@@ -956,6 +959,7 @@ impl Core {
             dimensions,
             captured,
             None,
+            false,
         )
         .await
     }
@@ -1015,9 +1019,11 @@ impl Core {
             baseline.dimensions,
             captured,
             Some(baseline),
+            args.include_baseline.unwrap_or(false),
         )
         .await
     }
+    #[allow(clippy::too_many_arguments)]
     async fn finish_capture(
         &self,
         actor: &str,
@@ -1027,6 +1033,7 @@ impl Core {
         dimensions: bool,
         captured: Vec<(Preset, CaptureReply)>,
         baseline: Option<Arc<SavedViews>>,
+        include_baseline_images: bool,
     ) -> Result<Value> {
         // Reject the whole set if the model moved or changed between individual captures.
         self.ensure_actor_active(actor)?;
@@ -1042,7 +1049,7 @@ impl Core {
         for (index, (view, after)) in captured.iter().enumerate() {
             let before = baseline.as_ref().map(|saved| &saved.views[index].1);
             let label = serde_json::to_value(view)?.as_str().unwrap().to_owned();
-            if let Some(before) = before {
+            if include_baseline_images && let Some(before) = before {
                 images.push(json!({"label":format!("{label} before"), "mime_type":"image/png", "data":before.image.data}));
             }
             images.push(json!({"label":format!("{label} after"), "mime_type":"image/png", "data":after.image.data}));

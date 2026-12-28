@@ -76,13 +76,24 @@ async fn multi_view_baselines_reuse_cameras_and_enforce_scope_and_retention() {
         .await
         .unwrap();
     assert_eq!(comparison["compared_to"], id);
-    assert_eq!(comparison["images"].as_array().unwrap().len(), 8);
-    assert_eq!(comparison["images"][0]["label"], "iso before");
-    assert_eq!(comparison["images"][1]["label"], "iso after");
+    // By default compare_views omits baseline PNGs (already in context from capture_views).
+    assert_eq!(comparison["images"].as_array().unwrap().len(), 4);
+    assert_eq!(comparison["images"][0]["label"], "iso after");
     for view in comparison["views"].as_array().unwrap() {
         assert_eq!(view["before"]["camera"], view["after"]["camera"]);
         assert_eq!(view["before"]["revision"], rev);
     }
+    let with_baseline = core
+        .dispatch(
+            &actor,
+            "compare_views",
+            json!({"workspace_id":ws,"revision":rev,"capture_id":id,"include_baseline":true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(with_baseline["images"].as_array().unwrap().len(), 8);
+    assert_eq!(with_baseline["images"][0]["label"], "iso before");
+    assert_eq!(with_baseline["images"][1]["label"], "iso after");
     for (name, reply) in [("capture_views", &baseline), ("compare_views", &comparison)] {
         let spec = cadpad_core::tools::definition(name).unwrap();
         assert!(

@@ -808,7 +808,7 @@ fn build_definitions() -> Vec<ToolSpec> {
         ),
         spec::<crate::views::CompareViews>(
             "compare_views",
-            "Compare the current model against a capture_views baseline owned by this session/workspace. Reuses baseline cameras, dimensions and image sizes; returns labeled before/after PNG pairs and revision/pose metadata. Capture the baseline before editing; historical revisions cannot be rendered on demand. Camera stays fixed, so enlarged geometry may extend outside the frame.",
+            "Compare the current model against a capture_views baseline, reusing its cameras and dimensions. Returns after PNGs by default (baseline images are already in context); set include_baseline=true to re-send before PNGs too.",
         ),
         spec::<crate::attachments::ViewAttachments>(
             "view_attachments",
