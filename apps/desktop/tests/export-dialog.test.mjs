@@ -189,12 +189,29 @@ test('export tree expands only the path to the open model',async()=>{
   await settle();
   await click('.primary-button');
   assert.deepEqual(exported.pop().names,['Yoke'],'another project does not get the selection');
+  await openDialog({currentEntry:'root.py',currentBuilder:'root',canvasParts:['lid'],loadParts,onExport});
+  await settle();
+  assert.deepEqual([box('Include Base from Root').checked,box('Include lid from Root').checked],[false,true],'canvas selection overrides saved picks');
+  await click('.primary-button');
+  assert.deepEqual(exported.pop().picks,{'root.py\nroot':['lid']});
   // An emptied selection is not kept: the next opening starts from the open model.
   await openDialog({currentEntry:'root.py',currentBuilder:'root',initialFormat:'STEP',loadParts,onExport});
   await settle();
   await click('[aria-label="Include Root"]');
   await click('[aria-label="Include Root"]');
   assert.equal(document.querySelector('.primary-button').disabled,true);
+
+  const fresh={workspace:'completed',currentEntry:'root.py',currentBuilder:'root',loadParts};
+  await openDialog({...fresh,onExport:(_models,_format,_picks,_grouping,success)=>success()});
+  await click('[aria-label="Show parts of Root"]');
+  await click('[aria-label="Include lid from Root"]');
+  await click('.primary-button');
+  await openDialog(fresh);
+  assert.deepEqual(state('Include Root'),[false,false],'successful export clears picks and the whole-model default');
+  assert.equal(document.querySelector('.primary-button').disabled,true);
+  await openDialog({...fresh,canvasParts:['lid']});
+  await settle();
+  assert.ok(box('Include lid from Root').checked,'a new canvas selection still preselects parts');
 
   const plain=globalThis.__exportInvoke;
   const gitDiffCalls=[];

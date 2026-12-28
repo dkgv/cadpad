@@ -2553,7 +2553,9 @@ export function App({host}:{host?:SessionHost}={}) {
     }
     return exportCancelRequested.current?null:refreshedByWorkspace;
   }
-  async function exportSelection(models:ExportChoice[],format:ExportFormat,picks?:Record<string,string[]>,grouping:ExportGrouping='separate'){
+  const exportedCanvasSelection=useRef<readonly AttachedEntity[]|undefined>(undefined);
+  const canvasSelection=remoteSelection?focusedSelection?.entities:references;
+  async function exportSelection(models:ExportChoice[],format:ExportFormat,picks:Record<string,string[]>,grouping:ExportGrouping,onSuccess:()=>void){
     const catalog=currentProject.current;
     if(!catalog||exporting.current)return;
     exporting.current=true;
@@ -2590,6 +2592,8 @@ export function App({host}:{host?:SessionHost}={}) {
           else{
             const names=result.names??[];
             setExportNote(names.length===1?`Exported ${names[0]}.`:`Exported ${names.length} files.`);
+            exportedCanvasSelection.current=canvasSelection;
+            onSuccess();
             setExportSeed(undefined);
             setExportOpen(false);
           }
@@ -3545,7 +3549,12 @@ export function App({host}:{host?:SessionHost}={}) {
     ||(revertConflict&&<ConfirmDialog title={revertConflict.keep?'Can’t undo these changes':'Changes overlap'} message={revertConflict.keep?`${revertConflict.text} Keep the model as it is and send the edited message?`:`${revertConflict.text} Restore the whole model to its state before this message instead? That also removes the later changes.${componentNote('restores',revertConflict.components)}`} confirmLabel={revertConflict.keep?(resolvingConflict?'Sending…':'Keep and send'):resolvingConflict?'Restoring…':'Restore everything'} busy={resolvingConflict} onConfirm={()=>void confirmRevertConflict()} onCancel={()=>{if(!resolvingConflict)setRevertConflict(null);}}/>);
   const exportCurrent=host?.focusModelEntry??host?.modelEntry??project?.model_entry??undefined;
   const publishDialog=publishTarget&&<PublishDialog target={publishTarget} signedIn={cloudSettings?cloudSettings.configured:null} signingIn={signingInCloud} onSignIn={()=>void signInCloud()} onClose={()=>setPublishTarget(null)}/>;
-  const exportDialog=project?<ExportDialog open={exportOpen} workspace={project.workspace_id} revision={project.revision} currentEntry={exportCurrent?.entry} currentBuilder={exportCurrent?.builder} initialFormat={exportPreset} seed={exportSeed} busy={exportBusy} cancelling={exportCancelling} status={exportStatusText} progress={exportProgress} failure={exportFailure} loadParts={loadExportParts} onClose={()=>{if(!exportBusy){setExportFailure('');setExportSeed(undefined);setExportOpen(false);}}} onCancelExport={requestExportCancel} onExport={(models,format,picks,grouping)=>{void exportSelection(models,format,picks,grouping);}}/>:null;
+  const canvasParts=exportOpen&&displayProject&&canvasSelection&&canvasSelection!==exportedCanvasSelection.current
+    ?[...new Set(canvasSelection
+      .filter(entity=>entity.revision===displayProject.revision&&displayProject.model.parts.some(part=>part.instance_id===entity.instance_id))
+      .map(entity=>entity.instance_id))]
+    :undefined;
+  const exportDialog=project?<ExportDialog open={exportOpen} workspace={project.workspace_id} revision={project.revision} currentEntry={exportCurrent?.entry} currentBuilder={exportCurrent?.builder} canvasParts={canvasParts} initialFormat={exportPreset} seed={exportSeed} busy={exportBusy} cancelling={exportCancelling} status={exportStatusText} progress={exportProgress} failure={exportFailure} loadParts={loadExportParts} onClose={()=>{if(!exportBusy){setExportFailure('');setExportSeed(undefined);setExportOpen(false);}}} onCancelExport={requestExportCancel} onExport={exportSelection}/>:null;
   const cloudDialog=cloudChoice?<CloudVariantsDialog key={cloudChoice.token} image={cloudChoice.image} preparing={cloudChoice.preparing} variants={cloudChoice.variants} failure={cloudChoice.failure} projectName={project?.project_directory?(project.name||'this project'):undefined} folders={folderOptions} takenPaths={projectPaths} defaultName={cloudChoice.image?.name??'generated-model'} busy={cloudChoice.creating} onClose={()=>{if(!cloudChoice.creating)closeCloudChoice();}} onCreate={(variant,destination,feedback)=>void createFromCloudChoice(variant,destination,feedback)} onNone={noneFitCloudChoice}/>:null;
   const quickModel=project&&<QuickModelSelector open={quickModelOpen} workspace={project.workspace_id} revision={project.revision} historyWorkspace={host?.projectWorkspace} activeEntry={(host?.focusModelEntry??host?.modelEntry)?.entry} activeBuilder={(host?.focusModelEntry??host?.modelEntry)?.builder} busy={modelPickerBusy} onClose={()=>setQuickModelOpen(false)} onRevealFolder={path=>{setPanel('model');setRevealFolder({path});}} onChoose={(entry,builder,part)=>{
     requestPartFocus(part?.length?{project:host?.projectWorkspace||project.workspace_id,entry,instances:part}:null);

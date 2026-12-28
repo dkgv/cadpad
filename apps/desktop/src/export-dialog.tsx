@@ -146,10 +146,10 @@ export type ExportSeed={token:number;items:ExportSeedItem[];format?:ExportFormat
 /** What was selected when Export last closed, by workspace. Outlives the dialog, which remounts when the app layout changes. */
 const savedSelections=new Map<string,ExportSeedItem[]>();
 
-export function ExportDialog({open,workspace,revision,currentEntry,currentBuilder,initialFormat,seed,busy,cancelling,status,progress,failure,loadParts,onClose,onCancelExport,onExport}:{
-  open:boolean;workspace:string;revision:string;currentEntry?:string;currentBuilder?:string;initialFormat?:ExportFormat;seed?:ExportSeed;busy?:boolean;cancelling?:boolean;status?:string;progress?:ExportProgress|null;failure?:string;
+export function ExportDialog({open,workspace,revision,currentEntry,currentBuilder,canvasParts,initialFormat,seed,busy,cancelling,status,progress,failure,loadParts,onClose,onCancelExport,onExport}:{
+  open:boolean;workspace:string;revision:string;currentEntry?:string;currentBuilder?:string;canvasParts?:string[];initialFormat?:ExportFormat;seed?:ExportSeed;busy?:boolean;cancelling?:boolean;status?:string;progress?:ExportProgress|null;failure?:string;
   loadParts?:(model:ExportChoice)=>Promise<PlatePart[]>;
-  onClose:()=>void;onCancelExport?:()=>void;onExport:(models:ExportChoice[],format:ExportFormat,picks?:Record<string,string[]>,grouping?:ExportGrouping)=>void;
+  onClose:()=>void;onCancelExport?:()=>void;onExport:(models:ExportChoice[],format:ExportFormat,picks:Record<string,string[]>,grouping:ExportGrouping,onSuccess:()=>void)=>void;
 }){
   const [query,setQuery]=useState('');
   const [models,setModels]=useState<ListedModel[]>([]);
@@ -264,15 +264,21 @@ export function ExportDialog({open,workspace,revision,currentEntry,currentBuilde
         applySeed(listed,pendingSeed,null,new Map());
       }else if(!seeded.current){
         seeded.current=true;
-        const saved=(savedSelections.get(workspace)??[]).filter(item=>listed.some(model=>model.entry===item.entry&&model.builder===item.builder));
+        const previousItems=savedSelections.get(workspace);
+        const saved=(previousItems??[]).filter(item=>listed.some(model=>model.entry===item.entry&&model.builder===item.builder));
         const current=currentEntry&&currentBuilder?listed.find(model=>model.entry===currentEntry&&model.builder===currentBuilder):undefined;
         const key=current?modelKey(current):'';
-        setSelected(key?new Set([key]):new Set());
+        // An empty saved list means export completed. Focus the model without checking it.
+        setSelected(key&&previousItems?.length!==0?new Set([key]):new Set());
         setFocused(key||(listed[0]?modelKey(listed[0]):''));
         setFocusedPart('');
         setFormat(initialFormat??defaultExportFormat(current?.entry??currentEntry));
-        if(saved.length){
-          const previous:ExportSeed={token:-openTick.current,items:saved};
+        // Snapshot only on open so canvas updates cannot overwrite dialog edits.
+        const items=current&&canvasParts?.length
+          ?[{entry:current.entry,builder:current.builder,parts:canvasParts}]
+          :saved;
+        if(items.length){
+          const previous:ExportSeed={token:-openTick.current,items};
           setRestored(previous);
           applySeed(listed,previous,null,new Map());
         }
@@ -584,7 +590,11 @@ export function ExportDialog({open,workspace,revision,currentEntry,currentBuilde
       const pick=effectivePick(key);
       if(pick)partial[key]=[...pick];
     }
-    onExport(selectedModels,format,partial,grouping);
+    onExport(selectedModels,format,partial,grouping,()=>{
+      // Prevent the close effect from saving the just-exported picks again.
+      editedIn.current=null;
+      savedSelections.set(workspace,[]);
+    });
   }
   if(!open)return null;
   const changeLabel=(change:ExportChange|undefined,title:string)=>change&&<small className={`export-change is-${change}`} title={title}>{CHANGE_LABEL[change]}</small>;
