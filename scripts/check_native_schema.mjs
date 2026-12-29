@@ -3,32 +3,11 @@
 // The native Rust registry is the single source of truth for the JSON schema,
 // capabilities, operation descriptions and tools; generated artifacts and
 // valid/invalid fixture pairs must stay in parity with it.
-import {spawnSync} from 'node:child_process';
+import {root, schema, capabilities, toolSchemaText, stale} from './native_artifacts.mjs';
 import {readFile,readdir} from 'node:fs/promises';
 import path from 'node:path';
-import {fileURLToPath} from 'node:url';
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const run = spawnSync('cargo', ['run', '--quiet', '--locked', '-p', 'cadpad-core', '--example', 'native_schema'], {
-  cwd: root,
-  encoding: 'utf8',
-  maxBuffer: 64 * 1024 * 1024,
-});
-if (run.status !== 0) {
-  console.error(run.stderr || 'native_schema example failed');
-  process.exit(1);
-}
-const {schema, capabilities} = JSON.parse(run.stdout);
-const toolRun = spawnSync('cargo', ['run', '--quiet', '--locked', '-p', 'cadpad-core', '--example', 'tool_schema'], {
-  cwd: root,
-  encoding: 'utf8',
-  maxBuffer: 64 * 1024 * 1024,
-});
-if (toolRun.status !== 0) {
-  console.error(toolRun.stderr || 'tool_schema example failed');
-  process.exit(1);
-}
-const failures = [];
+const failures = stale.map(([, , hint]) => hint);
 const check = (condition, message) => {
   if (!condition) failures.push(message);
 };
@@ -135,10 +114,7 @@ check(capabilities?.sketch_constraint_evaluator?.geometry_operations_may_run_sol
   'sketch constraint evaluator must stay separate from geometry');
 
 // ---- tool descriptions + locked catalog drift -----------------------------
-const toolSchema = JSON.parse(toolRun.stdout);
-const toolFixturePath = path.join(root, 'crates/core/tests/fixtures/tool-schema-v1.json');
-const toolFixtureText = await readFile(toolFixturePath, 'utf8').catch(() => null);
-check(toolFixtureText === toolRun.stdout, 'tool-schema-v1.json is stale; run npm run native:types');
+const toolSchema = JSON.parse(toolSchemaText);
 check(toolSchema?.protocol_version === 1, 'tool schema protocol_version must be 1');
 check(Array.isArray(toolSchema?.tools) && toolSchema.tools.length > 0, 'tool catalog is empty');
 const tools = new Map((toolSchema?.tools ?? []).map(tool => [tool.name, tool]));
@@ -157,16 +133,6 @@ for (const name of [
   check(tool.execution_policy?.version === 2, `tool ${name} missing v2 execution_policy`);
   check(tool.limits !== undefined, `tool ${name} missing limits`);
   check(Array.isArray(tool.examples) && tool.examples.length > 0, `tool ${name} missing examples`);
-}
-
-// ---- generated TypeScript drift --------------------------------------------
-const typesCheck = spawnSync(process.execPath, [path.join(root, 'scripts/generate_native_types.mjs'), '--check'], {
-  cwd: root,
-  encoding: 'utf8',
-  maxBuffer: 64 * 1024 * 1024,
-});
-if (typesCheck.status !== 0) {
-  failures.push(typesCheck.stderr.trim() || 'native-document.generated.ts is stale; run npm run native:types');
 }
 
 // ---- valid/invalid fixture pairs for every new variant ---------------------
