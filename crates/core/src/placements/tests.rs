@@ -725,7 +725,9 @@ fn the_approved_pose_picks_the_bore_the_user_chose() {
 fn a_symmetric_part_re_exported_is_accepted_because_the_alternatives_coincide() {
     // Two identical washers in one file: either bore gives the same place.
     let (mut lab, before, geometry, approved) = two_bores(twin(), true);
-    let current = lab.add("twin2", twin().transformed(&other_frame()));
+    // An exact axis permutation keeps the two bores symmetric across platforms.
+    let frame = Pose::new(DQuat::from_xyzw(0.5, 0.5, 0.5, 0.5), DVec3::new(-4.0, 22.0, 9.5));
+    let current = lab.add("twin2", twin().transformed(&frame));
     let moved = files(&[("screw.stl", "screw"), ("twin.stl", "twin2")]);
     let out = reconcile(&before, &moved, &lab);
     let placed = &out.placements[1];

@@ -1075,6 +1075,24 @@ async fn legacy_native_project_builds_undoes_redoes_and_survives_cache_loss() {
     assert!(shape_cache.is_dir(), "shape cache was not populated");
     let mut corrupted = 0;
     drop(fresh);
+    // The completed job may still be releasing its last Core clone. Wait for
+    // exclusive access before touching the cache or reopening the same root.
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(fresh_temp.path().join("app/app.lock"))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => tokio::time::sleep(Duration::from_millis(10)).await,
+                Err(error) => panic!("cannot lock app data: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("previous core did not release its app lock");
     for entry in std::fs::read_dir(&shape_cache).unwrap().flatten() {
         let path = entry.path();
         match path.extension().and_then(|ext| ext.to_str()) {
@@ -1092,6 +1110,7 @@ async fn legacy_native_project_builds_undoes_redoes_and_survives_cache_loss() {
         }
     }
     assert!(corrupted > 0, "no BRep entries were cached");
+    drop(lock);
     let recovered = native_core(fresh_temp.path()).await;
     let recovered_open = recovered
         .open_project(directory.clone(), "test")

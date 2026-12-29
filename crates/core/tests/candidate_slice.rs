@@ -17,7 +17,10 @@ fn candidate_worker() -> Option<PathBuf> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     for profile in ["debug", "release"] {
         for name in ["cadpad-native-worker", "cadpad-native-worker-candidate"] {
-            let path = root.join("target").join(profile).join(name);
+            let path = root
+                .join("target")
+                .join(profile)
+                .join(cadpad_core::platform::executable_name(name));
             if path.is_file() {
                 return Some(path);
             }
