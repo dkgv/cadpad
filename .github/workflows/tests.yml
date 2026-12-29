@@ -70,7 +70,6 @@ jobs:
     uses: ./.github/workflows/rust-tests.yml
     with:
       os: macos-15
-      shards: "[1, 2, 3]"
       test-threads: 2
 
   # The Tauri shell, apart from the other crates so that they do not wait for it.
@@ -134,6 +133,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
+      - name: Install D-Bus development headers
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:

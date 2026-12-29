@@ -8,9 +8,9 @@ on:
       os:
         required: true
         type: string
-      # A JSON list: [1, 2] runs the tests on two runners.
+      # Omit to test on the build runner, or pass a JSON list such as [1, 2].
       shards:
-        required: true
+        required: false
         type: string
       # Tests at a time on each runner. The hosted macOS runner has 7 GB of
       # memory and three cores, the others 16 GB and four cores.
@@ -31,11 +31,14 @@ env:
 
 jobs:
   build:
-    name: Build
+    name: ${{ inputs.shards && 'Build' || 'Build and test' }}
     runs-on: ${{ inputs.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - name: Install D-Bus development headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@v2
         with:
@@ -46,15 +49,28 @@ jobs:
           # A late failure should not discard the dependency build.
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # The archive also holds the worker, guardian and bridge binaries of these
-      # packages, which the tests start. Dependencies are optimized, and cached:
-      # the physics and mesh tests spend their time there.
-      - run: >-
+      # A single shard can run immediately without another runner or archive.
+      - name: Run tests on the build runner
+        if: ${{ !inputs.shards }}
+        run: >-
+          cargo nextest run --locked --profile ci
+          --config 'profile.dev.package."*".opt-level=3'
+          -p cadpad-core -p cadpad-agent -p cadpad-mcp -p cadpad-candidate-worker -p cadpad-kernel
+          --test-threads ${{ inputs.test-threads }}
+      # Cargo applies package overrides to every integration test binary too.
+      # Keep the geometry dependencies optimized but spend less time compiling
+      # the local crates that are rebuilt on every push.
+      - name: Build test archive
+        if: inputs.shards
+        run: >-
           cargo nextest archive --locked
           --config 'profile.dev.package."*".opt-level=3'
+          --config 'profile.dev.package.cadpad-core.opt-level=0'
+          --config 'profile.dev.package.cadpad-candidate-worker.opt-level=1'
           -p cadpad-core -p cadpad-agent -p cadpad-mcp -p cadpad-candidate-worker -p cadpad-kernel
           --archive-file nextest-archive.tar.zst
       - uses: actions/upload-artifact@v4
+        if: inputs.shards
         with:
           name: nextest-${{ inputs.os }}
           path: nextest-archive.tar.zst
@@ -64,6 +80,7 @@ jobs:
 
   test:
     name: Test ${{ matrix.shard }}
+    if: inputs.shards
     needs: build
     runs-on: ${{ inputs.os }}
     timeout-minutes: 30
