@@ -184,10 +184,52 @@ function MarkdownTable({ header, spec, rows, link, id }: { header: string[]; spe
   </table></div>;
 }
 
+const LIST_ITEM = /^(\s*)([-*•]|\d+[.)])(\s+)/;
+const expandIndent = (line: string) => line.replace(/^\s+/, space => space.replace(/\t/g, '    '));
+const indentOf = (line: string) => expandIndent(line).search(/\S|$/);
+
+/** Read one list. Each item keeps its own lines, dedented, so nested blocks render inside it. */
+function readList(lines: string[], index: number) {
+  const first = expandIndent(lines[index]).match(LIST_ITEM)!;
+  const base = first[1].length, ordered = /\d/.test(first[2]);
+  const items: string[][] = [];
+  let next = index;
+  while (next < lines.length) {
+    const line = expandIndent(lines[next]), marker = line.match(LIST_ITEM);
+    if (!marker || /\d/.test(marker[2]) !== ordered) break;
+    const item = [line.slice(marker[0].length)];
+    let dedent = -1, fenced = item[0].startsWith('```');
+    next++;
+    while (next < lines.length) {
+      const line = fenced ? lines[next] : expandIndent(lines[next]);
+      if (!fenced) {
+        // A blank line stays in the item only when indented content follows it.
+        let ahead = next;
+        while (ahead < lines.length && !lines[ahead].trim()) ahead++;
+        if (ahead === lines.length || indentOf(lines[ahead]) < base + 2) break;
+        if (dedent < 0) dedent = Math.min(indentOf(lines[ahead]), marker[0].length);
+      }
+      if (/^\s*```/.test(line)) fenced = !fenced;
+      item.push(line.slice(Math.min(line.search(/\S|$/), dedent < 0 ? marker[0].length : dedent)));
+      next++;
+    }
+    items.push(item);
+    // Blank lines between items do not end the list.
+    let ahead = next;
+    while (ahead < lines.length && !lines[ahead].trim()) ahead++;
+    if (ahead < lines.length && LIST_ITEM.test(lines[ahead])) next = ahead;
+  }
+  return { ordered, start: ordered ? parseInt(first[2], 10) : 1, items, next };
+}
+
 export function Markdown({ text, resolveModel, onOpenModel }: { text: string } & ModelLinkProps) {
   const link = resolveModel && onOpenModel ? { resolveModel, onOpenModel } : undefined;
   // Older replies may contain internal record notes the model copied; never show them.
   const lines = text.replace(/\r\n?/g, '\n').replace(/\[Cadpad record:.*/g, '').split('\n');
+  return <div className="markdown">{renderBlocks(lines, link)}</div>;
+}
+
+function renderBlocks(lines: string[], link?: ModelLinkProps, inItem = false): React.ReactNode[] {
   const blocks: React.ReactNode[] = [];
   let i = 0, key = 0;
   while (i < lines.length) {
@@ -212,16 +254,11 @@ export function Markdown({ text, resolveModel, onOpenModel }: { text: string } &
       blocks.push(<p key={key++} className={`md-heading md-h${heading[1].length}`}>{inline(heading[2], `h${key}`, link)}</p>);
       i++; continue;
     }
-    if (/^\s*([-*•]|\d+[.)])\s+/.test(line)) {
-      const ordered = /^\s*\d+[.)]\s+/.test(line), items: string[] = [];
-      while (i < lines.length && /^\s*([-*•]|\d+[.)])\s+/.test(lines[i])) {
-        items.push(lines[i].replace(/^\s*([-*•]|\d+[.)])\s+/, ''));
-        i++;
-        // Indented continuation lines belong to the item.
-        while (i < lines.length && /^\s{2,}\S/.test(lines[i]) && !/^\s*([-*•]|\d+[.)])\s+/.test(lines[i])) items[items.length - 1] += ' ' + lines[i++].trim();
-      }
-      const children = items.map((item, n) => <li key={n}>{inline(item, `l${key}-${n}`, link)}</li>);
-      blocks.push(ordered ? <ol key={key++}>{children}</ol> : <ul key={key++}>{children}</ul>);
+    if (LIST_ITEM.test(line)) {
+      const list = readList(lines, i);
+      const children = list.items.map((item, n) => <li key={n}>{renderBlocks(item, link, true)}</li>);
+      blocks.push(list.ordered ? <ol key={key++} start={list.start}>{children}</ol> : <ul key={key++}>{children}</ul>);
+      i = list.next;
       continue;
     }
     const table = readTable(lines, i);
@@ -231,10 +268,16 @@ export function Markdown({ text, resolveModel, onOpenModel }: { text: string } &
       continue;
     }
     const paragraph: string[] = [];
-    while (i < lines.length && lines[i].trim() && !/^\s*```/.test(lines[i]) && !/^#{1,4}\s/.test(lines[i]) && !/^\s*([-*•]|\d+[.)])\s+/.test(lines[i]) && !startsTable(lines, i) && !readMath(lines, i)) paragraph.push(lines[i++]);
+    while (i < lines.length && lines[i].trim() && !/^\s*```/.test(lines[i]) && !/^#{1,4}\s/.test(lines[i]) && !LIST_ITEM.test(lines[i]) && !startsTable(lines, i) && !readMath(lines, i)) paragraph.push(lines[i++]);
+    if (inItem) {
+      // Wrapped lines in an item flow together, and its opening text needs no paragraph of its own.
+      const content = inline(paragraph.map(part => part.trim()).join(' '), `p${key}`, link);
+      blocks.push(blocks.length ? <p key={key++}>{content}</p> : <React.Fragment key={key++}>{content}</React.Fragment>);
+      continue;
+    }
     blocks.push(<p key={key++}>{paragraph.flatMap((part, n) => n ? [<br key={`br${n}`} />, ...inline(part, `p${key}-${n}`, link)] : inline(part, `p${key}-${n}`, link))}</p>);
   }
-  return <div className="markdown">{blocks}</div>;
+  return blocks;
 }
 
 /* ---------- Steps ---------- */
