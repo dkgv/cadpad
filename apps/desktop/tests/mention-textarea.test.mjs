@@ -526,7 +526,11 @@ test('Python model mentions can be filtered by model name and dropped as entry#b
  const {createRoot}=await import('react-dom/client');
  const root=createRoot(document.getElementById('root'));
  const items=[
+  {kind:'folder',path:'.cadpad'},
+  {kind:'folder',path:'.cadpad/generators'},
+  ...projectFileMentions(['.cadpad/generators/hash','shared/rail.cadpad']),
   ...projectModelMentions([
+   {entry:'shared/rail.cadpad',builder:'$native',label:'Rail'},
    {entry:'towers/v3/modular_tower.py',builder:'build_parts',label:'Build parts'},
    {entry:'towers/v3/modular_tower.py',builder:'cam_shoe',label:'Cam shoe'},
    {entry:'towers/v3/modular_tower.py',builder:'cartridge_body',label:'Cartridge body'},
@@ -535,7 +539,7 @@ test('Python model mentions can be filtered by model name and dropped as entry#b
   ]),
   ...projectFileMentions(['towers/v3/modular_tower.py','towers/v3/tower_cartridge.stl']),
  ];
- assert.equal(items.filter(item=>item.kind==='model').length,4,'$file entries are left to projectFileMentions');
+ assert.equal(items.filter(item=>item.kind==='model').length,5,'$file entries are left to projectFileMentions');
  let latest='';
  function Harness(){
   const [value,setValue]=React.useState('');
@@ -558,7 +562,12 @@ test('Python model mentions can be filtered by model name and dropped as entry#b
  const error=console.error;console.error=()=>{};
  try{
   await act(async()=>{root.render(React.createElement(Harness));});
-  await type('fit into @cartridge body');
+  await type('fit into @');
+  const titles=[...document.querySelectorAll('.mention-option')].map(row=>row.title);
+  assert.ok(titles.includes('shared/rail.cadpad#$native'));
+  assert.ok(!titles.includes('shared/rail.cadpad'));
+  assert.ok(!titles.some(title=>title.startsWith('.cadpad')));
+  await type('cartridge body');
   const rows=[...document.querySelectorAll('.mention-option')];
   assert.equal(rows.length,1,'Multi-word model name query stays open and narrows to Cartridge body');
   assert.equal(rows[0].querySelector('.mention-option-name').textContent,'Cartridge body');

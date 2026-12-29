@@ -570,7 +570,15 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
     if(thumb)return <PickerThumbnail key={thumb} workspace={workspace!} path={thumb} pixels={128} fallback={glyph}/>;
     return tile?<span className="mention-thumb">{glyph}</span>:glyph;
   };
-  const sources=open?items.map(item=>({choice:{...baseChoice(item),rank:openRank(item),icon:icon(item)},item})):[];
+  // Keep the full catalog for pasted paths and existing chips.
+  const pickerItems=React.useMemo(()=>{
+    const modelFiles=new Set(items.flatMap(item=>item.kind==='model'&&item.note?[item.note]:[]));
+    const visible=items.filter(item=>!/^\.cadpad\/generators(?:\/|$)/.test(item.path)
+      && !(item.kind==='file'&&modelFiles.has(item.path)));
+    return visible.some(item=>item.path.startsWith('.cadpad/'))
+      ?visible:visible.filter(item=>item.path!=='.cadpad');
+  },[items]);
+  const sources=open?pickerItems.map(item=>({choice:{...baseChoice(item),rank:openRank(item),icon:icon(item)},item})):[];
   const filtered=filterMentions(sources.map(source=>source.choice),query);
   const choices=orderMentions(filtered,query).slice(0,50);
   const {active,selected,move,hover,reset}=useMentionSelection(choices.length,0);
@@ -579,7 +587,7 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
   const pick=(choice:MentionChoice)=>byKey.get(choice.key);
   function chooseChoice(choice:MentionChoice){const item=pick(choice);if(item)chooseMany([item]);}
   function chooseChoices(list:MentionChoice[]){chooseMany(list.map(pick).filter((item):item is MentionItem=>!!item));}
-  function mentionMatches(query:string){return items.some(item=>matchesMention(baseChoice(item),query));}
+  function mentionMatches(query:string){return pickerItems.some(item=>matchesMention(baseChoice(item),query));}
 
   function close(){setMention(null);}
   function place(){
@@ -921,7 +929,7 @@ export function MentionTextarea({value,onValueChange,items,onMention,openModels=
       <MentionList id={`${id}-results`} label="Project models, parts, files and folders" choices={choices} activeIndex={activeIndex} optionId={index=>`${id}-option-${index}`}
         className="mention-picker-results" optionClass="mention-option" activeClass="highlighted" optionAs="button"
         selected={selected} onHover={hover} onChoose={chooseChoice}
-        empty={<p className="mention-picker-empty" role="status">{items.length?'No matching models, parts, files or folders':'No project files yet'}</p>}/>
+        empty={<p className="mention-picker-empty" role="status">{pickerItems.length?'No matching models, parts, files or folders':'No project files yet'}</p>}/>
       <p className="mention-picker-hint">Enter or Tab adds the path. Esc closes.</p>
     </div>,document.body)}
     {slashOpen&&createPortal(<div ref={popup} id={id} className="mention-picker slash-picker" role="dialog" aria-label="Commands" style={position} onMouseDown={event=>event.preventDefault()}>
