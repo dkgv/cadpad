@@ -8,7 +8,7 @@
 //! Access is granted to container identities that nobody else uses:
 //! - The container is named after the cache directory, so a worker reaches only
 //!   its own cache. The grant sits on that directory and its source and
-//!   disappears with them; no container profile is registered.
+//!   disappears with them. The guardian owns the temporary profile.
 //! - Runtime files are granted to one Cadpad capability, once per installation.
 use crate::worker_limits::{self, Limits, REPORT_EXIT_CODE, REPORT_PREFIX, Report};
 use sha2::{Digest, Sha256};
@@ -36,7 +36,10 @@ use windows_sys::{
                 TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN,
             },
             DACL_SECURITY_INFORMATION, DeriveCapabilitySidsFromName, EqualSid, FreeSid,
-            Isolation::DeriveAppContainerSidFromAppContainerName,
+            Isolation::{
+                CreateAppContainerProfile, DeleteAppContainerProfile,
+                DeriveAppContainerSidFromAppContainerName,
+            },
             PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
         },
         Storage::FileSystem::{
@@ -165,7 +168,16 @@ unsafe fn free_container(sid: PSID) {
     unsafe { FreeSid(sid) };
 }
 
+struct Profile(Vec<u16>);
+impl Drop for Profile {
+    fn drop(&mut self) {
+        // SAFETY: this is the NUL-terminated name registered by this guardian.
+        unsafe { DeleteAppContainerProfile(self.0.as_ptr()) };
+    }
+}
+
 struct Container {
+    _profile: Option<Profile>,
     identity: Sid,
     capability: Sid,
 }
@@ -185,13 +197,36 @@ impl Container {
             });
         let name = wide(OsStr::new(&name));
         let mut identity: PSID = null_mut();
-        // SAFETY: the name is NUL-terminated; success returns one identifier
-        // that FreeSid releases.
-        let result = unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut identity) };
-        if result < 0 {
+        // A derived SID alone does not provision the profile used at process startup.
+        // SAFETY: all strings are NUL-terminated and the output slot is writable.
+        let result = unsafe {
+            CreateAppContainerProfile(
+                name.as_ptr(),
+                name.as_ptr(),
+                name.as_ptr(),
+                null(),
+                0,
+                &mut identity,
+            )
+        };
+        const ALREADY_EXISTS: i32 = 0x800700B7u32 as i32; // HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)
+        let profile = if result == ALREADY_EXISTS {
+            // Another guardian may own this profile. Leave cleanup to its creator.
+            // SAFETY: the name and output slot are still live.
+            let result = unsafe {
+                DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut identity)
+            };
+            if result < 0 {
+                return Err(io::Error::from_raw_os_error(result));
+            }
+            None
+        } else if result < 0 {
             return Err(io::Error::from_raw_os_error(result));
-        }
+        } else {
+            Some(Profile(name))
+        };
         Ok(Self {
+            _profile: profile,
             identity: Sid(identity, free_container),
             capability: Self::runtime_capability()?,
         })
@@ -632,7 +667,7 @@ fn run() -> io::Result<i32> {
         (None, None, None) => None,
         (Some(_), Some(cache), _) => {
             let container = Container::for_cache(cache)
-                .map_err(|e| io::Error::new(e.kind(), format!("derive sandbox identities: {e}")))?;
+                .map_err(|e| io::Error::new(e.kind(), format!("prepare sandbox profile: {e}")))?;
             grant_roots(&container, &options, cache)
                 .map_err(|e| io::Error::new(e.kind(), format!("grant sandbox access: {e}")))?;
             Some(container)
