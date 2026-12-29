@@ -57,16 +57,11 @@ jobs:
           --config 'profile.dev.package."*".opt-level=3'
           -p cadpad-core -p cadpad-agent -p cadpad-mcp -p cadpad-candidate-worker -p cadpad-kernel
           --test-threads ${{ inputs.test-threads }}
-      # Cargo applies package overrides to every integration test binary too.
-      # Keep the geometry dependencies optimized but spend less time compiling
-      # the local crates that are rebuilt on every push.
       - name: Build test archive
         if: inputs.shards
         run: >-
           cargo nextest archive --locked
           --config 'profile.dev.package."*".opt-level=3'
-          --config 'profile.dev.package.cadpad-core.opt-level=0'
-          --config 'profile.dev.package.cadpad-candidate-worker.opt-level=1'
           -p cadpad-core -p cadpad-agent -p cadpad-mcp -p cadpad-candidate-worker -p cadpad-kernel
           --archive-file nextest-archive.tar.zst
       - uses: actions/upload-artifact@v4

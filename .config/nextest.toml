@@ -11,3 +11,8 @@ fail-fast = false
 # Integration tests share one binary per crate; match these suites by module.
 filter = 'binary_id(cadpad-core::integration) & test(/^(construction|worker_cache|worker_lifecycle|worker_limits)::/)'
 threads-required = "num-test-threads"
+
+[[profile.ci.overrides]]
+# Keep other tests off the runner while measuring wall-clock budgets.
+filter = 'test(=constraints::interactive_pose_tests::small_interactive_pose_steps_avoid_certified_path_work) | test(=procedural_fixtures::threads::stringer_crank_screw_builds_within_budget_with_valid_threaded_solids)'
+threads-required = "num-test-threads"
