@@ -63,7 +63,7 @@
         "length_unit": "MILLIMETRE",
         "metadata_status": "ok",
         "parse_status": "ok",
-        "representations": 2,
+        "representations": 1,
         "schema": "AP214",
         "solids": 1,
         "topology_status": "ok",
@@ -129,7 +129,7 @@
           ],
           "faces": 7,
           "solids": 1,
-          "volume": 29607.30153434031
+          "volume": 29607.301534339953
         },
         "healing": {
           "flipped_faces": 0,
@@ -143,13 +143,13 @@
         "length_unit": "MILLIMETRE",
         "metadata_status": "ok",
         "parse_status": "ok",
-        "representations": 2,
+        "representations": 1,
         "schema": "AP214",
         "solids": 1,
         "topology_status": "ok",
         "uncertainty_mm": 1e-7,
         "validate_status": "ok",
-        "volume": 29607.30153434031
+        "volume": 29607.301534339953
       },
       "id": "plate_with_hole",
       "kind": "generated",
@@ -209,7 +209,7 @@
           ],
           "faces": 3,
           "solids": 1,
-          "volume": 603.1848432532136
+          "volume": 603.184843253224
         },
         "healing": {
           "flipped_faces": 0,
@@ -223,13 +223,13 @@
         "length_unit": "MILLIMETRE",
         "metadata_status": "ok",
         "parse_status": "ok",
-        "representations": 2,
+        "representations": 1,
         "schema": "AP214",
         "solids": 1,
         "topology_status": "ok",
         "uncertainty_mm": 1e-7,
         "validate_status": "ok",
-        "volume": 603.1848432532136
+        "volume": 603.184843253224
       },
       "id": "cylinder",
       "kind": "generated",
@@ -326,7 +326,7 @@
           ],
           "faces": 9,
           "solids": 2,
-          "volume": 8603.184843253215
+          "volume": 8603.18484325322
         },
         "healing": {
           "flipped_faces": 0,
@@ -354,7 +354,7 @@
         ],
         "occurrences": 2,
         "parse_status": "ok",
-        "representations": 2,
+        "representations": 1,
         "roots": 1,
         "schema": "AP214",
         "solid_colors": 0,
@@ -363,7 +363,7 @@
         "topology_status": "ok",
         "uncertainty_mm": 1e-7,
         "validate_status": "ok",
-        "volume": 8603.184843253215,
+        "volume": 8603.18484325322,
         "world": {
           "bounds_max": [
             40.0,
@@ -376,7 +376,7 @@
             0.0
           ],
           "placed_solids": 2,
-          "volume": 8603.184843253215
+          "volume": 8603.18484325322
         }
       },
       "id": "assembly",
@@ -403,7 +403,7 @@
         ],
         "bounds_min": [
           42.0,
-          -20.000000000000004,
+          -20.0,
           7.0
         ],
         "colored_definitions": [],
@@ -424,12 +424,12 @@
           ],
           "bounds_min": [
             42.0,
-            -20.000000000000004,
+            -20.0,
             7.0
           ],
           "faces": 6,
           "solids": 1,
-          "volume": 3455.9999999990123
+          "volume": 3456.000000000055
         },
         "healing": {
           "flipped_faces": 0,
@@ -462,7 +462,7 @@
         "topology_status": "ok",
         "uncertainty_mm": 1e-7,
         "validate_status": "ok",
-        "volume": 3455.9999999990123,
+        "volume": 3456.000000000055,
         "world": {
           "bounds_max": [
             70.784609690827,
@@ -471,11 +471,11 @@
           ],
           "bounds_min": [
             42.0,
-            -20.000000000000004,
+            -20.0,
             7.0
           ],
           "placed_solids": 1,
-          "volume": 3455.9999999990123
+          "volume": 3456.000000000055
         }
       },
       "id": "clamp",
@@ -523,7 +523,7 @@
         ],
         "bounds_min": [
           42.0,
-          -20.000000000000004,
+          -20.0,
           7.0
         ],
         "colored_definitions": [],
@@ -544,12 +544,12 @@
           ],
           "bounds_min": [
             42.0,
-            -20.000000000000004,
+            -20.0,
             7.0
           ],
           "faces": 6,
           "solids": 1,
-          "volume": 3455.9999999990123
+          "volume": 3456.000000000055
         },
         "healing": {
           "flipped_faces": 0,
@@ -582,7 +582,7 @@
         "topology_status": "ok",
         "uncertainty_mm": 1e-7,
         "validate_status": "ok",
-        "volume": 3455.9999999990123,
+        "volume": 3456.000000000055,
         "world": {
           "bounds_max": [
             70.784609690827,
@@ -591,11 +591,11 @@
           ],
           "bounds_min": [
             42.0,
-            -20.000000000000004,
+            -20.0,
             7.0
           ],
           "placed_solids": 1,
-          "volume": 3455.9999999990123
+          "volume": 3456.000000000055
         }
       },
       "id": "bracket",
