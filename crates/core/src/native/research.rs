@@ -87,8 +87,8 @@ pub fn angle_deg(a: P3, b: P3) -> f64 {
     if la == 0.0 || lb == 0.0 {
         return 180.0;
     }
-    let c = (dot(a, b) / (la * lb)).clamp(-1.0, 1.0);
-    c.acos() * 180.0 / PI
+    // Preserve small seam angles when the normalized dot rounds to one.
+    length(cross(a, b)).atan2(dot(a, b)).to_degrees()
 }
 
 pub fn finite(p: P3) -> bool {
