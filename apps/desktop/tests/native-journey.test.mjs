@@ -4,11 +4,11 @@ import assert from 'node:assert/strict';
 import {mkdtemp,writeFile,readFile,rm} from 'node:fs/promises';
 import {build} from 'esbuild';
 import path from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 
 const directory=await mkdtemp(path.join(process.cwd(),'target/native-journey-'));
 const result=await build({
-  stdin:{contents:"export * from './native-journey';",resolveDir:new URL('../src/',import.meta.url).pathname,loader:'ts'},
+  stdin:{contents:"export * from './native-journey';",resolveDir:fileURLToPath(new URL('../src/',import.meta.url)),loader:'ts'},
   bundle:true,format:'esm',platform:'node',write:false,
 });
 const file=path.join(directory,'native-journey.mjs');

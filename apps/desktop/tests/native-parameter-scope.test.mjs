@@ -4,12 +4,12 @@ import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {build} from 'esbuild';
 import {JSDOM} from 'jsdom';
 import path from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 import React,{act} from 'react';
 
 const directory=await mkdtemp(path.join(process.cwd(),'target/native-scope-'));
 const result=await build({
-  stdin:{contents:"export {NativeAuthoring} from './native-authoring';export {NativeExplorerHosts} from './native-parts';export {parameterGroups,parameterScopes,parameterTargets} from './native-parameter-scope';",resolveDir:new URL('../src/',import.meta.url).pathname,loader:'tsx'},
+  stdin:{contents:"export {NativeAuthoring} from './native-authoring';export {NativeExplorerHosts} from './native-parts';export {parameterGroups,parameterScopes,parameterTargets} from './native-parameter-scope';",resolveDir:fileURLToPath(new URL('../src/',import.meta.url)),loader:'tsx'},
   bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom'],
   plugins:[{name:'fixture',setup(builder){
     builder.onResolve({filter:/^@tauri-apps\/api\/(core|menu)$/},()=>({path:'native',namespace:'fixture'}));

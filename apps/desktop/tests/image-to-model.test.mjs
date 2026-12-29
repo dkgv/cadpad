@@ -4,12 +4,12 @@ import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {build} from 'esbuild';
 import {JSDOM} from 'jsdom';
 import path from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 import React,{act} from 'react';
 
 test('Cadpad Cloud tab includes a collapsible History section that is empty by default',async()=>{
  const directory=await mkdtemp(path.join(process.cwd(),'target/cloud-ui-'));
- const result=await build({stdin:{contents:"export {ImageToModel} from './image-to-model';",resolveDir:new URL('../src/',import.meta.url).pathname,loader:'tsx'},bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom']});
+ const result=await build({stdin:{contents:"export {ImageToModel} from './image-to-model';",resolveDir:fileURLToPath(new URL('../src/',import.meta.url)),loader:'tsx'},bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom']});
  const file=path.join(directory,'cloud.mjs');
  await writeFile(file,result.outputFiles[0].text);
  const dom=new JSDOM('<div id="root"></div>',{url:'https://cadpad.test'});

@@ -1,9 +1,10 @@
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 
-const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const fixtures = JSON.parse(fs.readFileSync(path.join(root, "fixtures/assistant-transport/cases.json"), "utf8"));
 const recorded = JSON.parse(fs.readFileSync(path.join(root, "fixtures/assistant-transport/recorded-responses.json"), "utf8"));
 const report = JSON.parse(fs.readFileSync(path.join(root, "fixtures/assistant-transport/benchmark-report.json"), "utf8"));

@@ -5,10 +5,10 @@ import {mkdtemp,mkdir,writeFile,rm} from 'node:fs/promises';
 import {build} from 'esbuild';
 import {JSDOM} from 'jsdom';
 import path from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 import React,{act} from 'react';
 
-const src=new URL('../src/',import.meta.url).pathname;
+const src=fileURLToPath(new URL('../src/',import.meta.url));
 async function load(){
  await mkdir(path.join(process.cwd(),'target'),{recursive:true});
  const directory=await mkdtemp(path.join(process.cwd(),'target/placement-unit-'));

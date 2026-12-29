@@ -5,13 +5,13 @@ import {mkdtemp,mkdir,writeFile,rm} from 'node:fs/promises';
 import {build} from 'esbuild';
 import {JSDOM} from 'jsdom';
 import path from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 import React,{act} from 'react';
 
 async function load(entry){
  await mkdir(path.join(process.cwd(),'target'),{recursive:true});
  const directory=await mkdtemp(path.join(process.cwd(),'target/mention-unit-'));
- const result=await build({entryPoints:[new URL(entry,import.meta.url).pathname],bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom']});
+ const result=await build({entryPoints:[fileURLToPath(new URL(entry,import.meta.url))],bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom']});
  const file=path.join(directory,'module.mjs');await writeFile(file,result.outputFiles[0].text);
  return {module:await import(pathToFileURL(file)),cleanup:()=>rm(directory,{recursive:true,force:true})};
 }

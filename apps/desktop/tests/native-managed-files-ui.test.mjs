@@ -5,13 +5,13 @@ import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {build} from 'esbuild';
 import {JSDOM} from 'jsdom';
 import path from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 import React,{act} from 'react';
 
 const directory=await mkdtemp(path.join(process.cwd(),'target/native-managed-ui-'));
 const result=await build({
   stdin:{contents:"export {NativeModelsTree} from './native-models';export {managedFileRows,managedFileGitIndex} from './native-managed-files';",
-    resolveDir:new URL('../src/',import.meta.url).pathname,loader:'tsx'},
+    resolveDir:fileURLToPath(new URL('../src/',import.meta.url)),loader:'tsx'},
   bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom'],
   plugins:[{name:'native-fixture',setup(builder){
     builder.onResolve({filter:/^@tauri-apps\/api\/core$/},()=>({path:'native',namespace:'fixture'}));

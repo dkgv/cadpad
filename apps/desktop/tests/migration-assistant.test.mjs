@@ -4,7 +4,7 @@ import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {build} from 'esbuild';
 import {JSDOM} from 'jsdom';
 import path from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 import React,{act} from 'react';
 
 const SCAN={
@@ -25,7 +25,7 @@ const SCAN={
 test('MigrationAssistant transitions from onboarding to plan and starts AI migration',async()=>{
   const directory=await mkdtemp(path.join(process.cwd(),'target/migration-ui-'));
   const result=await build({
-    stdin:{contents:"export {MigrationAssistant,buildMigrationPrompt,formatProjectFileCounts} from './migration-assistant';",resolveDir:new URL('../src/',import.meta.url).pathname,loader:'tsx'},
+    stdin:{contents:"export {MigrationAssistant,buildMigrationPrompt,formatProjectFileCounts} from './migration-assistant';",resolveDir:fileURLToPath(new URL('../src/',import.meta.url)),loader:'tsx'},
     bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom'],
   });
   const file=path.join(directory,'migration.mjs');

@@ -4,12 +4,12 @@ import assert from 'node:assert/strict';
 import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {build} from 'esbuild';
 import path from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 
 const directory=await mkdtemp(path.join(process.cwd(),'target/native-equivalence-'));
 const result=await build({
   stdin:{contents:"export * from './native-equivalence';export * from './native-features';export * from './native-failures';",
-    resolveDir:new URL('../src/',import.meta.url).pathname,loader:'ts'},
+    resolveDir:fileURLToPath(new URL('../src/',import.meta.url)),loader:'ts'},
   bundle:true,format:'esm',platform:'node',write:false,
 });
 const file=path.join(directory,'native-equivalence.mjs');

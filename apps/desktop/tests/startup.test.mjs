@@ -6,7 +6,7 @@ import {build} from 'esbuild';
 import {JSDOM} from 'jsdom';
 import vm from 'node:vm';
 import path from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 import React,{act} from 'react';
 const bootstrap=await readFile(new URL('../public/startup.js',import.meta.url),'utf8');
 test('module-load failures keep a visible reload screen and escape error text',()=>{
@@ -28,7 +28,7 @@ test('global startup handler leaves an already mounted workspace intact',()=>{
 });
 test('render failure shows recovery actions and new scratchpad uses the native command without deleting projects',async()=>{
  const directory=await mkdtemp(path.join(process.cwd(),'target/startup-unit-'));
- const result=await build({entryPoints:[new URL('../src/startup.tsx',import.meta.url).pathname],bundle:true,format:'esm',platform:'node',write:false,external:['react'],plugins:[{name:'native-fixture',setup(builder){builder.onResolve({filter:/^@tauri-apps\/api\/core$/},()=>({path:'native',namespace:'fixture'}));builder.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const invoke=(...args)=>globalThis.__startupInvoke(...args);',loader:'js'}));}}]});
+ const result=await build({entryPoints:[fileURLToPath(new URL('../src/startup.tsx',import.meta.url))],bundle:true,format:'esm',platform:'node',write:false,external:['react'],plugins:[{name:'native-fixture',setup(builder){builder.onResolve({filter:/^@tauri-apps\/api\/core$/},()=>({path:'native',namespace:'fixture'}));builder.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const invoke=(...args)=>globalThis.__startupInvoke(...args);',loader:'js'}));}}]});
  const file=path.join(directory,'boundary.mjs');await writeFile(file,result.outputFiles[0].text);
  const dom=new JSDOM('<div id="root"></div>',{url:'https://tauri.localhost'});
  for(const key of ['window','document','navigator','HTMLElement','Node','Event','MouseEvent'])Object.defineProperty(globalThis,key,{value:dom.window[key],configurable:true});

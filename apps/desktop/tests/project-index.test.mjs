@@ -4,12 +4,12 @@ import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {build} from 'esbuild';
 import {JSDOM} from 'jsdom';
 import path from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 import React,{act} from 'react';
 
 test('source candidates use generic labels and shared Explorer sections',async()=>{
  const directory=await mkdtemp(path.join(process.cwd(),'target/index-ui-'));
- const result=await build({stdin:{contents:"export {SourceCatalog,indexGit,fileGit,folderGit,unusedFolderName,unusedModelName,NEW_MODEL_BUILDER} from './source-catalog';export {ProjectExplorer} from './explorer';export {SidebarSections} from './sidebar-sections';export {QuickModelSelector} from './quick-model';",resolveDir:new URL('../src/',import.meta.url).pathname,loader:'tsx'},bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom'],plugins:[{name:'native-fixture',setup(builder){builder.onResolve({filter:/^@tauri-apps\/api\/core$/},()=>({path:'native',namespace:'fixture'}));builder.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const invoke=(...args)=>globalThis.__indexInvoke(...args);export class Channel{id=++globalThis.__indexChannels;onmessage=()=>{};}',loader:'js'}));}}]});
+ const result=await build({stdin:{contents:"export {SourceCatalog,indexGit,fileGit,folderGit,unusedFolderName,unusedModelName,NEW_MODEL_BUILDER} from './source-catalog';export {ProjectExplorer} from './explorer';export {SidebarSections} from './sidebar-sections';export {QuickModelSelector} from './quick-model';",resolveDir:fileURLToPath(new URL('../src/',import.meta.url)),loader:'tsx'},bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom'],plugins:[{name:'native-fixture',setup(builder){builder.onResolve({filter:/^@tauri-apps\/api\/core$/},()=>({path:'native',namespace:'fixture'}));builder.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const invoke=(...args)=>globalThis.__indexInvoke(...args);export class Channel{id=++globalThis.__indexChannels;onmessage=()=>{};}',loader:'js'}));}}]});
  const file=path.join(directory,'catalog.mjs');await writeFile(file,result.outputFiles[0].text);
  const dom=new JSDOM('<div id="root"></div>',{url:'https://cadpad.test'});
  Object.defineProperty(dom.window.navigator,'platform',{value:'MacIntel',configurable:true});

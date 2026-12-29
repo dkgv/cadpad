@@ -5,10 +5,10 @@ import {mkdtemp,mkdir,writeFile,rm} from 'node:fs/promises';
 import {build} from 'esbuild';
 import {JSDOM} from 'jsdom';
 import path from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 import React,{act} from 'react';
 
-const src=new URL('../src/',import.meta.url).pathname;
+const src=fileURLToPath(new URL('../src/',import.meta.url));
 /** Bundle the review modules; `@tauri-apps/api/core` is replaced by a stub that calls `globalThis.__invoke`. */
 async function load(){
  await mkdir(path.join(process.cwd(),'target'),{recursive:true});

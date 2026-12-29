@@ -5,7 +5,7 @@ import {mkdtemp,mkdir,writeFile,rm} from 'node:fs/promises';
 import {build} from 'esbuild';
 import {JSDOM} from 'jsdom';
 import path from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 import React,{act} from 'react';
 
 const item=(id,text,more)=>({id,text,enabled:true,...more});
@@ -31,7 +31,7 @@ test('the header menu opens by mouse and keyboard, and gives focus back before a
  }
  let root;
  try{
-  const bundle=await build({entryPoints:[new URL('../src/menu-bar.tsx',import.meta.url).pathname],bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom']});
+  const bundle=await build({entryPoints:[fileURLToPath(new URL('../src/menu-bar.tsx',import.meta.url))],bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom']});
   const file=path.join(directory,'module.mjs');await writeFile(file,bundle.outputFiles[0].text);
   const {MenuBar,parseLabel}=await import(pathToFileURL(file));
   const {createRoot}=await import('react-dom/client');

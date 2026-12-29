@@ -1,8 +1,9 @@
+import { fileURLToPath } from "node:url";
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {build} from 'esbuild';
 
-const bundle=await build({entryPoints:[new URL('../src/native-stream.ts',import.meta.url).pathname],bundle:true,format:'esm',platform:'node',write:false,plugins:[{name:'native-fixture',setup(builder){
+const bundle=await build({entryPoints:[fileURLToPath(new URL('../src/native-stream.ts',import.meta.url))],bundle:true,format:'esm',platform:'node',write:false,plugins:[{name:'native-fixture',setup(builder){
   builder.onResolve({filter:/^@tauri-apps\/api\/core$/},()=>({path:'native',namespace:'fixture'}));
   builder.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const invoke=(...args)=>globalThis.__streamInvoke(...args);export class Channel{id=++globalThis.__streamChannels;onmessage=()=>{};}',loader:'js'}));
 }}]});

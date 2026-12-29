@@ -4,12 +4,12 @@ import assert from 'node:assert/strict';
 import {mkdir,mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {build} from 'esbuild';
 import path from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 
 await mkdir(path.join(process.cwd(),'target'),{recursive:true});
 const directory=await mkdtemp(path.join(process.cwd(),'target/component-changes-'));
 const result=await build({
-  stdin:{contents:"export * from './component-changes';",resolveDir:new URL('../src/',import.meta.url).pathname,loader:'ts'},
+  stdin:{contents:"export * from './component-changes';",resolveDir:fileURLToPath(new URL('../src/',import.meta.url)),loader:'ts'},
   bundle:true,format:'esm',platform:'node',write:false,
 });
 const file=path.join(directory,'component-changes.mjs');
