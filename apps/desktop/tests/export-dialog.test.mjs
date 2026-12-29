@@ -4,7 +4,7 @@ import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {build} from 'esbuild';
 import {JSDOM} from 'jsdom';
 import path from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 import React,{act} from 'react';
 
 const builder=id=>({id,label:id,kind:'part',available:true,reason:'',line:1});
@@ -17,7 +17,7 @@ const files=[
 
 test('export tree expands only the path to the open model',async()=>{
  const directory=await mkdtemp(path.join(process.cwd(),'target/export-ui-'));
- const result=await build({stdin:{contents:"export {ExportDialog,scrollExportList} from './export-dialog';",resolveDir:new URL('../src/',import.meta.url).pathname,loader:'tsx'},bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom'],plugins:[{name:'native-fixture',setup(builder){builder.onResolve({filter:/^@tauri-apps\/api\/core$/},()=>({path:'native',namespace:'fixture'}));builder.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const invoke=(...args)=>globalThis.__exportInvoke(...args);export class Channel{id=++globalThis.__exportChannels;onmessage=()=>{};}',loader:'js'}));}}]});
+ const result=await build({stdin:{contents:"export {ExportDialog,scrollExportList} from './export-dialog';",resolveDir:fileURLToPath(new URL('../src/',import.meta.url)),loader:'tsx'},bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom'],plugins:[{name:'native-fixture',setup(builder){builder.onResolve({filter:/^@tauri-apps\/api\/core$/},()=>({path:'native',namespace:'fixture'}));builder.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const invoke=(...args)=>globalThis.__exportInvoke(...args);export class Channel{id=++globalThis.__exportChannels;onmessage=()=>{};}',loader:'js'}));}}]});
  const file=path.join(directory,'export.mjs');
  await writeFile(file,result.outputFiles[0].text);
  const dom=new JSDOM('<div id="root"></div>',{url:'https://cadpad.test'});
@@ -50,7 +50,8 @@ test('export tree expands only the path to the open model',async()=>{
   let start=await openDialog({currentEntry:'parts/nested/carriage.py',currentBuilder:'carriage'});
   assert.deepEqual(folders(),{parts:true,nested:true,zoo:false},'only ancestors of the open model start expanded');
   assert.deepEqual(names(),['Carriage','Rail','Root']);
-  assert.deepEqual([...new Set(rowThumbs().slice(start))].sort(),['parts/nested/carriage.py#carriage','parts/rail.py#rail','root.py#root']);
+  assert.deepEqual(rowThumbs().slice(start).sort(),['parts/rail.py#rail','root.py#root']);
+  assert.deepEqual(previewThumbs(),['parts/nested/carriage.py#carriage'],'the focused row shares the preview request');
   assert.equal(rowThumbs().slice(start).includes('zoo/yoke.py#yoke'),false,'a collapsed folder does not render its thumbnails');
   assert.equal(scrolled.at(-1)?.querySelector('strong')?.textContent,'Carriage','the open model is scrolled into view once the list exists');
   const list=document.querySelector('.export-list');
@@ -326,7 +327,7 @@ test('export tree expands only the path to the open model',async()=>{
 
 test('export dialog shows progress and keeps Cancel available while busy',async()=>{
  const directory=await mkdtemp(path.join(process.cwd(),'target/export-ui-'));
- const result=await build({stdin:{contents:"export {ExportDialog} from './export-dialog';",resolveDir:new URL('../src/',import.meta.url).pathname,loader:'tsx'},bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom'],plugins:[{name:'native-fixture',setup(builder){builder.onResolve({filter:/^@tauri-apps\/api\/core$/},()=>({path:'native',namespace:'fixture'}));builder.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const invoke=(...args)=>globalThis.__exportInvoke(...args);export class Channel{id=++globalThis.__exportChannels;onmessage=()=>{};}',loader:'js'}));}}]});
+ const result=await build({stdin:{contents:"export {ExportDialog} from './export-dialog';",resolveDir:fileURLToPath(new URL('../src/',import.meta.url)),loader:'tsx'},bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom'],plugins:[{name:'native-fixture',setup(builder){builder.onResolve({filter:/^@tauri-apps\/api\/core$/},()=>({path:'native',namespace:'fixture'}));builder.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const invoke=(...args)=>globalThis.__exportInvoke(...args);export class Channel{id=++globalThis.__exportChannels;onmessage=()=>{};}',loader:'js'}));}}]});
  const file=path.join(directory,'export-busy.mjs');
  await writeFile(file,result.outputFiles[0].text);
  const dom=new JSDOM('<div id="root"></div>',{url:'https://cadpad.test'});
@@ -371,7 +372,7 @@ test('export dialog shows progress and keeps Cancel available while busy',async(
 
 test('export preview shows cached 80px part thumbnail immediately while 256px loads',async()=>{
  const directory=await mkdtemp(path.join(process.cwd(),'target/export-ui-'));
- const result=await build({stdin:{contents:"export {ExportDialog} from './export-dialog';",resolveDir:new URL('../src/',import.meta.url).pathname,loader:'tsx'},bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom'],plugins:[{name:'native-fixture',setup(builder){builder.onResolve({filter:/^@tauri-apps\/api\/core$/},()=>({path:'native',namespace:'fixture'}));builder.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const invoke=(...args)=>globalThis.__exportInvoke(...args);export class Channel{id=++globalThis.__exportChannels;onmessage=()=>{};}',loader:'js'}));}}]});
+ const result=await build({stdin:{contents:"export {ExportDialog} from './export-dialog';",resolveDir:fileURLToPath(new URL('../src/',import.meta.url)),loader:'tsx'},bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom'],plugins:[{name:'native-fixture',setup(builder){builder.onResolve({filter:/^@tauri-apps\/api\/core$/},()=>({path:'native',namespace:'fixture'}));builder.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const invoke=(...args)=>globalThis.__exportInvoke(...args);export class Channel{id=++globalThis.__exportChannels;onmessage=()=>{};}',loader:'js'}));}}]});
  const file=path.join(directory,'export-preview-fallback.mjs');
  await writeFile(file,result.outputFiles[0].text);
  const dom=new JSDOM('<div id="root"></div>',{url:'https://cadpad.test'});
@@ -397,6 +398,13 @@ test('export preview shows cached 80px part thumbnail immediately while 256px lo
  try{
   await act(async()=>root.render(React.createElement(ExportDialog,{open:true,workspace:'ws',revision:'r1',currentEntry:'root.py',currentBuilder:'root',onClose(){},onExport(){}})));
   await settle();
+  const initial=thumbChannels.find(args=>args.path==='root.py#root'&&args.size===256);
+  assert.ok(initial);
+  await act(async()=>initial.channel.onmessage({partial:true,size:80,pixels:fakePixels(80)}));
+  assert.equal(document.querySelector('.export-preview-stage canvas')?.width,80);
+  assert.equal(document.querySelector('.export-tree .mention-thumb canvas')?.width,80);
+  await act(async()=>initial.channel.onmessage({size:256,pixels:fakePixels(256)}));
+  assert.equal(document.querySelector('.export-preview-stage canvas')?.width,256);
   await act(async()=>[...document.querySelectorAll('.export-filter button')].find(node=>node.textContent.startsWith('Changed')).click());
   await settle();
   const lidRowThumb=thumbChannels.find(args=>args.path==='root.py#root/lid'&&args.size===80);
@@ -422,7 +430,7 @@ test('export preview shows cached 80px part thumbnail immediately while 256px lo
 
 test('export dialog shows cached models immediately without waiting for export_diff',async()=>{
  const directory=await mkdtemp(path.join(process.cwd(),'target/export-ui-'));
- const result=await build({stdin:{contents:"export {ExportDialog} from './export-dialog';export {loadSourceIndex} from './source-catalog';",resolveDir:new URL('../src/',import.meta.url).pathname,loader:'tsx'},bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom'],plugins:[{name:'native-fixture',setup(builder){builder.onResolve({filter:/^@tauri-apps\/api\/core$/},()=>({path:'native',namespace:'fixture'}));builder.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const invoke=(...args)=>globalThis.__exportInvoke(...args);export class Channel{id=++globalThis.__exportChannels;onmessage=()=>{};}',loader:'js'}));}}]});
+ const result=await build({stdin:{contents:"export {ExportDialog} from './export-dialog';export {loadSourceIndex} from './source-catalog';",resolveDir:fileURLToPath(new URL('../src/',import.meta.url)),loader:'tsx'},bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom'],plugins:[{name:'native-fixture',setup(builder){builder.onResolve({filter:/^@tauri-apps\/api\/core$/},()=>({path:'native',namespace:'fixture'}));builder.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const invoke=(...args)=>globalThis.__exportInvoke(...args);export class Channel{id=++globalThis.__exportChannels;onmessage=()=>{};}',loader:'js'}));}}]});
  const file=path.join(directory,'export-cached-index.mjs');
  await writeFile(file,result.outputFiles[0].text);
  const dom=new JSDOM('<div id="root"></div>',{url:'https://cadpad.test'});
@@ -463,7 +471,7 @@ test('export dialog shows cached models immediately without waiting for export_d
 
 test('export dialog applies assistant seed, expands folders, loads parts and re-seeds while open',async()=>{
  const directory=await mkdtemp(path.join(process.cwd(),'target/export-ui-'));
- const result=await build({stdin:{contents:"export {ExportDialog} from './export-dialog';",resolveDir:new URL('../src/',import.meta.url).pathname,loader:'tsx'},bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom'],plugins:[{name:'native-fixture',setup(builder){builder.onResolve({filter:/^@tauri-apps\/api\/core$/},()=>({path:'native',namespace:'fixture'}));builder.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const invoke=(...args)=>globalThis.__exportInvoke(...args);export class Channel{id=++globalThis.__exportChannels;onmessage=()=>{};}',loader:'js'}));}}]});
+ const result=await build({stdin:{contents:"export {ExportDialog} from './export-dialog';",resolveDir:fileURLToPath(new URL('../src/',import.meta.url)),loader:'tsx'},bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom'],plugins:[{name:'native-fixture',setup(builder){builder.onResolve({filter:/^@tauri-apps\/api\/core$/},()=>({path:'native',namespace:'fixture'}));builder.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const invoke=(...args)=>globalThis.__exportInvoke(...args);export class Channel{id=++globalThis.__exportChannels;onmessage=()=>{};}',loader:'js'}));}}]});
  const file=path.join(directory,'export-seed.mjs');
  await writeFile(file,result.outputFiles[0].text);
  const dom=new JSDOM('<div id="root"></div>',{url:'https://cadpad.test'});
@@ -535,7 +543,7 @@ test('export dialog applies assistant seed, expands folders, loads parts and re-
 
 test('export dialog toggles separate vs combined grouping for STL and 3MF',async()=>{
  const directory=await mkdtemp(path.join(process.cwd(),'target/export-ui-'));
- const result=await build({stdin:{contents:"export {ExportDialog} from './export-dialog';",resolveDir:new URL('../src/',import.meta.url).pathname,loader:'tsx'},bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom'],plugins:[{name:'native-fixture',setup(builder){builder.onResolve({filter:/^@tauri-apps\/api\/core$/},()=>({path:'native',namespace:'fixture'}));builder.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const invoke=(...args)=>globalThis.__exportInvoke(...args);export class Channel{id=++globalThis.__exportChannels;onmessage=()=>{};}',loader:'js'}));}}]});
+ const result=await build({stdin:{contents:"export {ExportDialog} from './export-dialog';",resolveDir:fileURLToPath(new URL('../src/',import.meta.url)),loader:'tsx'},bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom'],plugins:[{name:'native-fixture',setup(builder){builder.onResolve({filter:/^@tauri-apps\/api\/core$/},()=>({path:'native',namespace:'fixture'}));builder.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const invoke=(...args)=>globalThis.__exportInvoke(...args);export class Channel{id=++globalThis.__exportChannels;onmessage=()=>{};}',loader:'js'}));}}]});
  const file=path.join(directory,'export-grouping.mjs');
  await writeFile(file,result.outputFiles[0].text);
  const dom=new JSDOM('<div id="root"></div>',{url:'https://cadpad.test'});
@@ -611,7 +619,7 @@ test('export dialog toggles separate vs combined grouping for STL and 3MF',async
 
 test('export search matches models when only a part matches',async()=>{
  const directory=await mkdtemp(path.join(process.cwd(),'target/export-ui-'));
- const result=await build({stdin:{contents:"export {ExportDialog} from './export-dialog';",resolveDir:new URL('../src/',import.meta.url).pathname,loader:'tsx'},bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom'],plugins:[{name:'native-fixture',setup(builder){builder.onResolve({filter:/^@tauri-apps\/api\/core$/},()=>({path:'native',namespace:'fixture'}));builder.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const invoke=(...args)=>globalThis.__exportInvoke(...args);export class Channel{id=++globalThis.__exportChannels;onmessage=()=>{};}',loader:'js'}));}}]});
+ const result=await build({stdin:{contents:"export {ExportDialog} from './export-dialog';",resolveDir:fileURLToPath(new URL('../src/',import.meta.url)),loader:'tsx'},bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom'],plugins:[{name:'native-fixture',setup(builder){builder.onResolve({filter:/^@tauri-apps\/api\/core$/},()=>({path:'native',namespace:'fixture'}));builder.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const invoke=(...args)=>globalThis.__exportInvoke(...args);export class Channel{id=++globalThis.__exportChannels;onmessage=()=>{};}',loader:'js'}));}}]});
  const file=path.join(directory,'export-part-search.mjs');
  await writeFile(file,result.outputFiles[0].text);
  const dom=new JSDOM('<div id="root"></div>',{url:'https://cadpad.test'});

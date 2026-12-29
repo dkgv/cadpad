@@ -5,13 +5,13 @@ import {mkdtemp,mkdir,writeFile,rm} from 'node:fs/promises';
 import {build} from 'esbuild';
 import {JSDOM} from 'jsdom';
 import path from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 import React,{act} from 'react';
 
 async function load(entry){
  await mkdir(path.join(process.cwd(),'target'),{recursive:true});
  const directory=await mkdtemp(path.join(process.cwd(),'target/composer-unit-'));
- const result=await build({entryPoints:[new URL(entry,import.meta.url).pathname],bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom']});
+ const result=await build({entryPoints:[fileURLToPath(new URL(entry,import.meta.url))],bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom']});
  const file=path.join(directory,'module.mjs');await writeFile(file,result.outputFiles[0].text);
  return {module:await import(pathToFileURL(file)),cleanup:()=>rm(directory,{recursive:true,force:true})};
 }
@@ -668,5 +668,40 @@ test('priority thumbnails bypass the normal queue without breaking slot accounti
   assert.ok(started.has('n5'),'queued normal thumbnail starts once a normal slot frees');
   for(const controller of controllers)controller.abort();
   await Promise.all(normal);
+ }finally{if(previous)Object.defineProperty(globalThis,'window',previous);else delete globalThis.window;await cleanup();}
+});
+
+test('native thumbnails share work across row and preview sizes in either order',async()=>{
+ const {module:{loadStlThumbnail},cleanup}=await load('../src/stl-thumbnail.tsx');
+ const previous=Object.getOwnPropertyDescriptor(globalThis,'window');
+ const requests=[];
+ let nextId=0;
+ Object.defineProperty(globalThis,'window',{configurable:true,value:{__TAURI_INTERNALS__:{
+  transformCallback:()=>++nextId,
+  invoke:async(command,args)=>{if(command==='connect_mesh_thumbnail')requests.push(args);}
+ }}});
+ try{
+  const path='model.cadpad#$native';
+  const focus=new AbortController();
+  const preview=loadStlThumbnail('project',path,focus.signal,256,true);
+  const row=loadStlThumbnail('project',path);
+  focus.abort();
+  await Promise.resolve();
+  assert.deepEqual(requests.map(r=>r.size),[256]);
+  requests[0].channel.onmessage({size:1,pixels:'//8='});
+  assert.equal((await row).size,1);
+  assert.equal(await preview,await row);
+
+  const seen=[];
+  const part=loadStlThumbnail('project',path+'/lid');
+  const large=loadStlThumbnail('project',path+'/lid',undefined,256,true,t=>seen.push(t.size));
+  await Promise.resolve();
+  assert.deepEqual(requests.map(r=>r.size),[256,80]);
+  requests[1].channel.onmessage({size:1,pixels:'//8='});
+  await part;
+  assert.deepEqual(seen,[1]);
+  assert.deepEqual(requests.map(r=>r.size),[256,80,256]);
+  requests[2].channel.onmessage({size:2,pixels:'//////////8='});
+  assert.equal((await large).size,2);
  }finally{if(previous)Object.defineProperty(globalThis,'window',previous);else delete globalThis.window;await cleanup();}
 });

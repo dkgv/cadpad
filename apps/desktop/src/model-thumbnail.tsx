@@ -1,6 +1,6 @@
 import {useEffect,useRef,useState,type ReactNode} from 'react';
 import {Icon} from './ui';
-import {StlThumbnail} from './stl-thumbnail';
+import {cachedPreview,StlThumbnail} from './stl-thumbnail';
 
 /** Mesh preview key shared by every model/part row (`entry`, `entry#builder`, or `entry#builder/part`). */
 export function thumbnailPath(entry:string,builder:string,part?:string){
@@ -14,7 +14,7 @@ let thumbnailObserver:IntersectionObserver|undefined;
 /** One shared observer so off-screen rows do not take a native render slot. */
 export function PickerThumbnail({workspace,path,pixels,fallback=<Icon name="cube" size={14}/>}:{workspace:string;path:string;pixels?:number;fallback?:ReactNode}){
   const row=useRef<HTMLElement>(null);
-  const [visible,setVisible]=useState(()=>typeof IntersectionObserver==='undefined');
+  const [visible,setVisible]=useState(()=>typeof IntersectionObserver==='undefined'||!!cachedPreview(workspace,path,pixels));
   useEffect(()=>{
     const node=row.current;
     if(!node||typeof IntersectionObserver==='undefined')return;

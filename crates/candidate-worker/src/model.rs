@@ -1861,6 +1861,12 @@ fn write_previews(directory: &Path, occurrences: &[Value], part_id: &str, shape:
             .is_err()
         {
             let _ = std::fs::remove_file(&temporary);
+        } else {
+            // Announce only the index, and only after the atomic rename.
+            let _ = writeln!(
+                std::io::stderr(),
+                "CADPAD_PROGRESS {{\"stage\":\"preview\",\"index\":{index}}}"
+            );
         }
     }
 }

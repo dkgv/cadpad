@@ -24,10 +24,10 @@ pub(crate) type ThumbnailCache = std::collections::VecDeque<(String, ThumbnailCe
 type Meshes = BTreeMap<String, Arc<Vec<u8>>>;
 type MeshFuture =
     futures_util::future::BoxFuture<'static, std::result::Result<Arc<Meshes>, Arc<Error>>>;
-/// How often a running build is checked for finished parts.
+/// Fallback for older workers and dropped preview notifications.
 const PREVIEW_POLL: Duration = Duration::from_millis(50);
 /// Shortest time between two partial previews of a model.
-const PARTIAL_INTERVAL: Duration = Duration::from_millis(250);
+const PARTIAL_INTERVAL: Duration = Duration::from_millis(80);
 /// How long a build goes on without a waiting preview. The next row of a list
 /// asks just after an earlier one is drawn, and a picker is often reopened.
 const BUILD_LINGER: Duration = Duration::from_secs(5);
@@ -1106,7 +1106,7 @@ impl Core {
     }
 
     /// Like `project_mesh_thumbnail`, but while an unbuilt model builds, also
-    /// reports previews of its finished parts, marked `"partial": true`.
+    /// reports finished parts and a small first image marked `"partial": true`.
     pub async fn project_mesh_thumbnail_with_progress(
         &self,
         workspace: &str,
@@ -1263,23 +1263,41 @@ impl Core {
         })?;
         let size = size.clamp(8, crate::mesh_thumbnail::MAX_THUMBNAIL_SIZE);
         let store = self.root.join("thumbnails");
-        let (model_key, plan_key, stored) = {
+        let (model_key, plan_key, stored, row) = {
             let (store, part) = (store.clone(), part.map(str::to_owned));
             let plan = plan.clone();
             let executable = config.executable.clone();
             tokio::task::spawn_blocking(move || {
                 let model = thumbnail_store::plan_key(&plan, None, &executable);
-                let key = thumbnail_store::plan_key(&plan, part.as_deref(), &executable);
+                let key = match &part {
+                    Some(_) => thumbnail_store::plan_key(&plan, part.as_deref(), &executable),
+                    None => model.clone(),
+                };
                 let stored = key
                     .as_deref()
                     .and_then(|key| thumbnail_store::load(&store, key, part.as_deref(), size));
-                (model, key, stored)
+                let row = key.as_deref().and_then(|key| {
+                    if stored.is_none() && size > thumbnail_store::ROW_SIZE {
+                        thumbnail_store::load(&store, key, part.as_deref(), thumbnail_store::ROW_SIZE)
+                    } else {
+                        None
+                    }
+                });
+                (model, key, stored, row)
             })
             .await
             .map_err(|_| Error::domain("IO_ERROR", "Could not read stored previews"))?
         };
         if let Some(thumb) = stored {
             return Ok(thumbnail_reply(path, &thumb));
+        }
+        let show_row = |thumb: &crate::mesh_thumbnail::Thumbnail| {
+            let mut reply = thumbnail_reply(path, thumb);
+            reply["partial"] = json!(true);
+            progress(reply);
+        };
+        if let Some(row) = &row {
+            show_row(row);
         }
         // One build publishes every part of a builder, so the model row and each
         // of its part rows share a single worker and build.
@@ -1296,36 +1314,39 @@ impl Core {
         let bytes = match part {
             Some(name) => part_mesh(waiting, name).await?,
             None => {
-                let meshes = model_meshes(waiting, path, size, progress).await?;
+                let meshes = if row.is_some() {
+                    let mut waiting = waiting;
+                    (&mut waiting.build).await.map_err(shared_error)?
+                } else {
+                    model_meshes(waiting, path, size.min(thumbnail_store::ROW_SIZE), progress).await?
+                };
                 Arc::new(combined_stl(&meshes))
             }
         };
         let part = part.map(str::to_owned);
-        let (thumb, extras) = crate::mesh_thumbnail::background(move |check| {
-            let thumb = crate::mesh_thumbnail::render_stl_checked(&bytes, size, check)?;
-            let mut extras = Vec::new();
-            if let Some(key) = plan_key {
-                thumbnail_store::store(&store, &key, part.as_deref(), &thumb);
-                // The other size would otherwise need this build again.
-                for other in thumbnail_store::SIZES {
-                    if other != size {
-                        let other = crate::mesh_thumbnail::render_stl_checked(&bytes, other, check)?;
-                        thumbnail_store::store(&store, &key, part.as_deref(), &other);
-                        extras.push(other);
-                    }
+        // A row releases its queue slot as soon as its own image is ready.
+        // Only a large preview pays for the high-resolution rasterization.
+        let render = |edge| {
+            let bytes = bytes.clone();
+            let store = store.clone();
+            let plan_key = plan_key.clone();
+            let part = part.clone();
+            crate::mesh_thumbnail::background(move |check| {
+                let thumb = crate::mesh_thumbnail::render_stl_checked(&bytes, edge, check)?;
+                if let Some(key) = plan_key {
+                    thumbnail_store::store(&store, &key, part.as_deref(), &thumb);
                 }
-            }
-            Ok((thumb, extras))
-        })
-        .await?;
-        for extra in extras {
-            let other_key =
-                portable::bytes_hash(&serde_json::to_vec(&(&fingerprint, &asset, path, extra.size))?);
-            let cell = self.thumbnail_cell(other_key).await;
-            // Never wait here: a request for the other size may be filling that
-            // cell now and offering this size back, so both would wait forever.
-            let _ = cell.set(thumbnail_reply(path, &extra));
+                Ok(thumb)
+            })
+        };
+        if row.is_none() && size > thumbnail_store::ROW_SIZE {
+            let edge = thumbnail_store::ROW_SIZE;
+            let small = render(edge).await?;
+            show_row(&small);
+            let key = portable::bytes_hash(&serde_json::to_vec(&(&fingerprint, &asset, path, edge))?);
+            let _ = self.thumbnail_cell(key).await.set(thumbnail_reply(path, &small));
         }
+        let thumb = render(size).await?;
         Ok(thumbnail_reply(path, &thumb))
     }
 
@@ -1451,15 +1472,33 @@ impl Core {
         let mut meshes = Meshes::new();
         let mut unfinished: BTreeSet<usize> = (0..plan.occurrences.len()).collect();
         let built = {
+            let mut ready = worker.preview_events();
             let request = worker.request("native-thumbnail", "build", params, cancel.clone());
             tokio::pin!(request);
             loop {
                 let built = tokio::select! {
                     built = &mut request => Some(built),
+                    Some(index) = ready.recv() => {
+                        if !unfinished.contains(&index) {
+                            continue;
+                        }
+                        let path = previews.join(format!("{index}.stl"));
+                        if let Ok(Some(mesh)) = tokio::task::spawn_blocking(move || read_preview_mesh(&path)).await {
+                            unfinished.remove(&index);
+                            let name = plan.occurrences[index].name.clone();
+                            let mesh = Arc::new(mesh);
+                            meshes.insert(name.clone(), mesh.clone());
+                            progress.send_modify(|current| {
+                                Arc::make_mut(current).insert(name, mesh);
+                            });
+                        }
+                        continue;
+                    }
                     () = tokio::time::sleep(PREVIEW_POLL) => None,
                 };
                 let (directory, waiting) = (previews.clone(), unfinished.clone());
-                let offer = parts.clone();
+                // The final collection runs below after the worker replies.
+                let offer = if built.is_none() { parts.clone() } else { None };
                 let found = tokio::task::spawn_blocking(move || {
                     let found: Vec<_> = waiting
                         .into_iter()
@@ -1483,7 +1522,11 @@ impl Core {
                         unfinished.remove(&index);
                         meshes.insert(plan.occurrences[index].name.clone(), Arc::new(mesh));
                     }
-                    progress.send_replace(Arc::new(meshes.clone()));
+                    // A successful final batch is returned directly. Publishing it
+                    // as progress too starts a redundant full-model rasterization.
+                    if !matches!(&built, Some(Ok(_))) || !unfinished.is_empty() {
+                        progress.send_replace(Arc::new(meshes.clone()));
+                    }
                 }
                 if let Some(built) = built {
                     break built;

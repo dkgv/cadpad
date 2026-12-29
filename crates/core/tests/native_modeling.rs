@@ -1811,8 +1811,25 @@ async fn unbuilt_previews_share_one_build_and_outlive_other_edits() {
         let path = format!("thumb.cadpad#$native/{part}");
         async move { core.project_mesh_thumbnail(&workspace, &path, size).await }
     };
-    // A selected part is asked for in both sizes at once. Each request also
-    // offers the other size and must not wait for it.
+    // A cold Export request should show a row-sized image before the full
+    // preview, and make the same image available to the assistant picker.
+    let model = "thumb.cadpad#$native";
+    let small = std::sync::Mutex::new(None);
+    let full = core
+        .project_mesh_thumbnail_with_progress(&workspace, model, 256, |image| {
+            assert_eq!(image["partial"], true);
+            if image["size"] == 80 {
+                *small.lock().unwrap() = Some(image["pixels"].clone());
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(full["size"], 256);
+    let row = core.project_mesh_thumbnail(&workspace, model, 80).await.unwrap();
+    assert_eq!(small.into_inner().unwrap().unwrap(), row["pixels"]);
+
+    edit(35.0);
+    // The large preview can offer a row image without waiting on the row request.
     let dismissed = tokio::spawn(preview("tower", 80));
     let (row, large) = tokio::time::timeout(Duration::from_secs(60), async {
         tokio::join!(preview(&plate, 80), async {
@@ -1836,7 +1853,7 @@ async fn unbuilt_previews_share_one_build_and_outlive_other_edits() {
     preview(&plate, 80).await.unwrap();
     assert_eq!(stored(), before, "an edit elsewhere drew this part again");
     preview("tower", 80).await.unwrap();
-    assert!(stored() > before);
+    assert_eq!(stored(), before + 1, "a row should render only its own size");
 }
 
 /// A part's preview needs only that part, not the rest of its model.

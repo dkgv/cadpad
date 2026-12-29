@@ -160,6 +160,7 @@ impl ActiveStage {
 #[derive(Default)]
 pub(crate) struct Progress {
     open: Vec<ActiveStage>,
+    previews: Option<tokio::sync::mpsc::Sender<usize>>,
     /// Finished stages with the worker-reported duration, in completion order.
     finished: Vec<(ActiveStage, u64)>,
 }
@@ -188,6 +189,15 @@ impl Progress {
             // Malformed progress is never user-facing stderr either.
             return true;
         };
+        if value["stage"] == "preview" {
+            if let Some(sender) = &self.previews
+                && let Some(index) = value["index"].as_u64().and_then(|i| usize::try_from(i).ok())
+            {
+                // Never block stderr. The host also scans for missed files.
+                let _ = sender.try_send(index);
+            }
+            return true;
+        }
         let text = |key: &str| value[key].as_str().unwrap_or_default().to_owned();
         let part_id = text("part_id");
         let feature = text("feature");
@@ -679,6 +689,14 @@ impl Worker {
         }
         Ok(guarded)
     }
+    pub(crate) fn preview_events(&self) -> tokio::sync::mpsc::Receiver<usize> {
+        let (sender, receiver) = tokio::sync::mpsc::channel(256);
+        if let Ok(mut progress) = self.progress.lock() {
+            progress.previews = Some(sender);
+        }
+        receiver
+    }
+
     /// Structured timeout error naming the kernel stage that was running.
     fn timeout_error(&self, method: &str, limit_ms: u64, started: std::time::Instant) -> Error {
         let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -1105,6 +1123,23 @@ mod framing_tests {
         }
         format!("CADPAD_PROGRESS {value}")
     }
+    #[test]
+    fn preview_events_follow_completion_order_without_blocking_stderr() {
+        let (sender, mut ready) = tokio::sync::mpsc::channel(2);
+        let mut progress = Progress {
+            previews: Some(sender),
+            ..Progress::default()
+        };
+        for index in [9, 2, 4] {
+            let line = format!("CADPAD_PROGRESS {}", json!({"stage":"preview","index":index}));
+            assert!(progress.apply_line(line.as_bytes()));
+        }
+        assert_eq!(ready.try_recv().unwrap(), 9);
+        assert_eq!(ready.try_recv().unwrap(), 2);
+        assert!(ready.try_recv().is_err());
+        assert!(progress.current().is_none());
+    }
+
     #[test]
     fn progress_tracks_the_longest_running_stage_and_hides_progress_lines() {
         let mut progress = Progress::default();

@@ -1,10 +1,11 @@
-import {useEffect,useRef,useState,type ReactNode} from 'react';
+import {useEffect,useLayoutEffect,useRef,useState,type ReactNode} from 'react';
 import {Channel} from '@tauri-apps/api/core';
 import {connectNativeStream} from './native-stream';
 import {watchProjectFiles} from './project-files';
 
 /** Rendered edge in device pixels; CSS shows it at half size for sharp HiDPI rows. */
 const THUMB_PIXELS=80;
+const PREVIEW_PIXELS=256;
 const MAX_BUILDS=4;
 const MAX_REQUESTS=16;
 
@@ -93,11 +94,11 @@ function errorText(value:unknown){
   return String(value);
 }
 
-function cachedPreview(workspace:string,path:string,pixels:number):Thumb|null{
+export function cachedPreview(workspace:string,path:string,pixels=THUMB_PIXELS):Thumb|null{
   const exact=decoded.get(`${workspace}\n${pixels}\n${path}`);
   if(exact)return exact;
   if(pixels!==THUMB_PIXELS)return decoded.get(`${workspace}\n${THUMB_PIXELS}\n${path}`)??null;
-  return null;
+  return decoded.get(`${workspace}\n${PREVIEW_PIXELS}\n${path}`)??null;
 }
 
 /** Queue one backend render; concurrent rows share one request per file and size.
@@ -109,10 +110,32 @@ export function loadStlThumbnail(workspace:string,path:string,signal?:AbortSigna
     decoded.delete(key);decoded.set(key,cached);
     return Promise.resolve(cached);
   }
+  // A large preview also serves its row. Keep the stream alive if focus moves
+  // away while the row is still visible.
+  if(pixels===THUMB_PIXELS){
+    const largeKey=`${workspace}\n${PREVIEW_PIXELS}\n${path}`;
+    if(decoded.has(largeKey)||cache.has(largeKey)){
+      return loadStlThumbnail(workspace,path,signal,PREVIEW_PIXELS,priority,onPartial);
+    }
+  }
   const dismissed={error:'Preview dismissed'};
   if(signal?.aborted)return Promise.resolve(dismissed);
   const hit=cache.get(key);
   if(hit){hit.subscribe(signal,onPartial);if(priority)hit.promote();return hit.promise;}
+
+  // Promote the row and display it while the large preview reuses its meshes.
+  if(pixels===PREVIEW_PIXELS&&path.includes('#$native')){
+    const row=cache.get(`${workspace}\n${THUMB_PIXELS}\n${path}`);
+    if(row){
+      row.subscribe(signal,onPartial);
+      if(priority)row.promote();
+      return row.promise.then(result=>{
+        if(signal?.aborted||'error' in result)return result;
+        onPartial?.(result);
+        return loadStlThumbnail(workspace,path,signal,pixels,priority,onPartial);
+      });
+    }
+  }
 
   let resolve!:(result:Result)=>void;
   const promise=new Promise<Result>(done=>{resolve=done;});
@@ -192,9 +215,15 @@ function inheritedColor(element:Element):[number,number,number]{
 }
 
 /** Shaded quick-render of a project STL, showing `loading` while fetching and `fallback` on failure. */
-export function StlThumbnail({workspace,path,fallback,loading,onError,pixels=THUMB_PIXELS,priority=false}:{workspace:string;path:string;fallback:ReactNode;loading?:ReactNode;onError?:(message:string)=>void;pixels?:number;priority?:boolean}){
+type ThumbnailProps={workspace:string;path:string;fallback:ReactNode;loading?:ReactNode;onError?:(message:string)=>void;pixels?:number;priority?:boolean};
+
+export function StlThumbnail(props:ThumbnailProps){
+  return <ThumbnailImage key={`${props.workspace}\n${props.path}\n${props.pixels}`} {...props}/>;
+}
+
+function ThumbnailImage({workspace,path,fallback,loading,onError,pixels=THUMB_PIXELS,priority=false}:ThumbnailProps){
   const canvas=useRef<HTMLCanvasElement>(null);
-  const [thumb,setThumb]=useState<Thumb|null>(null);
+  const [thumb,setThumb]=useState<Thumb|null>(()=>cachedPreview(workspace,path,pixels));
   const [failed,setFailed]=useState(false);
   useEffect(()=>{
     let pending:AbortController|undefined;
@@ -220,7 +249,7 @@ export function StlThumbnail({workspace,path,fallback,loading,onError,pixels=THU
     refresh();
     return ()=>{pending?.abort();stop();};
   },[workspace,path,pixels,priority]);
-  useEffect(()=>{
+  useLayoutEffect(()=>{
     const node=canvas.current;if(!node||!thumb)return;
     const context=node.getContext('2d');if(!context)return;
     const [r,g,b]=inheritedColor(node);

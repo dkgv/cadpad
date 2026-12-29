@@ -11,8 +11,8 @@ use std::{
     time::SystemTime,
 };
 
-/// List rows and the large export preview. One build stores both.
-pub(crate) const SIZES: [u32; 2] = [80, 256];
+pub(crate) const ROW_SIZE: u32 = 80;
+const SIZES: [u32; 2] = [ROW_SIZE, 256];
 /// About 70 MB when every model has both sizes.
 const MAX_ENTRIES: usize = 1_000;
 
