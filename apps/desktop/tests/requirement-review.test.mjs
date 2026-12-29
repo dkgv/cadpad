@@ -300,15 +300,16 @@ test('review card: highlight, inferred marker, disabled Approve with reason, app
  const {createRoot}=await import('react-dom/client');
  const root=createRoot(document.getElementById('root'));
  const asks=[];
+ let refresh;
  const Harness=()=>{
   const catalog=m.useRequirementCatalog('proj');
+  refresh=catalog.refresh;
   const actions={busy:catalog.busy,agentBusy:false,run:catalog.run,approve:i=>void catalog.approve(i),remove:()=>{},start:()=>{},cancel:()=>{},ask:(p)=>{asks.push(p);},editWording:()=>{},replay:async()=>{}};
   return React.createElement('div',null,catalog.requirements.map(item=>React.createElement(m.RequirementCard,{key:item.id,info:item,actions})));
  };
  const error=console.error;console.error=()=>{};
  try{
   await act(async()=>root.render(React.createElement(Harness)));
-  await act(async()=>{await new Promise(r=>setTimeout(r,20));});
   const root_=document.getElementById('root');
   // Covered / inferred (marked inline) / not checked.
   assert.ok(root_.querySelector('.rq-prose .cov:not(.inf)'));
@@ -322,22 +323,21 @@ test('review card: highlight, inferred marker, disabled Approve with reason, app
   assert.equal(approve.disabled,false);
   // Disabled, with the reason shown, while an error exists or hashes are missing.
   current={...current,diagnostics:[{code:'E_BIND_PART_MISSING',severity:'error',at:'claims[0]',message:'Part frame not found',fix:null}]};
-  await act(async()=>{await new Promise(r=>setTimeout(r,2100));});
+  await act(async()=>{refresh();});
   const blocked=[...root_.querySelectorAll('button')].find(b=>b.textContent==='Approve');
   assert.equal(blocked.disabled,true);assert.match(root_.querySelector('#block-req-1').textContent,/Part frame not found/);
   assert.equal(blocked.getAttribute('aria-describedby'),'block-req-1');
   assert.equal(m.approveBlock(info({draft_hashes:null})).startsWith('The reviewed version is not available'),true);
   // An error with a fix offers Fix instead of a dead Approve, and sends the fix to the assistant.
   current={...current,diagnostics:[{code:'E_TYPE_KIND',severity:'error',at:'claims[0]',message:'frame (mount.py) and beam.stl are in different models',fix:{kind:'edit_source',description:'Create an assembly.',path:null,proposed:'# skeleton'}}]};
-  await act(async()=>{await new Promise(r=>setTimeout(r,2100));});
+  await act(async()=>{refresh();});
   assert.ok(![...root_.querySelectorAll('button')].some(b=>b.textContent==='Approve'));
   await act(async()=>{[...root_.querySelectorAll('button')].find(b=>b.textContent==='Fix').click();});
   assert.match(asks.at(-1),/ID req-1[\s\S]*Create an assembly\.[\s\S]*# skeleton/);
   // Approve sends exactly the reviewed hashes and the catalog fingerprint.
   current={...current,diagnostics:[]};
-  await act(async()=>{await new Promise(r=>setTimeout(r,2100));});
+  await act(async()=>{refresh();});
   await act(async()=>{[...root_.querySelectorAll('button')].find(b=>b.textContent==='Approve').click();});
-  await act(async()=>{await new Promise(r=>setTimeout(r,20));});
   const approval=calls.find(([command])=>command==='approve_requirement');
   assert.deepEqual(approval[1],{request:{workspace_id:'proj',expected_catalog:'cat-1',id:'req-1',hashes}});
   // Approved with no result yet: null last_result renders without throwing.
