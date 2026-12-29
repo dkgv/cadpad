@@ -1,3 +1,4 @@
+import {revisedVisibility} from './part-visibility';
 import {updateThumbnailRevision} from './stl-thumbnail';
 import {meshBytes,noteMeshBytes,reclaimHiddenMeshes,releaseMesh,trackMesh} from './mesh-residency';
 import {ComposerImages} from './chat-image';
@@ -1951,7 +1952,23 @@ export function App({host}:{host?:SessionHost}={}) {
       return()=>{active=false;releaseMesh(viewport);viewer.current=null;viewport.dispose();};
     }catch(error){viewer.current=null;setStartupError([graphicsHelp(),message(error)].filter(Boolean).join(' '));return()=>{active=false;};}
   },[viewportAttempt]);
-  useEffect(()=>{const retained=project&&viewer.current?.sceneState(project.workspace_id,project.revision);displayRetry.current=false;setHidden(new Set(retained?.hidden||[]));setSelection(intendedSelection(project)||retained?.selection||null);if(cameraIntent.current&&(cameraIntent.current.workspace!==project?.workspace_id||cameraIntent.current.revision!==project?.revision))cameraIntent.current=null;},[project?.workspace_id,project?.revision]);
+  // A model tab stays on one model, even when its source file is renamed.
+  const modelKey=project?JSON.stringify([project.workspace_id,host?.modelEntry?null:project.model_entry??null]):'';
+  const visibilityModel=useRef<{key:string;ids:string[]} | null>(null);
+  useEffect(()=>{
+    const retained=project&&viewer.current?.sceneState(project.workspace_id,project.revision);
+    displayRetry.current=false;
+    const previous=visibilityModel.current;
+    const ids=project?.model.parts.map(part=>part.instance_id)??[];
+    visibilityModel.current=project?{key:modelKey,ids}:null;
+    if(project&&previous?.key===modelKey){
+      applyVisibility(revisedVisibility(previous.ids,ids,hiddenIntent.current),true);
+    }else{
+      setHidden(new Set(retained?.hidden||[]));
+    }
+    setSelection(intendedSelection(project)||retained?.selection||null);
+    if(cameraIntent.current&&(cameraIntent.current.workspace!==project?.workspace_id||cameraIntent.current.revision!==project?.revision))cameraIntent.current=null;
+  },[modelKey,project?.revision]);
   useEffect(() => {
     const viewport=viewer.current;
     if(viewport)trackMesh(viewport,!host||host.visible);
@@ -1969,8 +1986,6 @@ export function App({host}:{host?:SessionHost}={}) {
     if(viewport.hasScene(project.workspace_id,project.revision)&&viewStatus?.phase==='ready'&&viewStatus.workspace===project.workspace_id&&viewStatus.revision===project.revision&&viewStatus.generation===project.display_generation){noteMeshBytes(viewport,incoming);return;}
     reclaimHiddenMeshes(incoming,viewport);
     status('loading');
-    // A model tab stays on one model, even when its source file is renamed.
-    const modelKey=JSON.stringify([project.workspace_id,host?.modelEntry?null:project.model_entry??null]);
     viewport.keepCameraOnNextLoad(viewedModel.current===modelKey);
     viewport.load(model,project.revision,handle=>invoke<ArrayBuffer>('artifact',{
       workspace:project.workspace_id,revision:project.revision,handle,
