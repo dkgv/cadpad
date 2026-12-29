@@ -210,7 +210,11 @@ async fn serve_session(
         return Ok(());
     }
     let session_id = uuid::Uuid::new_v4().to_string();
-    let actor = format!("external:{client_name}:{session_id}");
+    let turn = shared.core.cli_turn(&client_name);
+    let (actor, client_name) = match &turn {
+        Some(turn) => (turn.actor.clone(), turn.label.clone()),
+        None => (format!("external:{client_name}:{session_id}"), client_name),
+    };
     let (disconnect, mut disconnected) = watch::channel(false);
     let mut sessions = shared.sessions.lock().await;
     while sessions.len() >= 256 {
@@ -263,9 +267,16 @@ async fn serve_session(
                 if id<=last_id{break;}last_id=id;
                 if let Some(session)=shared.sessions.lock().await.get_mut(&session_id){session.info.calls+=1;}
                 let core=shared.core.clone();let actor=actor.clone();let writer=writer.clone();
+                let turn = turn.clone();
                 requests.spawn(async move{
                     let result=match request{
-                        Request::Call{name,arguments,..}=>core.dispatch(&ToolContext{actor},&name,arguments).await,
+                        Request::Call{name,arguments,..}=>{
+                            let result = core.dispatch(&ToolContext{actor},&name,arguments).await;
+                            if let (Some(turn), Ok(reply), "open_native_model" | "create_native_model") = (turn, &result, name.as_str()) {
+                                turn.record_open(reply);
+                            }
+                            result
+                        },
                         Request::Artifact{workspace,revision,handle,..}=>{
                             match core.ensure_actor_active(&actor){Ok(())=>core.export_resource(&actor,&workspace,&revision,&handle,None).await,Err(error)=>Err(error)}
                         },
@@ -291,7 +302,10 @@ async fn serve_session(
             }
         }
     }
-    shared.core.revoke_actor(&actor).await;
+    // A CLI can reconnect. The agent revokes its actor at turn end.
+    if turn.is_none() {
+        shared.core.revoke_actor(&actor).await;
+    }
     // Let dispatcher transactions finish their atomic persistence boundary.
     // Actor revocation cancels native work and rejects any late build request.
     while requests.join_next().await.is_some() {}

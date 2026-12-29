@@ -2258,7 +2258,12 @@ impl AgentService {
                     .project_directory(&model_workspace)
                     .await
                     .ok();
-                let client_name = format!("Cadpad · {}", settings.backend.label());
+                let client_name = self.inner.core.register_cli_turn(cadpad_core::actors::CliTurn {
+                    actor: turn.actor.clone(),
+                    label: format!("Cadpad · {}", settings.backend.label()),
+                    workspace: model_workspace.clone(),
+                    opened: opened.clone(),
+                });
                 let captured = Arc::new(Mutex::new(None::<String>));
                 let (drive_result, cli_usage) = loop {
                     let launch = cli::spawn(cli::LaunchRequest {

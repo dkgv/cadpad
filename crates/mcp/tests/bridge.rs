@@ -492,3 +492,31 @@ async fn tool_catalog_publishes_execution_policy_limits_and_examples() {
     assert!(build.meta.is_none());
     assert!(build.annotations.is_none());
 }
+
+#[tokio::test]
+async fn cli_connections_share_only_the_registered_turn_actor() {
+    let temp = tempfile::tempdir().unwrap();
+    let core = Core::open(temp.path().join("app"), config()).await.unwrap();
+    let app = AppServer::start(core.clone(), temp.path().join("mcp"))
+        .await
+        .unwrap();
+    let actor = "builtin:turn";
+    let name = core.register_cli_turn(cadpad_core::actors::CliTurn {
+        actor: actor.into(),
+        label: "Cadpad CLI".into(),
+        workspace: "target".into(),
+        opened: Default::default(),
+    });
+    let connect = |name| Client::connect(app.connection_file(), name);
+    let first = connect(&name).await.unwrap();
+    assert_eq!(first.actor, actor);
+    drop(first);
+    let second = connect(&name).await.unwrap();
+    assert_eq!(second.actor, actor);
+    assert_ne!(connect("Cadpad CLI").await.unwrap().actor, actor);
+    core.ensure_actor_active(actor).unwrap();
+    core.revoke_actor(actor).await;
+    assert_ne!(connect(&name).await.unwrap().actor, actor);
+    assert!(second.call("get_project", json!({})).await.is_err());
+    app.shutdown().await;
+}

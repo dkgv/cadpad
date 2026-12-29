@@ -3007,3 +3007,60 @@ async fn agent_reserves_a_tool_free_answer_near_the_turn_limit() {
     assert_eq!(finished.usage.total(), 127_100);
     assert_eq!(finished.usage.turn_budget, Some(140_000));
 }
+
+#[tokio::test]
+async fn cli_model_edits_are_reviewable_by_turn() {
+    let Some(native) = native_config() else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let core = Core::open(temp.path().join("core"), native).await.unwrap();
+    let assembly = linked_assembly(&core, temp.path()).await;
+    let app = cadpad_mcp::AppServer::start(core.clone(), temp.path().join("mcp"))
+        .await
+        .unwrap();
+    let actor = "builtin:edit";
+    let opened = cadpad_agent::runner::OpenedWorkspaces::default();
+    let name = core.register_cli_turn(cadpad_core::actors::CliTurn {
+        actor: actor.into(),
+        label: "Cadpad CLI".into(),
+        workspace: assembly.view.clone(),
+        opened: opened.clone(),
+    });
+    let client = cadpad_mcp::Client::connect(app.connection_file(), &name)
+        .await
+        .unwrap();
+    let pin = client
+        .call(
+            "open_native_model",
+            json!({
+                "workspace_id":assembly.project,"path":"parts/pin.cadpad"
+            }),
+        )
+        .await
+        .unwrap();
+    let ws = pin["workspace_id"].as_str().unwrap();
+    let before = opened.lock().unwrap()[ws].clone();
+    assert_eq!(before, pin["revision"]);
+    let draft = client
+        .call(
+            "edit_native",
+            json!({
+                "workspace_id":ws,"revision":before,"document_digest":pin["document_digest"],
+                "edit":{"kind":"update_feature","part":"part:pin","feature":"feat:body",
+                    "params":{"size":[10,10,30]}}
+            }),
+        )
+        .await
+        .unwrap();
+    let result = client.call("build", json!({
+        "workspace_id":ws,"expected_base_revision":before,"draft_id":draft["draft_id"],"wait_ms":30000
+    })).await.unwrap();
+    assert_eq!(result["state"], "succeeded", "{result}");
+    core.revoke_actor(actor).await;
+    assert!(core.changed_by(ws, actor).await.unwrap());
+    let change = core.component_change(ws, actor, &before).await.unwrap();
+    assert!(core.open_model_without(ws, &change.after, actor).await.unwrap().is_some());
+    assert!(!core.changed_by(ws, "builtin:another").await.unwrap());
+    app.shutdown().await;
+}
