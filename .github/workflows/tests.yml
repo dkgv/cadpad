@@ -1,24 +1,9 @@
 name: Tests
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
-    paths:
-      - 'crates/**'
-      # The desktop sources, tests and package files trigger the ui and viewer
-      # jobs (M01), not only the Tauri shell.
-      - 'apps/desktop/**'
-      - 'packages/**'
-      - 'package.json'
-      - 'package-lock.json'
-      - 'fixtures/**'
-      - 'docs/**'
-      - 'scripts/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.github/workflows/tests.yml'
-      - '.github/workflows/rust-tests.yml'
-      - '.config/nextest.toml'
   pull_request:
     branches: [main]
     paths:
@@ -40,7 +25,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: tests-${{ github.ref }}
+  group: tests-${{ github.event_name }}-${{ github.event_name == 'push' && github.run_id || github.ref }}
   # A newer push to a pull request supersedes its older run. Runs on main
   # always finish so every commit keeps its own result.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
