@@ -84,7 +84,7 @@ pub(super) fn command(
     let temporary = cache.join(".sandbox-tmp");
     std::fs::create_dir_all(&home)?;
     std::fs::create_dir_all(&temporary)?;
-    let mut command = Command::new(&roots.executable);
+    let mut command = Command::new(crate::platform::plain_path(&roots.executable));
     command.env_clear().current_dir(&cache);
     #[cfg(target_os = "linux")]
     command
@@ -123,13 +123,13 @@ pub(crate) fn guardian_args(
     let roots = roots(config, cache, source)?;
     let mut args = vec![
         "--sandbox-runtime".into(),
-        roots.runtime.into_os_string(),
+        crate::platform::plain_path(&roots.runtime).into_os_string(),
         "--sandbox-cache".into(),
-        roots.cache.into_os_string(),
+        crate::platform::plain_path(&roots.cache).into_os_string(),
     ];
     if let Some(source) = roots.source {
         args.push("--sandbox-source".into());
-        args.push(source.into_os_string());
+        args.push(crate::platform::plain_path(&source).into_os_string());
     }
     Ok(args)
 }

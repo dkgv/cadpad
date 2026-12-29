@@ -631,14 +631,18 @@ fn run() -> io::Result<i32> {
     let container = match (&options.runtime, &options.cache, &options.source) {
         (None, None, None) => None,
         (Some(_), Some(cache), _) => {
-            let container = Container::for_cache(cache)?;
-            grant_roots(&container, &options, cache)?;
+            let container = Container::for_cache(cache)
+                .map_err(|e| io::Error::new(e.kind(), format!("derive sandbox identities: {e}")))?;
+            grant_roots(&container, &options, cache)
+                .map_err(|e| io::Error::new(e.kind(), format!("grant sandbox access: {e}")))?;
             Some(container)
         }
         _ => return Err(invalid("Incomplete sandbox roots")),
     };
     let job = Job::new(options.limits, container.is_some())?;
-    let child = spawn(&options, container.as_ref(), &job)?;
+    let child = spawn(&options, container.as_ref(), &job).map_err(|e| {
+        io::Error::new(e.kind(), format!("start worker {:?}: {e}", options.command[0]))
+    })?;
     let process = child.process.as_raw_handle();
     let waited = [process as HANDLE, parent.as_raw_handle() as HANDLE];
     let report = loop {
