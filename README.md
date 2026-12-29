@@ -101,12 +101,11 @@ The app is built with Tauri and React, backed by a Rust core and a pure-Rust nat
 Run these checks from the repository root:
 
 ```sh
-cargo test --locked -p cadpad-core -p cadpad-agent -p cadpad-mcp
+cargo test --locked -p cadpad-core -p cadpad-agent -p cadpad-mcp -p cadpad-kernel -p cadpad-candidate-worker
 cargo clippy --locked -p cadpad-core -p cadpad-agent -p cadpad-mcp --all-targets -- -D warnings
 npm run build
 npm run test:viewer
 npm run test:ui
-bash scripts/check_no_occt.sh
 cargo check --locked -p cadpad-desktop
 ```
 

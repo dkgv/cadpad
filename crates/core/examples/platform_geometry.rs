@@ -1,6 +1,5 @@
 //! Builds every native model below a folder on its own and prints one JSON line
-//! per model with the worker's full reply. Run it on two systems and compare the
-//! outputs with scripts/compare_geometry.py.
+//! per model with the worker's full reply. Run it on two systems to compare outputs.
 //! Usage: platform_geometry <folder> [number of models to skip]
 use cadpad_core::{
     native::project,

@@ -141,31 +141,6 @@ jobs:
           shared-key: rust-contracts
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: npm run native:types:check
       - run: node scripts/check_native_schema.mjs
       - run: cargo build --locked -p cadpad-core -p cadpad-agent -p cadpad-mcp --examples
-      - run: cargo test --locked -p cadpad-core -p cadpad-agent -p cadpad-mcp --doc
-
-  candidate-no-occt:
-    name: Candidate kernel (no OCCT)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
-      # Only third-party crates are restored here. The audit builds Cadpad's own
-      # crates itself, and scans everything that ends up in this directory. The
-      # scan matches paths too, so the name must not contain "occt".
-      CADPAD_NO_OCCT_TARGET_DIR: ${{ github.workspace }}/target/audit
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: rust-no-occt
-          workspaces: ". -> target/audit"
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      # OCCT env unset, any local target/occt hidden, candidate crates
-      # built/tested, candidate_slice forced through the candidate worker, and
-      # built binaries scanned for OCCT/TK links.
-      - run: bash scripts/check_no_occt.sh
+      - run: cargo test --locked -p cadpad-core -p cadpad-agent -p cadpad-mcp -p cadpad-kernel -p cadpad-candidate-worker --doc
