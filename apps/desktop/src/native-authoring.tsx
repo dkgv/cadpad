@@ -1,7 +1,7 @@
 import React,{useContext,useEffect,useMemo,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
 import {invoke} from '@tauri-apps/api/core';
-import {NativeParts,NativeExplorerHosts,copiesText,fileName,linkedFile,otherCopies,partGroups,type NativeOccurrenceRow,type NativePartRow,type NativeSelection,type NativeStep} from './native-parts';
+import {NativeParts,NativeExplorerHosts,copiesText,fileName,linkedTarget,otherCopies,partGroups,type NativeOccurrenceRow,type NativePartRow,type NativeSelection,type NativeStep} from './native-parts';
 import {ParameterControl} from './parameter-control';
 import {modelLevelParameters,parameterGroups,parameterScopes,parameterTargets,type ParameterGroup,type ParameterTarget} from './native-parameter-scope';
 import {
@@ -295,6 +295,7 @@ export function NativeFeatureTree({document,disabled,failedFeature,failureMessag
 export type NativeDocumentParameter={value:number;unit?:string;minimum?:number|null;maximum?:number|null;description?:string;expression?:string|null};
 type NativeDocumentReply={
   document:NativeDocument;document_digest:string;linkable_files?:string[];source_placements?:NativeDocument['sourcePlacements'];
+  component_sources?:Record<string,{path:string;part:string}>;
   parts_list?:unknown;assembly?:unknown;plan?:unknown;
   parameters?:Record<string,NativeDocumentParameter>|null;
 };
@@ -364,22 +365,36 @@ export function nativeStepPlan(document:NativeDocument):NativeStepPlan{
   return {steps,bindings};
 }
 
-function nativePartRows(document:NativeDocument,listed:PartsListRow[]):NativePartRow[]{
+function nativePartRows(document:NativeDocument,listed:PartsListRow[],sources?:NativeDocumentReply['component_sources']):NativePartRow[]{
   // Copies of one placement get ids like `placement[1]`; the document has only the base id.
   const placementParent=(id:string)=>document.occurrences?.find(item=>item.id===id.split('[')[0])?.parent;
-  if(listed.length)return listed.map(row=>({
-    ...partGroups(row.occurrence_id??row.instance_id,row.name,placementParent),
-    instance_id:row.instance_id,name:row.name,
-    parent:document.occurrences?.find(item=>item.id===(row.occurrence_id??row.instance_id))?.parent,
-    occurrenceId:row.occurrence_id??row.instance_id,accuracy:row.accuracy==='mesh'?'mesh':'exact',
-    shared:row.kind==='shared'?row.shared_instances:1,
-    detail:`${partsKindText(row)} ${partsQuantityText(row)}`,
-  }));
+  const sourceOf=(id:string,placement?:string|null):NativePartRow['source']=>{
+    const source=sources?.[id];
+    const occurrence=placement?.split('/').pop();
+    if(source)return {path:source.path,definition:source.part,instances:occurrence?[occurrence]:[]};
+    const part=document.parts.find(item=>item.id===id);
+    if(!part)return undefined;
+    if(!part.link)return null;
+    return {path:part.link.path,instances:part.link.part?[part.link.part]:[]};
+  };
+  if(listed.length)return listed.map(row=>{
+    return {
+      definitionId:row.definition_id,
+      source:sourceOf(row.definition_id,row.occurrence_id),
+      ...partGroups(row.occurrence_id??row.instance_id,row.name,placementParent),
+      instance_id:row.instance_id,name:row.name,
+      parent:document.occurrences?.find(item=>item.id===(row.occurrence_id??row.instance_id))?.parent,
+      occurrenceId:row.occurrence_id??row.instance_id,accuracy:row.accuracy==='mesh'?'mesh':'exact',
+      shared:row.kind==='shared'?row.shared_instances:1,
+      detail:`${partsKindText(row)} ${partsQuantityText(row)}`,
+    };
+  });
   if(document.occurrences?.length)return document.occurrences.map(occurrence=>({
+    definitionId:occurrence.part,source:sourceOf(occurrence.part,occurrence.id),
     instance_id:occurrence.id,parent:occurrence.parent,name:occurrence.name,accuracy:'exact',
     shared:document.occurrences!.filter(item=>item.part===occurrence.part).length,
   }));
-  return document.parts.map(part=>({instance_id:part.id,name:part.name,accuracy:'exact'}));
+  return document.parts.map(part=>({instance_id:part.id,source:sourceOf(part.id),name:part.name,accuracy:'exact'}));
 }
 
 function nativeOccurrenceRows(document:NativeDocument,listed:PartsListRow[]):NativeOccurrenceRow[]{
@@ -444,13 +459,14 @@ export function NativeAuthoring({workspace,revision,selectedInstances=[],disable
   /** Commit a document parameter through the typed parameter command. */
   onParameter?:(name:string,value:number,unit:string)=>void;
 }){
-  const emptyState=()=>({workspace,revision,document:null as NativeDocument|null,digest:'',partsList:[] as PartsListRow[],assembly:null as AssemblyReport|null,parameters:{} as Record<string,NativeDocumentParameter>});
+  const emptyState=()=>({workspace,revision,document:null as NativeDocument|null,sources:undefined as NativeDocumentReply['component_sources'],digest:'',partsList:[] as PartsListRow[],assembly:null as AssemblyReport|null,parameters:{} as Record<string,NativeDocumentParameter>});
   const readReply=(workspace:string,revision:string,reply:NativeDocumentReply)=>{
     const partsList=partsListRows(reply);
     return {
       workspace,revision,
       document:{...reply.document,sourcePlacements:reply.source_placements},
       digest:reply.document_digest,
+      sources:reply.component_sources,
       partsList,
       assembly:readAssemblyReport(reply.assembly!==undefined?{assembly:reply.assembly}:reply.plan??reply),
       parameters:reply.parameters&&typeof reply.parameters==='object'?reply.parameters:{},
@@ -473,7 +489,7 @@ export function NativeAuthoring({workspace,revision,selectedInstances=[],disable
   const [hiddenParts,setHiddenParts]=useState<Set<string>>(()=>new Set());
   const hosts=useContext(NativeExplorerHosts);
   const stepPlan=useMemo(()=>document?nativeStepPlan(document):{steps:[] as NativeStep[],bindings:{}}, [document]);
-  const parts=useMemo(()=>document?nativePartRows(document,partsList):[], [document,partsList]);
+  const parts=useMemo(()=>document?nativePartRows(document,partsList,docState.sources):[], [document,partsList,docState.sources]);
   const occurrences=useMemo(()=>document?nativeOccurrenceRows(document,partsList):[], [document,partsList]);
   const selectedInstance=selection?.kind==='part'?selection.id:selection?.instance;
   /** The part row of a canvas instance; the canvas may name it by id or by name. */
@@ -575,10 +591,7 @@ export function NativeAuthoring({workspace,revision,selectedInstances=[],disable
     const match=parts.find(part=>part.instance_id===lost.id)??parts[0];
     if(match)selectPart(match.instance_id);
   };
-  const openDefinition=(occurrence:NativeOccurrenceRow)=>{
-    const file=linkedFile(occurrence);
-    if(file)onOpenModel?.(file,'$native');
-  };
+  const jumpToModel=hosts?.jumpToModel??(onOpenModel?({path}:{path:string})=>onOpenModel(path,'$native'):undefined);
   const separate=(occurrence:NativeOccurrenceRow)=>{
     const suffix=typeof crypto!=='undefined'&&'randomUUID' in crypto?crypto.randomUUID():Date.now().toString(36);
     onEdit({document_digest:digest,edit:{kind:'make_independent',occurrence:occurrence.id,new_part:`part:${suffix}`,new_name:occurrence.name}});
@@ -749,12 +762,13 @@ export function NativeAuthoring({workspace,revision,selectedInstances=[],disable
   };
   const selectedRow=parts.find(part=>part.instance_id===selectedInstance);
   const selectedOccurrence=selectedRow&&occurrences.find(item=>item.id===(selectedRow.occurrenceId??selectedRow.instance_id)||item.name===selectedRow.name);
-  const selectedFile=selectedOccurrence?linkedFile(selectedOccurrence):null;
+  const selectedTarget=selectedRow&&linkedTarget(selectedRow,hosts);
+  const selectedFile=selectedTarget?.path;
   const selectedCopies=selectedOccurrence?otherCopies(selectedOccurrence,occurrences):[];
   const sharingNote=selectedOccurrence&&(selectedFile||selectedCopies.length>0)&&<div className="native-sharing-note" role="note">
     <span>{selectedFile?`This part comes from ${fileName(selectedFile)}. Edit it there to change it everywhere it is used.`
       :`Same part as ${copiesText(selectedCopies)}. Changes apply to all of them.`}</span>
-    {selectedFile?onOpenModel&&<button type="button" disabled={disabled} onClick={()=>openDefinition(selectedOccurrence)}>Open {fileName(selectedFile)}</button>
+    {selectedTarget?jumpToModel&&<button type="button" disabled={disabled} onClick={()=>jumpToModel(selectedTarget)}>Jump to {selectedRow?.label??selectedOccurrence.name}</button>
       :<button type="button" disabled={disabled} title="Gives this copy its own shape and values. Undo brings it back." onClick={()=>separate(selectedOccurrence)}>Edit only this one</button>}
   </div>;
   const parametersNode=<section className="native-parameters" aria-label={selectedPart?'Selected part parameters':'Native parameters'}>
@@ -820,7 +834,7 @@ export function NativeAuthoring({workspace,revision,selectedInstances=[],disable
         const focused=hiddenParts.size>0&&!hiddenParts.has(instance)&&others.every(id=>hiddenParts.has(id));
         applyHidden(focused?new Set():new Set(others));
       }}
-      onOpenDefinition={openDefinition}
+      onJumpToModel={jumpToModel}
       onSeparate={separate}
       onRepairSelection={repairSelection}
     />

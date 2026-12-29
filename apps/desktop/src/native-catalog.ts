@@ -324,35 +324,42 @@ const MODEL_KINDS=new Set(['geometry_candidate','part','assembly','model_file'])
 const CAD_KINDS=new Set(['geometry_candidate','part','assembly']);
 const isCadpadPath=(path:string)=>path.toLocaleLowerCase().endsWith('.cadpad');
 
-/** File that defines `id` in `file`, following links to other model files. */
-function partSource(files:ReadonlyMap<string,SourceFileLike>,file:string,id:string,depth=0):string{
-  const list=files.get(file)?.native?.part_list??[];
-  const exact=list.find(part=>part.id===id);
-  // Parts of a linked whole file are addressed as `alias/part`.
-  const [alias,...rest]=id.split('/');
-  const link=(exact??list.find(part=>part.id===alias))?.link;
-  if(!link||depth>32)return file;
-  const target=normalize(link.path),inner=(exact?'':rest.join('/'))||link.part;
-  return inner?partSource(files,target,inner,depth+1):target;
-}
+export type ModelTarget={path:string;instances:string[];definition?:string};
 
-/**
- * Model file behind a placement of the open model `entry`, or null when it is
- * defined in `entry` itself or not in the project. `id` is an occurrence id;
- * placed whole models nest as `placement/child`, and copies end in `[n]`.
- */
-export function placedModelFile(files:readonly SourceFileLike[],entry:string,id:string):string|null{
-  const byPath=new Map(files.map(file=>[normalize(file.path),file]));
+/** Follow whole-model placements and part links, keeping IDs local to the destination. */
+export function placedModelTarget(files:readonly SourceFileLike[],entry:string,id:string):ModelTarget|null{
+  const byPath=new Map(files.map(file=>[normalize(file.path),file.native]));
   const start=normalize(entry);
-  let current=start;
-  const segments=id.split('/');
-  for(const [index,segment] of segments.entries()){
+  let path=start,instances:string[]=[];
+  const visited=new Set<string>();
+  for(const segment of id.split('/')){
+    const meta=byPath.get(path);
     const base=segment.replace(/\[\d+\]$/,'');
-    const placed=byPath.get(current)?.native?.occurrences?.find(item=>item.id===segment||item.id===base);
-    if(placed?.part)current=partSource(byPath,current,placed.part);
-    else if(index<segments.length-1)return null;
+    const placed=meta?.occurrences?.find(item=>item.id===segment)??meta?.occurrences?.find(item=>item.id===base);
+    let partId=placed?.part??base;
+    instances=[segment,...(placed?.name?[placed.name]:[])];
+    while(partId){
+      const key=JSON.stringify([path,partId]);
+      if(visited.has(key))return null;
+      visited.add(key);
+      const source=byPath.get(path);
+      const exact=source?.part_list?.find(part=>part.id===partId);
+      const [alias,...rest]=partId.split('/');
+      const link=(exact??source?.part_list?.find(part=>part.id===alias))?.link;
+      if(!link){
+        if(!placed||!instances.length){
+          const copies=source?.occurrences?.filter(item=>item.part===partId)??[];
+          instances.push(...copies.flatMap(item=>item.name?[item.id,item.name]:[item.id]));
+        }
+        instances.push(partId,...(exact?.name?[exact.name]:[]));
+        break;
+      }
+      path=normalize(link.path);
+      instances=[];
+      partId=(!exact&&rest.join('/'))||link.part||'';
+    }
   }
-  return current!==start&&byPath.has(current)?current:null;
+  return path!==start&&byPath.has(path)?{path,instances:[...new Set(instances)]}:null;
 }
 
 /** Plain label for a named native output: supplied name, else a humanised id. */

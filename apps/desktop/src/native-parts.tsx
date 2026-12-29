@@ -1,3 +1,5 @@
+import {focusedInstance} from './part-focus';
+import type {ModelTarget} from './native-catalog';
 /**
  * Parts of the open native model (U07/U08), drawn as rows under the model in the
  * Models tree. Parts and viewport picks stay in sync in both directions; repeated
@@ -12,7 +14,7 @@ import {useContextMenu,type ContextMenuItem} from './context-menu';
 export type NativeStep={id:string;name:string;kind:'feature'|'generator'|'imported'};
 /** A model file placed inside this one; its parts are listed under it. */
 export type NativePartGroup={id:string;name:string;/** Part this placement is attached to. */parent?:string};
-export type NativePartRow={instance_id:string;parent?:string;occurrenceId?:string;name:string;accuracy:'exact'|'mesh';step?:string;
+export type NativePartRow={instance_id:string;definitionId?:string;source?:ModelTarget|null;parent?:string;occurrenceId?:string;name:string;accuracy:'exact'|'mesh';step?:string;
   /** Occurrences that share this part's definition, this one included. */
   shared?:number;
   /** Plain-language kind and measured quantity, shown as the row tooltip. */
@@ -35,10 +37,13 @@ export const NativeExplorerHosts=createContext<{parts?:HTMLElement|null;selectio
   revealParts?:()=>void;
   /** Holds a function that shows the selected part's row, returning false when no part is selected. */
   revealSelected?:React.RefObject<(()=>boolean)|null>;
+  activeEntry?:string;
   /** Model file a placed part or group comes from; null when it belongs to the open model. */
-  modelFileOf?:(occurrence:string)=>string|null;
-  /** Shows a model file in the Models tree without opening it. */
-  jumpToModel?:(path:string)=>void;
+  modelTargetOf?:(occurrence:string)=>ModelTarget|null;
+  /** Reveal and open the model, focusing the clicked part. */
+  jumpToModel?:(target:ModelTarget)=>void;
+  partJump?:ModelTarget|null;
+  finishPartJump?:()=>void;
   /** The focused model is still opening; its parts are temporarily unavailable. */
   opening?:boolean}|null>(null);
 
@@ -97,10 +102,13 @@ export function otherCopies(occurrence:NativeOccurrenceRow,occurrences:NativeOcc
   return occurrences.filter(row=>row.id!==occurrence.id&&key(row)===key(occurrence));
 }
 
-/** The file a part is linked from, or null for a part defined in this model. */
-export function linkedFile(occurrence:NativeOccurrenceRow){
-  const {file}=occurrence.definition;
-  return file.toLocaleLowerCase().endsWith('.cadpad')?file:null;
+/** A known local definition must never fall back to a placement or display name. */
+export function linkedTarget(part:NativePartRow,hosts:React.ContextType<typeof NativeExplorerHosts>){
+  if(part.source===null)return null;
+  const target=part.source??hosts?.modelTargetOf?.(part.occurrenceId??part.instance_id);
+  const pathKey=(path:string)=>path.replaceAll('\\','/').replace(/^\.\//,'');
+  if(!target||hosts?.activeEntry&&pathKey(target.path)===pathKey(hosts.activeEntry))return null;
+  return target;
 }
 export const fileName=(path:string)=>path.split('/').pop()||path;
 
@@ -116,7 +124,7 @@ const sameSelection=(left:NativeSelection|null,right:NativeSelection|null)=>{
 
 export function NativeParts({
   revision,parts,steps=[],occurrences=[],hidden,selected,selectedInstances=[],picked,disabled,footer,
-  definitionFor,onRename,onSelectPart,onClearSelection,onToggleVisibility,onHiddenChange,onShowAll,onIsolate,onOpenDefinition,onSeparate,onRepairSelection,
+  definitionFor,onRename,onSelectPart,onClearSelection,onToggleVisibility,onHiddenChange,onShowAll,onIsolate,onJumpToModel,onSeparate,onRepairSelection,
 }:{
   /** Model revision; a new revision keeps the selection while the id still exists. */
   revision:string;
@@ -143,7 +151,7 @@ export function NativeParts({
   onHiddenChange?:(hidden:Set<string>)=>void;
   onShowAll:()=>void;
   onIsolate:(instance:string)=>void;
-  onOpenDefinition?:(occurrence:NativeOccurrenceRow)=>void;
+  onJumpToModel?:(target:ModelTarget)=>void;
   /** Give one copy of a shared part its own shape and values. */
   onSeparate?:(occurrence:NativeOccurrenceRow)=>void;
   onRepairSelection?:(selection:NativeSelection)=>void;
@@ -190,6 +198,16 @@ export function NativeParts({
     if(selectedPart)revealPart(selectedPart,false);
     // Only a new selection reveals; a rebuild keeps rows the user collapsed since.
   },[selectedPart]);
+  const partJump=hosts?.partJump;
+  useEffect(()=>{
+    if(!partJump||!parts.length)return;
+    const id=focusedInstance(partJump,parts);
+    if(id){
+      revealPart(id,true);
+      setRevealRequest(value=>value+1);
+    }
+    hosts?.finishPartJump?.();
+  },[partJump,parts]);
   const revealSelected=hosts?.revealSelected;
   useEffect(()=>{
     if(!revealSelected)return;
@@ -217,24 +235,23 @@ export function NativeParts({
 
   const occurrenceOf=(part:NativePartRow)=>occurrences.find(item=>item.id===part.instance_id||item.name===part.name);
 
-  const jumpItems=(occurrence:string):ContextMenuItem[]=>{
-    const file=hosts?.modelFileOf?.(occurrence),jump=hosts?.jumpToModel;
-    return file&&jump?[{label:`Jump to ${fileName(file)}`,onSelect:()=>{onClearSelection?.();jump(file);}}]:[];
+  const jumpItems=(name:string,target?:ModelTarget|null):ContextMenuItem[]=>{
+    const jump=hosts?.jumpToModel??onJumpToModel;
+    return target&&jump?[{label:`Jump to ${name}`,disabled,onSelect:()=>{onClearSelection?.();jump(target);}}]:[];
   };
   const partMenu=(part:NativePartRow):ContextMenuItem[]=>{
     const isHidden=hidden.has(part.instance_id);
     const focused=!isHidden&&hidden.size>0&&parts.every(item=>item.instance_id===part.instance_id||hidden.has(item.instance_id));
     const occurrence=occurrenceOf(part);
-    const file=occurrence?linkedFile(occurrence):null;
+    const target=linkedTarget(part,hosts);
     return [
       ...(definitionFor?.(part)&&onRename?[{label:'Rename definition…',disabled,onSelect:()=>setRenaming(part.instance_id)}]:[]),
       {label:focused?'Unfocus':'Isolate',disabled,onSelect:()=>focused?onShowAll():onIsolate(part.instance_id)},
       ...(focused?[]:[{label:isHidden?'Show':'Hide',disabled,onSelect:()=>onToggleVisibility(part.instance_id)}]),
       ...(hidden.size?[{label:'Show all parts',disabled,onSelect:onShowAll}]:[]),
       'separator',
-      ...jumpItems(part.occurrenceId??part.instance_id),
-      ...(occurrence&&file&&onOpenDefinition?[{label:`Open ${fileName(file)}`,disabled,onSelect:()=>onOpenDefinition(occurrence)}]:[]),
-      ...(occurrence&&!file&&onSeparate&&otherCopies(occurrence,occurrences).length?[{label:'Separate from Other Copies',disabled,onSelect:()=>onSeparate(occurrence)}]:[]),
+      ...jumpItems(part.label??part.name,target),
+      ...(occurrence&&!target&&onSeparate&&otherCopies(occurrence,occurrences).length?[{label:'Separate from Other Copies',disabled,onSelect:()=>onSeparate(occurrence)}]:[]),
     ];
   };
 
@@ -266,7 +283,7 @@ export function NativeParts({
       ...(onHiddenChange&&!focused?[{label:isHidden?'Show':'Hide',disabled,onSelect:toggleHidden}]:[]),
       ...(hidden.size?[{label:'Show all parts',disabled,onSelect:onShowAll}]:[]),
       'separator',
-      ...jumpItems(group.id),
+      ...jumpItems(group.name,hosts?.modelTargetOf?.(group.id)),
     ];
     rows.push(<li key={node.key} className={`native-row native-part native-part-group${!open&&holdsSelection.has(node.key)?' has-selection':''}${isHidden?' is-hidden':''}`} style={{paddingLeft:depth*12}}
       onContextMenu={event=>menu.open(event,`Actions for ${path}`,items)}>

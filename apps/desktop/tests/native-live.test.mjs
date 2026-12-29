@@ -11,7 +11,7 @@ import React,{act} from 'react';
 
 const directory=await mkdtemp(path.join(process.cwd(),'target/native-live-'));
 const result=await build({
-  stdin:{contents:"export {ProjectExplorer} from './explorer';export {QuickModelSelector} from './quick-model';export {NativeAuthoring,nativeStepPlan} from './native-authoring';export {NativeParts,partGroups} from './native-parts';export {resetSourceCatalogCache} from './source-catalog';export {resetProjectFileWatches} from './project-files';",
+  stdin:{contents:"export {requestPartFocus,takePartFocus} from './part-focus';export {ProjectExplorer} from './explorer';export {QuickModelSelector} from './quick-model';export {NativeAuthoring,nativeStepPlan} from './native-authoring';export {NativeParts,partGroups} from './native-parts';export {resetSourceCatalogCache} from './source-catalog';export {resetProjectFileWatches} from './project-files';",
     resolveDir:fileURLToPath(new URL('../src/',import.meta.url)),loader:'tsx'},
   bundle:true,format:'esm',platform:'node',write:false,external:['react','react-dom'],
   plugins:[{name:'native-live-fixture',setup(builder){
@@ -30,7 +30,7 @@ dom.window.HTMLDialogElement.prototype.showModal=function(){this.open=true;};
 dom.window.HTMLDialogElement.prototype.close=function(){this.open=false;};
 globalThis.IS_REACT_ACT_ENVIRONMENT=true;
 const {createRoot}=await import('react-dom/client');
-const {ProjectExplorer,QuickModelSelector,NativeAuthoring,NativeParts,partGroups,resetSourceCatalogCache,resetProjectFileWatches}=await import(pathToFileURL(file));
+const {requestPartFocus,takePartFocus,ProjectExplorer,QuickModelSelector,NativeAuthoring,NativeParts,partGroups,resetSourceCatalogCache,resetProjectFileWatches}=await import(pathToFileURL(file));
 
 const nativeFiles=[
   {path:'cad/rotor.cadpad',description:'Native CAD model',diagnostic:null,recommended:'$native',
@@ -258,6 +258,7 @@ const baseReply=()=>({
 test('NativeAuthoring renders real parts, steps, assembly diagnostics and typed edits; selection survives revision repair',async()=>{
   resetSourceCatalogCache();
   const calls=[];let reply=baseReply();
+  reply.document.name='Rotor.cadpad';
   globalThis.__nativeLiveInvoke=async(command,args)=>{
     calls.push([command,args]);
     if(command==='native_document')return structuredClone(reply);
@@ -271,6 +272,8 @@ test('NativeAuthoring renders real parts, steps, assembly diagnostics and typed 
     await act(async()=>{await new Promise(resolve=>setTimeout(resolve,10));});
     assert.ok(document.querySelector('.native-parts'),'real parts render');
     assert.equal(document.querySelector('.native-feature'),null);
+    await act(async()=>{partRow('Blade 1').dispatchEvent(new dom.window.MouseEvent('contextmenu',{bubbles:true,cancelable:true}));});
+    assert.ok(![...document.querySelectorAll('[role="menuitem"]')].some(item=>item.textContent.startsWith('Jump to')),'a local definition has no jump even when its model name ends in .cadpad');
     await chooseFromMenu(partRow('Blade 1'),'Rename definition…');
     const rename=document.querySelector('[aria-label="Rename Blade"]');
     await act(async()=>{rename.value='New blade';rename.blur();});
@@ -332,7 +335,7 @@ test('NativeAuthoring renders real parts, steps, assembly diagnostics and typed 
     });
     assert.deepEqual(parameters.at(-1),['height',15,'mm']);
 
-    await chooseFromMenu(partRow('Frame 1'),'Open frame.cadpad');
+    await chooseFromMenu(partRow('Frame 1'),'Jump to Frame 1');
     assert.deepEqual(openedModels.at(-1),['cad/frame.cadpad','$native'],'a linked part opens the file it comes from');
     await click(partRow('Blade 1').querySelector('.native-part-row'));
     assert.match(document.querySelector('.native-sharing-note').textContent,/Changes apply to all of them/,'a shared part says so where it is edited');
@@ -483,6 +486,44 @@ test('parts of placed models are listed in closed groups that open on selection 
   }
 });
 
+test('Jump to Beam follows the compiled definition past its parent and ignores same-named placements',async()=>{
+  resetSourceCatalogCache();resetProjectFileWatches();
+  const reply=baseReply();
+  reply.parts_list[2].name=reply.parts_list[2].instance_id='Beam';
+  reply.component_sources={'part:frame':{path:'cad/beam.cadpad',part:'part:beam'}};
+  const files=['rotor','frame','beam'].map(name=>({...nativeFiles[0],path:`cad/${name}.cadpad`,
+    native:{name,outputs:[{id:'main'}],part_list:reply.document.parts,occurrences:reply.document.occurrences}}));
+  globalThis.__nativeLiveInvoke=async command=>command==='native_document'?reply:command==='project_source_index'?{files,directories:['cad']}:{};
+  const root=createRoot(document.getElementById('root'));
+  const noop=()=>{},opened=[];
+  const render=(entry,tree)=>act(async()=>root.render(React.createElement(ProjectExplorer,{
+    workspace:'beam-ws',revision:'r1',parts:[],hidden:new Set(),tree,activeModel:{entry,builder:'$native'},
+    onChooseBuilder:(...args)=>opened.push(args),onSelect:noop,onToggleVisibility:noop,onShowAll:noop,
+  })));
+  try{
+    await render('cad/rotor.cadpad',React.createElement(NativeAuthoring,{workspace:'beam-ws',revision:'r1',onEdit:noop}));
+    await act(async()=>{await new Promise(resolve=>setTimeout(resolve,10));});
+    await chooseFromMenu(partRow('Beam'),'Jump to Beam');
+    const [entry,,,target]=opened[0];
+    assert.equal(entry,'cad/beam.cadpad');
+    assert.equal(target.definition,'part:beam');
+    requestPartFocus({...target,entry,project:'beam-ws'});
+    const parts=[
+      {instance_id:'Beam',name:'Beam',native:{occurrence:'occ:frame',part:'part:other'}},
+      {instance_id:'Short copy',name:'Short copy',native:{occurrence:'occ:copy',part:'part:beam'}},
+      {instance_id:'Long member',name:'Long member',native:{occurrence:'occ:local',part:'part:beam'}},
+    ];
+    assert.equal(takePartFocus('beam-ws',entry,parts),'Long member');
+    requestPartFocus({...target,entry,project:'beam-ws',instances:['occ:copy']});
+    assert.equal(takePartFocus('beam-ws',entry,parts),'Short copy','preserve a matching source occurrence');
+    await render(entry,React.createElement(NativeParts,{revision:'r1',hidden:new Set(),selected:null,onSelectPart:noop,
+      parts:parts.slice().reverse().map(row=>({...row,source:target,definitionId:row.native.part,occurrenceId:row.native.occurrence,accuracy:'exact'}))}));
+    assert.equal(document.activeElement.closest('[data-part-id]')?.dataset.partId,'Long member');
+    await act(async()=>{partRow('Long member').dispatchEvent(new dom.window.MouseEvent('contextmenu',{bubbles:true,cancelable:true}));});
+    assert.ok(![...document.querySelectorAll('[role="menuitem"]')].some(item=>item.textContent.startsWith('Jump to')),'the destination cannot jump back to itself');
+  }finally{await act(async()=>root.unmount());}
+});
+
 test('a placed part or group jumps to its own model file in Models',async()=>{
   resetSourceCatalogCache();resetProjectFileWatches();
   const model=(path,name,parts,occurrences)=>({path,description:'Native CAD model',diagnostic:null,recommended:'$native',
@@ -491,31 +532,54 @@ test('a placed part or group jumps to its own model file in Models',async()=>{
   const files=[
     model('top.cadpad','Top',[{id:'arm',name:'Arm',link:{path:'lib/arm.cadpad',part:null}},{id:'plate',name:'Plate'}],[{id:'occ:arm',part:'arm'},{id:'occ:plate',part:'plate'}]),
     model('lib/arm.cadpad','Arm',[{id:'beam',name:'Beam'},{id:'pin',name:'Pin',link:{path:'lib/small/pin.cadpad',part:'pin'}}],[{id:'beam',part:'beam'},{id:'pin',part:'pin'}]),
-    model('lib/small/pin.cadpad','Pin',[{id:'pin',name:'Pin'}],[{id:'pin',part:'pin'}]),
+    model('lib/small/pin.cadpad','Pin',[{id:'pin',name:'Pin'}],[{id:'occ:shaft',name:'Shaft',part:'pin'}]),
   ];
   globalThis.__nativeLiveInvoke=async command=>command==='project_source_index'?{files,directories:['lib','lib/small']}:command==='project_git_status'?{repo:false,entries:[]}:{};
   const row=(id,name)=>({instance_id:id,name,accuracy:'exact',...partGroups(id,name)});
   const parts=[row('occ:arm[1]/beam','Arm 2/beam'),row('occ:arm[1]/pin','Arm 2/pin'),row('occ:plate','Plate')];
   const noop=()=>{},opened=[];let cleared=0;
-  const tree=React.createElement(NativeParts,{revision:'r1',parts,hidden:new Set(),selected:null,onSelectPart:noop,onClearSelection:()=>{cleared++;},onToggleVisibility:noop,onHiddenChange:noop,onShowAll:noop,onIsolate:noop});
+  const tree=React.createElement(NativeParts,{revision:'r1',parts,occurrences:[{id:parts[1].instance_id,name:parts[1].name,definition:{file:'lib/arm.cadpad'}}],onJumpToModel:noop,hidden:new Set(),selected:null,onSelectPart:noop,onClearSelection:()=>{cleared++;},onToggleVisibility:noop,onHiddenChange:noop,onShowAll:noop,onIsolate:noop});
   const root=createRoot(document.getElementById('root'));
   const revealed=()=>document.querySelector('.native-row.is-revealed')?.dataset.rowId;
   try{
     await act(async()=>root.render(React.createElement(ProjectExplorer,{workspace:'jump-ws',revision:'r1',parts:[],hidden:new Set(),tree,onChooseBuilder:(...args)=>opened.push(args),onSelect:noop,onToggleVisibility:noop,onShowAll:noop,activeModel:{entry:'top.cadpad',builder:'$native'}})));
     await act(async()=>{await new Promise(resolve=>setTimeout(resolve,10));});
     assert.equal(rowOf('lib/arm.cadpad#$native'),null,'the source model starts inside a closed folder');
-    await chooseFromMenu(partRow('Arm 2'),'Jump to arm.cadpad');
+    await chooseFromMenu(partRow('Arm 2'),'Jump to Arm 2');
     assert.equal(revealed(),'jump-ws|lib/arm.cadpad#$native');
     assert.equal(cleared,1,'jumping clears the selected part');
     assert.equal(document.querySelector('.native-row-model.selected, .native-row-output.selected, .native-row-modelFile.selected'),null,'the open model is no longer highlighted');
     assert.ok(rowOf('lib/arm.cadpad#$native').contains(document.activeElement));
     await click(partRow('Arm 2').querySelector('.export-toggle'));
-    await chooseFromMenu(partRow('beam'),'Jump to arm.cadpad');
-    await chooseFromMenu(partRow('pin'),'Jump to pin.cadpad');
+    await chooseFromMenu(partRow('beam'),'Jump to beam');
+    await act(async()=>{partRow('pin').dispatchEvent(new dom.window.MouseEvent('contextmenu',{bubbles:true,cancelable:true}));});
+    const navigation=[...document.querySelectorAll('[role="menuitem"]')].filter(item=>/^(Open |Jump to )/.test(item.textContent));
+    assert.deepEqual(navigation.map(item=>item.textContent),['Jump to pin']);
+    await click(navigation[0]);
     assert.equal(revealed(),'jump-ws|lib/small/pin.cadpad#$native','a link inside a placed model is followed');
     await act(async()=>{partRow('Plate').dispatchEvent(new dom.window.MouseEvent('contextmenu',{bubbles:true,cancelable:true}));});
     assert.ok(![...document.querySelectorAll('[role="menuitem"]')].some(item=>item.textContent.startsWith('Jump to')),'a part of the open model has nowhere to jump');
-    assert.deepEqual(opened,[],'jumping opens nothing');
+    assert.deepEqual(opened,[
+      ['lib/arm.cadpad','$native',true,{path:'lib/arm.cadpad',instances:[]}],
+      ['lib/arm.cadpad','$native',true,{path:'lib/arm.cadpad',instances:['beam','Beam']}],
+      ['lib/small/pin.cadpad','$native',true,{path:'lib/small/pin.cadpad',instances:['occ:shaft','Shaft','pin','Pin']}],
+    ],'each jump opens the linked model in a normal tab');
+
+    const destination=rows=>act(async()=>root.render(React.createElement(ProjectExplorer,{
+      workspace:'jump-ws',revision:'r1',parts:[],hidden:new Set(),activeModel:{entry:'lib/small/pin.cadpad',builder:'$native'},
+      tree:React.cloneElement(tree,{parts:rows}),onChooseBuilder:noop,onSelect:noop,onToggleVisibility:noop,onShowAll:noop,
+    })));
+    await destination([]);
+    const proto=dom.window.HTMLElement.prototype,original=proto.scrollIntoView;
+    const scrolled=[];
+    proto.scrollIntoView=function(options){scrolled.push([this.dataset.partId,options?.block]);};
+    try{
+      await destination([row('other','Other'),{...row('group/shaft','Pin/Shaft'),occurrenceId:'occ:shaft'}]);
+      assert.equal(document.activeElement.closest('[data-part-id]')?.dataset.partId,'group/shaft');
+      assert.deepEqual(scrolled.at(-1),['group/shaft','center'],'the exact nested row scrolls into view after loading');
+    }finally{
+      if(original)proto.scrollIntoView=original;else delete proto.scrollIntoView;
+    }
   }finally{
     await act(async()=>root.unmount());
   }
