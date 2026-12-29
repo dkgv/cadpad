@@ -347,7 +347,11 @@ unsafe fn has_access(acl: *const ACL, wanted: &[Access]) -> io::Result<bool> {
                     && EqualSid(have.Trustee.ptstrName as PSID, want.sid) != 0
                     && have.grfAccessMode == want.mode
                     && have.grfAccessPermissions == want.rights
-                    && have.grfInheritance == want.inheritance
+                    // An inherited allow grants the same effective access on the image.
+                    && (have.grfInheritance == want.inheritance
+                        || (want.mode == GRANT_ACCESS
+                            && want.inheritance == 0
+                            && have.grfInheritance == windows_sys::Win32::Security::INHERITED_ACE))
             })
         });
         LocalFree(list as HLOCAL);
@@ -402,10 +406,18 @@ fn grant_roots(container: &Container, options: &Options, cache: &Path) -> io::Re
         )?;
     }
     if let Some(runtime) = &options.runtime {
+        // An extracted or replaced executable may not inherit the directory ACL.
+        // Check the image itself even when the runtime grant is already present.
         let granted = add_access(
             runtime,
             &[allow(&container.capability, READ, SUB_CONTAINERS_AND_OBJECTS)],
-        );
+        )
+        .and_then(|()| {
+            add_access(
+                Path::new(&options.command[0]),
+                &[allow(&container.capability, READ, 0)],
+            )
+        });
         // A machine-wide installation is not ours to change. Windows already
         // lets every container read Program Files; if this folder is
         // unreadable after all, starting the worker fails.
@@ -707,6 +719,10 @@ fn run() -> io::Result<i32> {
         let mut code = 0;
         // SAFETY: the process has exited and its handle is live.
         unsafe { check(GetExitCodeProcess(process as HANDLE, &mut code))? };
+        if code != 0 {
+            // Loader failures can occur before the worker can write to stderr.
+            let _ = writeln!(io::stderr(), "CAD worker exited with status 0x{code:08X}");
+        }
         let code = code as i32;
         // The worker cannot pass its own exit off as a guardian report.
         return Ok(if code == REPORT_EXIT_CODE { 1 } else { code });
