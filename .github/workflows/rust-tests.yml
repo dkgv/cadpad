@@ -40,8 +40,8 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest@0.9.151
-      # Hash tracked paths and contents, including compile-time fixtures. Never
-      # fall back to an older archive. Every run still executes the entire suite.
+      # Only reuse an exact build. Test selection, runner scripts and desktop
+      # sources can change independently of the binaries in this archive.
       - name: Identify test build
         id: build-key
         shell: bash
@@ -49,8 +49,8 @@ jobs:
           digest=$(
             {
               rustc -Vv
-              git ls-tree HEAD -- Cargo.toml Cargo.lock crates fixtures scripts .cargo .config \
-                apps/desktop/src-tauri .github/workflows/rust-tests.yml .github/workflows/tests.yml
+              git ls-tree HEAD -- Cargo.toml Cargo.lock crates fixtures .cargo \
+                apps/desktop/src-tauri/Cargo.toml .github/workflows/rust-tests.yml
             } | git hash-object --stdin
           )
           echo "key=nextest-${{ inputs.os }}-$RUNNER_ARCH-$digest" >> "$GITHUB_OUTPUT"
