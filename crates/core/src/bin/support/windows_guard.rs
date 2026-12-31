@@ -62,7 +62,7 @@ use windows_sys::{
             },
             SystemServices::SE_GROUP_ENABLED,
             Threading::{
-                CREATE_NO_WINDOW, CreateProcessW, DeleteProcThreadAttributeList,
+                CREATE_NO_WINDOW, CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
                 EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess,
                 GetProcessTimes, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
                 OpenProcess, PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
@@ -615,6 +615,14 @@ fn spawn(options: &Options, container: Option<&Container>, job: &Job) -> io::Res
         startup.StartupInfo.hStdError = standard[2];
         startup.lpAttributeList = attributes.list();
         let mut created = std::mem::zeroed::<PROCESS_INFORMATION>();
+        // The contained worker talks only over the inherited pipes. Avoid
+        // initializing a hidden console inside the single-process AppContainer
+        // job, where console startup can fail before the worker reaches main.
+        let console = if container.is_some() {
+            DETACHED_PROCESS
+        } else {
+            CREATE_NO_WINDOW
+        };
         // The environment and working directory were prepared by the app.
         check(CreateProcessW(
             program.as_ptr(),
@@ -622,7 +630,7 @@ fn spawn(options: &Options, container: Option<&Container>, job: &Job) -> io::Res
             null(),
             null(),
             1,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
+            EXTENDED_STARTUPINFO_PRESENT | console,
             null(),
             null(),
             &startup.StartupInfo,
