@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Pure-Rust candidate geometry worker implementing the Cadpad native JSON-RPC v1 box vertical slice"
+# Link the integration tests once. Register new files in tests/main.rs.
+autotests = false
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
 
 [lib]
 name = "cadpad_candidate_worker"
