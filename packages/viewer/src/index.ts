@@ -29,6 +29,7 @@ import {mountOverlay,seatMatrix,type MountSeat} from './mount-overlay';
 import {placeCallouts} from './callout-layout';
 import {GroundGrid} from './ground-grid';
 import {OrbitPivot} from './orbit-pivot';
+import {CameraResolution} from './camera-resolution';
 import {meshOriginOffset,placeAtOrigin} from './mesh-origin';
 export type {MountSeat} from './mount-overlay';
 export {MOUNT_COLORS} from './mount-overlay';
@@ -189,9 +190,10 @@ export class CadViewport {
   private callouts:Callout[]=[];
   private calloutLayer=document.createElement('div');
   /** One tag per part a callout touches, so a name used on both sides of a model is shown on both. */
-  private calloutTags:{element:HTMLElement;stem:HTMLElement;parent:THREE.Object3D;anchor:THREE.Vector3}[]=[];
+  private calloutTags:{element:HTMLElement;stem:HTMLElement;parent:THREE.Object3D;anchor:THREE.Vector3;w:number;h:number;stemStyle:string}[]=[];
   private hoverFrame:number|null=null;
   private cameraFrame:number|null=null;
+  private cameraResolution=new CameraResolution(()=>this.viewer.renderer,()=>this.redraw());
   private hoverEvent:PointerEvent|null=null;
   private revision = '';
   private model: SceneModel = { parts: [] };
@@ -975,9 +977,12 @@ export class CadViewport {
   }
   private queueCameraFrame=()=>{
     if(!this.presented||this.cameraFrame!==null)return;
+    const queued=performance.now();
     this.cameraFrame=requestAnimationFrame(()=>{
       this.cameraFrame=null;
-      if(this.presented)this.viewer.update(true);
+      if(!this.presented)return;
+      this.cameraResolution.frame(queued,performance.now());
+      this.viewer.update(true);
     });
   };
   // The controls report a change before the frame is drawn, so the correction never shows as a jump.
@@ -991,7 +996,7 @@ export class CadViewport {
   }
   private cancelCameraFrame(){
     if(this.cameraFrame!==null)cancelAnimationFrame(this.cameraFrame);
-    this.cameraFrame=null;
+    this.cameraFrame=null;this.cameraResolution.restore();
   }
   private wheel=(event:WheelEvent)=>{
     this.cancelHover();
@@ -1410,6 +1415,7 @@ export class CadViewport {
   }
   captureScene(options: {entities?:Entity[];frame_entities?:boolean;frame_bounds?:{instance_id:string;min:Vec3;max:Vec3};width?:number;height?:number;dimensions?:boolean;trimTransparentMargins?:boolean;camera_preset?:'iso'|'front'|'rear'|'top'|'bottom'|'left'|'right';camera?:{position:Vec3;quaternion:[number,number,number,number];target:Vec3;zoom:number;orthographic:boolean}} = {}) {
     if (!this.presented) throw Object.assign(new Error('No committed geometry is displayed'),{code:'VIEW_NOT_READY'});
+    this.cameraResolution.restore();
     const savedCamera=this.viewer.getCameraLocationSettings(), savedOrtho=this.viewer.ortho;
     const savedDimensions=this.dimensions, savedScope=this.scope, savedGrid=this.groundGrid.visible, savedRuler=this.rulerGroup.visible;
     const savedRebuildHidden=this.rebuildIndicator?.isHidden??false;
