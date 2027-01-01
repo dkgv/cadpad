@@ -828,7 +828,7 @@ export class CadViewport {
         const element=document.createElement('span'),stem=document.createElement('i');
         element.className='callout';element.style.setProperty('--callout',color);element.style.visibility='hidden';
         element.append(label,stem);this.calloutLayer.appendChild(element);
-        this.calloutTags.push({element,stem,parent,anchor});
+        this.calloutTags.push({element,stem,parent,anchor,w:0,h:0,stemStyle:''});
       }
     }
     this.projectCallouts();
@@ -838,15 +838,19 @@ export class CadViewport {
   private projectCallouts(){
     if(!this.presented||!this.calloutTags.length)return;
     const canvas=this.viewer.renderer.domElement.getBoundingClientRect(),host=this.container.getBoundingClientRect();
+    // This runs on every camera frame. The text never changes, so measure a tag once and
+    // touch the stem only when it changes; otherwise each frame forces a page layout.
+    for(const tag of this.calloutTags)if(!tag.w){tag.w=tag.element.offsetWidth;tag.h=tag.element.offsetHeight;}
     const shown=this.calloutTags.flatMap(tag=>{
       const point=this.badgePoint(tag.anchor,tag.parent,canvas.width,canvas.height);
       tag.element.style.visibility=point?'visible':'hidden';
-      return point?[{tag,request:{...point,w:tag.element.offsetWidth,h:tag.element.offsetHeight}}]:[];
+      return point?[{tag,request:{...point,w:tag.w,h:tag.h}}]:[];
     });
     placeCallouts(shown.map(item=>item.request),canvas.width).forEach((place,index)=>{
       const {tag,request}=shown[index];
       tag.element.style.transform=`translate(${place.x-request.w/2+canvas.left-host.left}px, ${place.y+canvas.top-host.top}px)`;
-      tag.stem.style.height=`${place.stem}px`;tag.stem.style.left=`${request.x-place.x+request.w/2}px`;
+      const stemStyle=`height:${place.stem.toFixed(1)}px;left:${(request.x-place.x+request.w/2).toFixed(1)}px`;
+      if(stemStyle!==tag.stemStyle){tag.stemStyle=stemStyle;tag.stem.style.cssText=stemStyle;}
     });
   }
   /** Center the callouts, with enough of the model around them to tell where they are. */
