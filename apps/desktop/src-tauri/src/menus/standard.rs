@@ -102,13 +102,16 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
             &action("export-3mf", "&3MF…")?,
         ],
     )?;
+    let recent = RecentProjects::new(menu("Open &Recent", &[])?, app)?;
     let leave = if cfg!(windows) { "E&xit" } else { "&Quit" };
     let file = menu(
         "&File",
         &[
             &action("new-model", "New &Model")?,
             &action("new-project", "&New Project")?,
+            &line()?,
             &action("open", "&Open…")?,
+            &recent.menu,
             &line()?,
             &action("save", "&Save")?,
             &action("save-as", "Save &As…")?,
@@ -280,6 +283,7 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
             window.clone(),
         ],
         window_menu: window,
+        recent: Mutex::new(recent),
         shortcuts: Mutex::new(HashMap::new()),
         documents: Mutex::new(OpenDocuments {
             separator: None,

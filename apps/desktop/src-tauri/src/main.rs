@@ -415,6 +415,7 @@ fn main() {
             stop,
             menus::connect_native_menu,
             menus::update_native_menu,
+            menus::set_recent_projects,
             menus::set_menu_shortcuts,
             #[cfg(not(target_os = "macos"))]
             menus::standard::window_command,

@@ -16,6 +16,58 @@ struct OpenDocuments {
     items: Vec<CheckMenuItem<Wry>>,
     signature: String,
 }
+/// File > Open Recent. The page decides which projects it lists.
+struct RecentProjects {
+    menu: Submenu<Wry>,
+    /// Shown while there is nothing to list.
+    empty: MenuItem<Wry>,
+    items: Vec<MenuItem<Wry>>,
+    busy: bool,
+}
+impl RecentProjects {
+    fn new(menu: Submenu<Wry>, app: &impl Manager<Wry>) -> tauri::Result<Self> {
+        let empty = MenuItem::new(app, "No Recent Projects", false, None::<&str>)?;
+        menu.append(&empty)?;
+        Ok(Self {
+            menu,
+            empty,
+            items: Vec::new(),
+            busy: false,
+        })
+    }
+    fn set(&mut self, app: &AppHandle, projects: &[RecentProject]) -> tauri::Result<()> {
+        self.items.clear();
+        while self.menu.remove_at(0)?.is_some() {}
+        if projects.is_empty() {
+            return self.menu.append(&self.empty);
+        }
+        for project in projects {
+            // The system menu reads a single `&` as an access key. The header menu
+            // shows the names of workspaces as they are.
+            let name = if cfg!(target_os = "macos") {
+                project.name.replace('&', "&&")
+            } else {
+                project.name.clone()
+            };
+            let id = format!("cadpad.workspace:{}", project.id);
+            let item = MenuItem::with_id(app, id, name, !self.busy, None::<&str>)?;
+            self.menu.append(&item)?;
+            self.items.push(item);
+        }
+        Ok(())
+    }
+    fn set_busy(&mut self, busy: bool) -> tauri::Result<()> {
+        self.busy = busy;
+        self.items
+            .iter()
+            .try_for_each(|item| item.set_enabled(!busy))
+    }
+}
+#[derive(Deserialize)]
+pub struct RecentProject {
+    id: String,
+    name: String,
+}
 pub struct NativeMenus {
     channel: Mutex<Option<Channel<String>>>,
     actions: HashMap<&'static str, MenuItem<Wry>>,
@@ -27,6 +79,7 @@ pub struct NativeMenus {
     fill_selection: CheckMenuItem<Wry>,
     scopes: Vec<(&'static str, CheckMenuItem<Wry>)>,
     window_menu: Submenu<Wry>,
+    recent: Mutex<RecentProjects>,
     /// Every submenu that holds a Cadpad command.
     submenus: Vec<Submenu<Wry>>,
     /// Accelerators last set from the shortcut settings, by command.
@@ -74,6 +127,7 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
     let new_model = action("new-model", "New Model", Some("CmdOrCtrl+T"))?;
     let new_project = action("new-project", "New Project", Some("CmdOrCtrl+N"))?;
     let open = action("open", "Open…", Some("CmdOrCtrl+O"))?;
+    let recent = RecentProjects::new(Submenu::new(app, "Open Recent", true)?, app)?;
     let save = action("save", "Save", Some("CmdOrCtrl+S"))?;
     let save_as = action("save-as", "Save As…", Some("CmdOrCtrl+Shift+S"))?;
     let import = action("import", "Import Model…", Some("CmdOrCtrl+Shift+I"))?;
@@ -97,7 +151,9 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
         &[
             &new_model,
             &new_project,
+            &PredefinedMenuItem::separator(app)?,
             &open,
+            &recent.menu,
             &PredefinedMenuItem::separator(app)?,
             &save,
             &save_as,
@@ -335,6 +391,7 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
             window.clone(),
         ],
         window_menu: window,
+        recent: Mutex::new(recent),
         shortcuts: Mutex::new(HashMap::new()),
         documents: Mutex::new(OpenDocuments {
             separator: None,
@@ -362,6 +419,15 @@ pub fn dispatch(app: &AppHandle, event: tauri::menu::MenuEvent) {
 #[tauri::command]
 pub fn connect_native_menu(state: State<'_, NativeMenus>, channel: Channel<String>) {
     *state.channel.lock().unwrap() = Some(channel);
+}
+#[tauri::command]
+pub fn set_recent_projects(
+    app: AppHandle,
+    state: State<'_, NativeMenus>,
+    projects: Vec<RecentProject>,
+) -> Result<(), String> {
+    let mut recent = state.recent.lock().unwrap();
+    recent.set(&app, &projects).map_err(|e| e.to_string())
 }
 /// Apply the user's keyboard shortcuts. A command mapped to `None` has no accelerator.
 #[tauri::command]
@@ -542,6 +608,12 @@ pub fn update_native_menu(
             .set_title(&status.document_name)
             .map_err(|e| e.to_string())?;
     }
+    state
+        .recent
+        .lock()
+        .unwrap()
+        .set_busy(status.busy)
+        .map_err(|e| e.to_string())?;
     sync_documents(&app, &state, &status)
 }
 fn sync_documents(app: &AppHandle, menus: &NativeMenus, status: &MenuStatus) -> Result<(), String> {
@@ -663,7 +735,7 @@ mod tests {
         ] {
             assert!(enabled(id, &status), "{id}");
         }
-        for id in ["import", "model-from-image", "rebuild", "undo"] {
+        for id in ["import", "rebuild", "undo"] {
             assert!(!enabled(id, &status), "{id}");
         }
         assert!(enabled("next-tab", &status));

@@ -3639,6 +3639,25 @@ test('split views keep separate selections and restore the saved tab and split l
   assert.equal(canvasTabs().length,2);
 });
 
+test('Open Recent lists other saved projects, most recently used first',async()=>{
+  const original=harness.invoke.bind(harness);
+  const saved=(id,name,folder)=>({workspace_id:id,name,running:0,project_directory:folder});
+  harness.invoke=async(command,args)=>{
+    if(command==='workspaces')return [
+      saved('workspace-2','Alpha','/Users/me/Code/Alpha'),saved('workspace-3','Bracket','/Users/me/Work/big/jobs/2026/Bracket'),saved('workspace-4','Bracket','/c/Bracket'),
+      saved('workspace-1','Rail assembly','/r/Rail assembly'),
+      {...saved('view-1','Alpha','/Users/me/Code/Alpha'),model_parent:'workspace-2'},{workspace_id:'draft',name:'Draft',running:0},
+    ];
+    if(command==='project'&&args.workspace==='workspace-4')return {...structuredClone(harness.project),workspace_id:'workspace-4',name:'Bracket',project_directory:'/c/Bracket'};
+    return original(command,args);
+  };
+  const listed=()=>harness.calls.findLast(([name])=>name==='set_recent_projects')[1].projects;
+  await mountWorkbench();
+  assert.deepEqual(listed(),[{id:'workspace-2',name:'Alpha — ~/Code'},{id:'workspace-3',name:'Bracket — …/jobs/2026'},{id:'workspace-4',name:'Bracket — /c'}]);
+  await act(async()=>harness.menu.onmessage('workspace:workspace-4'));await flush(30);
+  assert.deepEqual(listed().map(item=>item.id),['workspace-1','workspace-2','workspace-3']);
+});
+
 test('closing all tabs shows recent models and relaunch reopens the focused workspace',async()=>{
   const original=harness.invoke.bind(harness);let newCalls=0;
   harness.invoke=async(command,args)=>{if(command==='new_scratchpad'){newCalls++;return structuredClone(harness.project);}return original(command,args);};

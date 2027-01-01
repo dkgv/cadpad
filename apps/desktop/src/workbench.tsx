@@ -9,6 +9,7 @@ import {StartupFailure} from './startup';
 import {measureModelOpen} from './model-open-timing';
 import {StlPreview,StlPreviewStream} from './stl-preview';
 import {rememberRecentModel} from './quick-model';
+import {recentProjects,rememberRecentProject} from './recent-projects';
 import {watchProjectFiles} from './project-files';
 import {showDeletionNote} from './deleted-models';
 import {SidebarSections} from './sidebar-sections';
@@ -220,6 +221,13 @@ export function Workbench(){
   useEffect(()=>{
     if(recentModel)rememberRecentModel(recentModel.project,recentModel.entry,recentModel.builder);
   },[recentModel]);
+  const shownProject=layout?.documents.length?layout.projectWorkspace||layout.documents[0].workspace:undefined;
+  const shownFolder=known.find(ws=>ws.workspace_id===shownProject)?.project_directory;
+  useEffect(()=>{
+    if(!layout)return;
+    if(shownFolder)rememberRecentProject(shownFolder);
+    void invoke('set_recent_projects',{projects:recentProjects(known,shownFolder)}).catch(error=>setFailure(describeError(error)));
+  },[!!layout,known,shownFolder]);
   useLayoutEffect(()=>{
     const pane=layout?.focus?hosts.current.get(layout.focus)?.closest<HTMLElement>('[data-dock-group]'):null;
     if(pane?.isConnected)activePane.current=pane;
