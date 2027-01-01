@@ -358,7 +358,12 @@ test('exported and imported files preview, open and relink without running a gen
 
     await click(btn('asset-project|assets#$folder'));
     await click(btn('asset-project|assets/bracket.step#$file'));
-    assert.match(document.querySelector('.native-asset-preview').textContent,/Imported STEP/,'a standalone import is discoverable and previewable');
+    assert.deepEqual(events.at(-1),['open','assets/bracket.step','$file',false],'an imported file opens on click like a model');
+    assert.equal(document.querySelector('.native-asset-preview'),null,'opening a model closes the details card');
+    const imported=btn('asset-project|assets/bracket.step#$file');
+    assert.equal(imported.getAttribute('aria-current'),'true','the open import is marked in the tree');
+    assert.equal(imported.textContent,'bracket.step','the row carries no import badge');
+    assert.equal(imported.closest('.native-row').querySelector('.native-row-action'),null,'the row itself opens the file');
     assert.deepEqual(calls,[]);
   }finally{await act(async()=>root.unmount());}
 });

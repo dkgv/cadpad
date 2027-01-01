@@ -68,6 +68,8 @@ export type NativeModelsTreeProps={
    * function such as a state setter: it is used as a ref.
    */
   onPartsHost?:(element:HTMLUListElement|null)=>void;
+  /** The open model has no part row to show, such as when it is a single part. */
+  partsEmpty?:boolean;
   /** Changes when a part of the open model is selected: opens the model row and its folders. */
   partsRevealToken?:number;
 };
@@ -88,7 +90,7 @@ const startsOpen=(row:NativeCatalogNode)=>row.kind==='model'||row.kind==='output
 
 export function NativeModelsTree({
   mock,active,opening,selectedModels=[],disabled,query,status=IDLE_INDEX_STATUS,revealToken=0,rowLimit=400,
-  workspace,newItem,onOpen,onModelHistory,onPreview,onRelink,onMigrate,onNewModel,onRenameModel,onDeleteModel,onReferenceFolder,git,repairs=[],onRepair,managedFiles=[],onManagedAction,onPartsHost,partsRevealToken,revealPath,onPathRevealed,
+  workspace,newItem,onOpen,onModelHistory,onPreview,onRelink,onMigrate,onNewModel,onRenameModel,onDeleteModel,onReferenceFolder,git,repairs=[],onRepair,managedFiles=[],onManagedAction,onPartsHost,partsEmpty,partsRevealToken,revealPath,onPathRevealed,
 }:NativeModelsTreeProps){
   const project=mock.project.id;
   const roots=useMemo(()=>buildNativeCatalog(mock),[mock]);
@@ -239,13 +241,15 @@ export function NativeModelsTree({
     });
   };
   const choose=(row:NativeCatalogNode,keep=false)=>{
-    if(row.kind==='export'||row.kind==='import'){
+    // An imported file opens like any other model; the card is for exports and files that need relinking.
+    if(row.kind==='export'||row.kind==='import'&&row.missing){
       setPreview(row.id);onPreview?.(row);return;
     }
     if(row.kind==='legacy'){setPreview(row.id);onPreview?.(row);return;}
     // A model that cannot be read or built explains why instead of silently ignoring the click.
     if(row.readOnlyReason){setPreview(row.id);return;}
     if(disabled)return;
+    setPreview(null);
     const next={file:row.file,entry:row.entry};
     if(clicked)superseded.current=[...superseded.current,clicked];
     setClicked(next);
@@ -452,7 +456,7 @@ export function NativeModelsTree({
     );
     const change=nativeRowGit(row,git);
     const mark=change?change==='added'||change==='untracked'?'git-new':`git-${change}`:'';
-    const disclosure=expandable(row)||row.id===partsRowId?(
+    const disclosure=expandable(row)||row.id===partsRowId&&!partsEmpty||showsBasedOn(row)?(
       <button type="button" className="export-toggle" aria-expanded={open} aria-label={`${open?'Hide':'Show'} contents of ${row.label}`}
         onClick={()=>setOpen(row,!open)}><Icon name="chevron" size={12}/></button>
     ):null;
@@ -471,7 +475,7 @@ export function NativeModelsTree({
         {disclosure}
         {rowButton}
         {row.kind==='legacy'&&<button type="button" className="native-row-action" disabled={disabled||!onMigrate} onClick={()=>onMigrate?.(row)}>Migrate…</button>}
-        {(row.kind==='export'||row.kind==='import')&&<button type="button" className="native-row-action" aria-label={`Open ${row.label}`} onClick={()=>onOpen(row.path,FILE_ENTRY)}>Open</button>}
+        {row.kind==='export'&&<button type="button" className="native-row-action" aria-label={`Open ${row.label}`} onClick={()=>onOpen(row.path,FILE_ENTRY)}>Open</button>}
         {row.kind==='export'&&row.missing&&onRelink&&<button type="button" className="native-row-action" disabled={disabled} aria-label={`Relink ${row.label}`} onClick={()=>onRelink(row)}>Relink…</button>}
         {!!actions.length&&<button type="button" className="native-row-action" aria-haspopup="menu" aria-expanded={menu===row.id}
           aria-label={`More actions for ${row.label}`} onClick={()=>setMenu(menu===row.id?null:row.id)}>⋯</button>}
@@ -517,8 +521,8 @@ export function NativeModelsTree({
     if(draft&&parentIndex<0)out.push(draftRow(0));
     rows.rows.forEach((row,index)=>{
       out.push(renderRow(row));
-      if(row.id===partsRowId&&openIds.has(row.id)&&onPartsHost)out.push(<li key="$parts" className="native-model-parts" style={{paddingLeft:`${(row.depth+1)*12}px`}}>
       if(showsBasedOn(row)&&openIds.has(row.id))out.push(basedOnRow(row));
+      if(row.id===partsRowId&&!partsEmpty&&openIds.has(row.id)&&onPartsHost)out.push(<li key="$parts" data-drop-folder={parentFolder(row.file)} className="native-model-parts" style={{paddingLeft:`${(row.depth+1)*12}px`}}>
         <ul ref={onPartsHost} className="native-tree" aria-label="Parts in this model"/>
       </li>);
       if(draft&&index===parentIndex)out.push(draftRow(row.depth+1));

@@ -45,7 +45,9 @@ export const NativeExplorerHosts=createContext<{parts?:HTMLElement|null;selectio
   partJump?:ModelTarget|null;
   finishPartJump?:()=>void;
   /** The focused model is still opening; its parts are temporarily unavailable. */
-  opening?:boolean}|null>(null);
+  opening?:boolean;
+  /** Told when the list has nothing to show, so the model row offers nothing to open. */
+  setPartsEmpty?:(empty:boolean)=>void}|null>(null);
 
 /**
  * Placing a whole model file expands it to parts with ids `placement/child` and names
@@ -183,7 +185,18 @@ export function NativeParts({
   const pendingReveal=useRef<{id:string;focus:boolean}|null>(null);
   const [,setRevealRequest]=useState(0);
   const selectedPart=selected?.kind==='step'?selected.instance??null:selected?.id??null;
+  // A model of one part is that part, so its row in Models already stands for it.
+  // A hidden part keeps its row, to be shown again, and a linked one keeps its jump.
+  const solePart=hosts&&parts.length===1&&!parts[0].groups?.length&&!hidden.has(parts[0].instance_id)&&!linkedTarget(parts[0],hosts)?parts[0].instance_id:null;
+  const empty=!!solePart&&!lost&&!footer;
+  const setPartsEmpty=hosts?.setPartsEmpty;
+  useEffect(()=>{
+    setPartsEmpty?.(empty);
+    return()=>setPartsEmpty?.(false);
+  },[empty,setPartsEmpty]);
   const revealPart=(id:string,focus:boolean)=>{
+    // There is no row to reveal, and none to scroll to later.
+    if(id===solePart){pendingReveal.current=null;return;}
     const {parents}=partTree(parts);
     const keys=new Set<string>();
     for(let key=parents.get(`part:${id}`);key&&!keys.has(key);key=parents.get(key))keys.add(key);
@@ -213,7 +226,8 @@ export function NativeParts({
     if(!revealSelected)return;
     const show=()=>{
       const id=[selectedPart,...[...selectedInstances].reverse()].find(id=>parts.some(part=>part.instance_id===id));
-      if(!id||loading)return false;
+      // Without a part row, the caller shows the model row instead.
+      if(!id||loading||id===solePart)return false;
       revealPart(id,true);
       // The row may already be open and on screen, so nothing else would render again.
       setRevealRequest(value=>value+1);
@@ -349,7 +363,7 @@ export function NativeParts({
       if(branch&&open)renderBranch(node.key,depth+1);
     }
   }
-  renderBranch('',0);
+  if(!solePart)renderBranch('',0);
   if(!parts.length&&!loading)rows.push(<li key="$empty" className="native-row native-parts-empty">No parts in this model.</li>);
   if(footer)rows.push(<React.Fragment key="$footer">{footer}</React.Fragment>);
 

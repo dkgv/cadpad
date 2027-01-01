@@ -135,6 +135,7 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
   const [selectionHost,setSelectionHost]=useState<HTMLDivElement|null>(null);
   const [parametersHost,setParametersHost]=useState<HTMLDivElement|null>(null);
   const [partsReveal,setPartsReveal]=useState(0);
+  const [partsEmpty,setPartsEmpty]=useState(false);
   const revealParts=useCallback(()=>{
     setSections(current=>current.expanded.includes('components')?current:{...current,expanded:[...current.expanded,'components']});
     setPartsReveal(value=>value+1);
@@ -177,7 +178,7 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
   const nativeOpening=!!openingModel;
   // Let the file reveal finish first so it cannot scroll back over the part.
   const partJump=!nativeOpening&&pendingPart?.path===activeEntry?pendingPart:null;
-  const nativeHosts=useMemo(()=>({parts:partsHost,selection:selectionHost,parameters:parametersHost,revealParts,revealSelected,activeEntry,modelTargetOf,jumpToModel,partJump,finishPartJump,opening:nativeOpening}),[partsHost,selectionHost,parametersHost,revealParts,activeEntry,modelTargetOf,jumpToModel,partJump,finishPartJump,nativeOpening]);
+  const nativeHosts=useMemo(()=>({parts:partsHost,selection:selectionHost,parameters:parametersHost,revealParts,revealSelected,activeEntry,modelTargetOf,jumpToModel,partJump,finishPartJump,opening:nativeOpening,setPartsEmpty}),[partsHost,selectionHost,parametersHost,revealParts,activeEntry,modelTargetOf,jumpToModel,partJump,finishPartJump,nativeOpening]);
   const [sourcePreview,setSourcePreview]=useState<{path:string;source?:string}|null>(null);
   const catalogEpoch=useSourceCatalogEpoch();
   const prefix=useId();
@@ -249,9 +250,9 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
   const contents:Record<string,React.ReactNode>={};
   const tabs:Record<string,DockTab>={};
   const section=(name:string,title:string,content:React.ReactNode)=>{tabs[ids[name]]={id:ids[name],title};contents[ids[name]]=content;};
-  const nativeSelection=(model?:{entry:string;builder:string}|null)=>model?{file:model.entry,entry:model.builder==='$file'?'$native':model.builder}:null;
+  const nativeSelection=(model?:{entry:string;builder:string}|null)=>model?{file:model.entry,entry:model.builder==='$file'&&/\.cadpad$/i.test(model.entry)?'$native':model.builder}:null;
   section('components','Models',effectiveNativeCatalog
-    ?<NativeModelsTree newItem={newItem} mock={effectiveNativeCatalog} workspace={catalogWorkspace} active={nativeSelection(activeModel)} opening={nativeSelection(openingModel)} selectedModels={selectedModels.map(model=>nativeSelection(model)!)} revealToken={reveal} partsRevealToken={partsReveal} revealPath={jump??revealFolder} onPathRevealed={jump?()=>{setJump(null);if(jump.definition||jump.instances.length)setPendingPart(jump);}:onFolderRevealed} query={query} disabled={builderDisabled} onOpen={onChooseBuilder} onModelHistory={modelHistory} onReferenceFolder={onReferenceFolder} onNewModel={onNewModel} onDeleteModel={onDeleteModel} repairs={nativeRepairs} onRepair={onRepairLink} onMigrate={onUpgradeLegacy?()=>onUpgradeLegacy():undefined} onRenameModel={onRenameModel} onPartsHost={tree?setPartsHost:undefined}/>
+    ?<NativeModelsTree newItem={newItem} mock={effectiveNativeCatalog} workspace={catalogWorkspace} active={nativeSelection(activeModel)} opening={nativeSelection(openingModel)} selectedModels={selectedModels.map(model=>nativeSelection(model)!)} revealToken={reveal} partsRevealToken={partsReveal} revealPath={jump??revealFolder} onPathRevealed={jump?()=>{setJump(null);if(jump.definition||jump.instances.length)setPendingPart(jump);}:onFolderRevealed} query={query} disabled={builderDisabled} onOpen={onChooseBuilder} onModelHistory={modelHistory} onReferenceFolder={onReferenceFolder} onNewModel={onNewModel} onDeleteModel={onDeleteModel} repairs={nativeRepairs} onRepair={onRepairLink} onMigrate={onUpgradeLegacy?()=>onUpgradeLegacy():undefined} onRenameModel={onRenameModel} onPartsHost={tree?setPartsHost:undefined} partsEmpty={!!tree&&partsEmpty}/>
     :<SourceCatalog newItem={newItem} compact visible={!!search||expanded.includes(ids.components)} activeModel={activeModel} openingModel={openingModel} revealToken={reveal} onLoadingChange={loading=>setIndexing(values=>values[ids.components]===loading?values:{...values,[ids.components]:loading})} filterQuery={query} disabled={builderDisabled} workspace={catalogWorkspace} revision={catalogRevision} onChoose={onChooseBuilder} onModelHistory={modelHistory} onReferenceFolder={onReferenceFolder} onNewModel={onNewModel} onDeleteModel={onDeleteModel} onLegacyFilesChange={(files,openSource)=>setLegacyState({files,openSource})}/>);
   if(legacyState.files.length){
     section('legacy','Legacy models',<LegacyTree files={legacyState.files} onOpen={legacyState.openSource} forceOpen={!!search}/>);

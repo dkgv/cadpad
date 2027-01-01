@@ -459,6 +459,36 @@ test('a native model lists its parts under its own row in Models and its sizes a
   }
 });
 
+test('a model of one part has no part row unless it is hidden, and two parts are listed',async()=>{
+  resetSourceCatalogCache();resetProjectFileWatches();
+  globalThis.__nativeLiveInvoke=async command=>command==='project_source_index'?{files:nativeFiles,directories:['cad','cad/rotor','out','legacy']}:command==='project_git_status'?{repo:false,entries:[]}:{};
+  let linked=false;
+  const part=id=>({instance_id:id,name:id,accuracy:'exact',...(linked?{source:{path:'cad/rotor.cadpad',instances:[]}}:{})});
+  const noop=()=>{},modelId='sole-ws|cad/frame.cadpad#$native';
+  const root=createRoot(document.getElementById('root'));
+  const render=(ids,hidden=[],selected=null)=>act(async()=>{
+    root.render(React.createElement(ProjectExplorer,{workspace:'sole-ws',revision:'r1',parts:[],hidden:new Set(),
+      tree:React.createElement(NativeParts,{revision:'r1',parts:ids.map(part),hidden:new Set(hidden),selected,onSelectPart:noop,onToggleVisibility:noop,onHiddenChange:noop,onShowAll:noop,onIsolate:noop}),
+      onChooseBuilder:noop,onSelect:noop,onToggleVisibility:noop,onShowAll:noop,activeModel:{entry:'cad/frame.cadpad',builder:'$native'}}));
+    await new Promise(resolve=>setTimeout(resolve,10));
+  });
+  try{
+    await render(['body']);
+    assert.equal(partRow('body'),undefined);
+    assert.equal(rowOf(modelId).querySelector('.export-toggle'),null,'nothing to expand');
+    await render(['body'],[],{kind:'part',id:'body'});
+    await click(document.querySelector('[aria-label="Scroll to open model"]'));
+    assert.equal(document.activeElement.closest('.native-row')?.dataset.rowId,modelId,'the model row stands for its part');
+    await render(['body'],['body']);
+    assert.ok(partRow('body').querySelector('[aria-label="Show body"]'),'a hidden part can be shown again');
+    linked=true;await render(['body']);linked=false;
+    assert.ok(partRow('body'),'a part from another model keeps its row and its jump');
+    await render(['body','lid']);
+    assert.ok(partRow('body')&&partRow('lid'));
+    assert.ok(rowOf(modelId).querySelector('.export-toggle'));
+  }finally{await act(async()=>root.unmount());}
+});
+
 test('parts of placed models are listed in closed groups that open on selection and hide together',async()=>{
   const row=(id,name)=>({instance_id:id,name,accuracy:'exact',...partGroups(id,name)});
   const parts=[row('occ:a/body','Brake (+Y)/body'),row('occ:a/cam','Brake (+Y)/cam'),row('occ:b/sub/pin','Arm/Joint/pin'),row('occ:bolt','1/2 bolt'),row('occ:b/nut','Arm/1/2 nut')];
@@ -643,4 +673,67 @@ test('every part selected in the canvas is marked, and a closed group marks the 
   }finally{
     await act(async()=>root.unmount());
   }
+});
+
+test('the open STL or exported file is the marked row in Models',async()=>{
+  resetSourceCatalogCache();resetProjectFileWatches();
+  const files=[...nativeFiles,{path:'box.stl',description:'CAD file',diagnostic:null,builders:[{id:'$file',kind:'model_file',label:'box.stl',available:true,reason:'',line:0}]}];
+  globalThis.__nativeLiveInvoke=async command=>command==='project_source_index'?{files,directories:['cad','cad/rotor','out','legacy']}:command==='project_git_status'?{repo:false,entries:[]}:{};
+  const root=createRoot(document.getElementById('root')),noop=()=>{},opened=[];
+  const show=entry=>act(async()=>{
+    root.render(React.createElement(ProjectExplorer,{workspace:'open-file-ws',revision:'r1',parts:[],hidden:new Set(),onChooseBuilder:(file,builder)=>opened.push([file,builder]),onSelect:noop,onToggleVisibility:noop,onShowAll:noop,activeModel:{entry,builder:'$file'}}));
+    await new Promise(resolve=>setTimeout(resolve,10));
+  });
+  const marked=()=>[...document.querySelectorAll('.native-models .native-row.selected')].map(row=>row.dataset.rowId);
+  try{
+    await show('box.stl');
+    assert.deepEqual(marked(),['open-file-ws|box.stl#$file']);
+    await show('out/rotor-print.step');
+    assert.deepEqual(marked(),['open-file-ws|out/rotor-print.step#']);
+    await click(document.querySelector('[data-native-row="open-file-ws|box.stl#$file"]'));
+    assert.deepEqual(opened,[['box.stl','$file']],'one click opens an imported file');
+  }finally{await act(async()=>root.unmount());}
+});
+
+test('files dropped on the Explorer are copied into the folder under the pointer and shown',async()=>{
+  resetSourceCatalogCache();resetProjectFileWatches();
+  const files=[...nativeFiles],sent=[];
+  globalThis.__nativeLiveInvoke=async(command,args,options)=>{
+    if(command==='project_source_index')return {files:[...files],directories:['cad','cad/rotor','out','legacy']};
+    if(command==='project_git_status')return {repo:false,entries:[]};
+    if(command==='add_project_file'){
+      const header=options.headers['cadpad-file'];
+      assert.match(header,/^[\x20-\x7e]*$/,'header values must be ASCII');
+      const target=JSON.parse(header),path=(target.folder?target.folder+'/':'')+target.name;
+      sent.push([target,[...args]]);
+      files.push({path,description:'CAD file',diagnostic:null,builders:[{id:'$file',kind:'model_file',label:target.name,available:true,reason:'',line:0}]});
+      return {path};
+    }
+    return {};
+  };
+  const root=createRoot(document.getElementById('root')),noop=()=>{};
+  const fire=async(type,node,dropped)=>{
+    const event=new dom.window.Event(type,{bubbles:true,cancelable:true});
+    Object.defineProperty(event,'dataTransfer',{value:{types:['Files'],files:dropped,dropEffect:'none'}});
+    await act(async()=>{node.dispatchEvent(event);await new Promise(resolve=>setTimeout(resolve,30));});
+    return event;
+  };
+  const file=(name,bytes)=>({name,size:bytes.length,arrayBuffer:async()=>new Uint8Array(bytes).buffer});
+  try{
+    await act(async()=>{
+      root.render(React.createElement(ProjectExplorer,{workspace:'drop-ws',revision:'r1',parts:[],hidden:new Set(),onChooseBuilder:noop,onSelect:noop,onToggleVisibility:noop,onShowAll:noop}));
+      await new Promise(resolve=>setTimeout(resolve,10));
+    });
+    const folder=()=>rowOf('drop-ws|cad#$folder').querySelector('[data-native-row]');
+    assert.equal((await fire('dragover',folder(),[])).defaultPrevented,true);
+    assert.equal(document.querySelector('.explorer-drop-hint').textContent,'Add to cad');
+    await fire('drop',folder(),[file('bøsning.step',[1,2,255]),file('notes.pdf',[1])]);
+    assert.deepEqual(sent,[[{workspace:'drop-ws',folder:'cad',name:'bøsning.step'},[1,2,255]]]);
+    assert.equal(document.querySelector('.explorer-drop-hint'),null);
+    assert.match(document.querySelector('.explorer-drop-problems').textContent,/notes\.pdf was not added/);
+    assert.ok(rowOf('drop-ws|cad/bøsning.step#$file'),'the folder opens to show the new file');
+    await fire('drop',document.querySelector('.explorer-tools'),[file('box.stl',[3])]);
+    assert.equal(sent[1][0].folder,'','anywhere else adds to the project folder');
+    assert.equal(document.querySelector('.explorer-drop-problems'),null);
+  }finally{await act(async()=>root.unmount());}
 });
