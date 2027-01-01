@@ -464,7 +464,7 @@ export function NativeModelsTree({
         aria-current={current} aria-busy={busy||undefined} aria-pressed={preview===row.id?true:undefined}
         onClick={event=>choose(row,event.detail>1)}>{label}{mark?<i className="git-dot" aria-hidden="true"/>:null}</button>;
     return <li key={row.id} tabIndex={-1} className={`native-row native-row-${row.kind}${current&&(!revealedRow||revealedRow===row.id)?' selected':''}${selectedModels.length&&holdsSelection(row)?' has-selection':''}${revealedRow===row.id?' is-revealed':''}${row.missing?' is-missing':''}${isBroken(row)?' is-broken':''}`}
-      data-row-id={row.id} data-depth={row.depth} data-kind={row.kind} style={{paddingLeft:`${row.depth*12}px`}}
+      data-row-id={row.id} data-drop-folder={row.kind==='folder'?row.path:parentFolder(rowFilePath(row))} data-depth={row.depth} data-kind={row.kind} style={{paddingLeft:`${row.depth*12}px`}}
       onBlur={revealedRow===row.id?event=>{if(!event.currentTarget.contains(event.relatedTarget))setRevealedRow(null);}:undefined}
       onContextMenu={event=>showFinderMenu(event,row)} {...rowDrag(row)}>
       <div className="native-row-line">

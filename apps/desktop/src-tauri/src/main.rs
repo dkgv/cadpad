@@ -473,6 +473,7 @@ fn main() {
             files::focus_project,
             files::create_project_directory,
             files::create_project_model,
+            files::add_project_file,
             files::rename_project_model,
             files::trash_project_model,
             files::restore_project_model,

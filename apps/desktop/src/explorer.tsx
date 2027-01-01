@@ -5,6 +5,7 @@ import {fuzzyMatch} from './fuzzy-match';
 import {SourceCatalog,loadSourceIndex,refreshSourceIndex,useSourceCatalogEpoch,type HistoryModel,type NewItemRequest,type SourceFile} from './source-catalog';
 import {watchProjectFiles} from './project-files';
 import {writeMentionDrag} from './mention-drag';
+import {addProjectFiles,useFileDrop} from './file-drop';
 import {SidebarSections} from './sidebar-sections';
 import {createPortal} from 'react-dom';
 import type {DockTab} from './dock-layout';
@@ -150,6 +151,27 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
     setJump(target);
     onChooseBuilder(target.path,'$native',true,target);
   },[onChooseBuilder]);
+  const [adding,setAdding]=useState(false);
+  const [dropProblems,setDropProblems]=useState<string[]>([]);
+  /** File just added by a drop, shown in Models once the index lists it. */
+  const [addedFile,setAddedFile]=useState<string|null>(null);
+  const fileDrop=useFileDrop((files,folder)=>{
+    if(!catalogWorkspace||adding)return;
+    setAdding(true);setDropProblems([]);
+    void addProjectFiles(catalogWorkspace,folder,files).then(({added,problems})=>{
+      setDropProblems(problems);
+      if(!added.length)return;
+      setAddedFile(added.at(-1)!);
+      void refreshSourceIndex(undefined,catalogWorkspace,catalogRevision).catch(()=>{});
+    }).finally(()=>setAdding(false));
+  });
+  useEffect(()=>{
+    if(!addedFile||!liveIndex?.files.some(file=>file.path===addedFile))return;
+    setAddedFile(null);
+    setQuery('');
+    setSections(current=>current.expanded.includes('components')?current:{...current,expanded:[...current.expanded,'components']});
+    setJump({path:addedFile,instances:[]});
+  },[addedFile,liveIndex]);
   const activeEntry=activeModel?.entry;
   const modelTargetOf=useCallback((occurrence:string)=>liveIndex&&activeEntry?placedModelTarget(liveIndex.files,activeEntry,occurrence):null,[liveIndex,activeEntry]);
   const nativeOpening=!!openingModel;
@@ -283,7 +305,13 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
       [ids.legacy]:<span className="legacy-section-actions"><span className="legacy-models-count">{legacyState.files.length}</span>{onUpgradeLegacy&&<button type="button" className="legacy-upgrade-button" title="Migrate legacy Python models to native .cadpad" onClick={onUpgradeLegacy}>Migrate</button>}</span>,
     }:{}),
   };
-  return <div className="project-explorer">
+  return <div className={`project-explorer${fileDrop.folder===null?'':' is-file-drop'}`} {...(catalogWorkspace?fileDrop.handlers:{})}>
+    {fileDrop.folder!==null&&<div className="explorer-drop-hint">Add to {fileDrop.folder||'project folder'}</div>}
+    {adding&&<p className="explorer-drop-status" role="status">Adding files…</p>}
+    {!!dropProblems.length&&<div className="explorer-drop-problems" role="alert">
+      <div>{dropProblems.map((problem,index)=><p key={index}>{problem}</p>)}</div>
+      <button type="button" className="icon-button" aria-label="Dismiss" onClick={()=>setDropProblems([])}><Icon name="close" size={12}/></button>
+    </div>}
     {newMenu.node}
     {/* Draws only through portals, so it stays outside the sections and mounted however they are collapsed or filtered. */}
     {tree&&<div hidden><NativeExplorerHosts.Provider value={nativeHosts}>{tree}</NativeExplorerHosts.Provider></div>}

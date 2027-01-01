@@ -113,6 +113,44 @@ async fn an_untitled_mesh_model_can_be_saved_as_a_project() {
 }
 
 #[tokio::test]
+async fn files_added_from_outside_never_replace_project_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let core = open(temp.path()).await;
+    let workspace = core
+        .create_mesh_workspace("local-user", "Bracket", sphere(16))
+        .await
+        .unwrap();
+    let step = b"ISO-10303-21;".to_vec();
+    let unsaved = core.add_model_file(&workspace, "", "a.step", step.clone()).await;
+    assert!(unsaved.unwrap_err().to_string().contains("Save this model"));
+    let revision = core.get_project(&workspace).await.unwrap()["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let folder = temp.path().join("saved");
+    core.save_project_folder(&workspace, &revision, Some(folder.clone()))
+        .await
+        .unwrap();
+    std::fs::create_dir(folder.join("parts")).unwrap();
+
+    let add = |directory: &'static str, name: &'static str, bytes: Vec<u8>| {
+        core.add_model_file(&workspace, directory, name, bytes)
+    };
+    let first = add("parts", "My bøsning.step", step.clone()).await.unwrap();
+    assert_eq!(first, "parts/My bøsning.step");
+    assert_eq!(add("parts", "My bøsning.step", step.clone()).await.unwrap(), first);
+    let second = add("parts", "My bøsning.step", b"other".to_vec()).await.unwrap();
+    assert_eq!(second, "parts/My bøsning_2.step");
+    assert_eq!(std::fs::read(folder.join(&first)).unwrap(), step);
+    assert_eq!(std::fs::read(folder.join(&second)).unwrap(), b"other");
+
+    for (directory, name) in [("..", "a.step"), ("", "../a.step"), ("", "a.pdf"), ("gone", "a.step")] {
+        assert!(add(directory, name, step.clone()).await.is_err(), "{directory} {name}");
+    }
+    assert!(add("", "broken.stl", b"not a mesh".to_vec()).await.is_err());
+}
+
+#[tokio::test]
 async fn a_generated_size_mesh_is_accepted() {
     let temp = tempfile::tempdir().unwrap();
     let core = open(temp.path()).await;

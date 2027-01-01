@@ -644,6 +644,10 @@ details.step-summary[open]>.agent-steps{margin-top:3px;padding:0 8px 5px;clear:b
 .movement-row>[role=menuitem]>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .movement-menu .movement-remove{flex:none;justify-content:center;width:28px;padding:0;color:var(--muted)}
 .movement-menu .movement-remove:hover,.movement-menu .movement-remove:focus-visible{color:var(--text)}
+.project-explorer.is-file-drop{outline:2px solid #087bf0;outline-offset:-2px}
+.explorer-drop-hint{position:absolute;z-index:2;left:8px;right:8px;bottom:8px;padding:6px 8px;border-radius:4px;background:#087bf0;color:#fff;font-size:12px;overflow-wrap:anywhere;pointer-events:none}
+.explorer-drop-status{margin:6px 10px;font-size:11px;color:var(--muted)}
+.explorer-drop-problems{display:flex;align-items:flex-start;gap:6px;flex:none;margin:6px 8px;color:var(--danger-text);font-size:12px;overflow-wrap:anywhere}.explorer-drop-problems>div{flex:1;min-width:0}.explorer-drop-problems p{margin:0 0 4px}
 .explorer-reveal-error{margin:4px 8px 8px;color:var(--danger-text);font-size:12px}
 .explorer-folder-draft{display:flex;align-items:center;gap:7px;min-height:24px;padding:2px 4px}
 .explorer-folder-draft input{flex:1;min-width:0;margin:0;padding:1px 4px;border:1px solid var(--blue);border-radius:3px;background:var(--surface);font:inherit;font-size:12px;line-height:18px}

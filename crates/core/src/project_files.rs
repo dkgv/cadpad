@@ -839,6 +839,72 @@ impl Core {
         Ok(None)
     }
 
+    /// Add a file from outside the project, such as one dropped on the Explorer.
+    /// Returns its path. Existing files are never replaced: a taken name gets a
+    /// number, unless that file already holds the same bytes.
+    pub async fn add_model_file(
+        &self,
+        workspace_id: &str,
+        folder: &str,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<String> {
+        let path = if folder.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{folder}/{name}")
+        };
+        if name.contains('/') {
+            return Err(Error::domain("INVALID_REQUEST", "Invalid file name"));
+        }
+        validate_project_path(&path)?;
+        let native = crate::native::project::is_native_path(&path);
+        let format = portable::model_file_format(&path);
+        if !native && format.is_none() {
+            return Err(Error::domain(
+                "INVALID_REQUEST",
+                "Only Cadpad, STEP and STL files can be added",
+            ));
+        }
+        let limit = if native {
+            crate::native::doc::MAX_DOCUMENT_BYTES
+        } else {
+            portable::ASSET_LIMIT
+        };
+        if bytes.len() > limit {
+            return Err(Error::domain(
+                "RESOURCE_LIMIT",
+                format!("{name} is larger than {} MB", limit / (1024 * 1024)),
+            ));
+        }
+        self.edit_project_folder(workspace_id, "local-user", move |root| {
+            if format == Some("stl") {
+                crate::stl_model::validate_stl(&bytes)?;
+            }
+            let (stem, extension) = path.rsplit_once('.').unwrap_or((&path, ""));
+            let mut destination = path.clone();
+            let mut number = 2;
+            loop {
+                let existing = portable::checked_path(root, &destination)?;
+                if !existing.exists() {
+                    break;
+                }
+                let same_size = existing
+                    .metadata()
+                    .is_ok_and(|file| file.is_file() && file.len() == bytes.len() as u64);
+                if same_size && portable::read_bounded(&existing, limit)? == bytes {
+                    return Ok(destination);
+                }
+                destination = format!("{stem}_{number}.{extension}");
+                number += 1;
+            }
+            validate_project_path(&destination)?;
+            native::create_file(root, &destination, &bytes)?;
+            Ok(destination)
+        })
+        .await
+    }
+
     /// Write an STL into a saved project as a new model file. Existing files are never replaced.
     pub async fn create_mesh_model(
         &self,

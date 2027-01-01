@@ -669,7 +669,7 @@ export function SourceCatalog({requestId,workspace,revision,disabled,onChoose,co
     const holdsDraft=!!((folderDraft&&(folderDraft.parent===path||folderDraft.parent.startsWith(path+'/')))||(modelDraft&&(modelDraft.parent===path||modelDraft.parent.startsWith(path+'/'))));
     const automatic=search?child.reveal||holdsDraft:holdsDraft||activeFolder===path||activeFolder.startsWith(path+'/')||folder===path||folder.startsWith(path+'/');
     const summary=<><Icon name="folder" size={14}/><span className="tree-label">{name}</span>{mark?<i className="git-dot" aria-hidden="true"/>:null}</>;
-    return <li key={name} onContextMenu={event=>showFinderMenu(event,path,'folder')}>{branch(`folder:${path}`,automatic,summary,childShowAll=>fileTree(child,path+'/',childShowAll),{
+    return <li key={name} data-drop-folder={path} onContextMenu={event=>showFinderMenu(event,path,'folder')}>{branch(`folder:${path}`,automatic,summary,childShowAll=>fileTree(child,path+'/',childShowAll),{
       className:mark||undefined,title:change?GIT_LABEL[change]:undefined,'aria-label':change?`${name}, ${GIT_LABEL[change]}`:undefined,
       ...(onReferenceFolder?{draggable:true,onDragStart:event=>{event.dataTransfer.setData(FOLDER_DRAG_TYPE,path);event.dataTransfer.setData('text/plain',path);event.dataTransfer.effectAllowed='copy';}}:{}),
     })}</li>;

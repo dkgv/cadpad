@@ -1741,6 +1741,38 @@ pub async fn create_project_model(
         .map_err(error_value_owned)
 }
 
+/// Add a file dropped on the Explorer. The webview has the file's bytes but not
+/// its path, so they arrive as the raw body, with the other arguments as JSON in
+/// the `cadpad-file` header.
+#[tauri::command]
+pub async fn add_project_file(
+    core: State<'_, Core>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<Value, Value> {
+    #[derive(Deserialize)]
+    struct Target {
+        workspace: String,
+        folder: String,
+        name: String,
+    }
+    let target: Target = request
+        .headers()
+        .get("cadpad-file")
+        .and_then(|header| serde_json::from_slice(header.as_bytes()).ok())
+        .ok_or_else(|| dialog_error("Missing file name"))?;
+    let bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.clone(),
+        // Tauri's fallback transport sends the bytes as a JSON array.
+        tauri::ipc::InvokeBody::Json(value) => {
+            serde_json::from_value(value.clone()).map_err(dialog_error)?
+        }
+    };
+    core.add_model_file(&target.workspace, &target.folder, &target.name, bytes)
+        .await
+        .map(|path| json!({ "path": path }))
+        .map_err(error_value_owned)
+}
+
 #[tauri::command]
 pub async fn rename_project_model(
     core: State<'_, Core>,
