@@ -88,6 +88,12 @@ function pairFloats(values:ArrayLike<number>){
   }
   return segments;
 }
+/** Flat translucent fill. By default Three draws double-sided transparent meshes twice and
+ * re-resolves the shader for both passes on every frame. One flat color without depth
+ * writes blends the same in any order, so a single pass gives the same picture. */
+function highlightMaterial(options:THREE.MeshBasicMaterialParameters){
+  return new THREE.MeshBasicMaterial({transparent:true,depthWrite:false,side:THREE.DoubleSide,forceSinglePass:true,...options});
+}
 /** Edges shared by two triangles of a face are internal tessellation. Keep the loop. */
 function faceBoundary(geometry:THREE.BufferGeometry){
   const index=geometry.getIndex(),position=geometry.getAttribute('position');
@@ -704,7 +710,7 @@ export class CadViewport {
     this.hoverAttribute!.clearUpdateRanges();this.hoverAttribute!.addUpdateRange(0,written*3);this.hoverAttribute!.needsUpdate=true;
     const color='#f4c76c';
     const opacity=kind==='face'?0.38:0.22;
-    const material=this.cachedMaterial(`fill:${color}:${opacity}`,()=>new THREE.MeshBasicMaterial({color,transparent:true,opacity,depthWrite:false,side:THREE.DoubleSide,polygonOffset:true,polygonOffsetFactor:-2,polygonOffsetUnits:-2}));
+    const material=this.cachedMaterial(`fill:${color}:${opacity}`,()=>highlightMaterial({color,opacity,polygonOffset:true,polygonOffsetFactor:-2,polygonOffsetUnits:-2}));
     if(!this.hoverMesh){this.hoverMesh=new THREE.Mesh(this.hoverGeometry,material);this.hoverMesh.raycast=()=>{};this.hoverMesh.frustumCulled=false;}
     this.hoverMesh.material=material;this.hoverMesh.renderOrder=10;
     if(this.hoverMesh.parent!==first.parent)first.parent.add(this.hoverMesh);
@@ -753,12 +759,12 @@ export class CadViewport {
       return {parent,anchor};
     }
     const opacity=parameter||callout?(kind==='face'?0.7:0.32):suggest?0.18:kindOf==='measure'?0.42:kind==='face'?(hover?0.38:0.5):(hover?0.22:0.32);
-    const material=this.cachedMaterial(`fill:${color}:${opacity}`,()=>new THREE.MeshBasicMaterial({color,transparent:true,opacity,depthWrite:false,side:THREE.DoubleSide,polygonOffset:true,polygonOffsetFactor:-2,polygonOffsetUnits:-2}));
+    const material=this.cachedMaterial(`fill:${color}:${opacity}`,()=>highlightMaterial({color,opacity,polygonOffset:true,polygonOffsetFactor:-2,polygonOffsetUnits:-2}));
     const fill=new THREE.Mesh(mesh,material);
     fill.renderOrder=10;this.addHighlight(parent,fill,kindOf,false);
     if((parameter||callout)&&kind==='face'){
       // Bores and other covered faces stay readable through the part.
-      const through=new THREE.Mesh(mesh,this.cachedMaterial(`through:${color}`,()=>new THREE.MeshBasicMaterial({color,transparent:true,opacity:0.22,depthTest:false,depthWrite:false,side:THREE.DoubleSide})));
+      const through=new THREE.Mesh(mesh,this.cachedMaterial(`through:${color}`,()=>highlightMaterial({color,opacity:0.22,depthTest:false})));
       through.renderOrder=9;this.addHighlight(parent,through,kindOf,false);
     }
     if(!hover){
