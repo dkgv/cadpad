@@ -2267,6 +2267,14 @@ test('dropping images onto the assistant pane attaches them all to the next prom
     assert.deepEqual(names(),['bracket.png','bracket 2.png','bracket 3.png'],'A later drop adds to the attached images');
     await click(document.querySelector('button[aria-label="Remove attached image bracket 2.png"]'));
     assert.deepEqual(names(),['bracket.png','bracket 3.png']);
+    const attach=document.querySelector('#panel-assistant-dock button[aria-label="Attach pictures"]'),picker=attach.nextElementSibling;
+    let opened=0;picker.click=()=>{opened+=1;};
+    await click(attach);assert.equal(opened,1,'The attach button opens the file picker');
+    encoded.push('iVBORw0KGgr=');
+    Object.defineProperty(picker,'files',{value:[new dom.window.File([Uint8Array.of(7)],'sketch.png',{type:'image/png'})],configurable:true});
+    await act(async()=>{picker.dispatchEvent(new dom.window.Event('change',{bubbles:true}));await new Promise(resolve=>setTimeout(resolve,30));});
+    assert.deepEqual(names(),['bracket.png','bracket 3.png','sketch.png'],'A chosen picture joins the attached images');
+    await click(document.querySelector('button[aria-label="Remove attached image sketch.png"]'));
     await submitPrompt('Match this bracket silhouette');await flush();
     const start=harness.calls.findLast(([name])=>name==='agent_start')?.[1];
     assert.equal(start.image,'iVBORw0KGgo=');
