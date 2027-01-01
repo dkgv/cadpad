@@ -186,6 +186,43 @@ fn scale_stl_bytes(bytes: &[u8], scale: f64) -> Result<Vec<u8>> {
     crate::mesh_ops::write_stl_binary(&scaled)
 }
 
+/// Run `save`, which only creates files, over an earlier export of the same
+/// model. The old file is moved aside first, and put back unless it is an
+/// unchanged export and the new one was saved.
+fn replacing_own_export(
+    root: &Path,
+    path: &str,
+    source: Option<&str>,
+    save: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let Some(source) =
+        source.filter(|source| crate::exports::is_own_export(root, path, path, source))
+    else {
+        return save();
+    };
+    let aside = format!(".cadpad-replaced-{}.tmp", crate::id());
+    native::move_file(root, path, &aside)?;
+    // Check the moved file, which nothing else is writing to by name.
+    let result = if crate::exports::is_own_export(root, path, &aside, source) {
+        save()
+    } else {
+        Err(Error::domain(
+            "INVALID_REQUEST",
+            "Destination already exists",
+        ))
+    };
+    match result {
+        Ok(()) => {
+            let _ = std::fs::remove_file(root.join(&aside));
+            Ok(())
+        }
+        Err(error) => {
+            native::move_file(root, &aside, path)?;
+            Err(error)
+        }
+    }
+}
+
 fn validate_project_path(path: &str) -> Result<()> {
     let first = path.split('/').next().unwrap_or_default();
     let relative = match path.split_once('/') {
@@ -267,6 +304,12 @@ impl Core {
         // Generate and retain every artifact before publishing any file.
         // Only the revision that is current can be the one the user built.
         // A producer is a project Python show(), never a generated STL view.
+        let model_source = {
+            let workspaces = self.workspace(&workspace_id).await?;
+            let stored = &workspaces[&workspace_id].stored;
+            crate::exports::model_source(&stored.revisions.load(&revision).await?.inputs)
+                .map(|(source, _)| source)
+        };
         let (producers, source_texts) = {
             let workspaces = self.workspace(&workspace_id).await?;
             let stored = &workspaces[&workspace_id].stored;
@@ -347,7 +390,12 @@ impl Core {
                     let digest = scaled
                         .as_ref()
                         .map_or(sha256, |bytes| portable::bytes_hash(bytes));
-                    let result = match native::save_stl(root, &output.path, &mut frozen, scaled.as_deref()) {
+                    let result = match replacing_own_export(
+                        root,
+                        &output.path,
+                        model_source.as_deref(),
+                        || native::save_stl(root, &output.path, &mut frozen, scaled.as_deref()),
+                    ) {
                         Ok(()) => {
                             if let Some(producer) = &producer {
                                 // Best effort: a failed record never fails the export.
@@ -1160,6 +1208,59 @@ mod native {
         _scaled: Option<&[u8]>,
     ) -> Result<()> {
         Err(unsupported())
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
+mod replace_export_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_unchanged_export_of_the_same_model_is_replaced() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        let stl = root.join("box.stl");
+        std::fs::create_dir(root.join(".cadpad")).unwrap();
+        std::fs::write(root.join("box.cadpad"), "{}").unwrap();
+        // Saving never overwrites, as in the real exporter.
+        let save = |source: Option<&str>, bytes: &str| {
+            replacing_own_export(&root, "box.stl", source, || {
+                let mut file = std::fs::File::create_new(&stl)?;
+                std::io::Write::write_all(&mut file, bytes.as_bytes())?;
+                Ok(())
+            })
+        };
+        let text = || std::fs::read_to_string(&stl).unwrap();
+        let own = Some("box.cadpad");
+
+        std::fs::write(&stl, "mine").unwrap();
+        assert!(save(own, "v1").is_err(), "a file without a record is kept");
+        assert_eq!(text(), "mine");
+        std::fs::remove_file(&stl).unwrap();
+
+        save(own, "v1").unwrap();
+        crate::exports::record(&root, "box.stl", "box.cadpad", "$native", "r1").unwrap();
+        assert!(save(Some("lid.cadpad"), "v2").is_err());
+        assert!(save(None, "v2").is_err());
+        assert_eq!(text(), "v1");
+        save(own, "v2").unwrap();
+        assert_eq!(text(), "v2");
+
+        crate::exports::record(&root, "box.stl", "box.cadpad", "$native", "r2").unwrap();
+        let failed = replacing_own_export(&root, "box.stl", own, || {
+            Err(Error::domain("IO_ERROR", "disk full"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(text(), "v2", "a failed save puts the old export back");
+        std::fs::write(&stl, "edited").unwrap();
+        assert!(save(own, "v3").is_err(), "an edited export is kept");
+        assert_eq!(text(), "edited");
+        let left: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 }
 

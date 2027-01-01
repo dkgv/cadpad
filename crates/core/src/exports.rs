@@ -119,6 +119,19 @@ pub(crate) fn record(
     portable::atomic_write(&root, FILE, &bytes)
 }
 
+/// Whether the file at `actual` still holds the export of `source` recorded for
+/// `stl_path`. Anything the user made, edited or replaced is not.
+pub(crate) fn is_own_export(root: &Path, stl_path: &str, actual: &str, source: &str) -> bool {
+    let Some(record) = load(root).remove(&stl_path.replace('\\', "/")) else {
+        return false;
+    };
+    record.source == source
+        && portable::checked_path(root, actual)
+            .ok()
+            .and_then(|path| fs::read(path).ok())
+            .is_some_and(|bytes| portable::bytes_hash(&bytes) == record.sha256)
+}
+
 /// Record every saved path that lies inside `directory` and is an exported
 /// STEP or STL exchange file. Provenance links let Explorer group both under
 /// their originating model.
