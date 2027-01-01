@@ -24,7 +24,6 @@ export const SHORTCUT_GROUPS:{title:string;commands:Command[]}[]=[
     menu('save','Save','CmdOrCtrl+S'),
     menu('save-as','Save as…','CmdOrCtrl+Shift+S'),
     menu('import','Import model…','CmdOrCtrl+Shift+I'),
-    menu('model-from-image','Model from image…'),
     menu('export-step','Export STEP…'),
     menu('export-stl','Export STL…'),
     menu('export-3mf','Export 3MF…'),

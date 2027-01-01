@@ -5,7 +5,6 @@ pub use hub::{Listing, Published};
 
 use crate::credentials::{Credentials, Secret};
 use cadpad_core::{Error, Result};
-use reqwest::multipart::{Form, Part};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -166,17 +165,6 @@ pub struct CloudService {
 
 pub(crate) const SESSION_EXPIRED_MESSAGE: &str =
     "Your Cadpad Cloud session expired. Sign in again.";
-
-async fn wait_cancel(cancel: &mut tokio::sync::watch::Receiver<bool>) {
-    loop {
-        if *cancel.borrow() {
-            return;
-        }
-        if cancel.changed().await.is_err() {
-            std::future::pending::<()>().await;
-        }
-    }
-}
 
 impl CloudService {
     pub async fn open(credentials: Arc<dyn Credentials>) -> Result<Self> {
@@ -614,169 +602,6 @@ impl CloudService {
         })
     }
 
-    /// Upload an image, poll until the job finishes, return the generated assets.
-    pub async fn generate_from_image(
-        &self,
-        image: Vec<u8>,
-        mime_type: String,
-        prompt: Option<String>,
-        filename: Option<String>,
-    ) -> Result<Value> {
-        let (_tx, rx) = tokio::sync::watch::channel(false);
-        self.generate_from_image_cancellable(image, mime_type, prompt, filename, rx)
-            .await?
-            .ok_or_else(|| Error::domain("CANCELLED", "Generation cancelled"))
-    }
-
-    /// Upload an image, poll until the job finishes or `cancel` becomes true.
-    /// Returns `Ok(None)` when cancelled (and asks the backend to cancel the job).
-    pub async fn generate_from_image_cancellable(
-        &self,
-        image: Vec<u8>,
-        mime_type: String,
-        prompt: Option<String>,
-        filename: Option<String>,
-        mut cancel: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<Option<Value>> {
-        if *cancel.borrow() {
-            return Ok(None);
-        }
-        if image.is_empty() {
-            return Err(Error::domain("INVALID_PARAMETER", "Image is empty"));
-        }
-        if image.len() > 15 << 20 {
-            return Err(Error::domain(
-                "INVALID_PARAMETER",
-                "Image exceeds the 15 MiB upload limit",
-            ));
-        }
-        let api_key = self.api_key().await?;
-        let base_url = self.endpoints.base_url.clone();
-        let mime = if mime_type.trim().is_empty() {
-            "image/png".into()
-        } else {
-            mime_type
-        };
-        let name = filename.unwrap_or_else(|| "image.png".into());
-        let part = Part::bytes(image)
-            .file_name(name)
-            .mime_str(&mime)
-            .map_err(|error| Error::domain("INVALID_PARAMETER", error.to_string()))?;
-        let mut form = Form::new().part("image", part);
-        if let Some(prompt) = prompt
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-        {
-            form = form.text("prompt", prompt);
-        }
-        let upload_fut = self
-            .http
-            .post(format!("{base_url}/v1/image-to-cad/jobs"))
-            .header("Authorization", format!("Bearer {}", api_key.expose()))
-            .multipart(form)
-            .send();
-        let response = tokio::select! {
-            biased;
-            _ = wait_cancel(&mut cancel) => return Ok(None),
-            res = upload_fut => res.map_err(network)?,
-        };
-        let status = response.status();
-        let body = response.bytes().await.map_err(network)?;
-        if !status.is_success() {
-            return Err(self.response_error(status.as_u16(), &body).await);
-        }
-        let created: Value = serde_json::from_slice(&body).map_err(|error| {
-            Error::domain(
-                "NETWORK_ERROR",
-                format!("Invalid generate response: {error}"),
-            )
-        })?;
-        let job_id = created
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| Error::domain("NETWORK_ERROR", "Generate response missing job id"))?
-            .to_string();
-
-        let poll = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|error| Error::domain("NETWORK_ERROR", error.to_string()))?;
-        // Ensemble cold starts can queue for many minutes; the backend worker
-        // timeout is typically 900s, so keep listening past that.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20 * 60);
-        loop {
-            if *cancel.borrow() {
-                self.cancel_image_job(&base_url, api_key.expose(), &job_id)
-                    .await;
-                return Ok(None);
-            }
-            if tokio::time::Instant::now() > deadline {
-                return Err(Error::domain(
-                    "TIMEOUT",
-                    "Timed out waiting for image→CAD generation",
-                ));
-            }
-            let poll_fut = poll
-                .get(format!("{base_url}/v1/image-to-cad/jobs/{job_id}"))
-                .header("Authorization", format!("Bearer {}", api_key.expose()))
-                .send();
-            let response = tokio::select! {
-                biased;
-                _ = wait_cancel(&mut cancel) => {
-                    self.cancel_image_job(&base_url, api_key.expose(), &job_id).await;
-                    return Ok(None);
-                }
-                res = poll_fut => res.map_err(network)?,
-            };
-            let status = response.status();
-            let body = response.bytes().await.map_err(network)?;
-            if !status.is_success() {
-                return Err(self.response_error(status.as_u16(), &body).await);
-            }
-            let job: JobResponse = serde_json::from_slice(&body).map_err(|error| {
-                Error::domain("NETWORK_ERROR", format!("Invalid job response: {error}"))
-            })?;
-            match job.status.as_str() {
-                "succeeded" => return job.generation_value().map(Some),
-                "cancelled" => {
-                    return Ok(None);
-                }
-                "failed" => {
-                    return Err(Error::domain(
-                        "GENERATION_FAILED",
-                        job.error.clone().unwrap_or_else(|| "Generation failed".into()),
-                    ));
-                }
-                "queued" | "running" => {
-                    tokio::select! {
-                        biased;
-                        _ = wait_cancel(&mut cancel) => {
-                            self.cancel_image_job(&base_url, api_key.expose(), &job_id).await;
-                            return Ok(None);
-                        }
-                        _ = tokio::time::sleep(Duration::from_millis(400)) => {}
-                    }
-                }
-                other => {
-                    return Err(Error::domain(
-                        "NETWORK_ERROR",
-                        format!("Unexpected job status: {other}"),
-                    ));
-                }
-            }
-        }
-    }
-
-    async fn cancel_image_job(&self, base_url: &str, api_key: &str, job_id: &str) {
-        let _ = self
-            .http
-            .post(format!("{base_url}/v1/image-to-cad/jobs/{job_id}/cancel"))
-            .header("Authorization", format!("Bearer {api_key}"))
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await;
-    }
-
     async fn api_key(&self) -> Result<Secret> {
         let credentials = self.credentials.clone();
         tokio::task::spawn_blocking(move || credentials.get())
@@ -1192,92 +1017,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_generation_asks_backend_to_cancel_job() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (polled_tx, polled_rx) = tokio::sync::oneshot::channel();
-        let (cancel_seen_tx, cancel_seen_rx) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut reader = BufReader::new(stream);
-            let upload = read_http_request(&mut reader).await;
-            respond_json(
-                reader.get_mut(),
-                "202 Accepted",
-                r#"{"id":"job_1","status":"queued"}"#,
-            )
-            .await;
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut reader = BufReader::new(stream);
-            let poll = read_http_request(&mut reader).await;
-            respond_json(
-                reader.get_mut(),
-                "200 OK",
-                r#"{"id":"job_1","status":"queued"}"#,
-            )
-            .await;
-            let _ = polled_tx.send(());
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut reader = BufReader::new(stream);
-            let cancel = read_http_request(&mut reader).await;
-            respond_json(
-                reader.get_mut(),
-                "200 OK",
-                r#"{"id":"job_1","status":"cancelled"}"#,
-            )
-            .await;
-            let _ = cancel_seen_tx.send(cancel);
-            (upload, poll)
-        });
-        let cloud = CloudService {
-            endpoints: Endpoints {
-                base_url: format!("http://{address}"),
-                auth_frontend_url: String::new(),
-            },
-            credentials: Arc::new(TestCredentials("cpd_test".into())),
-            http: reqwest::Client::new(),
-            device_id: "00000000-0000-4000-8000-000000000001".into(),
-        };
-        let (sender, receive) = tokio::sync::watch::channel(false);
-        let generation = tokio::spawn(async move {
-            cloud
-                .generate_from_image_cancellable(
-                    vec![137, 80, 78, 71],
-                    "image/png".into(),
-                    None,
-                    Some("part.png".into()),
-                    receive,
-                )
-                .await
-        });
-        tokio::time::timeout(Duration::from_secs(2), polled_rx)
-            .await
-            .expect("job should be polled")
-            .unwrap();
-        sender.send(true).unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(2), generation)
-            .await
-            .expect("generation should stop promptly")
-            .unwrap()
-            .unwrap();
-        assert!(result.is_none(), "cancelled generation returns no result");
-        let cancel = tokio::time::timeout(Duration::from_secs(2), cancel_seen_rx)
-            .await
-            .expect("backend cancel should be called")
-            .unwrap();
-        assert!(cancel.starts_with("POST /v1/image-to-cad/jobs/job_1/cancel "));
-        assert!(
-            cancel
-                .to_lowercase()
-                .contains("authorization: bearer cpd_test")
-        );
-        let (upload, poll) = server.await.unwrap();
-        assert!(upload.starts_with("POST /v1/image-to-cad/jobs "));
-        assert!(poll.starts_with("GET /v1/image-to-cad/jobs/job_1 "));
-    }
-
-    #[tokio::test]
-    async fn unauthorized_generation_clears_the_stale_key() {
+    async fn unauthorized_history_clears_the_stale_key() {
         let (base_url, server) = unauthorized_server().await;
         let credentials = Arc::new(ExpiringCredentials {
             key: std::sync::Mutex::new(Some("cpd_stale".into())),
@@ -1291,20 +1031,12 @@ mod tests {
             http: reqwest::Client::new(),
             device_id: "00000000-0000-4000-8000-000000000001".into(),
         };
-        let error = cloud
-            .generate_from_image(
-                vec![137, 80, 78, 71],
-                "image/png".into(),
-                Some("bracket".into()),
-                Some("bracket.png".into()),
-            )
-            .await
-            .unwrap_err();
+        let error = cloud.image_history().await.unwrap_err();
         assert_eq!(error.code(), "LLM_NOT_CONFIGURED");
         assert!(error.to_string().contains("session expired"));
         assert!(credentials.get().unwrap().is_none());
         let request = server.await.unwrap();
-        assert!(request.starts_with("POST /v1/image-to-cad/jobs "));
+        assert!(request.starts_with("GET /v1/image-to-cad/jobs "));
         assert!(
             request
                 .to_lowercase()

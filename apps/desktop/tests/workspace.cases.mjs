@@ -904,7 +904,7 @@ test('settings Account tab consolidates Cadpad Cloud with signed-in account deta
   assert.match(panel.textContent,/ada@example\.com/);
   assert.match(panel.textContent,/PlanPro/);
   assert.match(panel.textContent,/Credits remaining42/);
-  assert.match(panel.textContent,/Credits per generation2/);
+  assert.match(panel.textContent,/Credits per request2/);
   assert.match(panel.textContent,/Cadpad Cloud access/);
   await click(panel.querySelector('.danger-button'));
   assert.equal(signedIn,false);
@@ -2288,6 +2288,12 @@ test('dropping images onto the assistant pane attaches them all to the next prom
   }
 });
 
+async function openAccountSettings(){
+  await act(async()=>harness.menu.onmessage('settings'));await flush(30);
+  await click(document.querySelector('dialog.settings-dialog[open] [data-settings-tab="account"]')??document.querySelector('[data-settings-tab="account"]'));
+}
+const pastGeneration=()=>document.querySelector('.settings-cloud-history button');
+
 test('Cadpad Cloud history loads past generations and opens the variant dialog for a selected one',async()=>{
   const original=harness.invoke.bind(harness);
   harness.invoke=async(command,args)=>{
@@ -2310,15 +2316,12 @@ test('Cadpad Cloud history loads past generations and opens the variant dialog f
     return original(command,args);
   };
   await mountWorkbench();
-  await click(document.getElementById('tab-image'));
-  await flush(30);
-  const toggle=document.querySelector('.image-model-history-heading button');
-  assert.ok(toggle,'history section exists in the Cadpad Cloud panel');
-  await click(toggle);
-  assert.match(document.getElementById('image-model-history-body')?.textContent??'',/old bracket/);
-  assert.doesNotMatch(document.getElementById('image-model-history-body')?.textContent??'',/failed run/);
-  assert.equal(document.querySelector('.image-model-history-count')?.textContent,'1');
-  const item=document.querySelector('.image-model-history-item');
+  assert.equal(document.getElementById('tab-image'),null,'there is no separate image tool');
+  await openAccountSettings();
+  const list=document.querySelector('.settings-cloud-history');
+  assert.match(list?.textContent??'',/old bracket/);
+  assert.doesNotMatch(list?.textContent??'',/failed run/);
+  const item=pastGeneration();
   assert.ok(item,'completed generation renders in history');
   await click(item);
   await flush(30);
@@ -2401,12 +2404,8 @@ test('Cadpad Cloud history does not touch the focused model view',async()=>{
   await click([...document.querySelectorAll('#panel-model .library-part-link')].find(button=>button.querySelector('.library-model-name')?.textContent==='Crank'));
   await flush(30);
   assert.equal(harness.calls.findLast(([name])=>name==='open_project_model')?.[1].builder,'crank');
-  await click(document.getElementById('tab-image'));await flush(30);
-  const toggle=document.querySelector('.image-model-history-heading button');
-  assert.ok(toggle,'Cadpad Cloud history is available in the shared chrome');
-  await click(toggle);await flush(10);
-  const item=()=>document.querySelector('.image-model-history-item');
-  await click(item());await flush(20);
+  await openAccountSettings();
+  await click(pastGeneration());await flush(20);
   assert.equal(harness.calls.filter(([name])=>name==='cloud_job').length,1);
   assert.ok(document.querySelector('.cloud-variants-dialog'),'history opens the variant dialog instead of importing');
   assert.equal(harness.calls.some(([name])=>name==='cloud_import_variant'),false,'nothing is imported into the focused model view');
@@ -2428,9 +2427,8 @@ test('Cadpad Cloud variant dialog ranks multiple options in presented order and 
     return original(command,args);
   };
   await mountWorkbench();await flush(20);
-  await click(document.getElementById('tab-image'));await flush(30);
-  await click(document.querySelector('.image-model-history-heading button'));await flush(10);
-  await click(document.querySelector('.image-model-history-item'));await flush(30);
+  await openAccountSettings();
+  await click(pastGeneration());await flush(30);
   const dialog=document.querySelector('.cloud-variants-dialog');
   assert.ok(dialog,'variant dialog opens');
   assert.doesNotMatch(dialog.textContent,/Best match|gencad|trellis|CADCODER/i,'no model identity or quality badge in the picker');
@@ -2467,9 +2465,8 @@ test('a chosen mesh option is saved as an STL model and never imported into a CA
     return original(command,args);
   };
   await mountWorkbench();await flush(20);
-  await click(document.getElementById('tab-image'));await flush(30);
-  await click(document.querySelector('.image-model-history-heading button'));await flush(10);
-  await click(document.querySelector('.image-model-history-item'));await flush(30);
+  await openAccountSettings();
+  await click(pastGeneration());await flush(30);
   const dialog=document.querySelector('.cloud-variants-dialog');
   const cards=[...dialog.querySelectorAll('.cloud-variant-card:not(.cloud-variant-none-card)')];
   assert.equal(cards[0].disabled,false,'a mesh can be chosen');
@@ -2501,9 +2498,8 @@ test('Cadpad Cloud variant dialog supports keyboard selection and none-fit with 
     return original(command,args);
   };
   await mountWorkbench();await flush(20);
-  await click(document.getElementById('tab-image'));await flush(30);
-  await click(document.querySelector('.image-model-history-heading button'));await flush(10);
-  await click(document.querySelector('.image-model-history-item'));await flush(30);
+  await openAccountSettings();
+  await click(pastGeneration());await flush(30);
   const dialog=document.querySelector('.cloud-variants-dialog');
   assert.ok(dialog);
   const cards=[...dialog.querySelectorAll('.cloud-variant-card:not(.cloud-variant-none-card)')];
@@ -2531,33 +2527,18 @@ test('Cadpad Cloud variant dialog supports keyboard selection and none-fit with 
   assert.equal(rated[1].comment,'holes were missing');
 });
 
-test('an expired Cadpad Cloud key clears the session and prompts a fresh sign-in',async()=>{
-  const originalInvoke=harness.invoke.bind(harness);
+test('an expired Cadpad Cloud key signs the account out in Settings',async()=>{
+  const original=harness.invoke.bind(harness);
   let signedIn=true;
   harness.invoke=async(command,args)=>{
     if(command==='cloud_settings')return {base_url:'https://api.cadpad.app',configured:signedIn,credential_storage:'system_keychain'};
-    if(command==='cloud_account')return signedIn?{email:'ada@example.com'}:Promise.reject({code:'LLM_NOT_CONFIGURED',message:'Your Cadpad Cloud session expired. Sign in again.'});
-    if(command==='choose_image')return {name:'bracket.png',mime_type:'image/png',image_base64:'iVBORw0KGgo='};
-    if(command==='cloud_generate'){
-      harness.calls.push([command,args]);
-      signedIn=false;
-      throw {code:'LLM_NOT_CONFIGURED',message:'Your Cadpad Cloud session expired. Sign in again.'};
-    }
-    return originalInvoke(command,args);
+    if(command==='cloud_history'){signedIn=false;throw {code:'LLM_NOT_CONFIGURED',message:'Your Cadpad Cloud session expired. Sign in again.'};}
+    return original(command,args);
   };
-  await mountWorkbench();
-  await click(document.getElementById('tab-image'));await flush(30);
-  await click([...document.querySelectorAll('#panel-image button')].find(button=>button.textContent==='Choose image…'));await flush(30);
-  await click(document.querySelector('.image-model-generate'));await flush(30);
-  const call=harness.calls.findLast(([name])=>name==='cloud_generate');
-  assert.ok(call,'the image is sent to Cadpad Cloud');
-  assert.match(document.querySelector('.app-alert-toast')?.textContent??'',/session expired/i);
-  assert.ok(document.querySelector('.image-model-drop.has-image'),'the chosen image stays available for retry after signing in');
-  const settings=document.querySelector('dialog.settings-dialog');
-  assert.ok(settings?.open,'Settings opens on the session error');
-  await click(settings.querySelector('[data-settings-tab="account"]'));
-  assert.match(document.getElementById('settings-panel-account')?.textContent??'',/Sign in with browser/);
-  assert.equal(document.getElementById('settings-panel-account')?.querySelector('.settings-account-card'),null,'the account is shown as signed out');
+  await openAccountSettings();
+  const panel=document.getElementById('settings-panel-account');
+  assert.match(panel.textContent,/Sign in with browser/);
+  assert.equal(panel.querySelector('.settings-account-card'),null,'the account is shown as signed out');
 });
 
 test('outbound user messages stay visible while a streamed reply is in flight',async()=>{
@@ -3104,8 +3085,8 @@ test('empty model offers one combined import action and project opening',async()
   const call=harness.calls.findLast(([name])=>name==='import_model');assert.ok(call);
   assert.deepEqual(call[1],{workspace:'workspace-1',revision:'r1'});
   assert.equal(button('Describe a part'),undefined);
-  assert.ok(button('Model from image…'));
-  assert.equal(document.querySelectorAll('.empty .start-file-actions button').length,2);
+  assert.equal(button('Model from image…'),undefined);
+  assert.equal(document.querySelectorAll('.empty .start-file-actions button').length,1);
   assert.ok(document.getElementById('start-model-prompt'));
   assert.equal(document.querySelector('.start-composer [aria-label="Send message"]').disabled,true);
   assert.equal(document.querySelector('.empty .start-or').textContent,'or');

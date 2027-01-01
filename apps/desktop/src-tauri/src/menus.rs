@@ -131,7 +131,6 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
     let save = action("save", "Save", Some("CmdOrCtrl+S"))?;
     let save_as = action("save-as", "Save As…", Some("CmdOrCtrl+Shift+S"))?;
     let import = action("import", "Import Model…", Some("CmdOrCtrl+Shift+I"))?;
-    let model_from_image = action("model-from-image", "Model from Image…", None)?;
     let export_step = action("export-step", "STEP…", None)?;
     let export_stl = action("export-stl", "STL…", None)?;
     let export_3mf = action("export-3mf", "3MF…", None)?;
@@ -159,7 +158,6 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
             &save_as,
             &PredefinedMenuItem::separator(app)?,
             &import,
-            &model_from_image,
             &export,
             &publish,
             &PredefinedMenuItem::separator(app)?,
@@ -522,7 +520,7 @@ fn enabled(id: &str, status: &MenuStatus) -> bool {
         "close-tab" | "next-tab" | "previous-tab" => true,
         "split-right" | "split-down" => status.has_project,
         "save" | "save-as" => status.has_project && !status.busy,
-        "import" | "model-from-image" | "rebuild" => status.has_project && !status.working,
+        "import" | "rebuild" => status.has_project && !status.working,
         "export-step" | "export-stl" | "export-3mf" | "publish" | "fit" | "iso" | "front" | "top"
         | "right" => status.has_parts,
         "undo" => status.editing || status.can_restore || status.can_undo && !status.working,

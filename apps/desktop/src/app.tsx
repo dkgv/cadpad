@@ -58,7 +58,7 @@ import {CALLOUT_EVENT,calloutColor,requestCallout,type CalloutRequest} from './c
 import {PART_FOCUS_EVENT,requestPartFocus,takePartFocus} from './part-focus';
 import {ExportDialog,defaultExportFormat,type ExportChoice,type ExportFormat,type ExportGrouping,type ExportSeed,type ExportSeedItem,type PlatePart} from './export-dialog';
 import {PublishDialog,type PublishTarget} from './publish-dialog';
-import {CloudVariantsDialog,modelFileStem,uniqueModelPath,type CloudDestination,type CloudFeedback,type CloudVariant} from './cloud-variants-dialog';
+import {CloudVariantsDialog,uniqueModelPath,type CloudDestination,type CloudFeedback,type CloudVariant} from './cloud-variants-dialog';
 import {MigrationAssistant,buildMigrationPrompt,type LegacyProjectScan,type MigrationDestination,type MigrationStage} from './migration-assistant';
 import type {PlanModel} from './plan-parts';
 import {PlanCard,PlanDocument,PlanStepHeading,chatModeOf,currentPlan,planCards,planTitle,planVersions,plansIn,stepMention,planHoldsQueue,planRequest,type ChatMode,type Plan,type PlanAction,type PlanDraft,type PlanStep,type StepRef} from './plan-card';
@@ -66,8 +66,7 @@ import {LiveReply,FinishedReply,Markdown,ChatLinks,type AgentStep} from './agent
 import {useDockDrag} from './dock-drag';
 import {ViewCube,type ViewCubeDirection} from './view-cube';
 import {AccountBadge,type CloudAccount} from './account-badge';
-import {ImageToModel,readModelImage,type CloudHistoryItem,type ModelImage} from './image-to-model';
-import {SettingsDialog,providerDefaultLabel,type AgentSettings,type CloudDevice,type CloudDevicesResponse,type CloudSettings,type McpSettings,type ModelChoice} from './settings-dialog';
+import {SettingsDialog,providerDefaultLabel,type AgentSettings,type CloudDevice,type CloudDevicesResponse,type CloudSettings,type McpSettings,type ModelChoice,type CloudHistoryItem} from './settings-dialog';
 import {SearchableModelSelect,type ModelOption} from './model-select';
 import {componentNote,componentPathsFrom,replyComponentChanges,brokenPinText,type ComponentChange} from './component-changes';
 
@@ -251,9 +250,8 @@ const MAX_FOLDERS=8;
 /** A cloud image→CAD result (the winner or an `alternates[]` entry); only its geometry assets are used. */
 type CloudVersion={option_id?:string;format?:string;geometry_format?:string;entry_point?:string;source?:string;assets?:unknown[]};
 type CloudGeneration=CloudVersion&{job_id:string;alternates?:CloudVersion[];presented_order?:string[];presentation_policy?:string;experiment_cohort?:string};
-type CloudGenerateResult={cancelled:true}|CloudGeneration;
-/** A finished generation waiting for the user's pick; each variant is staged in a hidden scratch model for its preview. */
-type CloudChoice={token:number;generation:CloudGeneration;image:ModelImage|null;preparing:boolean;variants:CloudVariant[];failure?:string;creating:boolean};
+/** A past generation waiting for the user's pick; each variant is staged in a hidden scratch model for its preview. */
+type CloudChoice={token:number;generation:CloudGeneration;preparing:boolean;variants:CloudVariant[];failure?:string;creating:boolean};
 const entityKey=(entity:Entity)=>`${entity.revision}|${entity.instance_id}|${entity.entity_id}`;
 type ViewStatus={workspace:string;revision:string;generation?:string;phase:'loading'|'ready'|'missing'|'failed';message?:string};
 type CameraAction=ViewCubeDirection|'fit';
@@ -316,19 +314,12 @@ export function App({host}:{host?:SessionHost}={}) {
   const [omitted,setOmitted]=useState<Set<string>>(new Set());
   const [attachedImages,setAttachedImages]=useState<AttachedImage[]>([]);
   const [imageDropDepth,setImageDropDepth]=useState(0);
-  // Versions from the last image→CAD generation; `staged` indexes the one in the model.
   const [cloudChoice,setCloudChoice]=useState<CloudChoice|null>(null);
   const cloudChoiceToken=useRef(0);
   const cloudChoiceSubmitting=useRef(false);
   const cloudChoiceRef=useRef<CloudChoice|null>(null);cloudChoiceRef.current=cloudChoice;
-  const [cloudGenerating,setCloudGenerating]=useState(false);
-  const [cloudCancelling,setCloudCancelling]=useState(false);
-  // Cadpad Cloud panel: the image to send and optional guidance text.
-  const [cloudImage,setCloudImage]=useState<ModelImage|null>(null),[cloudGuidance,setCloudGuidance]=useState('');
   // Past Cadpad Cloud generations; pulled from the backend.
   const [cloudHistory,setCloudHistory]=useState<CloudHistoryItem[]>([]);
-  const [cloudHistoryLoading,setCloudHistoryLoading]=useState(false);
-  const [cloudHistoryError,setCloudHistoryError]=useState<string|undefined>(undefined);
   // Explorer folders attached to the next message, as project-relative paths.
   const [folderReferences,setFolderReferences]=useState<string[]>([]);
   function referenceFolder(path:string){
@@ -1666,8 +1657,7 @@ export function App({host}:{host?:SessionHost}={}) {
     }).catch(e=>{if(active&&providerOpen)setError(message(e));});
     return()=>{active=false;};
   },[providerOpen,assistantVisible]);
-  const imageToolShown=!!host?.chrome&&host.visibleTools.includes('image');
-  useEffect(()=>{if(!host||imageToolShown)invoke<CloudSettings>('cloud_settings').then(setCloudSettings).catch(()=>{});},[imageToolShown]);
+  useEffect(()=>{if(!host)invoke<CloudSettings>('cloud_settings').then(setCloudSettings).catch(()=>{});},[]);
   const ownsRail=!host||host.chrome;
   function refreshCloudAccount(){
     invoke<CloudAccount>('cloud_account').then(setCloudAccount).catch(e=>{
@@ -1683,15 +1673,11 @@ export function App({host}:{host?:SessionHost}={}) {
     }).finally(()=>setCloudDevicesLoading(false));
   }
   function refreshCloudHistory(){
-    setCloudHistoryLoading(true);setCloudHistoryError(undefined);
-    return invoke<CloudHistoryItem[]>('cloud_history').then(items=>{
+    invoke<CloudHistoryItem[]>('cloud_history').then(items=>{
       setCloudHistory(Array.isArray(items)?items.filter(item=>!item.status||item.status==='succeeded'):[]);
     }).catch(e=>{
-      const code=e&&typeof e==='object'&&'code' in e?e.code:undefined;
-      if(code==='LLM_NOT_CONFIGURED')cloudSignedOut();
-      else setCloudHistoryError(message(e));
-      setCloudHistory([]);
-    }).finally(()=>setCloudHistoryLoading(false));
+      if((e as {code?:string})?.code==='LLM_NOT_CONFIGURED')cloudSignedOut();
+    });
   }
   useEffect(()=>{
     if(cloudSettings?.configured&&(ownsRail||providerOpen))refreshCloudAccount();
@@ -1702,9 +1688,9 @@ export function App({host}:{host?:SessionHost}={}) {
     else if(!cloudSettings?.configured){setCloudDevices(null);setCloudDevicesLoading(false);}
   },[cloudSettings?.configured,providerOpen]);
   useEffect(()=>{
-    if(cloudSettings?.configured&&(ownsRail||imageToolShown))void refreshCloudHistory();
-    else if(!cloudSettings?.configured){setCloudHistory([]);setCloudHistoryError(undefined);}
-  },[cloudSettings?.configured,ownsRail,imageToolShown]);
+    if(cloudSettings?.configured&&providerOpen)refreshCloudHistory();
+    else if(!cloudSettings?.configured)setCloudHistory([]);
+  },[cloudSettings?.configured,providerOpen]);
   // Sign-in state changes in any canvas session (each has its own Settings dialog).
   useEffect(()=>{
     const reload=()=>invoke<CloudSettings>('cloud_settings').then(settings=>{
@@ -1721,7 +1707,7 @@ export function App({host}:{host?:SessionHost}={}) {
     setCloudSettings(current=>current?{...current,configured:false}:current);
     setCloudAccount(null);
     setCloudDevices(null);setCloudDevicesLoading(false);
-    setCloudHistory([]);setCloudHistoryError(undefined);setCloudHistoryLoading(false);
+    setCloudHistory([]);
     setProviderSettings(current=>(current?.backend||current?.provider)==='cadpad_cloud'&&current?{...current,configured:false}:current);
     window.dispatchEvent(new CustomEvent('cadpad-cloud-auth'));
   }
@@ -1747,13 +1733,6 @@ export function App({host}:{host?:SessionHost}={}) {
     try{await invoke('forget_cloud_key');cloudSignedOut();}
     catch(e){setError(message(e));}
   }
-  const imageRequest=useRef<()=>void>(()=>{});imageRequest.current=()=>void pickImageForCad(true);
-  useEffect(()=>{
-    if(!host?.chrome)return;
-    const listener=()=>imageRequest.current();
-    window.addEventListener('cadpad-image-to-model',listener);
-    return()=>window.removeEventListener('cadpad-image-to-model',listener);
-  },[host?.chrome]);
   useEffect(()=>{
     if(!providerOpen)return;
     let active=true;
@@ -2206,37 +2185,6 @@ export function App({host}:{host?:SessionHost}={}) {
       }
     } catch(e){setError(message(e));}finally{mutationBusy.current=false;setBusy(false);}
   }
-  const signInPrompt='Sign in to Cadpad Cloud to turn images into models.';
-  /** Re-read the keychain: another canvas session may have signed in or out since this one loaded. */
-  async function cloudSignedIn(){
-    const settings=await invoke<CloudSettings>('cloud_settings').catch(()=>null);
-    if(settings)setCloudSettings(settings);
-    return settings?.configured??true;
-  }
-  function openImageTool(){hostRef.current?.showTool('image');}
-  /** Send an image to Cadpad Cloud in the background; the finished versions open in a choice dialog. No model is touched. */
-  async function generateFromImage(image:ModelImage,prompt?:string):Promise<boolean>{
-    if(cloudGenerating)return false;
-    setCloudImage(image);if(prompt!==undefined)setCloudGuidance(prompt);openImageTool();
-    if(!await cloudSignedIn()){setError(signInPrompt);return false;}
-    setCloudGenerating(true);setCloudCancelling(false);setError('');
-    try{
-      const result=await invoke<CloudGenerateResult>('cloud_generate',{imageBase64:image.data,mimeType:image.mime,prompt:prompt?.trim()||null,filename:image.name});
-      refreshCloudAccount();
-      if('cancelled' in result){setNotice('Generation canceled.');return false;}
-      void refreshCloudHistory();
-      void openCloudChoice(result,image);
-      return true;
-    }catch(e){
-      const failure=e as {code?:string;message?:string};
-      if(failure?.code==='LLM_NOT_CONFIGURED'){
-        cloudSignedOut();
-        setProviderOpen(true);
-        setError(failure.message&&failure.message!=='Sign in to Cadpad Cloud in Settings'?failure.message:signInPrompt);
-      }else setError(message(e));
-      return false;
-    }finally{setCloudGenerating(false);setCloudCancelling(false);}
-  }
   /** Generated options in stable presented order (winner + alternates fallback). */
   function cloudVariantsOf(generation:CloudGeneration){
     const {alternates=[],...winner}=generation;
@@ -2250,13 +2198,13 @@ export function App({host}:{host?:SessionHost}={}) {
     for(const variant of variants)if(variant.workspace&&variant.workspace!==keep)void invoke('forget_workspace',{workspace:variant.workspace}).catch(()=>{});
   }
   /** Open the choice dialog and stage every variant in a hidden scratch model for its preview. */
-  async function openCloudChoice(generation:CloudGeneration,image:ModelImage|null){
+  async function openCloudChoice(generation:CloudGeneration){
     discardVariants(cloudChoiceRef.current?.variants??[]);
     cloudChoiceSubmitting.current=false;
     const token=++cloudChoiceToken.current;
-    setCloudChoice({token,generation,image,preparing:true,variants:[],creating:false});
+    setCloudChoice({token,generation,preparing:true,variants:[],creating:false});
     try{
-      const variants=await invoke<CloudVariant[]>('cloud_prepare_variants',{generation,name:image?modelFileStem(image.name):null});
+      const variants=await invoke<CloudVariant[]>('cloud_prepare_variants',{generation,name:null});
       if(cloudChoiceToken.current!==token){discardVariants(variants);return;}
       setCloudChoice(current=>current?.token===token?{...current,preparing:false,variants,failure:variants.every(variant=>variant.error)?'None of the generated options could be imported.':undefined}:current);
     }catch(e){
@@ -2345,33 +2293,12 @@ export function App({host}:{host?:SessionHost}={}) {
       setCloudChoice(current=>current?.token===choice.token?{...current,creating:false,failure:message(e)}:current);
     }
   }
-  async function cancelCloudGeneration(){
-    if(!cloudGenerating||cloudCancelling)return;
-    setCloudCancelling(true);
-    try{if(!await invoke<boolean>('cloud_cancel_generate'))setCloudCancelling(false);}
-    catch(e){setCloudCancelling(false);setError(message(e));}
-  }
-  /** A History entry reopens the same choice dialog; nothing is imported until a destination is confirmed. */
+  /** A past generation opens in the choice dialog; nothing is imported until a destination is confirmed. */
   async function openCloudHistory(item:CloudHistoryItem){
     if(cloudChoiceRef.current?.creating)return;
-    try{void openCloudChoice(await invoke<CloudGeneration>('cloud_job',{jobId:item.id}),null);}
+    setProviderOpen(false);
+    try{void openCloudChoice(await invoke<CloudGeneration>('cloud_job',{jobId:item.id}));}
     catch(e){setError(message(e));}
-  }
-  /** Native picker. `generate` starts right away (menu, empty state); otherwise it only fills the panel. */
-  async function pickImageForCad(generate:boolean){
-    openImageTool();
-    try{
-      const picked=await invoke<{cancelled?:boolean;name:string;mime_type:string;image_base64:string}>('choose_image');
-      if(picked.cancelled)return;
-      const image={data:picked.image_base64,mime:picked.mime_type,name:picked.name};
-      if(generate)await generateFromImage(image,cloudGuidance);
-      else setCloudImage(image);
-    }catch(e){setError(message(e));}
-  }
-  /** Menu and empty-state entry. Generation state lives in the chrome session that owns the panel. */
-  function requestImageToModel(){
-    if(hostRef.current&&!hostRef.current.chrome){window.dispatchEvent(new CustomEvent('cadpad-image-to-model'));return;}
-    void pickImageForCad(true);
   }
   async function openModelEntry(entry:string,builder:string,preview=false){
     const resolved=builder&&entry.toLocaleLowerCase().endsWith('.cadpad')&&!['$native','$file',''].includes(builder)?'$native':builder;
@@ -2929,7 +2856,6 @@ export function App({host}:{host?:SessionHost}={}) {
       case 'save':if(!busy)void save();break;
       case 'save-as':if(!busy)void save(true);break;
       case 'import':if(!working)void run('import_model');break;
-      case 'model-from-image':requestImageToModel();break;
       case 'rebuild':if(!working)void run('rebuild');break;
       case 'export-step':void download('STEP');break;
       case 'export-stl':void download('STL');break;
@@ -3029,7 +2955,6 @@ export function App({host}:{host?:SessionHost}={}) {
   const exportMessage=exportStatus?.workspace===project?.workspace_id?exportStatus?.message:undefined;
   const resolveStatusSignal=(targetProject:Project|null,targetJob:Job|null|undefined,targetExport:string|undefined,includeView:boolean):StatusSignal|null=>{
     if(targetExport)return {tone:'working',label:targetExport};
-    if(cloudGenerating)return {tone:'working',label:cloudCancelling?'Canceling generation…':'Generating model…'};
     if(targetJob&&['queued','running'].includes(targetJob.state))return {tone:'working',label:targetJob.kind==='repair_display'?'Restoring display…':'Building model…'};
     if(agentWorking||agentSending)return {tone:'working',label:agentActivity||'Assistant working…'};
     if(busy)return {tone:'working',label:'Working…'};
@@ -3067,7 +2992,6 @@ export function App({host}:{host?:SessionHost}={}) {
   const activityRail=(      <nav className="activity-rail" aria-label="Workspace panels">
         <button id="tab-model" {...railEvents('model','Explorer')} aria-label="Toggle Explorer panel" data-sidebar-tooltip="Explorer" aria-controls="panel-model" aria-expanded={host?host.visibleTools.includes('model'):modelOpen} onClick={()=>{if(host)host.showTool('model',true);else if(modelOpen)setModelOpen(false);else setPanel('model');}}><Icon name="folder" size={21}/></button>
         {motionTools.map(tool=><button key={tool.id} id={tool.button} {...railEvents(tool.id,tool.title)} aria-label={`Toggle ${tool.title} panel`} data-sidebar-tooltip={tool.title} aria-controls={host?`panel-${tool.id}`:"panel-motion"} aria-expanded={host?host.visibleTools.includes(tool.id):motionOpen&&motionTask===tool.id} onClick={()=>openMotionTool(tool.id,true)}><Icon name={tool.icon} size={21}/></button>)}
-        {host&&<button id="tab-image" {...railEvents('image','Cadpad Cloud')} aria-label="Toggle Cadpad Cloud panel" data-sidebar-tooltip="Cadpad Cloud" aria-controls="panel-image" aria-expanded={host.visibleTools.includes('image')} onClick={()=>host.showTool('image',true)}><Icon name="image" size={21}/></button>}
         {cloudSettings?.configured&&<AccountBadge account={cloudAccount} onSettings={()=>setProviderOpen(true)} onSignOut={()=>void signOutCloud()}/>}
 
       </nav>);
@@ -3077,14 +3001,6 @@ export function App({host}:{host?:SessionHost}={}) {
 
 
 </div>);
-  const imagePanel=(<ImageToModel signedIn={cloudSettings?cloudSettings.configured:null} signingIn={signingInCloud}
-    image={cloudImage} guidance={cloudGuidance} generating={cloudGenerating} cancelling={cloudCancelling}
-    history={cloudHistory} historyLoading={cloudHistoryLoading} historyError={cloudHistoryError}
-    onSignIn={()=>void signInCloud()} onChoose={()=>void pickImageForCad(false)}
-    onFile={file=>void readModelImage(file).then(image=>{setCloudImage(image);setError('');}).catch(e=>setError(message(e)))}
-    onClear={()=>setCloudImage(null)} onGuidance={setCloudGuidance}
-    onGenerate={()=>{if(cloudImage)void generateFromImage(cloudImage,cloudGuidance);}} onCancel={()=>void cancelCloudGeneration()}
-    onSelectHistory={item=>void openCloudHistory(item)}/>);
   // Requirements belong to the project: the shared sidebar shows them for every model.
   const requirementModels=useProjectModels(host?.chrome||!host?project?.workspace_id:undefined,host?.chrome||!host?project?.revision:undefined);
   function resolveModelForFile(path:string){
@@ -3570,7 +3486,7 @@ export function App({host}:{host?:SessionHost}={}) {
       .map(entity=>entity.instance_id))]
     :undefined;
   const exportDialog=project?<ExportDialog open={exportOpen} workspace={project.workspace_id} revision={project.revision} currentEntry={exportCurrent?.entry} currentBuilder={exportCurrent?.builder} canvasParts={canvasParts} initialFormat={exportPreset} seed={exportSeed} busy={exportBusy} cancelling={exportCancelling} status={exportStatusText} progress={exportProgress} failure={exportFailure} loadParts={loadExportParts} onClose={()=>{if(!exportBusy){setExportFailure('');setExportSeed(undefined);setExportOpen(false);}}} onCancelExport={requestExportCancel} onExport={exportSelection}/>:null;
-  const cloudDialog=cloudChoice?<CloudVariantsDialog key={cloudChoice.token} image={cloudChoice.image} preparing={cloudChoice.preparing} variants={cloudChoice.variants} failure={cloudChoice.failure} projectName={project?.project_directory?(project.name||'this project'):undefined} folders={folderOptions} takenPaths={projectPaths} defaultName={cloudChoice.image?.name??'generated-model'} busy={cloudChoice.creating} onClose={()=>{if(!cloudChoice.creating)closeCloudChoice();}} onCreate={(variant,destination,feedback)=>void createFromCloudChoice(variant,destination,feedback)} onNone={noneFitCloudChoice}/>:null;
+  const cloudDialog=cloudChoice?<CloudVariantsDialog key={cloudChoice.token} preparing={cloudChoice.preparing} variants={cloudChoice.variants} failure={cloudChoice.failure} projectName={project?.project_directory?(project.name||'this project'):undefined} folders={folderOptions} takenPaths={projectPaths} defaultName="generated-model" busy={cloudChoice.creating} onClose={()=>{if(!cloudChoice.creating)closeCloudChoice();}} onCreate={(variant,destination,feedback)=>void createFromCloudChoice(variant,destination,feedback)} onNone={noneFitCloudChoice}/>:null;
   const quickModel=project&&<QuickModelSelector open={quickModelOpen} workspace={project.workspace_id} revision={project.revision} historyWorkspace={host?.projectWorkspace} activeEntry={(host?.focusModelEntry??host?.modelEntry)?.entry} activeBuilder={(host?.focusModelEntry??host?.modelEntry)?.builder} busy={modelPickerBusy} onClose={()=>setQuickModelOpen(false)} onRevealFolder={path=>{setPanel('model');setRevealFolder({path});}} onChoose={(entry,builder,part)=>{
     requestPartFocus(part?.length?{project:host?.projectWorkspace||project.workspace_id,entry,instances:part}:null);
     void openModelEntry(entry,builder);
@@ -3591,6 +3507,7 @@ export function App({host}:{host?:SessionHost}={}) {
       cloudAccount={cloudAccount}
       cloudDevices={cloudDevices}
       cloudDevicesLoading={cloudDevicesLoading}
+      cloudHistory={cloudHistory}
       revokingDeviceId={revokingDeviceId}
       signingInCloud={signingInCloud}
       mcpSettings={mcpSettings}
@@ -3606,6 +3523,7 @@ export function App({host}:{host?:SessionHost}={}) {
       onSignInCloud={()=>void signInCloud()}
       onForgetCloudKey={()=>void signOutCloud()}
       onRevokeDevice={device=>void revokeCloudDevice(device)}
+      onOpenHistory={item=>void openCloudHistory(item)}
       onRecheck={()=>invoke<AgentSettings>('agent_settings').then(setProviderSettings).catch(error=>setError(message(error)))}
       onCleanCache={()=>void cleanCache()}
       onEmptyTrash={()=>setConfirmTrash(true)}
@@ -3619,10 +3537,9 @@ export function App({host}:{host?:SessionHost}={}) {
     {host.chrome&&createPortal(noticesPanel,host.notices)}
     {host.chrome&&createPortal(modelPanel,host.tools.model)}
     {host.chrome&&createPortal(requirementsPanel,host.tools.test,'test')}
-    {host.chrome&&createPortal(imagePanel,host.tools.image,'image')}
     {host.chrome&&createPortal(assistantPanel,host.tools.assistant)}
     {host.chrome&&exportDialog}{publishDialog}
-    {host.chrome&&cloudDialog}
+    {cloudDialog}
     {host.chrome&&deletionToast}
     {host.chrome&&exportNote&&createPortal(<Toast message={exportNote} onDismiss={()=>setExportNote('')}/>,document.body)}
     {host.chrome&&host.status&&createPortal(statusIndicator,host.status)}

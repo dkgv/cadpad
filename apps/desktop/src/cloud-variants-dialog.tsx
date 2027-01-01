@@ -3,7 +3,6 @@ import {createPortal} from 'react-dom';
 import {Icon} from './ui';
 import {thumbnailPath} from './model-thumbnail';
 import {StlThumbnail} from './stl-thumbnail';
-import type {ModelImage} from './image-to-model';
 
 /** One staged generation option. `workspace` is its hidden scratch model; `error` marks an option that did not import. `mesh_entry` is set when it is an STL mesh, not editable CAD. */
 export type CloudVariant={option_id:string;label:string;workspace?:string;error?:string;mesh_entry?:string};
@@ -48,9 +47,9 @@ function VariantPreview({variant,preparing,pixels}:{variant:CloudVariant;prepari
   return <StlThumbnail workspace={variant.workspace} path={variant.mesh_entry??SCRATCH_PREVIEW} pixels={pixels} fallback={<Icon name="cube" size={42}/>} loading={<span className="model-opening-spinner"/>}/>;
 }
 
-/** Variant choice for a finished image→model generation, then where the new model goes. */
-export function CloudVariantsDialog({image,preparing,variants,failure,projectName,folders,takenPaths,defaultName,busy,onClose,onCreate,onNone}:{
-  image?:ModelImage|null;preparing:boolean;variants:CloudVariant[];failure?:string;
+/** Variant choice for a past image→model generation, then where the new model goes. */
+export function CloudVariantsDialog({preparing,variants,failure,projectName,folders,takenPaths,defaultName,busy,onClose,onCreate,onNone}:{
+  preparing:boolean;variants:CloudVariant[];failure?:string;
   /** Name of the open saved project; absent when none is open. */
   projectName?:string;folders:string[];takenPaths:string[];defaultName:string;busy:boolean;
   onClose:()=>void;onCreate:(variant:CloudVariant,destination:CloudDestination,feedback:CloudFeedback)=>void;onNone:(comment:string,feedback:CloudFeedback)=>void;
@@ -123,7 +122,6 @@ export function CloudVariantsDialog({image,preparing,variants,failure,projectNam
       </header>
       {step==='choose'?<div className="cloud-variants-body">
         <div className="cloud-variants-intro">
-          {image&&<img className="cloud-variants-source" src={`data:${image.mime};base64,${image.data}`} alt={`Source image ${image.name}`}/>}
           <p className="muted">Select one or more models closest to your image, closest first. The first choice is used when you continue; nothing in your project changes.</p>
         </div>
         {failure&&<p className="cloud-variant-failed" role="alert">{failure}</p>}

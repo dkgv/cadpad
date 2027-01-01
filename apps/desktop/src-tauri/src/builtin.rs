@@ -1,46 +1,16 @@
 use cadpad_agent::cloud::CloudService;
 use cadpad_agent::service::AgentService;
 use crate::files::{
-    ImportKind, decode_base64, import_generated, native_project_entry, pick_generated_geometry,
+    ImportKind, import_generated, native_project_entry, pick_generated_geometry,
 };
 use cadpad_core::{Core, Error, error_value};
 use serde_json::{Value, json};
 use tauri::{State, ipc::Channel};
-use tokio::sync::watch;
 
 fn error(error: Error) -> Value {
     error_value(&error)
 }
 
-/// Lets the Cadpad Cloud panel stop an in-flight image→CAD generation.
-#[derive(Default)]
-pub struct ActiveCloudGeneration(std::sync::Mutex<Option<watch::Sender<bool>>>);
-
-struct CloudGenerationGuard<'a>(&'a ActiveCloudGeneration);
-
-impl Drop for CloudGenerationGuard<'_> {
-    fn drop(&mut self) {
-        *self.0.0.lock().unwrap() = None;
-    }
-}
-
-fn begin_cloud_generation(
-    cancel: &ActiveCloudGeneration,
-) -> (watch::Receiver<bool>, CloudGenerationGuard<'_>) {
-    let (sender, receive) = watch::channel(false);
-    *cancel.0.lock().unwrap() = Some(sender);
-    (receive, CloudGenerationGuard(cancel))
-}
-
-#[tauri::command]
-pub fn cloud_cancel_generate(cancel: State<'_, ActiveCloudGeneration>) -> bool {
-    cancel
-        .0
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|sender| sender.send(true).is_ok())
-}
 #[tauri::command]
 pub async fn agent_settings(agent: State<'_, AgentService>) -> Result<Value, Value> {
     agent.settings().await.map_err(error)
@@ -365,33 +335,6 @@ pub async fn forget_cloud_key(cloud: State<'_, CloudService>) -> Result<(), Valu
 #[tauri::command]
 pub async fn cloud_sign_in(cloud: State<'_, CloudService>) -> Result<Value, Value> {
     cloud.sign_in_with_browser().await.map_err(error)
-}
-
-/// Run image→CAD against the backend and return the raw generation (does not mutate the project).
-#[tauri::command]
-pub async fn cloud_generate(
-    cloud: State<'_, CloudService>,
-    cancel: State<'_, ActiveCloudGeneration>,
-    image_base64: String,
-    mime_type: Option<String>,
-    prompt: Option<String>,
-    filename: Option<String>,
-) -> Result<Value, Value> {
-    let generated = {
-        let (receive, _guard) = begin_cloud_generation(&*cancel);
-        let image = decode_base64(&image_base64).map_err(error)?;
-        cloud
-            .generate_from_image_cancellable(
-                image,
-                mime_type.unwrap_or_else(|| "image/png".into()),
-                prompt,
-                filename,
-                receive,
-            )
-            .await
-            .map_err(error)?
-    };
-    Ok(generated.unwrap_or_else(|| json!({"cancelled": true})))
 }
 
 /// Wait for the build job inside an import/edit reply and fail unless it succeeded.

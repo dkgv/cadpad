@@ -8,7 +8,7 @@ use builtin::{
     agent_chat, agent_conversation, agent_edit_plan, agent_models, agent_plan_action,
     agent_undo_plan_step, agent_rate_message, agent_restore_chat, agent_search_chats,
     agent_revert_chat, agent_settings, agent_start, agent_stop, agent_turn, cloud_account,
-    cloud_cancel_generate, cloud_create_mesh_model, cloud_devices, cloud_generate, cloud_history, cloud_import_variant, cloud_job,
+    cloud_create_mesh_model, cloud_devices, cloud_history, cloud_import_variant, cloud_job,
     cloud_prepare_variants, cloud_rate_generation, cloud_revoke_device, cloud_settings,
     cloud_sign_in,
     configure_agent, connect_agent, forget_agent_key, forget_cloud_key, set_agent_max_reply_tokens,
@@ -383,7 +383,6 @@ fn main() {
             launch::setup(app);
             app.manage(files::PendingProjectFolder::default());
             app.manage(files::ActiveExportCancel::default());
-            app.manage(builtin::ActiveCloudGeneration::default());
             app.manage(subscriptions::Subscriptions::default());
             app.manage(project_watch::ProjectWatchers::default());
             let (finished, status) = watch::channel(None);
@@ -457,7 +456,6 @@ fn main() {
             files::connect_mesh_thumbnail,
             files::work_on_project_builder,
             files::open_project_model,
-            files::choose_image,
             save_project,
             check_external,
             reload_project,
@@ -542,8 +540,6 @@ fn main() {
             cloud_history,
             forget_cloud_key,
             cloud_sign_in,
-            cloud_generate,
-            cloud_cancel_generate,
             cloud_job,
             cloud_prepare_variants,
             cloud_create_mesh_model,

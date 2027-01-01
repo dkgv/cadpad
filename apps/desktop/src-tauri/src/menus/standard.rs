@@ -117,7 +117,6 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
             &action("save-as", "Save &As…")?,
             &line()?,
             &action("import", "&Import Model…")?,
-            &action("model-from-image", "Model from Ima&ge…")?,
             &export,
             &action("publish", "&Publish to Hub…")?,
             &line()?,

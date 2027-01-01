@@ -10,6 +10,8 @@ export type CliDetection={backend:string;installed:boolean;authenticated:boolean
 export type AgentSettings={provider:string;backend?:string;model:string;turn_timeout_minutes:number;max_reply_tokens?:number;configured:boolean;/** False for assistants that run in another program. */plans_available?:boolean;credential_storage:string;cli?:CliDetection[];bridge_available?:boolean};
 export type CloudSettings={base_url:string;configured:boolean;credential_storage:string};
 export type CloudDevice={id:string;device_id?:string;device_name?:string;name?:string;platform?:string;app_version?:string;last_used?:string;last_used_at?:string;current?:boolean};
+/** One past image→CAD generation kept by Cadpad Cloud. */
+export type CloudHistoryItem={id:string;filename?:string|null;prompt?:string|null;created_at?:string|null;status?:string|null};
 export type CloudDevicesResponse={devices?:CloudDevice[];max_devices?:number};
 export type ModelChoice={id:string;label:string};
 export type McpSettings={config:unknown;bridge_installed:boolean;sessions:{id:string;client_name:string;connected:boolean;calls:number}[]};
@@ -85,6 +87,7 @@ type Props={
   cloudAccount:CloudAccount|null;
   cloudDevices?:CloudDevicesResponse|null;
   cloudDevicesLoading?:boolean;
+  cloudHistory?:CloudHistoryItem[];
   revokingDeviceId?:string|null;
   signingInCloud:boolean;
   mcpSettings:McpSettings|null;
@@ -100,6 +103,7 @@ type Props={
   onSignInCloud:()=>void;
   onForgetCloudKey:()=>void;
   onRevokeDevice?:(device:CloudDevice)=>void;
+  onOpenHistory?:(item:CloudHistoryItem)=>void;
   onRecheck:()=>void;
   onCleanCache:()=>void;
   onEmptyTrash:()=>void;
@@ -109,8 +113,8 @@ type Props={
 };
 
 export function SettingsDialog({
-  open,dialogRef,agentBackend,modelId,apiKey,savingProvider,cleaningCache,trashCount,providerSettings,cloudSettings,cloudAccount,cloudDevices=null,cloudDevicesLoading=false,revokingDeviceId=null,signingInCloud,mcpSettings,models,
-  onClose,onBackend,onModel,onApiKey,onSave,onSaveTurnTimeout,onSaveMaxReplyTokens,onForgetKey,onSignInCloud,onForgetCloudKey,onRevokeDevice,onRecheck,onCleanCache,onEmptyTrash,onExternalOpen,onDisconnect,onError,
+  open,dialogRef,agentBackend,modelId,apiKey,savingProvider,cleaningCache,trashCount,providerSettings,cloudSettings,cloudAccount,cloudDevices=null,cloudDevicesLoading=false,cloudHistory=[],revokingDeviceId=null,signingInCloud,mcpSettings,models,
+  onClose,onBackend,onModel,onApiKey,onSave,onSaveTurnTimeout,onSaveMaxReplyTokens,onForgetKey,onSignInCloud,onForgetCloudKey,onRevokeDevice,onOpenHistory,onRecheck,onCleanCache,onEmptyTrash,onExternalOpen,onDisconnect,onError,
 }:Props){
   const [copied,setCopied]=useState(false);
   const [tab,setTab]=useState<SettingsTab>('agent');
@@ -354,7 +358,7 @@ export function SettingsDialog({
               {cloudAccount&&(cloudAccount.plan||typeof cloudAccount.remaining==='number'||typeof cloudAccount.generation_cost==='number')&&<div className="settings-account-stats">
                 {cloudAccount.plan&&<div><span>Plan</span><strong>{accountPlanLabel(cloudAccount)}</strong></div>}
                 {typeof cloudAccount.remaining==='number'&&<div><span>Credits remaining</span><strong>{cloudAccount.remaining.toLocaleString()}</strong></div>}
-                {typeof cloudAccount.generation_cost==='number'&&<div><span>Credits per generation</span><strong>{cloudAccount.generation_cost.toLocaleString()}</strong></div>}
+                {typeof cloudAccount.generation_cost==='number'&&<div><span>Credits per request</span><strong>{cloudAccount.generation_cost.toLocaleString()}</strong></div>}
               </div>}
               {(()=>{
                 const deviceList=Array.isArray(cloudDevices?.devices)?cloudDevices.devices:[];
@@ -382,6 +386,21 @@ export function SettingsDialog({
                   </ul>:<p className="muted">No active devices found.</p>}
                 </div>;
               })()}
+              {cloudHistory.length>0&&<div className="settings-devices settings-cloud-history">
+                <div className="settings-devices-header"><strong>Models from images</strong><span className="muted">{cloudHistory.length}</span></div>
+                <ul className="settings-device-list">
+                  {cloudHistory.map(item=>{
+                    const name=item.filename||item.prompt||'Generated model',made=formatDeviceLastUsed(item.created_at??undefined);
+                    return <li key={item.id} className="settings-device-row">
+                      <div className="settings-device-meta">
+                        <div className="settings-device-title"><strong>{name}</strong></div>
+                        {made&&<small>{made}</small>}
+                      </div>
+                      <button type="button" aria-label={`Open ${name}`} onClick={()=>onOpenHistory?.(item)}>Open</button>
+                    </li>;
+                  })}
+                </ul>
+              </div>}
               <div className="settings-inline-actions">
                 <button type="button" className="danger-button" disabled={signingInCloud} onClick={onForgetCloudKey}>Sign out</button>
               </div>
