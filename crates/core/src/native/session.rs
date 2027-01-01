@@ -70,6 +70,11 @@ pub enum Edit {
     SetDescription {
         description: String,
     },
+    /// Record the STL or STEP file the model was remade from. Null or omitted clears it.
+    SetBasedOn {
+        #[serde(default)]
+        path: Option<String>,
+    },
     SetReference {
         part: String,
         reference: Reference,
@@ -930,6 +935,7 @@ fn edit_subjects(edit: &Edit) -> Value {
             ..
         } => json!({"part": part, "id": id, "occurrence": occurrence}),
         Edit::SetDescription { .. }
+        | Edit::SetBasedOn { .. }
         | Edit::SetAnnotations { .. }
         | Edit::SetMates { .. }
         | Edit::SetJoints { .. }
@@ -1229,6 +1235,10 @@ fn apply(
         Edit::SetDescription { description } => {
             document.description = description.trim().to_owned();
             vec!["document:description".into()]
+        }
+        Edit::SetBasedOn { path } => {
+            document.based_on = path.clone();
+            vec!["document:based_on".into()]
         }
         Edit::AddOccurrence { occurrence } => {
             if document
@@ -2593,6 +2603,29 @@ mod tests {
         assert_eq!(session.document(), &expected);
         session.undo().unwrap();
         assert_eq!(session.document(), &before);
+    }
+
+    #[test]
+    fn set_based_on_records_and_clears_the_source_file() {
+        let mut session = Session::new(plate()).unwrap();
+        let before = session.document().clone();
+        let edit: Edit =
+            serde_json::from_value(json!({"kind": "set_based_on", "path": "mesh/box.stl"}))
+                .unwrap();
+        session.commit(session.revision(), edit).unwrap();
+        let mut expected = before.clone();
+        expected.based_on = Some("mesh/box.stl".into());
+        assert_eq!(session.document(), &expected);
+        for clear in [
+            json!({"kind": "set_based_on", "path": null}),
+            json!({"kind": "set_based_on"}),
+        ] {
+            let edit: Edit = serde_json::from_value(clear).unwrap();
+            session.commit(session.revision(), edit).unwrap();
+            assert_eq!(session.document(), &before);
+            session.undo().unwrap();
+            assert_eq!(session.document(), &expected);
+        }
     }
 
     #[test]

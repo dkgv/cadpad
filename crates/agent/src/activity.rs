@@ -303,6 +303,7 @@ fn edit_native(input: Option<&Value>) -> Described {
         "set_material" => "Updating a material",
         "set_part_material" => "Changing a part's material",
         "set_description" => "Updating the model description",
+        "set_based_on" => "Recording the file the model was remade from",
         "set_reference" => "Repairing a native reference",
         "add_occurrence" | "update_occurrence" | "remove_occurrence" | "duplicate_occurrence" => {
             "Editing a native occurrence"

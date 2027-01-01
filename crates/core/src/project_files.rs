@@ -827,7 +827,7 @@ impl Core {
             ));
         }
         if crate::native::project::is_native_path(&args.path) {
-            self.create_native_file(&args.workspace_id, &args.path, name, None, actor)
+            self.create_native_file(&args.workspace_id, &args.path, name, None, None, actor)
                 .await?;
             return Ok(args);
         }
@@ -847,6 +847,7 @@ impl Core {
         path: &str,
         name: Option<String>,
         description: Option<String>,
+        based_on: Option<String>,
         actor: &str,
     ) -> Result<()> {
         validate_project_path(path)?;
@@ -862,6 +863,10 @@ impl Core {
         }
         if let Some(description) = description {
             document.description = description;
+        }
+        if based_on.is_some() {
+            document.based_on = based_on;
+            document.validate()?;
         }
         let bytes = document.to_bytes()?;
         let path = path.to_owned();

@@ -54,6 +54,10 @@ pub struct Document {
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
+    /// Project-relative path of the STL or STEP file this model was remade from;
+    /// provenance only, never geometry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub based_on: Option<String>,
     pub units: String,
     #[serde(default)]
     pub parameters: BTreeMap<String, Parameter>,

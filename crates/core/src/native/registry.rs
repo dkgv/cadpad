@@ -1206,6 +1206,7 @@ pub fn document_schema() -> Value {
             "version":{"const":1},
             "name":{"type":"string","minLength":1,"maxLength":128},
             "description":{"type":"string","maxLength":4096},
+            "based_on":{"type":"string","maxLength":240,"description":"Project-relative STL or STEP file this model was remade from; provenance only"},
             "units":{"const":"mm"},
             "parameters":{"type":"object","maxProperties":256,"additionalProperties":{"$ref":"#/$defs/parameter"}},
             "materials":{"type":"object","additionalProperties":{"$ref":"#/$defs/material"}},

@@ -360,6 +360,7 @@ fn native_catalog_metadata(
             "generators": [],
             "features": 0,
             "parameters": 0,
+            "based_on": null,
         });
     };
     let outputs: Vec<Value> = document
@@ -420,6 +421,7 @@ fn native_catalog_metadata(
         "diagnostic": diagnostic,
         "legacy": legacy,
         "read_only": read_only,
+        "based_on": document.based_on,
         "parts": document.parts.len(),
         "part_list": part_list,
         "outputs": outputs,

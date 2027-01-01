@@ -61,6 +61,7 @@ impl Document {
             version: VERSION,
             name: name.into(),
             description: String::new(),
+            based_on: None,
             units: "mm".into(),
             parameters: BTreeMap::new(),
             materials: BTreeMap::new(),
@@ -189,6 +190,25 @@ impl Document {
                 "UNSUPPORTED_DOCUMENT_VERSION",
                 "Native documents use millimetres",
             ));
+        }
+        // The file may since have been deleted, so only its path is checked.
+        if let Some(path) = &self.based_on {
+            // Imported originals can live in the project's assets folder.
+            let checked = match path.split_once('/') {
+                Some((folder, rest)) if folder.eq_ignore_ascii_case("assets") => rest,
+                _ => path.as_str(),
+            };
+            crate::portable::relative(checked)?;
+            let lower = path.to_ascii_lowercase();
+            if ![".stl", ".step", ".stp"]
+                .iter()
+                .any(|extension| lower.ends_with(extension))
+            {
+                return Err(invalid(
+                    "INVALID_DOCUMENT",
+                    "based_on must name an STL or STEP file",
+                ));
+            }
         }
         super::super::generator::validate_document(self)?;
         self.validate_measurements()?;

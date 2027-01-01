@@ -8,7 +8,7 @@ import {Icon} from './ui';
 import {buildNativeCatalog,nativeQuickOpenRows,rankNativeQuickOpen,type NativeCatalogMock,type NativeQuickOpenRow} from './native-catalog';
 
 const KIND_LABEL:Record<NativeQuickOpenRow['kind'],string>={
-  folder:'folder',modelFile:'model file',model:'model',part:'part',output:'output',export:'exported',import:'imported',legacy:'legacy Python model',
+  folder:'folder',modelFile:'model file',model:'model',part:'part',output:'output',export:'exported',olderExports:'Exports',import:'imported',legacy:'legacy Python model',
 };
 
 const opensModel=(row:NativeQuickOpenRow)=>row.kind==='model'||row.kind==='output'||row.kind==='modelFile'||row.kind==='part';

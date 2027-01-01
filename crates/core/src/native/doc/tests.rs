@@ -462,6 +462,34 @@ fn external_assets_are_metadata_with_checked_paths_and_digests() {
     );
 }
 
+#[test]
+fn based_on_round_trips_and_accepts_only_project_cad_files() {
+    let plain = Document::from_value(plate_value()).unwrap();
+    assert!(!String::from_utf8(plain.to_bytes().unwrap())
+        .unwrap()
+        .contains("based_on"));
+    let mut value = plate_value();
+    for path in ["mesh/box.stl", "box.STEP", "box.stp", "assets/box.stl"] {
+        value["based_on"] = json!(path);
+        let document = Document::from_value(value.clone()).unwrap();
+        assert_eq!(document.based_on.as_deref(), Some(path));
+        let reopened = Document::parse(&document.to_bytes().unwrap()).unwrap();
+        assert_eq!(reopened, document);
+    }
+    for (path, code) in [
+        ("/tmp/x.stl", "INVALID_REQUEST"),
+        ("../x.stl", "INVALID_REQUEST"),
+        ("x.txt", "INVALID_DOCUMENT"),
+    ] {
+        value["based_on"] = json!(path);
+        assert_eq!(
+            Document::from_value(value.clone()).unwrap_err().code(),
+            code,
+            "{path}"
+        );
+    }
+}
+
 fn profile_value(profile: Value) -> Value {
     let mut value = plate_value();
     value["parts"][0]["features"] = json!([{

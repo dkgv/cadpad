@@ -9,7 +9,9 @@ import {fuzzyMatch,fuzzyScoreBest} from './fuzzy-match';
 export type NativeOutput={id:string;name:string;kind?:'model'|'output'};
 /** A part inside a model file, with the names it is placed under. Searchable, but not a tree row. */
 export type NativePartEntry={id:string;name:string;instances:string[]};
-export type NativeModelRow={path:string;outputs:NativeOutput[];parts?:NativePartEntry[];readOnlyReason?:string};
+export type NativeModelRow={path:string;outputs:NativeOutput[];parts?:NativePartEntry[];readOnlyReason?:string;
+  /** STL or STEP file the model was remade from. */
+  basedOn?:string};
 export type NativeExportRow={path:string;format:'step'|'stl';origin?:{file:string;output:string};stale?:boolean;missing?:boolean};
 export type NativeAssetRow={path:string;format:'step'|'stl';missing?:boolean;note?:string};
 export type NativeLegacyRow={path:string;migrated?:boolean};
@@ -25,7 +27,7 @@ export type NativeCatalogMock={
   internal?:string[];
 };
 
-export type NativeCatalogKind='folder'|'modelFile'|'model'|'output'|'export'|'import'|'legacy';
+export type NativeCatalogKind='folder'|'modelFile'|'model'|'output'|'export'|'olderExports'|'import'|'legacy';
 export type NativeCatalogNode={
   id:string;kind:NativeCatalogKind;label:string;path:string;
   /** Project-relative file that owns this row; folders use their own path. */
@@ -41,6 +43,8 @@ export type NativeCatalogNode={
   readOnlyReason?:string;
   /** Parts inside this model file. */
   parts?:NativePartEntry[];
+  /** STL or STEP file the model was remade from. */
+  basedOn?:string;
   children:NativeCatalogNode[];
 };
 
@@ -89,7 +93,7 @@ export function nativeRowId(project:string,file:string,entry:string){
   return `${project}|${file}#${entry}`;
 }
 
-const KIND_RANK:Record<NativeCatalogKind,number>={folder:0,modelFile:1,legacy:2,import:3,export:4,model:1,output:2};
+const KIND_RANK:Record<NativeCatalogKind,number>={folder:0,modelFile:1,legacy:2,import:3,export:4,olderExports:5,model:1,output:2};
 
 /** Accessible name of a row: label, kind, owner and any read-only or stale state. */
 export function nativeRowName(node:Pick<NativeCatalogNode,'kind'|'label'|'file'|'path'|'missing'|'stale'|'format'|'note'|'readOnlyReason'>){
@@ -99,6 +103,7 @@ export function nativeRowName(node:Pick<NativeCatalogNode,'kind'|'label'|'file'|
     case 'modelFile':parts.push('model file');break;
     case 'model':case 'output':parts.push(node.kind=== 'model'?'model':'output',`in ${node.file}`);break;
     case 'export':parts.push(`exported ${node.format??''}`.trim(),node.note??`from ${node.file}`);break;
+    case 'olderExports':parts.push(`from earlier versions of ${node.file}`);break;
     case 'import':parts.push(`imported ${node.format??''}`.trim(),node.missing?'file missing':'');break;
     case 'legacy':parts.push('legacy Python model, read-only');break;
   }
@@ -163,6 +168,7 @@ export function buildNativeCatalog(mock:NativeCatalogMock):NativeCatalogNode[]{
     // A `.cadpad` file holds one model: show the model itself, and keep a file row only when it also has named outputs.
     const shownNode=fileNode.children.length===1&&fileNode.children[0].kind==='model'?fileNode.children[0]:fileNode;
     if(model.parts?.length)shownNode.parts=model.parts;
+    if(model.basedOn)shownNode.basedOn=normalize(model.basedOn);
     modelFiles.set(path,shownNode);
     container(parentFolder(path)).push(shownNode);
   }
@@ -171,7 +177,7 @@ export function buildNativeCatalog(mock:NativeCatalogMock):NativeCatalogNode[]{
     const origin=entry.origin?{file:normalize(entry.origin.file),output:entry.origin.output}:null;
     const fileNode=origin?modelFiles.get(origin.file):undefined;
     const row=node(project,'export',path,'',baseName(path));
-    row.badge='exported';
+    row.badge=fileNode?'exported from this model':'exported';
     row.format=entry.format;
     if(entry.stale)row.stale=true;
     if(entry.missing)row.missing=true;
@@ -195,6 +201,14 @@ export function buildNativeCatalog(mock:NativeCatalogMock):NativeCatalogNode[]{
     row.badge=entry.migrated?'migrated':'legacy';
     row.readOnlyReason='Legacy Python model. Migrate it to edit; the original file is kept.';
     container(parentFolder(path)).push(row);
+  }
+  // Exports of earlier versions pile up while a model is worked on, so they share one closed row.
+  for(const owner of new Set([...modelFiles.values()].flatMap(file=>[file,...file.children]))){
+    const older=owner.children.filter(child=>child.kind==='export'&&child.stale&&!child.missing);
+    if(older.length<2)continue;
+    const group=node(project,'olderExports',owner.path,`${owner.entry}/$older`,`${older.length} outdated exports`);
+    group.children=older;
+    owner.children=[...owner.children.filter(child=>!older.includes(child)),group];
   }
   sortNodes(roots);
   const stamp=(nodes:NativeCatalogNode[],depth:number)=>{
@@ -234,7 +248,7 @@ export function searchNativeCatalog(roots:NativeCatalogNode[],query:string):Nati
     for(const row of nodes){
       const inside=(row.parts??[]).filter(part=>fuzzyMatch(search,part.name)).map(part=>part.name);
       if(inside.length)parts.set(row.id,inside);
-      if(inside.length||fuzzyMatch(search,rowText(row))||fuzzyMatch(search,baseName(row.path))){
+      if(row.kind!=='olderExports'&&(inside.length||fuzzyMatch(search,rowText(row))||fuzzyMatch(search,baseName(row.path)))){
         matches.push(row);
         keep.add(row.id);
         for(const ancestor of ancestors){keep.add(ancestor.id);expand.add(ancestor.id);}
@@ -255,7 +269,7 @@ export type NativeQuickOpenRow={
 /** Quick open candidates: model files, named models/outputs, the parts inside them, exports, imports, folders and legacy models. */
 export function nativeQuickOpenRows(roots:NativeCatalogNode[],out:NativeQuickOpenRow[]=[]){
   for(const row of roots){
-    out.push({
+    if(row.kind!=='olderExports')out.push({
       id:row.id,label:row.label,
       detail:row.kind==='folder'?row.path:row.kind==='model'||row.kind==='output'?row.file:row.path,
       kind:row.kind,file:row.file,entry:row.entry,path:row.path,
@@ -314,6 +328,7 @@ export type NativeFileMeta={
   legacy?:boolean;read_only?:boolean;parts?:number;part_list?:NativeFilePart[];
   outputs?:NativeFileOutput[];occurrences?:Array<{id:string;name?:string;part?:string;parent?:string|null}>;
   generators?:Array<{id:string;outputs?:string[];description?:string|null}>;features?:number;parameters?:number;
+  based_on?:string|null;
 };
 export type SourceFileLike={
   path:string;description?:string;legacy?:boolean;diagnostic?:string|null;stale?:boolean;missing?:boolean;native?:NativeFileMeta;
@@ -378,8 +393,7 @@ const placedName=(name:string)=>name.trim().replace(/[\s_:.#-]+\d+$/,'')||name;
  * copies share one entry.
  */
 function nativePartsFromFile(meta:NativeFileMeta|undefined,outputs:NativeOutput[]):NativePartEntry[]{
-  // Without declared outputs the parts are already listed as the file's outputs.
-  if(!meta?.outputs?.length)return [];
+  if(!meta)return [];
   const list=meta.part_list??[],entries:NativePartEntry[]=[];
   for(const part of list){
     const own=nativeOutputLabel(part.id,part.name),ownKey=placedName(own).toLocaleLowerCase();
@@ -408,11 +422,10 @@ function nativeOutputsFromFile(file:SourceFileLike,path:string):NativeOutput[]{
   const meta=file.native;
   const title=meta?.name||meta?.title||file.builders.find(builder=>builder.kind==='model_file')?.label||baseName(path).replace(/\.cadpad$/i,'');
   if(meta){
-    const listed:Array<{id:string;name?:string}>=meta.outputs?.length
-      ?meta.outputs
-      :(meta.part_list??[]).map(part=>({id:part.id,name:part.name}));
+    // A file without declared outputs is still one model; its parts are not outputs.
+    const listed=meta.outputs??[];
     // The only output is the model itself. Its id is often just `out:main`, so show the model's name.
-    const only=!!meta.outputs?.length&&listed.length===1;
+    const only=listed.length===1;
     if(listed.length)return listed.map((item,index)=>({
       id:index===0?'$native':item.id,
       name:only?title:nativeOutputLabel(item.id,item.name),
@@ -467,7 +480,7 @@ export function nativeCatalogFromSource(input:{project:{id:string;name:string};f
         ?diagnostic||'This model could not be read.'
         :undefined;
       const parts=nativePartsFromFile(meta,outputs);
-      models.push({path,outputs,...(parts.length?{parts}:{}),...(readOnlyReason?{readOnlyReason}:{})});
+      models.push({path,outputs,...(parts.length?{parts}:{}),...(readOnlyReason?{readOnlyReason}:{}),...(meta?.based_on?{basedOn:meta.based_on}:{})});
       continue;
     }
     const builders=file.builders.filter(builder=>builder.available!==false&&MODEL_KINDS.has(builder.kind??''));

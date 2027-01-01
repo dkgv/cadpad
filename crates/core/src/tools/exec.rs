@@ -499,6 +499,7 @@ impl Core {
                     &args.path,
                     args.name,
                     args.description,
+                    args.based_on,
                     "local-user",
                 )
                 .await

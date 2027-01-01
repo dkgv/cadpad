@@ -115,6 +115,32 @@ test('source index mapping turns Python entries into native rows',()=>{
   assert.equal(exportRow.depth,3,'the export nests under the model it was exported from');
 });
 
+test('a model file without declared outputs is one row that opens, with its parts searchable',()=>{
+  const roots=catalog.buildNativeCatalog(catalog.nativeCatalogFromSource({project:{id:'p',name:'P'},files:[
+    {path:'clamp.cadpad',builders:[{id:'$native',label:'Clamp v5',kind:'model_file',available:true}],
+      native:{name:'Clamp v5',available:true,outputs:[],part_list:[{id:'part:post',name:'post'},{id:'part:lever',name:'lever'}],
+        occurrences:[{id:'occ:post',name:'post',part:'part:post'},{id:'occ:lever',name:'lever',part:'part:lever'}]}},
+  ]}));
+  assert.deepEqual(roots.map(row=>[row.kind,row.label,row.entry,row.children.length]),[['model','Clamp v5','$native',0]]);
+  assert.deepEqual(roots[0].parts.map(part=>part.name),['post','lever']);
+});
+
+test('exports are labelled by nesting and a model keeps the file it was remade from',()=>{
+  const mapped=catalog.nativeCatalogFromSource({project:{id:'remade',name:'Remade'},files:[
+    {path:'box.cadpad',builders:[],native:{name:'Box',based_on:'mesh/box.stl'}},
+    {path:'plain.cadpad',builders:[],native:{name:'Plain',based_on:null}},
+    {path:'box.stl',builders:[],exported_from:{source:'box.cadpad',builder:'$native'}},
+    {path:'orphan.stl',builders:[],exported_from:{source:'gone.cadpad',builder:'$native'}},
+  ]});
+  const roots=catalog.buildNativeCatalog(mapped);
+  const flat=catalog.flattenNativeCatalog(roots,new Set(allIds(roots)));
+  const row=label=>flat.find(item=>item.label===label);
+  assert.equal(row('box.stl').badge,'exported from this model');
+  assert.equal(row('orphan.stl').badge,'exported');
+  assert.equal(row('Box').basedOn,'mesh/box.stl');
+  assert.equal(row('Plain').basedOn,undefined);
+});
+
 test('search reveals matching descendants with their ancestors and clears cleanly',()=>{
   const roots=catalog.buildNativeCatalog(drone);
   const hit=catalog.searchNativeCatalog(roots,'blade');
@@ -286,4 +312,17 @@ test('tree keyboard navigation moves between visible rows',()=>{
   assert.equal(catalog.treeNavigationTarget(rows,rows[0],'Enter'),null,'other keys are left to the row');
   assert.equal(catalog.moveTreeFocus(container,'ArrowDown',rows[0]),true);
   assert.equal(rows[1].focused,true);
+});
+
+test('several outdated exports of a model share one closed row',()=>{
+  const row=(path,stale)=>({path,format:'stl',origin:{file:'box.cadpad',output:'$native'},stale});
+  const build=exports=>catalog.buildNativeCatalog({project:{id:'p',name:'P'},models:[{path:'box.cadpad',outputs:[{id:'$native',name:'Box',kind:'model'}]}],exports})[0];
+  const model=build([row('a.stl',true),row('b.stl',false),row('c.stl',true)]);
+  assert.deepEqual(model.children.map(child=>child.label),['b.stl','2 outdated exports']);
+  assert.deepEqual(model.children[1].children.map(child=>[child.label,child.depth]),[['a.stl',2],['c.stl',2]]);
+  assert.deepEqual(catalog.flattenNativeCatalog([model],new Set([model.id])).map(item=>item.label),['Box','b.stl','2 outdated exports']);
+  const found=catalog.searchNativeCatalog([model],'c.stl');
+  assert.ok(found.keep.has(model.children[1].children[1].id)&&found.expand.has(model.children[1].id),'search opens the group');
+  assert.ok(!catalog.nativeQuickOpenRows([model]).some(item=>item.label.includes('outdated')));
+  assert.deepEqual(build([row('a.stl',true)]).children.map(child=>child.label),['a.stl'],'one outdated export stays in view');
 });

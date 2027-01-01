@@ -77,7 +77,7 @@ const GIT_LABEL:Record<string,string>={untracked:'New',added:'New',modified:'Cha
 const sameSelection=(left:NativeSelection|null|undefined,right:NativeSelection|null|undefined)=>
   !!left&&!!right&&left.file===right.file&&left.entry===right.entry;
 
-const KIND_ICON=(row:NativeCatalogNode)=>row.kind==='folder'?'folder':row.kind==='export'?'export':row.kind==='import'?'import':row.kind==='legacy'?'file':row.kind==='modelFile'?'file':'model';
+const KIND_ICON=(row:NativeCatalogNode)=>row.kind==='folder'?'folder':row.kind==='export'||row.kind==='olderExports'?'export':row.kind==='import'?'cube':row.kind==='legacy'?'file':row.kind==='modelFile'?'file':'model';
 
 /** A native model whose document can't be read or compiled. */
 const isBroken=(row:NativeCatalogNode)=>(row.kind==='model'||row.kind==='output'||row.kind==='modelFile')&&!!row.readOnlyReason;
@@ -147,7 +147,14 @@ export function NativeModelsTree({
   const selection=clicked??active??state.selected??null;
   /** The model open in the canvas lists its parts under its own row. */
   const partsRowId=onPartsHost&&active?`${project}|${active.file}#${active.entry}`:null;
-  const selectionId=selection?`${project}|${selection.file}#${selection.entry}`:null;
+  /** The open model names the file it was remade from on a line under its row. */
+  const showsBasedOn=(row:NativeCatalogNode)=>!!row.basedOn&&active?.file===row.file;
+  const selectionId=useMemo(()=>{
+    if(!selection)return null;
+    const id=`${project}|${selection.file}#${selection.entry}`;
+    // An open exported file is `$file`, while its row has no entry of its own.
+    return selection.entry===FILE_ENTRY&&!findNativeRow(roots,id)?`${project}|${selection.file}#`:id;
+  },[roots,project,selection?.file,selection?.entry]);
   const openRowIds=(ids:string[])=>setState(current=>{
     if(ids.every(id=>current.openRows.includes(id))&&!ids.some(id=>current.collapsedRows.includes(id)))return current;
     return {...current,openRows:[...new Set([...current.openRows,...ids])],collapsedRows:current.collapsedRows.filter(id=>!ids.includes(id))};
@@ -179,14 +186,14 @@ export function NativeModelsTree({
     const visit=(rows:NativeCatalogNode[])=>{
       for(const row of rows){
         if(row.kind==='folder'||row.kind==='modelFile'){if(open.has(row.id))result.add(row.id);}
-        else if((expandable(row)||row.id===partsRowId)&&startsOpen(row)&&!closed.has(row.id))result.add(row.id);
+        else if((expandable(row)||row.id===partsRowId||showsBasedOn(row))&&startsOpen(row)&&!closed.has(row.id))result.add(row.id);
         else if(open.has(row.id))result.add(row.id);
         visit(row.children);
       }
     };
     visit(roots);
     return result;
-  },[roots,state.openRows,state.collapsedRows,search.expand,partsRowId]);
+  },[roots,state.openRows,state.collapsedRows,search.expand,partsRowId,active?.file]);
 
   const rows=useMemo(()=>{
     const visible=flattenNativeCatalog(roots,openIds);
@@ -367,7 +374,7 @@ export function NativeModelsTree({
     return {entry:asset?row.path:row.file,builder:asset?FILE_ENTRY:row.entry,name:row.label};
   };
   const showFinderMenu=(event:React.MouseEvent,row:NativeCatalogNode)=>{
-    if(!workspace)return;
+    if(!workspace||row.kind==='olderExports')return;
     const path=rowFilePath(row);
     if(!path)return;
     event.preventDefault();
@@ -391,7 +398,7 @@ export function NativeModelsTree({
   };
   const rowDrag=(row:NativeCatalogNode):React.HTMLAttributes<HTMLElement>=>{
     const path=rowFilePath(row);
-    if(!path||row.missing)return {};
+    if(!path||row.missing||row.kind==='olderExports')return {};
     return {draggable:true,onDragStart:event=>{
       event.stopPropagation();
       if(row.kind==='folder'){
@@ -437,7 +444,7 @@ export function NativeModelsTree({
         {(row.kind==='model'||row.kind==='output')&&!busy&&<small className="library-source-file">{baseName(row.file)}</small>}
         {search.parts.has(row.id)&&<small className="library-part-match" title={`Contains ${search.parts.get(row.id)!.join(', ')}`}>{search.parts.get(row.id)!.slice(0,2).join(', ')}{search.parts.get(row.id)!.length>2?` +${search.parts.get(row.id)!.length-2}`:''}</small>}
         {busy&&<span className="tree-loading"><span className="tree-spinner" aria-hidden="true"/><span>Opening…</span></span>}
-        {row.badge&&<small className="export-hint">{row.badge}</small>}
+        {row.badge&&row.kind!=='import'&&<small className="export-hint" title={row.badge}>{row.badge}</small>}
         {row.stale&&<small className="export-stale" role="img" aria-label="Out of date: the source or the exported file changed">stale</small>}
         {row.missing&&<small className="native-missing" role="img" aria-label="File missing">missing</small>}
         {isBroken(row)&&<small className="native-broken" role="img" aria-label="Can’t be built" title={row.readOnlyReason}>error</small>}
@@ -450,7 +457,7 @@ export function NativeModelsTree({
         onClick={()=>setOpen(row,!open)}><Icon name="chevron" size={12}/></button>
     ):null;
     const actions=rowActions(row);
-    const rowButton=row.kind==='folder'||row.kind==='modelFile'
+    const rowButton=row.kind==='folder'||row.kind==='modelFile'||row.kind==='olderExports'
       ?<button type="button" className={`library-file-link${mark?` ${mark}`:''}`} data-native-row={row.id} data-row-id={row.id} aria-label={change?nativeRowName(row)+', '+GIT_LABEL[change]:nativeRowName(row)} title={change?`${row.path} · ${GIT_LABEL[change]}`:row.path} aria-busy={busy||undefined}
         aria-expanded={open} aria-current={current} onClick={()=>setOpen(row,!open)}>{label}{mark?<i className="git-dot" aria-hidden="true"/>:null}</button>
       :<button type="button" className={`library-part-link${mark?` ${mark}`:''}`} data-native-row={row.id} data-row-id={row.id} aria-label={change?nativeRowName(row)+', '+GIT_LABEL[change]:nativeRowName(row)} title={change?`${row.path} · ${GIT_LABEL[change]}`:row.path} disabled={disabled&&!row.readOnlyReason}
@@ -485,6 +492,25 @@ export function NativeModelsTree({
       {draft.type==='model'&&<small className="draft-file-name">{modelFileName(draft.name)}</small>}
     </div>
   </li>;
+  const basedOnRow=(row:NativeCatalogNode)=>{
+    const path=row.basedOn!,name=baseName(path);
+    // An imported file, or one that is itself an export of another model.
+    const find=(nodes:NativeCatalogNode[]):NativeCatalogNode|undefined=>{
+      for(const node of nodes){
+        const found=(node.kind==='import'||node.kind==='export')&&node.path===path&&!node.missing?node:find(node.children);
+        if(found)return found;
+      }
+    };
+    const source=find(roots);
+    return <li key={`${row.id}/based-on`} data-drop-folder={parentFolder(row.file)} className="native-based-on" style={{paddingLeft:`${(row.depth+1)*12}px`}}>
+      <div className="native-row-line">
+        {source
+          ?<button type="button" className="library-part-link" data-native-row={`${row.id}/based-on`} title={path} disabled={disabled}
+            onClick={event=>source.kind==='import'?choose(source,event.detail>1):onOpen(source.path,FILE_ENTRY)}><span>based on {name}</span></button>
+          :<span className="native-based-on-text" title={path}>based on {name} (not in Models)</span>}
+      </div>
+    </li>;
+  };
   const treeRows=()=>{
     const out:React.ReactNode[]=[];
     const parentIndex=draft&&draft.parent?rows.rows.findIndex(row=>row.kind==='folder'&&row.path===draft.parent):-1;
@@ -492,6 +518,7 @@ export function NativeModelsTree({
     rows.rows.forEach((row,index)=>{
       out.push(renderRow(row));
       if(row.id===partsRowId&&openIds.has(row.id)&&onPartsHost)out.push(<li key="$parts" className="native-model-parts" style={{paddingLeft:`${(row.depth+1)*12}px`}}>
+      if(showsBasedOn(row)&&openIds.has(row.id))out.push(basedOnRow(row));
         <ul ref={onPartsHost} className="native-tree" aria-label="Parts in this model"/>
       </li>);
       if(draft&&index===parentIndex)out.push(draftRow(row.depth+1));

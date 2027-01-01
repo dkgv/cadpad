@@ -293,6 +293,38 @@ test('indexing status is announced while busy and cleared afterwards',async()=>{
   }finally{await act(async()=>root.unmount());}
 });
 
+test('the open model names the file it was remade from and labels its exports',async()=>{
+  const root=createRoot(document.getElementById('root'));
+  const opened=[];
+  const remade=(id,basedOn)=>({
+    project:{id,name:id},
+    models:[{path:'box.cadpad',outputs:[{id:'box',name:'Box'}],basedOn}],
+    exports:[{path:'box-let.stl',format:'stl',origin:{file:'box.cadpad',output:'box'}},{path:'orphan.stl',format:'stl'}],
+    imports:[{path:'box.stl',format:'stl'}],
+  });
+  const render=(mock,active={file:'box.cadpad',entry:'box'})=>act(async()=>root.render(React.createElement(NativeModelsTree,{mock,active,onOpen:(file,entry)=>opened.push([file,entry])})));
+  const line=()=>document.querySelector('.native-based-on');
+  const hint=needle=>rowOf(needle).querySelector('.export-hint');
+  try{
+    await render(remade('based-present','box.stl'));
+    assert.equal(hint('box-let.stl#').textContent,'exported from this model');
+    assert.equal(hint('box-let.stl#').title,'exported from this model');
+    assert.equal(hint('orphan.stl#').textContent,'exported');
+    assert.equal(line().textContent,'based on box.stl');
+    assert.equal(line().querySelector('button').title,'box.stl');
+    assert.ok(line().previousElementSibling.dataset.rowId.endsWith('box.cadpad#box'),'the line sits under the model, before its exports');
+    await click(line().querySelector('button'));
+    assert.deepEqual(opened,[['box.stl','$file']]);
+
+    await render(remade('based-absent','old/gone.stl'));
+    assert.equal(line().textContent,'based on gone.stl (not in Models)');
+    assert.equal(line().querySelector('button'),null);
+
+    await render(remade('based-closed','box.stl'),null);
+    assert.equal(line(),null,'only the open model shows it');
+  }finally{await act(async()=>root.unmount());}
+});
+
 test('exported and imported files preview, open and relink without running a generator',async()=>{
   const root=createRoot(document.getElementById('root'));
   const events=[];

@@ -1185,6 +1185,12 @@ textarea,
 .native-missing{flex:none;font-size:10px;color:var(--danger-text)}
 .native-broken{flex:none;padding:0 4px;border-radius:3px;font-size:10px;font-weight:500;color:var(--danger-text);border:1px solid currentColor}
 .native-row-model.is-broken .library-model-name,.native-row-output.is-broken .library-model-name,.native-row-modelFile.is-broken .library-model-name{color:var(--muted)}
+/* The export label gives way before the file name does. */
+.native-models .native-row-export .library-part-link>.library-model-name{flex:1 1 auto}
+.native-models .native-row-export .library-part-link>.export-hint{flex:0 10000 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.native-based-on .native-row-line>.library-part-link,.native-based-on-text{margin-left:18px;font-size:11px}
+.native-models .native-based-on .library-part-link,.native-based-on-text{color:var(--muted)}
+.native-based-on-text{min-width:0;padding:0 4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .native-broken-reason{margin:6px 0 0;padding:6px 8px;white-space:pre-wrap;overflow-wrap:anywhere;font:10.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--danger-text);background:var(--soft);border-radius:4px}
 .native-models .native-row-action{flex:none;height:22px;padding:0 6px;margin-right:2px;font-size:11px;color:var(--muted)}
 .native-models .native-row-action:hover:not(:disabled){background:var(--active);color:var(--text)}
