@@ -236,6 +236,20 @@ mod hash_tests {
 #[cfg(test)]
 mod entry_scan_tests {
     #[test]
+    fn cad_files_are_found_in_visible_folders_only() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("notes.md"), b"# skip\n").unwrap();
+        for folder in [".cadpad/imports", "node_modules/pkg", "prints/v1"] {
+            std::fs::create_dir_all(root.path().join(folder)).unwrap();
+        }
+        std::fs::write(root.path().join(".cadpad/imports/a.stl"), b"solid").unwrap();
+        std::fs::write(root.path().join("node_modules/pkg/b.stl"), b"solid").unwrap();
+        assert!(!super::has_cad_files(root.path()));
+        std::fs::write(root.path().join("prints/v1/Box.STL"), b"solid").unwrap();
+        assert!(super::has_cad_files(root.path()));
+    }
+
+    #[test]
     fn model_entry_points_list_native_and_python_sources() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(

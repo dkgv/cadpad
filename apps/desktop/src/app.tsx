@@ -154,6 +154,9 @@ function MessageBody({children}:React.PropsWithChildren){
 type Parameter = {value:number;unit:string;minimum:number|null;maximum:number|null;description:string};
 type Recording = {id:string;name:string;revision:string;source_mode:string;frame_count:number;duration_s:number;capacity_reached:boolean};
 export type Project = { builder_status?:BuilderStatus; project_directory?:string|null; unsaved_changes?:boolean;model_parent?:string;model_source_dirty?:boolean;model_entry?:{entry:string;builder:string}|null; import_candidates?:string[]; display_generation?:string;display_error?:{code:string;message:string}|null;external_tracking:boolean; recordings:Recording[]; workspace_id:string; revision:string; files?:string[]; assets?:Record<string,string>; entry_point?:string; model:SceneModel; parameters:Record<string,Parameter>;activity:Job[]; name:string|null; saved_revision:string|null; dirty:boolean;motion:MotionSnapshot };
+/** A folder without a main model has a generated placeholder entry, which older versions tried to build as
+ * Python. Its past failures say nothing about the project. */
+const showsNoModel=(project:Project)=>!project.model_entry&&!project.model.parts.length&&/^cadpad_view_\d+\.py$/.test(project.entry_point??'');
 /** Model views create private adapter revisions without editing the user's project. */
 export function hasUnsavedChanges(project:Project){
   return project.unsaved_changes??(project.model_parent?!!project.model_source_dirty:project.dirty);
@@ -1433,7 +1436,7 @@ export function App({host}:{host?:SessionHost}={}) {
     currentMotion.current=snapshot;viewer.current?.setMotion(snapshot);setMotion(snapshot);
   }
   async function refreshMotion(){const current=currentProject.current;if(current)receiveMotion(await invoke<MotionSnapshot>('motion',{workspace:current.workspace_id,revision:current.revision}));}
-  function adopt(next:Project) { if(!sessionAlive.current)return; if(!next||typeof next.workspace_id!=='string'||typeof next.revision!=='string'||!Array.isArray(next.model?.parts)||!Array.isArray(next.activity)||!next.parameters||typeof next.parameters!=='object')throw new Error('The workspace reply is invalid. Open another project or rebuild this workspace; existing projects are unchanged.'); if(hostRef.current&&next.workspace_id!==hostRef.current.workspaceId)return; const switching=currentProject.current?.workspace_id!==next.workspace_id;const rebuilding=currentProject.current?.revision!==next.revision;activeWorkspace.current=next.workspace_id;currentProject.current=next;setProject(next);hostRef.current?.onProject(next);if(switching||rebuilding){currentMotion.current=null;if(rebuilding)setError('');}receiveMotion(next.motion);if(switching)assignJob(next.workspace_id,next.activity.find(job=>['queued','running'].includes(job.state))||next.activity.at(-1)||null); }
+  function adopt(next:Project) { if(!sessionAlive.current)return; if(!next||typeof next.workspace_id!=='string'||typeof next.revision!=='string'||!Array.isArray(next.model?.parts)||!Array.isArray(next.activity)||!next.parameters||typeof next.parameters!=='object')throw new Error('The workspace reply is invalid. Open another project or rebuild this workspace; existing projects are unchanged.'); if(hostRef.current&&next.workspace_id!==hostRef.current.workspaceId)return; const switching=currentProject.current?.workspace_id!==next.workspace_id;const rebuilding=currentProject.current?.revision!==next.revision;activeWorkspace.current=next.workspace_id;currentProject.current=next;setProject(next);hostRef.current?.onProject(next);if(switching||rebuilding){currentMotion.current=null;if(rebuilding)setError('');}receiveMotion(next.motion);if(switching)assignJob(next.workspace_id,next.activity.find(job=>['queued','running'].includes(job.state))||(showsNoModel(next)?null:next.activity.at(-1))||null); }
   useEffect(()=>{invoke<{workspace_id:string;name:string;running:number;model_parent?:string}[]>('workspaces').then(setWorkspaces).catch(e=>setError(message(e)));},[project?.workspace_id,project?.name,job?.state]);
   useEffect(()=>{
     if(project)updateThumbnailRevision(project.workspace_id,project.revision);
@@ -2180,15 +2183,6 @@ export function App({host}:{host?:SessionHost}={}) {
     ||busy&&mutationBusy.current);
   useEffect(()=>{viewer.current?.setRebuilding(modelRebuilding);},[modelRebuilding,project?.workspace_id,project?.revision,viewportAttempt]);
   const modelPickerBusy=host?busy&&!externalReloadTask.current:working;
-  const [importCandidates,setImportCandidates]=useState<string[]>([]);
-  const [importChoice,setImportChoice]=useState('');
-  const importPrompted=useRef(new Set<string>());
-  useEffect(()=>{
-    const candidates=project?.import_candidates??[];
-    if(!project||!candidates.length||importPrompted.current.has(project.workspace_id))return;
-    importPrompted.current.add(project.workspace_id);
-    setImportCandidates(candidates);setImportChoice(candidates[0]??'');
-  },[project?.workspace_id,project?.import_candidates]);
   async function run(command:string,args:Record<string,unknown>={}) {
     const focus=hostRef.current?.chrome?focusProject:null;
     const target=focus&&hostRef.current?.focusWorkspace===focus.workspace_id?focus:currentProject.current;
@@ -3262,7 +3256,6 @@ export function App({host}:{host?:SessionHost}={}) {
           {!host&&requirementsMounted.current&&requirementsBody}
         </div>
             </aside>);
-  const importSetup=(!!importCandidates.length&&<div className="import-setup-backdrop"><section className="import-setup" role="dialog" aria-modal="true" aria-labelledby="import-setup-title"><header><h2 id="import-setup-title">Import model</h2><button className="icon-button" aria-label="Close import setup" onClick={()=>setImportCandidates([])}><Icon name="close" size={15}/></button></header><div className="import-setup-body"><p>Choose a model from this project folder.</p><div className="import-file-list" role="radiogroup" aria-label="Model file">{importCandidates.map(path=><button key={path} role="radio" aria-checked={importChoice===path} className={importChoice===path?'selected':''} onClick={()=>setImportChoice(path)}><Icon name="file" size={18}/><span>{path.split('/').at(-1)}</span><small>{path.split('.').at(-1)?.toUpperCase()}</small></button>)}</div><p className="import-setup-hint">The original file stays in your folder.</p></div><footer><button disabled={working} onClick={()=>setImportCandidates([])}>Skip for now</button><button className="primary-button" disabled={working||!importChoice} onClick={()=>{const path=importChoice;setImportCandidates([]);void run('import_model',{selectedPath:path});}}><Icon name="import" size={14}/>Import</button></footer></section></div>);
   const canvasPanel=(            <section className={`workspace ${modelInCanvas?'has-model':''}`} aria-label="3D modeling canvas">
       <div className="workspace-stage">
       {modelInCanvas&&<nav className="viewport-tools" aria-label="Model tools">
@@ -3312,12 +3305,11 @@ export function App({host}:{host?:SessionHost}={}) {
         <button disabled={working} onClick={()=>void run('rebuild')}>Retry</button>
       </div></div>}
       {modelRebuilding&&<div className="visually-hidden" role="status">Rebuilding model…</div>}
-      {!host&&importSetup}
       {localModelOpening&&<ModelOpening/>}
-      {!!project&&!(host?.modelEntry&&(modelBuildPending||localModelOpening||managedOpening&&!viewProblem))&&(generatedProjectView||!project.model.parts.length)&&job?.state!=='failed'&&(project?.external_tracking&&(project.files?.length??0)>1&&!host?.modelEntry?<div className="empty">
+      {!!project&&!(host?.modelEntry&&(modelBuildPending||localModelOpening||managedOpening&&!viewProblem))&&(generatedProjectView||!project.model.parts.length)&&job?.state!=='failed'&&(project?.external_tracking&&((project.files?.length??0)>1||!!project.import_candidates?.length)&&!host?.modelEntry?<div className="empty">
         <h1>No model open</h1>
         {job&&['queued','running'].includes(job.state)?<p role="status">Building selected model…</p>:<p>Choose a model in Explorer to open it here.</p>}
-      </div>:<div className="empty"><h1>Start a model</h1><p>Describe what you want to make.</p><form className="prompt-form start-composer" onSubmit={event=>{event.preventDefault();void startModelFromPrompt(startDraft);}}><div className="composer"><MentionTextarea id="start-model-prompt" aria-label="Describe a new model" placeholder="Describe the model you want…  Type @ to add files or folders" autoFocus value={startDraft} items={mentionItems} workspace={mentionWorkspace} openModels={openMentionModels} onValueChange={setStartDraft} onKeyDown={event=>{if(event.key==='Enter'&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();void startModelFromPrompt(startDraft);}}}/><div className="composer-actions"><button className="send-prompt" title="Send message" aria-label="Send message" disabled={!project||!startDraft.trim()||chatBusy||savingProvider} type="submit"><Icon name="arrowUp" size={18}/></button></div></div></form><div className="start-or"><span>or</span></div><div className="start-file-actions"><button className="primary-button" disabled={working||!project} aria-label="Import model" onClick={()=>void run('import_model')}><Icon name="import" size={15}/>Import model…</button><button disabled={working||!project} onClick={requestImageToModel}><Icon name="sparkles" size={15}/>Model from image…</button></div></div>)}
+      </div>:<div className="empty"><h1>Start a model</h1><p>Describe what you want to make.</p><form className="prompt-form start-composer" onSubmit={event=>{event.preventDefault();void startModelFromPrompt(startDraft);}}><div className="composer"><MentionTextarea id="start-model-prompt" aria-label="Describe a new model" placeholder="Describe the model you want…  Type @ to add files or folders" autoFocus value={startDraft} items={mentionItems} workspace={mentionWorkspace} openModels={openMentionModels} onValueChange={setStartDraft} onKeyDown={event=>{if(event.key==='Enter'&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();void startModelFromPrompt(startDraft);}}}/><div className="composer-actions"><button className="send-prompt" title="Send message" aria-label="Send message" disabled={!project||!startDraft.trim()||chatBusy||savingProvider} type="submit"><Icon name="arrowUp" size={18}/></button></div></div></form><div className="start-or"><span>or</span></div><div className="start-file-actions"><button className="primary-button" disabled={working||!project} aria-label="Import model" onClick={()=>void run('import_model')}><Icon name="import" size={15}/>Import model…</button></div></div>)}
       {!advancedView&&modelInCanvas&&<nav className="camera-controls" aria-label="Camera views">
         <ViewCube getQuaternion={()=>viewer.current?.cameraQuaternion()??null} onView={chooseCamera}/>
         <button className="camera-fit" aria-label="Fit model in view" title="Fit model" onClick={()=>chooseCamera('fit')}><Icon name="fit" size={18}/><small>Fit</small></button>
@@ -3630,7 +3622,7 @@ export function App({host}:{host?:SessionHost}={}) {
     {host.chrome&&exportNote&&createPortal(<Toast message={exportNote} onDismiss={()=>setExportNote('')}/>,document.body)}
     {host.chrome&&host.status&&createPortal(statusIndicator,host.status)}
     {host.active&&host.visible&&host.status&&createPortal(modelStatus,host.status)}
-    {canvasPanel}{host.chrome&&createPortal(externalReview,host.changes)}{planTabs.map(tab=>createPortal(<ChatLinks.Provider value={chatLinks}>{tab.plan?<PlanDocument planId={tab.planId} messages={tab.messages} {...planProps(tab.chatId,tab.plan)} {...planDocumentProps(tab.chatId,tab.plan)}/>:<section className="plan-page" aria-label="Plan document"><p className="muted">This plan’s chat is not open. Open the chat to see the plan again.</p></section>}</ChatLinks.Provider>,tab.host,tab.planId))}{host.active&&dialogs}{host.chrome&&quickModel}{host.active&&importSetup&&createPortal(importSetup,document.body)}
+    {canvasPanel}{host.chrome&&createPortal(externalReview,host.changes)}{planTabs.map(tab=>createPortal(<ChatLinks.Provider value={chatLinks}>{tab.plan?<PlanDocument planId={tab.planId} messages={tab.messages} {...planProps(tab.chatId,tab.plan)} {...planDocumentProps(tab.chatId,tab.plan)}/>:<section className="plan-page" aria-label="Plan document"><p className="muted">This plan’s chat is not open. Open the chat to see the plan again.</p></section>}</ChatLinks.Provider>,tab.host,tab.planId))}{host.active&&dialogs}{host.chrome&&quickModel}
     {/* Shared chrome can outlive the canvas tab that owns its settings. */}
     {(host.active||host.chrome)&&createPortal(restoreDialog,document.body)}
     {(host.active||host.chrome)&&createPortal(providerDialog,document.body)}

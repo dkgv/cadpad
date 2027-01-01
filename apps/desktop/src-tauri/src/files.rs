@@ -201,7 +201,9 @@ pub async fn open_project(
     let legacy = config == directory && portable::read_manifest(&directory).is_ok();
     if config == directory && !legacy {
         let candidates = portable::model_entry_points(&directory).map_err(error_value_owned)?;
-        if candidates.is_empty() {
+        // A folder of STEP or STL files is not empty: its files open on their own, so no
+        // starter model is added beside them.
+        if candidates.is_empty() && !portable::has_cad_files(&directory) {
             use std::io::Write;
             let mut file = std::fs::OpenOptions::new()
                 .write(true)

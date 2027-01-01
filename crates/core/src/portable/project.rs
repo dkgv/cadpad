@@ -31,6 +31,42 @@ pub fn model_entry_points(directory: &Path) -> Result<Vec<String>> {
     paths.sort();
     Ok(paths)
 }
+/// Whether the folder holds STEP or STL files, which open on their own without a model file.
+pub fn has_cad_files(directory: &Path) -> bool {
+    fn holds(directory: &Path, depth: usize) -> bool {
+        let Ok(entries) = fs::read_dir(directory) else {
+            return false;
+        };
+        let mut folders = Vec::new();
+        for entry in entries.filter_map(std::result::Result::ok) {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            // Links are skipped, as they are when the project is read.
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            if kind.is_file()
+                && [".step", ".stp", ".stl"]
+                    .iter()
+                    .any(|end| name.ends_with(end))
+            {
+                return true;
+            }
+            if kind.is_dir()
+                && !matches!(
+                    name.as_str(),
+                    "assets" | "revisions" | "node_modules" | "__pycache__" | "venv"
+                )
+            {
+                folders.push(entry.path());
+            }
+        }
+        depth < 16 && folders.iter().any(|folder| holds(folder, depth + 1))
+    }
+    holds(directory, 0)
+}
 /// A generated entry name that collides with no project source file:
 /// `cadpad_entry.py`, `cadpad_entry_1.py`, … or `cadpad_view_0.py`, ….
 pub(crate) fn unused_entry_name(root: &Path, prefix: &str) -> Result<String> {

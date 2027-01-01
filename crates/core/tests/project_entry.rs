@@ -43,6 +43,62 @@ async fn legacy_python_sources_are_listed_for_migration_beside_native_models() {
 }
 
 #[tokio::test]
+async fn reopening_a_folder_without_a_main_model_builds_and_lists_the_latest_workspace() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("design");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("part.stl"), "solid part\nendsolid part\n").unwrap();
+    portable::initialize_project_browser(&root).unwrap();
+    let app = temp.path().join("app");
+    let core = Core::open(app.clone(), WorkerConfig::bundled("unused".into()))
+        .await
+        .unwrap();
+    let mut opened = Vec::new();
+    for _ in 0..4 {
+        let project = core.open_project(root.clone(), "user").await.unwrap();
+        let job = core
+            .build(
+                &project.workspace_id,
+                &project.base_revision,
+                &project.draft.id,
+                "user",
+            )
+            .await
+            .unwrap();
+        let job = core
+            .wait_job(
+                &project.workspace_id,
+                &job.id,
+                std::time::Duration::from_secs(30),
+                "user",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            job.state,
+            cadpad_core::JobState::Succeeded,
+            "{:?}",
+            job.diagnostics
+        );
+        opened.push(project.workspace_id);
+    }
+    // Whatever their ids, the workspace changed last stands for the folder.
+    for (age, id) in opened.iter().rev().chain(&opened).enumerate() {
+        let record = app.join("workspaces").join(id).join("workspace.json");
+        let time = std::time::SystemTime::now() + std::time::Duration::from_secs(60 + age as u64);
+        std::fs::File::options()
+            .write(true)
+            .open(record)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        let listed = core.workspace_summaries().await;
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(listed[0]["workspace_id"], id.as_str());
+    }
+}
+
+#[tokio::test]
 async fn legacy_python_entries_are_never_built() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("design");
@@ -132,6 +188,10 @@ async fn check_bounded_stl_cut(entry: &str) {
         .await
         .unwrap();
     let base = opened.resulting_revision.unwrap();
+    assert!(
+        !root.join("model.cadpad").exists(),
+        "opening a CAD file adds no model beside it"
+    );
     let model = core.get_project(&tab).await.unwrap();
     let instance = &model["model"]["parts"][0]["instance_id"];
     let actor = cadpad_core::tools::ToolContext {

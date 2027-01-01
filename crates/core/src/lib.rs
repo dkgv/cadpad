@@ -1154,6 +1154,15 @@ impl Core {
                 let motion = motion::State::new(&draft.inputs, &model)?;
                 return Ok((None, json!({"data":model}), motion, Vec::new()));
             }
+            // The placeholder entry of a folder without a main model shows nothing.
+            if draft.inputs.files.get(&draft.inputs.entry_point).map(String::as_str)
+                == Some(portable::PROJECT_BROWSER_SOURCE)
+            {
+                let model = json!({"parts":[],"parameters":draft.inputs.parameters,"annotations":[],
+                    "units":"mm","revision":revision_id,"dependencies":draft.inputs.dependencies});
+                let motion = motion::State::new(&draft.inputs, &model)?;
+                return Ok((None, json!({"data":model}), motion, Vec::new()));
+            }
             if !crate::native::is_native(&draft.inputs) {
                 return Err(legacy_python_error());
             }

@@ -2189,7 +2189,24 @@ impl Core {
     pub async fn workspace_summaries(&self) -> Value {
         let workspaces = self.workspaces.lock().await;
         let mut candidates = workspaces.values().collect::<Vec<_>>();
-        candidates.sort_by(|a, b| b.stored.id.cmp(&a.stored.id));
+        // Opening a folder again makes another workspace for it. List the one last
+        // worked in, which includes work in its model views.
+        let mut changed = std::collections::HashMap::new();
+        for ws in &candidates {
+            let record = self.root.join("workspaces").join(&ws.stored.id);
+            let time = std::fs::metadata(record.join("workspace.json"))
+                .and_then(|file| file.modified())
+                .ok();
+            let root = ws.stored.model_parent.as_ref().unwrap_or(&ws.stored.id);
+            let latest = changed.entry(root.clone()).or_insert(time);
+            *latest = time.max(*latest);
+        }
+        candidates.sort_by(|a, b| {
+            changed
+                .get(&b.stored.id)
+                .cmp(&changed.get(&a.stored.id))
+                .then_with(|| b.stored.id.cmp(&a.stored.id))
+        });
         let mut seen = std::collections::HashSet::new();
         let mut summaries=candidates.into_iter().filter(|ws| {
             if ws.stored.ephemeral { return false; }

@@ -4474,6 +4474,22 @@ test('boot keeps a generated project adapter out of the canvas and Explorer sele
   assert.equal(harness.viewer.some(call=>call[0]==='load'&&call[1].parts?.some(part=>part.name==='model')),false);
 });
 
+test('a folder with STL files opens without an import prompt',async()=>{
+  const original=harness.invoke.bind(harness),folder=fixture();
+  folder.workspace_id='stl-folder';folder.name='Prints';folder.saved_revision=folder.revision;folder.external_tracking=true;
+  folder.motion={...folder.motion,workspace_id:folder.workspace_id};
+  folder.model.parts=[];folder.files=['model.cadpad'];folder.import_candidates=['/prints/box.stl'];
+  harness.invoke=async(command,args)=>{
+    if(command==='open_project')return {project:structuredClone(folder),job:null};
+    if(command==='project'&&args.workspace===folder.workspace_id)return structuredClone(folder);
+    return original(command,args);
+  };
+  await mountWorkbench();
+  await act(async()=>harness.menu.onmessage('open'));await flush();
+  assert.equal(document.querySelector('[role="dialog"][aria-modal="true"]'),null);
+  assert.match(document.querySelector('[aria-label="Project canvas"]').textContent,/No model open/);
+});
+
 test('opening a project with no model shows a canvas message without tabs or buttons',async()=>{
   const original=harness.invoke.bind(harness),empty=fixture();
   empty.workspace_id='empty-project';empty.name='Empty project';empty.saved_revision=empty.revision;empty.external_tracking=true;

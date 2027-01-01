@@ -481,17 +481,6 @@ details.step-summary[open]>.agent-steps{margin-top:3px;padding:0 8px 5px;clear:b
 .parameter-slider{width:100%;height:4px;margin:2px 0 0;padding:0;border:0;background:transparent;accent-color:var(--blue,#087bf0);cursor:pointer}
 .parameter-slider:disabled{cursor:default;opacity:.5}
 
-/* Folder import setup */
-.import-setup-backdrop{position:fixed;inset:0;z-index:100;display:flex;align-items:center;justify-content:center;background:#00000066;padding:20px}
-.import-setup{width:360px;max-width:100%;background:#f8f9fb;border:1px solid #d4d9e1;border-radius:8px;box-shadow:0 8px 28px #18233318;overflow:hidden}
-.import-setup>header{display:flex;align-items:center;justify-content:space-between;padding:8px 12px;border-bottom:1px solid var(--line);background:var(--hover)}
-.import-setup>header .icon-button:hover:not(:disabled){background:#e2e6eb;color:#212833}.import-setup h2{margin:0;font-size:13px;font-weight:600}.import-setup>header .icon-button{width:24px;min-width:24px;height:24px;min-height:24px;padding:4px}
-.import-setup-body{padding:14px}.import-setup-body>p{margin:0 0 12px;font-size:12px;line-height:1.5;color:var(--muted)}
-.import-file-list{display:flex;flex-direction:column;gap:3px;max-height:220px;overflow:auto;border:1px solid var(--line);border-radius:5px;padding:4px;background:var(--surface)}
-.import-file-list>button{width:100%;justify-content:flex-start;min-height:36px;padding:7px 8px;border:1px solid transparent;border-radius:4px;background:transparent;font-size:12px;gap:8px;text-align:left}
-.import-file-list>button.selected{background:var(--selected);border-color:var(--selected-border);color:#145da5}.import-file-list>button>span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.import-file-list small{font-size:10px;color:var(--muted)}
-.import-setup-body>.import-setup-hint{font-size:11px;margin:10px 0 0}.import-setup>footer{display:flex;justify-content:flex-end;gap:7px;padding:10px 14px;border-top:1px solid var(--line)}.import-setup>footer button{font-size:12px;min-height:28px;padding:4px 10px;border-radius:5px}
-
 /* Keep orientation and fit at opposite canvas corners. */
 .camera-controls{left:14px;right:14px;justify-content:space-between;padding:0;pointer-events:none}.camera-controls>.view-cube,.camera-controls>.camera-fit{pointer-events:auto}
 
