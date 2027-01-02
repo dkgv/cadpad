@@ -9663,7 +9663,7 @@
             ]
           },
           "edit": {
-            "description": "One typed edit: set_parameter, add_parameter, remove_parameter, add_feature, update_feature,\nremove_feature, suppress_feature, reorder_feature, rename_part,\nset_material, set_part_material, set_description, set_based_on, add_occurrence, update_occurrence, remove_occurrence,\nduplicate_occurrence, add_part, remove_part, set_reference,\nset_annotations, set_mates, set_joints, set_constraints, set_mounts,\nbatch, set_generator, remove_generator, detach_generator."
+            "description": "Object with kind and sibling fields. update_feature takes part and feature ID strings plus params.\nupdate_occurrence takes the full occurrence object from get_native_document. See native_schema(edit=\"kind\") for examples."
           },
           "include_preview": {
             "description": "Include the full edited document and compiled plan. Defaults to false.",

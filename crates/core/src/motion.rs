@@ -563,7 +563,7 @@ impl Core {
     }
 }
 
-fn exact_default() -> bool {
+fn default_true() -> bool {
     true
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -576,10 +576,10 @@ pub struct CheckInterference {
     /// One to 64 pairs, each an array of two instance_id strings from
     /// get_project, such as [["frame", "gear"], ["frame", "shaft"]].
     pub pairs: Vec<[String; 2]>,
-    #[serde(default = "exact_default")]
+    #[serde(default = "default_true")]
     pub exact: bool,
     /// Omit non-interfering pairs from the exact report and return their count in `clear_count`.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub only_interfering: bool,
     /// Include conservative proxy results alongside exact BRep checks. Defaults to false when `exact` is true.
     #[serde(default)]

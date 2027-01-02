@@ -1515,7 +1515,7 @@ pub(super) fn native_capabilities() -> Value {
 /// The `native_schema` reply. The whole contract is about 100 kB and stays in an
 /// agent's prompt for the rest of its turn, so the default is an overview and
 /// details are read by operation or section.
-fn native_schema_reply(operations: Option<&str>, sections: Option<&str>) -> Result<Value> {
+fn native_schema_reply(operations: Option<&str>, sections: Option<&str>, edits: Option<&str>) -> Result<Value> {
     const GENERATOR_KEYS: [&str; 4] = ["generators", "generator_examples", "runtime", "storage"];
     let names = |list: Option<&str>| -> Vec<String> {
         list.unwrap_or_default()
@@ -1546,7 +1546,7 @@ fn native_schema_reply(operations: Option<&str>, sections: Option<&str>) -> Resu
             .find(|branch| branch["properties"]["kind"]["const"] == *kind)
     };
     let registry = all["operations"].as_array().cloned().unwrap_or_default();
-    let mut available: Vec<String> = vec!["document".into(), "generators".into()];
+    let mut available: Vec<String> = vec!["document".into(), "generators".into(), "edits".into()];
     if let Some(defs) = schema["$defs"].as_object() {
         available.extend(defs.keys().filter(|name| *name != "generator").cloned());
     }

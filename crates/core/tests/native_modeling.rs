@@ -8228,13 +8228,23 @@ async fn check_interference_measures_pairs_on_the_real_solids() {
         )
     };
     // The repeated pair is checked once, and an occurrence ID names its instance.
-    let reply = check(json!([
+    let requested = json!([
         ["plate", "clear_pin"],
         ["occ:tight_pin", "plate"],
         ["clear_pin", "plate"]
-    ]))
-    .await
-    .unwrap();
+    ]);
+    let filtered = check(requested.clone()).await.unwrap();
+    assert_eq!(filtered["exact"]["clear_count"], 1);
+    let reply = core
+        .dispatch(
+            &context,
+            "check_interference",
+            json!({"workspace_id":opened.workspace_id,"revision":revision,"pose_version":0,
+                "pairs":requested,"only_interfering":false}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(filtered["exact"]["pairs"], json!([reply["exact"]["pairs"][1]]));
     let pairs = reply["exact"]["pairs"].as_array().unwrap();
     assert_eq!(pairs.len(), 2, "{reply}");
     assert_eq!(pairs[0]["interfering"], false, "{reply}");
