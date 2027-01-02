@@ -632,7 +632,7 @@ fn native_files_open_with_the_native_builder() {
 #[test]
 fn native_schema_is_an_overview_until_details_are_asked_for() {
     let size = |value: &Value| value.to_string().len();
-    let overview = native_schema_reply(None, None).unwrap();
+    let overview = native_schema_reply(None, None, None).unwrap();
     assert!(size(&overview) < 20_000, "{}", size(&overview));
     assert!(overview.get("schema").is_none());
     let operations = overview["capabilities"]["operations"].as_array().unwrap();
@@ -643,7 +643,7 @@ fn native_schema_is_an_overview_until_details_are_asked_for() {
     assert!(axis.starts_with("axis, default \"z\", one of "), "{axis}");
 
     // Everything a detailed reply refers to is in it.
-    let detail = native_schema_reply(Some("extrude, fillet"), None).unwrap();
+    let detail = native_schema_reply(Some("extrude, fillet"), None, None).unwrap();
     assert!(size(&detail) < 20_000, "{}", size(&detail));
     let described = detail["capabilities"]["operations"].as_array().unwrap();
     assert_eq!(described.len(), 2);
@@ -653,14 +653,14 @@ fn native_schema_is_an_overview_until_details_are_asked_for() {
 
     for section in overview["sections"].as_array().unwrap() {
         let section = section.as_str().unwrap();
-        let reply = native_schema_reply(None, Some(section)).unwrap();
+        let reply = native_schema_reply(None, Some(section), None).unwrap();
         let mut names = Vec::new();
         schema_references(&reply["schema"], &mut names);
         for name in names {
             assert!(reply["schema"]["$defs"][&name].is_object(), "{section} lacks {name}");
         }
     }
-    let generators = native_schema_reply(None, Some("generators")).unwrap();
+    let generators = native_schema_reply(None, Some("generators"), None).unwrap();
     assert!(generators["capabilities"]["generators"]["helpers"].is_object());
     assert!(generators["capabilities"]["generator_examples"].is_object());
 
@@ -668,7 +668,7 @@ fn native_schema_is_an_overview_until_details_are_asked_for() {
         (Some("extrood"), None, "extrude"),
         (None, Some("mats"), "mate"),
     ] {
-        let error = native_schema_reply(operation, section).unwrap_err();
+        let error = native_schema_reply(operation, section, None).unwrap_err();
         assert_eq!(error.code(), "INVALID_REQUEST");
         assert!(error.to_string().contains(listed), "{error}");
     }
@@ -714,4 +714,26 @@ fn a_large_model_opens_as_an_outline_with_every_id() {
             "also_has": {"mates": ["mate:hinge"], "generators": ["gen:teeth"]},
         })
     );
+}
+
+#[test]
+fn native_schema_edit_examples_match_the_parser() {
+    let list = native_schema_reply(None, Some("edits"), None).unwrap();
+    let entries = list["capabilities"]["edits"].as_object().unwrap();
+    assert_eq!(entries.len(), 32);
+    assert!(entries.values().all(|v| v.get("example").is_none()));
+    let names = entries.keys().cloned().collect::<Vec<_>>().join(",");
+    let details = native_schema_reply(None, None, Some(&names)).unwrap();
+    for kind in entries.keys() {
+        let example = &details["capabilities"]["edits"][kind]["example"];
+        assert_eq!(&example["kind"], kind);
+        exec::parse_edit(example.clone()).unwrap();
+    }
+    let reply = native_schema_reply(None, None, Some("update_feature, update_occurrence")).unwrap();
+    let edits = &reply["capabilities"]["edits"];
+    assert_eq!(edits.as_object().unwrap().len(), 2);
+    assert!(edits["update_feature"]["example"]["feature"].is_string());
+    assert!(edits["update_occurrence"]["example"]["occurrence"].is_object());
+    assert!(reply["capabilities"].get("operations").is_none());
+    assert!(native_schema_reply(None, None, Some("bogus")).is_err());
 }

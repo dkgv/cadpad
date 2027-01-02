@@ -544,7 +544,7 @@ impl Core {
             }
             "native_schema" => {
                 let args: NativeSchemaArgs = parse(arguments)?;
-                native_schema_reply(args.operation.as_deref(), args.section.as_deref())
+                native_schema_reply(args.operation.as_deref(), args.section.as_deref(), args.edit.as_deref())
             }
             "get_native_document" => {
                 let args: NativeDocumentArgs = parse(arguments)?;
