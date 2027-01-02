@@ -3508,6 +3508,11 @@ export const NATIVE_SCHEMA: Record<string, unknown> = {
       "maxProperties": 256,
       "type": "object"
     },
+    "based_on": {
+      "description": "Project-relative STL or STEP file this model was remade from; provenance only",
+      "maxLength": 240,
+      "type": "string"
+    },
     "constraints": {
       "items": {
         "$ref": "#/$defs/constraint"
