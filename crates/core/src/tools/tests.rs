@@ -536,7 +536,11 @@ async fn get_project_fills_diagnostics_for_inflight_jobs() {
     )
     .unwrap();
     let project = core
-        .dispatch(&context, "get_project", json!({"workspace_id": ws}))
+        .dispatch(
+            &context,
+            "get_project",
+            json!({"workspace_id": ws, "sections": ["activity"]}),
+        )
         .await
         .unwrap();
     assert!(schema.is_valid(&project), "{project}");
