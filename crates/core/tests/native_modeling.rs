@@ -8046,7 +8046,9 @@ async fn agents_inspect_an_earlier_version_without_changing_the_model() {
     assert_eq!(call("open_model_version", open).await.unwrap()["workspace_id"], view);
 
     // Inspection tools read the old geometry and the old document.
-    let old = call("get_project", json!({"workspace_id": view})).await.unwrap();
+    let old = call("get_project", json!({"workspace_id": view, "sections": ["model"]}))
+        .await
+        .unwrap();
     assert!((volume(&old) - volume(&before)).abs() < 1e-6);
     assert!(volume(&old) < volume(&after));
     let part = &old["model"]["parts"][0]["instance_id"];

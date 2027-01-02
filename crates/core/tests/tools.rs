@@ -230,8 +230,16 @@ async fn get_project_sections_and_null_omission_reduce_payload_and_match_schema(
     )
     .unwrap();
 
-    let full = core
+    let default_reply = core
         .dispatch(&context, "get_project", json!({"workspace_id": ws}))
+        .await
+        .unwrap();
+    let full = core
+        .dispatch(
+            &context,
+            "get_project",
+            json!({"workspace_id": ws, "sections": ["full"]}),
+        )
         .await
         .unwrap();
     assert!(schema.is_valid(&full), "{full}");
@@ -262,6 +270,8 @@ async fn get_project_sections_and_null_omission_reduce_payload_and_match_schema(
         )
         .await
         .unwrap();
+    assert_eq!(default_reply, header);
+    assert!(full.get("catalog").is_none());
     assert!(schema.is_valid(&header), "{header}");
     assert_eq!(header["revision"], full["revision"]);
     assert_eq!(header["workspace_id"], ws);

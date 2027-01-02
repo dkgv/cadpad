@@ -213,8 +213,9 @@ impl Core {
                         }
                         let mut project: crate::project_result::Project =
                             serde_json::from_value(project)?;
-                        if let Some(sections) = args.sections {
-                            let has = |section: ProjectSection| sections.contains(&section);
+                        let sections = args.sections.unwrap_or_default();
+                        let has = |section: ProjectSection| sections.contains(&section);
+                        if !has(ProjectSection::Full) {
                             if !has(ProjectSection::Model) {
                                 project.model = None;
                             }
@@ -240,10 +241,10 @@ impl Core {
                                 project.assets = None;
                                 project.dependencies = None;
                             }
-                            if has(ProjectSection::Catalog) {
-                                project.catalog =
-                                    Some(self.list_project_models(&workspace).await?.models);
-                            }
+                        }
+                        if has(ProjectSection::Catalog) {
+                            project.catalog =
+                                Some(self.list_project_models(&workspace).await?.models);
                         }
                         Ok(json!(project))
                     }

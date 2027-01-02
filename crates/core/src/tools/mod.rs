@@ -28,12 +28,13 @@ pub enum ProjectSection {
     Recordings,
     Assets,
     Catalog,
+    Full,
 }
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GetProject {
     pub workspace_id: Option<String>,
-    /// Heavy sections to include (`model`, `parameters`, `annotations`, `mechanism`, `motion`, `activity`, `recordings`, `assets`, `catalog`). Omit for full context (excluding `catalog`); `[]` returns a header. `"catalog"` lists exportable models and `.cadpad` parts.
+    /// Omit or pass [] for the header. Request specific sections or ["full"] for all except the export catalog. Add "catalog" separately to include it.
     pub sections: Option<Vec<ProjectSection>>,
 }
 #[derive(Deserialize, JsonSchema)]
@@ -798,7 +799,7 @@ fn build_definitions() -> Vec<ToolSpec> {
     let mut tools = vec![
         spec::<GetProject>(
             "get_project",
-            "Without workspace_id, list open workspaces (name, folder, focus; model views add model_parent and entry_point). With workspace_id, inspect that workspace. Pass sections (e.g. [] when polling) instead of omitting it. Opt-in \"catalog\" lists exportable models and visible .cadpad part instance_ids.",
+            "Without workspace_id, list open workspaces (name, folder, focus; model views add model_parent and entry_point). With workspace_id, return the workspace header by default. Request sections such as [\"model\"] for parts and instance IDs or [\"full\"] for full context. Opt-in \"catalog\" lists exportable models and visible .cadpad part instance_ids.",
         ),
         spec::<GetSelection>(
             "get_selection",
