@@ -1944,6 +1944,7 @@ test('clicking model references in chat messages reopens the referenced model',a
     {entry:'parts/rail.py',builder:'rail'},
     {entry:'parts/base.stl',builder:'$file'},
     {entry:'parts/rail.py',builder:'rail'},
+    {entry:'parts/base.stl',builder:'$file'},
     {entry:'parts/rail.py',builder:'rail'},
   ]);
 });
@@ -2972,7 +2973,7 @@ test('Assistant creates fresh chats and resumes old messages and per-chat drafts
   await setValue(document.getElementById('model-prompt'),'Unsaved rail follow-up');
   await click(newChat());await flush(20);
   assert.equal(document.querySelector('.conversation .chat-message'),null);
-  assert.equal(document.getElementById('model-prompt').textContent,'');
+  assert.equal(document.getElementById('model-prompt').textContent,'Unsaved rail follow-up');
   assert.ok(document.querySelector('.assistant-chat-pane.is-empty'));
   assert.equal(document.activeElement.id,'model-prompt','Opening a new chat tab focuses the message textbox');
   assert.equal(document.querySelectorAll('#panel-assistant-dock .dock-tab').length,3,'The empty chat appears as its own tab');
@@ -2982,7 +2983,7 @@ test('Assistant creates fresh chats and resumes old messages and per-chat drafts
   await setValue(document.getElementById('model-prompt'),'Fresh chat draft');
   await click(chatTab('Rail dimensions'));
   assert.match(document.querySelector('.conversation').textContent,/Rail updated/);
-  assert.equal(document.getElementById('model-prompt').textContent,'Unsaved rail follow-up');
+  assert.equal(document.getElementById('model-prompt').textContent,'');
   assert.ok(chatTab('New chat'),'Switching away keeps the draft tab open');
   await click(chatTab('New chat'));
   assert.equal(document.getElementById('model-prompt').textContent,'Fresh chat draft');

@@ -2,9 +2,9 @@ import React,{useState} from 'react';
 import {Icon} from './ui';
 import {SentImages} from './chat-image';
 
-export type ChatReference={letter:string;instance_id:string;entity_id:string;part:string;label:string;file?:string;line?:number;workspace_id?:string};
+export type ChatReference={letter:string;instance_id:string;entity_id:string;part:string;label:string;file?:string;line?:number;workspace_id?:string;model_entry?:{entry:string;builder:string}};
 type ComposerReference=ChatReference&{id:string;workspace:string;omitted:boolean;modelLabel?:string;toggleOmitted:()=>void};
-type ResolveModel=(path:string)=>{entry:string;builder:string}|undefined;
+type ResolveModel=(chip:ChatReference)=>{entry:string;builder:string}|undefined;
 type OpenModel=(entry:string,builder:string)=>void;
 
 /** Messages with more references than this start collapsed. */
@@ -58,13 +58,13 @@ export function MessageAttachments({message,references=[],folders=[],resolveMode
   });
   const hidden=references.length-SENT_LIMIT,names=compactNames(references);
   return <><ul className="message-references" aria-label="Attachments"><SentImages images={images}/><ReferenceGroups groups={groups} item={(chip,key,grouped)=>{
-    const target=chip.file?resolveModel(chip.file):undefined;
+    const target=resolveModel(chip);
     const title=`${chip.part} · ${chip.entity_id}${fileTitle(chip)}`;
     const short=names.get(chip),compact=short===undefined?'':' is-compact';
     const content=<><Letter letter={chip.letter}/>{!grouped&&<span className="reference-part">{short??chip.part}</span>}{!(compact&&chip.label==='Object')&&<span className="reference-detail">{referenceLabel(chip.label)}</span>}</>;
     return <li key={key} className={target?'reference-chip-item':`reference-chip${compact}`} title={target?undefined:title}>{target?<button type="button" className={`reference-chip is-link${compact}`} title={title} onClick={()=>onOpenModel(target.entry,target.builder)}>{content}</button>:content}</li>;
   }} header={(first,content)=>{
-    const target=first.file?resolveModel(first.file):undefined,title=`${first.part}${first.file?` · ${first.file}`:''}`;
+    const target=resolveModel(first),title=`${first.part}${first.file?` · ${first.file}`:''}`;
     return target?<button type="button" className="reference-group-title is-link" title={title} onClick={()=>onOpenModel(target.entry,target.builder)}>{content}</button>:<span className="reference-group-title" title={title}>{content}</span>;
   }}/>{folders.map(path=><li key={`folder:${path}`} className="reference-chip folder-chip" title={path}><Icon name="folder" size={12}/><span className="reference-part">{path}</span></li>)}</ul>{hidden>0&&<button type="button" className="reference-more" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded?'Show less':`Show ${hidden} more`}</button>}</>;
 }

@@ -94,6 +94,9 @@ pub struct ChatReference {
     pub file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<u64>,
+    /// Retain the owning model even after its workspace closes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_entry: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<String>,
 }
@@ -285,6 +288,7 @@ pub fn summarize_multi_from(
             label,
             file: part["source"]["file"].as_str().map(str::to_string),
             line: part["source"]["line"].as_u64(),
+            model_entry: project.get("model_entry").filter(|v| v.is_object()).cloned(),
             workspace_id: reference.workspace_id.clone(),
         });
     }
@@ -1519,6 +1523,7 @@ mod tests {
             "ws-b".to_string(),
             json!({
                 "revision": "r2",
+                "model_entry": {"entry":"parts/clamp.py","builder":"jaw"},
                 "model": {
                     "parts": [{
                         "instance_id": "plate",
@@ -1558,6 +1563,7 @@ mod tests {
         assert_eq!(chips[0].file.as_deref(), Some("parts/plate.py"));
         assert_eq!(chips[1].letter, "B");
         assert_eq!(chips[1].workspace_id.as_deref(), Some("ws-b"));
+        assert_eq!(chips[1].model_entry.as_ref().unwrap()["builder"], "jaw");
         assert_eq!(chips[1].part, "Clamp Jaw");
         assert_eq!(chips[1].label, "front");
         assert_eq!(chips[1].file.as_deref(), Some("parts/clamp.py"));
