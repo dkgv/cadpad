@@ -957,13 +957,22 @@ export function App({host}:{host?:SessionHost}={}) {
     }catch(error){setError(message(error));}
     finally{setRatingBusy(null);}
   }
-  async function changeChat(action:'new'|'select'|'remove'|'restore'|`fork:${number}`,id?:string):Promise<boolean>{
+  async function changeChat(action:'new'|'select'|'remove'|'restore'|`fork:${number}`,id?:string,draftFrom?:string):Promise<boolean>{
     const workspace=chatScope();if(!workspace||chatChangePending.current||pendingAgentStarts.current.has(workspace))return false;
     chatChangePending.current=workspace;setChatBusy(true);chatEpoch.current++;setError('');
     try{
       const result=await invoke<{messages:ChatMessage[];turn:AgentTurn|null;active_chat_id:string;chats:ChatSummary[]}>('agent_chat',{workspace,action,chatId:id??null});
       if(chatScope()!==workspace)return false;
       const previousChatId=selectedChat.current?.id;
+      if(action==='new'&&draftFrom&&result.active_chat_id&&result.active_chat_id!==draftFrom&&Array.isArray(result.messages)){
+        const source=`${workspace}:${draftFrom==='new'?'legacy':draftFrom}`;
+        const destination=`${workspace}:${result.active_chat_id}`;
+        const draft=chatDrafts.current.get(source);
+        if(draft&&!chatDrafts.current.get(destination)){
+          chatDrafts.current.set(destination,draft);
+          chatDrafts.current.delete(source);
+        }
+      }
       acceptChat(workspace,result);if(action==='remove'&&id)updateQueued(list=>{const next=list.filter(item=>item.chatId!==id);if(!next.some(item=>item.workspace===workspace))queueBlocked.current.delete(workspace);return next;});if(action==='new'&&result.active_chat_id!==previousChatId)setAttachedImages([]);setOmitted(new Set());focusPromptPending.current=true;if(result.active_chat_id===previousChatId)requestAnimationFrame(()=>{const input=document.getElementById('model-prompt');if(input){focusPromptPending.current=false;input.focus();}});return true;
     }catch(error){if(chatScope()===workspace)setError(message(error));return false;}
     finally{chatChangePending.current=null;setChatBusy(false);}
@@ -1444,7 +1453,7 @@ export function App({host}:{host?:SessionHost}={}) {
     currentMotion.current=snapshot;viewer.current?.setMotion(snapshot);setMotion(snapshot);
   }
   async function refreshMotion(){const current=currentProject.current;if(current)receiveMotion(await invoke<MotionSnapshot>('motion',{workspace:current.workspace_id,revision:current.revision}));}
-  function adopt(next:Project) { if(!sessionAlive.current)return; if(!next||typeof next.workspace_id!=='string'||typeof next.revision!=='string'||!Array.isArray(next.model?.parts)||!Array.isArray(next.activity)||!next.parameters||typeof next.parameters!=='object')throw new Error('The workspace reply is invalid. Open another project or rebuild this workspace; existing projects are unchanged.'); if(hostRef.current&&next.workspace_id!==hostRef.current.workspaceId)return; const switching=currentProject.current?.workspace_id!==next.workspace_id;const rebuilding=currentProject.current?.revision!==next.revision;activeWorkspace.current=next.workspace_id;currentProject.current=next;setProject(next);hostRef.current?.onProject(next);if(switching||rebuilding){currentMotion.current=null;if(rebuilding)setError('');}receiveMotion(next.motion);if(switching)assignJob(next.workspace_id,next.activity.find(job=>['queued','running'].includes(job.state))||(showsNoModel(next)?null:next.activity.at(-1))||null); }
+  function adopt(next:Project) { if(!sessionAlive.current)return; if(!next||typeof next.workspace_id!=='string'||typeof next.revision!=='string'||!Array.isArray(next.model?.parts)||!Array.isArray(next.activity)||!next.parameters||typeof next.parameters!=='object')throw new Error('The workspace reply is invalid. Open another project or rebuild this workspace; existing projects are unchanged.'); if(hostRef.current&&next.workspace_id!==hostRef.current.workspaceId)return; const switching=currentProject.current?.workspace_id!==next.workspace_id;const rebuilding=currentProject.current?.revision!==next.revision;activeWorkspace.current=next.workspace_id;currentProject.current=next;setProject(next);hostRef.current?.onProject(next);if(switching||rebuilding){currentMotion.current=null;if(rebuilding)setError('');}receiveMotion(next.motion);if(switching)assignJob(next.workspace_id,currentJob(next)); }
   useEffect(()=>{invoke<{workspace_id:string;name:string;running:number;model_parent?:string}[]>('workspaces').then(setWorkspaces).catch(e=>setError(message(e)));},[project?.workspace_id,project?.name,job?.state]);
   useEffect(()=>{
     if(project)updateThumbnailRevision(project.workspace_id,project.revision);
@@ -1456,7 +1465,7 @@ export function App({host}:{host?:SessionHost}={}) {
     try{
       const next=await invoke<Project>('switch_project',{workspace});
       if(activeWorkspace.current!==workspace)return;
-      adopt(next);const active=next.activity.find(job=>['queued','running'].includes(job.state))||next.activity.at(-1)||null;assignJob(next.workspace_id,active);
+      adopt(next);assignJob(next.workspace_id,currentJob(next));
     }catch(e){if(activeWorkspace.current===workspace)setError(message(e));}
   }
 
@@ -1607,9 +1616,7 @@ export function App({host}:{host?:SessionHost}={}) {
       if(target===host.workspaceId)setFocusProject(null);else setFocusProject(next);
       const current=liveJob.current;
       if(liveJobWorkspace.current===target&&current&&['queued','running'].includes(current.state))return;
-      const activity=[...next.activity].reverse();
-      const active=activity.find(job=>['queued','running'].includes(job.state))||activity[0]||null;
-      assignJob(target,active);
+      assignJob(target,currentJob(next));
     }).catch(error=>{if(!cancelled&&hostRef.current?.chrome)setError(message(error));});
     return()=>{cancelled=true;};
   },[host?.chrome,host?.focusWorkspace,host?.workspaceId]);
@@ -2985,7 +2992,7 @@ export function App({host}:{host?:SessionHost}={}) {
     return null;
   };
   const statusTargetJob=host?.chrome&&displayProject&&displayProject.workspace_id!==project?.workspace_id
-    ?(focusJob?.workspace===displayProject.workspace_id?focusJob.job:displayProject.activity.at(-1))
+    ?(focusJob?.workspace===displayProject.workspace_id?focusJob.job:currentJob(displayProject))
     :job;
   const statusExportMessage=sharedExportStatus?.workspace===displayProject?.workspace_id?sharedExportStatus?.message:exportMessage;
   const hasActiveCanvasModel=!remoteSelection&&!!displayProject?.model.parts.length&&!(generatedProjectView&&!host?.focusModelEntry);
@@ -3031,6 +3038,12 @@ export function App({host}:{host?:SessionHost}={}) {
         ??(entry.endsWith('.cadpad')?requirementModels.find(item=>item.model.entry===entry)?.model:undefined);
     }
     return requirementModels.find(item=>item.model.entry===normalized)?.model;
+  }
+  function resolveAttachment(chip:ChatReference,workspace=project?.workspace_id){
+    const owner=chip.workspace_id??workspace;
+    const model=chip.model_entry??modelViews.find(view=>view.workspace===owner)
+      ??(owner===project?.workspace_id?project?.model_entry:undefined);
+    return model??(chip.file?resolveModelForFile(chip.file):undefined);
   }
   function textMentionsFolder(text:string,folder:string){
     const normalized=folder.replaceAll('\\','/').replace(/^\.\//,'').replace(/\/+$/,'');

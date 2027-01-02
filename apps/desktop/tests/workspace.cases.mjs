@@ -1912,7 +1912,7 @@ test('clicking model references in chat messages reopens the referenced model',a
         {
           role:'user',
           text:'Update @[Rail](parts/rail.py#rail) and @parts/base.stl',
-          references:[{letter:'A',instance_id:'rail',entity_id:'face:1',part:'rail',label:'Top',file:'parts/rail.py',line:4},{letter:'B',instance_id:'base-rail',entity_id:'part:0',part:'Base/rail',label:'Object'}],
+          references:[{letter:'A',instance_id:'rail',entity_id:'face:1',part:'rail',label:'Top',file:'parts/rail.py',line:4},{letter:'B',instance_id:'base-rail',entity_id:'part:0',part:'Base/rail',label:'Object',model_entry:{entry:'parts/base.stl',builder:'$file'}}],
         },
         {role:'assistant',text:'Updated `parts/rail.py`.'},
       ],
@@ -1935,6 +1935,7 @@ test('clicking model references in chat messages reopens the referenced model',a
   assert.ok(geoChip,'Geometry reference chip with a model file is clickable');
   assert.deepEqual([...user.querySelectorAll('.message-references .reference-chip')].map(chip=>chip.textContent),['ArailTop','BBase/railObject'],'Parts sharing a short name keep their full names');
   await click(geoChip);
+  await click(user.querySelectorAll('.message-references button.reference-chip')[1]);
   const replyLink=assistant.querySelector('.md-model-link');
   assert.ok(replyLink,'Model path in assistant reply is clickable');
   assert.equal(replyLink.textContent,'parts/rail.py');
@@ -4498,6 +4499,25 @@ test('boot keeps a generated project adapter out of the canvas and Explorer sele
   assert.equal(empty.querySelector('button'),null);
   assert.equal(document.querySelector('[aria-label="canvas tabs"]'),null);
   assert.equal(harness.viewer.some(call=>call[0]==='load'&&call[1].parts?.some(part=>part.name==='model')),false);
+});
+
+test('boot ignores an old failed build of a generated placeholder entry',async()=>{
+  const project=fixture();
+  project.name='native';project.external_tracking=true;project.saved_revision=project.revision;project.model_entry=null;
+  project.entry_point='cadpad_view_0.py';project.model.parts=[];project.files=['cadpad_view_0.py','model.cadpad'];
+  project.activity=[{id:'old',draft_id:'old',actor:'local-user',state:'failed',diagnostics:{code:'WORKER_UNAVAILABLE',message:'Python models require the Python worker; this runtime is native-only'}}];
+  harness.project=project;
+  const original=harness.invoke.bind(harness);
+  harness.invoke=async(command,args)=>{
+    if(command==='initialize'||command==='project')return structuredClone(project);
+    if(command==='workspaces')return [{workspace_id:project.workspace_id,name:project.name,running:0}];
+    return original(command,args);
+  };
+  localStorage.setItem('cadpad.dock-layout.v2',JSON.stringify({projectWorkspace:project.workspace_id,documents:[{id:'doc-root',workspace:project.workspace_id,name:'native',dirty:false}],canvas:{kind:'group',id:'g',tabs:['doc-root'],active:'doc-root'},left:{kind:'group',id:'l',tabs:['model'],active:'model'},right:{kind:'group',id:'r',tabs:['assistant'],active:'assistant'},focus:'doc-root',leftWidth:320,rightWidth:320,expanded:['model','assistant'],locations:{},sectionWeights:{}}));
+  await mountWorkbench();await flush(30);
+  assert.equal(canvasTabs().length,0);
+  assert.match(document.querySelector('[aria-label="Project canvas"]').textContent,/No model open/);
+  assert.doesNotMatch(document.body.textContent,/Build failed|could not build|Python worker/);
 });
 
 test('a folder with STL files opens without an import prompt',async()=>{
