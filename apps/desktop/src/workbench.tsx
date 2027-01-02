@@ -1,6 +1,6 @@
 import React,{useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {Channel,invoke} from '@tauri-apps/api/core';
-import {App,hasUnsavedChanges,type Project} from './app';
+import {App,hasUnsavedChanges,showsNoModel,type Project} from './app';
 import {DockArea,DockContent,group,groups,placeTab,placeTabs,removeTab,updateGroup,validateDock,dockId,useDividerDrag,type DockNode,type DockTab,type DockEdge} from './dock-layout';
 import {DockDragProvider,DockOuterTarget,type DockDragPayload} from './dock-drag';
 import type {SessionHost,ToolTab,MessageSink,SelectionContext,FacePickCanvas} from './session-host';
@@ -63,7 +63,7 @@ const toolIds=Object.keys(toolTabs) as ToolTab[];
 const leftTools=new Set<ToolTab>(['model','test']);
 function isProjectHome(project:Project){
   return !project.model_parent&&(!!project.model_entry||
-    (!project.model.parts.length&&(project.external_tracking||project.saved_revision!=null)&&!project.display_error&&project.activity.at(-1)?.state!=='failed'));
+    (!project.model.parts.length&&(project.external_tracking||project.saved_revision!=null)&&!project.display_error&&(showsNoModel(project)||project.activity.at(-1)?.state!=='failed')));
 }
 function projectDocument(project:Project):DocumentTab{
   return {id:dockId(),workspace:project.workspace_id,name:modelTabTitle(project,project.name||'Untitled'),dirty:hasUnsavedChanges(project),projectHome:isProjectHome(project)};

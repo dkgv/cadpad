@@ -155,7 +155,9 @@ type Recording = {id:string;name:string;revision:string;source_mode:string;frame
 export type Project = { builder_status?:BuilderStatus; project_directory?:string|null; unsaved_changes?:boolean;model_parent?:string;model_source_dirty?:boolean;model_entry?:{entry:string;builder:string}|null; import_candidates?:string[]; display_generation?:string;display_error?:{code:string;message:string}|null;external_tracking:boolean; recordings:Recording[]; workspace_id:string; revision:string; files?:string[]; assets?:Record<string,string>; entry_point?:string; model:SceneModel; parameters:Record<string,Parameter>;activity:Job[]; name:string|null; saved_revision:string|null; dirty:boolean;motion:MotionSnapshot };
 /** A folder without a main model has a generated placeholder entry, which older versions tried to build as
  * Python. Its past failures say nothing about the project. */
-const showsNoModel=(project:Project)=>!project.model_entry&&!project.model.parts.length&&/^cadpad_view_\d+\.py$/.test(project.entry_point??'');
+export const showsNoModel=(project:Project)=>!project.model_entry&&!project.model.parts.length&&/^cadpad_view_\d+\.py$/.test(project.entry_point??'');
+/** The build to show for a project: one in progress, otherwise the latest that still says something about it. */
+const currentJob=(project:Project):Job|null=>project.activity.find(job=>['queued','running'].includes(job.state))||(showsNoModel(project)?null:project.activity.at(-1))||null;
 /** Model views create private adapter revisions without editing the user's project. */
 export function hasUnsavedChanges(project:Project){
   return project.unsaved_changes??(project.model_parent?!!project.model_source_dirty:project.dirty);
