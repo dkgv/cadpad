@@ -88,8 +88,10 @@ fn probe(cache: &Path, outside: &Path) {
             "remove_cache": fs::rename(cache, cache.with_extension("moved"))
                 .and_then(|()| fs::rename(cache.with_extension("moved"), cache)).is_ok(),
             "tcp_listen": std::net::TcpListener::bind("127.0.0.1:0").is_ok(),
-            "tcp_connect": std::net::TcpStream::connect(
-                fs::read_to_string(cache.join("address")).unwrap().trim(),
+            // Windows can silently drop blocked loopback traffic past the report deadline.
+            "tcp_connect": std::net::TcpStream::connect_timeout(
+                &fs::read_to_string(cache.join("address")).unwrap().trim().parse().unwrap(),
+                Duration::from_secs(3),
             ).is_ok(),
             "udp": std::net::UdpSocket::bind("127.0.0.1:0")
                 .and_then(|socket| socket.send_to(b"x", "127.0.0.1:9")).is_ok(),
