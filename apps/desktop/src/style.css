@@ -990,13 +990,12 @@ textarea,
   @keyframes canvas-makeover-fade{0%{opacity:0}20%,75%{opacity:1}100%{opacity:0}}
 }
 /* Geometry review: colors match the viewport overlay (added #16b853, removed #f0383e). */
-.review-banner{position:absolute;top:52px;right:12px;z-index:9;display:flex;align-items:center;gap:12px;padding:6px 6px 6px 14px;font-size:11px;color:var(--text);background:color-mix(in srgb,var(--surface) 94%,transparent);backdrop-filter:blur(20px);border:1px solid var(--border);border-radius:11px;box-shadow:var(--shadow)}
+.review-banner{position:absolute;top:52px;left:50%;transform:translateX(-50%);max-width:calc(100% - 24px);width:max-content;z-index:9;display:flex;align-items:center;gap:12px;padding:6px 6px 6px 14px;font-size:11px;color:var(--text);background:color-mix(in srgb,var(--surface) 94%,transparent);backdrop-filter:blur(20px);border:1px solid var(--border);border-radius:11px;box-shadow:var(--shadow)}
 .review-banner strong{font-weight:600}
 .review-banner .muted{font-size:11px;font-variant-numeric:tabular-nums}
 .review-banner button{font-size:11px;min-height:26px;padding:3px 10px}
 .review-key{display:inline-flex;align-items:center;gap:6px;color:var(--muted)}
 .review-key::before{content:"";width:10px;height:10px;border-radius:3px;background:var(--review-color)}
-.callout-banner{left:50%;right:auto;transform:translateX(-50%);max-width:calc(100% - 24px);width:max-content}
 .callout-banner{padding-left:6px}.callout-banner button{flex:none}
 .motion-banner .motion-play{display:grid;place-items:center;width:26px;padding:0;border-color:transparent;background:transparent;color:var(--text)}
 .motion-banner .motion-play:hover{background:color-mix(in srgb,var(--text) 10%,transparent)}
