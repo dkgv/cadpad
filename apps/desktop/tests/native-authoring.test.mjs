@@ -288,6 +288,9 @@ test('native authoring events drive viewer hover, candidate highlight, bidirecti
     // Clearing canvas selection in the active workspace/revision clears tree selection
     await act(async()=>window.dispatchEvent(new CustomEvent('cadpad-canvas-selection-changed',{detail:{workspace:'ws-a',revision:'r1',entity:null}})));
     assert.equal(document.querySelector('.native-feature-label').getAttribute('aria-pressed'),'false');
+    await act(async()=>document.querySelector('.native-feature-label').click());
+    await act(async()=>document.querySelector('.native-feature-label').click());
+    assert.deepEqual(viewerLog.findLast(x=>x[0]==='select'),['select',null,[]]);
     // Rebind + undoable rebind
     await act(async()=>candBtn.click());
     assert.deepEqual(viewerLog.findLast(x=>x[0]==='edit'),['edit','set_reference']);

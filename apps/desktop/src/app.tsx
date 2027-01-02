@@ -348,6 +348,23 @@ export function App({host}:{host?:SessionHost}={}) {
     const primary=present?next[next.length-1]??null:entity;
     setReferences(next);choosePrimary(primary);viewer.current?.selectEntity(primary);
   }
+  function selectExplorerPart(workspace:string,revision:string,instanceId:string,additive=false){
+    const entity={revision,instance_id:instanceId,entity_id:'part:0'};
+    const current=referencesNow.current.filter(item=>item.revision===revision);
+    // A row represents the whole part, including any faces or edges picked on it.
+    const remaining=current.filter(item=>item.instance_id!==instanceId);
+    if(remaining.length!==current.length){
+      const primary=remaining.at(-1)??null;
+      setReferences(remaining);
+      choosePrimary(primary);
+      viewer.current?.selectEntity(primary);
+    }else if(additive){
+      toggleReference(entity);
+    }else{
+      if(viewer.current?.hasScene(workspace,revision))viewer.current.select(instanceId);
+      setSelection(entity,true);
+    }
+  }
   const [graphicsLost,setGraphicsLost]=useState(false);
   const graphicsLostRef=useRef(false);
   const [startupError,setStartupError]=useState(''),[viewportAttempt,setViewportAttempt]=useState(0);
@@ -387,12 +404,11 @@ export function App({host}:{host?:SessionHost}={}) {
   }
   useEffect(()=>{if(!host)return;setModelOpen(host.visibleTools.includes('model'));setAssistantOpen(host.visibleTools.includes('assistant'));setMotionOpen(host.visibleTools.includes('test'));},[host?.visibleTools.join(',')]);
   useEffect(()=>{
-    if(!host?.active||!project)return;
+    if((host&&!host.active)||!project)return;
     const onSelect=(event:Event)=>{
-      const detail=(event as CustomEvent<{workspace:string;revision:string;instanceId:string}>).detail;
-      if(detail.workspace!==project.workspace_id)return;
-      if(viewer.current?.hasScene(detail.workspace,detail.revision))viewer.current.select(detail.instanceId);
-      setSelection({revision:detail.revision,instance_id:detail.instanceId,entity_id:'part:0'});
+      const detail=(event as CustomEvent<{workspace:string;revision:string;instanceId:string;additive:boolean}>).detail;
+      if(detail.workspace!==project.workspace_id||detail.revision!==project.revision)return;
+      selectExplorerPart(detail.workspace,detail.revision,detail.instanceId,detail.additive);
     };
     const onVisibility=(event:Event)=>{
       const detail=(event as CustomEvent<{workspace:string;hidden:string[];source?:string}>).detail;
@@ -416,12 +432,13 @@ export function App({host}:{host?:SessionHost}={}) {
       viewer.current?.setCandidateHighlight?.(detail.candidate);
     };
     const onNativeSelect=(event:Event)=>{
-      const detail=(event as CustomEvent<{workspace:string;revision:string;featureIds:string[];partId?:string|null;clear?:boolean}>).detail;
+      const detail=(event as CustomEvent<{workspace:string;revision:string;featureIds:string[];partId?:string|null;clear?:boolean;additive?:boolean}>).detail;
       if(!isCurrentNativeEvent(detail))return;
       if(detail.clear){setSelection(null);viewer.current?.selectEntity(null);return;}
       if(!detail.partId)return;
       const part=project.model.parts.find(item=>item.instance_id===detail.partId||item.name===detail.partId);
       const instanceId=part?.instance_id??detail.partId;
+      if(!detail.featureIds.length)return selectExplorerPart(detail.workspace,detail.revision,instanceId,detail.additive);
       if(viewer.current?.hasScene(detail.workspace,detail.revision))viewer.current.select(instanceId);
       setSelection({revision:detail.revision,instance_id:instanceId,entity_id:'part:0'});
     };
@@ -3157,10 +3174,14 @@ export function App({host}:{host?:SessionHost}={}) {
             {!host&&<PanelResizeHandle panel="model" value={panelSizes.model} onChange={value=>resizePanel('model',value)}/>}
             {!host&&<header className="dock-heading"><strong>Explorer</strong><button className="icon-button" aria-label="Close Explorer" onClick={()=>{setModelOpen(false);requestAnimationFrame(()=>document.getElementById('tab-model')?.focus());}}><Icon name="close" size={16}/></button></header>}
             <div className="model-browser-content">
-          {explorer?<ProjectExplorer catalogWorkspace={host?.chrome?project?.workspace_id:undefined} catalogRevision={host?.chrome?project?.revision:undefined} activeModel={host?.chrome?host.focusModelEntry:host?.modelEntry} openingModel={host?.openingModel} tree={nativeExplorer?<NativeAuthoring workspace={explorer.workspace_id} revision={explorer.revision} selectedInstances={explorerSelectedParts} disabled={working} failedFeature={nativeJobFailure(explorer.activity).feature} failureMessage={nativeJobFailure(explorer.activity).message} canRollback={!!explorer.activity.some(job=>job.state==='succeeded')} canUndo={!!explorer.activity.some(job=>job.state==='succeeded')} onRollback={()=>void run('undo')} onUndo={()=>void run('undo')} onEdit={args=>void run('edit_native',args)} onParameter={(name,value,unit)=>void run('parameter',{parameter:name,value,unit})} onOpenModel={(entry,builder)=>void openModelEntry(entry,builder)}/>:null} selectionPanel={explorerSelection?<div><p className="selection-name">{explorer.model.parts.find(part=>part.instance_id===explorerSelection.instance_id)?.name||explorerSelection.instance_id}<span>{explorerSelection.entity_id.startsWith('part:')?'Object':selectedMesh&&explorerSelection.entity_id.startsWith('face:')?'Surface':humanLabel(explorerSelection.entity_id.split(':')[0])}</span></p>{selectedMesh&&<p className="muted">Measured from STL triangles.</p>}{inspectStatus?<><p className="muted">{inspectStatus}</p><button disabled={working} onClick={()=>run('rebuild')}>Rebuild as new revision</button></>:<> <PropertySummary inspection={properties}/> {!selectedMesh&&['face','edge'].some(kind=>explorerSelection.entity_id.startsWith(`${kind}:`))&&<button disabled={historyTraceBusy||working} onClick={()=>void traceSelectedHistory()}>{historyTraceBusy?'Tracing CAD history…':'Trace CAD history'}</button>}{properties?.entities?.[0]?.history_references?.length?<ul className="history-reference-list">{properties.entities[0].history_references.map(reference=><li key={reference.name}><code>{reference.name}</code><small>{reference.positional?'Positional name · exact hash required':reference.basis.replaceAll('_',' ')}</small></li>)}</ul>:properties?.entities?.[0]?.history_references_status==='unavailable'&&<p className="muted">{properties.entities[0].history_references_reason||'No reliable history name is available.'}</p>}</>}</div>:undefined} workspace={explorer.workspace_id} revision={explorer.revision} builderDisabled={modelPickerBusy} onChooseBuilder={(entry,builder,keep,target)=>{
+          {explorer?<ProjectExplorer catalogWorkspace={host?.chrome?project?.workspace_id:undefined} catalogRevision={host?.chrome?project?.revision:undefined} activeModel={host?.chrome?host.focusModelEntry:host?.modelEntry} openingModel={host?.openingModel} tree={nativeExplorer?<NativeAuthoring workspace={explorer.workspace_id} revision={explorer.revision} selectedInstances={explorerSelectedParts} disabled={working} failedFeature={nativeJobFailure(explorer.activity).feature} failureMessage={nativeJobFailure(explorer.activity).message} canRollback={!!explorer.activity.some(job=>job.state==='succeeded')} canUndo={!!explorer.activity.some(job=>job.state==='succeeded')} onRollback={()=>void run('undo')} onUndo={()=>void run('undo')} onEdit={args=>void run('edit_native',args)} onParameter={(name,value,unit)=>void run('parameter',{parameter:name,value,unit})} onOpenModel={(entry,builder)=>void openModelEntry(entry,builder)}/>:null} selectionPanel={explorerSelection?<div><p className="selection-name"><Icon name="cube" size={15}/><strong>{explorer.model.parts.find(part=>part.instance_id===explorerSelection.instance_id)?.name||explorerSelection.instance_id}</strong><span>{explorerSelection.entity_id.startsWith('part:')?'Object':selectedMesh&&explorerSelection.entity_id.startsWith('face:')?'Surface':humanLabel(explorerSelection.entity_id.split(':')[0])}</span></p>{selectedMesh&&<p className="muted">Measured from STL triangles.</p>}{inspectStatus?<><p className="muted">{inspectStatus}</p><button disabled={working} onClick={()=>run('rebuild')}>Rebuild as new revision</button></>:<> <PropertySummary inspection={properties}/> {!selectedMesh&&['face','edge'].some(kind=>explorerSelection.entity_id.startsWith(`${kind}:`))&&<button disabled={historyTraceBusy||working} onClick={()=>void traceSelectedHistory()}><Icon name="history" size={14}/>{historyTraceBusy?'Tracing CAD history…':'Trace CAD history'}</button>}{properties?.entities?.[0]?.history_references?.length?<ul className="history-reference-list">{properties.entities[0].history_references.map(reference=><li key={reference.name}><code>{reference.name}</code><small>{reference.positional?'Positional name · exact hash required':reference.basis.replaceAll('_',' ')}</small></li>)}</ul>:properties?.entities?.[0]?.history_references_status==='unavailable'&&<p className="muted">{properties.entities[0].history_references_reason||'No reliable history name is available.'}</p>}</>}</div>:undefined} workspace={explorer.workspace_id} revision={explorer.revision} builderDisabled={modelPickerBusy} onChooseBuilder={(entry,builder,keep,target)=>{
             if(target)requestPartFocus(target.definition||target.instances.length?{project:host?.projectWorkspace||project?.workspace_id||explorer.workspace_id,entry,instances:target.instances,definition:target.definition}:null);
             void openModelEntry(entry,builder,!keep);
-          }} revealFolder={revealFolder} onFolderRevealed={()=>setRevealFolder(null)} onReferenceFolder={referenceFolder} onNewModel={path=>void openModelEntry(path,path.endsWith('.cadpad')?'$native':'model')} onRenameModel={renameModel} onModelNames={host?.onModelNames} onDeleteModel={(path,name)=>void deleteModel(path,name)} onUpgradeLegacy={()=>void openMigrationPlan()} onModelHistory={(workspace,model)=>setTimelineModel({workspace,model})} parts={generatedProjectView&&explorer.workspace_id===project?.workspace_id&&!host?.focusModelEntry?[]:explorer.model.parts} parameters={Object.entries(explorer.parameters).map(([name,p])=><ParameterControl key={`${explorer.revision}:${name}`} name={name} label={humanLabel(name)} value={p.value} unit={p.unit} minimum={p.minimum} maximum={p.maximum} description={p.description} disabled={working} onCommit={value=>run('parameter',{parameter:name,value,unit:p.unit})}/>)} selected={explorerSelectedParts} selectedModels={explorerSelectedModels} hidden={hidden} onShowAll={showAllParts} onSelect={id=>{const entity={revision:explorer.revision,instance_id:id,entity_id:'part:0'};if(viewer.current?.hasScene(explorer.workspace_id,explorer.revision))viewer.current.select(id);else window.dispatchEvent(new CustomEvent('cadpad-canvas-select',{detail:{workspace:explorer.workspace_id,revision:explorer.revision,instanceId:id}}));setSelection(entity);}} onToggleVisibility={id=>{const current=hiddenIntent.current;if(!current.has(id)&&current.size>0&&explorer.model.parts.every(part=>part.instance_id===id||current.has(part.instance_id)))return;const next=new Set(current);if(next.has(id))next.delete(id);else next.add(id);applyVisibility(next);window.dispatchEvent(new CustomEvent('cadpad-canvas-visibility',{detail:{workspace:explorer.workspace_id,hidden:[...next]}}));}}/>:<div className="panel-empty"><h3>No project open</h3><p>Open a project to browse its models and parts.</p><button disabled={working} onClick={()=>open('open_project')}>Open a project</button></div>}
+          }} revealFolder={revealFolder} onFolderRevealed={()=>setRevealFolder(null)} onReferenceFolder={referenceFolder} onNewModel={path=>void openModelEntry(path,path.endsWith('.cadpad')?'$native':'model')} onRenameModel={renameModel} onModelNames={host?.onModelNames} onDeleteModel={(path,name)=>void deleteModel(path,name)} onUpgradeLegacy={()=>void openMigrationPlan()} onModelHistory={(workspace,model)=>setTimelineModel({workspace,model})} parts={generatedProjectView&&explorer.workspace_id===project?.workspace_id&&!host?.focusModelEntry?[]:explorer.model.parts} parameters={Object.entries(explorer.parameters).map(([name,p])=><ParameterControl key={`${explorer.revision}:${name}`} name={name} label={humanLabel(name)} value={p.value} unit={p.unit} minimum={p.minimum} maximum={p.maximum} description={p.description} disabled={working} onCommit={value=>run('parameter',{parameter:name,value,unit:p.unit})}/>)} selected={explorerSelectedParts} selectedModels={explorerSelectedModels} hidden={hidden} onShowAll={showAllParts} onSelect={(instanceId,additive)=>{
+            const {workspace_id:workspace,revision}=explorer;
+            if(host?.chrome&&!host.active)window.dispatchEvent(new CustomEvent('cadpad-canvas-select',{detail:{workspace,revision,instanceId,additive}}));
+            else selectExplorerPart(workspace,revision,instanceId,additive);
+          }} onToggleVisibility={id=>{const current=hiddenIntent.current;if(!current.has(id)&&current.size>0&&explorer.model.parts.every(part=>part.instance_id===id||current.has(part.instance_id)))return;const next=new Set(current);if(next.has(id))next.delete(id);else next.add(id);applyVisibility(next);window.dispatchEvent(new CustomEvent('cadpad-canvas-visibility',{detail:{workspace:explorer.workspace_id,hidden:[...next]}}));}}/>:<div className="panel-empty"><h3>No project open</h3><p>Open a project to browse its models and parts.</p><button disabled={working} onClick={()=>open('open_project')}>Open a project</button></div>}
 
         </div>
             {timelineModel&&<ModelTimelineDialog key={JSON.stringify(timelineModel)} workspace={timelineModel.workspace} model={timelineModel.model} restoreWorkspace={explorer?.workspace_id} busy={working||jobRunning(explorer?.workspace_id)} onRestore={target=>void run('restore_checkpoint',{target})} onClose={()=>setTimelineModel(null)}/>}

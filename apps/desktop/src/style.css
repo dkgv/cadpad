@@ -570,14 +570,36 @@ details.step-summary[open]>.agent-steps{margin-top:3px;padding:0 8px 5px;clear:b
 .sidebar-content-sections .explorer-section-host:has(>.catalog-compact){padding:0}.source-catalog.catalog-compact{padding:0}.source-catalog.catalog-compact summary{min-height:24px;padding:2px 6px;line-height:20px}.source-catalog.catalog-compact .library-component>summary{padding:0}.catalog-compact .library-group-link,.catalog-compact .library-part-link{min-height:24px;padding:2px 4px;line-height:20px}
 .explorer-tools{display:flex;align-items:center;flex:none}
 .explorer-tools .explorer-filter{flex:1;min-width:0}
-.explorer-tools .inspect-pick{margin-right:8px;min-height:28px;padding:0 9px;font-size:12px}
-.inspect-pick[aria-expanded=true]{background:var(--selected);color:var(--selected-text)}
-.pick-inspector{position:absolute;z-index:10;top:40px;left:8px;right:8px;max-height:calc(100% - 48px);overflow:auto;padding:12px;border:1px solid var(--line);border-radius:8px;background:var(--surface);box-shadow:0 6px 24px #0002;font-size:12px}
-.pick-inspector>.icon-button{float:right;width:20px;min-height:20px;padding:0;color:var(--muted)}
-.pick-inspector>.icon-button:hover:not(:disabled){color:var(--text)}
-.pick-inspector .selection-name{overflow-wrap:anywhere;margin-right:24px;color:var(--text-strong)}
-.pick-inspector .property-grid{font-variant-numeric:tabular-nums}
-.pick-inspector .property-grid+button{margin-top:12px}
+.pick-inspector{padding:8px 12px 12px;container-type:inline-size;overflow-wrap:anywhere}
+.pick-inspector .selection-name{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:7px;align-items:center;margin:0 0 9px;color:var(--text-strong)}
+.pick-inspector .selection-name strong{font-weight:600}
+.pick-inspector .selection-name svg{color:var(--muted)}
+.pick-inspector .selection-name>span{padding:2px 6px}
+.pick-inspector .property-grid{display:block;margin:0;font-size:12px;line-height:1.45;font-variant-numeric:tabular-nums}
+.pick-inspector dl{margin:0}
+.pick-inspector dt,.pick-inspector small{font-size:11px;color:var(--muted)}
+.pick-inspector dd{font-weight:500;min-width:0}
+.pick-inspector small{font-weight:400}
+.inspect-dimensions{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));padding:7px 0;background:var(--chrome-2);border-radius:5px}
+.inspect-dimensions>div{padding:0 5px;text-align:center}
+.inspect-dimensions>div+div{border-left:1px solid var(--line)}
+.inspect-dimensions dd{text-align:center;margin-top:2px}
+.inspect-measurements>div,.inspect-dimensions.stacked>div{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:5px 0}
+.inspect-measurements>div+div{border-top:1px solid var(--line)}
+.pick-inspector .inspect-dimensions+.inspect-measurements{margin-top:5px}
+.inspect-dimensions.stacked{display:block;padding:3px 9px}
+.inspect-dimensions.stacked>div{border:0;padding:2px 0}
+.inspect-dimensions.stacked dd{text-align:right;margin:0}
+@container (max-width:245px){
+  .inspect-dimensions{display:block;padding:3px 9px}
+  .inspect-dimensions>div{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:2px 0}
+  .inspect-dimensions>div+div{border:0}
+  .inspect-dimensions dd{text-align:right;margin:0}
+}
+.pick-inspector>div>button{display:flex;align-items:center;justify-content:center;gap:6px;width:100%;margin-top:8px;font-size:12px}
+.pick-inspector .history-reference-list{list-style:none;padding:0;margin:8px 0 0}
+.pick-inspector .history-reference-list small{display:block}
+.pick-inspector .history-reference-list li{padding:5px 0}
 .explorer-filter{display:flex;align-items:center;gap:6px;flex:none;margin:6px 8px;padding:0 7px;height:28px;min-height:28px;border:1px solid var(--line);border-radius:4px;background:var(--soft);color:var(--muted)}.project-explorer .explorer-filter input[type=search]{appearance:none;-webkit-appearance:none;border:0;border-radius:0;background:transparent;box-shadow:none;min-width:0;min-height:0;width:100%;height:24px;font-size:12px;font-weight:400;padding:0;outline:none}.explorer-filter:focus-within{border-color:var(--blue);box-shadow:none}.project-explorer .explorer-filter input[type=search]:focus-visible{outline:none}.explorer-filter .icon-button{min-height:22px;width:22px;height:22px;min-width:22px;padding:3px}.library-part-link>span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}.library-part-link[aria-current=true],.library-part-link[aria-current=true]:hover,.library-part-link[aria-current=true]:active,.library-part-link[aria-current=true]:disabled{background:var(--selected);color:#0877e8;opacity:1}.library-part-link small{font-size:10px;color:var(--muted)}
 /* A disabled catalog row stays readable; only the click is off. Hits pass through to the row so Reveal in Finder still works. */
 .library-part-link:disabled:not([aria-current=true]),.catalog-compact .library-file-link:disabled{opacity:1;color:var(--text)}
@@ -728,7 +750,6 @@ pre,.markdown code{background:var(--soft);border-color:var(--line);color:var(--m
 .dock-drop-compass>span{background:var(--surface-2);border-color:var(--border);color:var(--muted)}
 .view-recovery{background:color-mix(in srgb,var(--bg) 94%,transparent)}.view-recovery.retained-view{background:color-mix(in srgb,var(--surface) 95%,transparent);border-color:var(--line)}
 .selection-name>span,.inspector-count,.reference-chip{background:var(--chip);border-color:var(--line);color:var(--muted)}
-.pick-inspector{border-color:var(--border);box-shadow:0 10px 28px #00000066}
 .reference-chip{color:var(--selected-text);border-color:var(--selected-border);background:var(--selected)}
 .markdown{color:var(--text)}.markdown .md-heading{color:var(--text-strong)}.markdown .md-link.is-action{color:var(--blue)}
 .step-tool,.step-time,.step-detail,.step-thinking,.thinking-hint,details.step-thinking>summary,details.step-thinking>p,details.step-summary>summary,.agent-status{color:var(--muted)}

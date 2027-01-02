@@ -82,9 +82,23 @@ export function PropertySummary({inspection}:{inspection:Inspection|null}){
   const bounds=entity.bounds as {size?:number[]}|undefined;
   const type=entity.surface_type||entity.curve_type||entity.kind;
   const format=(n:number,power:1|2|3=1)=>fromMm(n,unit,power).toLocaleString(undefined,{maximumFractionDigits:unit==='in'?5:4});
-  return <dl className="property-grid">
-    {typeof type==='string'&&<><dt>Geometry</dt><dd>{humanLabel(type.toLowerCase())}</dd></>}
-    {bounds?.size?.map((value,index)=><div className="property-pair" key={index}><dt>{['Width','Depth','Height'][index]}</dt><dd>{format(value)} <small>{unitSymbol(unit)}</small></dd></div>)}
-    {fields.map(([key,label,power])=>typeof entity[key]==='number'&&<div className="property-pair" key={key}><dt>{label}</dt><dd>{format(entity[key],power)} <small>{unitSymbol(unit,power)}</small></dd></div>)}
-  </dl>;
+  const dimensions=bounds?.size?.map(value=>format(value))??[];
+  const measurements=fields.flatMap(([key,label,power])=>{
+    const value=entity[key];
+    return typeof value==='number'?[{key,label,value:format(value,power),symbol:unitSymbol(unit,power)}]:[];
+  });
+  return <div className="property-grid">
+    {dimensions.length>0&&<dl className={dimensions.some(value=>value.length>6)?'inspect-dimensions stacked':'inspect-dimensions'} aria-label="Bounding dimensions">
+      {dimensions.map((value,index)=><div key={index}>
+        <dt>{['Width','Depth','Height'][index]}</dt>
+        <dd>{value} <small>{unitSymbol(unit)}</small></dd>
+      </div>)}
+    </dl>}
+    {(typeof type==='string'||measurements.length>0)&&<dl className="inspect-measurements">
+      {typeof type==='string'&&<div><dt>Geometry</dt><dd>{humanLabel(type.toLowerCase())}</dd></div>}
+      {measurements.map(({key,label,value,symbol})=><div key={key}>
+        <dt>{label}</dt><dd>{value} <small>{symbol}</small></dd>
+      </div>)}
+    </dl>}
+  </div>;
 }

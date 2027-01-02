@@ -558,11 +558,11 @@ export function NativeAuthoring({workspace,revision,selectedInstances=[],disable
     const binding=stepPlan.bindings[id];
     if(binding)setSelectedFeatures([binding.feature]);
   };
-  const selectPart=(instance:string)=>{
+  const selectPart=(instance:string,additive=false)=>{
     setSelection({kind:'part',id:instance});
     setSelectedFeatures([]);
     // Canvas and the Explorer Selection section follow the part picked in the tree.
-    window.dispatchEvent(new CustomEvent('cadpad-native-select',{detail:{workspace,revision,featureIds:[],partId:instance}}));
+    window.dispatchEvent(new CustomEvent('cadpad-native-select',{detail:{workspace,revision,featureIds:[],partId:instance,additive}}));
   };
   const clearSelection=()=>{
     setSelection(null);
@@ -570,6 +570,7 @@ export function NativeAuthoring({workspace,revision,selectedInstances=[],disable
     window.dispatchEvent(new CustomEvent('cadpad-native-select',{detail:{workspace,revision,featureIds:[],partId:null,clear:true}}));
   };
   const handleSelectFeatures=(ids:string[])=>{
+    if(!ids.length){clearSelection();return;}
     setSelectedFeatures(ids);
     const last=ids[ids.length-1]??null;
     const instance=selectedInstance;

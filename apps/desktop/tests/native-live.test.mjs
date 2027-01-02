@@ -413,12 +413,11 @@ test('a native model lists its parts under its own row in Models and its sizes a
     assert.equal(document.querySelector('[aria-label$="Features section"]'),null,'there is no separate Features section');
     assert.equal(document.querySelector('[aria-label="Collapse Selection section"]'),null);
     const inspector=document.querySelector('[aria-label="Geometry inspector"]');
-    assert.equal(inspector.hidden,true);
-    await click(document.querySelector('.inspect-pick'));
-    assert.equal(inspector.hidden,false);
+    assert.equal(document.querySelector('.inspect-pick'),null);
+    const inspectSection=inspector.closest('.sidebar-section');
+    assert.equal(inspectSection.querySelector('button[aria-expanded=true]').textContent,'Inspect');
+    assert.ok(inspectSection.compareDocumentPosition(features)&dom.window.Node.DOCUMENT_POSITION_FOLLOWING,'Inspect precedes Parameters');
     assert.match(inspector.textContent,/Face area/);
-    await act(async()=>document.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Escape'})));
-    assert.equal(inspector.hidden,true);
     assert.equal(features.querySelector('.native-build-steps'),null,'no part is current yet');
     assert.doesNotMatch(features.textContent,/Build failed/);
     assert.equal(features.querySelector('.native-selection-filters,.native-feature-group,button[aria-label="Insert model"]'),null);

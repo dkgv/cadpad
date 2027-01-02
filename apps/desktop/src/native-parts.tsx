@@ -145,7 +145,7 @@ export function NativeParts({
   footer?:React.ReactNode;
   definitionFor?:(row:NativePartRow)=>{id:string;name:string}|undefined;
   onRename?:(id:string,name:string)=>void;
-  onSelectPart:(instance:string)=>void;
+  onSelectPart:(instance:string,additive:boolean)=>void;
   /** Drops the selection when the user jumps to another model file. */
   onClearSelection?:()=>void;
   onToggleVisibility:(instance:string)=>void;
@@ -348,7 +348,7 @@ export function NativeParts({
               setRenaming(null);
               if(name&&name!==definition.name)onRename?.(definition.id,name);
             }}/>:<button type="button" style={branch?{marginLeft:0}:undefined} className="native-part-row" data-native-row={`part:${part.instance_id}`} disabled={disabled}
-            aria-pressed={current} title={part.detail} onClick={()=>onSelectPart(part.instance_id)}>
+            aria-pressed={current} title={part.detail} onClick={event=>onSelectPart(part.instance_id,event.shiftKey||event.metaKey||event.ctrlKey)}>
             <Icon name="cube" size={13}/>
             <span className="native-part-name">{part.label??part.name}</span>
             {(part.shared??0)>1&&<small className="native-part-shared" title={`${part.shared} instances share this part`}>×{part.shared}</small>}

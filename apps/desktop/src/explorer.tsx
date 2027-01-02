@@ -77,10 +77,10 @@ type ExplorerProps={
   /** Links broken by a move or external change, each with repair options. */
   nativeRepairs?:LinkRepair[];
   onRepairLink?:(repair:LinkRepair)=>void;
-  hidden:Set<string>;onSelect:(id:string)=>void;onToggleVisibility:(id:string)=>void;onShowAll:()=>void;
+  hidden:Set<string>;onSelect:(id:string,additive:boolean)=>void;onToggleVisibility:(id:string)=>void;onShowAll:()=>void;
 };
-const sectionNames=['components','legacy','objects','parameters'];
-const defaultSections=['components','legacy','parameters'];
+const sectionNames=['components','legacy','objects','inspect','parameters'];
+const defaultSections=['components','legacy','inspect','parameters'];
 const explorerKey=(workspace:string)=>`cadpad.explorer.v1:${workspace}`;
 
 /** Sizes last dragged in any project, for projects that have none of their own. */
@@ -265,32 +265,20 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
     {!!parts.length&&<ul className="explorer-parts" aria-label="Parts in this model">{visibleParts.map(part=>{
       const focused=!hidden.has(part.instance_id)&&hidden.size>0&&parts.every(item=>item.instance_id===part.instance_id||hidden.has(item.instance_id));
       return <li className={`part-row ${selected.includes(part.instance_id)?'selected':''} ${hidden.has(part.instance_id)?'is-hidden':''}`} key={part.instance_id}>
-        <button className="part-select" aria-pressed={selected.includes(part.instance_id)} onClick={()=>onSelect(part.instance_id)}><Icon name="cube" size={17}/><span className="explorer-part-caption"><span>{part.name}</span><small>{part.accuracy==='exact'?'CAD geometry':'Mesh reference'}</small></span></button>
+        <button className="part-select" aria-pressed={selected.includes(part.instance_id)} onClick={event=>onSelect(part.instance_id,event.shiftKey||event.metaKey||event.ctrlKey)}><Icon name="cube" size={17}/><span className="explorer-part-caption"><span>{part.name}</span><small>{part.accuracy==='exact'?'CAD geometry':'Mesh reference'}</small></span></button>
         {!focused&&<button className="visibility-toggle" aria-label={`${hidden.has(part.instance_id)?'Show':'Hide'} ${part.name}`} title={hidden.has(part.instance_id)?'Show part':'Hide part'} onClick={()=>onToggleVisibility(part.instance_id)}><Icon name={hidden.has(part.instance_id)?'eye':'eyeOff'} size={17}/></button>}
       </li>;
     })}</ul>}
   </div>:<p className="explorer-section-empty">No parts in the active model.</p>);
-  if(tree||React.Children.count(parameters))section('parameters','Parameters',tree?<div ref={setParametersHost} className="native-parameters-host"/>:parameters);
-  const [inspecting,setInspecting]=useState(false);
-  const inspector=useRef<HTMLDivElement>(null);
-  const inspectButton=useRef<HTMLButtonElement>(null);
   const hasSelection=!!selectionPanel;
-  useEffect(()=>{setInspecting(false);},[workspace,hasSelection]);
   useEffect(()=>{
-    if(!inspecting)return;
-    const dismiss=(event:PointerEvent)=>{
-      if(!inspector.current?.contains(event.target as Node)&&!inspectButton.current?.contains(event.target as Node))setInspecting(false);
-    };
-    const escape=(event:KeyboardEvent)=>{
-      if(event.key==='Escape'){setInspecting(false);inspectButton.current?.focus();}
-    };
-    document.addEventListener('pointerdown',dismiss);
-    document.addEventListener('keydown',escape);
-    return()=>{
-      document.removeEventListener('pointerdown',dismiss);
-      document.removeEventListener('keydown',escape);
-    };
-  },[inspecting]);
+    if(hasSelection)setSections(current=>current.expanded.includes('inspect')?current:{...current,expanded:[...current.expanded,'inspect']});
+  },[workspace,hasSelection]);
+  if(hasSelection)section('inspect','Inspect',<div className="pick-inspector" role="region" aria-label="Geometry inspector">
+    {selectionPanel}
+    {tree&&<div ref={setSelectionHost} className="native-selection-parameters-host"/>}
+  </div>);
+  if(tree||React.Children.count(parameters))section('parameters','Parameters',tree?<div ref={setParametersHost} className="native-parameters-host"/>:parameters);
   const order=Object.keys(tabs);
   const actions:Record<string,React.ReactNode>={
     ...(activeModel||tree||catalogWorkspace?{
@@ -318,14 +306,7 @@ function Explorer({workspace,revision,catalogWorkspace=workspace,catalogRevision
     {tree&&<div hidden><NativeExplorerHosts.Provider value={nativeHosts}>{tree}</NativeExplorerHosts.Provider></div>}
     <div className="explorer-tools">
       <div className="explorer-filter"><Icon name="search" size={15}/><input type="search" aria-label="Search Explorer" placeholder="Search Explorer…" value={query} onChange={event=>setQuery(event.target.value)} onKeyDown={event=>{if(event.key==='Escape')setQuery('');}}/>{query&&<button type="button" className="icon-button" aria-label="Clear Explorer search" onClick={()=>setQuery('')}><Icon name="close" size={13}/></button>}</div>
-      {hasSelection&&<button ref={inspectButton} type="button" className="inspect-pick" aria-expanded={inspecting}
-        title="Inspect selected geometry" onClick={()=>setInspecting(value=>!value)}>Inspect</button>}
     </div>
-    {hasSelection&&<div ref={inspector} hidden={!inspecting} className="pick-inspector" role="region" aria-label="Geometry inspector">
-      <button type="button" className="icon-button" aria-label="Close inspector" onClick={()=>{setInspecting(false);inspectButton.current?.focus();}}><Icon name="close" size={13}/></button>
-      {selectionPanel}
-      {tree&&<div ref={setSelectionHost} className="native-selection-parameters-host"/>}
-    </div>}
     <SidebarSections sectionMode loading={indexing} actions={actions} area="left" group={{kind:'group',id:prefix,tabs:order,active:order[0]}} tabs={tabs} hosts={hosts} expanded={search?[...new Set([...expanded,ids.components,ids.legacy,ids.objects])]:expanded} weights={weights} onToggle={id=>{
       const name=id.slice(prefix.length+1);
       setSections(current=>({...current,expanded:current.expanded.includes(name)?current.expanded.filter(value=>value!==name):[...current.expanded,name]}));
