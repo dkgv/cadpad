@@ -56,7 +56,7 @@ import {SelectionKind} from './selection-kind';
 import {MOTION_EVENT,requestMotion,type MotionList,type MotionRequest,type ShownMotion} from './motion-links';
 import {CALLOUT_EVENT,calloutColor,requestCallout,type CalloutRequest} from './callouts';
 import {PART_FOCUS_EVENT,requestPartFocus,takePartFocus} from './part-focus';
-import {ExportDialog,defaultExportFormat,type ExportChoice,type ExportFormat,type ExportGrouping,type ExportSeed,type ExportSeedItem,type PlatePart} from './export-dialog';
+import {ExportDialog,DEFAULT_EXPORT_FORMAT,type ExportChoice,type ExportFormat,type ExportGrouping,type ExportSeed,type ExportSeedItem,type PlatePart} from './export-dialog';
 import {PublishDialog,type PublishTarget} from './publish-dialog';
 import {CloudVariantsDialog,uniqueModelPath,type CloudDestination,type CloudFeedback,type CloudVariant} from './cloud-variants-dialog';
 import {MigrationAssistant,buildMigrationPrompt,type LegacyProjectScan,type MigrationDestination,type MigrationStage} from './migration-assistant';
@@ -1528,7 +1528,7 @@ export function App({host}:{host?:SessionHost}={}) {
           if(exporting.current)throw {code:'BUSY',message:'An export is already in progress. Wait for it to finish or cancel it first.'};
           const items=request.arguments?.items??[];
           if(!Array.isArray(items)||!items.length)throw {code:'INVALID_REQUEST',message:'Select at least one model to export'};
-          const resolvedFormat=request.arguments?.format??defaultExportFormat(items[0]?.entry??exportCurrentModel()?.entry);
+          const resolvedFormat=request.arguments?.format??DEFAULT_EXPORT_FORMAT;
           setExportFailure('');
           setExportPreset(resolvedFormat);
           setExportSeed({token:++exportSeedToken.current,items,format:resolvedFormat});

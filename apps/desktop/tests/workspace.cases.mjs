@@ -5879,7 +5879,7 @@ test('export dialog starts from the open model and can add another as 3MF',async
   assert.equal(rail.checked,true,'the open model starts selected');
   assert.equal(carriage.checked,false);
   assert.match(dialog.querySelector('.export-preview').textContent,/Rail/);
-  assert.equal(dialog.querySelector('[role="radio"][aria-checked="true"]').textContent,'STEP');
+  assert.equal(dialog.querySelector('[role="radio"][aria-checked="true"]').textContent,'STL');
   await click(carriage);
   await click([...dialog.querySelectorAll('[role="radio"]')].find(item=>item.textContent==='3MF'));
   await flush();

@@ -715,7 +715,7 @@ test('export search matches models when only a part matches',async()=>{
   await settle();
   await act(async()=>document.querySelector('.primary-button').click());
   await settle();
-  assert.deepEqual(exported.pop(),{format:'STEP',picks:{'enclosure.cadpad\n$native':['silicone_gasket']},entries:['enclosure.cadpad','gearbox.py']});
+  assert.deepEqual(exported.pop(),{format:'STL',picks:{'enclosure.cadpad\n$native':['silicone_gasket']},entries:['enclosure.cadpad','gearbox.py']});
 
   // 3. Combined model + part query matches the right model and part.
   await setSearch('enclosure cover');

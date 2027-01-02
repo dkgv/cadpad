@@ -67,12 +67,7 @@ function validDiff(value:unknown):ExportDiff|null{
   };
 }
 
-export function defaultExportFormat(entry?:string):ExportFormat{
-  const extension=entry?.split('.').pop()?.toLowerCase();
-  if(extension==='stl')return 'STL';
-  if(extension==='3mf')return '3MF';
-  return 'STEP';
-}
+export const DEFAULT_EXPORT_FORMAT:ExportFormat='STL';
 
 function fallbackName(entry:string,builder:string){
   if(builder==='$file')return entry.split('/').pop()||entry;
@@ -163,7 +158,7 @@ export function ExportDialog({open,workspace,revision,currentEntry,currentBuilde
   const [selected,setSelected]=useState<Set<string>>(()=>new Set());
   const [focused,setFocused]=useState('');
   const [focusedPart,setFocusedPart]=useState('');
-  const [format,setFormat]=useState<ExportFormat>('STEP');
+  const [format,setFormat]=useState<ExportFormat>(DEFAULT_EXPORT_FORMAT);
   const [grouping,setGrouping]=useState<ExportGrouping>('separate');
   const [expanded,setExpanded]=useState<Set<string>>(()=>new Set());
   const [partCatalog,setPartCatalog]=useState<Map<string,PlatePart[]>>(()=>new Map());
@@ -225,7 +220,7 @@ export function ExportDialog({open,workspace,revision,currentEntry,currentBuilde
     setSelected(nextSelected);
     setPicks(nextPicks);
     setExpanded(nextExpanded);
-    setFormat(nextSeed.format??initialFormat??defaultExportFormat(firstMatched?.entry??currentEntry));
+    setFormat(nextSeed.format??initialFormat??DEFAULT_EXPORT_FORMAT);
     setFocused(firstMatched?modelKey(firstMatched):(listedModels[0]?modelKey(listedModels[0]):''));
     setFocusedPart(firstItem?.parts?.length?firstItem.parts[0]:'');
     for(const model of toFetch)fetchParts(model);
@@ -272,7 +267,7 @@ export function ExportDialog({open,workspace,revision,currentEntry,currentBuilde
         setSelected(key&&previousItems?.length!==0?new Set([key]):new Set());
         setFocused(key||(listed[0]?modelKey(listed[0]):''));
         setFocusedPart('');
-        setFormat(initialFormat??defaultExportFormat(current?.entry??currentEntry));
+        setFormat(initialFormat??DEFAULT_EXPORT_FORMAT);
         // Snapshot only on open so canvas updates cannot overwrite dialog edits.
         const items=current&&canvasParts?.length
           ?[{entry:current.entry,builder:current.builder,parts:canvasParts}]
